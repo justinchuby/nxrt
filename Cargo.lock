@@ -3268,6 +3268,7 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-tracer",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 

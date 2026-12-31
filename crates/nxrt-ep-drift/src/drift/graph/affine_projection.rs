@@ -581,7 +581,7 @@ mod tests {
         for dt in [DataType::Float16, DataType::BFloat16] {
             for bits in [2, 4, 8] {
                 let g = graph(dt, 1, bits);
-                assert!(admits_source(&g) && admits_default_whole_partition(&g));
+                assert!(admits_source(&g) && admits_default_whole_partition(&g, true));
                 let plan = Plan::find(&g);
                 assert_eq!(plan.skip.len(), 5);
                 let p = plan.products[&NodeId(5)];

@@ -957,7 +957,7 @@ mod tests {
     fn half_projection_checks_attributes_and_geometry() {
         let mut g = graph(DataType::Float16, 3, 8, 16, true, true);
         assert!(admits_source(&g));
-        assert!(admits_default_whole_partition(&g));
+        assert!(admits_default_whole_partition(&g, true));
         g.node_mut(NodeId(0))
             .attributes_mut()
             .insert("alpha".into(), Attribute::Float(0.5));

@@ -17,3 +17,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 Bridge only explicitly offered fusion diagnostics. Negotiate the extension
 version separately from normal EP loading. Scope controls and reports to the
 correct instance and keep plugin-owned data within its documented lifetime.
+
+Read the global fusion options key only when a fresh provider explicitly
+declares it. Keep ordinary session options provider-prefixed. Never mutate
+a factory-shared device context to install session-specific controls.

@@ -1067,7 +1067,7 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
         vec![y],
     ));
     assert!(admits_source(&g));
-    assert!(!admits_default_whole_partition(&g));
+    assert!(!admits_default_whole_partition(&g, true));
     let product = g.value(y).producer().unwrap();
     let mut gemm = g.node(product).clone();
     gemm.op_type = "Gemm".into();
@@ -1077,17 +1077,25 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
     g.remove_node(g.value(rhs).producer().unwrap());
     g.validate().unwrap();
     assert!(admits_source(&g));
-    assert!(!admits_default_whole_partition(&g));
+    assert!(!admits_default_whole_partition(&g, true));
     let z = g.create_value(DataType::Float32, static_shape([1, 2]));
     g.insert_node(Node::new(NodeId(3), "Neg", vec![Some(y)], vec![z]));
     g.set_outputs(vec![z]);
-    assert!(admits_source(&g) && admits_default_whole_partition(&g));
+    assert!(admits_source(&g) && admits_default_whole_partition(&g, true));
     let tail = g.create_value(DataType::Uint8, static_shape([34]));
     assert!(!admits_source_port(&g, tail));
 }
 
-pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
-    has_gpu_compute(graph) && allows_graph_grouping(graph)
+pub(crate) fn admits_default_whole_partition(graph: &Graph, subgroup: bool) -> bool {
+    // Keep policy independent of the disabled rule so both ablation arms
+    // reach the same compiler and differ only in the selected dispatch.
+    (has_gpu_compute(graph)
+        || subgroup
+            && graph
+                .nodes()
+                .values()
+                .any(|node| group::spatial_candidate(graph, node).is_some()))
+        && allows_graph_grouping(graph)
 }
 
 // Explicitly selected subregions have already established the compute anchor.

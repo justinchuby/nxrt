@@ -22,7 +22,7 @@ pub struct MlxEp {
     ep_api: *const ort::OrtEpApi,
     name: CString,
     #[cfg(feature = "fusion-ablation")]
-    pub(crate) diagnostic: Option<crate::fusion::Registration>,
+    pub(crate) diagnostic: Option<nxrt_optimizer::ablation::Registration>,
     #[cfg(feature = "fusion-ablation")]
     pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     enable_compile: bool,

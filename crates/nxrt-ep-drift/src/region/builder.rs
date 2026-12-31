@@ -19,6 +19,7 @@ use super::{layout, layout_shader, matmul_shader, projection};
 type Shape = [i32; 4];
 type Handle = *mut ffi::NxrtDriftBuilder;
 
+#[derive(Clone)]
 pub(crate) struct Api {
     primitive: drift::Api,
     subgroup: bool,

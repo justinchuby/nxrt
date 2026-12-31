@@ -753,13 +753,13 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
         vec![cast_out],
     ));
     assert!(admits_source(&graph));
-    assert!(admits_default_whole_partition(&graph));
+    assert!(admits_default_whole_partition(&graph, true));
 
     // A genuinely runtime-data-derived Reshape shape must still be rejected.
     let dyn_shape = graph.create_value(DataType::Int64, static_shape([4]));
     graph.add_input(dyn_shape);
     graph.replace_input(NodeId(3), 1, Some(dyn_shape));
-    assert!(!admits_default_whole_partition(&graph));
+    assert!(!admits_default_whole_partition(&graph, true));
 
     // 2) Empty-branch pruning drops zero-byte outputs and zero-element Concat operands.
     let mut multi = Graph::new();
@@ -3989,7 +3989,7 @@ fn symbolic_half_projection_swish_and_resize_stay_in_one_graph() {
         .insert("axes".into(), Attribute::Ints(vec![-1]));
     g.insert_node(resize);
     assert!(admits_source(&g), "{}", diagnose_source_rejection(&g));
-    assert!(admits_default_whole_partition(&g));
+    assert!(admits_default_whole_partition(&g, true));
 }
 
 #[test]

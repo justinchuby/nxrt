@@ -117,7 +117,7 @@ def audit():
     return catalogs
 
 
-def smoke(binary, registry, mlx_library=None):
+def smoke(binary, registry, mlx_library=None, drift_library=None):
     # Verification must stay untimed even when an explicit request fails.
     def check_untimed(row):
         forbidden = {"default_startup", "disabled_startup", "default_ms", "disabled_ms", "speedup"}
@@ -132,6 +132,17 @@ def smoke(binary, registry, mlx_library=None):
         if expected != observed:
             raise SystemExit(f"{ep} inconsistent CLI entries {sorted(expected ^ observed)}")
 
+
+    if drift_library:
+        # Discovery must work without opening an accelerator runtime or
+        # compiling a provider-specific adapter into the benchmark.
+        listing = subprocess.check_output(
+            [binary, "ablate", "--ep", "ml_drift", "--plugin",
+             "--library", drift_library, "--list"], text=True)
+        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
+        if observed != registry["drift"]:
+            raise SystemExit(f"Drift plugin catalog mismatch {sorted(observed ^ registry['drift'])}")
+        print("Verified the Drift plugin catalog without a backend")
 
     # Minimal ModelProto. Every length and varint in this fixture fits one byte.
     def field(n, data):
@@ -211,9 +222,10 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench")
     parser.add_argument("--mlx-library", help="trusted MLX plugin built with fusion-ablation")
+    parser.add_argument("--drift-library", help="trusted Drift plugin built with fusion-ablation")
     args = parser.parse_args()
-    if args.mlx_library and not args.bench:
-        parser.error("--mlx-library requires --bench")
+    if (args.mlx_library or args.drift_library) and not args.bench:
+        parser.error("plugin verification requires --bench")
     registry = audit()
     if args.bench:
-        smoke(args.bench, registry, args.mlx_library)
+        smoke(args.bench, registry, args.mlx_library, args.drift_library)
