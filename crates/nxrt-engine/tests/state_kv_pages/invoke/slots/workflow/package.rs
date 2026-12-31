@@ -3118,29 +3118,37 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
 #[ignore = "requires NXRT_GREEDY_TEXT with a staged catalog decoder and tokenizer"]
 fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
     use nxrt_engine::application::{
-        InspectedModel, StreamOutcome, StreamRunner,
-        completion::Completion,
+        InspectedModel, StreamOutcome, StreamRunner, TokenPrompt, TokenRendering, TokenStream,
         transport::{Delivery, Limits},
     };
     let root = std::path::PathBuf::from(std::env::var("NXRT_GREEDY_TEXT")?);
     let mut runner = StreamRunner::prepare(
-        move || InspectedModel::inspect(&root, Default::default())?.prepare_completion(),
+        move || {
+            InspectedModel::inspect(&root, Default::default())?
+                .resolve(None, None)?
+                .prepare_finite()
+        },
         None,
     )?;
-    let request = |limit| Completion {
+    let request = |limit| TokenStream {
+        rendering: TokenRendering::WithPrompt,
+        interface: "generate".into(),
+        step: None,
         selection: Default::default(),
-        prompt: "Once upon a time".into(),
-        max_prompt_tokens: 64.try_into().unwrap(),
-        max_new_tokens: std::num::NonZeroUsize::new(limit).unwrap(),
+        prompt: TokenPrompt::Text {
+            prompt: "Once upon a time".into(),
+            max_tokens: 64.try_into().unwrap(),
+        },
+        limit,
         output: Limits {
             items: 1.try_into().unwrap(),
             bytes: 4096.try_into().unwrap(),
         },
     };
-    assert!(runner.start(request(94)).is_err());
+    assert!(runner.start_tokens(request(94)).is_err());
     let mut first = None;
     for cancel in [true, false] {
-        let mut run = runner.start(request(6))?;
+        let mut run = runner.start_tokens(request(6))?;
         let mut count = 0;
         let mut text = String::new();
         loop {
@@ -3148,9 +3156,13 @@ fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
             match run.output.try_next() {
                 Delivery::Pending => run.control.wait(epoch),
                 Delivery::Publication(step) => {
-                    assert_eq!(step.rows, 4 + count);
-                    assert_eq!(step.feedback_bytes, step.rows * 4096);
-                    text.clone_from(&step.text);
+                    assert_eq!(step.consumed, 4 + count);
+                    assert_eq!(step.feedback_bytes, step.consumed * 4096);
+                    text = step
+                        .text
+                        .as_deref()
+                        .expect("prompt-inclusive snapshot")
+                        .to_owned();
                     if count == 0 {
                         if let Some(token) = first {
                             assert_eq!(step.token, token);

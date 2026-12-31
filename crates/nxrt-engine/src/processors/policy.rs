@@ -241,7 +241,7 @@ impl TokenSelector {
     }
 
     /// The same request-local policy applies to all logits producers.
-    pub(crate) fn for_logits(
+    fn for_logits(
         width: usize,
         stops: Vec<u32>,
         default: &Value,

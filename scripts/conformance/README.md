@@ -18,6 +18,9 @@ collected text with the token stream. It checks cross-thread cancellation while 
 retry, sampler transfer, release on another thread, explicit close, garbage
 collection and results outliving the decoder. Engine tests cancel at prefill and decode boundaries. Sampler tests inject an invalid
 token on the second step, check destruction and retry on the same owner.
+The C and C++ consumers also prepare a v3 logits program, reject missing
+interfaces and invalid rendering modes, and check IDs, generated text and
+prompt-inclusive snapshots on the same owner.
 Public Rust serving tests cover dropped streams, cancellation,
 worker initialization and shutdown. The memory tests exercise concurrent
 release, queue rejection, quarantine and device loss.

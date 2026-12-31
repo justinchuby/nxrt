@@ -112,9 +112,8 @@ private fun checkGeneration(context: Context) {
         archive.writeBytes(bytes)
         runBlocking { Model.checkTextGeneration(archive) }
         check(archive.delete())
-        for ((asset, name) in listOf("generation.yaml" to "inference_metadata.yaml", "dialog.jinja" to "dialog.jinja",
-            "completion/head.onnx.textproto" to "head.onnx.textproto", "completion/text.json" to "text.json")) {
-            context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
+        for (name in listOf("inference_metadata.yaml", "dialog.jinja", "head.onnx.textproto", "text.json")) {
+            context.assets.open("generation/$name").use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
         runBlocking { Model.checkTextGeneration(root) }
         ConcurrencyLimiter(1).use { limiter ->
@@ -170,6 +169,10 @@ private fun checkGeneration(context: Context) {
                             check(reply.map { it.copy(elapsedNs = 0) } ==
                                 rendered.map { it.copy(consumed = it.consumed + ceiling - 1, elapsedNs = 0) })
                         }
+                        try {
+                            events("""{"select":"greedy","stages":[{"top_k":2}]}""").toList()
+                            error("Invalid sampling policy accepted")
+                        } catch (_: NxrtException) {}
                         check(events(policy).toList().map { it.copy(elapsedNs = 0) } == draw.map { it.copy(elapsedNs = 0) })
                         check(events().toList().map { it.token } == listOf(1L, 1L, 1L, 1L))
                     }
@@ -222,46 +225,10 @@ private fun checkGeneration(context: Context) {
     }
 }
 
-private fun checkSampling(context: Context) {
-    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "completion").toFile()
-    try {
-        for (name in listOf("inference_metadata.json", "head.onnx.textproto", "text.json")) {
-            context.assets.open("completion/$name").use { input ->
-                root.resolve(name).outputStream().use { input.copyTo(it) }
-            }
-        }
-        Model.inspect(root.path).use { model ->
-            val decoder = model.prepareCompletion()
-            runBlocking {
-                withTimeout(15_000) {
-                    suspend fun tokens(policy: String?) = decoder.snapshots("a", 8, 4, queueItems = 1,
-                        samplingJson = policy).toList().mapIndexed { i, step ->
-                            check(step.rows == i + 1L)
-                            step.token
-                        }
-                    val greedy = tokens(null)
-                    check(greedy == listOf(1L, 1L, 1L, 1L))
-                    val policy = """{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"""
-                    val draw = tokens(policy)
-                    check(draw == listOf(0L, 1L, 0L, 1L) && draw == tokens(policy))
-                    try {
-                        tokens("""{"select":"greedy","stages":[{"top_k":2}]}""")
-                        error("Invalid sampling policy accepted")
-                    } catch (_: NxrtException) {}
-                    check(tokens(null) == greedy)
-                }
-            }
-        }
-    } finally {
-        root.deleteRecursively()
-    }
-}
-
 internal fun checkInspectedTensors(context: Context) {
     checkGeneration(context)
     checkTinyStories(context)
     checkProjection(context)
-    checkSampling(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()
     try {
         for ((asset, name) in listOf("inference_metadata.json" to "inference_metadata.json",

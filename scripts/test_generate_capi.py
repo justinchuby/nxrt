@@ -27,7 +27,7 @@ class NativeHeaders(unittest.TestCase):
                 for path, old, new in [
                     ("include/nxrt_workflow.h", b"nxrt_open_decoder(", b"nxrt_wrong("),
                     ("src/workflow/decoder.rs", b"logits_len: usize", b"logits_len: u32"),
-                    ("src/workflow/completion.rs", b"MaxTokens = 1", b"MaxTokens = 101"),
+                    ("src/workflow/text_stream.rs", b"MaxTokens = 1", b"MaxTokens = 101"),
                     ("src/workflow.rs", b"capacity: usize", b"capacity: u32"),
                     ("include/nxrt_workflow.h", b"nxrt_run_workflow(", b"nxrt_run_wrong("),
                     ("src/text.rs", b"ids: *const i64", b"ids: *const i32"),

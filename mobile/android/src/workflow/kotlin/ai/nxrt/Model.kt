@@ -193,11 +193,6 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return TensorStreamModel(::live)
     }
 
-    fun prepareCompletion(): CompletionModel {
-        StreamNative.prepareCompletion(live())
-        return CompletionModel(::live)
-    }
-
     fun prepareTransducer(): TransducerModel {
         StreamNative.prepareTransducer(live())
         return TransducerModel(::live)

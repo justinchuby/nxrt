@@ -3,7 +3,6 @@
 //! between invocations. The workflow retains its own Loop and Carry semantics.
 mod canvas;
 pub mod classification;
-pub mod completion;
 pub mod decoder;
 mod discovery;
 mod execution;

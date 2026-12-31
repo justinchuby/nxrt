@@ -10,18 +10,19 @@ and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
 See the [contract inventory](CONTRACTS.md) for the nine scenarios, including
 which model assumptions still live in the apps.
 
-The pins in this directory select bytes. The v2 [inference metadata](workflows)
+The pins in this directory select bytes. The [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
-and stop IDs. Both apps consume the same declarations. Changes to a physical
+and stop IDs. TinyStories uses v3. The other stages still use v2.
+Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
 ```text
 verified local ONNX + bundled inference_metadata.json
-    → Model.inspect → prepareTensors → nxrt_workflow.h → Rust Engine.run_pipeline
+    → Model.inspect → prepareTensors → nxrt_workflow.h → Rust program execution
     → named application tensors
 ```
 
-The GenAI distribution includes the optional workflow ABI. Each Playground
+The Workflow distribution includes the optional workflow ABI. Each Playground
 stage assembles a private directory with the signed document and a verified
 graph under `model.onnx` or `model.onnx.textproto`. External data keeps the
 filename referenced by the graph. Hard links avoid copying weights where
@@ -36,7 +37,7 @@ Each finite stage inspects and prepares once. Repeated calls reuse the model
 with fresh request state. Both simulator suites check this with black and white
 RGB inputs through the same normalizer and compare channels after transposition.
 
-The mobile `pkg.nxrt.text.generate` driver requires a declared
+The mobile `pkg.nxrt.text.generate@1` driver requires a declared
 [sampling policy](../../specs/contracts/GENERATION.md) and explicit tensor
 feedback. TinyStories defaults to greedy selection. For one request, pass a
 complete sampling object as `samplingJSON` in Swift or `samplingJson` in Kotlin.

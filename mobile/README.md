@@ -126,11 +126,9 @@ val tokens = prepared.tokens("a", interfaceName = "reply",
     maxPromptTokens = 1, maxNewTokens = 4).toList().map { it.token }
 ```
 
-The [example declaration](native/tests/generation.yaml) uses the graph and
-tokenizer in [completion](native/tests/completion) and the
-[chat template](native/tests/dialog.jinja). Install the declaration
-as `inference_metadata.yaml` alongside those three assets. The Rust driver
-encodes the prompt and checks its token count. The last selected ID has
+Open the [generation directory](native/tests/generation) with its
+declaration, graph, tokenizer and chat template. The Rust driver encodes
+the prompt and checks its token count. The last selected ID has
 yet to enter the model, so `consumed` excludes it. A stop ID is delivered
 with `stopped` set. Set `rendering: .generated` in Swift or
 `rendering = TokenRendering.GENERATED` in Kotlin to receive the generated
@@ -146,11 +144,10 @@ ends. A call during an active stream fails immediately. Each request gets
 fresh history and a new selector. Pass a complete JSON object via Swift
 `samplingJSON` or Kotlin `samplingJson` to override the package policy for
 one run. The C API takes the interface name after the model argument to
-`nxrt_start_completion`. Pass null chat options for raw text. Pass `render_text` after the sampling length
-(1 for replacement text, 0 for IDs only or a null interface).
-Read token events with `nxrt_text_next` operation 3
-and release each lease before waiting for more credit. Pass a null name
-for the snapshot completion contract.
+`nxrt_start_tokens`. Pass null chat options for raw text. Set `render_text`
+to 0 for IDs only, 1 for generated text or 2 to include the prompt.
+Read token events with `nxrt_text_next` operation 3 and release each lease
+before waiting for more credit.
 
 ### Chat on the same prepared program
 
