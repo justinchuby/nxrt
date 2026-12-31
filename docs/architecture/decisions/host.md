@@ -1,6 +1,6 @@
 # Cooperative scheduling on a shared machine
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 **Design target.** An application can run a single graph in-process with
 no host adapter. A browser or OS may know that a tab became hidden, an
@@ -18,13 +18,14 @@ device queues ──► completion ──► progress, reclaim and deadline repo
 ```
 
 Here the embedding host can be an app, browser or OS broker. It can
-delegate a scope to the [Model Host](hosting.md) in `nxrt-serving` or
-directly to an engine. Both must use the delegated authorities. The
-scheduler's `HostGovernor` deals specifically with host RAM pressure.
+delegate a bounded Resource Manager handle to the [Model Host](hosting.md)
+in `nxrt-serving` or directly to an engine. Both must use the delegated
+authorities. Host RAM pressure arbitration belongs inside the memory
+implementation.
 
 ## One budget across independent models
 
-A resource scope is the host's choice of shared authorities. Bind it before
+A manager’s scope identifies the shared authorities. Bind it before
 loading any expensive payload. An application may create a local scope.
 A browser or OS can delegate a bounded child scope from a trusted broker.
 Two child scopes cannot spend the same parent capacity independently.
@@ -32,10 +33,10 @@ Two child scopes cannot spend the same parent capacity independently.
 ```text
 app / broker    policy, limits and grants
                          │
-        scope shared by ASR, language model and TTS
+        manager shared by ASR, language model and TTS
               ┌──────────┴─────────────┐
        ready work scheduler      memory authorities
-       order and admit steps     resident and transient leases
+       order ready steps     resident and transient leases
               └──────────┬─────────────┘
                  component / EP → completion → release or retain
 ```
@@ -49,7 +50,7 @@ same numeric limit would multiply the budget. The [scheduler](../../../crates/nx
 provides policy mechanisms. The [SDK call gate](../SDK_DESIGN.md#several-models-in-one-application)
 alone does not connect these facilities into one multi-model scheduler.
 
-**Integration target.** Reuse these owners behind an optional scope.
+**Integration target.** Consolidate authority resolution in the Resource Manager.
 Separate three lifetimes.
 
 | Lifetime | Charge | Release |

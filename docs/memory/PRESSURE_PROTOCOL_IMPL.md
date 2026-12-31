@@ -1,5 +1,10 @@
 # Pressure Protocol Implementation (Phase-1 slice 1a)
 
+> [Resource ownership target](../architecture/decisions/hosting.md#breaking-changes-and-preserved-contracts)
+> supersedes the controller names below. They identify existing mechanisms
+> and protocol mappings. Keep pressure, cancellation and release guarantees
+> when consolidating memory grants under the Resource Manager.
+
 Implements the **Ticketed Non-Blocking Pressure Protocol** (`HostGovernor`,
 `docs/memory/MEMORY_ARCHITECTURE.md` §5.3.1/§5.3.2) plus a reusable, protocol-agnostic
 conformance-trace framework. Conforms to `specs/tla/PressureProtocol.tla` and the

@@ -1,5 +1,10 @@
 # Memory Architecture: Unified Design
 
+> [Resource ownership target](../architecture/decisions/hosting.md#breaking-changes-and-preserved-contracts)
+> supersedes the controller names below. They identify existing mechanisms
+> and protocol mappings. Keep pressure, cancellation and release guarantees
+> when consolidating memory grants under the Resource Manager.
+
 > For current ownership and placement, start with the [memory guide](MEMORY_MANAGEMENT_MODEL_DESIGN.md).
 > This design draws on
 > [WEIGHT_OFFLOAD.md](WEIGHT_OFFLOAD.md),
@@ -4337,7 +4342,7 @@ Related: #596 (decisions taken while implementing the first slice of L3), #598,
 9. [Hardware Topology Variants](#9-hardware-topology-variants)
 10. [Decision Log](#10-decision-log)
 11. [Phased Implementation](#11-phased-implementation)
-12. [Resolved Questions](#12-open-questions)
+12. [Resolved Questions](#12-resolved-questions)
 13. [References](#13-references)
 
 ---

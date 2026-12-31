@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:08:36-08:00`
 
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
@@ -57,14 +57,13 @@ Separate permission to keep a stream open, memory that must stay resident
 and permission to submit the next piece of work. An open microphone
 may need a small ring buffer and committed history for minutes. It can
 yield an accelerator between windows. Closing the synthesizer cannot free
-a weight another model still uses. Only a coordinator that sees both
-claims can make those decisions. The app supplies intent. A shared resource
-scope connects otherwise independent models to the same budgets.
+a weight another model still uses. The app supplies intent. A shared
+Resource Manager connects otherwise independent models to the same budgets.
 
 Imagine deleting the HTTP server. The last gigabyte is still contested.
 That is why [model hosting](../architecture/decisions/hosting.md) belongs
 in a reusable library. The Model Host keeps models available across calls.
-The scheduler picks the next ready step. A memory governor can still
+The scheduler picks the next ready step. The Resource Manager can still
 decline its reservation. Two models may both *plan* to use the last
 gigabyte. Only one can hold an exclusive grant for it at a time.
 
