@@ -307,6 +307,7 @@ def check(args, root, kind):
         "--ep",
         "cpu",
         "--exact",
+        "--verify-reload",
         "--fusion",
         key,
         "--atol",
@@ -324,13 +325,17 @@ def check(args, root, kind):
     )
     if result.returncode:
         raise SystemExit(f"{key} exited {result.returncode}\n{result.stdout}")
-    active, control = map(json.loads, result.stdout.splitlines())
+    active, control, replay = map(json.loads, result.stdout.splitlines())
     counts = [
         (row["stats"][key]["changed"], row["stats"][key]["skipped"])
         for row in (active, control)
     ]
     if (
         control["status"] != ("ok" if args.runs else "verified")
+        or replay["status"] != "reloaded"
+        or replay["plan"] != plan
+        or replay["outputs"] < 1
+        or replay["bytes"] < 1
         or active["plan"] != plan
         or active["plan"] == control["plan"]
         or counts != [(1, 0), (0, 1)]
@@ -344,6 +349,7 @@ def check(args, root, kind):
                 rule=key,
                 plan=active["plan"],
                 control=control["plan"],
+                reloaded_outputs=replay["outputs"],
                 **{
                     k: control[k]
                     for k in (

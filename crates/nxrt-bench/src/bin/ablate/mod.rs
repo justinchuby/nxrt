@@ -2,6 +2,7 @@ mod discovery;
 mod inputs;
 use discovery::Catalog;
 mod provider;
+mod reload;
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_optimizer::ablation::{Ablation, Fusion};
 use nxrt_session::{InferenceSession, Tensor};
@@ -21,6 +22,9 @@ pub struct Args {
     /// Verify selection and output parity without timing.
     #[arg(long)]
     verify_only: bool,
+    /// After validation, reload the final ONNX graph with optional graph rewrites disabled.
+    #[arg(long)]
+    verify_reload: bool,
     /// Disable named rules independently of family alternatives. Implied by the all sweep.
     #[arg(long)]
     exact: bool,
@@ -388,6 +392,10 @@ impl Args {
             failures == 0,
             "{failures} ablation arms failed validation, inspect the JSON status and check --list"
         );
+        if self.verify_reload {
+            drop((g, w, on));
+            self.verify_reload(&catalog, reference, &inputs, expected, &original)?;
+        }
         Ok(())
     }
 }
