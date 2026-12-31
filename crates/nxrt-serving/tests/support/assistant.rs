@@ -942,6 +942,7 @@ interfaces:
     );
     let model = selected.finite().await?;
     let request = |selection| TokenStream {
+        render_text: true,
         interface: "reply".into(),
         prompt: nxrt_engine::application::TokenPrompt::Text {
             prompt: "a".into(),
@@ -974,11 +975,14 @@ interfaces:
         (policy, [0, 1, 0, 1]),
     ] {
         let mut run = model.start_tokens(request(selection)).await?;
+        let mut words = Vec::new();
         for token in expected {
             let Delivery::Publication(event) = next(&mut run) else {
                 bail!("missing token")
             };
             assert_eq!(event.token, token);
+            words.push(if token == 0 { "a" } else { "k" });
+            assert_eq!(event.text.as_deref(), Some(words.join(" ").as_str()));
         }
         assert!(
             matches!(next(&mut run),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Completed))

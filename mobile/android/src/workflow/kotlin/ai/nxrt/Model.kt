@@ -188,9 +188,9 @@ class TensorModel internal constructor(private val live: () -> Long) {
     /** Select a generation view on the prepared logits program. Each collection starts fresh. */
     fun tokens(prompt: String, interfaceName: String, maxPromptTokens: Int, maxNewTokens: Int,
                queueItems: Int = 2, outputBytes: Int = 4096, samplingJson: String? = null,
-               onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
+               renderText: Boolean = false, onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
         tokenFlow(live, prompt, interfaceName, maxPromptTokens, maxNewTokens, queueItems, outputBytes,
-            samplingJson, onMetrics)
+            samplingJson, renderText, onMetrics)
 
     /** Select a direct projection of this program for one call, or use its prepared ports. */
     fun run(inputs: Map<String, Tensor>, outputs: List<String>, projection: String? = null): Map<String, Tensor> {

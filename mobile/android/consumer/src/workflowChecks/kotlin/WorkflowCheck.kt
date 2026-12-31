@@ -98,6 +98,11 @@ private fun checkGeneration(context: Context) {
                             check(!event.stopped && event.consumed == i + 1L)
                             event.token
                         } == listOf(0L, 1L, 0L, 1L))
+                        check(draw.all { it.text == null })
+                        val rendered = prepared.tokens("a", key, 1, 4, queueItems = 1,
+                            samplingJson = policy, renderText = true).toList()
+                        check(rendered.map { it.copy(text = null) } == draw)
+                        check(rendered.map { it.text } == listOf("a", "a k", "a k a", "a k a k"))
                         check(events(policy).toList() == draw)
                         check(events().toList().map { it.token } == listOf(1L, 1L, 1L, 1L))
                     }

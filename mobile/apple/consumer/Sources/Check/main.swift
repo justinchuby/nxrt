@@ -601,7 +601,7 @@ func checkGeneration(_ assets: URL) async throws {
                                   samplingJSON: policy, queueItems: 1) { events in
       var result = [UInt32]()
       for try await event in events {
-        precondition(!event.stopped && event.consumed == result.count + 1)
+        precondition(event.text == nil && !event.stopped && event.consumed == result.count + 1)
         result.append(event.token)
         if early { break }
       }
@@ -618,6 +618,17 @@ func checkGeneration(_ assets: URL) async throws {
   } catch is NXRTError {}
   let policy = #"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#
   let draw = try await tokens(policy)
+  let rendered = try await prepared.withTokens("a", interface: key, maxPromptTokens: 1, maxNewTokens: 4,
+                                                samplingJSON: policy, queueItems: 1, renderText: true) { events in
+    var snapshots = [String]()
+    for try await event in events {
+      precondition(event.token == draw[snapshots.count])
+      guard let text = event.text else { fatalError("Missing generated text") }
+      snapshots.append(text)
+    }
+    return snapshots
+  }
+  precondition(rendered == ["a", "a k", "a k a", "a k a k"])
   let replay = try await tokens(policy)
   let greedy = try await tokens(nil)
   let after = try await logits()

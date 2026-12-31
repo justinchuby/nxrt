@@ -131,14 +131,21 @@ tokenizer in [completion](native/tests/completion). Install the declaration
 as `inference_metadata.yaml` alongside those two assets. The Rust driver
 encodes the prompt and checks its token count. The last selected ID has
 yet to enter the model, so `consumed` excludes it. A stop ID is delivered
-with `stopped` set. Rendering IDs into text is a separate operation.
+with `stopped` set. Set `renderText: true` in Swift or `renderText = true`
+in Kotlin to receive `event.text` with each ID. Replace the displayed answer
+with that snapshot. It excludes the prompt and stop ID. Decoding the entire
+generated prefix lets tokenizers revise a partial character. For long
+answers allow enough output bytes for the event and its full UTF-8 text.
+ID-only requests skip this rendering and leave `event.text` absent.
 
 The same prepared handle can run tensor calls again once the stream scope
 ends. A call during an active stream fails immediately. Each request gets
 fresh history and a new selector. Pass a complete JSON object via Swift
 `samplingJSON` or Kotlin `samplingJson` to override the package policy for
 one run. The C API takes the interface name after the model argument to
-`nxrt_start_completion`. Read token events with `nxrt_text_next` operation 3
+`nxrt_start_completion`. Pass `render_text` after the sampling length
+(1 for replacement text, 0 for IDs only or a null interface).
+Read token events with `nxrt_text_next` operation 3
 and release each lease before waiting for more credit. Pass a null name
 for the snapshot completion contract.
 

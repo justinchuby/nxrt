@@ -148,9 +148,13 @@ program budget uses the finite tensor budget. The finite and streaming APIs
 share one selector loop.
 A `TokenEvent` carries the selected ID, the number of input rows consumed
 before that selection and a stop flag. A stop ID is visible and is never
-fed back. These events carry IDs only. Rendering text is a separate operation.
+fed back. Set `TokenStream.render_text` to decode the selected prefix on the
+owner. The optional replacement snapshot excludes the prompt and stop ID.
+It may revise previous characters. Each rendered event decodes the full
+generated prefix, so total decoding work can grow quadratically. Leave it
+off for ID consumers. Both modes share the same selection and feedback.
 
-The output queue charges `size_of::<TokenEvent>()` bytes per event until
+The output queue charges `size_of::<TokenEvent>()` plus the UTF-8 snapshot length until
 the reader drops its lease. A full queue stalls publication. Cancellation
 wakes the worker, discards private state and preserves any events already
 published. Read the terminal outcome before retrying on the same runner.
