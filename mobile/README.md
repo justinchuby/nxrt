@@ -51,8 +51,8 @@ val scores = Model.inspect(directory.absolutePath).use { model ->
 
 Use `prepareTensors(entry:)` in Swift or `prepareTensors(entry)` in Kotlin
 to select a named program. Omit the key for a compatible default or sole
-compatible choice. This interface requires `nxrt.tensor` version 1 and
-materialized results. Prepare once per inspection. Each run starts fresh.
+compatible choice. The default contract is `nxrt.tensor` version 1
+with materialized results. Prepare once per inspection. Each run starts fresh.
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 
@@ -68,6 +68,37 @@ against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
 `mms`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
 `-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
 on the Android emulator. The tests validate waveform samples without playback.
+
+## Classify one example
+
+[Handwriting](catalog/workflows/mnist/inference_metadata.json) and
+[photos](catalog/workflows/mobilenet/inference_metadata.json) both declare
+`pkg.nxrt.classification` version 1. Its `input` selects one required
+application tensor and `logits` selects a materialized float32 row of shape
+`[1, classes]`. Inspection reports the accepted input type and shape and the
+number of classes. Pass an already normalized example in the declared layout.
+
+```swift
+let classifier = try await model.prepareClassifier()
+let ranking = try await classifier.classify(input)
+let best = ranking.indices.first
+```
+
+```kotlin
+val classifier = model.prepareClassifier()
+val ranking = classifier.classify(input)
+val best = ranking.indices.first()
+```
+
+Rust ranks finite logits in descending order with the lower class index
+first on ties. Each probability is the softmax weight for the class at
+the same position. Keep labels in original class order and index them with
+the returned IDs. The dynamic equivalent uses
+`prepareTensors(contract: "pkg.nxrt.classification")` in Swift or
+`prepareTensors(contract = "pkg.nxrt.classification")` in Kotlin.
+Supply `input` and request either or both vectors, `indices` (int64) and
+`probabilities` (float32). To access raw logits, open a fresh inspection
+and select `nxrt.tensor`. Close the model when done.
 
 ## Stream paired speech
 

@@ -156,12 +156,16 @@ struct NxrtStatus *nxrt_workflow_model_descriptors(const struct NxrtModel *model
                                                    size_t *size);
 
 /*
- Prepare a finite tensor entry once. Null requests the compatible default.
+ Prepare a finite tensor contract once. A null entry selects the compatible default.
+ Use nxrt.tensor for raw tensors or pkg.nxrt.classification for ranked scores.
  On failure release the model and inspect again.
  # Safety
- Borrow an exclusive model and an optional UTF-8 entry key through return.
+ Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
  */
-struct NxrtStatus *nxrt_prepare_tensor_model(struct NxrtModel *model, const char *entry);
+struct NxrtStatus *nxrt_prepare_tensor_model(struct NxrtModel *model,
+                                             const char *entry,
+                                             const char *contract,
+                                             uint32_t version);
 
 /*
  Execute an independent finite tensor call. Release each result with nxrt_release_value.

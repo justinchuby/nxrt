@@ -27,7 +27,7 @@ import java.io.ByteArrayInputStream
 import java.io.ByteArrayOutputStream
 import java.io.File
 import java.util.Locale
-import kotlin.math.exp
+import ai.nxrt.Classification
 import kotlinx.coroutines.*
 
 internal const val edge = 224
@@ -119,27 +119,21 @@ internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.HostAdmiss
 }
 
 private suspend fun Context.classify(bitmap: Bitmap, model: File, host: ai.nxrt.HostAdmission): Prediction {
-    val inputs = mapOf("input" to normalized(bitmap, host))
-    val scores = Stage.open("mobilenet", model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use {
-        it.run(inputs, listOf("output")).getValue("output").toFloatArray()
+    val input = normalized(bitmap, host)
+    val result = Stage.withModel("mobilenet", model, maxLoadBytes = 16_000_000, admission = host) {
+        it.prepareClassifier().classify(input)
     }
     val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
-    return predictScores(scores, labels)
+    return predictScores(result, labels)
 }
 
-internal fun predictScores(scores: FloatArray, labels: List<String>): Prediction {
-    require(scores.size == 1000 && labels.size == scores.size && scores.all { it.isFinite() }) {
-        "Expected 1,000 finite MobileNetV2 scores and matching labels."
+internal fun predictScores(result: Classification, labels: List<String>): Prediction {
+    require(labels.size == result.indices.size) { "Expected one label per class. Check the installed model." }
+    fun name(i: Int) = labels[result.indices[i].toInt()].substringAfter(' ').substringBefore(',')
+    val summary = result.indices.indices.take(3).joinToString("\n") {
+        String.format(Locale.ROOT, "%s · %.1f%%", name(it), 100 * result.probabilities[it])
     }
-    val best = scores.max().toDouble()
-    val weights = scores.map { exp(it - best) }
-    val total = weights.sum()
-    val top = weights.indices.sortedByDescending { weights[it] }.take(3)
-    fun name(i: Int) = labels[i].substringAfter(' ').substringBefore(',')
-    val summary = top.joinToString("\n") {
-        String.format(Locale.ROOT, "%s · %.1f%%", name(it), 100 * weights[it] / total)
-    }
-    return Prediction(summary, name(top.first()))
+    return Prediction(summary, name(0))
 }
 
 @Composable

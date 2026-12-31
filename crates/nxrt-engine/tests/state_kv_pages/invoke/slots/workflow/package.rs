@@ -2218,3 +2218,69 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
     assert_eq!(reduced, [5.75, 8., 5.75, 8.]);
     Ok(())
 }
+
+#[test]
+fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, classification};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("model.onnx.textproto"),
+        r#"ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "scores"
+  node { input: "X" output: "Y" op_type: "Relu" }
+  input {
+    name: "X"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } } } }
+  }
+  output {
+    name: "Y"
+    type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_value: 4 } } } }
+  }
+}
+"#,
+    )?;
+    let mut doc = json!(
+    {"schema_version":"v2","pipeline":{"workflow":{
+      "publication_mode":"commit_only",
+      "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "outputs":{"scores":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},
+        "contract":{"dtype":"float32","shape":[1,4]}}},
+      "components":{"activation":{"implementation":{"kind":"onnx","artifact":"model.onnx.textproto"}}},
+      "steps":[{"kind":"invoke","component":"activation","inputs":{"X":"signal"},"outputs":{"Y":"result"}},
+               {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
+    }}}
+    );
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_classifier().is_err());
+    doc["extensions"][classification::ID] = json!({"version":"1","requirement":"ignorable","config":{"input":"pixels","logits":"wrong"}});
+    save(root, &doc)?;
+    assert!(
+        inspect()?
+            .prepare_classifier()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("wrong")
+    );
+    assert!(inspect()?.prepare_tensors(None).is_ok());
+    doc["extensions"][classification::ID]["config"]["logits"] = json!("scores");
+    save(root, &doc)?;
+    let mut classifier = inspect()?.prepare_classifier()?;
+    let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
+    assert!(classifier.run(&[("X", &input)], &["indices"]).is_err());
+    let result = classifier.classify(&input)?;
+    assert_eq!(result.indices, [3, 1, 0, 2]);
+    let mut dynamic = inspect()?
+        .resolve(None, Some((classification::ID, 1)))?
+        .prepare_classifier()?;
+    let values = dynamic.run(&[("input", &input)], &["probabilities", "indices"])?;
+    assert_eq!(values[0].try_as_slice_f32().unwrap(), result.probabilities);
+    assert_eq!(values[1].to_vec_i64(), result.indices);
+    Ok(())
+}

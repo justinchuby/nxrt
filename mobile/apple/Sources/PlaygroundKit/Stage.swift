@@ -49,10 +49,26 @@ public final class Stage: Sendable {
     }
   }
 
-  public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
-                          externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
-    let fm = FileManager.default
+  public static func withModel<T: Sendable>(
+    _ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
+    admission: HostAdmission? = nil, metadataRoot: URL? = nil,
+    _ body: @Sendable (Model) async throws -> T
+  ) async throws -> T {
+    let directory = try stage(name, graph, metadataRoot, nil)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
+    do {
+      let result = try await body(model)
+      await model.close()
+      return result
+    } catch {
+      await model.close()
+      throw error
+    }
+  }
+
+  private static func stage(_ name: String, _ graph: URL, _ metadataRoot: URL?,
+                            _ externalData: (URL, String)?) throws -> URL {
     guard let root = metadataRoot ?? Bundle.main.url(forResource: "workflows", withExtension: nil),
           !name.contains("/"), name != ".." else {
       throw CocoaError(.fileReadNoSuchFile)
@@ -60,7 +76,14 @@ public final class Stage: Sendable {
     let metadata = root.appendingPathComponent(name).appendingPathComponent("inference_metadata.json")
     var files = [(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")]
     if let externalData { files.append(externalData) }
-    let directory = try assemble(metadata, files: files)
+    return try assemble(metadata, files: files)
+  }
+
+  public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
+                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
+                          externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
+    let fm = FileManager.default
+    let directory = try stage(name, graph, metadataRoot, externalData)
     do {
       if execution != .tensors {
         let session = try await Workflow.load(directory, feedback: execution == .feedback, maxLoadBytes: maxLoadBytes,

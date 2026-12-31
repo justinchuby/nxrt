@@ -1,5 +1,6 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
+use super::classification::{self, ClassificationInterface, Classifier};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use anyhow::{Context, Result, bail, ensure};
@@ -13,6 +14,7 @@ use serde::Serialize;
 pub enum Interface {
     Application(ApplicationIo),
     Speech(SpeechInterface),
+    Classification(ClassificationInterface),
 }
 
 #[derive(Debug, Serialize)]
@@ -130,6 +132,34 @@ impl InspectedModel {
                 availability,
             });
         }
+        if metadata.extensions.contains_key(classification::ID) {
+            let root = &descriptors[0];
+            let result = match &root.availability {
+                Availability::NeedsPreparation {
+                    io: Interface::Application(io),
+                } if root.contract == "nxrt.tensor" => ClassificationInterface::read(metadata, io),
+                Availability::Unavailable { reason, .. } => {
+                    Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
+                }
+                _ => Err(anyhow::anyhow!(
+                    "classification v1 requires a root tensor workflow"
+                )),
+            };
+            descriptors.push(Descriptor {
+                entry: None,
+                contract: classification::ID,
+                version: 1,
+                availability: match result {
+                    Ok(io) => Availability::NeedsPreparation {
+                        io: Interface::Classification(io),
+                    },
+                    Err(error) => Availability::Unavailable {
+                        field: format!("extensions.{}", classification::ID),
+                        reason: format!("{error:#}"),
+                    },
+                },
+            });
+        }
         if metadata.extensions.contains_key(paired::ID) {
             let availability = match SpeechContract::read(metadata) {
                 Ok(contract) => {
@@ -245,6 +275,27 @@ impl Selection {
         contract.bind(self.model.package, options)
     }
 
+    pub fn prepare_tensors(self) -> Result<TensorModel> {
+        ensure!(
+            self.descriptor().contract == "nxrt.tensor",
+            "select the finite tensor interface"
+        );
+        Ok(TensorModel(self.prepare_application()?))
+    }
+
+    pub fn prepare_classifier(mut self) -> Result<Classifier> {
+        let Availability::NeedsPreparation {
+            io: Interface::Classification(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the classification interface before preparing a classifier")
+        };
+        Ok(Classifier {
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
     pub fn prepare_application(self) -> Result<ApplicationSession> {
         ensure!(
             matches!(
@@ -286,13 +337,16 @@ impl InspectedModel {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
     }
 
+    pub fn prepare_classifier(self) -> Result<Classifier> {
+        self.resolve(None, Some((classification::ID, 1)))?
+            .prepare_classifier()
+    }
+
     /// Resolve only the finite tensor contract. Transform-specific fields and
     /// streaming inputs require their own driver.
     pub fn prepare_tensors(self, entry: Option<&str>) -> Result<TensorModel> {
-        Ok(TensorModel(
-            self.resolve(entry, Some(("nxrt.tensor", 1)))?
-                .prepare_application()?,
-        ))
+        self.resolve(entry, Some(("nxrt.tensor", 1)))?
+            .prepare_tensors()
     }
 }
 

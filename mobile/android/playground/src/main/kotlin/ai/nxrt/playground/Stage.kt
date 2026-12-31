@@ -46,6 +46,16 @@ internal class Stage private constructor(
             }
         }
 
+        inline fun <T> withModel(name: String, graph: File, maxLoadBytes: Long? = null,
+                                 admission: HostAdmission? = null, body: (Model) -> T): T {
+            val folder = assemble("$name/inference_metadata.json", listOf(graph to "model.onnx"))
+            try {
+                return Model.inspect(folder.absolutePath, maxLoadBytes, admission).use(body)
+            } finally {
+                folder.deleteRecursively()
+            }
+        }
+
         fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
                  execution: Stage.Execution = Stage.Execution.TENSORS, externalData: Pair<File, String>? = null): Stage {
             val graph = File(path)
