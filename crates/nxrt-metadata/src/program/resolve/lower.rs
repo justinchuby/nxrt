@@ -236,11 +236,17 @@ impl Compiler<'_> {
     fn invoke(&mut self, s: &mut Scope, op: &Invoke) -> Outcome<Instruction> {
         let component = s.components[&op.component];
         let sig = self.signature(component)?.clone();
-        if op.inputs.keys().any(|k| !sig.inputs.contains_key(k))
-            || sig
-                .inputs
-                .keys()
-                .any(|k| !op.inputs.contains_key(k) && !sig.defaults.contains(k))
+        if let Some(port) = op.inputs.keys().find(|k| !sig.inputs.contains_key(*k)) {
+            return Err(invalid(format!(
+                "components.{}.inputs.{port}: bind only public input ports {:?}, remove this binding",
+                op.component,
+                sig.inputs.keys()
+            )));
+        }
+        if sig
+            .inputs
+            .keys()
+            .any(|k| !op.inputs.contains_key(k) && !sig.defaults.contains(k))
             || !sig.outputs.keys().eq(op.outputs.keys())
         {
             return Err(invalid(format!(
