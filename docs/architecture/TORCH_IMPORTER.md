@@ -164,16 +164,29 @@ are not finite and positive in the ONNX Float32 attribute.
 
 ### Rust Library
 
+A metadata-bearing import keeps the checked Mobius product. Pass
+`imported.product()` to a native program runtime or move it with
+`into_product()` for publication. Both reuse the original plan and weight
+owner. Use `graph()` and `weights()` for inspection. Consuming the product
+with `into_graph()` drops the program proof. Bind an edited graph again
+before exporting it with metadata.
+
+`metadata_json()` serializes the typed declaration on demand.
+`write_onnx(path)` returns the exact embedded JSON for that filename.
+Use the returned string for a sidecar when changing the destination.
+
+
 ```rust,ignore
 use nxrt_session::{DevicePreference, InferenceSession};
 use onnx_torch_importer::{ImportOptions, import_pt2};
 
 let imported = import_pt2("model.pt2", &ImportOptions::default())?;
-if let Some(meta_json) = &imported.metadata_json {
+if let Some(meta_json) = imported.metadata_json()? {
     println!("Synthesized stateful InferenceMetadata:\n{meta_json}");
 }
+let (graph, weights) = imported.into_graph();
 let mut session = InferenceSession::builder()
-    .model_graph(imported.graph, imported.weights)
+    .model_graph(graph, weights)
     .device(DevicePreference::Cpu)
     .build()?;
 

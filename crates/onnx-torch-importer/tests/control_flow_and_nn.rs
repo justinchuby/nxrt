@@ -268,7 +268,7 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
         vec![("y", 7, &[3])],
     );
     let cond_imp = import_pt2_bytes(&cond_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&cond_imp.graph, "If"));
+    assert!(has_op(cond_imp.graph(), "If"));
 
     {
         let mut sess = native_cpu_session(cond_imp);
@@ -341,7 +341,7 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
         vec![("final_acc", 5, &[])],
     );
     let wl_imp = import_pt2_bytes(&wl_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&wl_imp.graph, "Loop"));
+    assert!(has_op(wl_imp.graph(), "Loop"));
 
     {
         let mut sess = native_cpu_session(wl_imp);
@@ -409,8 +409,8 @@ fn hop_cond_while_scan_invoke_and_auto_functionalized_ir_and_execution() {
             vec![("c_final", 7, &[2]), ("ys", 7, &[3, 2])],
         );
         let scan_imp = import_pt2_bytes(&scan_pt2, &ImportOptions::default()).unwrap();
-        assert!(has_op(&scan_imp.graph, "Scan"));
-        assert!(!has_op(&scan_imp.graph, "Loop"));
+        assert!(has_op(scan_imp.graph(), "Scan"));
+        assert!(!has_op(scan_imp.graph(), "Loop"));
 
         {
             let mut sess = native_cpu_session(scan_imp);
@@ -590,12 +590,12 @@ fn sequences_container_ops_and_variadic_split_fast_path() {
         ],
     );
     let seq_imp = import_pt2_bytes(&seq_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&seq_imp.graph, "SplitToSequence"));
-    assert!(has_op(&seq_imp.graph, "SequenceInsert"));
-    assert!(has_op(&seq_imp.graph, "SequenceErase"));
-    assert!(has_op(&seq_imp.graph, "SequenceAt"));
-    assert!(has_op(&seq_imp.graph, "SequenceLength"));
-    assert!(has_op(&seq_imp.graph, "ConcatFromSequence"));
+    assert!(has_op(seq_imp.graph(), "SplitToSequence"));
+    assert!(has_op(seq_imp.graph(), "SequenceInsert"));
+    assert!(has_op(seq_imp.graph(), "SequenceErase"));
+    assert!(has_op(seq_imp.graph(), "SequenceAt"));
+    assert!(has_op(seq_imp.graph(), "SequenceLength"));
+    assert!(has_op(seq_imp.graph(), "ConcatFromSequence"));
 
     {
         let mut sess = native_cpu_session(seq_imp);
@@ -644,8 +644,8 @@ fn sequences_container_ops_and_variadic_split_fast_path() {
         ],
     );
     let fast_imp = import_pt2_bytes(&fast_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&fast_imp.graph, "Split"));
-    assert!(!has_op(&fast_imp.graph, "SplitToSequence"));
+    assert!(has_op(fast_imp.graph(), "Split"));
+    assert!(!has_op(fast_imp.graph(), "SplitToSequence"));
 
     {
         let mut sess = native_cpu_session(fast_imp);
@@ -788,12 +788,12 @@ fn quantization_per_tensor_per_channel_and_torchao_blockwise_opset29() {
     );
     let q_imp = import_pt2_bytes(&q_pt2, &ImportOptions::default()).unwrap();
     // Verify native opset 29 block_size=4 attribute was emitted on QuantizeLinear & DequantizeLinear!
-    let has_blockwise_q = q_imp.graph.nodes().iter().any(|(_, n)| {
+    let has_blockwise_q = q_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "QuantizeLinear"
             && n.attr("block_size").and_then(|a| a.as_int()) == Some(4)
             && n.attr("axis").and_then(|a| a.as_int()) == Some(1)
     });
-    let has_blockwise_dq = q_imp.graph.nodes().iter().any(|(_, n)| {
+    let has_blockwise_dq = q_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "DequantizeLinear"
             && n.attr("block_size").and_then(|a| a.as_int()) == Some(4)
             && n.attr("axis").and_then(|a| a.as_int()) == Some(1)
@@ -986,19 +986,19 @@ fn vision_opset29_ops_ir_and_execution() {
         ],
     );
     let vis_imp = import_pt2_bytes(&vis_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&vis_imp.graph, "DepthToSpace"));
-    assert!(has_op(&vis_imp.graph, "SpaceToDepth"));
-    assert!(has_op(&vis_imp.graph, "AffineGrid"));
-    assert!(has_op(&vis_imp.graph, "GridSample"));
-    assert!(has_op(&vis_imp.graph, "Col2Im"));
-    assert!(has_op(&vis_imp.graph, "Resize"));
-    assert!(has_op(&vis_imp.graph, "RoiAlign"));
-    assert!(has_op(&vis_imp.graph, "NonMaxSuppression"));
+    assert!(has_op(vis_imp.graph(), "DepthToSpace"));
+    assert!(has_op(vis_imp.graph(), "SpaceToDepth"));
+    assert!(has_op(vis_imp.graph(), "AffineGrid"));
+    assert!(has_op(vis_imp.graph(), "GridSample"));
+    assert!(has_op(vis_imp.graph(), "Col2Im"));
+    assert!(has_op(vis_imp.graph(), "Resize"));
+    assert!(has_op(vis_imp.graph(), "RoiAlign"));
+    assert!(has_op(vis_imp.graph(), "NonMaxSuppression"));
     // Verify SpaceToDepth uses opset 28+ mode="CRD" and Resize uses cubic_coeff_a=-0.75 & axes=[2,3]!
-    assert!(vis_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(vis_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "SpaceToDepth" && n.attr("mode").and_then(|a| a.as_str()) == Some("CRD")
     }));
-    assert!(vis_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(vis_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "Resize"
             && n.attr("mode").and_then(|a| a.as_str()) == Some("cubic")
             && n.attr("cubic_coeff_a").and_then(|a| a.as_float()) == Some(-0.75)
@@ -1036,14 +1036,14 @@ fn vision_opset29_ops_ir_and_execution() {
         vec![("aa_bi", 7, &[1, 1, 2, 2]), ("aa_bic", 7, &[1, 1, 2, 2])],
     );
     let aa_imp = import_pt2_bytes(&aa_pt2, &ImportOptions::default()).unwrap();
-    assert!(aa_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(aa_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "Resize"
             && n.attr("mode").and_then(|a| a.as_str()) == Some("linear")
             && n.attr("antialias").and_then(|a| a.as_int()) == Some(1)
             && n.attr("exclude_outside").and_then(|a| a.as_int()) == Some(1)
             && n.attr("axes").and_then(|a| a.as_ints()) == Some(&[2, 3])
     }));
-    assert!(aa_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(aa_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "Resize"
             && n.attr("mode").and_then(|a| a.as_str()) == Some("cubic")
             && n.attr("antialias").and_then(|a| a.as_int()) == Some(1)
@@ -1156,7 +1156,7 @@ fn vision_deform_conv2d_ir_and_execution() {
         vec![("y", 7, &[1, 1, 2, 2])],
     );
     let dc_imp = import_pt2_bytes(&dc_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&dc_imp.graph, "DeformConv"));
+    assert!(has_op(dc_imp.graph(), "DeformConv"));
 
     {
         let mut sess = native_cpu_session(dc_imp);
@@ -1225,7 +1225,7 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
         vec![("y", 7, &[1, 2, 4]), ("hn", 7, &[2, 1, 2])],
     );
     let rnn_imp = import_pt2_bytes(&rnn_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&rnn_imp.graph, "RNN"));
+    assert!(has_op(rnn_imp.graph(), "RNN"));
 
     {
         let mut sess = native_cpu_session(rnn_imp);
@@ -1306,7 +1306,7 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
     );
     let lstm_imp = import_pt2_bytes(&lstm_pt2, &ImportOptions::default()).unwrap();
     let lstm_nodes: Vec<_> = lstm_imp
-        .graph
+        .graph()
         .nodes()
         .iter()
         .filter(|(_, n)| n.op_type == "LSTM")
@@ -1400,7 +1400,7 @@ fn recurrent_rnn_gru_and_lstm_lowering_and_execution() {
         vec![("y", 7, &[2, 1, 4]), ("hn", 7, &[2, 1, 2])],
     );
     let gru_imp = import_pt2_bytes(&gru_pt2, &ImportOptions::default()).unwrap();
-    assert!(gru_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(gru_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "GRU"
             && n.attr("linear_before_reset").and_then(|a| a.as_int()) == Some(1)
             && n.attr("direction").and_then(|a| a.as_str()) == Some("bidirectional")
@@ -1715,18 +1715,21 @@ fn residual_opset29_native_ops_ir_and_execution() {
         ],
     );
     let res_imp = import_pt2_bytes(&res_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&res_imp.graph, "BitCast"));
-    assert!(has_op(&res_imp.graph, "LogCumSumExp"));
-    assert!(!has_op(&res_imp.graph, "CDist"));
+    assert!(has_op(res_imp.graph(), "BitCast"));
+    assert!(has_op(res_imp.graph(), "LogCumSumExp"));
+    assert!(!has_op(res_imp.graph(), "CDist"));
     assert!(
-        !res_imp.graph.opset_imports().contains_key("com.microsoft"),
+        !res_imp
+            .graph()
+            .opset_imports()
+            .contains_key("com.microsoft"),
         "residual ops must not import com.microsoft"
     );
-    assert!(has_op(&res_imp.graph, "Unique"));
-    assert!(has_op(&res_imp.graph, "CenterCropPad"));
+    assert!(has_op(res_imp.graph(), "Unique"));
+    assert!(has_op(res_imp.graph(), "CenterCropPad"));
     assert_eq!(
         res_imp
-            .graph
+            .graph()
             .value(res_imp.signature.user_outputs[0].value_id)
             .dtype(),
         DataType::Int32
@@ -2099,7 +2102,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         vec![("q", 2, &[2, 8])],
     );
     let blk_imp = import_pt2_bytes(&blk_pt2, &ImportOptions::default()).unwrap();
-    assert_eq!(non_const_ops(&blk_imp.graph), vec!["QuantizeLinear"]);
+    assert_eq!(non_const_ops(blk_imp.graph()), vec!["QuantizeLinear"]);
 
     // 2. Static tensor_split.sections -> single Split node (zero Shape/Range/Div/Mod!)
     let split_pt2 = build_stateless_pt2(
@@ -2118,7 +2121,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         vec![("a", 7, &[2]), ("b", 7, &[2]), ("c", 7, &[1])],
     );
     let split_imp = import_pt2_bytes(&split_pt2, &ImportOptions::default()).unwrap();
-    assert_eq!(non_const_ops(&split_imp.graph), vec!["Split"]);
+    assert_eq!(non_const_ops(split_imp.graph()), vec!["Split"]);
 
     // 3. Static 2-D diag -> Reshape + Gather (2 ops total, zero Shape/Range/Mul/Add!)
     let diag_pt2 = build_stateless_pt2(
@@ -2136,7 +2139,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         vec![("d", 7, &[3])],
     );
     let diag_imp = import_pt2_bytes(&diag_pt2, &ImportOptions::default()).unwrap();
-    assert_eq!(non_const_ops(&diag_imp.graph), vec!["Reshape", "Gather"]);
+    assert_eq!(non_const_ops(diag_imp.graph()), vec!["Reshape", "Gather"]);
 
     // 4. Static unpadded im2col -> Gather + Gather + Transpose + Reshape (4 ops total, zero Shape/Range!)
     let im2col_pt2 = build_stateless_pt2(
@@ -2158,7 +2161,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
     );
     let im2col_imp = import_pt2_bytes(&im2col_pt2, &ImportOptions::default()).unwrap();
     assert_eq!(
-        non_const_ops(&im2col_imp.graph),
+        non_const_ops(im2col_imp.graph()),
         vec!["Gather", "Gather", "Transpose", "Reshape"]
     );
 
@@ -2178,7 +2181,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         vec![("y", 7, &[1, 4, 2, 2])],
     );
     let pu_imp = import_pt2_bytes(&pu_pt2, &ImportOptions::default()).unwrap();
-    assert_eq!(non_const_ops(&pu_imp.graph), vec!["SpaceToDepth"]);
+    assert_eq!(non_const_ops(pu_imp.graph()), vec!["SpaceToDepth"]);
 
     for (target, factor, op, input, output) in [
         (
@@ -2212,7 +2215,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         );
         let imported = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
         assert_eq!(
-            non_const_ops(&imported.graph),
+            non_const_ops(imported.graph()),
             vec!["Unsqueeze", op, "Squeeze"]
         );
     }
@@ -2233,7 +2236,7 @@ fn static_fast_paths_emit_minimal_opset29_graphs() {
         vec![("y", 7, &[4])],
     );
     let lcse_imp = import_pt2_bytes(&lcse_pt2, &ImportOptions::default()).unwrap();
-    assert_eq!(non_const_ops(&lcse_imp.graph), vec!["LogCumSumExp"]);
+    assert_eq!(non_const_ops(lcse_imp.graph()), vec!["LogCumSumExp"]);
 }
 
 #[test]
@@ -2829,7 +2832,7 @@ fn quantized_vision_and_residual_edge_cases() {
         vec![("q_sc", 29, &[3, 4]), ("q_rw", 29, &[3, 4])],
     );
     let fp8_imp = import_pt2_bytes(&fp8_pt2, &ImportOptions::default()).unwrap();
-    assert!(fp8_imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(fp8_imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "QuantizeLinear"
             && n.attr("axis").and_then(|a| a.as_int()) == Some(0)
             && n.attr("output_dtype").and_then(|a| a.as_int())
@@ -2853,8 +2856,8 @@ fn quantized_vision_and_residual_edge_cases() {
         vec![("idx", 5, &[4])],
     );
     let i32_topk_imp = import_pt2_bytes(&i32_topk_pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&i32_topk_imp.graph, "TopK"));
-    assert!(!has_op(&i32_topk_imp.graph, "Cast"));
+    assert!(has_op(i32_topk_imp.graph(), "TopK"));
+    assert!(!has_op(i32_topk_imp.graph(), "Cast"));
 }
 
 #[test]
@@ -3088,11 +3091,11 @@ fn exact_int64_topk_distinguishes_above_2_pow_53() {
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     // Verify TopK runs directly on Int64 with zero Cast-to-Float64!
-    assert!(imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "TopK"
-            && n.inputs()[0].is_some_and(|v| imp.graph.value(v).dtype() == DataType::Int64)
+            && n.inputs()[0].is_some_and(|v| imp.graph().value(v).dtype() == DataType::Int64)
     }));
-    assert!(!imp.graph.nodes().iter().any(|(_, n)| {
+    assert!(!imp.graph().nodes().iter().any(|(_, n)| {
         n.op_type == "Cast"
             && n.attr("to").and_then(|a| a.as_int()) == Some(i64::from(DataType::Float64.to_onnx()))
     }));
@@ -3145,16 +3148,16 @@ fn torchao_int4_packed_emits_portable_dequantize_linear_without_com_microsoft() 
         vec![("out", 7, &[1, 2])],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&imp.graph, "DequantizeLinear"));
-    assert!(has_op(&imp.graph, "Unpack"));
-    assert!(!has_op(&imp.graph, "BitShift"));
-    assert!(!has_op(&imp.graph, "BitwiseAnd"));
-    assert!(has_op(&imp.graph, "Gemm"));
-    assert!(!has_op(&imp.graph, "MatMul"));
+    assert!(has_op(imp.graph(), "DequantizeLinear"));
+    assert!(has_op(imp.graph(), "Unpack"));
+    assert!(!has_op(imp.graph(), "BitShift"));
+    assert!(!has_op(imp.graph(), "BitwiseAnd"));
+    assert!(has_op(imp.graph(), "Gemm"));
+    assert!(!has_op(imp.graph(), "MatMul"));
     assert!(
-        !imp.graph.opset_imports().contains_key("com.microsoft")
+        !imp.graph().opset_imports().contains_key("com.microsoft")
             && !imp
-                .graph
+                .graph()
                 .nodes()
                 .iter()
                 .any(|(_, n)| n.domain() == "com.microsoft"),
@@ -3374,7 +3377,7 @@ fn cdist_fp16_nan_gram_and_antialiased_resize_scale_floor() {
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
     // Large M=26 > 25 Euclidean cdist must use Gram MatMul instead of [M, N, D] broadcast diff.
-    assert!(has_op(&imp.graph, "MatMul"));
+    assert!(has_op(imp.graph(), "MatMul"));
 
     {
         let mut sess = native_cpu_session(imp);
@@ -3487,12 +3490,12 @@ fn int4_single_group_packed_zp_and_partial_k_slice_execute() {
         vec![("out_single_zp", 7, &[1, 2]), ("out_partial_k", 7, &[1, 1])],
     );
     let imp = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    assert!(has_op(&imp.graph, "DequantizeLinear"));
-    assert!(has_op(&imp.graph, "Slice"));
-    assert!(has_op(&imp.graph, "Unpack"));
-    assert!(!has_op(&imp.graph, "BitShift"));
-    assert!(!has_op(&imp.graph, "BitwiseAnd"));
-    assert!(has_op(&imp.graph, "Gemm"));
+    assert!(has_op(imp.graph(), "DequantizeLinear"));
+    assert!(has_op(imp.graph(), "Slice"));
+    assert!(has_op(imp.graph(), "Unpack"));
+    assert!(!has_op(imp.graph(), "BitShift"));
+    assert!(!has_op(imp.graph(), "BitwiseAnd"));
+    assert!(has_op(imp.graph(), "Gemm"));
 
     // Overflowing qGroupSize must return a clean import error, never panic.
     let bad_group_pt2 = build_stateless_pt2(
@@ -3609,8 +3612,8 @@ fn bilinear_preserves_weight_layout_and_leading_axes() {
         vec![("y", 7, &[1, 2, 2])],
     );
     let imported = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert!(has_op(&imported.graph, "Gemm"));
-    assert!(!has_op(&imported.graph, "Transpose"));
+    assert!(has_op(imported.graph(), "Gemm"));
+    assert!(!has_op(imported.graph(), "Transpose"));
     let mut session = native_cpu_session(imported);
     let a = t_f32(&[1, 2, 2], &[1., 2., 3., -1.]);
     let b = t_f32(&[1, 2, 3], &[1., 0., 1., 0., 1., 0.]);

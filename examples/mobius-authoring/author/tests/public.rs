@@ -348,12 +348,12 @@ fn custom_pt2_lowering_writes_standard_onnx() {
         .unwrap();
     assert!(
         imported
-            .graph
+            .graph()
             .nodes()
             .values()
             .all(|node| node.is_default_domain())
     );
-    assert!(imported.inference_metadata.is_none());
+    assert!(imported.inference_metadata().is_none());
     imported.write_onnx(artifact("gate.onnx")).unwrap();
 }
 

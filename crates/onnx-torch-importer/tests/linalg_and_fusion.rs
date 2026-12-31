@@ -401,10 +401,13 @@ fn pkg_torch_aten_direct_linalg_ops_lower_and_execute() {
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     // Verify pkg.torch.aten opset 1 is imported and ZERO com.microsoft ops exist!
-    assert_eq!(prog.graph.opset_imports().get(TORCH_ATEN_DOMAIN), Some(&1));
+    assert_eq!(
+        prog.graph().opset_imports().get(TORCH_ATEN_DOMAIN),
+        Some(&1)
+    );
     assert!(
         !prog
-            .graph
+            .graph()
             .nodes()
             .iter()
             .any(|(_, n)| n.domain() == "com.microsoft"),
@@ -421,7 +424,7 @@ fn pkg_torch_aten_direct_linalg_ops_lower_and_execute() {
         "linalg_eigh",
     ] {
         assert!(
-            has_op(&prog.graph, TORCH_ATEN_DOMAIN, op),
+            has_op(prog.graph(), TORCH_ATEN_DOMAIN, op),
             "expected pkg.torch.aten::{op}"
         );
     }
@@ -814,14 +817,14 @@ fn portable_model_local_functions_roundtrip_direct_claim_and_inlined_parity() {
         "linalg_lu_solve",
     ] {
         assert!(
-            prog.graph
+            prog.graph()
                 .model_functions
                 .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, op, "")),
             "missing model-local FunctionProto for {op}"
         );
     }
 
-    let onnx_model = prog.to_onnx_model();
+    let onnx_model = prog.to_onnx_model().unwrap();
     let proto = encode_model_proto(&onnx_model).unwrap();
     assert_eq!(proto.functions.len(), 5);
     let onnx_bytes = encode_model(&onnx_model).unwrap();
@@ -1104,15 +1107,15 @@ fn standard_op_fusion_fuses_rope_rmsnorm_swiglu_and_linear_attention_at_import()
 
     let fused_prog = import_pt2_bytes(&tf_bytes, &ImportOptions::default()).unwrap();
     assert!(
-        has_op(&fused_prog.graph, "", "RMSNormalization"),
+        has_op(fused_prog.graph(), "", "RMSNormalization"),
         "expected fused RMSNormalization"
     );
     assert!(
-        has_op(&fused_prog.graph, "", "Swish"),
+        has_op(fused_prog.graph(), "", "Swish"),
         "expected fused Swish"
     );
     assert!(
-        has_op(&fused_prog.graph, "", "RotaryEmbedding"),
+        has_op(fused_prog.graph(), "", "RotaryEmbedding"),
         "expected fused RotaryEmbedding"
     );
 
@@ -1196,7 +1199,7 @@ fn standard_op_fusion_fuses_rope_rmsnorm_swiglu_and_linear_attention_at_import()
     );
     let la_fused = import_pt2_bytes(&la_bytes, &ImportOptions::default()).unwrap();
     assert!(
-        has_op(&la_fused.graph, "", "LinearAttention"),
+        has_op(la_fused.graph(), "", "LinearAttention"),
         "expected fused opset-29 LinearAttention"
     );
 
@@ -1421,7 +1424,7 @@ fn linalg_check_errors_and_full_arity_optional_outputs() {
         ],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    let proto = encode_model_proto(&prog.to_onnx_model()).unwrap();
+    let proto = encode_model_proto(&prog.to_onnx_model().unwrap()).unwrap();
     let gp = proto.graph.as_ref().unwrap();
     // Verify full arity with explicit "" absent optional output slots!
     let chol_node = gp
@@ -1440,7 +1443,7 @@ fn linalg_check_errors_and_full_arity_optional_outputs() {
     assert_eq!(lu_node.output[2], "");
 
     {
-        let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
+        let onnx_bytes = encode_model(&prog.to_onnx_model().unwrap()).unwrap();
         let mut sess = InferenceSession::builder()
             .model_bytes(onnx_bytes)
             .device(DevicePreference::Cpu)
@@ -1485,7 +1488,7 @@ fn linalg_solve_broadcast_matrix_rhs_and_left_false_vector_rejection() {
         vec![("x", 7, &[2, 3, 2])],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(prog.graph.outputs().len(), 1);
+    assert_eq!(prog.graph().outputs().len(), 1);
 
     {
         let a = Tensor::from_f32(
@@ -1617,7 +1620,7 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
         ],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
+    let onnx_bytes = encode_model(&prog.to_onnx_model().unwrap()).unwrap();
     let (inlined_ir, inlined_weights) = load_model_bytes_with_weights(
         &onnx_bytes,
         std::path::Path::new("."),
@@ -1770,7 +1773,7 @@ fn portable_functions_float64_ignored_triangles_and_empty_matrices() {
         ],
     );
     let empty_prog = import_pt2_bytes(&empty_bytes, &ImportOptions::default()).unwrap();
-    let empty_onnx = encode_model(&empty_prog.to_onnx_model()).unwrap();
+    let empty_onnx = encode_model(&empty_prog.to_onnx_model().unwrap()).unwrap();
     let (empty_ir, empty_w) = load_model_bytes_with_weights(
         &empty_onnx,
         std::path::Path::new("."),
@@ -2148,14 +2151,14 @@ fn linalg_inside_cond_hoists_model_functions() {
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(
-        prog.graph
+        prog.graph()
             .model_functions
             .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, "linalg_inv", "")),
         "linalg_inv FunctionProto must be hoisted from cond branch into root graph.model_functions"
     );
 
     {
-        let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
+        let onnx_bytes = encode_model(&prog.to_onnx_model().unwrap()).unwrap();
         let (inlined_ir, inlined_w) = load_model_bytes_with_weights(
             &onnx_bytes,
             std::path::Path::new("."),
@@ -2209,9 +2212,9 @@ fn complex_literal_fx_precision_and_complex_alpha() {
         vec![("c_full", 11, &[2]), ("z_add", 10, &[1])],
     );
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
-    let out0 = prog.graph.outputs()[0];
+    let out0 = prog.graph().outputs()[0];
     assert_eq!(
-        prog.graph.value(out0).dtype(),
+        prog.graph().value(out0).dtype(),
         nxrt_ir::DataType::Float64,
         "ComplexDouble aten.full literal must emit Float64 component storage"
     );
@@ -2261,7 +2264,7 @@ fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
     )
     .unwrap();
     assert!(
-        has_op(&chol_prog.graph, TORCH_ATEN_DOMAIN, "linalg_cholesky_ex"),
+        has_op(chol_prog.graph(), TORCH_ATEN_DOMAIN, "linalg_cholesky_ex"),
         "DCE must keep checked linalg_cholesky_ex alive when only `info` is consumed"
     );
 
@@ -2290,9 +2293,9 @@ fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
         vec![("f", 7, &[2]), ("y", 7, &[2])],
     );
     let real_full_prog = import_pt2_bytes(&real_full, &ImportOptions::default()).unwrap();
-    let y_out = real_full_prog.graph.outputs()[0];
+    let y_out = real_full_prog.graph().outputs()[0];
     assert_eq!(
-        real_full_prog.graph.value(y_out).dtype(),
+        real_full_prog.graph().value(y_out).dtype(),
         nxrt_ir::DataType::Float32
     );
 
@@ -2323,11 +2326,11 @@ fn linalg_info_only_dce_real_full_and_cond_nuc_zero() {
         vec![("c_zero", 7, &[]), ("c_sing", 7, &[])],
     );
     let cond_nuc_prog = import_pt2_bytes(&cond_nuc_bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(cond_nuc_prog.graph.outputs().len(), 2);
+    assert_eq!(cond_nuc_prog.graph().outputs().len(), 2);
 
     {
         // 1. info-only cholesky_ex(check_errors=True): fails on diag(1, 0), returns 0 on SPD.
-        let chol_onnx = encode_model(&chol_prog.to_onnx_model()).unwrap();
+        let chol_onnx = encode_model(&chol_prog.to_onnx_model().unwrap()).unwrap();
         let mut chol_sess = InferenceSession::builder()
             .model_bytes(chol_onnx)
             .device(DevicePreference::Cpu)
@@ -2447,7 +2450,7 @@ fn linalg_zero_int_attributes_serialize_explicit_wire_presence() {
         ],
     );
     let prog = import_pt2_bytes(&pt2, &ImportOptions::default()).unwrap();
-    let onnx_model = prog.to_onnx_model();
+    let onnx_model = prog.to_onnx_model().unwrap();
     let proto = encode_model_proto(&onnx_model).unwrap();
     let wire = encode_model(&onnx_model).unwrap();
 
@@ -2924,16 +2927,16 @@ fn complex64_linalg_direct_and_derived_ops_execute_with_pytorch_parity() {
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     // All pkg.torch.aten nodes must stamp `complex = 1`, zero real-only FunctionProtos attached,
     // and zero `com.microsoft` ops emitted.
-    assert!(prog.graph.model_functions.is_empty());
+    assert!(prog.graph().model_functions.is_empty());
     assert!(
         !prog
-            .graph
+            .graph()
             .nodes()
             .iter()
             .any(|(_, n)| n.domain() == "com.microsoft")
     );
     assert!(
-        prog.graph
+        prog.graph()
             .nodes()
             .iter()
             .filter(|(_, n)| n.domain() == TORCH_ATEN_DOMAIN)
@@ -3225,13 +3228,13 @@ fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrip
     let prog = import_pt2_bytes(&bytes, &ImportOptions::default()).unwrap();
     assert!(
         !prog
-            .graph
+            .graph()
             .model_functions
             .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, "linalg_inv", "")),
         "real-only linalg_inv FunctionProto must be pruned when complex=1 call exists"
     );
     assert!(
-        prog.graph
+        prog.graph()
             .model_functions
             .contains_key(&ModelFunctionKey::new(
                 TORCH_ATEN_DOMAIN,
@@ -3241,7 +3244,7 @@ fn mixed_real_and_complex_linalg_prunes_conflicting_function_proto_and_roundtrip
         "real-only linalg_cholesky_ex FunctionProto must remain attached"
     );
 
-    let onnx_bytes = encode_model(&prog.to_onnx_model()).unwrap();
+    let onnx_bytes = encode_model(&prog.to_onnx_model().unwrap()).unwrap();
     {
         let mut sess = InferenceSession::builder()
             .model_bytes(onnx_bytes)
@@ -3309,7 +3312,7 @@ fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
     let dce_prog = import_pt2_bytes(&dce_bytes, &ImportOptions::default()).unwrap();
     assert!(
         dce_prog
-            .graph
+            .graph()
             .model_functions
             .contains_key(&ModelFunctionKey::new(TORCH_ATEN_DOMAIN, "linalg_inv", "")),
         "post-DCE reconciliation must retain real linalg_inv FunctionProto when dead complex call is removed"
@@ -3502,7 +3505,7 @@ fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
         ],
     );
     let c64_prog = import_pt2_bytes(&c64_bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(c64_prog.graph.outputs().len(), 16);
+    assert_eq!(c64_prog.graph().outputs().len(), 16);
 
     // Item 2: complex128 diag(2e-60, 1e-61) spectral norm, cond, matrix_rank(rtol=0.25)
     let c128_nodes = json!([
@@ -3542,7 +3545,7 @@ fn complex_linalg_precision_empty_scaled_fro_slogdet_and_dce_reconciliation() {
         ],
     );
     let c128_prog = import_pt2_bytes(&c128_bytes, &ImportOptions::default()).unwrap();
-    assert_eq!(c128_prog.graph.outputs().len(), 3);
+    assert_eq!(c128_prog.graph().outputs().len(), 3);
 
     {
         let read_i64 = |t: &Tensor| -> Vec<i64> {
