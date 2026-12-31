@@ -329,7 +329,7 @@ print(model.describe()["exactly_one"])
 result = model.run(inputs)  # one dictionary of logical names and values
 ```
 
-For a v3 package with one graph, use `nxrt.load(path, program="predict")`
+For a v3 package, use `nxrt.load(path, program="predict")`
 to open a named finite program or `nxrt.load(path, projection="classify")`
 to use its declared aliases. These selectors have separate namespaces.
 Omit both for the package default. A direct projection requires no task

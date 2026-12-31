@@ -236,8 +236,30 @@ impl Inspection {
         admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
         environment: &dyn Environment,
     ) -> Result<Product> {
-        self.0
-            .load(primary, assets, asset_bytes, admission, environment)
+        // A flat program set has no distinguished graph. The assembly's
+        // storage anchor only affects a future manifest, never entry selection.
+        // Preserve any explicit manifest selection and verify every sibling.
+        let anchor = if primary.is_none() && self.0.selected.is_none() {
+            self.declaration()
+                .document()
+                .components
+                .iter()
+                .filter_map(|(key, c)| match c {
+                    Component::Graph { graph, .. } => Some((graph, key)),
+                    _ => None,
+                })
+                .min()
+                .map(|(_, key)| key.clone())
+        } else {
+            None
+        };
+        self.0.load(
+            primary.or(anchor.as_deref()),
+            assets,
+            asset_bytes,
+            admission,
+            environment,
+        )
     }
 }
 
