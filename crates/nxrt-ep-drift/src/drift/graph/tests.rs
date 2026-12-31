@@ -337,8 +337,7 @@ fn inference_admission_rejects_legacy_masks_nonspatial_stats_and_training() {
     assert!(!admits_float_operator(&g, &norm, 15));
 }
 
-#[test]
-fn folded_gate_requires_private_views() {
+pub(super) fn grouped_gate_graph(flatten: bool) -> (Graph, ValueId) {
     use nxrt_ir::{Attribute, TensorData, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
@@ -369,25 +368,85 @@ fn folded_gate_requires_private_views() {
         .attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
     graph.insert_node(transpose);
+    let intermediate = if flatten {
+        let flat = graph.create_value(DataType::Float32, static_shape([1, 1, 48]));
+        let dims = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.set_initializer(
+            dims,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![3],
+                    [1_i64, 1, -1]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(tr), Some(dims)],
+            vec![flat],
+        ));
+        flat
+    } else {
+        tr
+    };
     graph.insert_node(Node::new(
-        NodeId(1),
+        NodeId(0),
         "Reshape",
-        vec![Some(tr), Some(shape)],
+        vec![Some(intermediate), Some(shape)],
         vec![view],
     ));
-    graph.insert_node(Node::new(NodeId(2), "Sigmoid", vec![Some(view)], vec![sig]));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(view)], vec![sig]));
     graph.insert_node(Node::new(
-        NodeId(3),
+        NodeId(0),
         "Mul",
         vec![Some(sig), Some(data)],
         vec![out],
     ));
-    let matches = |g: &Graph| {
-        permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(NodeId(3))).is_some()
-    };
-    assert!(matches(&graph));
-    graph.add_output(tr);
-    assert!(!matches(&graph));
+    (graph, tr)
+}
+
+#[test]
+fn folded_gate_requires_private_views() {
+    for flat in [false, true] {
+        let (mut graph, tr) = grouped_gate_graph(flat);
+        let root = graph.value(graph.outputs()[0]).producer().unwrap();
+        let matches = |g: &Graph| {
+            permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(root)).is_some()
+        };
+        assert!(matches(&graph));
+        let mut bad = graph.clone();
+        let reshape = bad
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Reshape")
+            .unwrap();
+        let shape = reshape.inputs()[1].unwrap();
+        let dims = if flat {
+            vec![1_i64, 2, 24]
+        } else {
+            vec![1_i64, 1, 8, 6]
+        };
+        bad.set_initializer(
+            shape,
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![dims.len()],
+                    dims.into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
+        );
+        assert!(!matches(&bad));
+        graph.add_output(tr);
+        assert!(!matches(&graph));
+    }
 }
 
 #[test]

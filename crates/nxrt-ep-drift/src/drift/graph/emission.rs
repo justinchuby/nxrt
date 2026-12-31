@@ -65,7 +65,7 @@ pub(super) fn lower(
     emitter.finish()
 }
 pub(super) mod private;
-use plan::{Operation, PermutedGate, Writeback};
+use plan::{Operation, Writeback};
 impl Emitter<'_, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
@@ -84,6 +84,7 @@ impl Emitter<'_, '_> {
                 })? {
                     fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
                     fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
+                    fixed::Kernel::Permuted(op) => self.permuted_gate(op, selected),
                     fixed::Kernel::Snake(op) => self.snake(op, selected),
                     fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
                 }

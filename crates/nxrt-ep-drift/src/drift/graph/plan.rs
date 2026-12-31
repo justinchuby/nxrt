@@ -19,7 +19,6 @@ pub(super) struct TokenMajorConv {
     pub(super) out: ValueId,
     pub(super) valid_present: Option<(ValueId, ValueId)>,
 }
-pub(super) type PermutedGate = (ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>);
 
 mod combine_projections;
 mod gates;
@@ -177,6 +176,33 @@ fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     (expected == shape(*out)?).then_some(())
 }
 
+// INT64 axes and reshape targets may be Constant nodes. The typed
+// consumer validates their payload. Omit a dispatch only for parameters
+// with no observable result and no other readers.
+fn fixed_parameter(g: &Graph, n: &Node) -> bool {
+    let [Some(id)] = n.outputs() else {
+        return false;
+    };
+    n.is_default_domain()
+        && n.op_type == "Constant"
+        && n.inputs().is_empty()
+        && n.overload.is_empty()
+        && !n.has_runtime_artifact()
+        && g.effective_opset(n).is_some_and(|v| v >= 13)
+        && n.attributes.len() == 1
+        && g.try_value(*id)
+            .is_some_and(|v| v.dtype() == DataType::Int64)
+        && !selection::observable(g, *id)
+        && !g.consumers(*id).is_empty()
+        && g.consumers(*id)
+            .iter()
+            .all(|&user| match fixed::select(g, g.node(user)) {
+                Some(fixed::Kernel::SumSquares(op)) => op.axes == *id,
+                Some(fixed::Kernel::Permuted(op)) => op.target == *id || op.flat == Some(*id),
+                _ => false,
+            })
+}
+
 /// Replay typed calls and simple uncontracted arithmetic. Other standard
 /// nodes still need layout planning and source discovery. Never bypass
 /// discovery for a plain standard graph.
@@ -189,8 +215,11 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         return Ok(None);
     }
     let mut pairs = Vec::new();
+    let mut parameters = HashSet::new();
     for n in graph.nodes().values() {
-        if n.is_default_domain() {
+        if fixed_parameter(graph, n) {
+            parameters.insert(n.id());
+        } else if n.is_default_domain() {
             if replay_standard(graph, n).is_none() {
                 return Ok(None);
             }
@@ -211,6 +240,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
     }
     let steps = order
         .into_iter()
+        .filter(|id| !parameters.contains(id))
         .map(|anchor| Step {
             anchor,
             op: if graph.node(anchor).is_default_domain() {
@@ -511,8 +541,10 @@ impl<'g> Discovery<'g> {
             Proof::SharedDown,
         );
         schedule.place(&mut self.projection.direct_filters, Proof::Filter);
-        schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
         let mut signatures = HashMap::new();
+        for (&id, &op) in &self.gate.permuted_gates {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (&id, &ports) in &self.projection.paired_matmuls {
             let x = self.layout.graph.node(id).inputs()[0].expect("validated projection input");
             schedule.fixed(

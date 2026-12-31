@@ -1072,7 +1072,7 @@ pub(super) fn permuted_sigmoid_gate(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
-) -> Option<(ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>)> {
+) -> Option<(fixed::PermutedGate, Vec<NodeId>)> {
     if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
         return None;
     }
@@ -1099,9 +1099,7 @@ pub(super) fn permuted_sigmoid_gate(
                 HeadView::Flat => capture_value(&matched, "flat")?,
                 HeadView::Grouped => view,
             };
-            let Some((source, geometry @ [groups, channels, width])) =
-                head_view(graph, input, layout)
-            else {
+            let Some((source, [groups, channels, width])) = head_view(graph, input, layout) else {
                 return Ok(true);
             };
             let Some(elements) = groups
@@ -1130,7 +1128,20 @@ pub(super) fn permuted_sigmoid_gate(
             if matches!(layout, HeadView::Flat) {
                 skipped.push(capture_node(&matched, "flat")?);
             }
-            found = Some((source, data, output, geometry, skipped));
+            let op = fixed::PermutedGate {
+                source,
+                data,
+                output,
+                target: r2_shape,
+                flat: match layout {
+                    HeadView::Flat => Some(capture_value(&matched, "r1_shape")?),
+                    HeadView::Grouped => None,
+                },
+            };
+            if op.geometry(graph).is_none() {
+                return Ok(true);
+            }
+            found = Some((op, skipped));
             Ok(false)
         });
         if found.is_some() {

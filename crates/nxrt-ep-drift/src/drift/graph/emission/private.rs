@@ -189,7 +189,6 @@ operators! {
     RoutedExpert((RouterProjection, Option<(Q8ScalarGate, usize)>)) => |ep, id, (router, down)| ep.routed_expert(id, router, down);
     SharedDown((Q8ScalarGate, usize)) => |ep, id, down| ep.emit_operator(id, None, Some(down));
     Filter(ValueId) => |ep, id, filter| ep.emit_operator(id, Some(filter), None);
-    PermutedGate(PermutedGate) => |ep, _id, value| ep.permuted_gate(value);
     PackedRhs((packed::Match, Option<ValueId>, Option<packed::MaskedScores>)) => |ep, id, value| ep.packed_rhs(id, value);
     BiasedProjection(half_projection::Biased) => |ep, _id, value| ep.biased_projection(value);
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);

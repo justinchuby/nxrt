@@ -7499,7 +7499,22 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
     let Some(device) = device else {
         return super::assert_single_shader(&graph);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = {
+        let mut api = device.api().clone();
+        api.ablation = nxrt_optimizer::ablation::Ablation::default().observed();
+        Device::open_device(api, 0)?
+    };
     let executable = crate::drift::graph::compile(&device, &graph)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let report = device.api().ablation.snapshot();
+        let gate = &report[&Rules::DriftPermutedGate];
+        // The gate is a candidate, but the RMS upgrade owns the only shader.
+        assert_eq!((gate.proposals, gate.changed), (1, 0));
+        assert_eq!(report[&Rules::DriftGatedRms].changed, 1);
+    }
     let x_vals: Vec<f32> = (0..total)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
         .collect();

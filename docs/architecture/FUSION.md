@@ -738,3 +738,24 @@ w, g, x for one row, x for eight rows. Pass the files via `--input` with
 6.86e-7 and 1.67e-6 for the rewrite and 1.20e-6 and 1.67e-6 for kernel
 selection (rounded up). Both passed the default tolerances. The random
 results do not establish bitwise agreement.
+
+### Drift permuted sigmoid gate
+
+`pkg.nxrt._private.drift::PermutedGate(source, data, target, flat?) -> output`
+swaps group and channel axes of [1,1,G,C,W], applies the optional flat
+reshape followed by the target reshape, and multiplies the sigmoid by
+data. W must be positive and divisible by four. G and C must each be at
+least two. The shape operands are immutable INT64 vectors. A Constant
+used exclusively as a validated parameter needs no GPU dispatch. Replay
+keeps observable constants out of that shortcut.
+
+The gate can be absorbed into a larger gated RMS operation. Count the
+proposal during selection and the change only at emission. Disabling
+the standalone gate selects transpose, view, sigmoid and multiply primitives.
+Check `folded_gate_requires_private_views` and
+`replay_checks_reduction_axis_and_arithmetic_ports` on the host. With the
+Metal backend and fusion-ablation feature, run
+`-- --ignored --test-threads=1 metal_reloaded_permuted_gate metal_v5_whole_graph_sliced_permuted_gated_rms`.
+The latter checks one proposed gate, zero emitted gate kernels and one
+gated RMS change. This checks ownership of a dispatch. The larger RMS
+operator still requires a separate migration.

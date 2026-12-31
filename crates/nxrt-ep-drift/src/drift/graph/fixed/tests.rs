@@ -312,3 +312,60 @@ fn metal_reloaded_projection_pair_keeps_both_outputs() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_permuted_gate_checks_both_views() -> anyhow::Result<()> {
+    for flat in [false, true] {
+        let (mut g, _) = super::super::tests::grouped_gate_graph(flat);
+        if flat {
+            let id = g
+                .nodes()
+                .values()
+                .find(|n| {
+                    n.op_type == "Reshape" && g.value(n.outputs()[0].unwrap()).shape().len() == 3
+                })
+                .unwrap()
+                .inputs()[1]
+                .unwrap();
+            g.remove_initializer(id);
+            let mut c = Node::new(NodeId(0), "Constant", vec![], vec![id]);
+            c.attributes.insert(
+                "value_ints".into(),
+                nxrt_ir::Attribute::Ints(vec![1, 1, -1]),
+            );
+            g.insert_node(c);
+        }
+        let graph = check_replay(
+            g,
+            crate::fusion::Rules::DriftPermutedGate,
+            "PermutedGate",
+            |exe| {
+                let mut v = vec![
+                    (0..48).map(|i| (i as f32 - 24.) / 7.).collect(),
+                    (0..48).map(|i| ((i * 7 % 17) as f32 - 8.) / 3.).collect(),
+                    vec![f32::NAN; 48],
+                ];
+                host_run(exe, &mut v, &[0, 1], &[2])?;
+                for i in 0..48 {
+                    let head = i / 8;
+                    let src = ((head % 2) * 3 + head / 2) * 8 + i % 8;
+                    let expected = v[1][i] / (1. + (-v[0][src]).exp());
+                    assert!((v[2][i] - expected).abs() < 2e-6);
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(
+            graph
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "PermutedGate")
+                .unwrap()
+                .input_values()
+                .count(),
+            3 + usize::from(flat)
+        );
+    }
+    Ok(())
+}

@@ -4,7 +4,10 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod permuted_gate;
+pub(super) use permuted_gate::PermutedGate;
 pub(super) enum Kernel {
+    Permuted(PermutedGate),
     Product(TransposedProduct),
     Pair(ProjectionPair),
     Snake(snake::Snake),
@@ -21,6 +24,8 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "ProjectionPair" => {
             select_typed_node(&[PairedProduct], graph, n, graph).map(|k| Kernel::Pair(k.op))
         }
+        "PermutedGate" => select_typed_node(&[permuted_gate::Permuted], graph, n, graph)
+            .map(|k| Kernel::Permuted(k.op)),
         "Snake" => {
             select_typed_node(&[snake::Broadcast], graph, n, graph).map(|k| Kernel::Snake(k.op))
         }
@@ -106,6 +111,16 @@ fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
     assert!(plan::lowered(&g, true)?.is_none());
     g.set_initializer(axes, axis(-1));
     assert!(plan::lowered(&g, true)?.is_some());
+    g.remove_initializer(axes);
+    let mut constant = Node::new(NodeId(0), "Constant", vec![], vec![axes]);
+    constant
+        .attributes
+        .insert("value_ints".into(), nxrt_ir::Attribute::Ints(vec![-1]));
+    g.insert_node(constant);
+    assert!(plan::lowered(&g, true)?.is_some());
+    let mut exposed = g.clone();
+    exposed.add_output(axes);
+    assert!(plan::lowered(&exposed, true)?.is_none());
     let bad = g
         .nodes()
         .keys()

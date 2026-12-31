@@ -1,7 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
-    pub(super) permuted_gates: HashMap<NodeId, PermutedGate>,
+    pub(super) permuted_gates: HashMap<NodeId, fixed::PermutedGate>,
     pub(super) rotary_layouts: HashMap<NodeId, crate::drift::rotary_layout::RotaryLayout>,
     pub(super) gated_norms: HashMap<NodeId, GatedRms>,
     pub(super) packed_swiglu_pairs: HashMap<NodeId, PackedSwiGluPair>,
@@ -28,19 +28,16 @@ impl Discovery<'_> {
             && self.layout.bounded_decode_keys > 1024
             && crate::drift::builder::supports_x(device_info, 32);
         for node in graph.nodes().values() {
-            if let Some(pattern) = permuted_sigmoid_gate(graph, &self.layout.matcher, node) {
-                if !admit!(
-                    DriftPermutedGate,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    pattern.4.iter().copied()
-                ) {
-                    continue;
-                }
-
-                self.gate.permuted_gates.insert(node.id(), pattern);
+            if let Some((op, consumed)) = permuted_sigmoid_gate(graph, &self.layout.matcher, node)
+                && self.layout.selection.commit(
+                    selection::Candidate::new(node.id(), consumed),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftPermutedGate, api),
+                )
+            {
+                // A later RMS upgrade may absorb this gate. Count only the
+                // final emitted kernel, never this provisional reservation.
+                self.gate.permuted_gates.insert(node.id(), op);
             }
         }
         if subgroup && crate::drift::builder::supports_x(device_info, 32) {
@@ -225,9 +222,11 @@ impl Discovery<'_> {
                         continue;
                     }
                     let mut slices = Vec::new();
-                    if let Some(&(source, _, _, [groups, channels, width], _)) =
-                        self.gate.permuted_gates.get(&node.id())
-                    {
+                    if let Some(op) = self.gate.permuted_gates.get(&node.id()) {
+                        let source = op.source;
+                        let Some([groups, channels, width]) = op.geometry(graph) else {
+                            continue;
+                        };
                         let Some(heads) = groups.checked_mul(channels) else {
                             continue;
                         };
