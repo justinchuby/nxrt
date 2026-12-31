@@ -7,6 +7,8 @@ import subprocess
 import tempfile
 from pathlib import Path
 
+from ablation_outputs import paired_timings
+
 import numpy as np
 from onnx import helper as h
 from onnx import numpy_helper, save
@@ -292,7 +294,7 @@ def rule_key(kind):
     return f"cpu/Cpu{kind}" + ("" if kind == "SiblingProjectionMerge" else "Fusion")
 
 
-def check(args, root, kind):
+def measure(args, inputs, kind, bench):
     key = rule_key(kind)
     ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
     plan = [op if "::" in op else f"{DOMAIN}::{op}" for op in ops]
@@ -303,7 +305,7 @@ def check(args, root, kind):
     # kernels. Keep the CLI absolute default for it and zero relative slack.
     atol = "1e-4" if kind == "SwiGlu" else "1e-5"
     cmd = [
-        args.bench,
+        bench,
         "ablate",
         "--ep",
         "cpu",
@@ -315,8 +317,10 @@ def check(args, root, kind):
         atol,
         "--rtol",
         "0",
-        *case(kind, root),
+        *inputs,
     ]
+    if args.baseline_bench:
+        cmd.append("--output-digest")
     if args.runs:
         cmd.extend(["--runs", str(args.runs), "--warmup", "15"])
     else:
@@ -344,35 +348,38 @@ def check(args, root, kind):
         raise SystemExit(
             f"{key} failed verification {counts} {active['plan']} {control['plan']} {control['status']}"
         )
-    print(
-        json.dumps(
-            dict(
-                rule=key,
-                plan=active["plan"],
-                control=control["plan"],
-                reloaded_outputs=replay["outputs"],
-                **{
-                    k: control[k]
-                    for k in (
-                        "max_abs",
-                        "default_startup",
-                        "disabled_startup",
-                        "default_ms",
-                        "disabled_ms",
-                    )
-                    if k in control
-                },
-            )
-        ),
-        flush=True,
-    )
+    evidence = (active["plan"], control["plan"], replay["outputs"],
+                active["stats"][key], control["stats"][key], control["max_abs"], active["profile"])
+    return control, evidence
+
+
+def check(args, root, kind):
+    order = "ABBA" if args.baseline_bench else "B"
+    inputs = case(kind, root)
+    trials = [measure(args, inputs, kind, args.baseline_bench if arm == "A" else args.bench)
+              for arm in order]
+    control, evidence = trials[0]
+    plan, disabled, outputs, _, _, error, profile = evidence
+    row = dict(rule=rule_key(kind), profile=profile, plan=plan, control=disabled,
+               reloaded_outputs=outputs, max_abs=error)
+    if args.baseline_bench:
+        if any(trace != evidence for _, trace in trials[1:]):
+            raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")
+        row.update(paired_timings((result for result, _ in trials), order, outputs))
+    elif args.runs:
+        for key in ("default_startup", "disabled_startup", "default_ms", "disabled_ms"):
+            row[key] = control[key]
+    print(json.dumps(row), flush=True)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--bench", required=True)
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--baseline-bench", help="compare baseline A to --bench B in ABBA order")
     options = parser.parse_args()
+    if options.baseline_bench and options.runs <= 0:
+        parser.error("paired timings require positive --runs")
     listing = subprocess.check_output(
         [options.bench, "ablate", "--ep", "cpu", "--list"], text=True
     )
@@ -389,7 +396,7 @@ if __name__ == "__main__":
         for rule in (*PACKED, *OTHER):
             try:
                 check(options, Path(directory), rule)
-            except SystemExit as exc:
-                failures.append(str(exc))
+            except (SystemExit, RuntimeError, KeyError, ValueError) as exc:
+                failures.append(f"{rule}: {exc}")
         if failures:
             raise SystemExit("\n".join(failures))

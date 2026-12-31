@@ -611,6 +611,37 @@ overlapped between arms. These controls verify placement and arithmetic
 on small images. They do not establish a speedup or measure a full
 image generation pipeline.
 
+### Comparing outputs across builds (#6928)
+
+Two builds can both report zero error against their own disabled paths
+while computing different answers. The [paired checks](../../scripts/ablation_outputs.py)
+compare enabled outputs to enabled outputs across all trials, and
+disabled outputs to disabled outputs. Each qualification digest includes
+the ONNX type, rank, dimensions and Host bytes in output order. Hashing
+runs after the timed samples. A different digest excludes that case from
+speed comparisons even if the within-build tolerance passes. Inspect such
+a change separately for numerical acceptability. The digests cover the
+qualifying calls only.
+
+Both executables must support `ablate --output-digest`. Use the same
+build settings and input files. Set A and B to the baseline and candidate
+release directories and configure the Metal library as above.
+
+```sh
+tq run python3 scripts/check_cpu_ablation.py --bench "$B/nxrt-bench" --baseline-bench "$A/nxrt-bench" --runs 51
+tq run python3 scripts/check_drift_ablation.py --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib" --baseline-bench "$A/nxrt-bench" --baseline-library "$A/libnxrt_ep_drift.dylib" --runs 51
+tq run python3 scripts/check_mlx_ablation.py --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_mlx.dylib" --baseline-library "$A/libnxrt_ep_mlx.dylib" --runs 51
+```
+
+A debug harness smoke check on the virtual Apple host at 142848249
+plus this change used one sample per trial. Same-build CPU controls
+covered 16 cases and 21 outputs. Drift `--terminal-math` covered two
+cases and 26 outputs using the same build on both sides. Two MLX
+plugin builds passed 15 numerical cases with a common bench. Three
+empty cases and one unsupported control produced no ratios. These
+checks qualify the harness only. Earlier timings lack this additional
+cross-build evidence.
+
 ### Implementing a contraction
 
 Use [typed views](../../crates/nxrt-ir/src/operator.rs) for fixed signatures

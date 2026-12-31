@@ -25,6 +25,9 @@ pub struct Args {
     /// Verify selection and output parity without timing.
     #[arg(long)]
     verify_only: bool,
+    /// Include exact qualification output fingerprints for paired timing comparisons.
+    #[arg(long, conflicts_with = "verify_only")]
+    output_digest: bool,
     /// After validation, reload the final ONNX graph with optional graph rewrites disabled.
     #[arg(long)]
     verify_reload: bool,
@@ -74,6 +77,48 @@ fn partitions(policy: &Ablation) -> Vec<Vec<String>> {
         })
         .collect()
 }
+// Frame each output by ONNX type, rank and dimensions. Retain output order
+// so a permutation or a view change cannot pass a cross-build comparison.
+fn output_digests(outputs: &[Tensor]) -> Result<Vec<String>> {
+    use sha2::{Digest, Sha256};
+    outputs
+        .iter()
+        .map(|output| {
+            let mut hash = Sha256::new();
+            hash.update(output.dtype.to_onnx().to_le_bytes());
+            hash.update((output.shape.len() as u64).to_le_bytes());
+            for &dim in &output.shape {
+                hash.update((dim as u64).to_le_bytes());
+            }
+            hash.update(output.try_as_host_bytes()?);
+            Ok(hex::encode(hash.finalize()))
+        })
+        .collect()
+}
+
+#[test]
+fn output_fingerprints_distinguish_common_mode_changes() -> Result<()> {
+    use nxrt_ir::DataType::{Float32, Int32};
+    let pair = |ty, shape, byte| -> Result<_> {
+        output_digests(&[
+            Tensor::from_raw(Float32, vec![1], &[0; 4])?,
+            Tensor::from_raw(ty, shape, &[byte; 4])?,
+        ])
+    };
+    let reference = pair(Float32, vec![1], 0)?;
+    assert_eq!(reference.len(), 2);
+    assert_eq!(reference[0], reference[1]);
+    for changed in [
+        pair(Int32, vec![1], 0)?,
+        pair(Float32, vec![1, 1], 0)?,
+        pair(Float32, vec![1], 1)?,
+    ] {
+        assert_eq!(reference[0], changed[0]);
+        assert_ne!(reference[1], changed[1]);
+    }
+    Ok(())
+}
+
 fn plan(s: &InferenceSession, policy: &Ablation) -> Result<Vec<String>> {
     let g = s.graph();
     Ok(g.topological_order()
@@ -397,18 +442,21 @@ impl Args {
                 }
             }
             let (x, y) = (median(&mut a), median(&mut b));
-            println!(
-                "{}",
-                json!({
-                    "rules":names,"observed_rules":observed_rules,"status":"ok","plan":other,
-                    "stats":report(&off),"max_abs":max_error,
-                    "activation_peak_bytes":control.activation_memory_plan_stats().map(|p|p.peak_bytes),
-                    "default_startup":default_startup.report(),
-                    "disabled_startup":disabled_startup.report(),
-                    "default_ms":x,"disabled_ms":y,"speedup":y/x,
-                    "warmup":self.warmup,"runs":self.runs
-                })
-            );
+            let mut result = json!({
+                "rules":names,"observed_rules":observed_rules,"status":"ok","plan":other,
+                "stats":report(&off),"max_abs":max_error,
+                "activation_peak_bytes":control.activation_memory_plan_stats().map(|p|p.peak_bytes),
+                "default_startup":default_startup.report(),
+                "disabled_startup":disabled_startup.report(),
+                "default_ms":x,"disabled_ms":y,"speedup":y/x,
+                "warmup":self.warmup,"runs":self.runs
+            });
+            // Hash the two qualifying runs only after the timed samples.
+            if self.output_digest {
+                result["default_output_sha256"] = json!(output_digests(&expected)?);
+                result["disabled_output_sha256"] = json!(output_digests(&actual)?);
+            }
+            println!("{result}");
         }
         ensure!(
             failures == 0,

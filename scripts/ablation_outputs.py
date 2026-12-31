@@ -1,0 +1,42 @@
+"""Qualify paired timings against both runs of the reference build."""
+
+import math
+import re
+import statistics
+
+
+def paired_outputs(trials, expected_count=None):
+    """Compare like arms across builds. Within-build tolerances are separate."""
+    reference = {}
+    for index, row in enumerate(trials):
+        for arm in ("default", "disabled"):
+            key = f"{arm}_output_sha256"
+            values = row.get(key)
+            if (not isinstance(values, list) or not values
+                    or any(not isinstance(digest, str) or not re.fullmatch("[0-9a-f]{64}", digest)
+                           for digest in values)):
+                raise RuntimeError(f"trial {index} lacks valid {key}, rebuild both nxrt-bench binaries")
+            if expected_count is None:
+                expected_count = len(values)
+            if len(values) != expected_count:
+                raise RuntimeError(f"trial {index} {arm} returned {len(values)} outputs, expected {expected_count}")
+            for slot, (before, after) in enumerate(zip(reference.setdefault(key, values), values)):
+                if before != after:
+                    raise RuntimeError(f"trial {index} {arm} output {slot} changed dtype, shape or bytes")
+    return reference
+
+
+def paired_timings(trials, order, expected_count=None):
+    """Publish ratios only after every trial qualifies."""
+    rows = list(trials)
+    if len(rows) != len(order) or set(order) != {"A", "B"}:
+        raise RuntimeError("paired timing needs a baseline and candidate label for every trial")
+    result = dict(order=order, **paired_outputs(rows, expected_count))
+    for key in ("default_ms", "disabled_ms"):
+        samples = [row[key] for row in rows]
+        if not all(math.isfinite(x) and x > 0 for x in samples):
+            raise RuntimeError(f"invalid {key} samples: {samples}")
+        a, b = (statistics.median(x for x, label in zip(samples, order) if arm == label)
+                for arm in "AB")
+        result[key] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+    return result
