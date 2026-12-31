@@ -197,7 +197,7 @@ frontend](https://github.com/ggml-org/llama.cpp/blob/9fde456d34a7b617cd6b3b5a5a2
 These primitives do not implement that entire frontend. Further DSP operations, window functions/scales,
 codecs and the server's remaining legacy feature-input path remain open.
 Declared pure-waveform CTC/greedy packages execute through the
-[file transcription API](TRANSCRIPTION.md).
+[file transcription API](../server/TRANSCRIPTION.md).
 
 The maintained `audio_waveform` fixture executes actual Native CPU preprocessing
 and an ONNX head, checking independently normalized/rescaled branches, padding,
@@ -396,7 +396,7 @@ invocations and encoded batch rows. These bounds do not cover every later
 authored DSP tensor or all request allocations. The API provides no unbounded
 default or compressed-byte expansion guess. Encoding/generation tools are only used to prepare independent test
 fixtures, never during runtime decoding. Dependency license/source information
-is recorded in [THIRD_PARTY_NOTICES.md](../THIRD_PARTY_NOTICES.md).
+is recorded in [THIRD_PARTY_NOTICES.md](../../THIRD_PARTY_NOTICES.md).
 
 Non-Opus MP4 edit lists retain upstream behavior and are not applied, so priming
 that depends on those edits remains audible to preprocessing. Midstream rate or

@@ -11,7 +11,7 @@ The CLI and server run Native. Device selection uses `--device`.
 
 ### Muse Glimmer 1.5 DFlash-2
 
-The [pinned companion inventory and commands](BARE_GGUF_IMPORT.md#muse-glimmer-15-dflash-2)
+The [pinned companion inventory and commands](../genai/BARE_GGUF_IMPORT.md#muse-glimmer-15-dflash-2)
 separate original GGUF encodings from runtime evidence. Headers and vocabulary
 were inspected for all five files. Source changes are not generation receipts.
 
@@ -44,7 +44,7 @@ built with upstream's `VITE_PUBLIC_AGENTIC=false` chat-only configuration and a
 small patch connecting direct chat/control/replay fetches to upstream
 `config.json` server routing. The official static server can host the same
 application separately; it forwards no inference. See the
-[deployment instructions](../scripts/llama_chat/README.md). Built-in tool discovery
+[deployment instructions](../../scripts/llama_chat/README.md). Built-in tool discovery
 and execution remain external-harness responsibilities; tool-call wire/display
 support is a separate inference protocol contract.
 
@@ -866,7 +866,7 @@ text before publishing; a decoder that revises a prior prefix defers that batch'
 text to its last token. Live callbacks cannot retract published bytes and report
 an explicit error if a decoder changes them.
 Probability numerical storage and pre-sampler quota admission are described in
-[Probability reporting and ownership](TOKEN_PROBABILITIES.md).
+[Probability reporting and ownership](../genai/TOKEN_PROBABILITIES.md).
 
 OpenAI chat and legacy completion probability records use the same precommitted
 selected text fragments, including empty fragments for pending Unicode; score-only
@@ -1072,7 +1072,7 @@ parity. These upstream capabilities remain incomplete:
   implemented; nxrt enforces context bounds rather than discarding request
   tokens. `reasoning_format: "none"` is not supported.
 - **Media and tools:** Chat supports images by data URI, raw base64 or
-  HTTP(S), but not llama.cpp's opt-in `file://` loading. `input_video` and `video_url` are accepted only when the loaded `mmproj` declares video projection (currently Muse Glimmer 1.5) and an explicit `--video-codec-dir` is set; that route is buffered and stateless, and its real-weight acceptance is pending. See [bare GGUF import](BARE_GGUF_IMPORT.md#muse-glimmer-15-image-and-video-projectors).
+  HTTP(S), but not llama.cpp's opt-in `file://` loading. `input_video` and `video_url` are accepted only when the loaded `mmproj` declares video projection (currently Muse Glimmer 1.5) and an explicit `--video-codec-dir` is set; that route is buffered and stateless, and its real-weight acceptance is pending. See [bare GGUF import](../genai/BARE_GGUF_IMPORT.md#muse-glimmer-15-image-and-video-projectors).
   OpenAI embeddings admit text and token IDs, not llama.cpp's multimodal part
   objects. Chat media and tool output remain gated on model declarations;
   declaring a tool or streaming a tool call does not enable server-side tool
@@ -1087,7 +1087,7 @@ parity. These upstream capabilities remain incomplete:
 - Device-state/multi-sequence slot persistence; arbitrary GGUF/PEFT LoRA imports and device-fused LoRA.
 - Bare GGUF executable import supports the declared dense causal RMS/full adjacent-pair
   RoPE/SwiGLU Native CPU profile through `nxrt-mobius` shared typed builders.
-  See [bare GGUF import](BARE_GGUF_IMPORT.md) for original Host-mapped weights,
+  See [bare GGUF import](../genai/BARE_GGUF_IMPORT.md) for original Host-mapped weights,
   in-memory graph construction without conversion-cache/Disk requirements, and
   cancellation/publication boundaries. Additional architectures/tensor roles, GPU, MoE,
   sliding/rotary modes, combined LoRA and actual cross-filesystem acceptance remain open.
@@ -1098,7 +1098,7 @@ parity. These upstream capabilities remain incomplete:
   Native nxrt packages can explicitly bind GGUF or SafeTensors weights to their
   ONNX graphs through schema `v1.17` `graph_weights`; decoder, workflow and MTP
   loading share the bindings. Exact tensor dtype/shape matching is required.
-  See [inference metadata](genai/MODEL_METADATA.md#components-and-graph).
+  See [inference metadata](../genai/MODEL_METADATA.md#components-and-graph).
   Hugging Face nxrt-package download, resume and deletion are supported. Explicit
   `repository:variant` selection supports authored model-package variants,
   including selective installation and shared tokenizer assets. That package-variant
@@ -1127,7 +1127,7 @@ parity. These upstream capabilities remain incomplete:
   source removal. This embedded-JSON format does not itself implement
   `tokenizer.ggml.*` conversion or graph import; the supported bare-file path
   admits those products separately. Header/third-party construction allocation
-  accounting remains qualified. See [tokenizer sources](genai/MODEL_METADATA.md#tokenizer-source-representations).
+  accounting remains qualified. See [tokenizer sources](../genai/MODEL_METADATA.md#tokenizer-source-representations).
 
 `/v1/systemone` executes text/structured-state decision profiles, with explicit
 model-authored prompting, calibration outputs, variants and answer policies.
@@ -1135,7 +1135,7 @@ Core schema v1.11 declares input defaults, instruction/payload rules, option
 ordering, score ranges and canonical legends. Decision v2 in core schema v1.14 additionally executes ordered state images,
 including `files`/`images` and embedded chat image parts, with actual media-aware
 usage. Decision v3 in core schema v1.15 adds ordered mixed image/audio state and
-per-question spoken instructions using [supported encoded audio](AUDIO_PREPROCESSING.md#encoded-audio-formats). Decision v4 in core schema v1.25 supports authored joint question sets and
+per-question spoken instructions using [supported encoded audio](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats). Decision v4 in core schema v1.25 supports authored joint question sets and
 packed decision heads. Video, unsupported audio codecs and shared generation/decision
 entry points remain open; see [SystemOne](SYSTEMONE.md). Route presence does not
 claim every upstream decision-model format is admitted.
@@ -1231,7 +1231,7 @@ An explicit runtime `onnx-genai.token-policy@1.0` binding can apply the canonica
 grammar/reasoning chain while the interpreter still executes decoder and
 computed-media graphs. Candidate-tree and DFlash target processing retains the
 actual proposal distribution and advances only accepted output. See
-[the contract, publication boundaries and remaining profile limits](HOSTED_TOKEN_POLICY.md).
+[the contract, publication boundaries and remaining profile limits](../genai/HOSTED_TOKEN_POLICY.md).
 Graph-owned samplers without that boundary remain explicitly unsupported for
 Rust masks; early refusal is not full compatibility evidence. These acceptance
 definitions still require a fresh final-source runtime receipt.
@@ -1403,7 +1403,7 @@ serving also executes the model-authored audio program, with explicit named
 output binding and runtime shape checks; rank-3 shapes never select a hidden
 default analysis recipe. Pure-waveform normalization, named transform dataflow
 and validity publication execute as described in
-[audio preprocessing](AUDIO_PREPROCESSING.md).
+[audio preprocessing](../genai/AUDIO_PREPROCESSING.md).
 
 Content-probed encoded audio includes bounded Ogg Opus with canonical channel
 routing and one raw-clock owner for pre-skip/final-granule trimming. CLI file/stdin
@@ -1434,7 +1434,7 @@ with 32–48 frames and exact positive-origin/cropped presentation, including
 single-EOS origin inference. Independent coded/PCM and timestamp regressions are
 defined; current-revision execution is required before treating them as passing
 acceptance. See the full
-[encoded-audio contract](AUDIO_PREPROCESSING.md#encoded-audio-formats) for all
+[encoded-audio contract](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats) for all
 container, capability and resource limits. Additional DSP operations, window/mel conventions
 and codecs remain open; this does not imply full audio parity.
 
@@ -1452,7 +1452,7 @@ windows at the actual source rate, preserving exact sample cutoffs; encoded-audi
 serving accepts waveform outputs without a mel shape. See [transcription](TRANSCRIPTION.md).
 
 Encoded audio support and decoder limitations are documented in
-[audio preprocessing](AUDIO_PREPROCESSING.md#encoded-audio-formats).
+[audio preprocessing](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats).
 
 ## Infill file context
 

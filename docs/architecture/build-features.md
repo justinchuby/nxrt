@@ -8,7 +8,7 @@ provider the selected backend will use.
 
 | Path | How to enable it | Who executes the graph? |
 | --- | --- | --- |
-| Native CUDA plugin | Build with `native-cuda`, install the CUDA-enabled `nxrt-ep-cuda` beside the executable, and select `--device cuda[:N]`. See the [plugin guide](architecture/EP_PLUGIN_ABI.md). | Strict CUDA plugin; unsupported requests fail without fallback. |
+| Native CUDA plugin | Build with `native-cuda`, install the CUDA-enabled `nxrt-ep-cuda` beside the executable, and select `--device cuda[:N]`. See the [plugin guide](EP_PLUGIN_ABI.md). | Strict CUDA plugin; unsupported requests fail without fallback. |
 | Automatic CUDA placement | Install the same plugin and leave device selection automatic in a build with `native-cuda`. | Engine probes the plugin and stages claimed partitions. |
 | ONNX Runtime CUDA reference | Use the separate `nxrt-bench` reference tools with `ort-cuda` and a GPU ONNX Runtime installation. | ONNX Runtime's CUDA execution provider. |
 
@@ -27,7 +27,7 @@ partition placement and the fallback report to verify device execution.
 ## Crate-specific features
 
 `nxrt-cli`, `nxrt-engine`, and `nxrt-bench` expose `native-cuda`. For Python, the `cuda` feature does not link the native CUDA EP;
-see the [Python runtime guide](../crates/nxrt-python/README.md) for its explicit
+see the [Python runtime guide](../../crates/nxrt-python/README.md) for its explicit
 native plugin interface and plugin options.
 
 The `cuda-12060`, `cuda-12080`, `cuda-12090`, and `cuda-13000` features select the
@@ -59,5 +59,5 @@ cargo build --locked --release -p nxrt-cli --no-default-features \
   --features cuda-13000,nxrt-server/metrics --bin nxrt
 ```
 
-See [Native CUDA decode](execution/NATIVE_CUDA_DECODE.md) for an example of
+See [Native CUDA decode](../execution/NATIVE_CUDA_DECODE.md) for an example of
 selecting the native device when running a model.

@@ -4,7 +4,7 @@ Status: **DRAFT for Justin's review** · Author: Keaton (CUDA architect) · Base
 `origin/main` 73629cd (Phase A landed).
 
 This document decomposes the device-resident fused CUDA CSA kernel (doc
-[`DEEPSEEK_CSA_MTP_RUNTIME.md`](../models/DEEPSEEK_CSA_MTP_RUNTIME.md) §4.8, §6 Phase 6)
+[`DEEPSEEK_CSA_MTP_RUNTIME.md`](../../models/DEEPSEEK_CSA_MTP_RUNTIME.md) §4.8, §6 Phase 6)
 into ordered sub-phases **B0…B7**, each of which:
 
 - lands to `main` on its own with the existing CPU-parity GPU tests still green;
@@ -13,7 +13,7 @@ into ordered sub-phases **B0…B7**, each of which:
 - has an explicit **done / pass bar** and a **rollback story**.
 
 The portable host kernel in
-[`nxrt-ep-ops`](../../crates/nxrt-ep-ops/src/compressed_sparse_attention.rs)
+[`nxrt-ep-ops`](../../../crates/nxrt-ep-ops/src/compressed_sparse_attention.rs)
 is the Phase B implementation oracle, exactly as it was for Phase A
 (`crates/nxrt-ep-cuda/tests/compressed_sparse_attention_gpu.rs`). The
 official BF16 reference remains the production numerical contract; B7
@@ -55,7 +55,7 @@ needs an explicit yes/no.
   **Recommendation:** extract the decode primitives into a shared
   `kernels/cuda/block_quant.cuh`-style NVRTC snippet, add matching quantize
   primitives there, and unit-test the round-trip against the shared
-  [`block_dequant` module](../../crates/nxrt-ep-ops/src/block_dequant.rs).
+  [`block_dequant` module](../../../crates/nxrt-ep-ops/src/block_dequant.rs).
   Do **not** take a dependency on the graph-incompatible matmul kernel path.
 
 - **D3 — Device-resident cache: fixed-capacity vs. growing; memory budget.**
@@ -361,6 +361,6 @@ Symbols (v1): `D=512`, `RD=64`, `N=num_heads`, `I=index_num_heads`, `ID=128`,
 
 ---
 
-*See [`DEEPSEEK_CSA_MTP_RUNTIME.md`](../models/DEEPSEEK_CSA_MTP_RUNTIME.md) §4.3–4.8, §8,
+*See [`DEEPSEEK_CSA_MTP_RUNTIME.md`](../../models/DEEPSEEK_CSA_MTP_RUNTIME.md) §4.3–4.8, §8,
 §10, and the Frozen Numerical Contract CSA subsections for the authoritative
 equations and layout each sub-phase must reproduce.*

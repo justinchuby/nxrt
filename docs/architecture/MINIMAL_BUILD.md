@@ -18,7 +18,7 @@ records the design and implementation sequence for operator selection.
 
 ## 2. Current state
 
-- [Build features](../build-features.md) select broad capabilities such as the
+- [Build features](build-features.md) select broad capabilities such as the
   execution backend. Per-operator selection is a separate mechanism.
 - The native CPU EP declares its kernel modules and builds one
   [`OpRegistry`](../../crates/nxrt-ep-cpu/src/kernels/mod.rs) in

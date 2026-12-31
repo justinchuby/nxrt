@@ -204,7 +204,7 @@ backend:
 
 The features used to both be spelled `cuda` at different levels (the CLI's `cuda`
 meant ORT, the server's `cuda` meant native), which is how this trap was set. See
-`docs/build-features.md` for the current names.
+`docs/architecture/build-features.md` for the current names.
 
 Building with the second and editing a kernel produces a `cargo build` that
 finishes in under a second and changes nothing, because the crate you edited is

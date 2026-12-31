@@ -10,7 +10,7 @@ for original rank-two F32 linear coefficients or private Q8_0/Q4_K
 `DequantizePacked-29` coefficient chains. Packed admission requires streaming
 base rows, F32 activation arithmetic and the exact original immutable source
 owner/range. This scope excludes embedding/Gather targets, expert banks and
-other packed layouts; see [original-GGUF acceptance](validation/2026-12-05-gguf-lora/).
+other packed layouts; see [original-GGUF acceptance](../validation/2026-12-05-gguf-lora/).
 
 GET returns every declared adapter as `{id, path, scale}`. POST replaces the
 model's default composition; omitted IDs and zero scales disable an adapter.
@@ -36,7 +36,7 @@ rejects nonempty selections.
 Both `nxrt serve` and the standalone server accept the pinned llama.cpp flags:
 
 ```sh
-nxrt serve model-dir --backend native --device cpu \
+nxrt serve model-dir --device cpu \
   --lora adapter.gguf --lora-scaled second.gguf:-0.5
 ```
 
@@ -81,7 +81,7 @@ Two execution contracts are distinct. An ordinary Native CPU decoder can use
 resolve against actual initializer provenance and proven linear topology, then
 execute through request-owned low-rank bindings. No handwritten target manifest
 or replacement decoder workflow is required. See
-[automatic ordinary-linear targets](AUTOMATIC_LORA_TARGETS.md) for schema 1.22,
+[automatic ordinary-linear targets](../genai/adapters/AUTOMATIC_LORA_TARGETS.md) for schema 1.22,
 source identity/storage-axis proof, supported base dtypes and capability limits.
 
 Explicit workflows use `targets.kind: explicit` and
@@ -108,7 +108,7 @@ projections unchanged. Multiple declared fused-output slices add only into their
 explicit ranges, preserving untouched columns. Base weights are immutable.
 A model without either admitted Native discovery or an adapter-aware explicit workflow refuses a nonempty selection.
 Native host execution, including tensor ownership and views, does not load ORT.
-ORT remains an explicitly selected reference backend.
+Use dedicated reference tests for ORT comparisons.
 
 Parsed weights retain host-memory leases until eviction or model destruction.
 JSON reading/parsing reserves bounded staging from the same model governor;

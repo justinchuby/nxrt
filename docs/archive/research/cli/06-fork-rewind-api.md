@@ -2,7 +2,7 @@
 
 This note records the original fork/rewind design. The API list below reflects
 the current logical position contract; later execution-state capabilities are
-documented in [Native session state](../../NATIVE_SESSION_STATE.md).
+documented in [Native session state](../../../state/NATIVE_SESSION_STATE.md).
 
 ## API
 

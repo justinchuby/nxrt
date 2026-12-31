@@ -16,7 +16,7 @@ tail), **#776** (2 MiB granule), **#787** (token-major floor), **#750**
 (multi-request serving), **#783** (KV as a stride descriptor). Background — the
 authoritative design line — lives in
 [`MEMORY_ARCHITECTURE.md` → "KV layout and residency" → "Prefix sharing is the
-concurrency-scaled prize"](MEMORY_ARCHITECTURE.md); this note does not restate
+concurrency-scaled prize"](../../memory/MEMORY_ARCHITECTURE.md); this note does not restate
 it, per the #781 anti-staleness rule.
 
 Device under test: **NVIDIA GeForce RTX 4060 Laptop GPU (sm_89, Ada), 8 GiB**,

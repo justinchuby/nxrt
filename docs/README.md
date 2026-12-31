@@ -11,6 +11,13 @@ cited build and measurement date separately when assessing performance.
 
 ## Start here
 
+- **Run or serve a model** · [CLI](../crates/nxrt-cli/README.md) · [Server and APIs](server/README.md) · [Rust serving](server/RUST_SERVING.md)
+- **Build a model** · [Import, adapters and workflows](genai/README.md) · [State and checkpoints](state/README.md)
+- **Understand the design** · [White paper](whitepaper/README.md) · [Diagrams by scenario](architecture/decisions/README.md#find-a-diagram-by-scenario)
+- **Check a claim** · [Workflow performance](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) · [Validation receipts](validation/) · [Historical designs](archive/README.md)
+
+## Architecture and development
+
 | If you want | Read |
 |---|---|
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
@@ -23,12 +30,22 @@ cited build and measurement date separately when assessing performance.
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
 | How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |
-| How to pass, branch and save model state | [Stateful inference quickstart](STATEFUL_INFERENCE.md) |
+| How to pass, branch and save model state | [Stateful inference quickstart](state/STATEFUL_INFERENCE.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
-| How to choose native CUDA, a plugin, or ORT CUDA | [Build features](build-features.md) |
+| How to choose native CUDA, a plugin, or ORT CUDA | [Build features](architecture/build-features.md) |
 | Why memory is arranged the way it is | [`memory/MEMORY_ARCHITECTURE.md`](memory/MEMORY_ARCHITECTURE.md) |
 
 ## Directories
+
+### `server/`
+The [server guide](server/README.md) groups HTTP and WebSocket routes,
+Rust hosting, model management, worker ownership and llama.cpp compatibility.
+Use [realtime](server/REALTIME.md) for live audio or
+[transcription](server/TRANSCRIPTION.md) for a recording.
+
+### `state/`
+The [state guide](state/README.md) connects direct invocation, session files,
+checkpointing, named conversations and the operator contract.
 
 ### `architecture/`
 Project structure: [inference architecture](architecture/DESIGN.md),
@@ -70,7 +87,6 @@ Execution providers, kernels, graph capture and placement:
 [`CUDA_COVERAGE.md`](execution/CUDA_COVERAGE.md),
 [`CUDA_GRAPH_CAPTURE.md`](execution/CUDA_GRAPH_CAPTURE.md),
 [`CUDA_FLASH_ATTENTION.md`](execution/CUDA_FLASH_ATTENTION.md),
-[`CUDA_CSA_PHASE_B_PLAN.md`](execution/CUDA_CSA_PHASE_B_PLAN.md),
 [`CUDA_EP_STATUS.md`](execution/CUDA_EP_STATUS.md),
 [`GQA_DECODE_PARALLEL.md`](execution/GQA_DECODE_PARALLEL.md),
 [`HETEROGENEOUS_PLACEMENT.md`](execution/HETEROGENEOUS_PLACEMENT.md),
@@ -85,32 +101,17 @@ Read the [plugin ABI](architecture/EP_PLUGIN_ABI.md),
 [standalone performance principle](ep-plugin/EP_MUST_BE_FAST_STANDALONE.md).
 
 ### `genai/`
-Generation workflows and [scheduling](architecture/decisions/host.md),
-[`PIPELINE.md`](genai/PIPELINE.md),
-[`AUTHORING_GUIDE.md`](genai/AUTHORING_GUIDE.md)
-(practical `v2` authoring & programmatic `builder` guide across LLMs, hybrid/quantized state, edge/NPU, multimodal, and speculative decoding),
-[`MODEL_METADATA.md`](genai/MODEL_METADATA.md),
-[`MODEL_PACKAGE.md`](genai/MODEL_PACKAGE.md),
-[workflow checkpoint tutorial](genai/WORKFLOW_CHECKPOINTS.md)
-(Rust example with paged KV, restart and contiguous restore),
-[`INFERENCE_METADATA_DECISIONS.md`](genai/INFERENCE_METADATA_DECISIONS.md)
-(normative metadata specification),
-[`METADATA_EXTENSION_REGISTRY.md`](genai/METADATA_EXTENSION_REGISTRY.md)
-(generated optional semantic-extension registry and core-conformance guide),
-[`ENCODER_BATCHING.md`](genai/ENCODER_BATCHING.md)
-(generic component batching for image, video, audio, and text encoders — the
-metadata surface is implemented and runtime grouping remains open:
-symbol-keyed `batch_capacity`, `padding` with validity lengths, one packed axis
-with an ownership-level chain, schema version gating, current-status and
-acceptance matrices),
-[`WORKFLOW_POLICY_COMPONENTS.md`](WORKFLOW_POLICY_COMPONENTS.md)
-(policy components from first principles and the producer contract),
-[`MOBIUS_WORKFLOW_PRODUCER.md`](genai/MOBIUS_WORKFLOW_PRODUCER.md),
-[`DIFFUSION.md`](genai/DIFFUSION.md),
-[`COMFYUI_IMPORT.md`](genai/COMFYUI_IMPORT.md),
-[`CHAINED_SPECULATIVE_EVIDENCE.md`](genai/CHAINED_SPECULATIVE_EVIDENCE.md)
-(what a published chained-speculative package has to prove, and the recorded
-H200 run that proves it).
+The [model guide](genai/README.md) connects importers, package formats,
+audio processing, LoRA, token policy and workflows. Start with
+[authoring](genai/AUTHORING_GUIDE.md) or go straight to the
+[metadata contract](genai/INFERENCE_METADATA_DECISIONS.md). See
+[chained speculation](genai/CHAINED_SPECULATIVE_EVIDENCE.md) for the
+required package evidence.
+
+### `testing/`
+Use [workflow performance checks](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md)
+for paired measurements and [Einsum conformance](testing/EINSUM_CONFORMANCE.md)
+for operator verification.
 
 ### `quantization/`
 Quantized formats and MoE: [`SUB4BIT_QUANT.md`](quantization/SUB4BIT_QUANT.md),
@@ -142,7 +143,9 @@ Multi-device and collectives: [`DISTRIBUTED_RUNTIME.md`](distributed/DISTRIBUTED
 The [archive index](archive/README.md) maps retired designs, completed plans
 and old readiness assessments to today's entry points. When a contract changes,
 carry forward any guarantees that still apply, move the old text under
-`archive/<original directory>/` and update incoming links. Cite archived pages
+`archive/<topic>/` and update incoming links. Keep this directory's root
+for the index. Add new guides under their topic and link them from the
+nearest index. Update report generators when moving generated pages. Cite archived pages
 only for historical context.
 
 ### `benchmarks/`, `validation/`, `research/`

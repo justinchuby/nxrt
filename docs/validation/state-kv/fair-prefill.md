@@ -147,7 +147,7 @@ spread drops from nine steps to three at the cost of a later first result.
 
 ## Scoped serving
 
-Run the [Rust service example](../../RUST_SERVING.md#partition-prefix-reuse-across-requests)
+Run the [Rust service example](../../server/RUST_SERVING.md#partition-prefix-reuse-across-requests)
 first. Then exercise the same partition boundary through the public client,
 worker queue and serial engine.
 
@@ -164,7 +164,7 @@ usable even at the registry limit.
 
 ## Session admission
 
-Check the [named session contract](../../RUST_SERVING.md#open-and-resume-a-named-session)
+Check the [named session contract](../../server/RUST_SERVING.md#open-and-resume-a-named-session)
 with the Native CPU fixture and an interpreted workflow.
 
 ```sh
@@ -180,7 +180,7 @@ a committed version, and concurrent HTTP turns preserve every admitted turn.
 
 ## Versioned chat
 
-Run the [delayed edit example](../../RUST_SERVING.md#resume-after-a-tool-wait),
+Run the [delayed edit example](../../server/RUST_SERVING.md#resume-after-a-tool-wait),
 then check the Native decoder, interpreted workflow and HTTP route.
 
 ```sh
@@ -196,7 +196,7 @@ and worker-local ID collisions. One deliberately leaves a workflow response
 unread through a second HTTP turn and session deletion. Its count and
 revision must still match the first turn.
 
-For [interrupted streams](../../RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+For [interrupted streams](../../server/RUST_SERVING.md#check-what-survived-an-interrupted-stream)
 run the following from the repository root.
 
 ```sh
@@ -234,14 +234,14 @@ paths without changing the parent. For a standalone `.nxrtpackage`, remove
 the source directory, publish a live child from Rust and close the child.
 Send the same input over HTTP to the parent and a fresh conversation.
 The promoted history ends after one token. The fresh history emits two.
-Check that [delayed cleanup](../../RUST_SERVING.md#discard-only-the-turn-you-observed)
+Check that [delayed cleanup](../../server/RUST_SERVING.md#discard-only-the-turn-you-observed)
 leaves an edited child or a new owner with the same name and local ID
 intact. Disconnect before and after detachment on Native and workflow
 owners. Only a committed close should free a worker slot.
 
 ## Session publication
 
-Run the [worker handoff example](../../NATIVE_SESSION_STATE.md#use-the-published-session-version)
+Run the [worker handoff example](../../state/NATIVE_SESSION_STATE.md#use-the-published-session-version)
 and check local and peer forks, retirement failure and reload.
 
 ```sh
@@ -282,7 +282,7 @@ a freshly opened engine restores nine from SSD. Another test fails one
 suffix while its sibling commits. The compressed attention case checks
 reuse with the group permission both enabled and disabled.
 
-To verify [per-request scopes](../../NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch)
+To verify [per-request scopes](../../state/NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch)
 on the Native CPU backend, run these two tests from the repository root.
 
 ```sh
@@ -298,7 +298,7 @@ The other test cancels A at the six-token boundary, commits B on the reused
 slot, then checks that A misses, bypasses a warm cache with `cold_start`,
 and finally restores its own six tokens.
 
-For [exact recurrent checkpoints](../../NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session),
+For [exact recurrent checkpoints](../../state/NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session),
 use the compressed-state CPU fixture. The four tests run with ORT disabled.
 
 ```sh

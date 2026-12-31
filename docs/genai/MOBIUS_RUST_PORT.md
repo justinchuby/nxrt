@@ -3,7 +3,7 @@
 Direct GGUF import now builds and executes a model in memory. This page
 describes the import boundary and records the original migration milestones.
 For usage and the profiles that have been validated, see
-[bare GGUF import](../BARE_GGUF_IMPORT.md) and the
+[bare GGUF import](BARE_GGUF_IMPORT.md) and the
 [architecture coverage inventory](MOBIUS_ARCHITECTURE_COVERAGE.md).
 
 ## Product contract

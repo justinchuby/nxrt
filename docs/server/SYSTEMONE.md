@@ -197,7 +197,7 @@ State media order is `files`, then `images`, then `audio`, then chat-state parts
 entries accept image/audio base64 data URIs. Embedded `input_audio` parts and
 spoken instructions accept `{data: base64_or_audio_data_uri}` or
 `{url: base64_or_audio_data_uri}` inside `input_audio`; `data` takes precedence.
-Audio accepts [supported encoded audio](AUDIO_PREPROCESSING.md#encoded-audio-formats) by content. HTTP/file URLs, video and unsupported codecs fail
+Audio accepts [supported encoded audio](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats) by content. HTTP/file URLs, video and unsupported codecs fail
 with field-specific errors before inference. For example, with an image/audio
 state contract and a spoken endpoint:
 
@@ -226,7 +226,7 @@ and question audio alter probabilities; changing clip length changes authored
 usage, and total media expansion obeys the input-token limit. This proves data
 flow, not recognition quality. Log-mel bin count, sample rate, FFT length, hop and Hann window length are
 package-authored geometry. Named waveform dataflow and explicit normalization are described in
-[audio preprocessing](AUDIO_PREPROCESSING.md). Additional DSP operations and
+[audio preprocessing](../genai/AUDIO_PREPROCESSING.md). Additional DSP operations and
 codecs remain separate compatibility work.
 
 ## Limits and remaining work
@@ -253,7 +253,7 @@ features and valid lengths under the authored ordered audio/spoken-question
 contract. Broader waveform/log-mel transforms still require explicit support.
 
 Encoded audio support and decoder limitations are documented in
-[audio preprocessing](AUDIO_PREPROCESSING.md#encoded-audio-formats).
+[audio preprocessing](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats).
 
 ## v4 joint and packed heads
 

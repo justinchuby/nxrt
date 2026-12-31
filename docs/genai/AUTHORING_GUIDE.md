@@ -249,7 +249,7 @@ commit-only output and fixed graphs with explicit state.
 Use [a bounded attempt](#selecting-a-prefix-of-whole-turns) when the caller
 needs to inspect candidate outputs before choosing a common state version.
 
-For a [directory entrypoint](../architecture/STATE_OPERATORS.md#opening-a-managed-directory),
+For a [directory entrypoint](../architecture/STATE_OPERATORS.md#opening-a-managed-package),
 declare each invoked component as `{kind: onnx, artifact: graphs/step.onnx}`.
 Use portable relative paths. Put a nonzero tensor seed in the workflow as
 a literal or require caller input. A KV slot with `initializer: required`
@@ -381,7 +381,7 @@ pub fn stage_pairs<'a>(
 - After a [program transfer](../architecture/STATE_OPERATORS.md#commit-a-program-switch-with-the-first-consumer-turn),
   continue with the destination program. The private worker remembers
   that it crossed owners even when you replace its first recovery point.
-- For [direct slot calls](../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision),
+- For [direct slot calls](../state/STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision),
   publication returns just one selected result. Replacing the tip there
   releases its previous output too.
 
@@ -455,7 +455,7 @@ pub fn keep_recent_workers(
 Use `SlotScope::Group("history")` or `SlotScope::Slot("right")` to price
 only that group's or slot's opaque storage. Releasing a worker always
 releases the whole turn's rewind point. Use `All` to budget every opaque
-slot together. See [what the byte budget covers](../STATEFUL_INFERENCE.md#preview-which-steps-fit).
+slot together. See [what the byte budget covers](../state/STATEFUL_INFERENCE.md#preview-which-steps-fit).
 
 Run the [mixed workflow tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/attempt.rs)
 on CPU with no model download.

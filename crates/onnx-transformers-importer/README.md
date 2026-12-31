@@ -47,7 +47,7 @@ against full-prefix evaluation.
 The last argument selects the ports. By default the graph returns all logits
 and KV successors. Set `output_hidden_state: true` for the full hidden segment.
 Use `logits_rows: LogitsRows::Shared("rows")` or `LogitsRows::PerLane("rows")`
-to [select segment rows before projection](../../docs/STATEFUL_INFERENCE.md#select-logits-before-projection).
+to [select segment rows before projection](../../docs/state/STATEFUL_INFERENCE.md#select-logits-before-projection).
 
 The optional INT64 [batch,total_tokens] key mask defaults to absent.
 With `attention_mask_input: Some("attention_mask")`

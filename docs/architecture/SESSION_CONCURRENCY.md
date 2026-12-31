@@ -11,7 +11,7 @@ sessions are owned and executed concurrently, and what may never be shared.
 
 This document records design history and implementation status. The current
 serving policy and its explicit limits are described in
-[`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md). The server admits independent
+[`../PARALLEL_SERVING.md`](../server/PARALLEL_SERVING.md). The server admits independent
 Native CPU decoder owners and the contracted ORT reference path. Native owners
 construct, execute and destroy independent engines on their own threads. A
 profile without a proven multi-owner factory remains serial under Auto and
@@ -417,7 +417,7 @@ reason.
   engine uses `native_max_sessions` for local LRU eviction. Serving workers
   require explicit close so only the registry, which sees leases and
   placement, can choose an eviction victim. See
-  [worker capacity](../NATIVE_SESSION_STATE.md#serving-worker-capacity).
+  [worker capacity](../state/NATIVE_SESSION_STATE.md#serving-worker-capacity).
 - **`SessionId` is not its own type.** `pub type SessionId = SequenceId`
   (`crates/nxrt-engine/src/config.rs:389`) and
   `pub type SequenceId = u64` (`crates/nxrt-kv/src/lib.rs:61`). On the ORT
@@ -468,7 +468,7 @@ reason.
   sessions if rollback also fails. A selected but unmaterialized final token
   remains pending after restore. Inactive token histories and device-owned
   state are refused; neither is silently replayed or transferred as a snapshot.
-  The separate [Native state file codec](../NATIVE_SESSION_STATE.md) admits
+  The separate [Native state file codec](../state/NATIVE_SESSION_STATE.md) admits
   cross-engine/restart restores only after validating load-time model identity,
   bounded layout metadata, token vocabulary, payload checksum and exact file
   boundary. The serial Native `/slots` transport queues file actions on that
@@ -969,7 +969,7 @@ session.
 A placement stays on its worker until explicit migration or recovery.
 The driver restores portable state on the new owner and publishes under
 the source lease. A worker failure requires a current recovery point or
-a new session. See [registration and recovery](../NATIVE_SESSION_STATE.md#register-branch-and-retire-a-serving-session).
+a new session. See [registration and recovery](../state/NATIVE_SESSION_STATE.md#register-branch-and-retire-a-serving-session).
 
 ### 4.2 The routing lease
 
@@ -1347,7 +1347,7 @@ declared prompt continuation report counted generated tokens, not the number of
 committed turns; even a constant position does not identify a committed state.
 The profile must admit actual truncation. Exact Native checkpoints, workflow
 checkpoints, owner-affine captures, and supported portable state files have
-separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
+separate contracts; see [Native session state](../state/NATIVE_SESSION_STATE.md).
 
 ### 5.1 Server-side identity is unaffected
 
@@ -2304,7 +2304,7 @@ already has one is refused instead of queued.
 
 ✅ **Implemented for admitted independent Native CPU and ORT reference owners.**
 The current signed policy, capability selection, quota behavior and physical
-slot contract are documented in [`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md).
+slot contract are documented in [`../PARALLEL_SERVING.md`](../server/PARALLEL_SERVING.md).
 `WorkerPool` owns N handles; each engine is constructed and destroyed on its
 actual owner thread. Startup is transactional and retains resource authority
 until all already-started owners have joined on failure.

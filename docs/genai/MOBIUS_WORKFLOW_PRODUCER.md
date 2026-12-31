@@ -4,7 +4,7 @@ This document records the Mobius producer contract and its measured
 cross-repository evidence. The runtime-wide source of truth is
 [`INFERENCE_METADATA_DECISIONS.md`](INFERENCE_METADATA_DECISIONS.md), and the
 general producer surface is
-[`WORKFLOW_POLICY_COMPONENTS.md`](../WORKFLOW_POLICY_COMPONENTS.md).
+[`WORKFLOW_POLICY_COMPONENTS.md`](WORKFLOW_POLICY_COMPONENTS.md).
 
 Mobius emits the concise public workflow source form. The only control primitives are
 `sequence`/`steps`, `invoke`, `loop`, `branch`, and `emit`.
@@ -134,8 +134,8 @@ contract:
 
 ## Execution islands and graph capture
 
-Serialized component boundaries preserve policy modularity; they do not require separate ORT
-sessions, kernel launches, host round trips, or CUDA Graphs. After artifact loading, override
+**Planning target.** Serialized components can share a compiled region.
+The provider determines actual session, kernel and capture boundaries. After artifact loading, override
 selection, validation, and SSA lowering, the generic planner may link adjacent pure ONNX invokes
 on the same device into an execution island (or equivalent linked composite session). Intermediate
 SSA values stay device-resident and optimizer-visible. Decoder logits processors, sampler,
@@ -161,7 +161,7 @@ the island's component list and device, eligibility decision, capture/replay cou
 fallback reason.
 
 Release benchmarking and the native-equivalence acceptance gate are defined in
-[`WORKFLOW_PERFORMANCE_CONFORMANCE.md`](../WORKFLOW_PERFORMANCE_CONFORMANCE.md).
+[`WORKFLOW_PERFORMANCE_CONFORMANCE.md`](../testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md).
 
 ### Decoder KV boundary
 
@@ -429,7 +429,7 @@ shared Engine conversation executor.
 
 This section covers pre-typed external packages. For bare GGUF, Mobius emits
 logical Float32 K/V ports and Native selects the physical representation
-[at execution time](../BARE_GGUF_IMPORT.md#independent-attention-cache-precision).
+[at execution time](BARE_GGUF_IMPORT.md#independent-attention-cache-precision).
 
 FP8 KV storage is a property of the *attention operator*, not of the cache
 tensor alone: the scales that dequantize the cache on read are node inputs
@@ -496,7 +496,7 @@ budget and cancellation boundaries; an unfinished audio-input wrapper is
 closed before admitting a subsequent turn.
 
 That is not a full-duplex capability declaration. See
-[`BARE_GGUF_IMPORT.md`](../BARE_GGUF_IMPORT.md) for admission of original
+[`BARE_GGUF_IMPORT.md`](BARE_GGUF_IMPORT.md) for admission of original
 companion sources and explicitly supplied math constants.
 
 ## Compact examples

@@ -11,14 +11,14 @@ It takes one command and creates its own model.
 | Choose a graph interface | Start with |
 | --- | --- |
 | A graph and a loop you control | [Pass a state value](#pass-a-state-value) with `InvocationSession` |
-| Choosing one decoder plan or two | [Compare cold startup, warm generation and state transfer](benchmarks/decoder-plans.md) |
+| Choosing one decoder plan or two | [Compare cold startup, warm generation and state transfer](../benchmarks/decoder-plans.md) |
 | Standard ONNX Attention with separate K and V inputs | [Read a paged history](#read-a-paged-history-from-onnx-attention) and check which execution path ran |
 | ONNX Attention with past and present ports | [Append and reuse the result](#append-through-onnx-attention-and-reuse-the-result) even with intermediate `Identity` nodes |
 | A fixed KV bank updated by position | [Check the required rows before import](#initialize-or-restore-a-fixed-kv-bank) and share it with an append session |
 | A move to another session with limited memory | [Set a Host memory limit](#move-state-with-a-host-memory-limit) and retry from the original version |
 | Several calls that must agree on the same version | [Bind named slots](#bind-named-slots) and publish together |
 | A package that declares the loop and state groups | [Run a workflow](#run-a-workflow) with tensor inputs or a generation request |
-| A package with private state inside one Python call | [Load a directory or archive](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
+| A package with private state inside one Python call | [Load a directory or archive](../../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history) and set a KV row bound |
 
 | Read a large history | Start with |
 | --- | --- |
@@ -28,8 +28,8 @@ It takes one command and creates its own model.
 | A decoder that needs only some logits | [Select logits before projection](#select-logits-before-projection) and keep the full KV append |
 | A custom reader that uses one KV field | [Read only keys or only values](#read-only-keys-or-only-values) with a smaller Host staging budget |
 | Several Attention nodes reading the same keys and values | [Share one history across query head counts](#share-one-history-across-query-head-counts) and pass one padding mask |
-| A KV reader that already knows which keys are visible | [Pass logical key ranges](validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
-| An ONNX exporter that inserts broadcast axes separately | [Keep padding and positions compact](architecture/STATE_OPERATORS.md#exporting-compact-broadcasts) and check whether the session stayed on pages |
+| A KV reader that already knows which keys are visible | [Pass logical key ranges](../validation/state-kv/README.md#pass-visible-key-ranges) to avoid building a dense Boolean or zero/negative-infinity mask. Keep additive rows for other bias values. |
+| An ONNX exporter that inserts broadcast axes separately | [Keep padding and positions compact](../architecture/STATE_OPERATORS.md#exporting-compact-broadcasts) and check whether the session stayed on pages |
 
 | Choose what to publish | Start with |
 | --- | --- |
@@ -56,16 +56,16 @@ It takes one command and creates its own model.
 | A Native session with an edited prompt | [Reuse a complete prefix](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-after-a-prompt-edit) from live state, a recurrent checkpoint or RAM/SSD blocks |
 | Two Native sessions with common instructions | [Request a checkpoint once](NATIVE_SESSION_STATE.md#reuse-a-checkpoint-without-repeating-the-hint) and let the next session select a complete prefix |
 | A batch of requests from different users | [Run the scoped batch example](NATIVE_SESSION_STATE.md#reuse-a-prefix-in-a-continuous-batch) to share eligible blocks only within each authorized group |
-| A Rust service selecting a candidate after a tool returns | [Append exact tokens, select a branch and undo](RUST_SERVING.md#choose-a-branch-and-keep-an-undo-point) by public session name and committed version |
-| A cleanup job for an old branch | [Close at the observed version](RUST_SERVING.md#discard-only-the-turn-you-observed) so a later edit or a replacement session survives |
+| A Rust service selecting a candidate after a tool returns | [Append exact tokens, select a branch and undo](../server/RUST_SERVING.md#choose-a-branch-and-keep-an-undo-point) by public session name and committed version |
+| A cleanup job for an old branch | [Close at the observed version](../server/RUST_SERVING.md#discard-only-the-turn-you-observed) so a later edit or a replacement session survives |
 | A Rust service moving a live session between workers | [Guard the next write with the destination version](NATIVE_SESSION_STATE.md#use-the-published-session-version) even when another turn finishes during handoff |
-| Independent text prompts or chats in a Rust service | [Partition prefix reuse](RUST_SERVING.md#partition-prefix-reuse-across-requests) and inspect hits in buffered or streamed responses |
+| Independent text prompts or chats in a Rust service | [Partition prefix reuse](../server/RUST_SERVING.md#partition-prefix-reuse-across-requests) and inspect hits in buffered or streamed responses |
 | A recurrent model moving between a batch and a named session | [Save an exact checkpoint](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session) even with the block store disabled |
 | Multiple sessions using LoRA or frozen request tensors | [Share conditioned prefixes](NATIVE_SESSION_STATE.md#share-conditioned-prefixes) inside an authorized scope |
 
 ## Run a streaming sum
 
-From the repository root, run the [complete Rust example](../crates/nxrt-engine/examples/streaming_sum.rs).
+From the repository root, run the [complete Rust example](../../crates/nxrt-engine/examples/streaming_sum.rs).
 It builds a one-field model in memory and runs it on the Native CPU provider.
 You need no model files, inference metadata, accelerator or ONNX Runtime.
 
@@ -138,13 +138,13 @@ Use a graph with native state ports. Match the names, field types and
 initial values to its signature. For a model with KV history, use
 [`KvOwner` and `empty`](#pass-a-state-value) instead of the sum bundle.
 For a standard ONNX graph with ordinary past and present tensors, see
-[sharing a history with a standard ONNX graph](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph).
+[sharing a history with a standard ONNX graph](../architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph).
 For a deployed package with its own loop, [run the workflow](#run-a-workflow).
 
 ## Try it on CPU
 
 To try KV history, cancellation and package checkpoints, run this from
-the repository root with [Bazel](../bazel/README.md).
+the repository root with [Bazel](../../bazel/README.md).
 The tests create the graphs and a tiny package locally. No model download,
 accelerator or ORT installation is needed.
 
@@ -158,7 +158,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_output=all --nocache_test_results
 ```
 
-Expect four passes. The [workflow example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs)
+Expect four passes. The [workflow example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs)
 saves one turn, closes the engine, changes KV storage and resumes. It
 prints the following token IDs. A restart from empty state would repeat
 `[4, 5]` on the same input. The resumed run matches the uninterrupted one.
@@ -177,7 +177,7 @@ version and verify that a failed or cancelled write leaves both slots intact.
 
 Use this path when your application already owns the loop. Load just the
 graph and its weights. No inference metadata is required. In the
-[`stream_one_value` test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs),
+[`stream_one_value` test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/checkpoint_example.rs),
 `decode.onnx` has tensor inputs `q` and `x`, state input `a`, tensor
 output `z` and state output `a_out`. Here is the in-memory part of that
 example, with an explicit Native CPU provider.
@@ -205,15 +205,15 @@ pins the same version. Drop unused pins to let the store reclaim space.
 
 - If the graph leaves KV dimensions unresolved, use `empty_with` with
   explicit geometry. The 32 above is a capacity in rows.
-- For standard ONNX past and present tensors, [bind the K/V ports](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
+- For standard ONNX past and present tensors, [bind the K/V ports](../architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
   with `InvocationSession::from_tensor_kv`. Verify layer, position and
   head conventions before sharing a history.
 - If your tensor graph writes consecutive positions into a fixed K/V bank,
-  [bound attention reads to the written prefix](architecture/STATE_OPERATORS.md#bound-attention-reads-to-the-written-prefix)
+  [bound attention reads to the written prefix](../architecture/STATE_OPERATORS.md#bound-attention-reads-to-the-written-prefix)
   before creating the session. You can supply padding and score bias as
   key vectors without building a full causal grid for each query.
-- For a recurrent model, keep hidden and cell fields in one [TensorBundle](architecture/STATE_OPERATORS.md#fixed-tensor-bundles).
-  For [random draws](architecture/STATE_OPERATORS.md#stochastic-workloads),
+- For a recurrent model, keep hidden and cell fields in one [TensorBundle](../architecture/STATE_OPERATORS.md#fixed-tensor-bundles).
+  For [random draws](../architecture/STATE_OPERATORS.md#stochastic-workloads),
   retaining the same stream state permits replay. Split the stream to
   draw independently on sibling branches.
 
@@ -277,7 +277,7 @@ state until the call succeeds and you choose to adopt the successors.
 
 The generation workflow binds a shared rank-one index input. A
 [packaged tensor workflow](#start-a-packaged-decoder-with-a-symbolic-batch)
-can also bind per-lane indices. The [two-lane example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+can also bind per-lane indices. The [two-lane example](../../crates/onnx-transformers-importer/tests/support/dense_history.rs)
 builds a local checkpoint and checks each layer against full-prefix replay.
 
 ```sh
@@ -333,7 +333,7 @@ still checks the real inputs and state. Never retry a failed execution
 on another plan just because the shape matched.
 
 For independent requests, group only compatible work. With empty KV and
-one precision, the [CPU example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+one precision, the [CPU example](../../crates/onnx-transformers-importer/tests/support/dense_history.rs)
 groups by segment length and requested row count. Two four-token
 requests with one row each run together, then move to a two-lane
 single-token specialization. A three-token request for two rows uses
@@ -383,7 +383,7 @@ and call `start(&[])`. If a consumer requires populated rows or other KV
 dimensions remain unknown, supply [initial K/V tensors](#run-a-workflow)
 to a required slot instead.
 
-The [complete fixture](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+The [complete fixture](../../crates/onnx-transformers-importer/tests/support/dense_history.rs)
 builds a two-shard checkpoint, adds the workflow to the export only,
 and writes a single `.nxrtpackage` with `WeightExport::External`.
 It removes the source before opening the archive and compares both
@@ -441,7 +441,7 @@ staging bytes. Model outputs and kernel workspace have separate costs.
 - For standard attention, use `KVAttention` to let a compatible execution
   provider read pages directly. A one-field tensor still spans every row.
 
-Run the [CPU tests](../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
+Run the [CPU tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
 for dense, paged and contiguous histories, shared inputs and failed exports.
 
 ```sh
@@ -505,7 +505,7 @@ Every use of that field must be a supported `Shape` or `Size` query
 directly after the read. Other uses, nested graphs and reads of an appended
 successor keep ordinary execution. No inference manifest or option is needed.
 
-The [32K test](../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
+The [32K test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/read.rs)
 asks for two equivalent length slices, a four-axis value shape and an
 element count. These fit in 48 bytes of Host input storage because the
 length slices share one scalar-sized vector. No KV payload is exported.
@@ -518,7 +518,7 @@ bazelisk test //:nxrt-engine-test-state_kv_pages --test_arg=invoke::read::descri
 ## Read a paged history from ONNX Attention
 
 Use this when a standard ONNX graph reads existing keys and values.
-The [runnable example](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/extents.rs)
+The [runnable example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/extents.rs)
 builds an opset 29 graph with inputs `q, k, v` in that order and output
 `y`. It needs no inference metadata, model download or ORT library.
 Run it from the repository root.
@@ -562,7 +562,7 @@ assert_eq!(result.tensor("y")?.to_vec_f32(), [6., 1.]);
 ```
 
 With `present: None`, reuse `history` for the next query. To append,
-[bind the two present outputs](architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
+[bind the two present outputs](../architecture/STATE_OPERATORS.md#sharing-a-history-with-a-standard-onnx-graph)
 and pass the returned state to the next call.
 
 **Check the result.** This graph passes the full key length to the
@@ -594,7 +594,7 @@ identifies the row kernel and `reader.has_tensor_projection()` stays
 false after the call. The private broadcast can consume the flags
 directly. Exposing the computed lengths as an output preserves them
 and can require tensor execution. If binding fails, check K/V order
-and [how the graph computes valid lengths](architecture/STATE_OPERATORS.md#express-full-lengths-in-standard-onnx).
+and [how the graph computes valid lengths](../architecture/STATE_OPERATORS.md#express-full-lengths-in-standard-onnx).
 Use an ordinary tensor session if the state transition cannot be proven.
 
 ### Append through ONNX Attention and reuse the result
@@ -670,7 +670,7 @@ directly. The two names refer to the same rows. Feeding both old inputs
 straight through `Identity` does not create an update. Use `present: None`
 for a read-only history.
 
-Run the [public output examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired.rs)
+Run the [public output examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired.rs)
 from the repository root.
 
 ```sh
@@ -683,7 +683,7 @@ Expect three passes. The append example reads one existing row and
 appends one zero row. Both fused Attention and paired Concat return
 `[1, 2]` with zero history exports before the explicit export check.
 The second example keeps an extra key output accessible as a tensor.
-The [indexed example](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+The [indexed example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
 overwrites row 3 of an eight-row bank. With two rows per page, it copies
 one page and shares the other three with the old version.
 
@@ -700,7 +700,7 @@ per key and two per value. Keep the owner capacity at eight rows.
 Allow nine pages in the pool to run the restore below with both the
 original and the updated bank still live (four original pages, one
 changed page, four restored pages). The
-[example graph](../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
+[example graph](../../crates/nxrt-engine/tests/state_kv_pages/invoke/paired/replacements.rs)
 lists past K then V as its first two inputs and returns V then K.
 Here the model permits zero-filled initial rows and accepts a
 `[batch, updates]` position tensor.
@@ -833,10 +833,10 @@ if request_cancelled {
 Cancellation after evaluation can still abort publication. Discard the
 private candidate and retry from the pinned base with a fresh ticket.
 For a managed workflow with tensor carries, use the existing
-[workflow handoff](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines)
+[workflow handoff](../genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines)
 to transfer the whole bundle.
 
-The [Native CPU test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+The [Native CPU test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 uses a deliberately denied test artifact to verify the selection boundary.
 It then migrates two histories of different lengths, cancels, retries,
 and compares both histories with a dense continuation.
@@ -879,7 +879,7 @@ consumer.plan_migration(&mut state, max_copy_bytes)?
     .install()?;
 ```
 
-The [two-slot example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+The [two-slot example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 starts with both limits set to 72 bytes, enough to copy two 32-byte
 histories and an 8-byte tensor. If the second import
 now needs 32 bytes of scratch, the call fails before importing that slot.
@@ -954,9 +954,9 @@ bazelisk test //:nxrt-engine-test-state_kv_pages \
   --test_arg=different_query_heads --test_output=all
 ```
 
-The [append example](../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
+The [append example](../../crates/nxrt-engine/tests/state_kv_pages/replica/dispatch.rs)
 checks the six and twelve output floats, one page write and a retry
-after a bad mask. The [read-only example](../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
+after a bad mask. The [read-only example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/scores/normalizer.rs)
 uses different query lengths as well. It compares dense execution,
 native paged reads and reloaded ONNX, including one log normalizer per
 query position and head. For paged rows, use static positive query head
@@ -966,7 +966,7 @@ serve a reader with three query heads.
 ## Bind named slots
 
 A slot names a value across calls, even when graph port names differ.
-The [two-session example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
+The [two-session example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots.rs)
 uses a shared `KvOwner` and changes graph sessions after the first call.
 Sharing weights alone grants no access to a history.
 
@@ -1007,8 +1007,8 @@ assert_eq!(fork.pin()?.get().get("first")?.history()?.length, 1);
   outputs to downstream consumers only after publication succeeds.
 - Reserve against the exact version you read. On a stale version, reread
   and decide whether the request still applies. A fork has its own version.
-- See [creating the head and binding the producer](architecture/STATE_OPERATORS.md#managed-slots-in-memory)
-  and [budgeting concurrent writes](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
+- See [creating the head and binding the producer](../architecture/STATE_OPERATORS.md#managed-slots-in-memory)
+  and [budgeting concurrent writes](../genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append).
 
 ## Commit application data with slots
 
@@ -1019,7 +1019,7 @@ Here `C` is the index of the next unread sample. A decoder could use a
 struct containing its sampler checkpoint and pending token.
 
 Start with the zero state and bound `step` from the
-[streaming sum test](../crates/nxrt-engine/examples/streaming_sum.rs).
+[streaming sum test](../../crates/nxrt-engine/examples/streaming_sum.rs).
 The application reads two samples and accepts only the first.
 
 ```rust,ignore
@@ -1067,7 +1067,7 @@ use a state port. If you need only graph state, keep using
 
 **Using managed components.** If your program already maps component
 ports to slot groups, keep those bindings. For the
-[two-group example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs),
+[two-group example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs),
 the second slot needs an initial value. The first slot starts empty.
 
 ```rust,ignore
@@ -1102,7 +1102,7 @@ Suppose you try several corrections to a sensor reading. One correction
 itself has two alternatives. You want one of those alternatives on the
 main stream and still need the original correction for comparison.
 
-Starting from `head`, `step` and `value` in the [streaming sum example](../crates/nxrt-engine/examples/streaming_sum.rs),
+Starting from `head`, `step` and `value` in the [streaming sum example](../../crates/nxrt-engine/examples/streaming_sum.rs),
 replace the code from `// Try a corrected reading` up to `Ok(())` with
 the following code. The root starts at 2.
 
@@ -1135,14 +1135,14 @@ Pair each live intermediate with the fork point it issued. List the
 pairs from the root's child toward the selected snapshot. For one direct
 child, use `promote`. For managed components, use
 `root.promote_path(&outer, &[(&trial, &inner)], &winner)?` with a
-`ManagedSnapshot`. A [workflow checkpoint](genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
+`ManagedSnapshot`. A [workflow checkpoint](../genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
 carries its own fork points.
 
 The selected pin can outlive its leaf. The root and each intermediate
 must still match the versions at which their forks were authorized.
 Restoring the same data advances the version. On conflict, keep the
 candidate for inspection and reevaluate it against the latest inputs.
-See [atomic selection and replay](architecture/STATE_OPERATORS.md#selecting-a-descendant-in-one-commit)
+See [atomic selection and replay](../architecture/STATE_OPERATORS.md#selecting-a-descendant-in-one-commit)
 for failure cases and a runnable two-slot test.
 
 ## Keep selected calls private until a decision
@@ -1188,7 +1188,7 @@ pub fn select_chunks(
   `pending.then(consumer, &[], second)?.then(consumer, &[], third)?`
   and call `publish()`. This skips trajectory tracking entirely.
 
-[How slot snapshots are budgeted](architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
+[How slot snapshots are budgeted](../architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
 explains when an earlier choice still needs storage. The same operations
 are available on `ManagedComponents` and `ManagedTrajectory`.
 
@@ -1252,8 +1252,8 @@ remaining choices and `latest_retained_at_or_before` to preview a cut.
   sampler or application data keyed to the same invocation IDs. Deliver
   effects only after publication.
 
-Run the [two-slot comparison and fault tests](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
-and the [paged KV, recurrent and RNG example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
+Run the [two-slot comparison and fault tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs)
+and the [paged KV, recurrent and RNG example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/bundle.rs)
 on CPU from the repository root.
 
 ```sh
@@ -1340,7 +1340,7 @@ the shorter input.
 For example, you can feed token IDs directly if each row goes through
 an immutable embedding table, feature normalization and a projection.
 There is no need to export K/V or split the graph at the embedding.
-See the [projection examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
+See the [projection examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/projected.rs)
 for both opaque ports and ONNX tensor pairs.
 
 **Several decoder layers.** Bind every layer's history to a separate
@@ -1363,7 +1363,7 @@ Feed the context into the next block and expose `next` as this slot's
 successor. This needs no triangular mask input. Keep any additional
 mask your model requires. If a later write depends on such a masked
 read, use a shorter run instead. See the
-[conditions for a safe cut](architecture/STATE_OPERATORS.md#selecting-rows-inside-one-invocation).
+[conditions for a safe cut](../architecture/STATE_OPERATORS.md#selecting-rows-inside-one-invocation).
 
 **Rotary positions.** Supply one position per proposed row, including
 rows you may later reject. For example, accepting two rows from positions
@@ -1371,7 +1371,7 @@ rows you may later reject. For example, accepting two rows from positions
 order. It does not count distinct IDs or truncate the lookup table.
 You can also supply matching cosine and sine rows. A mismatch in any
 required input rejects the proposal before the write. See
-[which phase computations permit a cut](architecture/STATE_OPERATORS.md#rotary-projections).
+[which phase computations permit a cut](../architecture/STATE_OPERATORS.md#rotary-projections).
 
 **Stage four rows.** Start with a [bound writer](#bind-named-slots)
 and a store that supports exact prefix selection. These are the input
@@ -1448,10 +1448,10 @@ If you have a `NonZeroUsize`, pass `count.get()`. The direct shortcut
   Selection and correction consume the attempt. An invalid count, a
   failed correction or cancellation leaves the committed state unchanged.
 
-Run the [direct and managed examples](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
+Run the [direct and managed examples](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/chunk.rs)
 on CPU. They check all five choices from zero through four, compare
 the next read with a serial run and exercise a failed correction. The
-[three-layer example](../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
+[three-layer example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/stack/embedded.rs)
 starts with one saved token. After accepting two of four new tokens,
 each history has three rows. The next session reads those rows directly,
 even when switching between opaque inputs and recognized tensor pairs.
@@ -1500,9 +1500,9 @@ be published. Nothing is replayed or committed.
 The byte query is optional. It measures intermediate slot backing beyond
 the base and the tip. A store without accounting can still release choices.
 A snapshot can share all its pages, and an earlier prefix may still need
-a later snapshot. Check the [recovery rules](architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
+a later snapshot. Check the [recovery rules](../architecture/STATE_OPERATORS.md#recovering-a-selected-boundary)
 before reducing `limit_snapshots`. For an ordered stream that must deliver
-every accepted output, use [workflow turns](genai/AUTHORING_GUIDE.md#release-workers-after-scoring).
+every accepted output, use [workflow turns](../genai/AUTHORING_GUIDE.md#release-workers-after-scoring).
 
 ### Preview which steps fit
 
@@ -1524,7 +1524,7 @@ pub fn keep_recent(
 }
 ```
 
-In the [two-slot CPU example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs),
+In the [two-slot CPU example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/recovery.rs),
 each slot uses 16 bytes per row. At step 3 the slots have four and five
 rows. Keeping step 3 costs 144 bytes. You must be able to restore both.
 
@@ -1544,7 +1544,7 @@ Repeat the query after advancing. It reserves no memory and does not
 change the snapshot count limit.
 
 Use the same methods on `ManagedTrajectory`. For a package that must
-deliver outputs in order, [budget workflow workers](genai/AUTHORING_GUIDE.md#release-workers-after-scoring)
+deliver outputs in order, [budget workflow workers](../genai/AUTHORING_GUIDE.md#release-workers-after-scoring)
 instead. Run both CPU examples and the prefix case with
 
 ```sh
@@ -1589,7 +1589,7 @@ capacity and legal inputs. A key mask cannot establish this bound.
 For unequal lengths, group compatible lanes or run separate calls.
 Use a shorter legal invocation for updates without an exact prefix cut.
 
-The [split ONNX example](../crates/onnx-transformers-importer/tests/support/dense_history.rs)
+The [split ONNX example](../../crates/onnx-transformers-importer/tests/support/dense_history.rs)
 binds `prompt_past.0` and `step_past.0` to the same logical slot with
 one owner. It runs a one-token prompt, verifies a chunk in the other
 session and returns to the first session after accepting a prefix.
@@ -1603,30 +1603,30 @@ bazelisk test //:onnx-transformers-importer-test-llama_native --test_arg=split_d
 
 When the package owns the loop, it supplies slot bindings and groups.
 For tensor workflows that must deliver every accepted output, see
-[retaining only selected workers](genai/AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind).
+[retaining only selected workers](../genai/AUTHORING_GUIDE.md#retain-a-worker-only-where-you-might-rewind).
 You can keep all four outputs while allowing rewind only after turns 2 and 4.
 To reuse a committed turn after the original session closes, see
-[forking a saved turn](genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker).
+[forking a saved turn](../genai/WORKFLOW_CHECKPOINTS.md#fork-a-saved-turn-without-the-source-worker).
 When several candidates share an intermediate result, you can
-[publish a nested choice](genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
+[publish a nested choice](../genai/WORKFLOW_CHECKPOINTS.md#publish-a-nested-choice-without-changing-intermediate-branches)
 in one step and keep the intermediate available for other trials.
 For named sessions on one `Engine`, see
 [selecting a live or saved descendant](NATIVE_SESSION_STATE.md#choose-a-nested-result-on-one-engine).
 For a serving worker, [lease the full selection path](NATIVE_SESSION_STATE.md#select-a-nested-result-under-serving-leases).
 If the parent advanced while you were scoring a candidate,
-[recover the candidate](genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
+[recover the candidate](../genai/WORKFLOW_CHECKPOINTS.md#keep-a-candidate-when-promotion-fails)
 and continue independently.
 
 For a tensor-driven application with private state, use
-[`nxrt.load`](../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history)
+[`nxrt.load`](../../crates/nxrt-python/README.md#run-a-workflow-with-private-kv-history)
 or Rust's `nxrt_engine::application::ApplicationModel::open`. The same
 root workflow runs from a directory or a `.nxrtpackage` archive. Bind
-only the [application inputs](genai/AUTHORING_GUIDE.md#application-inputs).
+only the [application inputs](../genai/AUTHORING_GUIDE.md#application-inputs).
 In Rust, set `EngineConfig::context_limit` to a positive row count if the
 package leaves KV capacity to the host. The
-[Rust loop example](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+[Rust loop example](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 appends twice to two histories, reads the mean and starts fresh on the next call.
-To retain a turn, open a [managed workflow](genai/MODEL_PACKAGE.md#binding-a-managed-engine-in-rust)
+To retain a turn, open a [managed workflow](../genai/MODEL_PACKAGE.md#binding-a-managed-engine-in-rust)
 once and keep its state. For example, if the package declares a required
 KV slot named `left`, supply its initial key and value tensors in that order.
 
@@ -1641,13 +1641,13 @@ let second = workflow.run_tensors(&mut state, second_inputs)?;
 Use `workflow.start(&[])?` when all slots initialize themselves. Pass the
 same state to continue or start another state for an independent request.
 To evaluate several turns before deciding, use a
-[bounded workflow attempt](genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
+[bounded workflow attempt](../genai/AUTHORING_GUIDE.md#selecting-a-prefix-of-whole-turns).
 Budget every execution, including discarded turns. After a rewind,
-[choose by turn ID](genai/AUTHORING_GUIDE.md#choose-a-turn-after-a-rewind)
+[choose by turn ID](../genai/AUTHORING_GUIDE.md#choose-a-turn-after-a-rewind)
 so a delayed decision cannot commit a replacement with the same output
 position.
 
-The [required-slot test](../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+The [required-slot test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 shows how an invalid seed is rejected before any turn runs.
 
 For a self-contained text generation package with a tokenizer and a
@@ -1659,19 +1659,19 @@ nxrt generate assistant.nxrtpackage --prompt "Hello" --stream
 ```
 
 Use your own generation package here. The CPU checks above use token IDs
-directly in Rust. See [package requirements and serving](genai/MODEL_PACKAGE.md#inspecting-running-and-serving-the-root-workflow)
+directly in Rust. See [package requirements and serving](../genai/MODEL_PACKAGE.md#inspecting-running-and-serving-the-root-workflow)
 for the command-line path.
 
 | What should survive? | What to use |
 | --- | --- |
-| A single KV value or bundle under your own loop | [Stream a bare value](genai/WORKFLOW_CHECKPOINTS.md#stream-a-single-kv-value-from-a-bare-graph) and keep its geometry and other state yourself |
-| A running session moving to a trusted peer | [Live handoff](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines) after checking the destination and memory budget |
+| A single KV value or bundle under your own loop | [Stream a bare value](../genai/WORKFLOW_CHECKPOINTS.md#stream-a-single-kv-value-from-a-bare-graph) and keep its geometry and other state yourself |
+| A running session moving to a trusted peer | [Live handoff](../genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines) after checking the destination and memory budget |
 | A client retries after the worker restarted | [Save the reply with the exact session version](NATIVE_SESSION_STATE.md#save-a-reply-and-its-exact-session-together) and return it without a second inference |
-| A named workflow session across process restarts | Keep the same package and a [checkpoint of the committed session](genai/WORKFLOW_CHECKPOINTS.md) |
+| A named workflow session across process restarts | Keep the same package and a [checkpoint of the committed session](../genai/WORKFLOW_CHECKPOINTS.md) |
 
 ## Choose a session name
 
-Try the [two-turn example](../crates/nxrt-engine/examples/pipeline_session.rs)
+Try the [two-turn example](../../crates/nxrt-engine/examples/pipeline_session.rs)
 from the repository root. It uses a bundled model on Native CPU.
 
 ```sh
@@ -1731,7 +1731,7 @@ user resets the conversation. The session ID still matches. Attaching the
 features to that ID would put the old recording into the new conversation.
 Capture the version **before** starting the work and keep it with the result.
 
-Run the [Rust example](../crates/nxrt-engine/examples/versioned_inputs.rs)
+Run the [Rust example](../../crates/nxrt-engine/examples/versioned_inputs.rs)
 on the bundled Native CPU decoder. It supplies synthetic features directly,
 so it needs no microphone, model download or ONNX Runtime.
 
@@ -1779,7 +1779,7 @@ or reconcile it with the current conversation. Blindly replacing the stamp
 would defeat the check. After a delivery error inspect the version while
 you still own the Engine. A stream may have published a prefix, and a
 workflow may have committed its entire turn before the callback failed.
-On a serving worker, retain the [individual turn receipt](RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+On a serving worker, retain the [individual turn receipt](../server/RUST_SERVING.md#check-what-survived-an-interrupted-stream)
 before disconnecting so that a later edit cannot obscure the failed turn's position.
 
 ### Check what the workflow committed
@@ -1813,7 +1813,7 @@ acknowledgements separately. The total session position can include prompt
 tokens. Other streaming paths may commit a prefix, so the absence of this
 error alone does not prove rollback.
 
-The [DFlash test](../crates/nxrt-engine/tests/dflash_flat_block.rs) injects
+The [DFlash test](../../crates/nxrt-engine/tests/dflash_flat_block.rs) injects
 failures before the first callback and during the second, then compares
 the next turn with uninterrupted generation. To run it on CPU, use
 
@@ -1832,7 +1832,7 @@ The target processes just the proposal during verification and one token
 on resume. It still reads previous KV. A dense graph may still copy the
 history when it produces its next cache.
 
-Run the [suffix tests](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
+Run the [suffix tests](../../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
 from the repository root with the included tiny CPU package.
 
 ```sh
@@ -1844,7 +1844,7 @@ These tests compare resumed logits and KV with fresh execution, check
 the next random draw after cancellation and verify that CPU branches
 reuse input buffers while keeping their own histories.
 
-Here is one iteration using the tests' [request builders and greedy selector](../crates/nxrt-engine/tests/common/chained.rs).
+Here is one iteration using the tests' [request builders and greedy selector](../../crates/nxrt-engine/tests/common/chained.rs).
 The `chained` module belongs to the example. For your own package, supply
 its auxiliary inputs and substitute its logits binding and token policy.
 
@@ -1964,7 +1964,7 @@ from the **first** prefix, keep the result of that verification call.
 The name A alone identifies neither the prefix nor the draft state.
 
 Use this low-level API for a package with `proposal_execution.kind: chained`.
-This example follows the [greedy fixture](../crates/nxrt-engine/tests/common/chained.rs).
+This example follows the [greedy fixture](../../crates/nxrt-engine/tests/common/chained.rs).
 Its verification request covers the nonempty committed `tokens` and the
 target emits `logits`. Use your own target's output binding and sampling
 policy. Width includes the guaranteed token and must fit `max_proposal_width`.
@@ -2000,7 +2000,7 @@ contains the rejected input `8`. Keep the rows for `[2, 7]`, commit
 If all drafts match, the target's extra prediction is also pending.
 
 Verify the prefix plus the proposal in a **new** retained pass. The
-fixture's [helpers](../crates/nxrt-engine/tests/common/chained.rs) build
+fixture's [helpers](../../crates/nxrt-engine/tests/common/chained.rs) build
 the request and align predictions starting at the last prefix position.
 For complete append histories starting at zero, recover as follows.
 
@@ -2030,7 +2030,7 @@ leaves the map intact. Normal workflow calls can update a named session,
 so use an isolated branch for tentative work. Editing `saved` cannot
 rewind a live session.
 
-Run the [two-session example](../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
+Run the [two-session example](../../crates/nxrt-engine/tests/gemma4_chained_workflow.rs)
 on CPU. It verifies A, B, A in order, then expects drafts `[2, 7, 8]`,
 `[2, 9, 10]` and `[2, 8, 7]` from those three results.
 
