@@ -101,11 +101,10 @@ impl Discovery<'_> {
             let node = graph.node(nid);
             if node.domain() != nxrt_ir::RUNTIME_DOMAIN
                 || node.op_type != nxrt_ir::packed_matmul::OP
-                || node.version != Some(1)
             {
                 continue;
             }
-            let Ok(meta) = nxrt_ir::dequantize_packed::Metadata::from_node(node) else {
+            let Some(meta) = fp32_bank(graph, node) else {
                 continue;
             };
             let &[n, k] = meta.shape() else { continue };
@@ -143,29 +142,28 @@ impl Discovery<'_> {
                 let w2 = n2.inputs()[1].unwrap();
                 let o1 = n1.outputs()[0].unwrap();
                 let o2 = n2.outputs()[0].unwrap();
-                if !admit!(
-                    DriftParallelPacked,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    *first,
-                    [*second],
-                    [o2]
-                ) {
+                let op = Q8KvPair {
+                    activation: act,
+                    weights_a: w1,
+                    weights_b: w2,
+                    out_a: o1,
+                    out_b: o2,
+                    bias_a: None,
+                    bias_b: None,
+                };
+                if op.matrix(graph).is_none()
+                    || [o1, o2]
+                        .into_iter()
+                        .any(|v| !self.layout.selection.exposed(v) && graph.consumers(v).is_empty())
+                    || !self.layout.selection.commit(
+                        selection::Candidate::new(*first, [*second]).publish([o2]),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftParallelPacked, api),
+                    )
+                {
                     continue;
                 }
-                self.quantized.q8_kv_pairs.insert(
-                    *first,
-                    Q8KvPair {
-                        activation: act,
-                        proj_a: *first,
-                        proj_b: *second,
-                        weights_a: w1,
-                        weights_b: w2,
-                        out_a: o1,
-                        out_b: o2,
-                    },
-                );
+                self.quantized.q8_kv_pairs.insert(*first, op);
             }
         }
         for &nid in &self.order {

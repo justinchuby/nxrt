@@ -201,7 +201,6 @@ operators! {
     NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
     FlatNorm(FlatStreamRms) => |ep, _id, value| ep.flat_norm(value);
     SplitProjection(Q8SplitGate) => |ep, id, value| ep.split_projection(id, value);
-    KvPair(Q8KvPair) => |ep, id, value| ep.kv_pair(id, value);
     HalfPair(Q8HalfPair) => |ep, id, value| ep.half_pair(id, value);
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);

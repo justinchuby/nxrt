@@ -36,44 +36,73 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn kv_pair(&mut self, id: NodeId, kv: Q8KvPair) -> Result<()> {
-        let graph = self.plan.graph;
-        let input_shape = logical_shape(graph, kv.activation)?;
-        let activation = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            kv.activation,
-        )?;
-        let weights_a = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            kv.weights_a,
-        )?;
-        let weights_b = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            kv.weights_b,
-        )?;
-        let out_a_shape = tensor(graph, kv.out_a)?.shape();
-        let out_b_shape = tensor(graph, kv.out_b)?.shape();
-        let ([a, b], biases) = self.packed_bias(id, [kv.out_a, kv.out_b])?;
-        let (va, vb) = crate::packed_matmul::emit_graph_q8_kv_pair(
-            &mut self.builder,
-            graph.node(kv.proj_a),
-            graph.node(kv.proj_b),
-            &activation,
-            &weights_a,
-            &weights_b,
-            &input_shape,
-            out_a_shape,
-            out_b_shape,
-            biases.each_ref().map(Option::as_ref),
-        )?;
-        self.inputs.values.insert(a, va);
-        self.inputs.values.insert(b, vb);
+    pub(super) fn kv_pair(&mut self, kv: Q8KvPair, selected: bool) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
+        let matrix = kv.matrix(g).ok_or_else(|| {
+            invalid("Q8ProjectionPair needs matching Q8_0 banks and channel biases")
+        })?;
+        let mut bind = |v| bind_value(g, &mut self.builder, &mut self.inputs.values, v);
+        let x = bind(kv.activation)?;
+        let weights = [bind(kv.weights_a)?, bind(kv.weights_b)?];
+        let biases = [
+            kv.bias_a.map(&mut bind).transpose()?,
+            kv.bias_b.map(bind).transpose()?,
+        ];
+        let input = logical_shape(g, kv.activation)?;
+        let output = logical_shape(g, kv.out_a)?;
+        let wire = tensor(g, kv.out_a)?.shape();
+        let paired = self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 32)
+            && (selected || enabled!(DriftParallelPacked, api));
+        let fused = std::array::from_fn(|i| {
+            biases[i]
+                .as_ref()
+                .filter(|_| paired && (selected || enabled!(DriftPackedBias, api)))
+        });
+        let values = if paired {
+            let (a, b) = crate::packed_matmul::emit_graph_q8_kv_pair(
+                &mut self.builder,
+                &matrix,
+                &x,
+                &weights[0],
+                &weights[1],
+                &input,
+                wire,
+                wire,
+                fused,
+            )?;
+            committed!(DriftParallelPacked, api);
+            [a, b]
+        } else {
+            let shape = logical_shape(g, kv.weights_a)?;
+            let mut project = |w| {
+                crate::packed_matmul::emit_matrix(
+                    &mut self.builder,
+                    &matrix,
+                    &x,
+                    w,
+                    &input,
+                    (DataType::Uint8, &shape),
+                    &output,
+                    self.plan.subgroup,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            [project(&weights[0])?, project(&weights[1])?]
+        };
+        for (i, mut value) in values.into_iter().enumerate() {
+            if fused[i].is_some() {
+                committed!(DriftPackedBias, api);
+            } else if let Some(bias) = &biases[i] {
+                value = self.builder.binary(Binary::Add, &value, bias)?;
+            }
+            self.inputs.values.insert([kv.out_a, kv.out_b][i], value);
+        }
         Ok(())
     }
 

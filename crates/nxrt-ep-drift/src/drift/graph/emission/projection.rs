@@ -268,8 +268,8 @@ impl Emitter<'_, '_> {
         let (vq, vg, vk, vv) = crate::packed_matmul::emit_graph_q8_qkv_gate(
             &mut self.builder,
             graph.node(q_proj_id),
-            graph.node(kv.proj_a),
-            graph.node(kv.proj_b),
+            &kv.matrix(graph)
+                .ok_or_else(|| invalid("QKV requires matching Q8_0 key and value banks"))?,
             &activation,
             &w_q,
             &w_k,

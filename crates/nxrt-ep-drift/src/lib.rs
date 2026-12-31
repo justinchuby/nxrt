@@ -1452,6 +1452,12 @@ impl ExecutionProvider for DriftProvider {
                     packed_matmul::parallel::accepts,
                 ),
             ));
+            if self.backend.builder_api.supports_subgroup()
+                && whole_partition_enabled()
+                && self.backend.supports_whole_graph()
+            {
+                passes.push(Box::new(drift::graph::FuseQ8Pair));
+            }
             passes.push(Box::new(
                 nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(
                     packed_matmul::accepts,

@@ -469,6 +469,19 @@ pub(super) fn discover<'g>(
             #[cfg(feature = "fusion-ablation")]
             api,
         )?;
+        // QKV upgrades take priority. Only surviving pairs own their bias
+        // operands. Store them on the wire before freezing the revision.
+        for &id in &plan.order {
+            if let Some(op) = plan.quantized.q8_kv_pairs.get_mut(&id) {
+                op.absorb_bias(
+                    graph,
+                    id,
+                    &mut plan.layout.selection,
+                    &mut plan.layout.skipped_views,
+                    || enabled!(DriftPackedBias, api),
+                );
+            }
+        }
         plan.routed_experts(
             device_info,
             #[cfg(feature = "fusion-ablation")]
@@ -591,7 +604,9 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.terminal.fused_ngram_hashes, Proof::NgramHash);
         schedule.place(&mut self.terminal.flat_norms, Proof::FlatNorm);
         schedule.place(&mut self.quantized.q8_split_gates, Proof::SplitProjection);
-        schedule.place(&mut self.quantized.q8_kv_pairs, Proof::KvPair);
+        for (id, kv) in self.quantized.q8_kv_pairs.drain() {
+            schedule.fixed(&mut signatures, id, kv.call());
+        }
         schedule.place(&mut self.quantized.q8_half_pairs, Proof::HalfPair);
         schedule.place(&mut self.terminal.scatter_pairs, Proof::ScatterPair);
         schedule.place(

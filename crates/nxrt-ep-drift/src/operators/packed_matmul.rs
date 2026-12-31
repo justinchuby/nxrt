@@ -3545,8 +3545,7 @@ fn pair_bias_ports<'a>(
 pub(crate) fn emit_graph_q8_qkv_gate(
     builder: &mut crate::drift::builder::Builder,
     q_proj: &Node,
-    k_proj: &Node,
-    v_proj: &Node,
+    mk: &Matrix,
     activation: &crate::drift::builder::Value,
     w_q: &crate::drift::builder::Value,
     w_k: &crate::drift::builder::Value,
@@ -3570,8 +3569,7 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     use crate::drift::builder::{Scalar, Tensor};
 
     let mq = Matrix::from_node(q_proj)?;
-    let mk = Matrix::from_node(k_proj)?;
-    let mv = Matrix::from_node(v_proj)?;
+
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 QKV+gate requires activation depth"))?;
@@ -3581,12 +3579,10 @@ pub(crate) fn emit_graph_q8_qkv_gate(
     if rows != 1
         || mq.weights != DataType::Uint8
         || mk.weights != DataType::Uint8
-        || mv.weights != DataType::Uint8
+        || mk.format != Some(Format::Q8_0)
         || mq.k != depth
         || mk.k != depth
-        || mv.k != depth
         || mq.n != q_columns
-        || mk.n != mv.n
         || !half_width.is_multiple_of(4)
         || !mk.n.is_multiple_of(4)
         || depth / 32 <= BLOCKS_PER_PARTIAL
@@ -3626,7 +3622,7 @@ pub(crate) fn emit_graph_q8_qkv_gate(
         (c"w_k", w_k),
         (c"w_v", w_v),
     ];
-    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mk.n, mv.n], ["local_slice"; 2])?;
+    let [bias_a, bias_b] = pair_bias_ports(&mut ports, biases, [mk.n, mk.n], ["local_slice"; 2])?;
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -3731,8 +3727,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_kv_pair(
     builder: &mut crate::drift::builder::Builder,
-    proj_a: &Node,
-    proj_b: &Node,
+    ma: &Matrix,
     activation: &crate::drift::builder::Value,
     weights_a: &crate::drift::builder::Value,
     weights_b: &crate::drift::builder::Value,
@@ -3743,8 +3738,6 @@ pub(crate) fn emit_graph_q8_kv_pair(
 ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
     use crate::drift::builder::{Scalar, Tensor};
 
-    let ma = Matrix::from_node(proj_a)?;
-    let mb = Matrix::from_node(proj_b)?;
     let depth = *input_shape
         .last()
         .ok_or_else(|| invalid("Q8 KV pair requires activation depth"))?;
@@ -3752,10 +3745,8 @@ pub(crate) fn emit_graph_q8_kv_pair(
         .ok_or_else(|| invalid("Q8 KV pair row count overflows"))?;
     if rows != 1
         || ma.weights != DataType::Uint8
-        || mb.weights != DataType::Uint8
+        || ma.format != Some(Format::Q8_0)
         || ma.k != depth
-        || mb.k != depth
-        || ma.n != mb.n
         || !ma.n.is_multiple_of(4)
         || depth / 32 <= BLOCKS_PER_PARTIAL
     {
