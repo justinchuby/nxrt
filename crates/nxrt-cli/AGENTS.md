@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- [V3 target](../../specs/inference/AUTHORING.md) — Map user intent to bare, embedded, sidecar or package output. Pass the destination to the shared writer. Keep document edits and program construction out of the CLI.
 - Route nxrt pack and nxrt import --package to shared workflow publication in nxrt-model-io.
 - Map --exclude-weights to name-based external initializers for GGUF and Transformers.
 - Route named GGUF sources to the same decoder admission as native generation.

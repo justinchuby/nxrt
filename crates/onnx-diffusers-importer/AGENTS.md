@@ -6,6 +6,9 @@ Follow [RULES.md](../../RULES.md).
 
 Interpret local Diffusers directories, resolve component classes and tensor roles,
 validate cross-component contracts and assemble portable workflows.
+For [v3 authoring](../../specs/inference/AUTHORING.md), compose peer programs
+over shared components. Preserve solver order, random draws, controls and
+output choices. Delegate publication and execution to their respective owners.
 
 ## Does not own
 

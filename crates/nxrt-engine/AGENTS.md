@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- [V3 target](../../specs/inference/AUTHORING.md) — Coordinate direct import and consume the same checked programs used for export. Resolve host capabilities, admission and execution here. Delegate model-specific program synthesis to authoring code callable without an Engine.
 - Bind each engine and its component loads to the caller's ResourceManager. Keep planning separate from memory grants and host scheduling.
 - Project application interfaces from validated workflow declarations and resolve supported execution contracts before preparation.
 - Coordinate bounded application workflow delivery and cancellation. Leave platform scheduling and presentation to bindings.

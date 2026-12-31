@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:46:52-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T10:15:30-08:00`
 
 **Any Model, Anywhere.**
 
@@ -101,6 +101,12 @@ performed ahead of time. A direct session can run one region inline without a
 workflow interpreter, request queue or state store. The same component can
 participate in an offline package with a declared entrypoint and all required
 assets. Importers resolve source formats before either path reaches execution.
+
+For [v3 authoring](INFERENCE_METADATA.md#who-writes-the-program), direct
+import and export share one checked assembly. A writer binds portable paths.
+A reader checks the reopened artifacts. Both feed the same resolution
+boundary. The Engine can initiate import without maintaining a second
+definition of the model's programs.
 
 | Concept | Question it answers | What survives a call? |
 | --- | --- | --- |

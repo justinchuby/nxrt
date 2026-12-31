@@ -13,6 +13,10 @@ The test of portability is whether a new composition of supported operations
 runs on a host that has never seen its model family. Bare graphs and callers
 that drive execution directly require no metadata.
 
+[Authoring and publication](inference/AUTHORING.md) defines how importers,
+programmatic builders and package writers bind this document to real
+artifacts and preserve behavior across export and reload.
+
 ## Document
 
 A UTF-8 JSON or YAML document represents one tree of string-keyed maps,

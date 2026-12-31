@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- [V3 target](../../specs/inference/AUTHORING.md) — Bind final paths by component identity, check asset closure and reject conflicting declarations within a selected representation. Preserve all peer programs and host requirements without inventing task semantics.
 - Inspect bounded workflow metadata before asset loading. Preserve archive identity and recheck directory declarations during selection.
 - Collect portable workflow files and publish archives without overwriting existing paths. Delegate ZIP layout to onnx-model-package.
 - Publish independent copies of external weight files by default. Omit checkpoint files when the caller requests binding by name.

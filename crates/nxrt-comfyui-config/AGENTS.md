@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- [V3 target](../../specs/inference/AUTHORING.md) — Translate supported nodes and links to explicit peer programs and component references. Report unresolved artifact checks to assembly. A declaration alone cannot certify a runnable package.
 - One-way importer lowering ComfyUI API-format workflow JSON into canonical `nxrt-metadata` workflow declarations.
 
 ## Does not own
