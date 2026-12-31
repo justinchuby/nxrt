@@ -53,3 +53,7 @@ For Q8PairedRecurrentLayer derive all three packed layouts, both state
 writers and shape roles from live ports. Check the standalone boundary or
 the complete residual and FFN boundary after reload. Keep the source proof
 local to proposal generation and recheck owned bytes before recording.
+
+Consume shape operands in first-use order with `operator::Ports`.
+Repeated roles must reuse the original slot with the same expected
+literal. Reject extra ports even if they contain no value.

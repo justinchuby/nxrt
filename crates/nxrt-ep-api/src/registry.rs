@@ -142,6 +142,15 @@ pub fn select_typed_node<'k, 'g, T: KernelSpec>(
     context: &T::Context,
 ) -> Option<SelectedKernel<'k, 'g, T>> {
     use nxrt_ir::operator::Operator;
+    // A detached candidate can reuse an anchor ID, but its value ports must
+    // already belong to the graph before any schema consults tensor facts.
+    if node
+        .input_values()
+        .chain(node.output_values())
+        .any(|id| graph.try_value(id).is_none())
+    {
+        return None;
+    }
     let op = T::Op::decode(graph, node)?;
     let selected = select_kernel(entries, |k| k.admits(&op, context))?;
     Some(SelectedKernel {
@@ -504,6 +513,41 @@ impl OpRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn provisional_node_ids_are_allowed_but_dangling_ports_are_not() {
+        use nxrt_ir::{Graph, ValueId};
+        nxrt_ir::define_operator!(Pair, "test", "Pair", 1,
+            inputs [x], optional [bias], outputs [y], optional [], attributes []);
+        struct Backend;
+        impl KernelSpec for Backend {
+            type Op<'g> = Pair;
+            type Context = ();
+            fn admits(&self, _: &Pair, _: &()) -> bool {
+                true
+            }
+        }
+        let mut g = Graph::new();
+        let x = g.create_value(DataType::Float32, nxrt_ir::static_shape([2]));
+        let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([2]));
+        let candidate = Pair { x, bias: None, y };
+        let accepts =
+            |call: Pair| select_typed_node(&[Backend], &g, &call.into_node(), &()).is_some();
+        assert!(accepts(candidate));
+        let missing = ValueId(u32::MAX);
+        assert!(!accepts(Pair {
+            x: missing,
+            ..candidate
+        }));
+        assert!(!accepts(Pair {
+            bias: Some(missing),
+            ..candidate
+        }));
+        assert!(!accepts(Pair {
+            y: missing,
+            ..candidate
+        }));
+    }
 
     struct DummyFactory(u64);
 

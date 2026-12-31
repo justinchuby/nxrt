@@ -534,6 +534,39 @@ a rejection test. Family entries need coverage of their members.
 Keep evidence with the owning provider. Shared infrastructure must have no
 private name inventory. Hardware unavailable on the test host remains unverified.
 
+### Fixed and variable ports (P0, P2 and P4)
+
+[Ports](../../crates/nxrt-ir/src/operator.rs) reads a counted prefix
+without flattening holes. It advances over a dense group only when every
+member is present. Finish rejects leftover slots, including trailing holes
+outside the declared signature. Fixed scalar and list signatures use the
+same decoder. `counted_slots_and_atomic_groups` covers a huge count, holes,
+repeated values, a truncated group and trailing optionals.
+
+[Typed selection](../../crates/nxrt-ep-api/src/registry.rs) checks that
+every present value resolves before a provider can read its facts.
+`provisional_node_ids_are_allowed_but_dangling_ports_are_not` checks all
+three port positions. This does not prove provenance across graph clones.
+Proposal ownership remains a separate Selection check.
+
+| Variable signature | Live consumer | Evidence |
+| --- | --- | --- |
+| RoutedExpert and SharedDown | [Expert](../../crates/nxrt-ep-drift/src/drift/graph/fixed/compound.rs) takes five or six base inputs and a complete shared triple when present | Drift post-binding Metal replay |
+| LinearAttention | [State](../../crates/nxrt-ep-drift/src/drift/graph/fixed/sequence.rs) preserves parent holes and reads valid length, decay and RMS groups in schema order | Drift state and convolution replay |
+| Recurrent writers and Q8PairedRecurrentLayer | [Shape roles](../../crates/nxrt-ep-amdgpu/src/recurrent_region/proof/writer.rs) consume one slot per new literal and validate repeated roles. The [paired call](../../crates/nxrt-ep-amdgpu/src/recurrent_region/proof/paired_q8/wire.rs) requires twelve fixed inputs and three outputs | `recurrent_writers_reconstruct_state_and_shared_literals_after_reload` and `paired_q8_survives_reload_and_rechecks_owned_ports` |
+
+On the patch based on 9a16e897a, run the following host batch.
+
+```sh
+cargo test --locked --lib -p nxrt-ir -p nxrt-optimizer -p nxrt-ep-api \\
+  -p nxrt-ep-drift -p nxrt-ep-amdgpu -p nxrt-ep-cpu -p nxrt-ep-cuda \\
+  --features fusion-ablation --no-fail-fast
+```
+
+The batch passed 5,140 tests with 324 ignored. The separate Drift Metal
+command in the fixed operator migration batch passed 213 of those ignored
+tests. HIP and CUDA device execution and latency remain unverified.
+
 ### Evidence for the first P1 change
 
 On the patch based on a5a7306fe, [Selection](../../crates/nxrt-optimizer/src/selection.rs)

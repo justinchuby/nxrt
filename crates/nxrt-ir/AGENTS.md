@@ -36,3 +36,8 @@ are local. Keep layout facts portable and check block size arithmetic.
 Use the owned form of `define_operator!` for ordered ONNX list attributes.
 Keep table lengths, value ranges and device constraints in the owning
 schema or kernel. Preserve Copy for existing fixed scalar descriptors.
+
+Use `operator::Ports` for positional input and output groups. Preserve
+holes in a counted prefix, read required groups atomically and finish
+the list explicitly. Keep the meaning of counts and tensor roles local
+to each schema.

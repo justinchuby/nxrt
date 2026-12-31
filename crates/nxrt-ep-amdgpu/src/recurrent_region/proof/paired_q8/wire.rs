@@ -64,27 +64,24 @@ pub(super) fn decode_ports(g: &Graph, n: &Node) -> Option<Plan> {
     {
         return None;
     }
+    let mut inputs = nxrt_ir::operator::Ports::new(n.inputs());
     let [
-        Some(x),
-        Some(history),
-        Some(matrix),
-        Some(qkvz),
-        Some(ba),
-        Some(out),
-        Some(alpha),
-        Some(negative),
-        Some(filter),
-        Some(qe),
-        Some(ke),
-        Some(norm),
-        ..,
-    ] = *n.inputs()
-    else {
-        return None;
-    };
-    let [Some(y), Some(next_history), Some(next_matrix)] = *n.outputs() else {
-        return None;
-    };
+        x,
+        history,
+        matrix,
+        qkvz,
+        ba,
+        out,
+        alpha,
+        negative,
+        filter,
+        qe,
+        ke,
+        norm,
+    ] = inputs.required::<FIXED>()?;
+    let mut outputs = nxrt_ir::operator::Ports::new(n.outputs());
+    let [y, next_history, next_matrix] = outputs.required()?;
+    outputs.finish()?;
     if qkvz == ba
         || qkvz == out
         || ba == out

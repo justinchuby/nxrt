@@ -152,3 +152,7 @@ Keep rewrite and physical controls separate in the
 provider to verify graph changes. Require stable graph operators and a
 changed executable plan for compiler ablation on both routes. Update the
 host replay cases alongside the generated Metal fixtures.
+
+Decode variable expert and state operand groups with `operator::Ports`.
+Keep the original optional slots in the parent signature. Consume each
+enabled group in schema order and reject leftover ports before dispatch.

@@ -99,6 +99,49 @@ pub fn body_node<K: BodyKind>(
     node
 }
 
+/// Positional decoder for an ONNX input or output list. Keep the original
+/// slots until the schema has identified the end of each variable group.
+/// Repeated values occupy separate slots. A failed group read consumes none.
+pub struct Ports<'a> {
+    remaining: &'a [Option<ValueId>],
+}
+
+impl<'a> Ports<'a> {
+    pub fn new(slots: &'a [Option<ValueId>]) -> Self {
+        Self { remaining: slots }
+    }
+
+    /// Take a counted prefix, preserving absent optional slots within it.
+    pub fn slots(&mut self, count: usize) -> Option<&'a [Option<ValueId>]> {
+        let (head, rest) = self.remaining.split_at_checked(count)?;
+        self.remaining = rest;
+        Some(head)
+    }
+
+    /// Take an entire dense group. Reject holes even when later ports exist.
+    pub fn required<const N: usize>(&mut self) -> Option<[ValueId; N]> {
+        let (head, rest) = self.remaining.split_first_chunk::<N>()?;
+        let mut values = [ValueId(0); N];
+        for (dest, &slot) in values.iter_mut().zip(head) {
+            *dest = slot?;
+        }
+        self.remaining = rest;
+        Some(values)
+    }
+
+    /// An omitted trailing optional port and an explicit empty port agree.
+    pub fn optional(&mut self) -> Option<ValueId> {
+        let (&slot, rest) = self.remaining.split_first()?;
+        self.remaining = rest;
+        slot
+    }
+
+    /// Extra slots, including explicit holes, are outside the signature.
+    pub fn finish(self) -> Option<()> {
+        self.remaining.is_empty().then_some(())
+    }
+}
+
 /// Fixed signatures use typed fields for required and trailing optional ports.
 /// An absent trailing slot and a missing tail decode identically. Reject
 /// ambiguous extra operands and unknown attributes before dispatch.
@@ -131,14 +174,14 @@ macro_rules! define_operator {
                 if n.domain()!=$crate::normalize_domain($domain) || n.op_type!=$op || revision!=$version
                     || n.version.is_some_and(|v|v!=$version) || !n.overload.is_empty() || n.has_runtime_artifact()
                     || n.attributes.keys().any(|k|!keys.contains(&k.as_str())) {return None;}
-                let mut inputs=n.inputs().iter().copied();
-                let mut outputs=n.outputs().iter().copied();
+                let mut inputs=$crate::operator::Ports::new(n.inputs());
+                let mut outputs=$crate::operator::Ports::new(n.outputs());
                 let result=Self{
-                    $($i:inputs.next()??,)* $($opt:inputs.next().flatten(),)*
-                    $($o:outputs.next()??,)+ $($out:outputs.next().flatten(),)*
+                    $($i:inputs.required::<1>()?[0],)* $($opt:inputs.optional(),)*
+                    $($o:outputs.required::<1>()?[0],)+ $($out:outputs.optional(),)*
                     $($field: match n.attr($key) {Some(value)=><$ty as $crate::operator::AttributeValue>::decode(value)?, None=>$default},)*
                 };
-                (inputs.next().is_none() && outputs.next().is_none()).then_some(result)
+                inputs.finish()?; outputs.finish()?; Some(result)
             }
         }
         impl<'g> $crate::operator::Operator<'g> for $name {
@@ -205,6 +248,24 @@ impl AttributeValue for f32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn counted_slots_and_atomic_groups() {
+        let a = ValueId(1);
+        let b = ValueId(2);
+        let slots = [Some(a), None, Some(b), Some(b), Some(a), None];
+        let mut ports = Ports::new(&slots);
+        assert_eq!(ports.slots(usize::MAX), None);
+        assert_eq!(ports.required::<3>(), None);
+        assert_eq!(ports.slots(2), Some(&slots[..2]));
+        assert_eq!(ports.required::<3>(), Some([b, b, a]));
+        assert_eq!(ports.required::<2>(), None);
+        assert_eq!(ports.finish(), None);
+        let mut ports = Ports::new(&slots[5..]);
+        assert_eq!(ports.optional(), None);
+        assert_eq!(ports.optional(), None);
+        assert_eq!(ports.finish(), Some(()));
+    }
+
     crate::define_operator!(owned Lists,"test.private","Lists",1,
         inputs [x],optional [],outputs [y],optional [],
         attributes [axes:Vec<i64>="axes"=>return None,scales:Vec<f32>="scales"=>vec![]]);
