@@ -82,6 +82,8 @@ impl LogSnake {
     }
 }
 
+const DILATIONS: [i64; 3] = [1, 3, 9];
+
 impl Upsample {
     fn apply(&self, op: &mut OpBuilder<'_>, x: &Value) -> Result<Value> {
         let stride = i64::try_from(self.stride).map_err(|_| invalid("audio stride exceeds i64"))?;
@@ -119,7 +121,7 @@ impl Upsample {
                 ),
             ],
         )?;
-        for (unit, dilation) in self.residuals.iter().zip([1, 3, 9]) {
+        for (unit, dilation) in self.residuals.iter().zip(DILATIONS) {
             let y = unit.first.apply(op, &x)?;
             let y = unit.dilated.apply(op, &y, dilation)?;
             let y = unit.second.apply(op, &y)?;
@@ -148,4 +150,58 @@ impl Decoder {
         g.output("audio", &x)?;
         g.finish()
     }
+}
+
+/// Select the latent frames needed by an already validated, half-open PCM
+/// window. The strides are in encoder order, from waveform to latent.
+pub fn synthesis_window(limits: Limits, channels: usize, strides: &[usize]) -> Result<Graph> {
+    // Walk backwards from the final seven-tap convolution. Each residual
+    // adds three samples per dilation on either side. A transposed filter
+    // spans 2*stride taps with ceil(stride/2) padding. Rounding the needed
+    // context up covers both boundaries, including odd-stride shortening.
+    let mut halo = 3i64;
+    let mut hop = 1i64;
+    for &stride in strides {
+        let stride = i64::try_from(stride)
+            .ok()
+            .filter(|s| (2..=256).contains(s))
+            .ok_or_else(|| invalid("expected audio stride in 2..=256"))?;
+        hop = hop
+            .checked_mul(stride)
+            .ok_or_else(|| invalid("audio hop length exceeds int64"))?;
+        let context = halo + 3 * DILATIONS.iter().sum::<i64>() + (stride + 1) / 2;
+        halo = (context + stride - 1) / stride;
+    }
+    halo += 3; // Input convolution.
+    let mut g = GraphBuilder::new(limits);
+    let frames = g.symbol("latent_frames")?;
+    let latent = g.input("latent", F, vec![1.into(), channels.into(), frames])?;
+    let start = g.input("start", DataType::Int64, vec![])?;
+    let end = g.input("end", DataType::Int64, vec![])?;
+    let mut op = g.ops();
+    let first = op.onnx("Div", &[(&start).into(), Input::I64(hop)], &[])?;
+    let first = op.onnx("Sub", &[(&first).into(), Input::I64(halo)], &[])?;
+    let first = op.onnx("Max", &[(&first).into(), Input::I64(0)], &[])?;
+    let last = op.onnx("Sub", &[(&end).into(), Input::I64(1)], &[])?;
+    let last = op.onnx("Div", &[(&last).into(), Input::I64(hop)], &[])?;
+    let stop = op.onnx("Add", &[(&last).into(), Input::I64(halo + 1)], &[])?;
+    let offset = op.onnx("Mul", &[(&first).into(), Input::I64(hop)], &[])?;
+    let start = op.onnx("Sub", &[(&start).into(), (&offset).into()], &[])?;
+    let end = op.onnx("Sub", &[(&end).into(), (&offset).into()], &[])?;
+    let first = op.reshape_to(&first, &[1])?;
+    let stop = op.reshape_to(&stop, &[1])?;
+    let slice = op.onnx(
+        "Slice",
+        &[
+            (&latent).into(),
+            (&first).into(),
+            (&stop).into(),
+            Input::Ints(&[2]),
+        ],
+        &[],
+    )?;
+    g.output("frames", &slice)?;
+    g.output("local_start", &start)?;
+    g.output("local_end", &end)?;
+    g.finish()
 }

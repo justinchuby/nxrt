@@ -432,21 +432,23 @@ fn unet_resizes_to_odd_skip_extents_and_consumes_each_skip_once() {
     let mut model = ConditionalUnet {
         clips: None,
         output_channels: 4,
-        channels: 4,
-        input: conv("c", 3),
-        time: TimeEmbedding {
-            features: TimeFeatures {
-                width: 4,
-                frequency_shift: 0.,
-                max_period: 10000.,
-                cosine_first: true,
+        encoder: UnetEncoder {
+            channels: 4,
+            input: conv("c", 3),
+            time: TimeEmbedding {
+                features: TimeFeatures {
+                    width: 4,
+                    frequency_shift: 0.,
+                    max_period: 10000.,
+                    cosine_first: true,
+                },
+                input: linear("in"),
+                output: linear("out"),
+                dtype: FLOAT,
             },
-            input: linear("in"),
-            output: linear("out"),
-            dtype: FLOAT,
+            down: stages(false),
+            middle: vec![layer(false)],
         },
-        down: stages(false),
-        middle: vec![layer(false)],
         up: stages(true),
         norm: norm("n"),
         output: conv("c", 3),

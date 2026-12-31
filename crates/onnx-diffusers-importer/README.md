@@ -201,8 +201,13 @@ projection. Every other weight must be used. The decoder accepts either the comp
 Call `import_diffusers(root, admission, options)` with `TokenPipelineOptions`
 to include fixed-length tokenizer assets in the model artifact. CLIP accepts
 a serialized BPE `tokenizer.json` or the pair `vocab.json` and `merges.txt`.
-The default per-file configuration limit is 4 MiB. T5 needs a Unigram `tokenizer.json` with
-the standard trailing EOS template. The importer binds each application input
+The default per-file configuration limit is 4 MiB. T5 accepts a Unigram `tokenizer.json` with
+the standard trailing EOS template. If that file is absent, legacy
+`T5Tokenizer` snapshots can supply `spiece.model` and a complete
+`added_tokens_decoder` with contiguous, reverse-numbered extra IDs.
+This path supports deterministic Unigram with identity or precompiled
+`nmt_nfkc` normalization and standard SentencePiece whitespace handling.
+The importer packages the resulting tokenizer with the model. The importer binds each application input
 to its tower and packaged tokenizer in `preprocessing.text`. Pass
 `GeneratePrompt::Text` to `run_pipeline_outputs` along with the noise input
 described below. Each tower applies its own padding and truncation.
@@ -227,7 +232,10 @@ Use `import_token_pipeline` for packages without tokenizer assets.
 with a CLIP text encoder, conditional UNet, deterministic scheduler, decode-only
 VAE and RGB normalization. Unclipped DDIM and discrete Euler support both
 `epsilon` and `v_prediction`. The sampling graph folds velocity conversion
-into the state and prediction gains before the denoising loop. Skipped-PRK
+into the state and prediction gains before the denoising loop. DDIM with
+`v_prediction` supports `rescale_betas_zero_snr` including a pure-noise
+start with trailing spacing. Epsilon DDIM and Euler require positive
+signal and reject this rescaling. Skipped-PRK
 PNDM requires `epsilon`. SD and SDXL accept F16,
 BF16 and F32 checkpoints for the UNet and VAE. Scheduler state and
 normalized RGB stay in FP32. Boundary casts adapt activations to the
@@ -260,7 +268,13 @@ center crop for the original projected CLIP vision tower, checks special
 and ordinary concept thresholds and emits a Boolean `flagged` vector.
 Only the checked full-resolution image is published. Flagged rows become
 black, and other rows preserve their floating pixel values. The supported
-profile requires an FP32 checker and equal scalar resize and crop sizes.
+profile uses FP32 checker computation with homogeneous FP32, FP16 or BF16
+weights and requires equal scalar resize and crop sizes.
+
+The metadata separates exact RGB preprocessing (`checker_crop`), projected
+CLIP vision (`checker`) and filtering (`checker_decision`). The two learned
+stages reference the same checkpoint. To accelerate the tower independently,
+route `checker` to the desired provider and leave crop and decision on CPU.
 
 For dynamic packages the checker builds bicubic sampling tables at the
 requested size. The same checked package can process rectangular images
@@ -332,6 +346,57 @@ the draw. Use distinct seeds or split labels for independent requests.
 
 Transcendental rounding can vary by provider. Use identical supplied noise
 when comparing implementations with different RNG algorithms.
+
+## ControlNet
+
+Supply a precomputed RGB edge or depth map. The CLI does not run a detector.
+
+```sh
+nxrt import ./sd15 --controlnet-dir ./sd15-canny --package-dir ./controlled --steps 20 --guidance-scale 7.5
+nxrt generate ./controlled "a lake" --control-image ./edges.png --control-scale 1 --seed 42 --output lake.png
+```
+
+Use `import_controlnet` with a local Stable Diffusion base, a separate
+RGB ControlNetModel directory, and `NoiseInput::Supplied`. Both checkpoints
+must have matching encoder layouts and storage precision. This profile
+supports single spatial ControlNets such as SD 1.5 Canny and Depth.
+
+Load the resulting package with `Engine::from_dir`. Pass the prompt, a seed
+or latent noise and `control_image` as FP32 [B,3,H,W] in [0,1] to one
+`run_pipeline_outputs` call. Supply the actual control map. The caller
+computes edges or depth before the request. Optional FP32 scalar
+`control_scale` defaults to 1. Zero removes the residual contribution.
+The control image sets the requested batch and spatial dimensions.
+
+The image encoder and control network share one checkpoint. The workflow
+encodes the image once, arranges the feature rows for the current guidance
+setting and reuses them throughout sampling. Each solver evaluation passes
+the projected skip and middle residuals directly to the UNet in checkpoint
+precision. The regular decoder and any declared checker still run.
+
+## Inpainting
+
+Use a grayscale mask with the same dimensions as the source. White selects
+the area to repaint. Repeat each image option in matching order for a batch.
+
+```sh
+nxrt generate ./inpaint "a sailboat" --source-image ./lake.png --mask-image ./mask.png --strength 0.8 --seed 42 --output boat.png
+```
+
+For a nine-channel `StableDiffusionInpaintPipeline` or
+`StableDiffusionXLInpaintPipeline`, pass a prompt, FP32 `source_image`
+[B,3,H,W] in [0,1], FP32 `mask` [B,1,H,W] and a seed or latent noise to
+the metadata pipeline. Values at or above 0.5 select pixels to repaint.
+The mask and image must have matching batch and spatial dimensions.
+
+The workflow encodes the masked image once using the VAE posterior mode.
+At strength 1 it starts from noise. Lower strengths also encode the
+unmasked source and mix it with noise at the first retained step.
+Only the noisy latent is scaled by the scheduler. The binary mask and
+masked latent stay fixed throughout denoising. The SD and SDXL defaults
+are 1 and 0.9999 respectively. Both accept runtime `steps` and `strength`.
+The four-channel inpainting variant that blends latents after each step
+is unsupported.
 
 ## Editing RGB or an existing latent
 
@@ -684,7 +749,13 @@ nxrt generate ./still "An island at dawn" --width 768 --height 512 --seed 42 --o
 nxrt generate ./still "A waterfall" --t5-tokens 64 --width 512 --height 768 --seed 42 --output tall.png
 ```
 
-The DDIM profiles below also accept raw prompts through `import_diffusers`
+PixArt accepts both `PixArtTransformer2DModel` and the original
+`Transformer2DModel` declaration for caption-conditioned patches with
+`ada_norm_single`. The optional training caption table is checked and left
+out of the inference graph. This does not enable arbitrary Transformer2D
+layouts or change the scheduler declared in the snapshot.
+
+The DDIM and DPM-Solver++ profiles below also accept raw prompts through `import_diffusers`
 when the snapshot includes a T5EncoderModel and T5 Unigram tokenizer JSON.
 Import fixes the token capacity. PixArt accepts a
 request batch and Latte generates one clip. Set
@@ -707,7 +778,10 @@ to select 2 to 512 tokens within the encoder and tokenizer limits. Each
 truncated prompt retains its terminal token. The packaged tokenizer lowercases and trims like the Diffusers
 `clean_caption=False` path. No resolution binning or HTML cleanup runs.
 
-The workflow encodes each prompt once. PixArt masks the padding of each
+The workflow encodes each prompt once. After applying the requested token limit,
+PixArt and Latte drop trailing groups of 32 positions that are masked across
+all active prompts. The final group is capped at the requested length.
+This shortens both T5 and denoiser cross-attention. PixArt masks the padding of each
 row independently. For one Latte clip both rows use the positive prompt
 length in cross-attention after independent T5 encoding. A guidance scale at or below one skips negative text encoding,
 negative denoising and the guidance combination.
@@ -723,11 +797,18 @@ decodes eight evenly spaced frames including both endpoints. Omit
 `--output-frames` or request the full count to skip latent selection.
 Use a directory as `--output` to save individual PNG frames.
 
-### Caption states to images or video with DDIM
+### Caption states to images or video with DDIM or DPM-Solver++
 
 `import_conditioned_patch(root, text_tokens, admission, options)` combines
 the PixArt Alpha, PixArt Sigma or Latte predictions described below with
-a deterministic DDIM schedule and an unshifted AutoencoderKL. Choose
+a deterministic DDIM or DPM-Solver++ schedule and an unshifted AutoencoderKL.
+For `DPMSolverMultistepScheduler`, use second-order `dpmsolver++` midpoint,
+epsilon prediction, linspace spacing and a zero terminal sigma. Supply fewer
+steps than training coordinates. The package computes the schedule once per
+request and carries one previous clean estimate. Startup and the terminal
+step use first order. The original unbounded `lambda_min_clipped` is supported.
+
+Choose
 `NoiseInput::Supplied`, leave `t5_tokens` unset and supply unmasked FP32
 `encoder_hidden_states` with shape [batch, text_tokens, caption_channels].
 When exporting with guidance, prepend all negative rows. Use an explicit
@@ -737,7 +818,7 @@ prompts or interpret a padding mask.
 Supply a UINT64 `seed` or explicit FP32 `noise`. Both profiles accept
 the same request dimensions as their text workflows. PixArt uses NCHW. Latte uses
 [1, channels, frames, height, width] for one clip. Override `steps`
-and, on paired exports, `guidance_scale` per request. The DDIM graph drops
+and, on paired exports, `guidance_scale` per request. The prediction graph drops
 the variance half of doubled predictions before restoring spatial patches.
 Latte requires a doubled projection. The sampler keeps frames together
 through the entire loop and decodes the final state as a batch of frames.
@@ -815,7 +896,7 @@ nxrt generate ./audio "A soft rain shower" --seed 42 --steps 20 --guidance-scale
 ```
 
 `StableAudioPipeline` packages a T5 encoder and its Unigram `tokenizer.json`,
-the text and timing projection, the transformer, the deterministic EDM sampler
+the text and timing projection, the transformer, the configured sampler
 described below and the Oobleck decoder. The tokenizer must declare its
 maximum length. Use `--t5-tokens` at import to set the default padded length
 or at generation to override it for both prompts. The minimum is two tokens.
@@ -836,8 +917,10 @@ decoded clip. For example, `--start-sample 16000 --audio-samples 8000` selects
 the half-open interval [16000, 24000) per channel. The CLI converts `--audio-seconds` to samples at the declared
 rate. With no length, conditioning uses the nominal checkpoint duration
 and the output extends to the last available sample. Shorter requests
-change the timing embeddings and crop the waveform after full-length
-denoising and decoding. They do not reduce the number of latent frames.
+change the timing embeddings and still denoise the full latent sequence.
+Before decoding, the workflow selects the requested interval plus the
+neighboring frames needed by the decoder filters. It then trims the
+waveform to the requested sample boundaries.
 Audio-to-audio initialization is unsupported.
 
 ### Stable Audio from projected conditioning
@@ -851,8 +934,14 @@ projected text and timing inputs to the transformer. Supply either a UINT64
 
 The workflow takes optional scalar `steps` (INT64, 1 to 10000) and
 `guidance_scale` (FP32, default 7). It computes both guidance branches,
-uses deterministic second-order EDM DPM-Solver++ midpoint with a zero
-endpoint and decodes the full latent into `audio` with a WAV output contract.
+uses second-order DPM-Solver++ midpoint with a zero endpoint and decodes
+the full latent into `audio` with a WAV output contract.
+`EDMDPMSolverMultistepScheduler` uses deterministic EDM updates.
+`CosineDPMSolverMultistepScheduler` uses angular time and stochastic updates.
+A seeded request uses Philox stream zero for the initial latent and a distinct
+stream per sampling interval. Explicit initial noise uses key zero for those
+intervals. Repeated inputs replay the same draws. The samples differ from
+PyTorch's Brownian tree even when the integer seed matches.
 Karras and exponential grids support epsilon and velocity predictions.
 Text encoding, timing projection and trimming to a requested interval
 are still the caller's responsibility for this entry point.
@@ -901,6 +990,60 @@ attention at patch size one, with the checkpoint's own rotary frequencies.
 The graphs emit a single latent prediction. Prompt preparation, sampling
 and waveform decoding remain external.
 
+### ACE-Step Turbo conditioned audio
+
+Use `import_conditioned_ace_step` on the pipeline root with a default
+step count (8 for Turbo). Export the returned artifact and load the bundle
+through `Engine::from_dir`. Submit a single `PipelineGenerateRequest` with
+the following application inputs.
+
+| Name | Type and shape | Meaning |
+| --- | --- | --- |
+| `noise` | FP32 [1, frames, latent channels] | Initial noise |
+| `context_latents` | FP32 [1, frames, context channels] | Source latents followed by the chunk mask |
+| `encoder_hidden_states` | FP32 [1, tokens, encoder width] | Projected text, lyric and timbre conditions |
+| `steps` | Optional scalar INT64 | Override the number of Euler steps |
+
+The supplied frame axis determines the duration. Supply equal frame counts
+for noise and context. For the 48 kHz Turbo checkpoint, 750 frames
+produce 30 seconds. The metadata workflow constructs a normalized Euler
+grid with shift 3, feeds the same time to both transformer inputs, carries
+FP32 state, transposes the final latents for Oobleck and normalizes the
+waveform to a peak of −1 dBFS. Read `audio` or use `encode_audio_output`
+for WAV. Text and condition encoding remain external. Only the distilled
+Turbo profile is accepted.
+
+Use `import_ace_step_from_embeddings` to run the condition encoder once
+before sampling in the same workflow. Keep `noise` and optional `steps`.
+Replace both context and encoder inputs with `text_hidden_states` (caption
+encoder output) and `lyric_hidden_states` (lyric token embeddings). Each
+is FP32 [1, tokens, text width] with independent unpadded token counts.
+For text-to-music generation the first 30 seconds of the learned silence
+bank supply the timbre reference. The source repeats as needed to match
+the noise length. Tokenization and the text encoder remain external.
+
+Use `import_ace_step_from_tokens` to include the checkpoint's Qwen3 text
+encoder in that workflow. Supply `caption_ids` and `lyric_ids` as INT64
+[1, tokens] arrays instead of the two embeddings. Format and tokenize each
+sequence separately with the original tokenizer and ACE-Step templates.
+Include the duration in the caption metadata and match it to the noise
+length. The caption runs through causal attention. The lyrics use only
+the shared embedding table before entering the lyric tower. The package
+accepts unpadded sequences for one clip and has no KV cache or vocabulary
+projection. All three entry points use the same sampler and audio output.
+
+For seed-based generation use
+`import_seeded_ace_step(root, steps, max_samples, config, weights, limits, admission)`.
+Load the package once and supply the same two ID arrays, a scalar UINT64
+`seed` and a scalar INT64 `audio_samples` per channel. Each request accepts
+1 through `max_samples` samples and can override `steps`. The workflow draws
+Philox noise for complete model patches, decodes the result, crops to the
+requested length and measures the peak on the retained audio. Budget for
+up to one extra patch of internal work. At 48 kHz with 1,920 samples per
+frame and two frames per patch, five seconds requires 126 latent frames
+and returns exactly 240,000 samples per channel. The supplied-noise entry
+point preserves the provided frame count, including partial patches.
+
 ### ACE-Step latent velocity
 
 Use `import_ace_step` on the ACE-Step transformer directory and call
@@ -925,6 +1068,63 @@ with one for valid positions. For `use_latent_condition`, also provide
 `latent_cond` with the sample shape. Output `velocity` has the sample shape
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
+
+### Wan 2.1 sampling from text or precomputed UMT5 states
+
+The CLI accepts the latent frame count alongside the latent height and width.
+For a temporal compression ratio of four, three latent frames decode to
+nine RGB frames. The package fixes the clip dimensions at import. The
+playback rate affects only the MP4 container.
+
+```sh
+nxrt import ./wan-1.3b --package-dir ./wan-clip --latent-frames 3 --latent-height 12 --latent-width 16 --steps 20 --guidance-scale 5
+nxrt generate ./wan-clip "A red kite above the ocean." --seed 42 --output kite.mp4 --fps 8
+```
+
+Omit the guidance option at import for a single positive row. Use
+`--frames` for motion pipelines that take a decoded frame count.
+
+For prompts, call `import_text_video(root, latent_frames, admission, options)`
+with the local UMT5 encoder and fast tokenizer in the snapshot. Set
+`options.config_limits.max_config_bytes = 32 << 20` for the 16 MiB Wan
+tokenizer JSON. Supply clean prompt text and, for guidance, a negative
+prompt. The workflow tokenizes and encodes both rows once, masks padding
+during attention and clears hidden states at padding positions before sampling.
+The encoder skips trailing columns masked in every row. It rounds the
+retained length up to a multiple of 32 within the requested capacity, then
+restores the fixed context with zeros before cross-attention. Internal
+padding keeps its original positions. CogVideoX attends to padding and
+continues to encode every position.
+The caller owns any HTML cleanup or text repair before tokenization.
+
+Use `import_conditioned_video(root, latent_frames, admission, options)` on
+a single-transformer WanPipeline snapshot. Set batch to one, latent height
+and width explicitly and noise to `NoiseInput::Supplied`. Provide FP32
+`encoder_hidden_states` with shape [rows, tokens, text_dim] and either
+`seed` or FP32 `noise` in NCTHW order. Tokens default to 512 and can be
+fixed at import with `t5_tokens`. Use one row without guidance or negative
+then positive rows with guidance. This second entry point skips text encoding.
+
+One metadata request runs the shifted flow UniPC BH2 loop, reverses the
+per-channel latent normalization and decodes RGB `video` in TCHW order in
+[0, 1]. Override `steps` per request. Each request starts with fresh solver
+history. For Wan2.1-T2V-1.3B, three latent frames at 12 by 16 yield nine
+frames at 96 by 128. The pixel budget covers all nine frames.
+
+### Wan 2.1 video decoder
+
+Use `import_wan_decoder(dir, [frames, height, width], config_limits,
+weight_limits, graph_limits, admission)?.into_video_decoder()?` to package
+the causal decoder with inference metadata. Supply `latent` in FP32
+[1, z_dim, frames, height, width], after applying the original per-channel
+`latent * latents_std + latents_mean`. Read `video` in FP32 NCTHW RGB
+order, clipped to [-1, 1]. With Wan2.1-T2V-1.3B, [1, 16, 3, 12, 16] produces
+[1, 3, 9, 96, 128].
+
+The fixed clip uses zero initial history. Each temporal upsampler passes
+through the first frame and interleaves two learned phases on later frames.
+The package decodes the complete clip. Text conditioning, sampling and video
+file encoding are external to this component.
 
 ### Volumetric video prediction
 
@@ -1246,18 +1446,71 @@ Plücker projections. All frames must be valid. It uses precomputed Plücker
 features without the separate raw-camera ray transform branch. The two
 scans are unrolled at import time, so graph size grows with clip length.
 
+### CogVideoX prompt to video
+
+`import_diffusers(root, admission, options)` recognizes CogVideoXPipeline
+with spatial patches and a causal RGB decoder. The default clip uses
+`sample_frames` and the checkpoint compression ratio. To set the duration,
+call `import_text_video(root, latent_frames, admission, options)` with an odd
+latent frame count. Specify both latent dimensions or leave both unset to
+use the training grid. Set the output pixel budget for the whole clip.
+
+For example, use `--latent-frames 3 --latent-height 12 --latent-width 16` with
+CogVideoX-2B. Pass a text prompt and a scalar UINT64 `seed` in one request.
+Read `video` as FP32 [9, 3, 96, 128] in [0, 1]. For CFG set
+`guidance_scale` at import and optionally provide a negative prompt.
+The package tokenizes and encodes both rows together once before sampling.
+T5 attends to the entire padded sequence, including pad tokens. The caption
+length is fixed by the transformer, so leave `t5_tokens` unset. The same
+noise and step controls as the precomputed caption workflow apply.
+
+### CogVideoX sampling with precomputed captions
+
+`import_conditioned_video(root, latent_frames, admission, options)` builds a
+single inference metadata workflow for CogVideoX-2B. Set batch to one,
+supply both latent dimensions and an odd latent frame count, and use
+`NoiseInput::Supplied`. For example, three latent frames at 12 by 16
+produce nine 96 by 128 RGB frames. The output budget covers all nine frames.
+
+Pass FP32 `encoder_hidden_states` of shape [1, 226, 4096] and either a
+UINT64 scalar `seed` or FP32 `noise` of shape [1, 3, 16, 12, 16].
+For a guided package supply [2, 226, 4096] with the negative row first.
+One request runs the DDIM schedule, the transformer loop and causal decoder.
+Override `steps` with an INT64 scalar and, for guided packages,
+`guidance_scale` with a FLOAT scalar. Read `video` as FP32 [frames, 3,
+height, width] in [0, 1]. Caption encoding and container encoding are external.
+
+### CogVideoX video decoder
+
+Call `import_cogvideo_decoder(vae_dir, [frames, height, width], config_limits,
+weight_limits, graph_limits, admission)` on a local AutoencoderKLCogVideoX
+directory. Export `decoder.component.into_video_decoder()?` to run the
+`vae` component through inference metadata. Supply `latent` in
+[1, channels, frames, height, width] order after dividing the denoiser
+latents by `decoder.scaling_factor`. The raw `video` tensor has RGB channels
+on axis 1. For CogVideoX-2B, a [1, 16, 5, 4, 6] input yields [1, 3, 17, 32, 48].
+
+This fixed-size graph preserves temporal convolution history across
+two-latent-frame normalization windows. An odd clip keeps its first frame
+at each temporal upsampling stage. The graph materializes the whole clip.
+It supports the first-frame padding convention and direct latents without
+quantization projections, channel statistics, shifts or inverted scaling.
+Text encoding, sampling and video file encoding are outside this component.
+
 ### CogVideoX and EasyAnimate predictions
 
-Import with `JointClip { model, batch, frames, text_tokens }.import(...)`.
-Use the latent frame count and the spatial dimensions from the source
-configuration. Supply `encoder_hidden_states` [batch, text tokens, text
-width], one `timestep` per clip and `sample`. Read `noise_pred` in the
+Import with `JointClip { model, batch, frames, text_tokens, latent_size }.import(...)`.
+Use the latent frame count. Set `latent_size` to `None` for checkpoint geometry
+or `Some([height, width])` for a patch-aligned latent grid at import time.
+This keeps the training grid intact for rotary coordinates. Supply
+`encoder_hidden_states` [batch, text tokens, text width], one `timestep` per clip and `sample`. Read `noise_pred` in the
 same axis order after packaging with `into_transformer()`.
 
 * `JointVideoModel::CogVideoX` uses [batch, frames, channels, height,
   width]. Fixed sinusoidal positions require the configured maximum caption
-  length. Rotary checkpoints use the native patch grid. Temporal patch
-  strides must divide the clip length. Supply one `ofs` value per clip if
+  length. Spatial rotary patches use a centered crop of the training grid.
+  Temporal rotary patches use a prefix and cannot exceed the training
+  extent. Temporal patch strides must divide the clip length. Supply one `ofs` value per clip if
   the checkpoint has an offset embedding. Learned positions are excluded.
 * `JointVideoModel::EasyAnimate` uses [batch, channels, frames, height,
   width] with a single projected text encoder. The graph computes the
@@ -1411,6 +1664,38 @@ and one prediction, including the upstream attention padding. It
 recomputes history on each call and has no persistent KV cache.
 These profiles cover inference without a separate clean training clip.
 
+### HunyuanVideo sampling with precomputed dual text inputs
+
+For the original guidance-distilled HunyuanVideoPipeline use
+`import_conditioned_video(root, frames, admission, options)`. Set the
+latent height and width, batch one, `NoiseInput::Supplied` and the exact
+unpadded caption length in `t5_tokens`. For this model the caption tensor
+is produced by Llama. Provide FP32 `encoder_hidden_states` shaped
+[1, tokens, text_embed_dim] and FP32 CLIP `pooled_projections` shaped
+[1, pooled_projection_dim]. Supply either `seed` or NCTHW `noise`.
+
+One inference metadata request returns RGB `video` in TCHW order in
+[0, 1]. It accepts runtime `steps` and `guidance_scale` (default 6).
+The workflow scales guidance once per request and applies the fixed flow
+shift to explicit unit sigmas. Only one positive row is evaluated per
+step. External text encoding, true classifier-free guidance, image
+conditioning and HunyuanVideo 1.5 are outside this profile.
+
+### HunyuanVideo causal video decoder
+
+Use `import_hunyuan_video_decoder(dir, [frames, height, width],
+config_limits, weight_limits, graph_limits, admission)` for the original
+AutoencoderKLHunyuanVideo profile. Divide the denoised latents by the
+returned scaling factor before calling the decoder. Package the component
+with `component.into_video_decoder()`. Both the FP32 `latent` input and the
+unclipped RGB `video` output use NCTHW layout with a single clip.
+
+For the original four-stage VAE, [1, 16, 5, 24, 32] yields [1, 3, 17, 192,
+256]. Frame queries see all spatial positions through the current frame.
+The default temporal windows advance three latent intervals at a time and
+blend four decoded frames. Windows share the original parameters. Increase
+the graph node budget for long clips.
+
 ### HunyuanVideo and HunyuanVideo 1.5
 
 Call `import_hunyuan_video` with `VideoGeometry` and convert the result with
@@ -1427,7 +1712,7 @@ embeddings of the specified lengths. Read `noise_pred` in sample order.
   batch disables image attention. MeanFlow checkpoints take `timestep_r`.
 
 These profiles use RMS query/key normalization and 4× feed-forward
-expansion. Prompt encoding, sampling and video decoding remain external.
+expansion. For these standalone transformer calls, prompt encoding, sampling and video decoding remain external.
 
 For `HunyuanVideo::Framepack`, supply four fixed lists of frame indices
 in current, clean, 2× history and 4× history order. Each list must be

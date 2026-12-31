@@ -910,7 +910,7 @@ mod tests {
     }
 
     #[test]
-    fn motion_export_requires_a_frame_count_instead_of_image_batch() {
+    fn video_export_distinguishes_motion_frames_from_latent_frames() {
         let parse = |flags: &[&str]| {
             Cli::try_parse_from(
                 ["nxrt", "import", "base", "--package-dir", "pkg"]
@@ -918,6 +918,32 @@ mod tests {
                     .chain(flags.iter().copied()),
             )
         };
+        assert!(
+            parse(&[
+                "--latent-frames",
+                "3",
+                "--latent-height",
+                "12",
+                "--latent-width",
+                "16",
+                "--t5-tokens",
+                "512"
+            ])
+            .is_ok()
+        );
+        assert!(parse(&["--latent-frames", "0"]).is_err());
+        for (flag, value) in [
+            ("--frames", "9"),
+            ("--batch", "1"),
+            ("--controlnet-dir", "map"),
+            ("--edit-strength", "0.5"),
+            ("--max-audio-samples", "32"),
+        ] {
+            assert!(
+                parse(&["--latent-frames", "3", flag, value]).is_err(),
+                "{flag}"
+            );
+        }
         assert!(parse(&["--motion-dir", "motion", "--frames", "3"]).is_ok());
         assert!(parse(&["--motion-dir", "motion"]).is_err());
         assert!(parse(&["--frames", "3"]).is_ok());
