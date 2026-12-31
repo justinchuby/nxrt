@@ -90,7 +90,14 @@ fn nbits(m: usize, k: usize, n: usize, strided: bool, retained: bool, samples: u
         .unwrap(),
     )
     .unwrap();
-    let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        "MatMulNBits",
+        (0..5)
+            .map(|i| (i != 3).then_some(nxrt_ir::ValueId(i)))
+            .collect(),
+        vec![nxrt_ir::ValueId(5)],
+    );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("K", k), ("N", n), ("block_size", block), ("bits", 4)] {
         node.attributes

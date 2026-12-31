@@ -247,7 +247,7 @@ fn block_quantized_matmul_kernel(
     k: usize,
     n: usize,
 ) -> Box<dyn Kernel> {
-    let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
+    let mut node = common::test_call("BlockQuantizedMatMul", 2);
     node.set_domain("pkg.nxrt._private");
     node.attributes.insert("K".into(), Attribute::Int(k as i64));
     node.attributes.insert("N".into(), Attribute::Int(n as i64));
@@ -409,7 +409,14 @@ fn bench_block_quantized_matmul_cache(c: &mut Criterion) {
 }
 
 fn block_quantized_moe_kernel(cpu: &CpuExecutionProvider, top_k: usize) -> Box<dyn Kernel> {
-    let mut node = Node::new(NodeId(0), "BlockQuantizedMoE", vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        "BlockQuantizedMoE",
+        (0..5)
+            .map(|i| (i != 3).then_some(nxrt_ir::ValueId(i)))
+            .collect(),
+        vec![nxrt_ir::ValueId(5)],
+    );
     node.set_domain("pkg.nxrt._private");
     node.attributes
         .insert("k".into(), Attribute::Int(top_k as i64));

@@ -146,8 +146,8 @@ fn packed_projection_payloads_reuse_one_lane_for_all_supported_input_layouts() {
     let mut node = Node::new(
         NodeId(0),
         nxrt_ir::quantized_grouped::PACKED_OP,
-        vec![],
-        vec![],
+        (0..3).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(3)],
     );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     node.attributes
@@ -302,8 +302,8 @@ fn wide_repeated_expert_parallel_dispatch_makes_zero_heap_allocations() {
     let mut node = Node::new(
         NodeId(0),
         nxrt_ir::quantized_grouped::PACKED_OP,
-        vec![],
-        vec![],
+        (0..3).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(3)],
     );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     node.attributes

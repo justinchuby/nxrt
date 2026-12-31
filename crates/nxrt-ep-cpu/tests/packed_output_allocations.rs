@@ -6,7 +6,7 @@ mod common;
 use common::{FloatDType, PreparedKernel, Tensor};
 use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, Node, NodeId};
+use nxrt_ir::Attribute;
 #[path = "support/allocation_observer.rs"]
 mod allocation_observer;
 use allocation_observer::watched;
@@ -42,7 +42,7 @@ fn packed_matmul_reuses_output_staging_and_borrows_contiguous_f32_bias() {
             let x = Tensor::floats(dtype, &[M, K], &[127.; M * K]);
             let bias = Tensor::floats(dtype, &[N], &[1.; N]);
             for (arithmetic, streamed) in [("float32", true), ("float32", false), ("q8_0", true)] {
-                let mut node = Node::new(NodeId(0), "BlockQuantizedMatMul", vec![], vec![]);
+                let mut node = common::test_call("BlockQuantizedMatMul", 3);
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                 for (name, value) in [
                     ("K", Attribute::Int(K as i64)),

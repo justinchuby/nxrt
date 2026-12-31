@@ -34,7 +34,7 @@ use std::time::Instant;
 use common::Tensor;
 use nxrt_ep_api::{ExecutionProvider, Kernel};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, Node, NodeId};
+use nxrt_ir::Attribute;
 
 /// Deterministic pseudo-random bytes for the packed weight.
 fn packed_bytes(len: usize, seed: u64) -> Vec<u8> {
@@ -102,7 +102,7 @@ fn build_kernel(provider: &CpuExecutionProvider, case: &Case, m: usize) -> Box<d
         shapes.push(vec![case.n, zp_cols(case.bits, blocks)]);
         shapes.push(vec![case.k]);
     }
-    let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+    let mut node = common::test_call("MatMulNBits", shapes.len());
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(case.k as i64)),

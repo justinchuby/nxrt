@@ -1361,6 +1361,98 @@ fn current_opset(graph: &nxrt_ir::Graph) -> Result<std::borrow::Cow<'_, nxrt_ir:
         .map_err(|e| EpError::KernelFailed(e.to_string()))
 }
 
+// Keep the ordered prerequisite passes available to host-only replay tests.
+// Device probing and the ablation policy stay with the provider instance.
+struct ProjectionPasses {
+    metal: bool,
+    subgroup: bool,
+    whole: bool,
+    tensor_ops: bool,
+}
+impl ProjectionPasses {
+    fn build(self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        let mut passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = Vec::new();
+        let is_metal = self.metal;
+        passes.push(Box::new(
+            nxrt_ep_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
+                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
+            ),
+        ));
+        if is_metal {
+            passes.push(Box::new(
+                nxrt_optimizer::linear_attention_readout::StreamAttentionFusion,
+            ));
+        }
+        passes.push(Box::new(
+            nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
+        ));
+        if is_metal {
+            passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
+            // Keep sibling projections eligible for one parallel kernel.
+            passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
+                packed_matmul::accepts,
+            )));
+            if self.subgroup && self.whole {
+                passes.push(Box::new(drift::graph::FusePacked));
+                passes.push(Box::new(drift::graph::FuseSplit));
+            }
+            passes.push(Box::new(
+                nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+                    packed_matmul::parallel::accepts,
+                ),
+            ));
+            if self.subgroup && self.whole {
+                passes.push(Box::new(drift::graph::FuseMixed));
+                passes.push(Box::new(drift::graph::FuseQ8Pair));
+                passes.push(Box::new(drift::graph::FuseJoint));
+            }
+            passes.push(Box::new(
+                nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(
+                    packed_matmul::accepts,
+                ),
+            ));
+            passes.push(Box::new(
+                nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
+            passes.push(Box::new(
+                nxrt_optimizer::quantized_grouped::PackedGroupedSwiGluFusion::selecting(
+                    packed_grouped::accepts,
+                ),
+            ));
+        }
+        if self.subgroup {
+            passes.push(Box::new(region::HalfConvFusion));
+            // Keep both sibling products visible until the compound
+            // projection has had a chance to claim them.
+            if self.whole {
+                passes.push(Box::new(drift::graph::FuseProjectionPair));
+                if is_metal {
+                    passes.push(Box::new(drift::graph::FuseRouter));
+                }
+                passes.push(Box::new(drift::graph::FuseGatedRms));
+                if is_metal && self.tensor_ops {
+                    passes.push(Box::new(drift::graph::FuseSplitGlu));
+                    passes.push(Box::new(drift::graph::FuseRounded));
+                }
+                passes.push(Box::new(drift::graph::FuseRotary));
+                passes.push(Box::new(drift::graph::FuseElementsPair));
+                passes.push(Box::new(drift::graph::FuseTensorPair));
+                passes.push(Box::new(drift::graph::FuseDense));
+                passes.push(Box::new(drift::graph::FuseIndex));
+                passes.push(Box::new(drift::graph::FuseNgram));
+                passes.push(Box::new(drift::graph::FuseStreamRms));
+                if is_metal {
+                    passes.push(Box::new(drift::graph::FuseQ8Gate));
+                }
+            }
+            passes.push(Box::new(drift::transpose_matmul::Fuse));
+        }
+        passes
+    }
+}
+
 impl ExecutionProvider for DriftProvider {
     fn independent_regions(&self) -> Option<nxrt_ep_api::source_region::IndependentRegions<'_>> {
         Some(nxrt_ep_api::source_region::IndependentRegions::from_kernel_registry(self))
@@ -1446,90 +1538,14 @@ impl ExecutionProvider for DriftProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        let mut passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = Vec::new();
         let is_metal = self.backend.name == "metal";
-        passes.push(Box::new(
-            nxrt_ep_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
-                move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
-            ),
-        ));
-        if self.backend.name == "metal" {
-            passes.push(Box::new(
-                nxrt_optimizer::linear_attention_readout::StreamAttentionFusion,
-            ));
+        let mut passes = ProjectionPasses {
+            metal: is_metal,
+            subgroup: self.backend.builder_api.supports_subgroup(),
+            whole: whole_partition_enabled() && self.backend.supports_whole_graph(),
+            tensor_ops: self.backend.builder_api.supports_tensor_ops(),
         }
-        passes.push(Box::new(
-            nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
-        ));
-        if self.backend.name == "metal" {
-            passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
-            // Keep sibling projections eligible for one parallel kernel.
-            passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
-                packed_matmul::accepts,
-            )));
-            if self.backend.builder_api.supports_subgroup()
-                && whole_partition_enabled()
-                && self.backend.supports_whole_graph()
-            {
-                passes.push(Box::new(drift::graph::FusePacked));
-                passes.push(Box::new(drift::graph::FuseSplit));
-            }
-            passes.push(Box::new(
-                nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
-                    packed_matmul::parallel::accepts,
-                ),
-            ));
-            if self.backend.builder_api.supports_subgroup()
-                && whole_partition_enabled()
-                && self.backend.supports_whole_graph()
-            {
-                passes.push(Box::new(drift::graph::FuseMixed));
-                passes.push(Box::new(drift::graph::FuseQ8Pair));
-                passes.push(Box::new(drift::graph::FuseJoint));
-            }
-            passes.push(Box::new(
-                nxrt_optimizer::packed_matmul::PackedMatMulFusion::selecting(
-                    packed_matmul::accepts,
-                ),
-            ));
-            passes.push(Box::new(
-                nxrt_optimizer::quantized_grouped::QuantizedGroupedFusion::selecting(
-                    packed_grouped::accepts,
-                ),
-            ));
-            passes.push(Box::new(
-                nxrt_optimizer::quantized_grouped::PackedGroupedSwiGluFusion::selecting(
-                    packed_grouped::accepts,
-                ),
-            ));
-        }
-        if self.backend.builder_api.supports_subgroup() {
-            passes.push(Box::new(region::HalfConvFusion));
-            // Keep both sibling products visible until the compound
-            // projection has had a chance to claim them.
-            if whole_partition_enabled() && self.backend.supports_whole_graph() {
-                passes.push(Box::new(drift::graph::FuseProjectionPair));
-                if is_metal {
-                    passes.push(Box::new(drift::graph::FuseRouter));
-                }
-                passes.push(Box::new(drift::graph::FuseGatedRms));
-                if is_metal && self.backend.builder_api.supports_tensor_ops() {
-                    passes.push(Box::new(drift::graph::FuseSplitGlu));
-                    passes.push(Box::new(drift::graph::FuseRounded));
-                }
-                passes.push(Box::new(drift::graph::FuseRotary));
-                passes.push(Box::new(drift::graph::FuseElementsPair));
-                passes.push(Box::new(drift::graph::FuseTensorPair));
-                passes.push(Box::new(drift::graph::FuseDense));
-                passes.push(Box::new(drift::graph::FuseIndex));
-                passes.push(Box::new(drift::graph::FuseNgram));
-                passes.push(Box::new(drift::graph::FuseStreamRms));
-                if is_metal {
-                    passes.push(Box::new(drift::graph::FuseQ8Gate));
-                }
-            }
-            passes.push(Box::new(drift::transpose_matmul::Fuse));
-        }
+        .build();
         // Let compound consumers see the standard gate. A distinct-input
         // broadcast product still reaches the private SigmoidMul pass below.
         passes.push(Box::new(nxrt_optimizer::standard_fusion::LocalSwish));

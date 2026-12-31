@@ -161,7 +161,12 @@ fn affine_grouped_projection_has_no_bank_sized_copies_for_any_bank_layout() {
         .collect::<Vec<_>>();
     let groups = [3i64];
     let mut output = vec![0f32; width];
-    let mut node = Node::new(NodeId(0), nxrt_ir::quantized_grouped::OP, vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        nxrt_ir::quantized_grouped::OP,
+        (0..5).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(5)],
+    );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("depth", depth as i64), ("block_size", 1), ("zero", 7)] {
         node.attributes.insert(name.into(), Attribute::Int(value));
@@ -284,7 +289,12 @@ fn affine_grouped_payloads_are_admitted_once_without_heap_copies() {
     let (m, s, e, n, k) = (4usize, 8usize, 4usize, 64usize, 32usize);
     let r = m * s;
     let blocks = k / 2;
-    let mut node = Node::new(NodeId(0), nxrt_ir::quantized_grouped::OP, vec![], vec![]);
+    let mut node = Node::new(
+        NodeId(0),
+        nxrt_ir::quantized_grouped::OP,
+        (0..5).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(5)],
+    );
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [("depth", k), ("block_size", 2), ("zero", 7)] {
         node.attributes

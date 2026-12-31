@@ -151,7 +151,10 @@ Keep rewrite and physical controls separate in the
 [Drift matrix](../../scripts/check_drift_ablation.py). Use the in-process
 provider to verify graph changes. Require stable graph operators and a
 changed executable plan for compiler ablation on both routes. Update the
-host replay cases alongside the generated Metal fixtures.
+host replay cases alongside the generated Metal fixtures. Run prerequisite
+passes from the provider pipeline on both arms before checking the target.
+Require the exact remaining operators when a public intermediate prevents
+an epilogue from moving into a private call.
 
 Decode variable expert and state operand groups with `operator::Ports`.
 Keep the original optional slots in the parent signature. Consume each

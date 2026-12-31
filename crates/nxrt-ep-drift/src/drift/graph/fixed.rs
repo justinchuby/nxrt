@@ -637,6 +637,29 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
     use crate::fusion::Rules;
     use nxrt_optimizer::ablation::Ablation;
     let root = std::env::var_os("NXRT_DRIFT_TEST_MODELS").expect("set NXRT_DRIFT_TEST_MODELS");
+    let expected = [
+        ("RoundedProjection", FuseRounded.name(), 4),
+        ("SplitGLU", super::FuseSplitGlu.name(), 4),
+        ("ProjectedGLU", super::FuseSplitGlu.name(), 4),
+        ("DenseSwiGLU", FuseDense.name(), 2),
+        ("ScatterElementsPair", FuseElementsPair.name(), 3),
+        ("TensorScatterPair", FuseTensorPair.name(), 4),
+        ("PackedSwiGLU", FusePacked.name(), 2),
+        ("Q8SwiGLURouter", FuseRouter.name(), 1),
+        ("Q8GatedProjection", FuseQ8Gate.name(), 3),
+        ("Q8ProjectionPair", FuseQ8Pair.name(), 3),
+        ("Q8HalfPair", FuseMixed.name(), 3),
+        ("Q8SplitGate", FuseSplit.name(), 1),
+        ("Q8QKVGatedProjection", FuseJoint.name(), 2),
+        ("ProjectionPair", FuseProjectionPair.name(), 2),
+        ("GatedRMS", super::FuseGatedRms.name(), 3),
+        ("FlatStreamRMS", FuseStreamRms.name(), 1),
+        ("ResidualAddRMS", FuseStreamRms.name(), 2),
+        ("ConditionedNgramGate", FuseNgram.name(), 3),
+        ("NgramIndex", FuseIndex.name(), 1),
+        ("RotaryLayout", FuseRotary.name(), 2),
+        ("RotaryRmsPair", FuseRotary.name(), 1),
+    ];
     let mut totals = std::collections::BTreeMap::new();
     for entry in std::fs::read_dir(root)? {
         let path = entry?.path();
@@ -651,21 +674,33 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
             .split_once('-')
             .unwrap()
             .0;
-        let pass: &dyn OptimizationPass = match name {
-            "RoundedProjection" => &FuseRounded,
-            "SplitGLU" | "ProjectedGLU" => &super::FuseSplitGlu,
-            "DenseSwiGLU" => &FuseDense,
-            "ScatterElementsPair" => &FuseElementsPair,
-            "TensorScatterPair" => &FuseTensorPair,
-            _ => anyhow::bail!("unexpected model {path:?}"),
-        };
-        let rule = Rules::RULES
+        let (_, target, _) = expected
             .iter()
-            .find(|r| r.key().1 == pass.name())
-            .unwrap();
+            .find(|(op, _, _)| *op == name)
+            .ok_or_else(|| anyhow::anyhow!("unexpected model {path:?}"))?;
+        let rule = Rules::RULES.iter().find(|r| r.key().1 == *target).unwrap();
         let source = std::fs::read(&path)?;
         for enabled in [false, true] {
             let mut graph = nxrt_loader::load_model_ir_bytes(&source, &Default::default())?;
+            let mut passes = crate::ProjectionPasses {
+                metal: true,
+                subgroup: true,
+                whole: true,
+                tensor_ops: true,
+            }
+            .build()
+            .into_iter();
+            // QKV, mixed and router winners consume earlier packed calls.
+            // Compare both arms at the same point in the provider pipeline.
+            let pass = loop {
+                let pass = passes
+                    .next()
+                    .ok_or_else(|| anyhow::anyhow!("missing {target} for {path:?}"))?;
+                if pass.name() == *target {
+                    break pass;
+                }
+                pass.run(&mut graph, &PassContext::new())?;
+            };
             let before = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
             let policy = if enabled {
                 Ablation::default()
@@ -674,7 +709,7 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
             }
             .with_registry(Rules::RULES)
             .observed();
-            policy.run(pass, &mut graph, &PassContext::new())?;
+            policy.run(pass.as_ref(), &mut graph, &PassContext::new())?;
             graph.validate().unwrap();
             let counts = policy.snapshot();
             let count = &counts[rule];
@@ -708,14 +743,10 @@ fn source_ablation_matrix() -> anyhow::Result<()> {
     }
     assert_eq!(
         totals,
-        std::collections::BTreeMap::from([
-            ("RoundedProjection".to_owned(), 4),
-            ("ProjectedGLU".to_owned(), 4),
-            ("SplitGLU".to_owned(), 4),
-            ("DenseSwiGLU".to_owned(), 2),
-            ("ScatterElementsPair".to_owned(), 3),
-            ("TensorScatterPair".to_owned(), 4),
-        ])
+        expected
+            .into_iter()
+            .map(|(op, _, count)| (op.to_owned(), count))
+            .collect()
     );
     Ok(())
 }

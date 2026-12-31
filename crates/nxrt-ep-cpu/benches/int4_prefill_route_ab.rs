@@ -47,7 +47,7 @@ use std::time::Instant;
 use common::Tensor;
 use nxrt_ep_api::{ExecutionProvider, Kernel};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, Node, NodeId};
+use nxrt_ir::Attribute;
 
 fn packed_bytes(len: usize, seed: u64) -> Vec<u8> {
     let mut state = seed.wrapping_mul(0x9e37_79b9_7f4a_7c15) | 1;
@@ -133,7 +133,7 @@ fn build_kernel(
     let blocks = k.div_ceil(block_size);
     let blob = block_size / (8 / bits as usize);
     let shapes = vec![vec![m, k], vec![n, blocks, blob], vec![n, blocks]];
-    let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
+    let mut node = common::test_call("MatMulNBits", shapes.len());
     node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(k as i64)),
