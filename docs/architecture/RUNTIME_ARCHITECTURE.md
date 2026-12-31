@@ -176,8 +176,8 @@ acquired, including during preparation.
 | Packet / publication | Transport unit / logical result | Neither implies a transaction boundary. |
 
 “Prepared model” is a role. Rust's `ApplicationModel` implements the finite
-application path with fresh private invocation state. A `StreamRunner<R>`
-owns the model required by `R`, which can instead be a `TensorModel`.
+application path with fresh private invocation state. A `StreamRunner<M>`
+owns a prepared model of type `M` and serializes finite and streaming calls.
 The managed workflow path can invoke the interpreter directly. Avoid a
 universal base class or a requirement to construct every object in this table.
 

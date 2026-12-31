@@ -56,7 +56,7 @@ pub unsafe extern "C" fn nxrt_prepare_preview(
         if let ModelState::Inspected(inspected) =
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
-            let runner = StreamRunner::<Preview>::prepare(
+            let runner = StreamRunner::prepare(
                 move || {
                     inspected
                         .resolve(entry.as_deref(), Some(("nxrt.publications", 1)))?

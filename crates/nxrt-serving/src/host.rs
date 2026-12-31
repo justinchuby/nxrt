@@ -5,7 +5,7 @@ use anyhow::{Context, Result, bail, ensure};
 use nxrt_engine::{
     application::{
         Descriptor, FiniteModel, InspectedModel, Preview, Selection, StreamRequest, StreamRun,
-        StreamRunner, TensorMap, TensorPacket, TensorRegistry, UploadRequest,
+        StreamRunner, TensorMap, TensorPacket, TensorRegistry, TokenStream, UploadRequest,
         completion::Completion, synthesis::Waveform,
     },
     transcription::{paired::SpeechRequest, transducer},
@@ -15,9 +15,7 @@ use std::{
     sync::{
         Arc, Condvar, Mutex, Weak,
         atomic::{AtomicBool, Ordering},
-        mpsc,
     },
-    thread::JoinHandle,
 };
 
 trait Retire: Send + Sync {
@@ -257,7 +255,9 @@ impl Selected {
     }
 
     pub async fn finite(self) -> Result<PreparedModel> {
-        self.install(FiniteWorker::open).await.map(PreparedModel)
+        self.install(|selection| StreamRunner::prepare(move || selection.prepare_finite(), None))
+            .await
+            .map(PreparedModel)
     }
     async fn streaming<R: StreamRequest>(
         self,
@@ -287,7 +287,7 @@ impl Selected {
     }
 }
 
-pub struct PreparedStream<R: StreamRequest>(Lease<StreamRunner<R>>);
+pub struct PreparedStream<R: StreamRequest>(Lease<StreamRunner<R::Model>>);
 impl<R: StreamRequest> Clone for PreparedStream<R> {
     fn clone(&self) -> Self {
         Self(self.0.clone())
@@ -304,69 +304,16 @@ impl<R: StreamRequest> PreparedStream<R> {
     }
 }
 
-type Job = Box<dyn FnOnce(&mut FiniteModel) + Send>;
-struct FiniteWorker {
-    submit: Option<mpsc::SyncSender<Job>>,
-    thread: Option<JoinHandle<()>>,
-}
-impl FiniteWorker {
-    fn open(selection: Selection) -> Result<Self> {
-        let (submit, work) = mpsc::sync_channel::<Job>(0);
-        let (ready, opened) = mpsc::sync_channel(0);
-        let thread = std::thread::Builder::new()
-            .name("nxrt-model".into())
-            .stack_size(8 * 1024 * 1024)
-            .spawn(move || match selection.prepare_finite() {
-                Err(e) => {
-                    let _ = ready.send(Err(e));
-                }
-                Ok(mut model) => {
-                    if ready.send(Ok(())).is_ok() {
-                        while let Ok(call) = work.recv() {
-                            call(&mut model);
-                        }
-                    }
-                }
-            })
-            .context("start model owner, check worker and memory limits")?;
-        let worker = Self {
-            submit: Some(submit),
-            thread: Some(thread),
-        };
-        opened
-            .recv()
-            .context("model owner exited during preparation")??;
-        Ok(worker)
-    }
-    fn call<T: Send + 'static>(
-        &self,
-        f: impl FnOnce(&mut FiniteModel) -> Result<T> + Send + 'static,
-    ) -> Result<T> {
-        let (send, reply) = mpsc::sync_channel(0);
-        self.submit
-            .as_ref()
-            .context("model owner closed")?
-            .send(Box::new(move |model| {
-                let _ = send.send(f(model));
-            }))
-            .map_err(|_| anyhow::anyhow!("model owner exited, reload the package"))?;
-        reply
-            .recv()
-            .context("model owner exited during execution, reload the package")?
-    }
-}
-impl Drop for FiniteWorker {
-    fn drop(&mut self) {
-        drop(self.submit.take());
-        if let Some(thread) = self.thread.take() {
-            let _ = thread.join();
-        }
-    }
-}
-
 #[derive(Clone)]
-pub struct PreparedModel(Lease<FiniteWorker>);
+pub struct PreparedModel(Lease<StreamRunner<FiniteModel>>);
 impl PreparedModel {
+    /// Start bounded generation using the same resident as tensor calls.
+    pub async fn start_tokens(&self, request: TokenStream) -> Result<StreamRun<TokenStream>> {
+        self.0
+            .with(move |worker| worker.start_tokens(request))
+            .await
+    }
+
     pub async fn unload(&self) -> Result<()> {
         self.0.unload().await
     }

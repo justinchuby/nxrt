@@ -59,11 +59,8 @@ pub unsafe extern "C" fn nxrt_prepare_speech(model: *mut NxrtModel) -> *mut OrtS
             std::mem::replace(&mut model.state, ModelState::Failed)
         {
             model.state = ModelState::Speech(Box::new(
-                StreamRunner::<SpeechRequest>::prepare(
-                    move || inspection.prepare_speech(),
-                    model.host.clone(),
-                )
-                .map_err(failed)?,
+                StreamRunner::prepare(move || inspection.prepare_speech(), model.host.clone())
+                    .map_err(failed)?,
             ));
         }
         Ok(())

@@ -74,6 +74,10 @@ pub struct Descriptor {
     pub contract: &'static str,
     pub version: u32,
     pub availability: Availability,
+    /// Keyed by interface name and scoped to this program. Check the entry's
+    /// own availability before attempting to use a driver.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub generation: std::collections::BTreeMap<String, super::GenerationView>,
 }
 
 enum Source {
@@ -140,6 +144,21 @@ impl InspectedModel {
             &config.onnx_load_limits,
         )? {
             let doc = inspection.declaration().document();
+            let mut views = super::generation::inspect(doc, &config);
+            // Required interface failures reject the entire document in the
+            // program resolver, including direct projections.
+            let blocked = views
+                .values()
+                .flat_map(|group| group.iter())
+                .find_map(|(key, view)| match view {
+                    super::GenerationView::Unavailable { reason }
+                        if doc.interfaces[key].requirement
+                            == nxrt_metadata::program::Requirement::Required =>
+                    {
+                        Some((format!("interfaces.{key}"), reason.clone()))
+                    }
+                    _ => None,
+                });
             let entries = doc
                 .programs
                 .keys()
@@ -168,7 +187,20 @@ impl InspectedModel {
                         reason: format!("{error:#}"),
                     },
                 };
+                let generation = if contract == "nxrt.tensor" {
+                    views.remove(&entry).unwrap_or_default()
+                } else {
+                    Default::default()
+                };
+                let availability = match &blocked {
+                    Some((field, reason)) => Availability::Unavailable {
+                        field: field.clone(),
+                        reason: reason.clone(),
+                    },
+                    None => availability,
+                };
                 descriptors.push(Descriptor {
+                    generation,
                     entry: Some(entry),
                     contract,
                     version: 1,
@@ -248,6 +280,7 @@ impl InspectedModel {
                 }
             };
             descriptors.push(Descriptor {
+                generation: Default::default(),
                 execution: super::Execution::workflow(workflow, &config, request),
                 entry: entry.cloned(),
                 contract: if publications {
@@ -322,6 +355,7 @@ impl InspectedModel {
                 )),
             };
             descriptors.push(Descriptor {
+                generation: Default::default(),
                 entry: None,
                 execution: descriptors[0].execution.clone(),
                 contract: id,
@@ -361,6 +395,7 @@ impl InspectedModel {
                 },
             };
             descriptors.push(Descriptor {
+                generation: Default::default(),
                 entry: None,
                 execution: descriptors[0].execution.clone(),
                 contract: paired::ID,

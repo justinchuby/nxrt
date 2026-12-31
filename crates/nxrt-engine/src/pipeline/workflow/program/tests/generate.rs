@@ -1,5 +1,5 @@
 use super::*;
-use crate::application::{ApplicationModel, GeneratedTokens};
+use crate::application::{ApplicationModel, GeneratedTokens, GenerationView, InspectedModel};
 use nxrt_ir::Dim::{Static, Symbolic};
 use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
 use nxrt_model_io::{ModelFormat, WeightExport, program};
@@ -258,7 +258,12 @@ fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result
         ModelFormat::Binary,
         WeightExport::External,
     )?;
-    let mut opened = ApplicationModel::open(&archive, disabled())?;
+    let inspection = InspectedModel::inspect(&archive, disabled())?;
+    let selected = inspection.resolve(None, None)?;
+    assert!(
+        matches!(&selected.descriptor().generation["generate"],GenerationView::Unavailable{reason} if reason.contains(generation::CONTRACT))
+    );
+    let mut opened = selected.prepare_application()?;
     let entry = TensorEntry::Program("step".into());
     let projection = TensorEntry::Projection("projected".into());
     let feeds = |keys: [&str; 4]| -> Result<Names<Tensor>> {
@@ -313,6 +318,20 @@ fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result
             .is_err()
     );
     let required = product(Requirement::Required)?;
+    let required_path = dir.path().join("required.nxrtpackage");
+    program::write(
+        &required,
+        &required_path,
+        ModelFormat::Binary,
+        WeightExport::External,
+    )?;
+    let rejected = InspectedModel::inspect(&required_path, disabled())?;
+    assert!(rejected.descriptors().iter().all(|d|matches!(&d.availability,crate::application::Availability::Unavailable{reason,..} if reason.contains(generation::CONTRACT))));
+    assert!(
+        rejected
+            .resolve(Some("projected"), Some(("nxrt.projection", 1)))
+            .is_err()
+    );
     let error = ApplicationModel::from_product(&required, disabled(), None)
         .err()
         .unwrap();
@@ -349,7 +368,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     )?)?;
     drop(product);
     let source = path.clone();
-    let mut runner = StreamRunner::<TokenStream>::prepare(
+    let mut runner = StreamRunner::prepare(
         move || ApplicationModel::open(&source, Default::default()),
         None,
     )?;
@@ -386,12 +405,17 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     }
     assert_eq!(blocked.control.metrics().output.accepted, 1);
     assert!(runner.start(request("generate")).is_err());
+    assert!(runner.call(|_| Ok(())).is_err());
     blocked.control.cancel();
     assert!(
         matches!(next(&mut blocked),Delivery::Terminal(outcome) if matches!(*outcome,StreamOutcome::Cancelled))
     );
     assert_eq!(held.token, 1);
     drop(held);
+    assert_eq!(
+        runner.call(|model| model.generator("generate")?.encode("a"))?,
+        [0]
+    );
     for (key, answer) in ["generate", "sample"].into_iter().zip(expected) {
         for _ in 0..2 {
             let mut run = runner.start(request(key))?;
@@ -416,6 +440,86 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
             assert_eq!(output.peak_items, 1);
             assert_eq!(output.peak_bytes, std::mem::size_of::<TokenEvent>());
         }
+    }
+    Ok(())
+}
+
+#[test]
+fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
+    use crate::application::{
+        StreamOutcome, StreamRunner, TokenStream,
+        transport::{Delivery, Limits as QueueLimits},
+    };
+    let product = product(Requirement::Optional)?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("shared.nxrtpackage");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let inspection = InspectedModel::inspect(&path, Default::default())?;
+    let descriptors: serde_json::Value = serde_json::from_str(&inspection.describe_json()?)?;
+    assert_eq!(
+        descriptors[0]["generation"]["sample"]["sampling"]["seed"],
+        42
+    );
+    assert!(descriptors[1].get("generation").is_none());
+    let selected = inspection.resolve(None, None)?;
+    assert!(matches!(
+        &selected.descriptor().generation["generate"],
+        GenerationView::NeedsPreparation {
+            max_rows: 8,
+            vocab_size: 4,
+            ..
+        }
+    ));
+    let mut worker = StreamRunner::prepare(move || selected.prepare_finite(), None)?;
+    std::fs::remove_file(path)?;
+    let call = |model: &mut crate::application::FiniteModel| {
+        let x = Tensor::from_i64(&[1, 1], &[0])?;
+        let mask = Tensor::from_i64(&[1, 1], &[1])?;
+        let empty = Tensor::from_i64(&[1, 0], &[])?;
+        let outputs = model.run_projection(
+            "projected",
+            &[
+                ("prompt", &x),
+                ("offset", &x),
+                ("visible", &mask),
+                ("prior", &empty),
+            ],
+            &["scores"],
+        )?;
+        Ok(outputs[0].to_vec_f32())
+    };
+    let expected = worker.call(call)?;
+    assert_eq!(expected, [0., 2., 1., 0.]);
+    for key in ["generate", "sample"] {
+        let mut run = worker.start_tokens(TokenStream {
+            interface: key.into(),
+            prompt: vec![0],
+            limit: 3,
+            selection: Default::default(),
+            step: BUDGET,
+            output: QueueLimits {
+                items: std::num::NonZeroUsize::MIN,
+                bytes: 128.try_into()?,
+            },
+        })?;
+        let mut tokens = vec![];
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                Delivery::Publication(event) => tokens.push(event.token),
+                Delivery::End => bail!("token stream ended without an outcome"),
+                Delivery::Terminal(outcome) => {
+                    assert!(matches!(*outcome, StreamOutcome::Completed));
+                    break;
+                }
+            }
+        }
+        if key == "generate" {
+            assert_eq!(tokens, [1, 2, 3]);
+        }
+        assert!(!tokens.is_empty());
+        assert_eq!(worker.call(call)?, expected);
     }
     Ok(())
 }

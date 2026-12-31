@@ -100,7 +100,7 @@ the workflow interpreter directly. `ManagedWorkflow` holds the plan and graph
 sessions, and `ManagedWorkflowState` holds the runtime for one sequence.
 
 Streaming adds a lifetime around a prepared model. For example, a
-`StreamRunner<TensorMap>` keeps one `TensorModel` on its worker thread.
+`StreamRunner<TensorModel>` keeps one `TensorModel` on its worker thread.
 Each `start(request)` returns a new `StreamRun<TensorMap>` with input,
 output and cancellation handles. Each complete packet triggers a model call.
 The runner can serve another request once the previous outcome is available.

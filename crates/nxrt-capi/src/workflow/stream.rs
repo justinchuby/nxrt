@@ -356,12 +356,11 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_stream(
             let prepare = move || inspected.prepare_tensors(entry.as_deref());
             m.state = if mode == 1 {
                 ModelState::TensorStream(Box::new(
-                    StreamRunner::<TensorMap>::prepare(prepare, m.host.clone()).map_err(failed)?,
+                    StreamRunner::prepare(prepare, m.host.clone()).map_err(failed)?,
                 ))
             } else {
                 ModelState::Upload(Box::new(
-                    StreamRunner::<UploadRequest>::prepare(prepare, m.host.clone())
-                        .map_err(failed)?,
+                    StreamRunner::prepare(prepare, m.host.clone()).map_err(failed)?,
                 ))
             };
         }
