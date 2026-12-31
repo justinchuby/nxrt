@@ -3760,6 +3760,10 @@ can still fold an exact sliding window and prune orphaned mask nodes.
 `pkg.nxrt._private.cpu::ConvRelu` revision 1 computes FP32 convolution
 followed by ReLU. The wire has X, W, optional vector B and one output.
 NCL and NCHW use the standard Conv attributes for their spatial rank.
+Private lowering requires static output extents or symbols supplied by
+graph inputs. Derived spatial extents still need standard Conv shape
+inference, so the CPU pass folds batch normalization and retains ReLU
+separately in that case.
 The [registry](../../crates/nxrt-ep-cpu/src/kernels/mod.rs) restricts
 the private call to Native. It checks arity, revision and geometry.
 The [factory](../../crates/nxrt-ep-cpu/src/kernels/conv_ref.rs) verifies
