@@ -19,7 +19,7 @@
         100000000000000000000087 = { isa = PBXFileReference; lastKnownFileType = text; path = ../../catalog/tiny_tokenizer.json; sourceTree = "<group>"; };
         100000000000000000000088 = { isa = PBXBuildFile; fileRef = 100000000000000000000087; };
         100000000000000000000089 = { isa = XCSwiftPackageProductDependency; productName = NXRTText; };
-        100000000000000000000101 = { isa = XCSwiftPackageProductDependency; productName = NXRTGenAI; };
+        100000000000000000000101 = { isa = XCSwiftPackageProductDependency; productName = NXRTWorkflow; };
         100000000000000000000090 = { isa = PBXBuildFile; productRef = 100000000000000000000089; };
         100000000000000000000102 = { isa = PBXBuildFile; productRef = 100000000000000000000101; };
         100000000000000000000071 = { isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Speech.swift; sourceTree = "<group>"; };

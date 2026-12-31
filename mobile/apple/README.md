@@ -16,7 +16,7 @@ From `mobile/apple` on an Apple Silicon Mac, run
 
 ```sh
 rustup target add aarch64-apple-ios aarch64-apple-ios-sim
-./build-xcframework.sh --release --genai
+./build-xcframework.sh --release --workflow
 swift test
 open Playground/Playground.xcodeproj
 ```
@@ -28,12 +28,9 @@ install and resumes with a reduced space budget. No network is needed.
 The script detaches and removes the image on exit.
 
 Playground uses `NXRTWorkflow` for [named tensor workflows](../README.md#run-a-workflow)
-and `NXRTGenAI` for packaged text generation. The GenAI product includes both
-modules so applications using both can link one product. Use `./stage-swift.sh --workflow`
-to distribute inspection, streaming and typed tasks without linking the
-generation C API. The archive in `Artifacts/release-workflow` includes
-the base SDK and exposes `NXRTWorkflow`. Use `--genai` to include both products.
-Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
+and packaged text generation. Use `./stage-swift.sh --workflow` to distribute
+the base SDK, Workflow and Playground in `Artifacts/release-workflow`.
+Omit `--workflow` to build only the base SDK. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
 Run the PlaygroundDeviceTests scheme. The [Explore → Recognize digits](../README.md) scenario offers an optional
@@ -306,22 +303,16 @@ describe what can still finish after a pause.
 
 ## Optional streaming text generation
 
-Use the GenAI build when an app needs an engine-managed decoding loop.
-Build with `./build-xcframework.sh --release --genai` or distribute the
-checksummed package produced by `./stage-swift.sh --genai` in
-`Artifacts/release-genai`. Run `./check-swift.sh --genai` to test the extracted
-SDK and a separate SwiftPM consumer. Select the `NXRTGenAI` product from this
-package. It includes the same Session, Text and Hub products as the default
-distribution. Choose one distribution for the entire app so the native library
-is linked once. The default build leaves the generation engine out.
+Use `./check-swift.sh --workflow` to test the extracted SDK and a separate
+SwiftPM consumer. Select `NXRTWorkflow` and link one distribution for the
+entire app. The default build leaves the generation engine out.
 
 ```swift
 import Foundation
-import NXRTGenAI
 import NXRTWorkflow
 
 func run(_ url: URL, prompt: String) async throws {
-  try await GenerationModel.withModel(url) { model in
+  try await Model.withDecoder(url) { model in
     for try await event in model.generate(prompt, maxNewTokens: 64) {
       switch event {
       case let .token(_, text): print(text, terminator: "")
@@ -343,17 +334,17 @@ The engine applies the package template and tokenizes once. Each request
 accepts 1–4096 messages within 1 MiB of encoded JSON. A missing template
 fails when the stream starts. There is no implicit raw prompt fallback.
 
-Keep the file available for the whole `withModel` call. Run one or more
+Keep the file available for the whole `withDecoder` call. Run one or more
 turns inside the closure. It runs in the caller's isolation context. The
 scope waits for native teardown on success, failure and cancellation, so
 a surrounding file lease can end when the call returns or throws. Collect
 the sequence inside the scope. A returned sequence would refer to a closed
-model. Use `GenerationModel.load` and `await model.close()` for a longer lifetime.
+model. Use `Model.openDecoder` and `await model.close()` for a longer lifetime.
 
 Each iterator starts a fresh request on its first `next()`. Only one iterator
-can generate at a time per model. The native callback waits on its owner thread
-for the next demand, so a slow UI never builds up a queue of text. A workflow
-may commit an entire turn before the first callback. An empty token fragment
+can generate at a time per model. The worker reads one event per demand.
+The Rust output queue allows one item and up to 1 MiB. A workflow
+may commit an entire turn before the first event. An empty token fragment
 can represent pending UTF-8 or a special token. The sequence ends with a finish
 reason or throws. Breaking a loop drops its iterator. If retaining an iterator
 manually, `cancel()` signals the producer and returns immediately.
@@ -365,13 +356,13 @@ previously committed work intact. Use `await model.close()` to additionally
 tear down the engine, even when the producer is paused.
 
 For a [downloaded development snapshot](../README.md#open-playground-from-a-development-snapshot),
-set `NXRT_SWIFT_DISTRIBUTION` to the absolute `release-genai` directory.
-Run `./check-swift.sh --genai` and `./check-ios.sh --simulator --playground`
+set `NXRT_SWIFT_DISTRIBUTION` to the absolute `release-workflow` directory.
+Run `./check-swift.sh --workflow` and `./check-ios.sh --simulator --playground`
 from the matching checkout. The scripts verify the inventory before
 extraction. Swift wrappers, framework slices, fixtures and the Xcode project
 come from the ZIP. The checkout supplies the independent consumer and checks.
 
-For local development leave that variable unset. After building the generation XCFramework, run `./check-ios.sh` to link the
+For local development leave that variable unset. After building the Workflow XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
 Mobile CI uses `./check-ios.sh --simulator --playground` to run all four
 consumers and the Playground metrics and packaged graph tests on an
@@ -380,14 +371,15 @@ Omit `--playground` to run the consumers without installing the app.
 The script prefers an already booted device and shuts down
 only one it started. Use `./check-ios.sh <simulator-UDID>` to target a booted
 simulator explicitly. Each configuration checks repeated inference, admission,
-`external.nxrtpackage` and `history.nxrtpackage`. The full consumer also streams
+`external.nxrtpackage` and `history.nxrtpackage`. The Workflow consumer also streams
 `generation.nxrtpackage` through EOS and verifies the Playground's
 `chat.nxrtpackage` with and without conversation history.
 
 ### Linked executable size
 
-Local arm64 measurements with SDK 0.1.0-dev.9, iOS SDK 27.3 and the release
-GenAI XCFramework. Each delta subtracts a minimal Swift executable built with
+The first three rows predate the Workflow migration. The last row uses the
+Workflow release simulator archive with SDK 0.1.0-dev.9 and iOS SDK 27.3.
+Each delta subtracts a minimal Swift executable built with
 the same optimization, dead stripping and symbol stripping flags. Only the
 selected wrappers and calls vary. The CI ceilings leave room for toolchain
 differences while catching accidental inclusion of the full generation stack.
@@ -397,7 +389,7 @@ differences while catching accidental inclusion of the full generation stack.
 | Core | 28,173,328 | 28,080,096 | 36 MiB |
 | Core + Hub | 28,591,432 | 28,501,480 | 36 MiB |
 | Core + Text | 29,774,008 | 29,693,760 | 36 MiB |
-| Core + Hub + Text + GenAI | 65,814,608 | 65,639,152 | 80 MiB |
+| Core + Workflow | — | 70,000,640 | 80 MiB |
 
 These figures exclude models, application resources, distribution signing
 and store compression. The device executables were linked and inspected only.

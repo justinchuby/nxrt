@@ -216,7 +216,7 @@ private func blocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) a
   }
 }
 
-private final class StreamRun: @unchecked Sendable {
+final class StreamRun: @unchecked Sendable {
   private let run: OpaquePointer
   private let producer: OpaquePointer
   private let consumer: OpaquePointer
@@ -328,7 +328,7 @@ private final class StreamRun: @unchecked Sendable {
 
   func cancel() { nxrt_release_status(nxrt_stream_cancel(consumer)) }
 
-  private func close() {
+  func close() {
     cancel()
     readLock.withLock {
       if !closed {
@@ -615,8 +615,10 @@ private extension StreamRun {
       offset = end
     }
   }
+}
 
-  func nextStep<T>(operation: Int32, project: (String, NxrtStepInfo) -> T) throws -> T? {
+extension StreamRun {
+  func nextStep<T>(operation: Int32, terminal: ((NxrtFinish) -> T)? = nil, project: (String, NxrtStepInfo) -> T) throws -> T? {
     guard readLock.try() else { throw NXRTError("Use one text reader at a time.") }
     defer { readLock.unlock() }
     if closed { return nil }
@@ -635,6 +637,7 @@ private extension StreamRun {
         return project(text, info)
       }
       if status == 3 { throw CancellationError() }
+      if status == 2 { return terminal?(info.finish) }
       if status != 0 { return nil }
       try check(nxrt_stream_wait(consumer), "Waiting for text output")
     }

@@ -213,16 +213,13 @@ def verify_pairs(expected, actual):
 
 
 def apple(root, version, suffix):
-    genai = suffix == "-genai"
-    workflow = suffix in ("-workflow", "-genai")
+    workflow = suffix == "-workflow"
     names = [f"{name}{suffix}-{version}.zip" for name in ("CNXRT", "nxrt-swift")]
     prefix = "CNXRT.xcframework/"
     embedded = "sdk/apple/Artifacts/"
     headers = {"nxrt.h", "nxrt_hub.h", "nxrt_text.h", "module.modulemap"}
     if workflow:
         headers.add("nxrt_workflow.h")
-    if genai:
-        headers.add("onnx_genai.h")
     slices = {}
     shared_headers = {}
     with (
@@ -241,8 +238,9 @@ def apple(root, version, suffix):
                 swift.getinfo(f"sdk/native/tests/completion/{member}")
             for module in ("Model", "Speech", "Utterances"):
                 swift.getinfo(f"sdk/apple/Sources/NXRTWorkflow/{module}.swift")
-        if genai:
-            swift.getinfo("sdk/apple/Sources/NXRTGenAI/Generation.swift")
+            swift.getinfo("sdk/apple/Sources/NXRTWorkflow/Generation.swift")
+            swift.getinfo("sdk/native/chat.nxrtpackage")
+            swift.getinfo("sdk/native/tests/workflow/inference_metadata.json")
             project = "sdk/apple/Playground/Playground.xcodeproj/"
             swift.getinfo(project + "project.pbxproj")
             script = swift.getinfo("sdk/apple/embed-metal.sh")
@@ -324,7 +322,7 @@ def apple(root, version, suffix):
             f"Unexpected XCFramework slices {sorted(slices)}",
         )
     return {
-        "features": VARIANTS["genai"] if genai else VARIANTS["hub-text"] + (["workflow"] if workflow else []),
+        "features": VARIANTS["hub-text"] + (["workflow"] if workflow else []),
         "sliceSha256": slices,
         "files": {name: file_info(root / name) for name in names},
     }
@@ -332,7 +330,7 @@ def apple(root, version, suffix):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("kind", choices=("android", "apple", "apple-workflow", "apple-genai"))
+    parser.add_argument("kind", choices=("android", "apple", "apple-workflow"))
     parser.add_argument("root", type=Path)
     parser.add_argument("version")
     parser.add_argument(

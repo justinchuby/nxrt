@@ -6,9 +6,8 @@ version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml"
 suffix=""
 case "${1:-}" in
     --workflow) suffix=-workflow ;;
-    --genai) suffix=-genai ;;
     "") ;;
-    *) echo "Usage: $0 [--workflow|--genai]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--workflow]" >&2; exit 2 ;;
 esac
 ./build-xcframework.sh --release "$@"
 inventory="$PWD/../sdk_inventory.py"
@@ -24,15 +23,7 @@ cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textpr
 cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/sdk/native/"
 if [[ $suffix == -workflow ]]; then
     cp ../native/generation.nxrtpackage "$work/sdk/native/"
-    mkdir "$work/sdk/native/tests/completion"
-    cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/sdk/native/tests/completion/"
-    cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml,generation.yaml,dialog.jinja} "$work/sdk/native/tests/"
-    mkdir -p "$work/sdk/catalog/workflows/normalize"
-    cp ../catalog/workflows/normalize/inference_metadata.json "$work/sdk/catalog/workflows/normalize/"
-fi
-if [[ $suffix == -genai ]]; then
     python3 ../stage_playground.py apple "$work/sdk" "$version"
-    cp ../native/{generation,chat}.nxrtpackage "$work/sdk/native/"
     mkdir "$work/sdk/native/tiny-llm"
     cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"
 fi

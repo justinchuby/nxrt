@@ -80,7 +80,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("binary", type=Path)
     parser.add_argument("--target")
-    parser.add_argument("--features", choices=("sdk", "workflow", "genai"))
+    parser.add_argument("--features", choices=("sdk", "workflow"))
     args = parser.parse_args()
     if bool(args.target) != bool(args.features):
         parser.error("pass --target and --features together for a static archive")
