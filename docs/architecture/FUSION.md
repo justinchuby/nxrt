@@ -3428,6 +3428,26 @@ select disjoint groups at the final producer and commit them together.
   proposal with no dispatch credit under an exact disable request, then
   reloads each of four graphs and tests all three profiles.
 
+#### CUDA dense epilogue preparation
+
+Each closed stage takes one immutable match snapshot and reserves disjoint
+groups through Selection. A reversible batch retains each result producer
+slot. Commit MatMul + Add + Relu first, then reconsider MatMul + Add on
+the updated graph. An exposed sum blocks the longer contraction while
+allowing the shorter one. GEMM remains opt-in to preserve capture.
+Bias + Gelu rejects a malformed approximation attribute. ORT rounding
+chains use the same stage helper and keep their transient shape checkpoints.
+The Native rounding path continues to use the private-call batch API.
+
+Run `tq run cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation time_epilogue_selection -- --ignored --nocapture --test-threads=1`.
+Copy that test alone to `95dc7ce23` for the control. Each block yields
+FusedGemm, FusedMatMulBias and BiasGelu. The test checks all original
+result slots and typed call admission outside the timed passes. In a
+host debug ABBA run, five-sample process medians for 16 blocks fell
+from 14.67–15.10 ms to 1.86–1.94 ms. For 64 blocks they fell from
+221.30–222.80 ms to 7.40–7.50 ms. These measurements cover graph
+preparation only. GPU numerics, capture and token latency require hardware.
+
 #### CUDA activation preparation timing
 
 Run `tq run cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation bench_cuda_activation_stages -- --ignored --nocapture --test-threads=1`.

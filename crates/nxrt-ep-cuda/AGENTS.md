@@ -72,9 +72,12 @@ Use SiluMul and GateUpQ4 for native SwiGLU. Preserve round_sigmoid across
 both rewrites. Keep gamma at slot 5 and the paired zero points at 6 and 7.
 Check layout and immutable backing before selection. Test dynamic sizing,
 ordinary and narrow rounding, exact disable and downstream RMS folding.
-An ORT Mul can select SwiGLU only through its transient artifact. Keep
-each activation stage on a single immutable selection snapshot. Rebuild
-the snapshot between stages and test downstream behavior on exact disable.
+An ORT Mul can select SwiGLU only through its transient artifact. Keep each
+closed activation, dense epilogue and ORT rounding stage on a single
+immutable selection snapshot. Preserve result slots for ORT shape plans.
+Offer longer dense chains before shorter prefixes and keep capture-
+sensitive GEMM opt-in. Rebuild the snapshot between stages and test
+downstream behavior on exact disable.
 
 Use the shared storage-attention and NBits bias selectors. Keep physical
 extent, capture safety, group-index and dtype restrictions inside CUDA

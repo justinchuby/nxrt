@@ -773,7 +773,7 @@ fn static_shape_dims(shape: &nxrt_ir::Shape) -> Option<Vec<usize>> {
 // stage creates another match of its own pattern, so one immutable match
 // session suffices. The next stage sees only committed replacements.
 // ORT checkpoints can carry transient arithmetic on both sides of a fold.
-fn rewrite_activation_stage(
+fn rewrite_closed_stage(
     graph: &mut Graph,
     rule: &RecognitionRule,
     domain: Option<&str>,
@@ -831,7 +831,7 @@ impl OptimizationPass for CudaSiluFusion {
         if ctx.requires_serializable_graph() {
             return Ok(());
         }
-        rewrite_activation_stage(
+        rewrite_closed_stage(
             graph,
             &SILU_DECOMPOSITION,
             Some(self.0.domain()),
@@ -1026,29 +1026,14 @@ fn rewrite_rounding_chains(
             Ok(())
         })?;
     } else {
-        // ORT keeps the original node ID for its compiled shape plan.
+        // ORT keys its shape plan by the result producer. The reversible
+        // batch keeps that slot and prepare proves any omitted axes/epsilon
+        // are immutable. No private opset is imported for these checkpoints.
         for &chain in rules {
-            chain.rule().rewrite(
-                graph,
-                |g, m| {
-                    Ok(chain.prepare(g, m, target)?.filter(|(ids, n)| {
-                        nxrt_optimizer::selection::can_materialize(
-                            g,
-                            ids.clone(),
-                            n.inputs(),
-                            &n.output_values().collect::<Vec<_>>(),
-                        )
-                    }))
-                },
-                |g, (ids, n)| {
-                    g.replace_node(ids[0], n);
-                    for &id in &ids[1..] {
-                        g.remove_node(id);
-                    }
-                },
-            )?;
+            rewrite_closed_stage(graph, chain.rule(), None, |g, m, _| {
+                Ok(chain.prepare(g, m, target)?.map(|(_, call)| call))
+            })?;
         }
-        graph.validate().map_err(OptimizerError::from)?;
     }
     Ok(())
 }
@@ -1099,6 +1084,11 @@ impl CudaL2NormalizeFusion {
             .unwrap_or(1)
             != 1
         {
+            return None;
+        }
+        // A variadic pattern captures the optional axes slot. Never
+        // discard extra input bindings while contracting the reduction.
+        if rss.inputs().len() > 2 {
             return None;
         }
         // With `noop_with_empty_axes`, omitted or empty axes make the reduce an
@@ -3595,7 +3585,7 @@ impl OptimizationPass for CudaSwiGluFusion {
         if ctx.requires_serializable_graph() {
             return Ok(());
         }
-        rewrite_activation_stage(
+        rewrite_closed_stage(
             graph,
             &SWIGLU,
             matches!(self.0, CudaRewriteTarget::Standalone).then_some(CUDA_DOMAIN),
@@ -3686,7 +3676,7 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
         if ctx.requires_serializable_graph() {
             return Ok(());
         }
-        rewrite_activation_stage(
+        rewrite_closed_stage(
             graph,
             &GATE_UP_SWIGLU,
             Some(self.0.domain()),
@@ -4825,12 +4815,6 @@ fn fused_gemm_fusion_enabled() -> bool {
 /// [`crate::kernels::fused_gemm::unsupported_reason`].
 struct CudaFusedGemmFusion(CudaRewriteTarget);
 
-struct CudaFusedGemmPlan {
-    remove_nodes: Vec<NodeId>,
-    replace_node: NodeId,
-    replacement: Node,
-}
-
 impl OptimizationPass for CudaFusedGemmFusion {
     fn name(&self) -> &str {
         "CudaFusedGemmFusion"
@@ -4840,76 +4824,40 @@ impl OptimizationPass for CudaFusedGemmFusion {
         if ctx.requires_serializable_graph() || !fused_gemm_fusion_enabled() {
             return Ok(());
         }
-        let domain = self.0.domain();
-        let mut changed = false;
-
-        // Fuse the longer `MatMul + Add + Relu → FusedGemm` pattern first so
-        // `MatMul + Add` does not pre-empt it.
-        changed |= FUSED_GEMM_RELU.rewrite(
-            graph,
-            |graph, matched| {
-                let mm_id = capture_node(matched, "mm")?;
-                let sum_id = capture_node(matched, "sum")?;
-                let relu_id = capture_node(matched, "out")?;
-                let a = capture_value(matched, "a")?;
-                let b = capture_value(matched, "b")?;
-                let bias = capture_value(matched, "bias")?;
-                let out = capture_value(matched, "out")?;
-                Ok(plan_cuda_fused_gemm(
-                    graph,
-                    "FusedGemm",
-                    vec![mm_id, sum_id],
-                    relu_id,
-                    [a, b, bias],
-                    out,
-                ))
-            },
-            |graph, plan| {
-                let name = graph.node(plan.replace_node).name.clone();
-                let mut replacement = plan.replacement;
-                replacement.name = name;
-                self.0.stamp(&mut replacement, "FusedGemm");
-                graph.replace_node(plan.replace_node, replacement);
-                for id in plan.remove_nodes {
-                    graph.remove_node(id);
-                }
-                graph.ensure_opset_import(domain, 1);
-            },
-        )?;
-
-        changed |= FUSED_MATMUL_BIAS.rewrite(
-            graph,
-            |graph, matched| {
-                let mm_id = capture_node(matched, "mm")?;
-                let add_id = capture_node(matched, "out")?;
-                let a = capture_value(matched, "a")?;
-                let b = capture_value(matched, "b")?;
-                let bias = capture_value(matched, "bias")?;
-                let out = capture_value(matched, "out")?;
-                Ok(plan_cuda_fused_gemm(
-                    graph,
-                    "FusedMatMulBias",
-                    vec![mm_id],
-                    add_id,
-                    [a, b, bias],
-                    out,
-                ))
-            },
-            |graph, plan| {
-                let name = graph.node(plan.replace_node).name.clone();
-                let mut replacement = plan.replacement;
-                replacement.name = name;
-                self.0.stamp(&mut replacement, "FusedMatMulBias");
-                graph.replace_node(plan.replace_node, replacement);
-                for id in plan.remove_nodes {
-                    graph.remove_node(id);
-                }
-                graph.ensure_opset_import(domain, 1);
-            },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
+        // Commit the longer chains before offering any remaining prefixes.
+        for (rule, op) in [
+            (&*FUSED_GEMM_RELU, "FusedGemm"),
+            (&*FUSED_MATMUL_BIAS, "FusedMatMulBias"),
+        ] {
+            rewrite_closed_stage(
+                graph,
+                rule,
+                Some(self.0.domain()),
+                |graph, matched, anchor| {
+                    let a = capture_value(matched, "a")?;
+                    let b = capture_value(matched, "b")?;
+                    let bias = capture_value(matched, "bias")?;
+                    let out = capture_value(matched, "out")?;
+                    if matched.nodes().iter().any(|&id| {
+                        let node = graph.node(id);
+                        !node.is_default_domain()
+                            || !node.attributes.is_empty()
+                            || !node.overload.is_empty()
+                            || node.has_runtime_artifact()
+                            || node
+                                .output_values()
+                                .any(|v| graph.value(v).dtype() != DataType::Float32)
+                    }) {
+                        return Ok(None);
+                    }
+                    let Some(mut call) = plan_cuda_fused_gemm(graph, op, [a, b, bias], out) else {
+                        return Ok(None);
+                    };
+                    call.name = graph.node(anchor).name.clone();
+                    self.0.stamp(&mut call, op);
+                    Ok(Some(call))
+                },
+            )?;
         }
         Ok(())
     }
@@ -4918,21 +4866,9 @@ impl OptimizationPass for CudaFusedGemmFusion {
 fn plan_cuda_fused_gemm(
     graph: &Graph,
     fused_op: &str,
-    remove_nodes: Vec<NodeId>,
-    replace_node: NodeId,
     [a, b, bias]: [ValueId; 3],
     out: ValueId,
-) -> Option<CudaFusedGemmPlan> {
-    for &id in remove_nodes.iter().chain(std::iter::once(&replace_node)) {
-        let node = graph.try_node(id)?;
-        if !node.is_default_domain()
-            || !node.attributes.is_empty()
-            || !node.overload.is_empty()
-            || node.has_runtime_artifact()
-        {
-            return None;
-        }
-    }
+) -> Option<Node> {
     // Restrict to Float32 so narrow Float16/BFloat16 intermediate rounding
     // between MatMul and Add is never silently altered by cuBLASLt FP32 epilogue.
     if graph.value(a).dtype() != DataType::Float32
@@ -4956,11 +4892,7 @@ fn plan_cuda_fused_gemm(
     {
         return None;
     }
-    Some(CudaFusedGemmPlan {
-        remove_nodes,
-        replace_node,
-        replacement,
-    })
+    Some(replacement)
 }
 
 /// Recover single-launch CUDA FP32 `BiasGelu` (`approximate="none"`) and
@@ -4971,15 +4903,6 @@ fn plan_cuda_fused_gemm(
 /// unlowered pre-EP to preserve FP32 intermediate accumulation).
 struct CudaBiasGeluFusion(CudaRewriteTarget);
 
-struct CudaBiasGeluPlan {
-    add_id: NodeId,
-    gelu_id: NodeId,
-    x: ValueId,
-    bias: ValueId,
-    out: ValueId,
-    fused_op: &'static str,
-}
-
 impl OptimizationPass for CudaBiasGeluFusion {
     fn name(&self) -> &str {
         "CudaBiasGeluFusion"
@@ -4989,39 +4912,27 @@ impl OptimizationPass for CudaBiasGeluFusion {
         if ctx.requires_serializable_graph() {
             return Ok(());
         }
-        let domain = self.0.domain();
-        let changed = BIAS_GELU.rewrite(
+        rewrite_closed_stage(
             graph,
-            |graph, matched| {
+            &BIAS_GELU,
+            Some(self.0.domain()),
+            |graph, matched, gelu_id| {
                 let add_id = capture_node(matched, "sum")?;
-                let gelu_id = capture_node(matched, "out")?;
                 let x = capture_value(matched, "x")?;
                 let bias = capture_value(matched, "bias")?;
                 let out = capture_value(matched, "out")?;
-                Ok(plan_cuda_bias_gelu(graph, add_id, gelu_id, x, bias, out))
-            },
-            |graph, plan| {
-                let name = graph.node(plan.gelu_id).name.clone();
-                let mut fused = Node::new(
-                    NodeId(0),
-                    plan.fused_op,
-                    vec![Some(plan.x), Some(plan.bias)],
-                    vec![plan.out],
-                );
-                self.0.stamp(&mut fused, plan.fused_op);
+                let Some(op) = plan_cuda_bias_gelu(graph, add_id, gelu_id, x, bias, out) else {
+                    return Ok(None);
+                };
+                let mut call = Node::new(NodeId(0), op, vec![Some(x), Some(bias)], vec![out]);
+                self.0.stamp(&mut call, op);
                 if matches!(self.0, CudaRewriteTarget::OrtPlugin) {
-                    fused.set_runtime_artifact(Arc::new(OrtDecomposedBiasGelu));
+                    call.set_runtime_artifact(Arc::new(OrtDecomposedBiasGelu));
                 }
-                fused.name = name;
-                graph.replace_node(plan.gelu_id, fused);
-                graph.remove_node(plan.add_id);
-                graph.ensure_opset_import(domain, 1);
+                call.name = graph.node(gelu_id).name.clone();
+                Ok(Some(call))
             },
-        )?;
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
+        )
     }
 }
 
@@ -5032,7 +4943,7 @@ fn plan_cuda_bias_gelu(
     x: ValueId,
     bias: ValueId,
     out: ValueId,
-) -> Option<CudaBiasGeluPlan> {
+) -> Option<&'static str> {
     let add = graph.try_node(add_id)?;
     let gelu = graph.try_node(gelu_id)?;
     if !add.is_default_domain()
@@ -5046,11 +4957,20 @@ fn plan_cuda_bias_gelu(
     {
         return None;
     }
-    let fused_op = match gelu.attr("approximate").and_then(Attribute::as_str) {
-        None | Some("none") => "BiasGelu",
-        Some("tanh") => "FastGelu",
-        Some(_) => return None,
+    let fused_op = match gelu.attr("approximate") {
+        None => "BiasGelu",
+        Some(attr) => match attr.as_str()? {
+            "none" => "BiasGelu",
+            "tanh" => "FastGelu",
+            _ => return None,
+        },
     };
+    if add
+        .output_values()
+        .any(|v| graph.value(v).dtype() != DataType::Float32)
+    {
+        return None;
+    }
     if graph.value(x).dtype() != DataType::Float32
         || graph.value(bias).dtype() != DataType::Float32
         || graph.value(out).dtype() != DataType::Float32
@@ -5066,14 +4986,7 @@ fn plan_cuda_bias_gelu(
     if matches!(last_dim, Dim::Static(0)) {
         return None;
     }
-    Some(CudaBiasGeluPlan {
-        add_id,
-        gelu_id,
-        x,
-        bias,
-        out,
-        fused_op,
-    })
+    Some(fused_op)
 }
 
 #[cfg(test)]
@@ -6064,11 +5977,14 @@ mod tests {
                 graph.add_input(v);
             }
             let before = graph.num_nodes();
-            CudaL2NormalizeFusion(CudaRewriteTarget::Standalone)
-                .run(&mut graph, &PassContext::new())
-                .unwrap();
-            assert_eq!(graph.num_nodes(), before, "{name}");
-            assert!(graph.opset_import(CUDA_DOMAIN).is_none());
+            for target in [CudaRewriteTarget::Standalone, CudaRewriteTarget::OrtPlugin] {
+                let mut g = graph.clone();
+                CudaL2NormalizeFusion(target)
+                    .run(&mut g, &PassContext::new())
+                    .unwrap();
+                assert_eq!(g.num_nodes(), before, "{name}");
+                assert!(g.opset_import(CUDA_DOMAIN).is_none());
+            }
         }
     }
     #[test]
@@ -10633,6 +10549,73 @@ mod tests {
         );
     }
 
+    #[test]
+    #[ignore = "host preparation timing, run under the shared benchmark queue"]
+    fn time_epilogue_selection() {
+        let _guard = EnvVarGuard::with_var(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
+        for count in [16, 64] {
+            let mut source = Graph::new();
+            source.set_opset_import("", 20);
+            let matrix = static_shape([2, 4]);
+            let mut x = source.create_value(DataType::Float32, matrix.clone());
+            let w = source.create_value(DataType::Float32, static_shape([4, 4]));
+            let b = source.create_value(DataType::Float32, static_shape([4]));
+            for v in [x, w, b] {
+                source.add_input(v);
+            }
+            let mut slots = vec![];
+            for _ in 0..count {
+                for (index, (name, other)) in [
+                    ("MatMul", Some(w)),
+                    ("Add", Some(b)),
+                    ("Relu", None),
+                    ("MatMul", Some(w)),
+                    ("Add", Some(b)),
+                    ("Add", Some(b)),
+                    ("Gelu", None),
+                ]
+                .into_iter()
+                .enumerate()
+                {
+                    let y = source.create_value(DataType::Float32, matrix.clone());
+                    let inputs = std::iter::once(x).chain(other).map(Some).collect();
+                    let id = source.insert_node(Node::new(NodeId(0), name, inputs, vec![y]));
+                    if matches!(index, 2 | 4 | 6) {
+                        slots.push((id, y));
+                    }
+                    x = y;
+                }
+            }
+            source.add_output(x);
+            source.validate().unwrap();
+            let mut times = vec![];
+            for _ in 0..5 {
+                let mut g = source.clone();
+                let ctx = PassContext::new();
+                let start = std::time::Instant::now();
+                CudaFusedGemmFusion(CudaRewriteTarget::Standalone)
+                    .run(&mut g, &ctx)
+                    .unwrap();
+                CudaBiasGeluFusion(CudaRewriteTarget::Standalone)
+                    .run(&mut g, &ctx)
+                    .unwrap();
+                times.push(start.elapsed());
+                assert_eq!(g.num_nodes(), count * 3);
+                for &(id, y) in &slots {
+                    assert_eq!(g.value(y).producer(), Some(id));
+                    assert!(StandaloneCudaRewrite::selected(&g, g.node(id)));
+                }
+                g.validate().unwrap();
+            }
+            times.sort();
+            eprintln!(
+                "{count} blocks, {} calls, median {:?}",
+                slots.len(),
+                times[2]
+            );
+        }
+    }
+
     fn epilogue_graph() -> Graph {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 20);
@@ -10759,6 +10742,47 @@ mod tests {
                 );
             }
             graph.validate().unwrap();
+        }
+    }
+
+    #[test]
+    fn epilogues_preserve_slots_and_decline_unsafe_neighbors() {
+        let _guard = EnvVarGuard::with_var(FUSED_GEMM_FUSION_ENABLE_ENV, "1");
+        for target in [CudaRewriteTarget::Standalone, CudaRewriteTarget::OrtPlugin] {
+            let mut g = epilogue_graph();
+            let relu = g.value(value_id_by_name(&g, "r1")).producer().unwrap();
+            let sum = g.node(relu).inputs()[0].unwrap();
+            let add = g.value(sum).producer().unwrap();
+            // The long chain cannot hide this output. Its shorter prefix can fuse.
+            g.add_output(sum);
+            let [bad, good] = [0, 1].map(|i| g.value(g.outputs()[i]).producer().unwrap());
+            g.node_mut(bad)
+                .attributes_mut()
+                .insert("approximate".into(), Attribute::Int(0));
+            let ctx = PassContext::new();
+            CudaFusedGemmFusion(target).run(&mut g, &ctx).unwrap();
+            CudaBiasGeluFusion(target).run(&mut g, &ctx).unwrap();
+            assert_eq!(g.node(relu).op_type, "Relu");
+            assert_eq!(g.node(add).op_type, "FusedMatMulBias");
+            assert_eq!(g.value(sum).producer(), Some(add));
+            assert_eq!(g.node(bad).op_type, "Gelu");
+            assert_eq!(g.node(good).op_type, "FastGelu");
+            assert_eq!(
+                g.node(good).has_runtime_artifact(),
+                matches!(target, CudaRewriteTarget::OrtPlugin)
+            );
+            g.validate().unwrap();
+
+            let mut incompatible = epilogue_graph();
+            incompatible.set_opset_import(target.domain(), 2);
+            CudaFusedGemmFusion(target)
+                .run(&mut incompatible, &ctx)
+                .unwrap();
+            CudaBiasGeluFusion(target)
+                .run(&mut incompatible, &ctx)
+                .unwrap();
+            assert_eq!(incompatible.num_nodes(), 9);
+            assert_eq!(incompatible.opset_import(target.domain()), Some(2));
         }
     }
 
