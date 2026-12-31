@@ -119,6 +119,27 @@ impl PackageGraphs {
         Ok((path, bytes))
     }
 
+    /// Inspect bounded properties and construct a source graph from the same
+    /// bytes. The caller owns the interpretation of each property.
+    pub fn source_with_properties(
+        &mut self,
+        path: &Path,
+        files: &[KeyedWeightFile],
+        limits: &OnnxLoadLimits,
+        prefix: &str,
+        properties: &mut Vec<(String, String)>,
+    ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
+        let (path, bytes) = self.read_binary(path, files, limits)?;
+        let props = scan_metadata(
+            &path,
+            Some(prefix),
+            bytes.len() as u64,
+            std::io::Cursor::new(&bytes),
+        )?;
+        let result = self.build_source(path, bytes, files, FunctionLoading::Preserve, limits)?;
+        *properties = props;
+        Ok(result)
+    }
     fn load(
         &mut self,
         path: &Path,
@@ -127,6 +148,16 @@ impl PackageGraphs {
         limits: &OnnxLoadLimits,
     ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
         let (path, bytes) = self.read_binary(path, files, limits)?;
+        self.build_source(path, bytes, files, mode, limits)
+    }
+    fn build_source(
+        &mut self,
+        path: std::path::PathBuf,
+        bytes: Vec<u8>,
+        files: &[KeyedWeightFile],
+        mode: FunctionLoading<'_>,
+        limits: &OnnxLoadLimits,
+    ) -> Result<(Graph, Arc<WeightStore>), LoaderError> {
         let mut store = self
             .admission
             .clone()

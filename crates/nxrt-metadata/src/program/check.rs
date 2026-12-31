@@ -320,3 +320,33 @@ impl Dtype {
         }
     }
 }
+
+impl CheckedDocument {
+    /// Rebind only graph paths, requiring all component identities exactly
+    /// once. This invalidates previously resolved evidence by construction.
+    pub fn relocated(&self, paths: &Names<String>, limits: Limits) -> ResultOf<Self> {
+        let mut doc = self.document().clone();
+        let mut seen = Set::new();
+        for (key, component) in &mut doc.components {
+            if let Component::Graph { graph, .. } = component {
+                let path = paths.get(key).ok_or_else(|| {
+                    error(format!(
+                        "missing graph path for {key}, bind all graph components"
+                    ))
+                })?;
+                if !seen.insert(path.to_ascii_lowercase()) {
+                    return Err(error(format!(
+                        "graph path {path} collides, use a distinct member for {key}"
+                    )));
+                }
+                graph.clone_from(path);
+            }
+        }
+        if seen.len() != paths.len() {
+            return Err(error(
+                "bind only declared graph components, remove extra destination paths",
+            ));
+        }
+        doc.check(limits)
+    }
+}

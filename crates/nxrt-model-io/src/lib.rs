@@ -46,6 +46,7 @@ pub mod model_assets;
 mod pack;
 pub use pack::pack_directory;
 mod package_writer;
+pub use package_writer::program;
 pub use package_writer::{
     ModelFormat, WeightExport, WorkflowPackage, write_external_graph, write_model_package,
 };
