@@ -498,8 +498,9 @@ pub(super) fn emit_transpose_patches(
             "one ConvTranspose output channel exceeds i32 patch indexing",
         )
     })?;
-    let channels_last = ohwi || channels_last_filter(graph, node).is_some();
-    let (input, filter) = if channels_last {
+    // A disabled transpose fold already materialized the standard
+    // filter. Only a selected private call can bind the pre-view data.
+    let (input, filter) = if ohwi {
         // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
         // needs only views. For larger batches interchange B and I once.
         let input = builder.reshape(x, [batch, ic, ih, iw])?;
@@ -526,7 +527,7 @@ pub(super) fn emit_transpose_patches(
         let oc = tile.min(oc - start);
         let lo = start * kh * kw;
         let hi = (start + oc) * kh * kw;
-        let (patches, read_patch) = if channels_last {
+        let (patches, read_patch) = if ohwi {
             let rows = builder.slice(&filter, [0, 0, lo, 0], [1, 1, hi, ic], [1; 4])?;
             (
                 builder.matmul(&rows, &input)?,
@@ -857,10 +858,10 @@ pub(super) fn try_emit_float_conv(
     };
     let x_4d = builder.reshape(x, input_shape)?;
 
-    let channels_last =
-        filter_layout.unwrap_or_else(|| channels_last_filter(graph, node).is_some());
-    let dense = !channels_last
-        && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
+    // Never infer the physical layout from a candidate that selection
+    // may have rejected or disabled.
+    let dense =
+        !ohwi && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
     let flat_dtype = half_conv_source(graph, w_id)
         .map(|(_, dtype)| dtype)
         .or_else(|| dense.then_some(DataType::Float32));
@@ -910,7 +911,7 @@ pub(super) fn try_emit_float_conv(
         let w_ic_i32 = i32::try_from(w_ic).map_err(|_| unsupported(node, "Conv w_ic overflow"))?;
         let group_i32 =
             i32::try_from(group).map_err(|_| unsupported(node, "Conv group overflow"))?;
-        let layout = if channels_last {
+        let layout = if ohwi {
             [oc_i32, kd_kh, k_dhw[2], w_ic_i32]
         } else {
             [oc_i32, w_ic_i32, kd_kh, k_dhw[2]]
@@ -933,7 +934,7 @@ pub(super) fn try_emit_float_conv(
             dilations,
             pads_before,
             group_i32,
-            channels_last,
+            ohwi,
         )?
     };
     let target = tensor(graph, output)?.shape();

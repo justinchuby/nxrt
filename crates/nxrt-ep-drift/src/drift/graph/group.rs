@@ -262,7 +262,7 @@ MAIN_FUNCTION($0) {{
 }
 
 #[cfg(test)]
-fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
+pub(super) fn activated(shape: &[usize], alpha: f32) -> (Graph, ValueId) {
     let mut graph = group_graph(DataType::Float32, shape, 1e-5);
     let mid = graph.outputs()[0];
     let out = graph.create_value(

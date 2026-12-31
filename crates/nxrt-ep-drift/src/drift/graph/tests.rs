@@ -2284,6 +2284,19 @@ pub(super) fn run_typed_metal<T: Copy + 'static>(
     dtype: DataType,
     sentinel: T,
 ) -> anyhow::Result<Vec<T>> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    run_on_api(backend.primitive_api.clone(), g, data, dtype, sentinel)
+}
+
+fn run_on_api<T: Copy + 'static>(
+    api: Api,
+    g: &Graph,
+    data: &[&[T]],
+    dtype: DataType,
+    sentinel: T,
+) -> anyhow::Result<Vec<T>> {
     assert!(
         g.inputs()
             .iter()
@@ -2301,10 +2314,7 @@ pub(super) fn run_typed_metal<T: Copy + 'static>(
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert!(admits_source(g));
-    let path = std::env::var_os(crate::BACKEND_PATH)
-        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
-    let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), g)?;
+    let kernel = prepare(api, g)?;
     let layout = |&id: &ValueId| {
         let dims = logical_shape(g, id).unwrap();
         let strides = compute_contiguous_strides(&dims).unwrap();
@@ -4696,4 +4706,73 @@ fn gated_rms_provider_preserves_observable_views_and_checks_layout() {
             .set_layout(nxrt_ir::TensorLayout::strided(vec![48, 48, 8, 16, 1]));
         assert!(!standalone_graph_op(&g, g.node(id)));
     }
+}
+
+/// The in-process session may select standalone kernels for these small
+/// graphs. Test the compiler directly so a missing hit cannot pass.
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_spatial_source_ablation() -> anyhow::Result<()> {
+    use crate::fusion::Rules;
+    use nxrt_optimizer::ablation::Ablation;
+    let path =
+        std::env::var_os(crate::BACKEND_PATH).expect("select the native Drift Metal backend");
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for (graph, rule) in [
+        (
+            doubled_graph(32, 12, DataType::Float32),
+            Rules::DriftResizeConv,
+        ),
+        (
+            filter_view_graph(true, 2, 3).0,
+            Rules::DriftChannelsLastFilter,
+        ),
+        (
+            filter_view_graph(false, 2, 3).0,
+            Rules::DriftChannelsLastFilter,
+        ),
+        (
+            group::activated(&[2, 4, 16, 32], 1.).0,
+            Rules::DriftGroupSwish,
+        ),
+    ] {
+        let data: Vec<Vec<f32>> = graph
+            .inputs()
+            .iter()
+            .map(|&id| {
+                let len = logical_shape(&graph, id).unwrap().iter().product::<usize>();
+                (0..len).map(|i| ((i % 19) as f32 - 9.) / 16.).collect()
+            })
+            .collect();
+        let feeds = data.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
+            let mut api = backend.primitive_api.clone();
+            let policy = policy.observed();
+            api.ablation = policy.clone();
+            let out = run_on_api(api, &graph, &feeds, DataType::Float32, f32::NAN)?;
+            let counts = policy.snapshot().remove(&rule).unwrap_or_default();
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(enabled), usize::from(!enabled)),
+                "{:?}",
+                rule.key()
+            );
+            let plans = policy.partitions();
+            assert_eq!(plans.len(), 1);
+            Ok((out, plans))
+        };
+        let (on, a) = run(Ablation::default(), true)?;
+        let (off, b) = run(Ablation::default().without_exact([rule.clone()]), false)?;
+        assert_ne!(a, b, "{:?}", rule.key());
+        assert_eq!(on.len(), off.len());
+        for (i, (x, y)) in on.iter().zip(off).enumerate() {
+            assert!(
+                (x - y).abs() <= 1e-5,
+                "{:?} output {i}: {x} vs {y}",
+                rule.key()
+            );
+        }
+    }
+    Ok(())
 }

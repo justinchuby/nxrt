@@ -1488,6 +1488,21 @@ attention inputs. Remaining unsupported mixed graphs still need planning.
 These checks do not establish ablation, speed or cross-device coverage
 for every signature. Serialization and export pruning are test-only.
 
+#### Spatial controls
+
+`metal_spatial_source_ablation` compiles the same FP32 source with and
+without each rule. It checks one hit versus one skip, a different emitted
+plan and pointwise absolute error at most 1e-5 on both executions.
+The fixtures cover doubled resize, both directions of convolution with
+a transposed filter and spatial GroupNormalization followed by Swish.
+Once selection declines a filter fold, the transpose produces the
+standard layout. Only an accepted private call may read OHWI.
+
+In-process `nxrt-bench ablate` reported `unverified` for the three
+two-node spatial fixtures. The session selected standalone operators.
+Keep these separate from whole-graph compiler evidence. Do not report
+a timing or a verified session hit for those runs.
+
 #### Release ablation sample
 
 Use opset 29 and FP16 and BF16. For projection use X [1,129,128],
