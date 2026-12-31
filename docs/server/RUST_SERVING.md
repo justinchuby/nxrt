@@ -17,9 +17,10 @@ runtime to managed SDK use.
 Run `cargo run -p nxrt-serving --example offline_assistant` for a complete
 [public consumer](../../crates/nxrt-serving/tests/support/assistant.rs).
 It constructs local deterministic packages and compares direct and hosted
-execution. Its workspace reservations simulate competing demand. Its timings
-measure coordination on the host CPU. Use measured model workloads to size
-a deployment.
+execution. Two CPU scratch pools compete for physical allocations while
+the packages are resident. A registered tensor task carries per-user history
+across interruptions. The fixture measures coordination on the host CPU.
+Use measured model workloads to size a deployment.
 
 1. Start an empty host with `Runtime::builder().memory_limit(bytes).build().await?`.
    To share a budget, create `ResourceManager::host_memory(bytes)?` once and
@@ -51,6 +52,19 @@ On the same host ledger use `try_acquire` for immediate decisions or
 `request(...).acquire(deadline)` on a blocking worker. Cancel through a
 clone of the request. Before committing external effects, reserve sink
 credit and check the actual publication outcome.
+
+Hosts sharing a manager also share one optional priority queue. Submit
+`host.request_workspace(bytes, priority)?` at a safe boundary, then call
+`ticket.acquire(deadline)?` on a blocking worker. Higher values run first,
+with FIFO aging. Cancel through any clone. Retain the grant until the last
+use completes. This reservation covers caller-owned scratch. An independent
+model allocation still needs its own grant. Immediate allocator calls never
+join the queue.
+
+For managed CPU allocations use `resources.host_workspace_pool()?` and
+`checkout_tight`. Return finished allocations with `recycle_completed` and
+use `trim_idle` to release idle backing. Dropping an unfinished owner can
+quarantine storage.
 
 ### Read the accounting
 
