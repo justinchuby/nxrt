@@ -190,23 +190,32 @@ impl<P> Shapes<P> {
         Ok(&self.pending[0].1)
     }
 
-    fn program(
+    // A hit bypasses lowering. On a miss, finish all host-only checks while
+    // both resident programs are still usable. Only device compilation can
+    // require room for another set of IOSurfaces.
+    fn program<T>(
         &mut self,
         source: &Graph,
         bindings: Bindings,
-        compile: impl FnOnce(&Graph) -> Result<P>,
-    ) -> Result<&P> {
+        preflight: impl FnOnce(&Graph) -> Result<T>,
+        compile: impl FnOnce(&Graph, T) -> Result<P>,
+    ) -> Result<usize> {
         if let Some(i) = self.programs.iter().position(|(key, _)| key == &bindings) {
-            self.programs[..=i].rotate_right(1);
-        } else {
-            self.prepare(source, bindings)?;
-            // Release the older IOSurfaces before allocating a new set.
-            self.programs.truncate(1);
-            let program = compile(&self.pending[0].1)?;
-            let (key, _) = self.pending.remove(0);
-            self.programs.insert(0, (key, program));
+            return Ok(i);
         }
-        Ok(&self.programs[0].1)
+        let prepared = preflight(self.prepare(source, bindings)?)?;
+        self.programs.truncate(1);
+        let program = compile(&self.pending[0].1, prepared)?;
+        let (key, _) = self.pending.remove(0);
+        self.programs.push((key, program));
+        Ok(self.programs.len() - 1)
+    }
+
+    fn run<T>(&mut self, index: usize, execute: impl FnOnce(&P) -> Result<T>) -> Result<T> {
+        let result = execute(&self.programs[index].1)?;
+        // A rejected destination or failed submission is not a successful use.
+        self.programs[..=index].rotate_right(1);
+        Ok(result)
     }
 }
 
@@ -303,11 +312,22 @@ impl Kernel for Dynamic {
         let bindings = self.bindings(
             inputs
                 .iter()
-                .map(|v| TensorMetadata::new(v.dtype, v.shape, true)),
+                .map(|v| TensorMetadata::new(v.dtype, v.shape, !v.is_absent())),
         )?;
-        self.shapes
-            .borrow_mut()
-            .program(&self.source, bindings, |graph| {
+        let mut shapes = self.shapes.borrow_mut();
+        let index = shapes.program(
+            &self.source,
+            bindings,
+            |graph| {
+                for input in inputs {
+                    input.validate()?;
+                    if !input.device.is_host_accessible() {
+                        return Err(error(HOST_ONLY));
+                    }
+                }
+                if outputs.len() != graph.outputs().len() || outputs.is_empty() {
+                    return Err(error("wrong ANE partition output count"));
+                }
                 // Only certified initializer slots can be embedded. Reborrow
                 // from this invocation, never retain discovery pointers.
                 let bytes = self
@@ -331,11 +351,22 @@ impl Kernel for Dynamic {
                 // Only the bound shape and real weights identify the cached program.
                 // Admission requires a nonempty, uniform output type.
                 let dtype = graph.value(graph.outputs()[0]).dtype();
+                if outputs.len() != plan.output_shapes.len() {
+                    return Err(error("wrong ANE lowered output count"));
+                }
+                for (out, shape) in outputs.iter().zip(&plan.output_shapes) {
+                    validate_output(out, dtype, shape)?;
+                }
+                // Dense gathers can own the bytes referenced by the borrowed plan.
+                Ok((plan, dtype, bytes))
+            },
+            |graph, (plan, dtype, _bytes)| {
                 let mut p = compile(graph, &plan, dtype, self.program_policy)?;
                 p.set_constant_inputs(&self.constants);
                 Ok(p)
-            })?
-            .execute(inputs, outputs)
+            },
+        )?;
+        shapes.run(index, |partition| partition.execute(inputs, outputs))
     }
 }
 
@@ -745,6 +776,54 @@ mod tests {
     }
 
     #[test]
+    fn dynamic_host_guards_precede_device_compilation() {
+        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        let graph = biased_add([1.; 16], None);
+        let kernel = Dynamic::new(
+            &graph,
+            &Default::default(),
+            &AneExecutionProvider {
+                allow_fp16_compute: true,
+                ..Default::default()
+            },
+        );
+        let data = [0f32; 48];
+        let mut dest = [13f32; 48];
+        let shape = [1, 3, 16];
+        let strides = [48, 16, 1];
+        for (input_device, output_device, output_shape, reason) in [
+            (DeviceId::cuda(0), DeviceId::cpu(), shape, HOST_ONLY),
+            (DeviceId::cpu(), DeviceId::cuda(0), shape, "Host-accessible"),
+            (
+                DeviceId::cpu(),
+                DeviceId::cpu(),
+                [1, 2, 16],
+                "expected Float32 output",
+            ),
+        ] {
+            let input = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Float32,
+                &shape,
+                &strides,
+                input_device,
+            );
+            let output = TensorMut::new(
+                DevicePtrMut(dest.as_mut_ptr().cast()),
+                DataType::Float32,
+                &output_shape,
+                &strides,
+                output_device,
+            );
+            let err = kernel.execute(&[input], &mut [output]).unwrap_err();
+            assert!(err.to_string().contains(reason), "{err}");
+            assert_eq!(dest, [13.; 48]);
+            assert!(kernel.shapes.borrow().programs.is_empty());
+        }
+        assert_eq!(kernel.shapes.borrow().pending.len(), 1);
+    }
+
+    #[test]
     fn metadata_probes_do_not_evict_programs_or_pin_compiled_graphs() -> Result<()> {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
@@ -763,24 +842,55 @@ mod tests {
                 shapes.prepare(&g, key(probe))?;
             }
             assert_eq!(shapes.pending.len(), 2);
-            let result = shapes.program(&g, key(n), |graph| {
-                let actual = nxrt_ir::as_static_shape(graph.value(y).shape()).unwrap();
-                compiled.push(actual[0]);
-                Ok(actual)
+            let slot = shapes.program(
+                &g,
+                key(n),
+                |_| Ok(()),
+                |graph, ()| {
+                    let actual = nxrt_ir::as_static_shape(graph.value(y).shape()).unwrap();
+                    compiled.push(actual[0]);
+                    Ok(actual)
+                },
+            )?;
+            shapes.run(slot, |result| {
+                assert_eq!(result, &[n, 8]);
+                Ok(())
             })?;
-            assert_eq!(result, &[n, 8]);
             assert!(shapes.pending.iter().all(|(k, _)| k != &key(n)));
             assert!(shapes.programs.len() <= 2);
         }
         assert_eq!(compiled, [3, 7, 11, 7]);
-        // A failed compilation must leave its prepared graph retryable.
+        // Neither a cold guard refusal nor a failed warm dispatch changes
+        // the execution order or evicts either live program.
+        let before = shapes.programs.clone();
         assert!(
             shapes
-                .program(&g, key(23), |_| Err(error("cache miss")))
+                .program(
+                    &g,
+                    key(23),
+                    |_| Err::<(), _>(error("guard")),
+                    |_, _| unreachable!()
+                )
                 .is_err()
         );
+        let slot = shapes.program(&g, key(3), |_| unreachable!(), |_, ()| unreachable!())?;
+        assert!(
+            shapes
+                .run(slot, |_| Err::<(), _>(error("bad destination")))
+                .is_err()
+        );
+        assert_eq!(shapes.programs, before);
+        // Device compilation may need the older surfaces. Retain the last
+        // successful execution and the prepared graph on failure.
+        assert!(
+            shapes
+                .program(&g, key(23), |_| Ok(()), |_, ()| Err(error("cache miss")))
+                .is_err()
+        );
+        assert_eq!(shapes.programs, before[..1]);
         assert_eq!(shapes.pending[0].0, key(23));
-        assert_eq!(shapes.program(&g, key(23), |_| Ok(vec![23, 8]))?, &[23, 8]);
+        let slot = shapes.program(&g, key(23), |_| Ok(()), |_, ()| Ok(vec![23, 8]))?;
+        assert_eq!(shapes.run(slot, |p| Ok(p.clone()))?, [23, 8]);
         Ok(())
     }
 

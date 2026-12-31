@@ -369,8 +369,12 @@ The plugin binds actual positive input extents and validates shared symbols
 before allocation. It folds shape expressions on a private graph and reports
 the inferred output dimensions. The first execution at each new shape compiles
 an ANE program. Unsupported concrete shapes return an error. Each kernel keeps
-the two most recently executed programs and their surfaces. Output shape
-queries can prepare up to two other shapes without evicting either program.
+up to two programs and their surfaces. Successful execution moves a program
+to the front. Output shape queries can prepare up to two other shapes without
+evicting either program. A new shape passes Host view, weight, lowering and
+output checks before eviction. Device compilation releases the older slot
+first to bound surface use. If it fails, the most recent program remains
+available and the prepared graph can be retried.
 After compilation the kernel releases the folded graph and reads output
 shapes from the program. Cache-only compilation checks each concrete shape
 on its first execution. Warm each required shape before enabling it.

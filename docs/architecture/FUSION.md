@@ -3833,6 +3833,29 @@ which retains sibling fusion. Both optional projection merges also cost
 more on these small shapes. Do not infer model throughput or general
 profitability from these fixtures.
 
+### ANE dynamic program reuse (P6–P8)
+
+Each [dynamic kernel](../../crates/nxrt-ep-ane/src/dynamic.rs) owns two
+separate lists, each bounded to two entries. Shape queries can populate
+folded graphs without touching the order of executable programs. A cold
+execution validates concrete Host inputs, immutable weights, lowered targets
+and destination views before releasing the older program. Dense gathers stay
+alive through compilation. A device compilation failure can cost the older
+entry because IOSurface allocation must remain bounded. The most recent
+successful program and the pending graph survive. A hit skips lowering,
+validates current bindings in the partition and moves to the front only
+after successful execution and readback.
+
+Run `cargo test --locked -p nxrt-ep-ane --lib dynamic::tests` with default
+features and again with `--features fusion-ablation`. The Host guard test
+uses production execution with non-Host inputs, non-Host destinations and
+an incorrect extent. It checks the rejection reason and untouched output.
+The cache test uses the production cache with stand-in programs to inject
+a failed guard, a failed warm invocation and a failed compilation, then
+retries. For actual hardware use
+`cargo test --locked -p nxrt-ep-ane --lib dynamic::tests::strict_cache_checks_each_concrete_shape_and_retries_misses -- --exact --ignored`.
+Host checks alone do not establish NPU dispatch, parity or performance.
+
 ### ANE projection selection
 
 Both ANE passes use [rewrite_batch](../../crates/nxrt-optimizer/src/selection/replacements.rs).
