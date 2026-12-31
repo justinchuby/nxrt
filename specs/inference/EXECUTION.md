@@ -16,12 +16,27 @@ name. Independent work can overlap if all observable ordering is preserved.
 | `loop` | Run optional `setup` once, then run `body` while scalar Boolean `while` is true and the completed count is below `limit`. |
 | `emit` | Apply a [publication](PUBLICATION.md) operation to a declared `output`. Supply `value` when required by its mode. |
 
+Control operands (`when`, `while`, `limit` and carry bounds) accept a
+scalar or a rank-one tensor of exactly one element. Check the actual
+extent. Never reduce a batch of predicates implicitly. A loop may name
+its zero-based counter with `index`. It binds a fresh, read-only int64
+tensor of shape `[1]` in the body only. Check overflow before use.
+For example, [guided diffusion](../../examples/inference_metadata/v3/28-sd15-guided.yaml)
+uses the same index for schedule lookup, input scaling and the solver.
+
 A loop evaluates the nonnegative scalar integer limit once after setup.
 Its `carry` map declares local names with `initial` and `next` references.
 The predicate sees the current carry. Each completed iteration selects
 all next values simultaneously. The final carry names are visible after
 the loop. Zero iterations retain initial values. Validate the carry types
 and bounds across every iteration. Loop-local temporaries never escape.
+
+By default, carry shapes are invariant. For a varying extent, declare
+`bound: {axis: 1, max: capacity}` on the carry. Resolve the nonnegative
+integer maximum once in setup scope. Check the zero-based axis, initial
+extent and every next extent. Preserve dtype, rank and other extents.
+The next tensor replaces the current one. This rule implies no automatic
+concatenation. A prompt can thus be followed by single-token inputs.
 
 `call` is an eliminable reference to a function body. The five primitives
 above suffice to execute a fully expanded program. No native executor for
@@ -31,7 +46,7 @@ the function is required. See [expansion and substitution](FUNCTIONS.md).
 
 A plain string in a value position references a name. Boolean and numeric
 literals require a unique scalar type from context. Use `{literal: text}`
-for string data. Input defaults are scalar literals of the declared type.
+for string data. Input defaults follow the [fill rules](../INFERENCE_METADATA.md#values-and-components).
 Reject out-of-range values and unresolved types. Every invocation binds
 all required inputs and every ordinary output exactly once. Every call
 binds all formals, publications and returns, including unused results.

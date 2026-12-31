@@ -93,6 +93,21 @@ do not acquire each other's privileges. A driver calling several programs
 must declare their sequencing and commit boundaries. An application label
 alone cannot make multiple committed turns atomic.
 
+## Streaming across turns
+
+A finite program can be one step in a long-running stream. A driver
+contract defines the clock, valid input extent, initialization, feedback
+mapping, end-of-input drain, cancellation and publication boundary. The
+host owns queue limits, deadlines and backpressure. Keep per-stream
+history isolated even when sharing a prepared plan.
+
+The [transducer](../../examples/inference_metadata/v3/mobile/starlingEncoder-transducer.yaml)
+binds encode, predict and join. A driver can stage tensor feedback from
+several committed calls privately, then expose one complete window. On
+failure discard that private work. This does not roll back committed
+opaque writes or effects. If those must be atomic, put them in one
+program turn or require a supported isolation contract.
+
 ## Conformance
 
 - Load a new direct projection with all task drivers disabled. Compare its

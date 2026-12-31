@@ -1,0 +1,38 @@
+# Source: examples/inference_metadata/catalogue/06-personaplex-full-duplex.yaml
+schema_version: v3
+default: main
+components:
+  audio_encoder: {graph: personaplex/audio_encoder.onnx.textproto}
+  dialogue_model: {graph: personaplex/dialogue_model.onnx.textproto}
+  speech_decoder: {graph: personaplex/speech_decoder.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.microphone_audio: {dtype: float32, shape: [batch, audio_samples]}
+      request.dialogue_state: {dtype: float16, shape: [batch, hidden]}
+      request.codec_history: {dtype: float16, shape: [batch, channels, history]}
+    outputs:
+      tokens: {dtype: int64, shape: [batch, 1]}
+      audio: {dtype: float32, shape: [batch, output_samples]}
+      next_dialogue_state: {dtype: float16, shape: [batch, hidden]}
+      next_codec_history: {dtype: float16, shape: [batch, channels, history]}
+    body:
+    - invoke:
+        component: audio_encoder
+        inputs: {microphone_audio: request.microphone_audio}
+        outputs: {audio_features: duplex.audio_features}
+    - invoke:
+        component: dialogue_model
+        inputs: {audio_features: duplex.audio_features, dialogue_state: request.dialogue_state}
+        outputs:
+          response_tokens: duplex.tokens
+          codec_codes: duplex.codes
+          next_dialogue_state: duplex.dialogue_state
+    - invoke:
+        component: speech_decoder
+        inputs: {codec_codes: duplex.codes, codec_history: request.codec_history}
+        outputs: {speaker_audio: duplex.audio, next_codec_history: duplex.codec_history}
+    - {emit: {output: tokens, value: duplex.tokens}}
+    - {emit: {output: audio, value: duplex.audio}}
+    - {emit: {output: next_dialogue_state, value: duplex.dialogue_state}}
+    - {emit: {output: next_codec_history, value: duplex.codec_history}}

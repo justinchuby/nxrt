@@ -25,6 +25,9 @@ See [`realtime/README.md`](realtime/README.md) for local launch instructions.
 
 ## Inference metadata visualizer
 
+See the [v3 target examples and coverage audit](inference_metadata/v3/README.md)
+for the proposed reader. The current tooling below uses v2.
+
 Open [`inference_metadata/visualizer.html`](inference_metadata/visualizer.html)
 directly from disk to inspect YAML or JSON inference metadata. The responsive
 single-page viewer includes workflow, state/serving, media, advanced capability,

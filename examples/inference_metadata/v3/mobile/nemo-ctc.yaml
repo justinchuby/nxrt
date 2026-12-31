@@ -1,0 +1,35 @@
+# Source: mobile/catalog/workflows/nemo/ctc.json
+schema_version: v3
+default: recognize
+components:
+  nemoFeatures: {graph: features.onnx.textproto}
+  nemo: {graph: model.onnx}
+programs:
+  recognize:
+    inputs:
+      pcm: {dtype: float32, shape: [1, samples]}
+    outputs:
+      logprobs: {dtype: float32, shape: [1, frames_out, 1025]}
+    body:
+    - invoke:
+        component: nemoFeatures
+        inputs: {pcm: pcm}
+        outputs: {audio_signal: r.audio_signal, length: r.length}
+    - invoke:
+        component: nemo
+        inputs: {audio_signal: r.audio_signal, length: r.length}
+        outputs: {logprobs: r.logprobs}
+    - {emit: {output: logprobs, value: r.logprobs}}
+interfaces:
+  ctc:
+    program: recognize
+    contract: pkg.nxrt.speech.ctc@1
+    parameters:
+      pcm: pcm
+      sample_rate: 16000
+      logits: logprobs
+      tokens: tokens.txt
+      blank_id: 1024
+      classes: 1025
+      max_samples: 160000
+      word_marker: ▁

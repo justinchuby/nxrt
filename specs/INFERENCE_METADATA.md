@@ -38,6 +38,7 @@ Resolve execution requirements over the selected entry's reachable calls,
 including possible branches and required extensions. Report other entries
 independently. An unavailable dependency must never silently skip a step.
 
+[Model catalogue and coverage audit](../examples/inference_metadata/v3/README.md) ·
 [One-pass classifier](inference/examples/classify.yaml) ·
 [Generation with a reusable loop](inference/examples/generate.yaml) ·
 [Forecast with intermediate events and a final return](inference/examples/forecast.yaml)
@@ -51,7 +52,20 @@ A shape is a list of nonnegative integer extents or symbolic names. Its
 length gives rank. An empty list denotes a scalar. Repeated symbols in a
 signature must unify. Instantiate fresh symbols at each call. Validate
 dynamic constraints on actual values before use. Program input defaults,
-when supplied as `default`, are typed literals. No implicit cast, reshape,
+when supplied as `default`, fill the declared shape with a scalar of
+the same element type. A program may also declare immutable `constants`
+by name with `{dtype, shape, fill}`. Constants are private to the program.
+Resolve all extents from fixed sizes and supplied inputs before filling,
+check allocation limits and reject unbound extents. This includes empty
+initial outputs such as `{dtype: float32, shape: [1, 2, 0], fill: 0}`.
+
+An input may instead declare `present_as` with a fresh Boolean scalar
+name. The host derives it from actual supply. The value is available
+only in the true arm of a branch guarded by that name. Callers cannot
+supply the flag. A missing value has no tensor shape or storage. See
+[pixel flow](../examples/inference_metadata/v3/21-shared-prefix-pixel-flow.yaml).
+
+No implicit cast, reshape,
 broadcast or tokenizer is implied by a name.
 
 Program outputs declare the final materialized type or individual

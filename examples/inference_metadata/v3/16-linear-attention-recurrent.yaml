@@ -1,0 +1,20 @@
+# Source: examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml
+schema_version: v3
+default: main
+components:
+  model: {graph: linear_attention/step.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.hidden_states: {dtype: float16, shape: [batch, 1, hidden]}
+      request.linear_accumulator: {dtype: float32, shape: [batch, heads, feature, value]}
+    outputs:
+      hidden_states: {dtype: float16, shape: [batch, 1, hidden]}
+      next_linear_accumulator: {dtype: float32, shape: [batch, heads, feature, value]}
+    body:
+    - invoke:
+        component: model
+        inputs: {accumulator: request.linear_accumulator, hidden_states: request.hidden_states}
+        outputs: {output: model.output, next_accumulator: model.linear_accumulator}
+    - {emit: {output: hidden_states, value: model.output}}
+    - {emit: {output: next_linear_accumulator, value: model.linear_accumulator}}

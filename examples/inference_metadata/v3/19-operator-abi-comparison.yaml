@@ -1,0 +1,46 @@
+# Source: examples/inference_metadata/catalogue/19-operator-abi-comparison.yaml
+schema_version: v3
+default: main
+components:
+  tensor_scatter: {graph: operators/tensor_scatter.onnx.textproto}
+  microsoft_gqa: {graph: operators/com.microsoft_gqa.onnx.textproto}
+  onnx_attention: {graph: operators/onnx_attention.onnx.textproto}
+  explicit_paged_attention: {graph: operators/explicit_paged_attention.onnx.textproto}
+  runtime_private_paged_substitution: {graph: operators/ordinary_attention.onnx.textproto}
+programs:
+  main:
+    inputs:
+      request.query: {dtype: float16, shape: [batch, heads, sequence, head_dim]}
+      request.key: {dtype: float16, shape: [batch, heads, sequence, head_dim]}
+      request.value: {dtype: float16, shape: [batch, heads, sequence, head_dim]}
+      request.indices: {dtype: int32, shape: [batch, sequence]}
+      request.block_table: {dtype: int32, shape: [batch, blocks]}
+    outputs:
+      output: {dtype: float16, shape: [batch, heads, sequence, head_dim]}
+    body:
+    - invoke:
+        component: tensor_scatter
+        inputs: {data: request.key, indices: request.indices}
+        outputs: {output: scatter.output}
+    - invoke:
+        component: microsoft_gqa
+        inputs: {query: request.query, key: scatter.output, value: request.value}
+        outputs: {output: gqa.output}
+    - invoke:
+        component: onnx_attention
+        inputs: {query: gqa.output, key: request.key, value: request.value}
+        outputs: {output: attention.output}
+    - invoke:
+        component: explicit_paged_attention
+        inputs:
+          query: attention.output
+          key_pages: request.key
+          value_pages: request.value
+          block_table: request.block_table
+          slot_mapping: request.indices
+        outputs: {output: paged.output}
+    - invoke:
+        component: runtime_private_paged_substitution
+        inputs: {query: paged.output, key: request.key, value: request.value}
+        outputs: {output: final.output}
+    - {emit: {output: output, value: final.output}}

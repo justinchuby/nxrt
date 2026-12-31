@@ -1,0 +1,17 @@
+# Source: mobile/catalog/workflows/starlingFeatures/inference_metadata.json
+schema_version: v3
+default: main
+components:
+  starlingFeatures: {graph: model.onnx.textproto}
+programs:
+  main:
+    inputs:
+      pcm: {dtype: float32, shape: [7440]}
+    outputs:
+      x: {dtype: float32, shape: [1, 45, 80]}
+    body:
+    - invoke:
+        component: starlingFeatures
+        inputs: {pcm: pcm}
+        outputs: {x: r.x}
+    - {emit: {output: x, value: r.x}}
