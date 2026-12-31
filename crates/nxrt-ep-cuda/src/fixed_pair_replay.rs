@@ -7,6 +7,7 @@ use std::{
 };
 
 use cudarc::driver::{LaunchConfig, PushKernelArg, sys::CUdeviceptr};
+use nxrt_ep_api::registry::{KernelSpec, select_typed, select_typed_node};
 use nxrt_ep_api::{
     DevicePtr, DevicePtrMut, EpError, Kernel, OutputMetadata, Result, TensorMetadata, TensorMut,
     TensorView, WorkspaceView,
@@ -40,7 +41,7 @@ pub(crate) enum Profile {
     TransitionFlash,
 }
 
-/// Native compile-only dtype admission for this graph-owned replacement.
+/// Native compile-only dtype admission for the recorded pair.
 /// The descriptor does not grant graph ownership or install a kernel factory.
 #[cfg(feature = "cuda")]
 pub(crate) fn profile_descriptor(
@@ -115,23 +116,219 @@ impl Geometry {
     }
 }
 
-struct Proof {
-    profile: Profile,
-    input: [ValueId; INPUTS],
-    output: [ValueId; 3],
+// The profile and recorded CUDA graph belong to the current device. Only
+// the append, position mask and widened attention semantics cross the wire.
+nxrt_ir::define_operator!(Pair, crate::CUDA_DOMAIN, OP,1,
+    inputs [pk,pv,uk,uv,q,pos,zero],optional [],outputs [nk,nv,y],optional [],attributes []);
+
+pub(crate) struct CheckedPair {
     geometry: Geometry,
+    query_dim: Dim,
 }
 
-impl Proof {
-    fn for_node<'a>(graph: &Graph, node: &'a Node) -> Option<&'a Self> {
-        let proof = node.runtime_artifact::<Self>()?;
-        (node.domain() == crate::CUDA_DOMAIN
-            && node.op_type == OP
-            && graph.owns_required_runtime_artifact(node)
-            && node.inputs().iter().copied().eq(proof.input.map(Some))
-            && node.outputs().iter().copied().eq(proof.output.map(Some)))
-        .then_some(proof)
+fn exact(graph: &Graph, id: ValueId, dtype: DataType, shape: &[usize]) -> bool {
+    let value = graph.value(id);
+    value.dtype() == dtype
+        && value
+            .tensor_shape()
+            .and_then(|s| nxrt_ir::as_static_shape(s))
+            .as_deref()
+            == Some(shape)
+        && value.layout.is_contiguous(shape)
+}
+fn query_shape(
+    graph: &Graph,
+    query_dim: Dim,
+    id: ValueId,
+    dtype: DataType,
+    shape: &[usize],
+    axis: usize,
+) -> bool {
+    if matches!(query_dim, Dim::Static(_)) {
+        return exact(graph, id, dtype, shape);
     }
+    let value = graph.value(id);
+    value.dtype() == dtype
+        && value.layout.strides.is_none()
+        && value.tensor_shape().is_some_and(|actual| {
+            actual
+                .iter()
+                .copied()
+                .eq(shape.iter().enumerate().map(|(i, &extent)| {
+                    if i == axis {
+                        query_dim
+                    } else {
+                        Dim::Static(extent)
+                    }
+                }))
+        })
+}
+
+impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair {
+    fn decode(graph: &'g Graph, node: &'g Node) -> Option<Self> {
+        let Pair {
+            pk,
+            pv,
+            uk,
+            uv,
+            q,
+            pos,
+            zero,
+            nk,
+            nv,
+            y,
+        } = Pair::decode(graph, node)?;
+        // Slot six stays a governed initializer. Its *value* is checked by
+        // the adapter before upload via owned_i64_zero_input.
+        let input = [pk, pv, uk, uv, q, pos, zero];
+        let output = [nk, nv, y];
+        if graph.inputs().len() != 6
+            || graph.outputs().len() != 3
+            || input
+                .iter()
+                .chain(&output)
+                .any(|&id| graph.try_value(id).is_none())
+            || output
+                .iter()
+                .enumerate()
+                .any(|(i, v)| input.contains(v) || output[..i].contains(v))
+            || input[..6].iter().any(|id| !graph.inputs().contains(id))
+            || input
+                .iter()
+                .enumerate()
+                .any(|(i, v)| input[..i].contains(v))
+            || output.iter().any(|id| !graph.outputs().contains(id))
+            || graph.inputs().contains(&zero)
+            || !graph.is_constant_initializer(zero)
+        {
+            return None;
+        }
+        let static_shape = |id| {
+            graph
+                .value(id)
+                .tensor_shape()
+                .and_then(|shape| nxrt_ir::as_static_shape(shape))
+        };
+        let Some([1, heads, capacity, width]) =
+            static_shape(pk).and_then(|s| <[_; 4]>::try_from(s).ok())
+        else {
+            return None;
+        };
+        let Some(
+            &[
+                Dim::Static(1),
+                Dim::Static(query_heads),
+                query_dim,
+                Dim::Static(q_width),
+            ],
+        ) = graph.value(q).tensor_shape().map(Vec::as_slice)
+        else {
+            return None;
+        };
+        // The dynamic profile records both lengths. Validate all endpoints
+        // against the ceiling here and each live width in transition_geometry.
+        let query_rows = match query_dim {
+            Dim::Symbolic(_) => 2,
+            Dim::Static(rows) => rows,
+        };
+        if heads == 0
+            || query_heads == 0
+            || !query_heads.is_multiple_of(heads)
+            || capacity == 0
+            || query_rows == 0
+            || query_rows > capacity
+            || query_rows.checked_mul(capacity).is_none()
+            || width == 0
+            || width != q_width
+            || heads
+                .checked_mul(capacity)?
+                .checked_mul(width)?
+                .checked_mul(2)?
+                > isize::MAX as usize
+            || query_heads
+                .checked_mul(query_rows)?
+                .checked_mul(width)?
+                .checked_mul(4)?
+                > isize::MAX as usize
+        {
+            return None;
+        }
+        let geometry = Geometry {
+            heads,
+            query_heads,
+            query_rows,
+            capacity,
+            width,
+        };
+        let f16 = DataType::Float16;
+        let f32 = DataType::Float32;
+        if [pk, pv, output[0], output[1]]
+            .into_iter()
+            .any(|id| !exact(graph, id, f16, &geometry.cache()))
+            || [uk, uv]
+                .into_iter()
+                .any(|id| !query_shape(graph, query_dim, id, f16, &geometry.update(), 2))
+            || [q, output[2]]
+                .into_iter()
+                .any(|id| !query_shape(graph, query_dim, id, f32, &geometry.query(), 2))
+            || !query_shape(
+                graph,
+                query_dim,
+                pos,
+                DataType::Int64,
+                &geometry.positions(),
+                1,
+            )
+            || !exact(graph, zero, DataType::Int64, &[])
+        {
+            return None;
+        }
+
+        Some(Self {
+            geometry,
+            query_dim,
+        })
+    }
+}
+
+impl KernelSpec for Profile {
+    type Op<'g> = CheckedPair;
+    type Context = ();
+    fn admits(&self, pair: &CheckedPair, _: &()) -> bool {
+        let Geometry {
+            query_heads,
+            query_rows,
+            width,
+            ..
+        } = pair.geometry;
+        if matches!(pair.query_dim, Dim::Symbolic(_)) != (*self == Profile::TransitionFlash) {
+            return false;
+        }
+        match self {
+            Profile::ByQueryShape => {
+                query_rows == 1
+                    || supports_recorded_external_prefill(query_heads, query_rows, width)
+            }
+            Profile::SingletonFlash => {
+                query_rows == 1 && supports_recorded_external_singleton_flash(query_heads, width)
+            }
+            Profile::TransitionFlash => {
+                supports_recorded_external_prefill(query_heads, 2, width)
+                    && supports_recorded_external_singleton_flash(query_heads, width)
+            }
+        }
+    }
+}
+
+fn selected(graph: &Graph, node: &Node, profile: Profile) -> Option<Geometry> {
+    if graph.num_nodes() != 1
+        || !graph.subgraphs().is_empty()
+        || graph.opset_import(crate::CUDA_DOMAIN) != Some(1)
+        || !std::ptr::eq(graph.try_node(node.id())?, node)
+    {
+        return None;
+    }
+    Some(select_typed(&[profile], graph, node.id(), &())?.op.geometry)
 }
 
 pub(crate) struct Fuse(pub(crate) Profile);
@@ -182,122 +379,35 @@ impl OptimizationPass for Fuse {
                 val("zero")?,
             ];
             let output = [val("nk")?, val("nv")?, val("y")?];
-            let input = [pk, pv, uk, uv, q, pos, zero];
-            if input[..6].iter().any(|id| !graph.inputs().contains(id))
-                || input
-                    .iter()
-                    .copied()
-                    .collect::<std::collections::HashSet<_>>()
-                    .len()
-                    != INPUTS
-                || output.iter().any(|id| !graph.outputs().contains(id))
-                || graph.inputs().contains(&zero)
-                || !graph.is_constant_initializer(zero)
-            {
-                continue;
+            let [nk, nv, y] = output;
+            let mut replacement = Pair {
+                pk,
+                pv,
+                uk,
+                uv,
+                q,
+                pos,
+                zero,
+                nk,
+                nv,
+                y,
             }
-            let static_shape = |id| {
-                graph
-                    .value(id)
-                    .tensor_shape()
-                    .and_then(|shape| nxrt_ir::as_static_shape(shape))
-            };
-            let Some([1, heads, capacity, width]) =
-                static_shape(pk).and_then(|s| <[_; 4]>::try_from(s).ok())
+            .into_node();
+            let Some(selected) =
+                select_typed_node(&[self.0], graph, &replacement, &()).map(|k| k.op)
             else {
                 continue;
             };
-            let Some(
-                &[
-                    Dim::Static(1),
-                    Dim::Static(query_heads),
-                    query_dim,
-                    Dim::Static(q_width),
-                ],
-            ) = graph.value(q).tensor_shape().map(Vec::as_slice)
-            else {
-                continue;
-            };
-            let query_rows = match (self.0, query_dim) {
-                (Profile::TransitionFlash, Dim::Symbolic(_)) => 2,
-                (Profile::ByQueryShape | Profile::SingletonFlash, Dim::Static(rows)) => rows,
-                _ => continue,
-            };
-            if heads == 0
-                || query_heads == 0
-                || !query_heads.is_multiple_of(heads)
-                || capacity == 0
-                || query_rows == 0
-                || query_rows > capacity
-                || query_rows.checked_mul(capacity).is_none()
-                || width == 0
-                || width != q_width
-                || !match self.0 {
-                    Profile::ByQueryShape => {
-                        query_rows == 1
-                            || supports_recorded_external_prefill(query_heads, query_rows, width)
-                    }
-                    Profile::SingletonFlash => {
-                        query_rows == 1
-                            && supports_recorded_external_singleton_flash(query_heads, width)
-                    }
-                    Profile::TransitionFlash => {
-                        supports_recorded_external_prefill(query_heads, 2, width)
-                            && supports_recorded_external_singleton_flash(query_heads, width)
-                    }
-                }
-            {
-                continue;
-            }
-            let geometry = Geometry {
-                heads,
-                query_heads,
-                query_rows,
+            let CheckedPair {
+                geometry,
+                query_dim,
+            } = selected;
+            let Geometry {
                 capacity,
-                width,
-            };
-            let exact = |id, dtype, shape: &[usize]| {
-                let value = graph.value(id);
-                value.dtype() == dtype
-                    && static_shape(id).as_deref() == Some(shape)
-                    && value.layout.is_contiguous(shape)
-            };
-            let query_shape = |id, dtype, shape: &[usize], axis| {
-                if matches!(query_dim, Dim::Static(_)) {
-                    return exact(id, dtype, shape);
-                }
-                let value = graph.value(id);
-                value.dtype() == dtype
-                    && value.layout.strides.is_none()
-                    && value.tensor_shape().is_some_and(|actual| {
-                        actual
-                            .iter()
-                            .copied()
-                            .eq(shape.iter().enumerate().map(|(i, &extent)| {
-                                if i == axis {
-                                    query_dim
-                                } else {
-                                    Dim::Static(extent)
-                                }
-                            }))
-                    })
-            };
-            let f16 = DataType::Float16;
+                query_rows,
+                ..
+            } = geometry;
             let f32 = DataType::Float32;
-            if [pk, pv, output[0], output[1]]
-                .into_iter()
-                .any(|id| !exact(id, f16, &geometry.cache()))
-                || [uk, uv]
-                    .into_iter()
-                    .any(|id| !query_shape(id, f16, &geometry.update(), 2))
-                || [q, output[2]]
-                    .into_iter()
-                    .any(|id| !query_shape(id, f32, &geometry.query(), 2))
-                || !query_shape(pos, DataType::Int64, &geometry.positions(), 1)
-                || !exact(zero, DataType::Int64, &[])
-            {
-                continue;
-            }
             let producer = |id| graph.node(graph.value(id).producer().expect("matched operator"));
             let attrs = |node: &Node, list: &[(&str, i64)]| {
                 node.attributes.len() == list.len()
@@ -312,10 +422,17 @@ impl OptimizationPass for Fuse {
             let cols = val("cols")?;
             let rows = val("rows")?;
             let mask = val("mask")?;
-            if !exact(start, DataType::Int64, &[1])
-                || !exact(cols, DataType::Int64, &[capacity])
-                || !query_shape(rows, DataType::Int64, &[1, 1, query_rows, 1], 2)
-                || !query_shape(mask, DataType::Bool, &geometry.mask(), 2)
+            if !exact(graph, start, DataType::Int64, &[1])
+                || !exact(graph, cols, DataType::Int64, &[capacity])
+                || !query_shape(
+                    graph,
+                    query_dim,
+                    rows,
+                    DataType::Int64,
+                    &[1, 1, query_rows, 1],
+                    2,
+                )
+                || !query_shape(graph, query_dim, mask, DataType::Bool, &geometry.mask(), 2)
                 || !attrs(producer(start), &[("axis", 1)])
                 || (!y.attributes.is_empty() && !attrs(y, &[("is_causal", 0)]))
                 || !producer(mask).attributes.is_empty()
@@ -323,7 +440,7 @@ impl OptimizationPass for Fuse {
                 || !producer(cols).attributes.is_empty()
                 || [k, v].into_iter().any(|id| {
                     !attrs(producer(id), &[("to", i64::from(f32.to_onnx()))])
-                        || !exact(id, f32, &geometry.cache())
+                        || !exact(graph, id, f32, &geometry.cache())
                 })
                 || output[..2].iter().any(|&id| {
                     let node = producer(id);
@@ -352,15 +469,7 @@ impl OptimizationPass for Fuse {
             {
                 continue;
             }
-            let mut replacement = Node::new(y.id(), OP, input.map(Some).to_vec(), output.to_vec());
-            replacement.set_domain(crate::CUDA_DOMAIN);
-            replacement.version = Some(1);
-            replacement.set_required_runtime_artifact(Arc::new(Proof {
-                profile: self.0,
-                input,
-                output,
-                geometry,
-            }));
+            replacement.set_id(y.id());
             return Ok(vec![ClosedReplacement {
                 source_nodes: matched.nodes().to_vec(),
                 replacement,
@@ -371,7 +480,7 @@ impl OptimizationPass for Fuse {
 }
 
 pub(crate) fn claims(graph: &Graph, node: &Node, profile: Profile) -> bool {
-    Proof::for_node(graph, node).is_some_and(|proof| proof.profile == profile)
+    selected(graph, node, profile).is_some()
 }
 
 pub(crate) fn kernel(
@@ -381,10 +490,8 @@ pub(crate) fn kernel(
     runtime: Arc<CudaRuntime>,
     context: ProviderContextIdentity,
 ) -> Result<Box<dyn Kernel>> {
-    let geometry = Proof::for_node(graph, node)
-        .filter(|proof| proof.profile == profile)
-        .ok_or_else(|| refuse("missing exact graph-owned fixed pair proof"))?
-        .geometry;
+    let geometry = selected(graph, node, profile)
+        .ok_or_else(|| refuse("invalid fixed pair signature or unsupported device profile"))?;
     Ok(Box::new(FixedKernel {
         attention: StandardAttentionKernel::new_recorded_external(
             runtime.clone(),
@@ -1157,6 +1264,34 @@ fn fixed_route_from_compiled(
 }
 
 #[cfg(test)]
+fn reload(mut graph: Graph, profile: Profile) -> Graph {
+    let bytes = {
+        let mut proposals = Fuse(profile).closed_replacements(&graph).unwrap();
+        assert_eq!(proposals.len(), 1);
+        let proposal = proposals.pop().unwrap();
+        let node = proposal.replacement;
+        assert!(!node.has_runtime_artifact());
+        let id = node.id();
+        let zero = node.inputs()[ZERO].unwrap();
+        graph.ensure_opset_import(crate::CUDA_DOMAIN, 1);
+        graph.replace_node(id, node);
+        for old in proposal
+            .source_nodes
+            .into_iter()
+            .rev()
+            .filter(|&old| old != id)
+        {
+            graph.remove_node(old);
+        }
+        graph.retain_initializers(|&v, _| v == zero);
+        graph.validate().unwrap();
+        nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap()
+    };
+    drop(graph);
+    nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap()
+}
+
+#[cfg(test)]
 #[path = "../../../tests/fixtures/cuda_fixed_pair_source.rs"]
 mod source;
 
@@ -1192,6 +1327,70 @@ mod tests {
             let mut shifted = endpoints;
             shifted[index] = address;
             assert!(!valid_endpoints(&shifted, &bytes));
+        }
+    }
+
+    #[test]
+    fn recorded_profiles_select_from_wire_and_recheck_ports() {
+        use Profile::*;
+        for (g, profile, expected) in [
+            (
+                source::authored(0, false),
+                ByQueryShape,
+                [true, true, false],
+            ),
+            (
+                source::authored_fixed(0, false, 2, 8),
+                ByQueryShape,
+                [true, false, false],
+            ),
+            (
+                source::authored_fixed(0, false, 1, source::SINGLETON_FLASH_CAPACITY),
+                SingletonFlash,
+                [true, true, false],
+            ),
+            (
+                source::authored_transition(0, false),
+                TransitionFlash,
+                [false, false, true],
+            ),
+        ] {
+            let g = reload(g, profile);
+            let n = g.nodes().values().next().unwrap();
+            assert!(n.attributes.is_empty() && !n.has_runtime_artifact());
+            assert_eq!(
+                [ByQueryShape, SingletonFlash, TransitionFlash].map(|p| claims(&g, n, p)),
+                expected
+            );
+            assert!(!claims(&g, &n.clone(), profile));
+            let rejected = |graph: &Graph| assert!(!claims(graph, graph.node(n.id()), profile));
+            let mut bad = g.clone();
+            bad.set_opset_import(crate::CUDA_DOMAIN, 2);
+            rejected(&bad);
+            let mut bad = g.clone();
+            bad.node_mut(n.id())
+                .attributes_mut()
+                .insert("profile".into(), Attribute::Int(0));
+            rejected(&bad);
+            for id in n.input_values().chain(n.output_values()) {
+                let mut bad = g.clone();
+                bad.value_mut(id).set_dtype(DataType::Int32);
+                rejected(&bad);
+            }
+            let mut bad = g.clone();
+            bad.replace_input(n.id(), 1, n.inputs()[0]);
+            rejected(&bad);
+            let mut bad = g.clone();
+            bad.value_mut(n.inputs()[0].unwrap()).layout_mut().strides = Some(vec![1, 1, 1, 1]);
+            rejected(&bad);
+            let mut bad = g.clone();
+            bad.add_input(n.inputs()[ZERO].unwrap());
+            rejected(&bad);
+            let mut bad = g.clone();
+            let uv = n.inputs()[3].unwrap();
+            bad.value_mut(uv)
+                .set_shape(nxrt_ir::static_shape([1, 2, 3, 2]));
+            rejected(&bad);
         }
     }
 

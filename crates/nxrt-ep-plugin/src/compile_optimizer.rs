@@ -477,9 +477,7 @@ pub(super) fn device_initializer_rewrite(
     entries: &[KernelRegistryEntry],
     exclusions: OperatorExclusions,
 ) -> Result<Option<DeviceRewrite>, String> {
-    let passes = provider.custom_passes();
-    if passes.is_empty()
-        || !original.subgraphs().is_empty()
+    if !original.subgraphs().is_empty()
         || original.nodes().values().any(|node| {
             node.has_runtime_artifact()
                 // The reader imports overloads only via the host's verified
@@ -491,9 +489,44 @@ pub(super) fn device_initializer_rewrite(
         return Ok(None);
     }
 
+    let slots: HashMap<_, _> = owned.iter().enumerate().map(|(i, &id)| (id, i)).collect();
+    // A previously lowered call has no source region to contract. Only
+    // accept an explicit provider opt-in for the entire partition. Rebuild
+    // routing from the original owned slots, never matcher metadata.
+    if let Some(node) = original.nodes().values().next()
+        && original.num_nodes() == 1
+        && !node.is_default_domain()
+        && node.overload.is_empty()
+        && !owned.is_empty()
+        && slots.len() == owned.len()
+        && owned
+            .iter()
+            .all(|&id| original.is_constant_initializer(id) && node.input_values().any(|v| v == id))
+        && provider.accepts_owned_device_call(original, node)
+    {
+        original
+            .validate()
+            .map_err(|e| format!("Invalid lowered Device call: {e:?}"))?;
+        let Ok(graph_kernels) =
+            admit_routed(original, &slots, provider, entries, exclusions, false)
+        else {
+            return Ok(None);
+        };
+        if !graph_kernels.contains(&node.id()) {
+            return Ok(None);
+        }
+        return Ok(Some(DeviceRewrite {
+            graph: original.clone(),
+            graph_kernels,
+            packed_bindings: Vec::new(),
+        }));
+    }
+    let passes = provider.custom_passes();
+    if passes.is_empty() {
+        return Ok(None);
+    }
     let seeded = seed_metadata(original, metadata);
     let reshape_seeded = std::cell::OnceCell::new();
-    let slots: HashMap<_, _> = owned.iter().enumerate().map(|(i, &id)| (id, i)).collect();
     let order = original.topological_order().map_err(|e| e.to_string())?;
     let matcher = MatchSession::new(original).map_err(|e| e.to_string())?;
     let mut rewritten = Cow::Borrowed(original);

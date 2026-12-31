@@ -3656,6 +3656,15 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Opt into rebuilding a single, already lowered Device call from its
+    /// wire signature. The provider must validate all semantics without
+    /// source nodes or runtime artifacts. This does not authorize a kernel
+    /// or transfer ownership. The adapter still requires a graph claim,
+    /// matching registry entry and governed initializer bindings.
+    fn accepts_owned_device_call(&self, _graph: &Graph, _node: &Node) -> bool {
+        false
+    }
+
     /// Offer graph-backed regions before provider optimization. Members and
     /// ordered ports refer to the supplied source graph, not the lowered graph.
     /// Keep the provider's runtime port order; provider-owned inputs such as

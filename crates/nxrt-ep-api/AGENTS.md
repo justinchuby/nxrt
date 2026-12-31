@@ -42,3 +42,7 @@ call. Keep the implementation that passed admission through preparation.
 
 Preserve V1 diagnostic size probes and copy only a complete response into
 caller storage. Leave catalog construction and session policy to the EP.
+
+Keep accepts_owned_device_call disabled by default. A provider's ability
+to decode a wire call is independent of its graph kernel claim and the
+host's authority to place or retain initializer storage.
