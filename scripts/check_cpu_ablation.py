@@ -32,10 +32,10 @@ OTHER = {
     "StorageAttention": ["StorageAttention"],
     "SegmentedAttention": ["PackedVarlenAttention"],
     "Embedding": ["BlockwiseEmbedding"],
-    "ConvBatchNormActivation": ["::Conv"],
+    "ConvBatchNormActivation": ["::Conv"] * 2,
     "MatMulNBitsBias": ["pkg.nxrt._private.cpu::MatMulNBitsBias"],
     "Projection": ["MatMulNBits", "::Split", "::SwiGLU"],
-    "SiblingProjectionMerge": ["::MatMul", "::Split", "::Relu", "::Relu"],
+    "SiblingProjectionMerge": ["::MatMul", "::Split", "::Relu"] * 2 + ["::Relu"] * 2,
 }
 
 
@@ -82,7 +82,7 @@ def reference_model(model):
     return reference
 
 
-def case(kind, root):
+def case(kind, root, projection_pairs=2):
     types = {}
     rng = np.random.default_rng(73)
     nodes, weights, facts = [], [], {}
@@ -225,13 +225,20 @@ def case(kind, root):
             init(f"p{i}", np.full(4, v, "<f4"))
             for i, v in enumerate((1.0, 0.1, 0.25, 1.0))
         ]
-        outputs = [emit("BatchNormalization", ["c", *params], "y", feeds["x"])]
+        # Share parameters across the dependency edge and expose both results.
+        y = emit("BatchNormalization", ["c", *params], "y", feeds["x"])
+        emit("Conv", [y, "w"], "c2", feeds["x"])
+        outputs = [y, emit("BatchNormalization", ["c2", *params], "y2", feeds["x"])]
     elif kind == "SiblingProjectionMerge":
         outputs = []
         for name in ("a", "b"):
             weight = init(name + "_w", rng.normal(size=(width, 32)).astype("<f4"))
             emit("MatMul", ["x", weight], name, [1, 32])
             outputs.append(emit("Relu", [name], name + "_out", [1, 32]))
+        for name in ("c", "d"):
+            weight = init(name + "_w", rng.normal(scale=0.125, size=(32, 16)).astype("<f4"))
+            emit("MatMul", [outputs[0], weight], name, [1, 16])
+            outputs.append(emit("Relu", [name], name + "_out", [1, 16]))
     elif kind in ("Projection", "MatMulNBitsBias"):
 
         def nbits(name):
@@ -252,7 +259,10 @@ def case(kind, root):
             )
 
         if kind == "Projection":
-            outputs = [emit("SwiGLU", [nbits("a"), nbits("b")], "y", [1, 32])]
+            outputs = [
+                emit("SwiGLU", [nbits(f"a{i}"), nbits(f"b{i}")], f"y{i}", [1, 32])
+                for i in range(projection_pairs)
+            ]
         else:
             outputs = [
                 emit(
@@ -347,6 +357,8 @@ def measure(args, inputs, kind, bench):
     key = rule_key(kind)
     ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
     plan = [op if "::" in op else f"{DOMAIN}::{op}" for op in ops]
+    if kind == "Projection":
+        plan *= args.projection_pairs
     env = os.environ.copy()
     env["NXRT_PROJECTION_FUSION"] = str(int(kind == "Projection"))
     env["ONNX_RT_SIBLING_MERGE"] = str(int(kind == "SiblingProjectionMerge"))
@@ -388,7 +400,7 @@ def measure(args, inputs, kind, bench):
         control["status"] != ("ok" if args.runs else "verified")
         or replay["status"] != "reloaded"
         or replay["plan"] != plan
-        or replay["outputs"] < 1
+        or replay["outputs"] != inputs.count("--reference-output")
         or replay["bytes"] < 1
         or active["plan"] != plan
         or active["plan"] == control["plan"]
@@ -404,7 +416,7 @@ def measure(args, inputs, kind, bench):
 
 def check(args, root, kind):
     order = "ABBA" if args.baseline_bench else "B"
-    inputs = case(kind, root)
+    inputs = case(kind, root, args.projection_pairs)
     trials = [measure(args, inputs, kind, args.baseline_bench if arm == "A" else args.bench)
               for arm in order]
     control, evidence = trials[0]
@@ -416,6 +428,8 @@ def check(args, root, kind):
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError("build profile, plan, rule counts, output count or maximum error changed")
         row.update(paired_timings((result for result, _ in trials), order, outputs))
+        for key in ("default_startup", "disabled_startup"):
+            row[key] = [result[key] for result, _ in trials]
     elif args.runs:
         if "kernel_cache" in control:
             row["kernel_cache"] = control["kernel_cache"]
@@ -456,7 +470,11 @@ if __name__ == "__main__":
     parser.add_argument("--bench", required=True)
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--baseline-bench", help="compare baseline A to --bench B in ABBA order")
+    parser.add_argument("--projection-pairs", type=int, default=2,
+                        help="independent packed gate/up pairs in the Projection fixture")
     options = parser.parse_args()
+    if options.projection_pairs < 1:
+        parser.error("--projection-pairs must be positive")
     if options.baseline_bench and options.runs <= 0:
         parser.error("paired timings require positive --runs")
     listing = subprocess.check_output(

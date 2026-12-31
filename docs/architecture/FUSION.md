@@ -3527,7 +3527,7 @@ test exercises cancellation and the second panel without requiring x86.
 
 All 16 private entries in `nxrt-ep-cpu/src/fusion.rs` use optimizer
 selection. The provider still owns recognition details, policy and kernels.
-There are three distinct ways to apply a selected region.
+CPU uses three installation paths.
 
 | CPU rule family | Path | Boundary |
 | --- | --- | --- |
@@ -3535,7 +3535,7 @@ There are three distinct ways to apply a selected region.
 | AttentionLogNormalizer | `optimizer/normalizer.rs` → `rewrite_batch` | Publish Y and log normalizer together, reject escaping scores and present tensors |
 | BlockQuantized Bias, Epilogue, Sibling, SwiGlu, ShortConv | `packed_fp32_fusion.rs` → `rewrite_batch` | Preserve bias order, sibling port order, optional down projection and convolution state |
 | MatMulNBitsBias | `recognition::rewrite_matmul_nbits_bias` → `rewrite_batch` | CPU selects its own domain. CUDA keeps its capture and group index checks |
-| Projection, SiblingProjectionMerge, ConvBatchNormActivation | `optimizer.rs` → `selection::can_materialize` | Check the immediate boundary before creating new weights or Split nodes. Recompute after each mutation |
+| Projection, SiblingProjectionMerge, ConvBatchNormActivation | `optimizer.rs` → `selection::materialize_batch` | Reserve disjoint regions once and stream new literals one group at a time |
 | StorageAttention | `recognition::rewrite_storage_attention` → `Selection::commit` | Reserve Attention with its narrowing stores. Shared load casts live through their last use. CUDA separately declines present shape observers |
 
 A batch borrows a single graph revision. The provider offers complete
@@ -3543,11 +3543,56 @@ calls with explicit inputs and outputs. The selector checks provenance,
 external readers, lexical captures, ownership, ordering and immutable
 literals. It tries the latest legal producing anchor first. Member removal
 order is independent of schema port order. Preparation errors discard the
-batch before mutation. Structural validation errors also restore the source
-of the batch, including slot reuse order. The immediate materialization path
-reuses the boundary checks and leaves allocation and arithmetic to CPU.
+batch before mutation. For single-call replacements the IR journal also
+restores original slots and allocation order on structural validation errors.
+
+For new weights and helper nodes, `materialize_batch` shares the same
+reservation checks. Discovery retains IDs and dimensions only. Installation
+preserves boundary IDs and metadata, creates fresh values, and removes
+only unobserved literals. A missing or malformed literal declines its
+own group before edits. A structural failure after installation is a
+provider error and the caller must discard the graph. This streaming
+path avoids retaining both sets of weights for every layer at once.
+Packed gate/up concatenates borrowed slices directly into final buffers.
+Sibling merges resolve each matrix once and reuse it across rows.
+Convolution folding requires inference statistics and complete tensors.
+The CPU oracle exercises two consecutive folds with shared parameters,
+two dependent sibling groups and multiple packed pairs. The change/skip
+counts describe pass invocations. The plan and reloaded output count
+independently check the number of installed regions.
+
 Storage attention separately proves and redirects shape readers. CPU
 can still fold an exact sliding window and prune orphaned mask nodes.
+
+#### Streaming CPU selection evidence
+
+Build both binaries with `cargo build --locked -p nxrt-bench --no-default-features --features fusion-ablation`
+using separate targets. A is `4de14b060`. B adds batched materialization.
+Use the candidate script with the two bench paths. Limit Rayon, Accelerate
+and OpenMP to one thread, then swap the paths for the second run.
+
+```sh
+tq run python3 scripts/check_cpu_ablation.py --bench "$B" --baseline-bench "$A" --projection-pairs 64 --runs 51
+tq run python3 scripts/check_cpu_ablation.py --bench "$A" --baseline-bench "$B" --projection-pairs 64 --runs 51
+```
+
+In the virtual Apple host debug build, both orders passed all 16 rules
+and 87 outputs per sweep. Each arm matched its corresponding output
+digests across builds. For each process, measure Session creation once
+and report median execution over 51 runs after 15 warmups. The table
+gives medians across four processes per build, with the named rule on.
+
+| Fixture | Session A / B (ms) | Execution A / B (ms) |
+| --- | --- | --- |
+| 64 packed projection pairs | 144.95 / 65.02 | 13.150 / 13.176 |
+| Two shared-weight convolutions | 22.62 / 23.31 | 0.0390 / 0.0392 |
+| Two dependent sibling groups | 23.28 / 22.94 | 0.1192 / 0.1149 |
+
+Packed Session samples had disjoint ranges (143.55–149.44 and
+62.80–77.69 ms). All three execution ranges overlap. These are host
+preparation results. Release throughput needs a separate measurement.
+
+#### Original single-region CPU measurements
 
 Run the CPU, CUDA host and optimizer library suites with and without
 `--features fusion-ablation`. The packed reload test checks registry

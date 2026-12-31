@@ -3,7 +3,9 @@
 mod liveness;
 pub use liveness::live_schedule;
 mod replacements;
-pub use replacements::{Replacements, can_materialize, rewrite_batch};
+pub use replacements::{
+    Materializations, Replacements, can_materialize, materialize_batch, rewrite_batch,
+};
 
 use nxrt_ir::{Graph, NodeId, ValueId};
 use std::collections::HashMap;
