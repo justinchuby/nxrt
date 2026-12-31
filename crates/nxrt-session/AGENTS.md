@@ -78,3 +78,8 @@ provider settles and before handing back the candidate. Preserve provider
 errors during concurrent cancellation. Final publication must still
 arbitrate a later cancellation. Use protected outputs when callers need
 their original buffers on abort.
+
+For application ablations, verify both executable plans and outputs before
+reporting latency. Sample provider grants separately from timing. Distinguish
+planned activation peaks, retained weights and trimmable workspace, and
+check teardown returns provider grants to baseline.
