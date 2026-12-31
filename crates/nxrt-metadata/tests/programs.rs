@@ -4,6 +4,26 @@ const FORECAST: &str = include_str!("../../../specs/inference/examples/forecast.
 const GENERATE: &str = include_str!("../../../specs/inference/examples/generate.yaml");
 const CLASSIFY: &str = include_str!("../../../specs/inference/examples/classify.yaml");
 
+// Report the first missing dependency for each peer without substituting
+// declared port shapes for actual graph evidence.
+fn audit(path: &Path, doc: nxrt_metadata::program::CheckedDocument) {
+    use nxrt_metadata::program::resolve::{EmptyEnvironment, Issue};
+    let file = path.file_name().unwrap().to_str().unwrap();
+    let resolved = doc.clone().resolve(&EmptyEnvironment);
+    for name in doc.document().programs.keys() {
+        let result = match &resolved {
+            Ok(package) => package.program(name).map(|_| ()),
+            Err(issue) => Err(issue.clone()),
+        };
+        let status = match result {
+            Ok(()) => "resolved".to_owned(),
+            Err(Issue::Invalid(message)) => panic!("{file} {name}: {message}"),
+            Err(Issue::Unavailable(message)) => message,
+        };
+        println!("peer\t{file}\t{name}\t{status}");
+    }
+}
+
 fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
     let (mut files, mut entries) = (0, 0);
     for file in fs::read_dir(path).unwrap() {
@@ -26,6 +46,41 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
             assert_eq!(checked.document(), again.document());
             assert_eq!(checked.assets(), again.assets());
             match path.file_name().unwrap().to_str().unwrap() {
+                "tools.yaml" | "decision.yaml" => {
+                    assert!(checked.assets().contains_key("tokenizer.json"));
+                    if path.ends_with("tools.yaml") {
+                        rejects(
+                            &source.replace("reply: reply_ids", "reply: reply"),
+                            "public integer token output",
+                        );
+                        rejects(
+                            &source.replace("prompt: prompt_ids", "prompt: missing"),
+                            "public integer token input",
+                        );
+                        rejects(
+                            &source.replace("tagged-json@v1", "tagged-json"),
+                            "name@revision",
+                        );
+                    } else {
+                        rejects(
+                            &source
+                                .replace("label_mask: set.label_mask", "label_mask: set.label_ids"),
+                            "duplicate target",
+                        );
+                        rejects(
+                            &source.replace("[questions, 32]", "[questions, 31]"),
+                            "results",
+                        );
+                        rejects(
+                            &source.replace("vocab_size: 32", "vocab_size: 0"),
+                            "vocabulary size",
+                        );
+                    }
+                    rejects(
+                        &source.replace("tokenizer.json", "../tokenizer.json"),
+                        "traversal",
+                    );
+                }
                 "10-lora-adapter-selection.yaml" => {
                     assert_eq!(checked.assets().len(), 6);
                     assert!(
@@ -63,6 +118,7 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
             }
             files += 1;
             entries += checked.document().programs.len();
+            audit(&path, checked);
         }
     }
     (files, entries)

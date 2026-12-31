@@ -1,0 +1,95 @@
+# V3 program evidence
+
+Snapshot for [#7007](https://github.com/justinchuby/nxrt/issues/7007) on 2026-12-31.
+The first 63 entries come from the catalogue, followed by two contract
+examples and three inference examples. Each row refers to one program.
+
+Run `cargo test -p nxrt-metadata --test programs catalogue_structure_and_roundtrip -- --nocapture`
+to reproduce the schema, scope, round trip and first dependency checks.
+The Rust reader attempts resolution with no supplied graphs, protocols,
+steps or drivers. The dependency column identifies the first requirement
+in that environment. Additional dependencies may exist. A dash means
+the corresponding stage has no verified result with supplied dependencies.
+The catalogue omits weights and many illustrative graphs. Proposed opaque
+artifacts need a graph proof before use.
+
+For checked rows, resolution and execution use the matching graph from
+[the indexed scatter test](../../../crates/nxrt-python/tests/test_program_catalogue.py),
+[direct contract tests](../../../crates/nxrt-python/tests/test_program_contracts.py),
+[engine examples](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
+or [generation tests](../../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
+Parity names the specific oracle. The tools case uses an identity graph.
+The decision case uses the repository's packed head. Neither executes an
+application driver. The two-write scatter fixture uses a single head with
+one scalar per position. These results establish tensor behavior only.
+
+| Document | Program | Structure | First dependency | Resolved | Native CPU | Parity |
+| --- | --- | --- | --- | --- | --- | --- |
+| [01-gemma4-text-decoder](01-gemma4-text-decoder.yaml) | `main` | Pass | `gemma4/decoder.onnx.textproto` | — | — | — |
+| [02-cosmos3-edge-rollout](02-cosmos3-edge-rollout.yaml) | `main` | Pass | `cosmos3-edge/world_step.onnx.textproto` | — | — | — |
+| [03-qwen3_5-vlm](03-qwen3_5-vlm.yaml) | `main` | Pass | `qwen3_5_vlm/vision_encoder.onnx.textproto` | — | — | — |
+| [04-whisper-encoder-decoder](04-whisper-encoder-decoder.yaml) | `main` | Pass | `whisper/encoder.onnx.textproto` | — | — | — |
+| [05-wav2vec2-ctc](05-wav2vec2-ctc.yaml) | `main` | Pass | `wav2vec2/encoder_ctc.onnx.textproto` | — | — | — |
+| [06-personaplex-full-duplex](06-personaplex-full-duplex.yaml) | `main` | Pass | `personaplex/audio_encoder.onnx.textproto` | — | — | — |
+| [07-stable-diffusion-text-to-image](07-stable-diffusion-text-to-image.yaml) | `main` | Pass | `stable_diffusion/text_encoder.onnx.textproto` | — | — | — |
+| [08-qwen-image-edit](08-qwen-image-edit.yaml) | `main` | Pass | `qwen_image_edit/text_encoder.onnx.textproto` | — | — | — |
+| [09-cogvideox-text-to-video](09-cogvideox-text-to-video.yaml) | `main` | Pass | `cogvideox/text_encoder.onnx.textproto` | — | — | — |
+| [10-lora-adapter-selection](10-lora-adapter-selection.yaml) | `main` | Pass | `pkg.nxrt.adapter_overlay@1` | — | — | — |
+| [11-speculative-proposer-verifier](11-speculative-proposer-verifier.yaml) | `main` | Pass | `speculative/proposer.onnx.textproto` | — | — | — |
+| [12-esm2-protein-encoder](12-esm2-protein-encoder.yaml) | `main` | Pass | `esm2/encoder.onnx.textproto` | — | — | — |
+| [13-protbert-protein-encoder](13-protbert-protein-encoder.yaml) | `main` | Pass | `protbert/encoder.onnx.textproto` | — | — | — |
+| [14-weathernext-rollout](14-weathernext-rollout.yaml) | `main` | Pass | `weathernext/forecast_step.onnx.textproto` | — | — | — |
+| [15-windowed-attention](15-windowed-attention.yaml) | `main` | Pass | `windowed/local_attention.onnx.textproto` | — | — | — |
+| [16-linear-attention-recurrent](16-linear-attention-recurrent.yaml) | `main` | Pass | `linear_attention/step.onnx.textproto` | — | — | — |
+| [17-causal-convolution-recurrent](17-causal-convolution-recurrent.yaml) | `main` | Pass | `hybrid_linear_conv/step.onnx.textproto` | — | — | — |
+| [18-static-cache-indexed-scatter](18-static-cache-indexed-scatter.yaml) | `main` | Pass | `static_cache/decoder.onnx.textproto` | Pass | Pass | NumPy writes |
+| [19-operator-abi-comparison](19-operator-abi-comparison.yaml) | `main` | Pass | `operators/tensor_scatter.onnx.textproto` | — | — | — |
+| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `propose` | Pass | `qwen3_5_hybrid/draft_decoder.onnx.textproto` | — | — | — |
+| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `verify` | Pass | `qwen3_5_hybrid/target_decoder.onnx.textproto` | — | — | — |
+| [21-shared-prefix-pixel-flow](21-shared-prefix-pixel-flow.yaml) | `main` | Pass | `policies/flow_schedule.onnx.textproto` | — | — | — |
+| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | — | — | — |
+| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `verify` | Pass | `exports/verify_with_hidden.onnx` | — | — | — |
+| [23-gemma4-e2b-decoder](23-gemma4-e2b-decoder.yaml) | `main` | Pass | `gemma4_e2b/decoder.onnx.textproto` | — | — | — |
+| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | — | — | — |
+| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `verify` | Pass | `gemma4_e2b/decoder.onnx.textproto` | — | — | — |
+| [25-gemma4-26b-a4b-moe-decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | `main` | Pass | `gemma4_26b_a4b/decoder.onnx.textproto` | — | — | — |
+| [26-ace-music-v1-flash](26-ace-music-v1-flash.yaml) | `depth_1` | Pass | `opaque/lm_prelude.onnx` | — | — | — |
+| [26-ace-music-v1-flash](26-ace-music-v1-flash.yaml) | `main` | Pass | `org.example.chunks@1` | — | — | — |
+| [27-ace-music-v1-flash-caption-to-audio](27-ace-music-v1-flash-caption-to-audio.yaml) | `main` | Pass | `condition.onnx` | — | — | — |
+| [27-ace-music-v1-flash-caption-to-audio](27-ace-music-v1-flash-caption-to-audio.yaml) | `render_audio` | Pass | `prompt_encoder.onnx` | — | — | — |
+| [28-sd15-guided](28-sd15-guided.yaml) | `main` | Pass | `policies/diffusion_schedule.onnx.textproto` | — | — | — |
+| [29-ace-music-package](29-ace-music-package.yaml) | `codes` | Pass | `condition.onnx.textproto` | — | — | — |
+| [29-ace-music-package](29-ace-music-package.yaml) | `main` | Pass | `condition.onnx.textproto` | — | — | — |
+| [29-ace-music-package](29-ace-music-package.yaml) | `render` | Pass | `unpack_codes.onnx.textproto` | — | — | — |
+| [29-ace-music-package](29-ace-music-package.yaml) | `render_audio` | Pass | `prompt_encoder.onnx.textproto` | — | — | — |
+| [29-ace-music-package](29-ace-music-package.yaml) | `stream_audio` | Pass | `org.example.chunks@1` | — | — | — |
+| [30-ace-music-streaming](30-ace-music-streaming.yaml) | `main` | Pass | `org.example.chunks@1` | — | — | — |
+| [kolam](mobile/kolam.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
+| [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
+| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
+| [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | — | — | — |
+| [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `encode` | Pass | `features.onnx.textproto` | — | — | — |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `join` | Pass | `joiner.onnx` | — | — | — |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `predict` | Pass | `decoder.onnx` | — | — | — |
+| [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | — | — | — |
+| [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
+| [decision](../../../specs/contracts/examples/decision.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Packed head formula |
+| [tools](../../../specs/contracts/examples/tools.yaml) | `generate` | Pass | `generate.onnx` | Pass | Pass | Echo IDs |
+| [classify](../../../specs/inference/examples/classify.yaml) | `predict` | Pass | `graphs/classifier.onnx` | Pass | Pass | Expected scores |
+| [forecast](../../../specs/inference/examples/forecast.yaml) | `forecast` | Pass | `graphs/forecast.onnx` | Pass | Pass | Events and summary |
+| [generate](../../../specs/inference/examples/generate.yaml) | `generate` | Pass | `graphs/greedy.onnx` | Pass | Pass | Events and later reads |

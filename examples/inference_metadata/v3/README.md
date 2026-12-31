@@ -2,10 +2,11 @@
 
 [Specification](../../../specs/INFERENCE_METADATA.md) · [Architecture](../../../docs/architecture/INFERENCE_METADATA.md) · [Running v2 catalogue](../catalogue/README.md)
 
-These are target documents for the next reader. Each first line identifies the source
+See [per-program evidence](EVIDENCE.md) for resolution, execution and parity.
+Each first line identifies the source
 in the repository. Resolve artifact paths in the corresponding model package.
 The YAML files do not redistribute weights, drivers or generated opaque graphs.
-The current v2 CLI must reject them. Run `bazelisk test //:nxrt-metadata-test-programs`
+Run `bazelisk test //:nxrt-metadata-test-programs`
 to check the v3 declarations against the Rust schema, validate lexical scope
 and compare typed documents after a JSON round trip. Signature resolution,
 execution and parity require separate evidence.

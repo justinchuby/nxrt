@@ -10,6 +10,7 @@ pub type Parameters = Names<serde_json::Value>;
 mod assets;
 pub mod builder;
 mod check;
+mod endpoints;
 pub mod feedback;
 mod parse;
 pub mod resolve;
