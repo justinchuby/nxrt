@@ -2712,9 +2712,58 @@ Run `cargo test -p nxrt-ep-qnn --features fusion-ablation` for mock coverage.
 | QnnQdqBinary, QnnQdqBias | Same matrix distinguishes two dequantized operands from a static bias |
 | QnnQdqConcat, QnnQdqReshape, QnnQdqUnary | Same matrix covers axis-zero concatenation, constant shape and Relu |
 
-The six matrix cases check exact disable, failed preflight and successful
+The 13 matrix cases check exact disable, failed preflight and successful
 retry. Mock compilation does not verify QAIRT numerical parity or latency on
 HTP or Adreno. Vendor-internal rewrites remain opaque.
+
+### QNN semantic export and fresh compilation
+
+Use [`lowering::rewrite_qdq`](../../crates/nxrt-ep-qnn/src/lowering/mod.rs)
+on a QNN-owned graph before the mandatory compilation pass. The regular
+session path can consume the selection directly. The export path installs
+the selected calls in one checked graph transaction. A shared DQ disappears
+only if the transaction bypasses every consumer and no graph result or
+lexical capture observes it. The private import is version 1 of
+`pkg.nxrt._private.qnn`.
+
+The [typed decoder](../../crates/nxrt-ep-qnn/src/lowering/qdq_fusion/wire.rs)
+reads one data, scale and optional zero-point triple per input and one
+scale and optional zero-point pair per result. The `axes` and `blocks`
+vectors follow input then output order. Floating weight-projection
+boundaries have empty scale and zero-point slots. Reshape targets and
+bias tensors remain final inputs. The decoder checks the parameter
+storage and shapes again before vendor validation. Device-specific
+packing, temporary conversions and QNN handles never enter these calls.
+
+| Control suffix after QnnQdq | Wire calls | Additional semantics |
+| --- | --- | --- |
+| MatMul | QdqWeightMatMul | Original coefficient table, compute dtype and transB |
+| ActivationMatMul | QdqMatMul | Physical RHS orientation via transB |
+| Binary | QdqAdd, QdqSub, QdqMul | Broadcast geometry |
+| Bias | QdqBias | Immutable floating bias |
+| Concat | QdqConcat | Axis |
+| Reshape | QdqReshape | Target and allowzero |
+| Unary | QdqRelu, QdqSigmoid, QdqGelu, QdqSoftmax, QdqTranspose | Softmax axis or transpose permutation where applicable |
+| Split | QdqSplit | Axis and all output lengths in order |
+
+A graph containing only these calls skips pattern discovery. Mixed graphs
+can still discover ordinary regions. The provider verifies each lowered
+call against the current runtime. [Weight replay](../../crates/nxrt-ep-qnn/src/lowering/qdq_fusion/wire/weight.rs)
+shares physical selectors with source compilation. The final
+`QnnCompiledGraph` still requires the owning provider's runtime artifact.
+
+The mock matrix `qdq_regions_report_only_finalized_units` checks 13
+non-weight signatures with the matching source rule disabled on reload.
+It compares vendor operations, parameters, dimensions, types and encodings,
+and rejects changed layout, malformed quantization vectors and NaN scales.
+Ten cases also check encoded output against hand-computed values. Split,
+Transpose and Gelu have structural coverage only. The INT4 block-32 test
+compares output bytes on a fresh HTP mock and verifies a GPU mock selects
+Dequantize followed by MatMul for the same serialized graph.
+`replay_signed_blocks_and_live_rhs_without_source_matches` checks signed
+INT4 and INT8 payloads and affine tables in both orientations plus live RHS
+transpose selection. No QAIRT device latency or numerical equivalence on
+real HTP or Adreno hardware is established.
 
 ### AMDGPU cooperating dispatches
 

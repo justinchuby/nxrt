@@ -909,6 +909,76 @@ pub(crate) fn lower_graph_candidates_in_order(
     topo: &[NodeId],
     captures: &HashMap<NodeId, Vec<ValueId>>,
 ) -> Candidates {
+    collect_candidates(runtime, graph, resolver, topo, captures, None)
+}
+
+/// Freeze validated QDQ operations without compiling a vendor graph.
+/// Keep unsupported regions in their source form. Replaying an already
+/// selected call does not propose or count its original source rewrite.
+pub fn rewrite_qdq(
+    runtime: &QnnRuntime,
+    graph: &mut Graph,
+    resolver: Option<&dyn InitializerResolver>,
+) -> nxrt_ir::Result<usize> {
+    let captures = graph.captured_inputs_by_node();
+    let topo = graph
+        .topological_order_with_captured_inputs(&captures)
+        .map_err(|e| vec![e])?;
+    let mut replacements = Vec::new();
+    collect_candidates(
+        runtime,
+        graph,
+        resolver,
+        &topo,
+        &captures,
+        Some(&mut replacements),
+    );
+    // A shared DQ may feed several winners. Remove it exactly once, only
+    // when this transaction bypasses every reader (including lexical uses).
+    let owner: HashMap<_, _> = replacements
+        .iter()
+        .enumerate()
+        .flat_map(|(index, (ids, _))| ids.iter().map(move |&id| (id, index)))
+        .collect();
+    let retained: HashSet<_> = replacements
+        .iter()
+        .flat_map(|(_, node)| node.input_values())
+        .chain(captures.values().flatten().copied())
+        .collect();
+    for &id in &topo {
+        let dq = graph.node(id);
+        if owner.contains_key(&id)
+            || !dq.is_default_domain()
+            || dq.op_type != "DequantizeLinear"
+            || dq.has_runtime_artifact()
+            || !dq.overload.is_empty()
+        {
+            continue;
+        }
+        let [Some(v)] = dq.outputs() else { continue };
+        if graph.value(*v).is_graph_output() || retained.contains(v) {
+            continue;
+        }
+        let users = graph.consumers(*v);
+        if let Some(&first) = users.first()
+            && users.iter().all(|u| owner.contains_key(u))
+        {
+            replacements[owner[&first]].0.insert(0, id);
+        }
+    }
+    let count = replacements.len();
+    graph.try_replace_node_groups(replacements, Some((qdq_fusion::wire::DOMAIN, 1)))?;
+    Ok(count)
+}
+
+fn collect_candidates(
+    runtime: &QnnRuntime,
+    graph: &Graph,
+    resolver: Option<&dyn InitializerResolver>,
+    topo: &[NodeId],
+    captures: &HashMap<NodeId, Vec<ValueId>>,
+    mut replacements: Option<&mut Vec<(Vec<NodeId>, Node)>>,
+) -> Candidates {
     #[cfg(feature = "fusion-ablation")]
     let mut selected = HashMap::new();
     let mut results: HashMap<NodeId, Result<LoweredUnit>> = HashMap::new();
@@ -916,7 +986,12 @@ pub(crate) fn lower_graph_candidates_in_order(
 
     // Build ONE shared `MatchSession` for this immutable graph revision
     // (`.github/skills/onnx-ir-rewriter/SKILL.md` §2).
-    if let Ok(session) = nxrt_ir::pattern::MatchSession::new(graph) {
+    if graph
+        .nodes()
+        .values()
+        .any(|n| n.is_default_domain() && n.op_type == "DequantizeLinear")
+        && let Ok(session) = nxrt_ir::pattern::MatchSession::new(graph)
+    {
         let qdq_map = qdq_fusion::analyze_qdq_value_encodings(graph, &session, resolver);
         let captured: HashSet<ValueId> = captures.values().flatten().copied().collect();
 
@@ -991,10 +1066,26 @@ pub(crate) fn lower_graph_candidates_in_order(
             {
                 match fused {
                     Ok(unit) => {
-                        if !admit(QdqPath::MatMul, &unit, &mut claimed_by_fusion) {
+                        let Some(call) = qdq_fusion::wire::weight::freeze(graph, node, &unit)
+                        else {
+                            continue;
+                        };
+                        if !qdq_fusion::wire::admitted(graph, &call)
+                            || !admit(QdqPath::MatMul, &unit, &mut claimed_by_fusion)
+                        {
                             continue;
                         }
-                        results.insert(node_id, Ok(unit));
+                        if let Some(groups) = replacements.as_mut() {
+                            // Bound peak memory to one projection during export.
+                            // Release the source packing before re-probing the wire.
+                            let members = unit.consumed_nodes;
+                            drop(unit.ops);
+                            if qdq_fusion::wire::lower(runtime, graph, &call, resolver).is_some() {
+                                groups.push((members, call));
+                            }
+                        } else {
+                            results.insert(node_id, Ok(unit));
+                        }
                     }
                     Err(err) => {
                         results.insert(node_id, Err(err));
@@ -1013,7 +1104,6 @@ pub(crate) fn lower_graph_candidates_in_order(
             let node = graph.node(node_id);
             let fused_unit = if node.op_type == "Split" {
                 qdq_fusion::try_lower_qdq_split(runtime, graph, node, resolver, &claimed_by_fusion)
-                    .map(|result| result.map(|unit| (QdqPath::Split, unit)))
             } else {
                 qdq_fusion::try_lower_qdq_residual_at_quantize(
                     runtime,
@@ -1024,11 +1114,23 @@ pub(crate) fn lower_graph_candidates_in_order(
                     &claimed_by_fusion,
                 )
             };
-            if let Some(Ok((path, unit))) = fused_unit
-                && admit(path, &unit, &mut claimed_by_fusion)
+            if let Some(candidate) = fused_unit
+                && admit(candidate.path, &candidate.unit, &mut claimed_by_fusion)
             {
-                results.insert(node_id, Ok(unit));
+                if let Some(groups) = replacements.as_mut() {
+                    groups.push((candidate.unit.consumed_nodes, candidate.call));
+                } else {
+                    results.insert(node_id, Ok(candidate.unit));
+                }
             }
+        }
+
+        if replacements.is_some() {
+            return Candidates {
+                units: results,
+                #[cfg(feature = "fusion-ablation")]
+                selected,
+            };
         }
 
         // Pass 1C: Prune multi-consumer `DequantizeLinear` nodes (e.g. `RmsNorm -> Q -> DQ`
@@ -1076,7 +1178,17 @@ pub(crate) fn lower_graph_candidates_in_order(
             continue;
         }
         let node = graph.node(node_id);
-        let lowered = if node.is_default_domain() && node.op_type == "GroupNormalization" {
+        let lowered = if node.domain() == qdq_fusion::wire::DOMAIN {
+            qdq_fusion::wire::lower(runtime, graph, node, resolver).ok_or_else(|| {
+                QnnError::UnsupportedOp {
+                    backend: runtime.backend(),
+                    node: node.name.clone(),
+                    domain: node.domain().into(),
+                    op_type: node.op_type.clone(),
+                    reason: "invalid quantized signature, storage or geometry".into(),
+                }
+            })
+        } else if node.is_default_domain() && node.op_type == "GroupNormalization" {
             group_normalization::lower(runtime, graph, node)
         } else if ml_tree_ensemble::matches(node) {
             ml_tree_ensemble::lower(runtime, graph, node)

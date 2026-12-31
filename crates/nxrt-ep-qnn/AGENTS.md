@@ -37,3 +37,13 @@ independent of the vendor operation name.
 
 Install compiled partition calls in one checked graph transaction.
 Publish the private import only when the resulting graph validates.
+
+Keep the serializable QDQ signatures in `lowering/qdq_fusion/wire` and
+its parent module. Use `lowering::rewrite_qdq` on a provider-owned graph
+for export. Pass live data, scales, optional zero points and immutable
+recipes explicitly. Derive physical packing and widening on the target.
+Never serialize a compiled kernel, provider identity or vendor handle.
+Recheck every port and geometry on reload. An already lowered call must
+not increment source discovery counters. Extend the mock round trip and
+verify exact numerical codes wherever the mock implements the operation.
+Keep QAIRT hardware evidence separate.
