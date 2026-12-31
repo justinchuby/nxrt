@@ -116,3 +116,9 @@ analysis after committing even when a node ID stays the same.
 ## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
 
 Keep direct binding proofs tied to an immutable source revision, ordered boundaries, effects and complete coverage. Reject stale IDs after mutation. Leave kernel, storage and replay policy to consumers.
+
+During contrib ingress distinguish packed key heads from recurrent state
+heads. Preserve contiguous grouping and use standard LinearAttention
+attributes when they express the mapping directly. Keep mandatory standard
+results even when the source omitted a carry. Test numeric group order
+independently of the provider and its subsequent fusion decisions.

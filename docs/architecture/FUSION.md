@@ -2278,6 +2278,8 @@ contraction, including when the port is a result.
 
 | Source control and call | Serialized contract | Reconstruction |
 | --- | --- | --- |
+| DriftPairwiseDistance → [PairwiseDistance](../../crates/nxrt-ep-drift/src/operators/pairwise_distance.rs) | FP32 [M,D] and [N,D] → [M,N]. The euclidean bit distinguishes ReduceL2 from ReduceSumSquare. | Require matching feature dimensions, Unsqueeze axes 1/0, Sub in operand order, reduction axis 2 and keepdims=0. Revalidate concrete widths on every rebind. |
+| DriftPackedRows → [PackedRows](../../crates/nxrt-ep-drift/src/operators/packed_rows.rs) | UINT8 table, INT32/INT64 indices, FP32 scales, optional packed zero points → FP32 rows. Preserve bits, block_size and quantize_axis. | Static graph kernel. Require identical indices, exact scalar counts, contiguous ports and either packed zero points or the exact expanded midpoint. Replay checks logical row width even for scalar indices. |
 | DriftGroupNormSwish → [GroupNormSwish](../../crates/nxrt-ep-drift/src/operators/layer_normalization.rs) | X, optional residual, scale, bias → Y. Retain the GroupNormalization attributes, norm_opset and Swish alpha. Residual modes 0, 1 and 2 mean absent, dense and per-channel. | Check affine convention, residual geometry, homogeneous FP16 or BF16 and output shape. Require Metal subgroups and tensor operations for BF16. |
 | DriftIndexedAttention → [IndexedAttention](../../crates/nxrt-ep-drift/src/operators/attention/indexed.rs) | Q, K pool, V pool, optional mask, optional row bounds, optional lengths, live table → context and optional log normalizer. Carry attention_opset, context Attention attributes and four flags has_mask, has_bounds, has_lengths and repeat_key. | Reconstruct logical time from table columns and page size. Derive physical bindings from current ports and check mask broadcasting, signed bounds and output geometry. A one-column short mask and an explicitly repeated key have distinct semantics. Oversized scores and log normalizers require an eligible streaming kernel. |
 | DriftComputePrefix → [ComputePrefix](../../crates/nxrt-ep-drift/src/drift/graph/prefix.rs) | A physical partition with an ONNX graph attribute named body. Formal inputs and outputs are positional. | Reapply inherited imports when needed, check types, shapes and body admission, and compile the partition. Inner value IDs need not equal outer IDs. The body intentionally retains computation for specialization. |
@@ -3441,6 +3443,37 @@ selection after reload. For device execution run
 on CUDA. Check the rounded reciprocal against the two launches and
 the BF16 normalization result against the independent golden. GPU
 execution, timing and end-to-end model parity remain unverified here.
+
+### P8 strict placement and resident rows (#6928)
+
+Use the built plugin and matching backend from the Drift workflow.
+Set `NXRT_ML_DRIFT_TEST_DEVICE=metal`, `NXRT_ML_DRIFT_TEST_PLUGIN` and
+`NXRT_ML_DRIFT_BACKEND_LIBRARY`. Run the strict_session integration binary
+through the default tq queue with
+`--ignored --exact strict_recurrent_admission strict_packed_rows --test-threads=1`.
+The Apple virtual Metal device passed both checks. The packed fixture
+compares signed row IDs, partial groups, implicit and explicit zeros,
+and retains three initializers or two when the table is a runtime input.
+The broader strict_session test passed MatMulNBits with K=17 and
+2/4/8-bit weights, mode-2 visible attention scores with four padding layouts
+and symbolic KV lengths 2, 3, 2. It also exercised the verified ONNAX
+pullbacks with nonfinite seeds, invalid external lengths, FP32 distance
+subnormals, empty matrices and FP64 arithmetic on CPU. These checks
+exercise the default Metal configuration. Other backends need their own runs.
+The subword Expand and Slice paths use shared host storage. These are
+correctness and residency observations, without a timing or GPU-only claim.
+
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation packed_rows`
+for the byte-preserving disabled control, changed count, escaping row
+rejection and ONNX reload. Run the nxrt-session microsoft_lowering_parity
+and executor tests for contiguous head grouping and omitted carries.
+The full default Metal `strict_session` passed with CPU fallback disabled
+for strict probes and explicit fallback for mixed-placement probes.
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation pairwise_distance`
+to check the independent distance control and wire replay. Boundary length
+guards cover direct graph inputs. They do not validate graph-produced lengths.
+Host ANE tests passed on the virtual machine. Device creation reported
+no Neural Engine, so NPU execution and timing remain open.
 
 ### CUDA fixed-pair recorded attention
 

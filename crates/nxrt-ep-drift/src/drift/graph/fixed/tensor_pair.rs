@@ -28,11 +28,33 @@ pub(in crate::drift::graph) fn standalone(g: &Graph, n: &Node) -> bool {
         let dtype = g.try_value(data)?.dtype();
         if !matches!(
             dtype,
-            DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16 | DataType::Float8E4M3FN
         ) || g.try_value(update)?.dtype() != dtype
             || g.try_value(*out)?.dtype() != dtype
         {
             return None;
+        }
+        // Grouped attention can compute a live BNSH capacity via Slice.
+        // Only the sequence extent may vary. The concrete specialization
+        // repeats all bounds and layout checks before selecting a writer.
+        let dims = g.value(data).tensor_shape()?;
+        if dtype == DataType::Float32 && dims.len() == 4 && !dims[2].is_static() {
+            let delta = g.value(update).tensor_shape()?;
+            if crate::scatter::tensor_scatter_axis_mode(n, 4)? != (2, false)
+                || delta.len() != 4
+                || delta[2].as_static()? == 0
+                || [0, 1, 3]
+                    .into_iter()
+                    .any(|i| !dims[i].is_static() || dims[i] != delta[i])
+                || g.value(*out).shape() != dims
+                || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
+                || starts.is_some_and(|v| {
+                    g.value(v).dtype() != DataType::Int64 || g.value(v).shape() != [dims[0]]
+                })
+            {
+                return None;
+            }
+            return Some(());
         }
         let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
         for v in n.input_values().chain(n.output_values()) {

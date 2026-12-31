@@ -21,6 +21,13 @@ fn error(name: &str, reason: impl std::fmt::Display) -> EpError {
 const MAX_INVERSE_CERTIFICATE_TERMS: usize = 1 << 24;
 
 impl Spec {
+    pub(super) fn distance(euclidean: bool) -> Self {
+        Self {
+            operation: MatrixOp::CDist { euclidean },
+            name: super::pairwise_distance::OP,
+        }
+    }
+
     pub(super) fn resolve(node: &Node, opset: u64) -> Result<Option<Self>> {
         let (operation, name) = match (node.domain(), node.op_type.as_str(), opset) {
             ("com.microsoft", "CDist" | "Inverse", 1) => {
@@ -174,6 +181,31 @@ fn certify_inverse(a: &[f32], b: &[f32], order: usize) -> std::result::Result<()
 }
 
 impl Kernel for MatrixKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        matches!(self.spec.operation, MatrixOp::CDist { .. })
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        if let [a, b] = inputs
+            && a.present
+            && b.present
+            && a.dtype == DataType::Float32
+            && b.dtype == DataType::Float32
+            && let ([m, d], [k, e]) = (a.shape, b.shape)
+            && d == e
+        {
+            return Ok(Some(vec![vec![*m, *k]]));
+        }
+        Err(self
+            .spec
+            .error("expected two FP32 matrices with the same feature width"))
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         let operation = self.spec.operation;
         let fail = |reason| self.spec.error(reason);

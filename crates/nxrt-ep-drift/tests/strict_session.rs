@@ -9,6 +9,34 @@ use nxrt_ep_cpu::CpuExecutionProvider;
 use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, NodeId, TensorData, WeightRef, static_shape};
 use nxrt_session::{InferenceSession, PluginExecutionProvider, Tensor};
 
+/// The export graph can retain every original node. Check the executable
+/// region and its plugin owner before attributing a result to Drift.
+fn compiled_partition(session: &InferenceSession) -> anyhow::Result<&Node> {
+    let graph = session
+        .whole_native_graph()
+        .context("expected one compiled Host region covering the session")?;
+    anyhow::ensure!(
+        graph.nodes().len() == 1,
+        "expected a single compiled Drift node, got {:?}",
+        graph
+            .nodes()
+            .values()
+            .map(|n| n.op_type.as_str())
+            .collect::<Vec<_>>()
+    );
+    let node = graph
+        .nodes()
+        .values()
+        .next()
+        .context("missing compiled Drift node")?;
+    anyhow::ensure!(
+        nxrt_session::plugin_interop::is_plugin_fused_node(node),
+        "expected a plugin partition, got {}",
+        node.op_type
+    );
+    Ok(node)
+}
+
 fn graph(channels: usize, second_op: &str) -> Graph {
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 18);
@@ -163,10 +191,8 @@ fn check_metal_shared_tensor_batch(
     }
 
     let mut session = build(graph)?;
-    anyhow::ensure!(
-        session.graph().nodes().len() == 1,
-        "shared transfer regression must exercise one fused partition"
-    );
+    compiled_partition(&session)
+        .context("shared transfer regression must exercise one fused partition")?;
     let mut input_buffers = Vec::new();
     let mut output_buffers = Vec::new();
     for index in 0..inputs.len() {
@@ -585,19 +611,11 @@ fn packed_expert_projection() -> anyhow::Result<()> {
                 .model_graph(graph.clone(), Arc::new(Default::default()))
                 .execution_provider(provider.clone())
                 .build()?;
-            anyhow::ensure!(
-                session.graph().nodes().len() == 1
-                    && session
-                        .graph()
-                        .nodes()
-                        .values()
-                        .all(nxrt_session::plugin_interop::is_plugin_fused_node),
-                "{format:?}: the complete source must be claimed by the real plugin"
-            );
-            let source = nxrt_session::plugin_interop::plugin_shape_graph(
-                session.graph().nodes().values().next().unwrap(),
-            )
-            .context("missing plugin source graph")?;
+            let node = compiled_partition(&session).with_context(|| {
+                format!("{format:?}: the complete source must be claimed by the real plugin")
+            })?;
+            let source = nxrt_session::plugin_interop::plugin_shape_graph(node)
+                .context("missing plugin source graph")?;
             anyhow::ensure!(
                 source.nodes().len()
                     == if mixture {
@@ -1103,17 +1121,8 @@ fn packed_matrix_projection() -> anyhow::Result<()> {
             .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
             .build()?;
         if second.is_some() {
-            assert_eq!(
-                session.graph().nodes().len(),
-                1,
-                "siblings must share a plugin partition"
-            );
-            let node = session
-                .graph()
-                .nodes()
-                .values()
-                .next()
-                .context("missing plugin node")?;
+            let node =
+                compiled_partition(&session).context("siblings must share a plugin partition")?;
             let source = nxrt_session::plugin_interop::plugin_shape_graph(node)
                 .context("missing plugin source graph")?;
             assert_eq!(source.nodes().len(), source_nodes);
@@ -3609,14 +3618,8 @@ fn check_reductions(
             vec![output],
         ));
         let mut session = build(graph)?;
-        anyhow::ensure!(
-            session
-                .graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == "NativePluginFused"),
-            "dynamic {op} must execute in Drift"
-        );
+        compiled_partition(&session)
+            .with_context(|| format!("dynamic {op} must execute in Drift"))?;
         let axis = Tensor::from_i64(&[1], &[-1])?;
         let data = [i64::MIN, (1_i64 << 45), -5, 2, i64::MAX, -3];
         for width in [3, 1, 0, 3] {
@@ -5157,14 +5160,7 @@ fn check_packed_rms_normalization(
         .insert("epsilon".into(), Attribute::Float(EPSILON));
     dynamic.insert_node(node);
     let mut session = build(dynamic)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic FP32 RMSNormalization must run in Drift"
-    );
+    compiled_partition(&session).context("dynamic FP32 RMSNormalization must run in Drift")?;
     let scale = Tensor::from_f32(&[3], &gains)?;
     for rows in [1, 2, 0, 1] {
         let input = Tensor::from_f32(&[rows, 3], &data[..rows * 3])?;
@@ -5644,15 +5640,8 @@ fn check_lp_normalization(
             vec![output],
         ));
         let mut session = build(graph)?;
-        anyhow::ensure!(
-            session.graph().nodes().len() == 1
-                && session
-                    .graph()
-                    .nodes()
-                    .values()
-                    .all(|node| node.op_type == "NativePluginFused"),
-            "LpNormalization and Neg must compile as one Drift region"
-        );
+        compiled_partition(&session)
+            .context("LpNormalization and Neg must compile as one Drift region")?;
         let output = session.run(&[("x", &x)])?;
         let actual = output[0].to_vec_f32();
         let negated = output[1].to_vec_f32();
@@ -5719,15 +5708,8 @@ fn check_mean_variance_normalization(
         }
         let mut session = build(graph)?;
         if fused {
-            anyhow::ensure!(
-                session.graph().nodes().len() == 1
-                    && session
-                        .graph()
-                        .nodes()
-                        .values()
-                        .all(|node| node.op_type == "NativePluginFused"),
-                "MeanVarianceNormalization and Neg must compile as one Drift region"
-            );
+            compiled_partition(&session)
+                .context("MeanVarianceNormalization and Neg must compile as one Drift region")?;
         }
         let output = session.run(&[("x", &input)])?;
         let actual = output[0].to_vec_f32();
@@ -7494,11 +7476,11 @@ fn check_causal_conv_with_state(
                 .as_ref()
                 .filter(|_| matches!(dtype, DataType::Float16 | DataType::BFloat16))
             {
-                assert_eq!(
-                    session.graph().nodes().len(),
-                    1,
-                    "packed convolution and trace must share one partition"
-                );
+                let node = compiled_partition(&session)
+                    .context("packed convolution and trace must share one partition")?;
+                let source = nxrt_session::plugin_interop::plugin_shape_graph(node)
+                    .context("missing packed convolution source")?;
+                assert_eq!(source.nodes().len(), 2);
                 let expected: Vec<_> = previous
                     .as_bytes()
                     .chunks_exact(history * 2)
@@ -9130,10 +9112,10 @@ fn check_matrix_cpu_fallback(
         graph.set_opset_import("com.microsoft", 1);
         let mut values = Vec::new();
         let mut feeds = Vec::new();
-        let (domain, lowered_op) = if op == "CDist" {
-            ("com.microsoft", op)
+        let (domain, lowered_op, matrix_nodes) = if op == "CDist" {
+            ("", "ReduceSumSquare", 4)
         } else {
-            (nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, "linalg_inv")
+            (nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, "linalg_inv", 1)
         };
         let (matrix_shape, expected) = match (op, dtype) {
             ("CDist", DataType::Float64) => {
@@ -9235,13 +9217,26 @@ fn check_matrix_cpu_fallback(
         if let Some(report) = session.heterogeneous_placement_report() {
             // A mixed plan exposes source IDs. Only the private Drift
             // partition sees the fused projection of Add followed by Mul.
-            assert_eq!(graph.nodes().len(), 3);
+            assert_eq!(graph.nodes().len(), matrix_nodes + 2);
             assert_eq!(gpu.op_type, "Mul");
-            assert!(report.contains("2 node(s) on ml_drift"), "{report}");
-            assert!(report.contains("1 node(s) on cpu_ep"), "{report}");
+            // Drift can expose both Unsqueeze views without doing FP64 arithmetic.
+            let (drift_nodes, cpu_nodes) = if op == "CDist" {
+                assert!(report.contains("ai.onnx::Sub"), "{report}");
+                (4, 2)
+            } else {
+                (2, 1)
+            };
+            assert!(
+                report.contains(&format!("{drift_nodes} node(s) on ml_drift")),
+                "{report}"
+            );
+            assert!(
+                report.contains(&format!("{cpu_nodes} node(s) on cpu_ep")),
+                "{report}"
+            );
             assert!(report.contains(lowered_op), "{report}");
         } else {
-            assert_eq!(graph.nodes().len(), 2);
+            assert_eq!(graph.nodes().len(), matrix_nodes + 1);
             assert_eq!(gpu.op_type, "NativePluginFused");
         }
         assert_eq!(
@@ -9250,7 +9245,15 @@ fn check_matrix_cpu_fallback(
                 matrix.op_type.as_str(),
                 graph.effective_opset(matrix)
             ),
-            (domain, lowered_op, Some(1)),
+            (
+                domain,
+                lowered_op,
+                if domain.is_empty() {
+                    graph.opset_import("")
+                } else {
+                    Some(1)
+                }
+            ),
             "the canonical {dtype:?} matrix operator must remain outside the Drift partition"
         );
         // The fallback matrix calculation must stay on CPU.
@@ -9388,7 +9391,6 @@ fn check_sum_to_shape(
 fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyhow::Result<()> {
     use nxrt_ir::{onnax, onnx};
     use nxrt_loader::{Model, encode_model};
-    use nxrt_session::plugin_interop::is_plugin_fused_node;
     use prost::Message as _;
 
     let model = |dtype, spoofed: bool| -> anyhow::Result<Vec<u8>> {
@@ -9452,16 +9454,7 @@ fn check_sum_to_shape_model_bytes(path: &std::path::Path, device: &str) -> anyho
         strict.run(&[("x", &x), ("shape", &target)])?[0].to_vec_f32(),
         [4., 6.]
     );
-    assert_eq!(
-        strict
-            .graph()
-            .nodes()
-            .values()
-            .filter(|node| is_plugin_fused_node(node))
-            .count(),
-        1
-    );
-    assert_eq!(strict.graph().num_nodes(), 1);
+    compiled_partition(&strict)?;
 
     let mut spoofed = InferenceSession::builder()
         .model_bytes(model(DataType::Float32, true)?)
@@ -11202,14 +11195,7 @@ fn check_external_attention(
         vec![output],
     ));
     let mut session = build(graph)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic masked Attention must execute in Drift"
-    );
+    compiled_partition(&session).context("dynamic masked Attention must execute in Drift")?;
     let q = Tensor::from_f32(&[1, 1, 1, 1], &[0.])?;
     for (sequence, expected) in [(2, 2.), (3, 4.), (2, 2.)] {
         let k = Tensor::from_f32(&[1, 1, sequence, 1], &[0.; 3][..sequence])?;
@@ -15918,7 +15904,14 @@ fn check_elementary_contrib(
         )?;
         let output = session.run(&[("x0", &x)])?;
         let values = output[0].to_vec_f32();
-        assert!(values[0].is_nan() && values[2].is_nan(), "{op}: {values:?}");
+        // QuickGelu ingress explicitly selects positive zero at negative
+        // infinity. ScaledSiLU retains the IEEE product of -inf and zero.
+        if op == "QuickGelu" {
+            assert_eq!(values[0].to_bits(), 0);
+        } else {
+            assert!(values[0].is_nan(), "{op}: {values:?}");
+        }
+        assert!(values[2].is_nan(), "{op}: {values:?}");
         assert_eq!(values[1], f32::INFINITY, "{op}");
         assert_eq!(values[3].to_bits(), (-0.0f32).to_bits(), "{op}");
     }
@@ -20941,7 +20934,7 @@ fn strict_arg_reduction_dynamic_rows_and_wide_ties() -> anyhow::Result<()> {
         graph.insert_node(node);
     }
     let mut session = build(graph)?;
-    assert_eq!(session.graph().nodes().len(), 1);
+    compiled_partition(&session)?;
     let data: Vec<f32> = (0..60)
         .map(|i| f32::from((i / 5) % 3 == (i / 15 + i % 5) % 3))
         .collect();
@@ -21108,15 +21101,9 @@ fn strict_numeric_cast() -> anyhow::Result<()> {
                 .model_graph(graph, Arc::new(Default::default()))
                 .execution_provider(provider.clone())
                 .build()?;
-            anyhow::ensure!(
-                session.graph().nodes().len() == 1
-                    && session
-                        .graph()
-                        .nodes()
-                        .values()
-                        .all(|node| node.op_type == "NativePluginFused"),
-                "Cast {from:?} to {to:?} was not claimed by the strict Drift plugin"
-            );
+            compiled_partition(&session).with_context(|| {
+                format!("Cast {from:?} to {to:?} was not claimed by the strict Drift plugin")
+            })?;
             let actual = session.run(&[("input", &input)])?;
             anyhow::ensure!(
                 actual[0].dtype == to
@@ -21172,15 +21159,9 @@ fn check_fused_binary_broadcast(
         // SAFETY: the diagnostic symbol is backed by the live plugin library.
         let before = unsafe { region_count() };
         let mut session = build(graph)?;
-        anyhow::ensure!(
-            session.graph().nodes().len() == 1
-                && session
-                    .graph()
-                    .nodes()
-                    .values()
-                    .all(|node| node.op_type == "NativePluginFused"),
-            "{op} and Mul must compile into one strict Drift partition"
-        );
+        compiled_partition(&session).with_context(|| {
+            format!("{op} and Mul must compile into one strict Drift partition")
+        })?;
         let a = Tensor::from_f32(&left_shape, &left_data)?;
         let b = Tensor::from_f32(&[1, 3], &right_data)?;
         let expected = (0..6)
@@ -23768,9 +23749,7 @@ fn strict_symbolic_transposed_rhs_matmul() -> anyhow::Result<()> {
     ));
 
     let mut session = strict_test_builder()?(graph)?;
-    let nodes = session.graph().nodes();
-    assert_eq!(nodes.len(), 1);
-    assert_eq!(nodes.values().next().unwrap().op_type, "NativePluginFused");
+    compiled_partition(&session)?;
     let left_values = [1., 2., 3., 4., 5., 6.];
     let right_values = [1., 2., 3., 4., 5., 6., 6., 5., 4., 3., 2., 1.];
     let expected = [14., 32., 73., 28.];
@@ -24233,11 +24212,7 @@ fn strict_mapped_half_projection() -> anyhow::Result<()> {
             .execution_resources(Arc::new(ExecutionResources::new(domain.clone(), vec![])?))
             .build()?;
         assert!(session.execution_provider_fallback_report().is_none());
-        assert_eq!(session.graph().nodes().len(), 1);
-        assert_eq!(
-            session.graph().nodes().values().next().unwrap().op_type,
-            "NativePluginFused"
-        );
+        compiled_partition(&session)?;
         for (step, rows) in [1, 37, 1].into_iter().enumerate() {
             let sample = |i: usize| ((i + step) % 29) as f32 - 14.;
             let input = (0..rows * k)
@@ -24476,6 +24451,21 @@ fn strict_recurrent_admission() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_packed_rows() -> anyhow::Result<()> {
+    let path =
+        std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").context("select the built Drift plugin")?;
+    // SAFETY: The diagnostic counter belongs to the same loaded plugin as the provider.
+    let diagnostics = unsafe { libloading::Library::new(path)? };
+    let weights = unsafe {
+        diagnostics.get::<unsafe extern "C" fn() -> usize>(b"nxrt_drift_resident_initializers")?
+    };
+    let build = strict_test_builder()?;
+    check_gather_block_quantized(&build)?;
+    check_resident_gather_block_quantized(build, || unsafe { weights() })
+}
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
 fn strict_session() -> anyhow::Result<()> {
     let path = PathBuf::from(
         std::env::var_os("NXRT_ML_DRIFT_TEST_PLUGIN").ok_or_else(|| {
@@ -24532,14 +24522,7 @@ fn strict_session() -> anyhow::Result<()> {
         // SAFETY: diagnostic symbols remain backed by the live library.
         let before = unsafe { (region_count(), regions()) };
         let mut session = build(graph(channels, "Mul"))?;
-        let nodes = &session.graph().nodes();
-        anyhow::ensure!(
-            nodes.len() == 1
-                && nodes
-                    .values()
-                    .all(|node| node.op_type == "NativePluginFused"),
-            "expected one compiled plugin partition, got {nodes:?}"
-        );
+        compiled_partition(&session)?;
         for iteration in 0..3 {
             let a: Vec<_> = (0..channels).map(|i| i as f32 - iteration as f32).collect();
             let b: Vec<_> = (0..channels)
@@ -25284,14 +25267,7 @@ fn strict_session() -> anyhow::Result<()> {
     node.attributes.insert("axis".into(), Attribute::Int(-1));
     index_concat.insert_node(node);
     let mut session = build(index_concat)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic INT64 Concat was not placed in Drift"
-    );
+    compiled_partition(&session).context("dynamic INT64 Concat was not placed in Drift")?;
     let rhs = Tensor::from_i64(&[2, 1], &[i64::MAX, i64::MIN])?;
     for columns in [1, 3, 0, 1] {
         let values = [i64::MIN, 9_007_199_254_740_993, -17, 23, 65_537, -3];
@@ -25376,15 +25352,9 @@ fn strict_session() -> anyhow::Result<()> {
         view_chain.insert_node(Node::new(NodeId(0), op, inputs, vec![output]));
     }
     let mut session = build(view_chain)?;
-    anyhow::ensure!(
-        session.graph().nodes().len() == 1
-            && session
-                .graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == "NativePluginFused"),
-        "routed layout regression requires one partition containing all three operators"
-    );
+    compiled_partition(&session).context(
+        "routed layout regression requires one partition containing all three operators",
+    )?;
     let x = Tensor::from_f32(&[2, 3], &[1., 2., 3., 4., 5., 6.])?;
     let target = Tensor::from_i64(&[2], &[3, 2])?;
     let result = session.run(&[("x", &x), ("target", &target)])?;
@@ -25413,14 +25383,7 @@ fn strict_session() -> anyhow::Result<()> {
         vec![sum],
     ));
     let mut session = build(dynamic_add)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic Add must execute in Drift"
-    );
+    compiled_partition(&session).context("dynamic Add must execute in Drift")?;
     let right = Tensor::from_f32(&[3], &[10., 20., 30.])?;
     for rows in [1, 2, 0, 1] {
         let left = Tensor::from_f32(&[rows, 3], &vec![1.; rows * 3])?;
@@ -25444,14 +25407,7 @@ fn strict_session() -> anyhow::Result<()> {
     softmax_graph.add_output(y);
     softmax_graph.insert_node(Node::new(NodeId(0), "Softmax", vec![Some(x)], vec![y]));
     let mut session = build(softmax_graph)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic Softmax must execute in Drift"
-    );
+    compiled_partition(&session).context("dynamic Softmax must execute in Drift")?;
     let sum = 1.0 + 1.0f32.exp() + 2.0f32.exp();
     let expected = [1.0 / sum, 1.0f32.exp() / sum, 2.0f32.exp() / sum];
     for rows in [1, 2, 0, 1] {
@@ -25502,14 +25458,8 @@ fn strict_session() -> anyhow::Result<()> {
             vec![output],
         ));
         let mut session = build(graph)?;
-        anyhow::ensure!(
-            session
-                .graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == "NativePluginFused"),
-            "dynamic INT64 {op} was not placed in Drift"
-        );
+        compiled_partition(&session)
+            .with_context(|| format!("dynamic INT64 {op} was not placed in Drift"))?;
         let values = [i64::MIN, i64::MAX, 0xffff_ffff, -17, 4_294_967_297, 3].repeat(11);
         for rhs in [[-33_333_339i64, 2, 0xffff_fffd], [-1, 0, 1_i64 << 40]] {
             let y = Tensor::from_i64(&[3], &rhs)?;
@@ -25888,15 +25838,8 @@ fn strict_session() -> anyhow::Result<()> {
         vec![output],
     ));
     let mut session = build(index_select)?;
-    anyhow::ensure!(
-        session.graph().nodes().len() == 1
-            && session
-                .graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == "NativePluginFused"),
-        "dynamic INT64 Less and Where must share the Drift partition"
-    );
+    compiled_partition(&session)
+        .context("dynamic INT64 Less and Where must share the Drift partition")?;
     let values = [
         i64::MAX,
         -1,
@@ -26358,14 +26301,7 @@ fn strict_session() -> anyhow::Result<()> {
             vec![output],
         ));
         let mut session = build(index_slice)?;
-        anyhow::ensure!(
-            session
-                .graph()
-                .nodes()
-                .values()
-                .all(|node| node.op_type == "NativePluginFused"),
-            "dynamic INT64 Slice was not placed in Drift"
-        );
+        compiled_partition(&session).context("dynamic INT64 Slice was not placed in Drift")?;
         let values = [
             i64::MIN,
             2,
@@ -26466,14 +26402,7 @@ fn strict_session() -> anyhow::Result<()> {
     );
     integer_fill.insert_node(node);
     let mut session = build(integer_fill)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "INT64 ConstantOfShape must execute in Drift"
-    );
+    compiled_partition(&session).context("INT64 ConstantOfShape must execute in Drift")?;
     for columns in [3, 65_537, 0] {
         let shape = Tensor::from_i64(&[2], &[2, columns as i64])?;
         let output = session.run(&[("shape", &shape)])?;
@@ -26511,14 +26440,7 @@ fn strict_session() -> anyhow::Result<()> {
         vec![output],
     ));
     let mut session = build(index_expand)?;
-    anyhow::ensure!(
-        session
-            .graph()
-            .nodes()
-            .values()
-            .all(|node| node.op_type == "NativePluginFused"),
-        "INT64 Expand must execute in Drift"
-    );
+    compiled_partition(&session).context("INT64 Expand must execute in Drift")?;
     let numbers = [i64::MIN, i64::MAX];
     for rows in [1, 2, 0, 1] {
         let x = Tensor::from_i64(&[rows, 1], &numbers[..rows])?;
@@ -26608,12 +26530,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(dynamic, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(
-        session.graph().nodes().len(),
-        1,
-        "whole graph must have exactly one partition"
-    );
-    let node = session.graph().nodes().values().next().unwrap();
+    let node = compiled_partition(&session)?;
     assert_eq!(
         nxrt_session::plugin_interop::plugin_shape_graph(node)
             .unwrap()
@@ -26662,7 +26579,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
             .model_graph(model, Arc::new(Default::default()))
             .execution_provider(provider.clone())
             .build()?;
-        assert_eq!(session.graph().nodes().len(), 1);
+        compiled_partition(&session)?;
         let a = Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?;
         let b = Tensor::from_f32(
             &[3, 5],
@@ -26733,7 +26650,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(packed, Arc::new(Default::default()))
         .execution_provider(provider.clone())
         .build()?;
-    assert_eq!(packed_session.graph().nodes().len(), 1);
+    compiled_partition(&packed_session)?;
     let mut bytes = Vec::new();
     for column in 0..columns {
         for _ in 0..depth / 32 {
@@ -26792,7 +26709,7 @@ fn strict_whole_partition() -> anyhow::Result<()> {
         .model_graph(model, Arc::new(Default::default()))
         .execution_provider(provider)
         .build()?;
-    assert_eq!(session.graph().nodes().len(), 1);
+    compiled_partition(&session)?;
     let outputs = session.run(&[
         ("x", &Tensor::from_f32(&[1, 5], &[1., 2., 3., 4., 5.])?),
         (
