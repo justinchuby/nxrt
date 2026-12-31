@@ -696,12 +696,18 @@ enum ProgramStorage {
 }
 
 #[derive(Clone, Copy)]
+enum Delivery {
+    Direct,
+    CommittedJournal,
+}
+
+#[derive(Clone, Copy)]
 enum Driver<T = crate::NativeStateFilePolicy> {
     Explicit,
     /// A validated driver supplies the entire logical interface, including
     /// any tensor carries. It cannot install generation policy bindings.
     Inspected,
-    Engine(T),
+    Engine(T, Delivery),
 }
 
 // Resolve file permission before opening any component. Only the opt-in
@@ -772,7 +778,7 @@ impl ManagedWorkflow {
                     "component {id} requires an unsupported binding, supply a graph or a registered token policy"
                 );
                 ensure!(
-                    matches!(driver, Driver::Engine(_)),
+                    matches!(driver, Driver::Engine(..)),
                     "component {id} delegates token selection, use Engine::from_workflow_package and generate"
                 );
             }
@@ -796,8 +802,10 @@ impl ManagedWorkflow {
             );
         }
         ensure!(
-            w.effects.is_empty() && w.publication_mode == WorkflowPublicationMode::CommitOnly,
-            "in-memory managed workflows require commit_only and no external effects"
+            w.effects.is_empty()
+                && (w.publication_mode == WorkflowPublicationMode::CommitOnly
+                    || matches!(driver, Driver::Engine(_, Delivery::CommittedJournal))),
+            "managed workflows require no external effects and commit_only unless a committed journal is requested"
         );
         for (id, input) in &w.inputs {
             ensure!(
@@ -830,14 +838,14 @@ impl ManagedWorkflow {
                 .get_or_insert_with(|| format!("state cell {id}"));
         }
         let portable = match driver {
-            Driver::Engine(crate::NativeStateFilePolicy::Disabled) => false,
-            Driver::Engine(crate::NativeStateFilePolicy::Required) => {
+            Driver::Engine(crate::NativeStateFilePolicy::Disabled, _) => false,
+            Driver::Engine(crate::NativeStateFilePolicy::Required, _) => {
                 policy
                     .require_portable()
                     .context("managed state files required by deployment")?;
                 true
             }
-            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported)
+            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported, _)
             | Driver::Explicit
             | Driver::Inspected => {
                 policy.private_group.is_none() && policy.blocked_branch.is_none()

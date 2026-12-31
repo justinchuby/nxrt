@@ -308,7 +308,7 @@ impl PreparedWorkflowPackage {
     ) -> Result<ManagedWorkerFactory> {
         let (declaration, files) = ManagedWorkflow::prepare_package(
             &self.assets,
-            Driver::Engine(self.config.native_state_files),
+            Driver::Engine(self.config.native_state_files, Delivery::Direct),
         )?;
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let capacity = ManagedLoadOptions::effective_capacity(&self.config, capacity);
@@ -596,7 +596,7 @@ impl PreparedWorkflowPackage {
     pub fn check_text_generation(&self) -> Result<()> {
         let (plan, _) = ManagedWorkflow::prepare_package(
             &self.assets,
-            Driver::Engine(self.config.native_state_files),
+            Driver::Engine(self.config.native_state_files, Delivery::Direct),
         )?;
         pipeline::generation_token_output(&plan.workflow, &plan.compiled)?;
         self.generation_capacity()?;
@@ -624,6 +624,14 @@ impl PreparedWorkflowPackage {
     /// Empty TensorBundles can grow along their own axes. Only KVCache
     /// owners use the logical row limit shared with serving.
     pub(crate) fn into_application_engine(self) -> Result<crate::Engine> {
+        self.application_engine(Delivery::Direct)
+    }
+
+    pub(crate) fn into_journal_engine(self) -> Result<crate::Engine> {
+        self.application_engine(Delivery::CommittedJournal)
+    }
+
+    fn application_engine(self, delivery: Delivery) -> Result<crate::Engine> {
         let slots = &self.assets.directory.spec.workflow.slot_groups;
         let history = slots
             .values()
@@ -643,7 +651,7 @@ impl PreparedWorkflowPackage {
             // rejected during admission before owners are created.
             NonZeroUsize::MIN
         };
-        self.into_engine(capacity, None)
+        self.bind_engine(capacity, None, |_| Ok(()), delivery)
     }
 
     /// Bind graph sessions on the execution thread without reopening the archive.
@@ -663,6 +671,16 @@ impl PreparedWorkflowPackage {
         authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
         configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
     ) -> Result<crate::Engine> {
+        self.bind_engine(capacity, authority, configure, Delivery::Direct)
+    }
+
+    fn bind_engine<'a>(
+        self,
+        capacity: NonZeroUsize,
+        authority: Option<Arc<dyn crate::MemoryAuthorityProvider>>,
+        configure: impl FnOnce(&mut ManagedEngineBindings<'a>) -> Result<()>,
+        delivery: Delivery,
+    ) -> Result<crate::Engine> {
         let governor = ManagedLoadOptions::host_governor(&self.config, authority)?;
         let mut options = ManagedLoadOptions::native_owner(&self.config, &governor, capacity)?;
         let mut bindings = ManagedEngineBindings::new(options.capacity, &governor);
@@ -680,12 +698,15 @@ impl PreparedWorkflowPackage {
             [(self.assets, &entry)],
             self.source,
             options,
-            Driver::Engine(EngineDefaults {
-                state_files: self.config.native_state_files,
-                placement: self.config.host_placement.as_deref(),
-                weights: bindings.weights,
-                kv,
-            }),
+            Driver::Engine(
+                EngineDefaults {
+                    state_files: self.config.native_state_files,
+                    placement: self.config.host_placement.as_deref(),
+                    weights: bindings.weights,
+                    kv,
+                },
+                delivery,
+            ),
         )?
         .pop()
         .expect("one bound workflow");
@@ -824,7 +845,7 @@ impl ManagedWorkflow {
         // invocation. The interpreter receives ordinary tensor inputs.
         // No other preprocessing service is installed by this driver.
         let tensor_engine =
-            matches!(driver, Driver::Engine(_)) && directory.spec.workflow.slot_groups.is_empty();
+            matches!(driver, Driver::Engine(..)) && directory.spec.workflow.slot_groups.is_empty();
         let preprocessing = metadata.preprocessing.as_ref();
         ensure!(
             metadata.adapters.is_none()
@@ -844,7 +865,7 @@ impl ManagedWorkflow {
             tensor_engine || matches!(driver, Driver::Inspected) || !slots.groups().is_empty(),
             "explicit managed execution requires slot_groups, use Engine::from_workflow_package for a tensor-only program"
         );
-        if matches!(driver, Driver::Engine(_)) {
+        if matches!(driver, Driver::Engine(..)) {
             for group in slots.groups().values() {
                 for (id, slot) in &group.binding.slots {
                     ensure!(
@@ -881,7 +902,10 @@ impl ManagedWorkflow {
         binding: Driver<EngineDefaults<'_>>,
     ) -> Result<Vec<Self>> {
         let (driver, engine) = match binding {
-            Driver::Engine(defaults) => (Driver::Engine(defaults.state_files), Some(defaults)),
+            Driver::Engine(defaults, delivery) => (
+                Driver::Engine(defaults.state_files, delivery),
+                Some(defaults),
+            ),
             Driver::Explicit => (Driver::Explicit, None),
             Driver::Inspected => (Driver::Inspected, None),
         };

@@ -1,4 +1,5 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod publications;
 pub mod speech;
 pub mod utterances;
 use super::state::{create, inputs, invalid, text};
@@ -226,6 +227,7 @@ pub struct NxrtModel {
 enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<FiniteModel>),
+    Publications(Box<nxrt_engine::application::PublicationModel>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }
@@ -304,8 +306,8 @@ pub unsafe extern "C" fn nxrt_workflow_model_descriptors(
     })
 }
 
-/// Prepare a finite tensor contract once. A null entry selects the compatible default.
-/// Select nxrt.tensor or a finite task contract advertised during inspection.
+/// Prepare a tensor input contract once. A null entry selects the compatible default.
+/// Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
 /// On failure release the model and inspect again.
 /// # Safety
 /// Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
@@ -344,7 +346,13 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
             let selection = inspected
                 .resolve(key, Some((contract, version)))
                 .map_err(failed)?;
-            m.state = ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?));
+            m.state = if contract == "nxrt.publications" {
+                ModelState::Publications(Box::new(
+                    selection.prepare_publications().map_err(failed)?,
+                ))
+            } else {
+                ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?))
+            };
         }
         Ok(())
     })

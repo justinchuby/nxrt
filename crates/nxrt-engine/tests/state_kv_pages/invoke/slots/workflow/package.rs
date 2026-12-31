@@ -2219,12 +2219,7 @@ fn sdk_tensor_model_checks_logical_ports_before_independent_calls() -> anyhow::R
     Ok(())
 }
 
-#[test]
-fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Result<()> {
-    use nxrt_engine::application::{InspectedModel, classification};
-    use nxrt_session::Tensor;
-    let tmp = tempfile::tempdir()?;
-    let root = tmp.path();
+fn write_activation(root: &Path) -> anyhow::Result<serde_json::Value> {
     fs::write(
         root.join("model.onnx.textproto"),
         r#"ir_version: 11
@@ -2243,7 +2238,7 @@ graph {
 }
 "#,
     )?;
-    let mut doc = json!(
+    let doc = json!(
     {"schema_version":"v2","pipeline":{"workflow":{
       "publication_mode":"commit_only",
       "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
@@ -2255,6 +2250,144 @@ graph {
                {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
     }}}
     );
+    Ok(doc)
+}
+
+#[test]
+fn sdk_publishes_ordered_events_and_revisions_after_commit() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, transport::Limits};
+    use nxrt_engine::pipeline::{TypedRevisionOperation as Op, WorkflowOutputPublication as Frame};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
+    let w = &mut doc["pipeline"]["workflow"];
+    for (key, role, family, mode) in [
+        ("pulse", "event", json!({"kind":"events"}), "event"),
+        (
+            "draft",
+            "tensor",
+            json!({"kind":"revisions","version":"1"}),
+            "append",
+        ),
+    ] {
+        let mut port = w["outputs"]["scores"].clone();
+        port["family"] = family;
+        port["role"] = json!(role);
+        w["outputs"][key] = port;
+        w["steps"]
+            .as_array_mut()
+            .unwrap()
+            .push(json!({"kind":"emit","output":key,"value":"result","mode":mode}));
+    }
+    save(root, &doc)?;
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    assert!(inspect()?.prepare_tensors(None).is_err());
+    let inspected = inspect()?;
+    let desc: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    assert_eq!(
+        desc[0]["availability"]["io"]["families"]["pulse"]["kind"],
+        "events"
+    );
+    let mut model = inspected
+        .resolve(None, Some(("nxrt.publications", 1)))?
+        .prepare_publications()?;
+    let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
+    let feeds = [("pixels", &input)];
+    let limits = Limits {
+        items: 5.try_into()?,
+        bytes: 48.try_into()?,
+    };
+    assert!(
+        model
+            .run(
+                &feeds,
+                Limits {
+                    bytes: 47.try_into()?,
+                    ..limits
+                }
+            )
+            .is_err()
+    );
+    for _ in 0..2 {
+        let output = model.run(&feeds, limits)?;
+        let [
+            Frame::Materialized { .. },
+            Frame::Event { payload, .. },
+            Frame::Revision(first),
+            Frame::Revision(last),
+        ] = output.publications()
+        else {
+            panic!("{:?}", output.publications())
+        };
+        assert_eq!(payload.to_vec_f32()?, [0., 2., 0., 3.]);
+        assert_eq!(first.operation, Op::Append);
+        assert_eq!(last.operation, Op::Finalize);
+        assert_eq!(last.base, first.lineage);
+        assert_eq!(last.transaction, first.transaction);
+    }
+
+    let w = &mut doc["pipeline"]["workflow"];
+    w["publication_mode"] = json!("provisional_revisions");
+    w["outputs"] = json!({"draft": w["outputs"]["draft"]});
+    w["steps"] = json!([w["steps"][0], w["steps"][3]]);
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_tensors(None).is_err());
+    let direct = nxrt_engine::Engine::from_workflow_package(
+        root,
+        None,
+        &Default::default(),
+        1.try_into()?,
+        None,
+    )
+    .err()
+    .expect("direct managed execution must require commit_only");
+    assert!(format!("{direct:#}").contains("commit_only"), "{direct:#}");
+    let mut model = inspect()?
+        .resolve(None, Some(("nxrt.publications", 1)))?
+        .prepare_publications()?;
+    let err = model
+        .run(
+            &feeds,
+            Limits {
+                items: 1.try_into()?,
+                ..limits
+            },
+        )
+        .err()
+        .expect("finalization needs its own record");
+    assert!(format!("{err:#}").contains("before commit"), "{err:#}");
+    let output = model.run(
+        &feeds,
+        Limits {
+            items: 2.try_into()?,
+            bytes: 16.try_into()?,
+        },
+    )?;
+    let [
+        Frame::Revision(first),
+        Frame::Revision(last),
+        Frame::TransactionCommitted { transaction, .. },
+    ] = output.publications()
+    else {
+        panic!("{:?}", output.publications())
+    };
+    assert_eq!(last.operation, Op::Finalize);
+    assert_eq!(
+        first.finality,
+        nxrt_engine::pipeline::OutputFinality::Provisional
+    );
+    assert_eq!(first.transaction, *transaction);
+    assert_eq!(last.transaction, *transaction);
+    Ok(())
+}
+
+#[test]
+fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, classification};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
     let inspect = || InspectedModel::inspect(root, Default::default());
     save(root, &doc)?;
     assert!(inspect()?.prepare_classifier().is_err());

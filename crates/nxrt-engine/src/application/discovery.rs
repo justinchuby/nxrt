@@ -15,6 +15,12 @@ use serde::Serialize;
 #[serde(untagged)]
 pub enum Interface {
     Application(ApplicationIo),
+    Publications {
+        #[serde(flatten)]
+        ports: ApplicationIo,
+        families: std::collections::BTreeMap<String, WorkflowOutputFamily>,
+        delivery: &'static str,
+    },
     Speech(SpeechInterface),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
@@ -90,15 +96,14 @@ impl InspectedModel {
                 .as_ref()
                 .filter(|_| entry.is_none())
                 .and_then(|p| p.application.as_ref());
-            let availability = if let Some((key, _)) = workflow
+            let publications = workflow
                 .outputs
-                .iter()
-                .find(|(_, o)| !matches!(o.family, WorkflowOutputFamily::Materialized))
-            {
+                .values()
+                .any(|o| !matches!(o.family, WorkflowOutputFamily::Materialized));
+            let availability = if publications && program.is_some() {
                 Availability::Unavailable {
-                    field: format!("outputs.{key}.family"),
-                    reason: "a finite call needs materialized outputs, select a publication driver"
-                        .into(),
+                    field: "preprocessing.application".into(),
+                    reason: "publication delivery requires direct tensor inputs, select an entry without an application transform".into(),
                 }
             } else if let Some((group, slot)) =
                 workflow.slot_groups.iter().find_map(|(group, g)| {
@@ -116,6 +121,17 @@ impl InspectedModel {
                 }
             } else {
                 match interface(workflow, program) {
+                    Ok(ports) if publications => Availability::NeedsPreparation {
+                        io: Interface::Publications {
+                            ports,
+                            families: workflow
+                                .outputs
+                                .iter()
+                                .map(|(name, o)| (name.clone(), o.family.clone()))
+                                .collect(),
+                            delivery: "committed_journal",
+                        },
+                    },
                     Ok(io) => Availability::NeedsPreparation {
                         io: Interface::Application(io),
                     },
@@ -127,7 +143,9 @@ impl InspectedModel {
             };
             descriptors.push(Descriptor {
                 entry: entry.cloned(),
-                contract: if program.is_some() {
+                contract: if publications {
+                    "nxrt.publications"
+                } else if program.is_some() {
                     "nxrt.application"
                 } else {
                     "nxrt.tensor"
@@ -403,6 +421,29 @@ impl Selection {
             ),
             "select a finite application or use prepare_speech for paired audio"
         );
+        self.bind_application()
+    }
+
+    pub fn prepare_publications(self) -> Result<PublicationModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Publications { .. }
+                }
+            ),
+            "select an nxrt.publications entry with direct tensor inputs"
+        );
+        Ok(PublicationModel(TensorModel(self.bind_application()?)))
+    }
+
+    fn bind_application(self) -> Result<ApplicationSession> {
+        let journal = matches!(
+            self.descriptor().availability,
+            Availability::NeedsPreparation {
+                io: Interface::Publications { .. }
+            }
+        );
         let entry = self.descriptor().entry.clone();
         let program = self
             .model
@@ -418,7 +459,14 @@ impl Selection {
             self.model.config,
         )
         .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
-        ApplicationSession::bind(package.into_application_engine()?, program)
+        ApplicationSession::bind(
+            if journal {
+                package.into_journal_engine()?
+            } else {
+                package.into_application_engine()?
+            },
+            program,
+        )
     }
 }
 
@@ -519,5 +567,20 @@ impl TensorModel {
                 })
             })
             .collect()
+    }
+}
+
+/// One independent transaction per call. Only expose the journal after commit.
+/// Event occurrences and revisions have no implicit finite tensor fold.
+pub struct PublicationModel(TensorModel);
+impl PublicationModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        limits: super::transport::Limits,
+    ) -> Result<crate::pipeline::PipelineOutputs> {
+        self.0
+            .run_published(inputs, limits)
+            .map(|(outputs, _)| outputs)
     }
 }

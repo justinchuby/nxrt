@@ -106,7 +106,7 @@ def android(root, version):
                     wrappers.add("HubSelection")
                 if "genai" in features:
                     wrappers.update(
-                        {"Workflow", "Model", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer"}
+                        {"Workflow", "Model", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer", "PublicationModel"}
                     )
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
@@ -115,6 +115,7 @@ def android(root, version):
                             "ClassificationModel": "Model",
                             "ForegroundModel": "Model",
                             "Synthesizer": "Model",
+                            "PublicationModel": "Model",
                             "LocalFileSource": "ModelSource",
                             "StagingPolicy": "ModelSource",
                         }.get(wrapper, wrapper)

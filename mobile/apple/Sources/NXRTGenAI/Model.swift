@@ -89,6 +89,14 @@ public final class Model: Sendable {
     }
   }
 
+  public func preparePublications(entry: String? = nil) async throws -> PublicationModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform {
+      try check(nxrt_prepare_tensor_model($0, entry, "nxrt.publications", 1), "Preparing publications")
+    }
+    return PublicationModel(model: self)
+  }
+
   public func prepareSynthesis() async throws -> Synthesizer {
     Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
   }
@@ -181,4 +189,63 @@ public struct Synthesizer: Sendable {
   }
 
   public func close() async { await tensors.close() }
+}
+
+/// Original envelope inside a committed journal. Inapplicable counters are zero.
+public struct Publication: Sendable {
+  public enum Kind: Int32, Sendable { case materialized = 1, event, revision, commit }
+  public enum Operation: Int32, Sendable { case none, append, replace, retract, finalize }
+  public let kind: Kind
+  public let operation: Operation
+  public let provisional: Bool
+  public let output, stream: String
+  public let sequence, revision, lineage, base, transaction, baseline: UInt64
+  public let payload: Tensor?
+
+  fileprivate init(_ row: NxrtPublication) throws {
+    guard let family = Kind(rawValue: row.kind), let op = Operation(rawValue: row.operation) else {
+      throw NXRTError("Unrecognized publication. Check the native SDK version.")
+    }
+    kind = family
+    operation = op
+    provisional = row.provisional != 0
+    output = String(decoding: UnsafeBufferPointer(start: row.output, count: row.output_len), as: UTF8.self)
+    stream = String(decoding: UnsafeBufferPointer(start: row.stream, count: row.stream_len), as: UTF8.self)
+    sequence = row.sequence
+    revision = row.revision
+    lineage = row.lineage
+    base = row.base
+    transaction = row.transaction
+    baseline = row.baseline
+    let key = output
+    payload = try row.payload.map { try Tensor(copying: $0, name: key) }
+  }
+}
+
+/// One bounded journal per call, copied on the model worker after commit.
+public struct PublicationModel: Sendable {
+  fileprivate let model: Model
+
+  public func run(_ inputs: [String: Tensor], maxItems: Int, maxBytes: Int) async throws -> [Publication] {
+    guard maxItems > 0, maxBytes > 0 else { throw NXRTError("Use positive publication item and byte limits.") }
+    try Task.checkCancellation()
+    return try await model.worker.perform { handle in
+      var journal: OpaquePointer?
+      try withTensors(inputs) { feeds in
+        try check(nxrt_run_publications(handle, feeds, feeds.count, maxItems, maxBytes, &journal),
+                  "Running publication workflow")
+      }
+      defer { nxrt_release_journal(journal) }
+      var records: [Publication] = []
+      while true {
+        var row = NxrtPublication()
+        try check(nxrt_next_publication(journal, &row), "Reading publication")
+        guard row.kind != 0 else { return records }
+        defer { nxrt_release_value(row.payload) }
+        records.append(try Publication(row))
+      }
+    }
+  }
+
+  public func close() async { await model.close() }
 }
