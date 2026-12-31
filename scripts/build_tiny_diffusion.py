@@ -17,8 +17,12 @@ else:
     from tiny_graph_workflows import write_stages
 
 import numpy as np
-import onnx
 import onnx_ir as ir
+
+if __package__:
+    from .tiny_onnx import save_model, textproto_bytes
+else:
+    from tiny_onnx import save_model, textproto_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -31,11 +35,6 @@ def initializer(name: str, array: np.ndarray) -> ir.Value:
 
 def node(op_type: str, inputs: list[ir.Value], output: str, *, name: str = "") -> ir.Node:
     return ir.Node("", op_type, inputs, (), outputs=[ir.Value(name=output)], name=name)
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
-    onnx.checker.check_model(ir.to_proto(model))
 
 
 def build_denoiser(path: Path) -> None:
@@ -158,18 +157,13 @@ def build_vae(path: Path) -> None:
     save_model(ir.Model(graph, ir_version=8, producer_name="nxrt tiny-diffusion"), path)
 
 
-def _textproto_bytes(path) -> bytes:
-    """Load a .onnx.textproto fixture and return serialized binary ModelProto bytes."""
-    return ir.to_proto(ir.load(str(path), format="textproto")).SerializeToString()
-
-
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     denoiser = ort.InferenceSession(
-        _textproto_bytes(output_dir / "denoiser.onnx.textproto"), providers=["CPUExecutionProvider"]
+        textproto_bytes(output_dir / "denoiser.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
-    vae = ort.InferenceSession(_textproto_bytes(output_dir / "vae.onnx.textproto"), providers=["CPUExecutionProvider"])
+    vae = ort.InferenceSession(textproto_bytes(output_dir / "vae.onnx.textproto"), providers=["CPUExecutionProvider"])
 
     sample = np.zeros((1, 4), dtype=np.float32)
     cond = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)
