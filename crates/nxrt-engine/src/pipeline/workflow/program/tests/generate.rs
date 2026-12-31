@@ -170,7 +170,13 @@ fn exercise(mut model: ApplicationModel) -> Result<Vec<GeneratedTokens>> {
 fn generation_reopens_moved_archive_with_both_selection_policies() -> Result<()> {
     const REOPEN: &str = "NXRT_TEST_GENERATION_REOPEN";
     if let Some(path) = std::env::var_os(REOPEN) {
-        let reopened = ApplicationModel::open(std::path::Path::new(&path), Default::default())?;
+        let inspected = crate::application::InspectedModel::inspect(
+            std::path::Path::new(&path),
+            Default::default(),
+        )?;
+        let selection = inspected.resolve(None, None)?;
+        assert_eq!(selection.descriptor().entry.as_deref(), Some("step"));
+        let reopened = selection.prepare_application()?;
         println!("generated={:?}", exercise(reopened)?);
         return Ok(());
     }

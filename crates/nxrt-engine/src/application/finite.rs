@@ -62,13 +62,32 @@ fn aliases(bindings: Option<&Names<String>>) -> Names<String> {
 
 pub(super) fn describe(target: &TensorEntry, rt: &ProgramRuntime) -> Result<ApplicationIo> {
     let package = rt.package();
-    let (entry, view) = match target {
+    match target {
         TensorEntry::Program(key) => {
             package.program(key)?;
-            (key, None)
         }
         TensorEntry::Projection(key) => {
-            let (view, _) = package.projection(key)?;
+            package.projection(key)?;
+        }
+    }
+    declared_io(target, package.declaration().document())
+}
+
+pub(super) fn declared_io(
+    target: &TensorEntry,
+    doc: &nxrt_metadata::program::Document,
+) -> Result<ApplicationIo> {
+    let (entry, view) = match target {
+        TensorEntry::Program(key) => (key, None),
+        TensorEntry::Projection(key) => {
+            let view = doc
+                .interfaces
+                .get(key)
+                .context("select a declared projection")?;
+            ensure!(
+                view.contract.is_none(),
+                "interfaces.{key} requires an application driver"
+            );
             (
                 view.program
                     .as_ref()
@@ -77,7 +96,10 @@ pub(super) fn describe(target: &TensorEntry, rt: &ProgramRuntime) -> Result<Appl
             )
         }
     };
-    let program = &package.declaration().document().programs[entry];
+    let program = doc
+        .programs
+        .get(entry)
+        .with_context(|| format!("unknown program {entry:?}"))?;
     let inputs = aliases(view.and_then(|v| v.inputs.as_ref()));
     let outputs = aliases(view.and_then(|v| v.outputs.as_ref()));
     let mut io = ApplicationIo {

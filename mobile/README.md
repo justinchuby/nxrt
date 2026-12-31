@@ -58,6 +58,14 @@ Use `prepareTensors(entry:)` in Swift or `prepareTensors(entry)` in Kotlin
 to select a named program. Omit the key for a compatible default or sole
 compatible choice. The default contract is `nxrt.tensor` version 1
 with materialized results. Prepare once per inspection. Each run starts fresh.
+For v3, the program key and direct projection key have separate namespaces.
+For example, select the renamed ports in the [classification example](../specs/inference/examples/classify.yaml)
+with `prepareTensors(entry: "classify", contract: "nxrt.projection")` in Swift or
+`prepareTensors("classify", "nxrt.projection")` in Kotlin. Supply `sample` and
+request `confidence`. Inspection describes these ports before graph loading.
+Preparation checks the required components and host steps. A driver contract
+cannot be selected as a direct projection.
+
 Keep files immutable until close. Reinspect after changing the installation
 or after failed preparation. Keep Kotlin calls on the owning worker thread.
 

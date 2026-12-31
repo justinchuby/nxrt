@@ -326,7 +326,7 @@ pub unsafe extern "C" fn nxrt_workflow_model_descriptors(
 }
 
 /// Prepare a tensor input contract once. A null entry selects the compatible default.
-/// Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
+/// Select nxrt.tensor, nxrt.projection, nxrt.publications or a finite task contract advertised during inspection.
 /// On failure release the model and inspect again.
 /// # Safety
 /// Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
