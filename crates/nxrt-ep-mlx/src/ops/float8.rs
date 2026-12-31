@@ -155,6 +155,11 @@ impl Format {
 
     /// Branch-free Metal decoder `float mlx_fp8(uint bits)` matching [`Format::decode`].
     pub(crate) fn metal(self) -> String {
+        self.metal_scalar("mlx_fp8") + &self.metal_x4()
+    }
+
+    /// Separate symbols let one product decode two distinct FP8 encodings.
+    pub(super) fn metal_scalar(self, name: &str) -> String {
         let (mantissa_bits, bias) = self.layout();
         let special = match self {
             Self::E4M3Fn => "(b & 0x7fu) == 0x7fu ? NAN : v",
@@ -163,6 +168,7 @@ impl Format {
         };
         format!(
             include_str!("../metal/float8/decode.metal"),
+            name = name,
             mantissa_bits = mantissa_bits,
             special = special,
             exponent_mask = (1u32 << (7 - mantissa_bits)) - 1,
@@ -170,7 +176,7 @@ impl Format {
             subnormal = (128 - bias - mantissa_bits) << 23,
             rebias = 127 - bias,
             shift = 23 - mantissa_bits,
-        ) + &self.metal_x4()
+        )
     }
 
     /// `mlx_fp8x4`: decodes four little-endian payload bytes. E4M3 and E5M2 map exactly onto

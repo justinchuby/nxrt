@@ -197,7 +197,7 @@ fn run_qmoe_snapshot(mapped: bool) {
     const H: usize = 16;
     const E: usize = 4;
     let mut graph = Graph::new();
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([2, H]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([2, E]));
     graph.add_input(x);
@@ -249,7 +249,7 @@ fn run_qmoe_snapshot(mapped: bool) {
     let y = graph.create_named_value("y", DataType::Float32, static_shape([2, H]));
     let mut node = Node::new(
         NodeId(0),
-        "QMoE",
+        "SelectedQuantizedExperts",
         vec![
             Some(x),
             Some(router),
@@ -261,7 +261,7 @@ fn run_qmoe_snapshot(mapped: bool) {
         ],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (key, value) in [
         ("k", 2),
         ("expert_weight_bits", 4),

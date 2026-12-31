@@ -54,8 +54,23 @@ pub(super) fn dense_filter_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
         return None;
     };
     let node = graph.node(consumer);
-    if node.op_type != "Conv"
-        || !is_graph_conv_or_transpose(graph, node)
+    // A contracted resize keeps the same physical OIHW input. Rebuild
+    // its flat word port from the decoded schema, never from a name alone.
+    let dense = if node.is_default_domain() {
+        node.op_type == "Conv" && is_graph_conv_or_transpose(graph, node)
+    } else if let Some(fixed::Kernel::Spatial(op)) = fixed::select(graph, node) {
+        matches!(
+            *op,
+            fixed::spatial::Spatial::Conv {
+                doubled: true,
+                ohwi: false,
+                ..
+            }
+        )
+    } else {
+        false
+    };
+    if !dense
         || graph.outputs().contains(&id)
         || node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
     {
@@ -137,7 +152,7 @@ pub(in crate::drift) fn tensor(graph: &Graph, id: ValueId) -> Result<Tensor> {
             Tensor::new(shape, Scalar::F32)
         }
         DataType::Bool => {
-            let shape = crate::bhwc(&shape)
+            let shape = wire_shape(&shape)
                 .ok_or_else(|| invalid(format!("BOOL value {id:?} exceeds BHWC limits")))?;
             Tensor::new(shape, Scalar::I32)
         }
@@ -334,14 +349,21 @@ pub(super) fn packed_scatter_casts(
             let (index_source, _, _) =
                 scatter_index_expand(graph, expand, graph.effective_opset(expand)?)?;
             let index_shape = logical_shape(graph, index_source).ok()?;
-            let index_ok = index_shape.len() == update_shape.len()
-                && index_shape
-                    .iter()
-                    .enumerate()
-                    .all(|(i, &n)| if i == axis { n == upd_rows } else { n == 1 });
+            let index_ok = shared_scatter_rows(&index_shape, &update_shape, axis);
             index_ok.then_some((updates, *source))
         })
         .collect()
+}
+
+// A compact position varies only along the update axis. Element count
+// alone cannot distinguish a row vector from per-head or per-batch indices.
+pub(super) fn shared_scatter_rows(indices: &[usize], updates: &[usize], axis: usize) -> bool {
+    axis < updates.len()
+        && indices.len() == updates.len()
+        && indices
+            .iter()
+            .enumerate()
+            .all(|(i, &n)| n == if i == axis { updates[axis] } else { 1 })
 }
 
 // Scatter can address an immutable broadcast index view directly. Skip
@@ -639,6 +661,29 @@ pub(super) fn graph_reduction(graph: &Graph, node: &Node) -> Option<crate::reduc
     .then_some(spec)
 }
 
+// Only fold immutable, batch-uniform lengths. A scalar Expand is the
+// usual spelling when a sliced query attends a complete prefix.
+pub(super) fn uniform_attention_length(graph: &Graph, node: &Node) -> Option<i64> {
+    let id = node.inputs().get(6).copied().flatten()?;
+    if graph.value(id).dtype() != DataType::Int64 {
+        return None;
+    }
+    if let Ok(lengths) = constant_i64(graph, node, 6) {
+        let first = *lengths.first()?;
+        return (logical_shape(graph, id).ok()? == [lengths.len()]
+            && lengths.iter().all(|&n| n == first))
+        .then_some(first);
+    }
+    let expand = graph.node(graph.value(id).producer()?);
+    if !expand.is_default_domain() || expand.op_type != "Expand" {
+        return None;
+    }
+    let [length] = *constant_i64_tensor(graph, expand, 0, 0).ok()?.as_slice() else {
+        return None;
+    };
+    Some(length)
+}
+
 pub(in crate::drift) fn constant_i64(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<i64>> {
     constant_i64_tensor(graph, node, slot, 1)
 }
@@ -854,6 +899,227 @@ pub(super) fn static_slice_plan(
     Ok(plan)
 }
 
+fn gather_bounds(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+    shape: &[usize],
+    expected: &[usize],
+    source: [i32; 4],
+) -> Result<([i32; 4], [i32; 4])> {
+    let dtype = graph
+        .value(
+            node.inputs()
+                .first()
+                .copied()
+                .flatten()
+                .ok_or_else(|| unsupported(node, "Gather needs a data input"))?,
+        )
+        .dtype();
+    let coordinates = if node.op_type == "Gather" {
+        let axis = crate::gather::GatherShape::axis(node, opset, shape.len())
+            .ok_or_else(|| unsupported(node, "unsupported Gather signature or axis"))?;
+        vec![(
+            axis,
+            *constant_i64_tensor(graph, node, 1, 0)?
+                .first()
+                .ok_or_else(|| unsupported(node, "Gather requires a scalar index"))?,
+        )]
+    } else {
+        if crate::gather::GatherNd::batch_dims(node, opset) != Some(0) {
+            return Err(unsupported(
+                node,
+                "whole-graph GatherND requires an unbatched constant tuple",
+            ));
+        }
+        let tuple = constant_i64(graph, node, 1)?;
+        if !(1..=shape.len()).contains(&tuple.len()) {
+            return Err(unsupported(
+                node,
+                "GatherND tuple length exceeds data rank or is empty",
+            ));
+        }
+        tuple.into_iter().enumerate().collect()
+    };
+    let kept = retained_axes(shape);
+    if kept.len() > 4 {
+        return Err(unsupported(node, "Gather exceeds four non-unit axes"));
+    }
+    let mut start = [0; 4];
+    let mut end = source;
+    for &(axis, index) in &coordinates {
+        let extent = i64::try_from(shape[axis])
+            .map_err(|_| unsupported(node, "gather extent exceeds signed index range"))?;
+        let index = if index < 0 { index + extent } else { index };
+        if !(0..extent).contains(&index) {
+            return Err(unsupported(
+                node,
+                "gather index is outside the selected axis",
+            ));
+        }
+        if let Some(slot) = kept.iter().position(|&candidate| candidate == axis) {
+            let wire_axis = 4 - kept.len() + slot;
+            let words = if dtype == DataType::Int64 && wire_axis == 3 {
+                2
+            } else {
+                1
+            };
+            start[wire_axis] = i32::try_from(index * words)
+                .map_err(|_| unsupported(node, "gather offset exceeds GPU index range"))?;
+            end[wire_axis] = start[wire_axis] + words as i32;
+        }
+    }
+    let mut gathered = shape.to_vec();
+    for (axis, _) in coordinates.into_iter().rev() {
+        gathered.remove(axis);
+    }
+    if gathered != expected {
+        return Err(unsupported(
+            node,
+            "gather output shape differs from the declaration",
+        ));
+    }
+    Ok((start, end))
+}
+
+fn check_tile(graph: &Graph, node: &Node, shape: &[usize], expected: &[usize]) -> Result<()> {
+    let repeats = constant_i64(graph, node, 1)?;
+    if repeats.len() != shape.len()
+        || expected.len() != shape.len()
+        || shape
+            .iter()
+            .zip(&repeats)
+            .zip(expected)
+            .any(|((&extent, &repeat), &out)| {
+                usize::try_from(repeat)
+                    .ok()
+                    .and_then(|n| extent.checked_mul(n))
+                    != Some(out)
+            })
+    {
+        return Err(unsupported(
+            node,
+            format!("Tile repeats {repeats:?} do not map {shape:?} to {expected:?}"),
+        ));
+    }
+    Ok(())
+}
+fn check_expand(
+    graph: &Graph,
+    node: &Node,
+    shape: &[usize],
+    expected: &[usize],
+) -> Result<Vec<usize>> {
+    let target = constant_i64(graph, node, 1)?
+        .into_iter()
+        .map(usize::try_from)
+        .collect::<std::result::Result<Vec<_>, _>>()
+        .map_err(|error| unsupported(node, format!("invalid Expand extent: {error}")))?;
+    let inferred =
+        nxrt_ir::broadcast_shapes(shape, &target).map_err(|error| unsupported(node, error))?;
+    if inferred != expected {
+        return Err(unsupported(
+            node,
+            "Expand result disagrees with the declared shape",
+        ));
+    }
+    Ok(inferred)
+}
+
+/// Static FP32 views whose parameters are compiler facts. These nodes
+/// need no layout discovery or runtime index binding. Match the emitter's
+/// concrete geometry before committing to direct replay.
+pub(super) fn replay_view(graph: &Graph, node: &Node, opset: u64, output: ValueId) -> Option<()> {
+    let x = node.inputs().first().copied().flatten()?;
+    let fp = |id| {
+        (graph.try_value(id)?.dtype() == DataType::Float32)
+            .then(|| logical_shape(graph, id).ok())?
+    };
+    let shape = fp(x)?;
+    let expected = fp(output)?;
+    let source = tensor(graph, x).ok()?.shape();
+    tensor(graph, output).ok()?;
+    if node.op_type == "Concat" {
+        let inputs = node
+            .inputs()
+            .iter()
+            .map(|id| fp((*id)?))
+            .collect::<Option<Vec<_>>>()?;
+        let (_, dims) = crate::concat::output_shape(node.attr("axis")?.as_int()?, &inputs)?;
+        return (node.attributes.len() == 1 && dims == expected).then_some(());
+    }
+    if node.op_type == "Transpose" {
+        let plan = crate::transpose::FlatTranspose::parse(node, opset, &[shape])?;
+        return (plan.output_shape() == expected).then_some(());
+    }
+    if !is_static_view(node) {
+        return None;
+    }
+    for (slot, id) in node.inputs().iter().enumerate().skip(1) {
+        let Some(id) = *id else { continue };
+        // Scalar Gather takes the runtime index path unless backed by an
+        // initializer. Pad fill has its own immutable FP32 scalar contract.
+        if !graph.is_constant_initializer(id)
+            && (node.op_type == "Gather"
+                || !graph
+                    .value(id)
+                    .producer()
+                    .is_some_and(|p| plan::constant_parameter(graph, graph.node(p))))
+        {
+            return None;
+        }
+        if node.op_type == "Pad" && slot == 2 {
+            if !fp(id)?.is_empty() {
+                return None;
+            }
+            continue;
+        }
+        let dims = logical_shape(graph, id).ok()?;
+        if graph.value(id).dtype() != DataType::Int64 {
+            return None;
+        }
+        if node.op_type == "Gather" {
+            if !dims.is_empty() {
+                return None;
+            }
+        } else if dims != [constant_i64(graph, node, slot).ok()?.len()] {
+            return None;
+        }
+    }
+    if let Some(layout) = crate::word_layout::WordLayout::for_node(node, opset) {
+        let params = if layout.has_parameters() {
+            constant_i64(graph, node, 1).ok()?
+        } else {
+            Vec::new()
+        };
+        return (layout.output_shape(&shape, &params)? == expected).then_some(());
+    }
+    match node.op_type.as_str() {
+        "Gather" | "GatherND" if matches!(node.inputs(), [Some(_), Some(_)]) => {
+            gather_bounds(graph, node, opset, &shape, &expected, source).ok()?;
+        }
+        "Slice" if retained_axes(&shape).len() <= 4 => {
+            static_slice_plan(graph, node, opset, &shape, &expected).ok()?;
+        }
+        "Pad" if constant_pad_schema(graph, node, output, opset) => {
+            constant_pad(graph, node, &shape, output).ok()?;
+        }
+        "Pad"
+            if matches!(
+                indexed_pad_plan(graph, node, output, opset),
+                Some(IndexedPad::Concrete(..))
+            ) => {}
+        "Tile" if crate::repeat::is_tile(node, opset) => {
+            check_tile(graph, node, &shape, &expected).ok()?
+        }
+        "Expand" if crate::repeat::is_expand(node, opset) => {
+            check_expand(graph, node, &shape, &expected).ok()?;
+        }
+        _ => return None,
+    }
+    Some(())
+}
+
 pub(super) fn emit_view(
     graph: &Graph,
     builder: &mut Builder,
@@ -887,64 +1153,7 @@ pub(super) fn emit_view(
         return emit_pad(graph, builder, node, Some(input), &shape, output, opset);
     }
     if matches!(node.op_type.as_str(), "Gather" | "GatherND") {
-        let coordinates = if node.op_type == "Gather" {
-            let axis = crate::gather::GatherShape::axis(node, opset, shape.len())
-                .ok_or_else(|| unsupported(node, "unsupported Gather signature or axis"))?;
-            vec![(axis, constant_i64_tensor(graph, node, 1, 0)?[0])]
-        } else {
-            if crate::gather::GatherNd::batch_dims(node, opset) != Some(0) {
-                return Err(unsupported(
-                    node,
-                    "whole-graph GatherND requires an unbatched constant tuple",
-                ));
-            }
-            let tuple = constant_i64(graph, node, 1)?;
-            if !(1..=shape.len()).contains(&tuple.len()) {
-                return Err(unsupported(
-                    node,
-                    "GatherND tuple length exceeds data rank or is empty",
-                ));
-            }
-            tuple.into_iter().enumerate().collect()
-        };
-        let kept = retained_axes(&shape);
-        if kept.len() > 4 {
-            return Err(unsupported(node, "Gather exceeds four non-unit axes"));
-        }
-        let mut start = [0; 4];
-        let mut end = input.shape();
-        for &(axis, index) in &coordinates {
-            let extent = i64::try_from(shape[axis])
-                .map_err(|_| unsupported(node, "gather extent exceeds signed index range"))?;
-            let index = if index < 0 { index + extent } else { index };
-            if !(0..extent).contains(&index) {
-                return Err(unsupported(
-                    node,
-                    "gather index is outside the selected axis",
-                ));
-            }
-            if let Some(slot) = kept.iter().position(|&candidate| candidate == axis) {
-                let wire_axis = 4 - kept.len() + slot;
-                let words = if dtype == DataType::Int64 && wire_axis == 3 {
-                    2
-                } else {
-                    1
-                };
-                start[wire_axis] = i32::try_from(index * words)
-                    .map_err(|_| unsupported(node, "gather offset exceeds GPU index range"))?;
-                end[wire_axis] = start[wire_axis] + words as i32;
-            }
-        }
-        let mut gathered = shape.clone();
-        for (axis, _) in coordinates.into_iter().rev() {
-            gathered.remove(axis);
-        }
-        if gathered != expected {
-            return Err(unsupported(
-                node,
-                "gather output shape differs from the declaration",
-            ));
-        }
+        let (start, end) = gather_bounds(graph, node, opset, &shape, &expected, input.shape())?;
         let selected = if start == [0; 4] && end == input.shape() {
             input.clone()
         } else {
@@ -953,25 +1162,7 @@ pub(super) fn emit_view(
         return builder.reshape(&selected, tensor(graph, output)?.shape());
     }
     if crate::repeat::is_tile(node, opset) {
-        let repeats = constant_i64(graph, node, 1)?;
-        if repeats.len() != shape.len()
-            || expected.len() != shape.len()
-            || shape
-                .iter()
-                .zip(&repeats)
-                .zip(&expected)
-                .any(|((&extent, &repeat), &out)| {
-                    usize::try_from(repeat)
-                        .ok()
-                        .and_then(|n| extent.checked_mul(n))
-                        != Some(out)
-                })
-        {
-            return Err(unsupported(
-                node,
-                format!("Tile repeats {repeats:?} do not map {shape:?} to {expected:?}"),
-            ));
-        }
+        check_tile(graph, node, &shape, &expected)?;
         let target = tensor(graph, output)?.shape();
         if dtype == DataType::Float32
             && (retained_axes(&shape).len() > 4 || retained_axes(&expected).len() > 4)
@@ -992,19 +1183,7 @@ pub(super) fn emit_view(
         };
     }
     if crate::repeat::is_expand(node, opset) {
-        let target = constant_i64(graph, node, 1)?
-            .into_iter()
-            .map(usize::try_from)
-            .collect::<std::result::Result<Vec<_>, _>>()
-            .map_err(|error| unsupported(node, format!("invalid Expand extent: {error}")))?;
-        let inferred =
-            nxrt_ir::broadcast_shapes(&shape, &target).map_err(|error| unsupported(node, error))?;
-        if inferred != expected {
-            return Err(unsupported(
-                node,
-                "Expand result disagrees with the declared shape",
-            ));
-        }
+        let inferred = check_expand(graph, node, &shape, &expected)?;
         let descriptor = tensor(graph, output)?;
         if matches!(dtype, DataType::Float16 | DataType::BFloat16) {
             // A broadcast is a strided read with zero stride on repeated axes.
@@ -1226,32 +1405,18 @@ pub(super) fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, o
         })
 }
 
-pub(super) fn emit_pad(
+struct ConstantPad {
+    result: Vec<usize>,
+    per_axis: Vec<(i32, i32)>,
+    fill: u32,
+}
+
+fn constant_pad(
     graph: &Graph,
-    builder: &mut Builder,
     node: &Node,
-    input: Option<&Value>,
     shape: &[usize],
     output: ValueId,
-    opset: u64,
-) -> Result<Value> {
-    if !constant_pad_schema(graph, node, output, opset) {
-        let Some(IndexedPad::Concrete(mode, plan)) = indexed_pad_plan(graph, node, output, opset)
-        else {
-            return Err(unsupported(
-                node,
-                "Pad requires a concrete supported FP32 padding plan",
-            ));
-        };
-        let src = input.ok_or_else(|| unsupported(node, "indexed Pad requires nonempty input"))?;
-        let code = crate::region::layout_shader::logical_pad(shape, &plan, mode, 0);
-        let target = tensor(graph, output)?;
-        // SAFETY: validated per-axis bounds and dense element counts keep
-        // the input offsets and output coordinates in signed i32 range.
-        let values =
-            unsafe { builder.shader(&code, &[(c"src", src)], &[(c"output", target)], None, None) }?;
-        return Ok(values[0].clone());
-    }
+) -> Result<ConstantPad> {
     let pads = constant_i64(graph, node, 1)?;
     let axes = if node.inputs().get(3).is_some_and(Option::is_some) {
         let axes = constant_i64(graph, node, 3)?;
@@ -1278,7 +1443,10 @@ pub(super) fn emit_pad(
         let lo = extent(pads[slot])?;
         let hi = extent(pads[axes.len() + slot])?;
         per_axis[axis] = (lo, hi);
-        result[axis] += lo as usize + hi as usize;
+        result[axis] = result[axis]
+            .checked_add(lo as usize)
+            .and_then(|n| n.checked_add(hi as usize))
+            .ok_or_else(|| unsupported(node, "Pad extent overflows usize"))?;
     }
     if result != logical_shape(graph, output)? {
         return Err(unsupported(
@@ -1309,6 +1477,44 @@ pub(super) fn emit_pad(
     } else {
         0
     };
+    Ok(ConstantPad {
+        result,
+        per_axis,
+        fill,
+    })
+}
+
+pub(super) fn emit_pad(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    input: Option<&Value>,
+    shape: &[usize],
+    output: ValueId,
+    opset: u64,
+) -> Result<Value> {
+    if !constant_pad_schema(graph, node, output, opset) {
+        let Some(IndexedPad::Concrete(mode, plan)) = indexed_pad_plan(graph, node, output, opset)
+        else {
+            return Err(unsupported(
+                node,
+                "Pad requires a concrete supported FP32 padding plan",
+            ));
+        };
+        let src = input.ok_or_else(|| unsupported(node, "indexed Pad requires nonempty input"))?;
+        let code = crate::region::layout_shader::logical_pad(shape, &plan, mode, 0);
+        let target = tensor(graph, output)?;
+        // SAFETY: validated per-axis bounds and dense element counts keep
+        // the input offsets and output coordinates in signed i32 range.
+        let values =
+            unsafe { builder.shader(&code, &[(c"src", src)], &[(c"output", target)], None, None) }?;
+        return Ok(values[0].clone());
+    }
+    let ConstantPad {
+        result,
+        per_axis,
+        fill,
+    } = constant_pad(graph, node, shape, output)?;
     match input {
         Some(input) if result == shape => Ok(input.clone()),
         Some(input) => {
@@ -1460,13 +1666,14 @@ pub(super) fn emit_selection(
         ));
     }
     let tensor = tensor(graph, output)?;
-    let wire_shapes = shapes
-        .iter()
-        .map(|s| {
-            crate::bhwc(s).ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
-        })
-        .collect::<Result<Vec<_>>>()?;
     let (source, operands) = if integer {
+        let wire_shapes = shapes
+            .iter()
+            .map(|s| {
+                crate::bhwc(s)
+                    .ok_or_else(|| unsupported(node, "selection operand exceeds BHWC limits"))
+            })
+            .collect::<Result<Vec<_>>>()?;
         (
             crate::select_shader::int64_predicate_source(op, &wire_shapes)?,
             inputs.to_vec(),
@@ -1474,7 +1681,13 @@ pub(super) fn emit_selection(
     } else {
         let operands = inputs
             .iter()
-            .map(|input| expand_wire(builder, input, tensor.shape()))
+            .zip(&shapes)
+            .map(|(input, logical)| {
+                let aligned = aligned_wire(logical, &shape)
+                    .ok_or_else(|| unsupported(node, "selection exceeds four broadcast axes"))?;
+                let input = builder.reshape(input, aligned)?;
+                expand_wire(builder, &input, tensor.shape())
+            })
             .collect::<Result<Vec<_>>>()?;
         let source = if word_predicate {
             crate::select_shader::word_predicate_source(op, inputs.len())?

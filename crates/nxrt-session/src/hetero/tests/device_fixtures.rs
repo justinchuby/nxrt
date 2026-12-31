@@ -28,11 +28,10 @@ pub(super) fn deferred_region_provider_on(
     };
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(7), 64 << 20, 0, 0);
-    let memory =
-        GovernedDeviceMemory::new(7, Arc::new(LedgerGovernor::new(ledger.clone()))).unwrap();
+    let memory = GovernedDeviceMemory::new(7, Arc::new(MemoryLedger::new(ledger.clone()))).unwrap();
     // SAFETY: this test owns the fixture. Its callback synchronously
     // writes four counts and cannot outlive the library.
     let fixture = unsafe { libloading::Library::new(&path) }.unwrap();

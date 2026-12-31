@@ -391,7 +391,7 @@ impl SharedBoundaryPlan {
 mod tests {
     use super::*;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
     use std::{
         ffi::c_void,
         ptr::NonNull,
@@ -438,12 +438,12 @@ mod tests {
     }
 
     fn governed_host() -> (
-        ProcessMemoryManager,
+        AllocationRegistry,
         Arc<dyn ExecutionProvider>,
         ResourceFunding,
     ) {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1 << 20,
@@ -570,12 +570,12 @@ mod tests {
     #[test]
     fn managed_boundaries_keep_distinct_owners_and_unwind_partial_warmup() {
         use nxrt_memory_api::Tier;
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let ungoverned = CpuExecutionProvider::new().unwrap();
         assert!(ungoverned.host_input_granularity().is_none());
         let page = usize::try_from(unsafe { libc::sysconf(libc::_SC_PAGESIZE) }).unwrap();
         // Enough for two warmed sessions. A third allocation must fail.
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             (2 * page) as u64,

@@ -147,7 +147,7 @@ fn bounds_are_inclusive_and_reject_nonfinite_conversions() {
 #[test]
 fn leased_pool_preserves_key_bound_and_refuses_unchecked_growth() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let layers = vec![LayerTensorConfig::new(2, 2)];
     let policy = KvQuantPolicy {
         key: KvComponentPolicy {
@@ -171,7 +171,7 @@ fn leased_pool_preserves_key_bound_and_refuses_unchecked_growth() {
             plan,
             layers.clone(),
             1,
-            &LedgerGovernor::new(LeaseLedger::new(0, budget, 0)),
+            &MemoryLedger::new(LeaseLedger::new(0, budget, 0)),
             Tier::Host,
             HolderId::new(1),
         )

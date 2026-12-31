@@ -8,19 +8,37 @@ use std::path::Path;
 #[test]
 #[ignore = "prepare pinned fixtures with python3 .github/scripts/prepare_tokenizer_test_fixtures.py"]
 fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Result<()> {
-    for file in [
-        "llama-3-tokenizer.json",
-        "roberta.json",
-        "albert-base-v1-tokenizer.json",
-        "bert-wiki.json",
-        "tokenizer-wiki.json",
+    use sha2::{Digest, Sha256};
+
+    // Freeze Hugging Face tokenizers 0.23.2 results independently of the live 1.x
+    // comparison. Hash length-prefixed IDs (without/with specials), then UTF-8
+    // decodes of the first IDs (keep/skip specials). All integers are u32 LE.
+    for (file, expected) in [
+        (
+            "llama-3-tokenizer.json",
+            "d33379d40ef0b8a67020f461cb3d75b2528782c077c6cfdcde4ef83e8ee3eaf7",
+        ),
+        (
+            "roberta.json",
+            "71855975829dc47c496a6a519f1a40162055a714f4714c96c0460e25859fbcc8",
+        ),
+        (
+            "albert-base-v1-tokenizer.json",
+            "f0566d5ecff7b3799522c58d1249b70df2049e9c407e0c40669a590682f79777",
+        ),
+        (
+            "bert-wiki.json",
+            "05a50b0a4f6b83a8acfe76b41f6e8a5e873ae66dea33b97ad3da901605a75ec0",
+        ),
+        (
+            "tokenizer-wiki.json",
+            "be45890e5a8a264f91c83822ae8d6620413efaaccd22329fe4542d5b6ea3bb22",
+        ),
     ] {
         let path = Path::new(env!("CARGO_MANIFEST_DIR"))
             .join("../../.cache/tokenizer-test-fixtures")
             .join(file);
         let runtime = nxrt_model_io::Tokenizer::from_file(&path)?;
-        let reference =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert!(runtime.inner().uses_upstream_encoder(), "{file}");
         let serialized = serde_json::to_vec(runtime.inner())?;
         let restored = nxrt_model_io::Tokenizer::from_json_bytes(&serialized, file)?;
@@ -36,6 +54,7 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
         assert!(current.inner().uses_upstream_encoder(), "{file} canonical");
         let inventory = TokenIdInventory::from_ids(upstream.get_vocab(true).map(|(_, id)| id));
         assert_eq!(&inventory, runtime.token_id_inventory(), "{file}");
+        let mut digest = Sha256::new();
         for text in [
             "",
             "hello world",
@@ -72,36 +91,19 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
                     parse_special: true,
                 },
             )?;
-            assert_eq!(
-                reference
-                    .encode(text, true)
-                    .map_err(anyhow::Error::from_boxed)?
-                    .get_ids(),
-                added,
-                "{file} {text:?} with special tokens"
-            );
-            assert_eq!(
-                reference
-                    .encode(text, false)
-                    .map_err(anyhow::Error::from_boxed)?
-                    .get_ids(),
-                ids,
-                "{file} {text:?}"
-            );
-            assert_eq!(
-                reference
-                    .decode(&ids, false)
-                    .map_err(anyhow::Error::from_boxed)?,
+            for tokens in [&ids, &added] {
+                digest.update(u32::try_from(tokens.len())?.to_le_bytes());
+                for id in tokens {
+                    digest.update(id.to_le_bytes());
+                }
+            }
+            for decoded in [
                 runtime.decode_with_special_tokens(&ids)?,
-                "{file} {text:?}"
-            );
-            assert_eq!(
-                reference
-                    .decode(&ids, true)
-                    .map_err(anyhow::Error::from_boxed)?,
                 runtime.decode(&ids)?,
-                "{file} {text:?}"
-            );
+            ] {
+                digest.update(u32::try_from(decoded.len())?.to_le_bytes());
+                digest.update(decoded.as_bytes());
+            }
             assert_eq!(
                 encode_prompt(&upstream, text)?.ids(),
                 ids,
@@ -122,6 +124,7 @@ fn upstream_matches_runtime_on_pinned_hugging_face_tokenizers() -> anyhow::Resul
                 "{file} {text:?}"
             );
         }
+        assert_eq!(hex::encode(digest.finalize()), expected, "{file}");
     }
     Ok(())
 }

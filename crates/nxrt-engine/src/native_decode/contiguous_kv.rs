@@ -17,7 +17,7 @@ use nxrt_ep_api::{
 };
 use nxrt_ir::{DataType, state::KvHistory};
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{HolderId, MemoryAuthority, MemoryLease};
 use nxrt_session::{
     SessionError, Tensor,
     state::{
@@ -53,7 +53,7 @@ pub struct ContiguousKvStore(Arc<Pool>);
 
 struct Pool {
     capacity: NonZeroUsize,
-    governor: Arc<dyn MemoryGovernor + Send + Sync>,
+    governor: Arc<dyn MemoryAuthority + Send + Sync>,
     holder: HolderId,
     reads: AtomicU64,
     copies: AtomicU64,
@@ -62,7 +62,7 @@ struct Pool {
 impl ContiguousKvStore {
     pub fn new(
         capacity: NonZeroUsize,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         holder: HolderId,
     ) -> Self {
         Self(Arc::new(Pool {
@@ -654,11 +654,11 @@ impl StoredKv for Version {
 mod tests {
     use super::*;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
     #[test]
     fn unwinding_writer_never_exposes_dirty_tail_or_strands_the_bank() {
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             24,

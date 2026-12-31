@@ -2,6 +2,8 @@
 //! across callers. Engines stay on their owner threads.
 #![forbid(unsafe_code)]
 pub mod audio_input;
+pub mod host;
+pub use nxrt_engine::ResourceManager;
 pub mod completion_control;
 pub mod driver;
 mod health;

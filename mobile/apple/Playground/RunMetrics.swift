@@ -2,11 +2,29 @@ import NXRT
 import Foundation
 import Darwin
 
-/// Process-wide RSS at an explicit checkpoint, outside native timing.
+/// Process-wide footprint and RSS at an explicit checkpoint, outside native timing.
 /// The high-water mark includes work before this comparison.
 struct ProcessMemory: Encodable {
   let residentBytes: UInt64?
   let lifetimePeakResidentBytes: UInt64?
+  var physicalFootprintBytes: UInt64? = nil
+
+  // Resident pages can include reusable allocator regions and clean files.
+  // Read the kernel charge separately and accept older task_info revisions.
+  private static func footprint() -> UInt64? {
+    var info = task_vm_info_data_t()
+    let capacity = MemoryLayout<task_vm_info_data_t>.size / MemoryLayout<integer_t>.size
+    var count = mach_msg_type_number_t(capacity)
+    let status = withUnsafeMutablePointer(to: &info) { pointer in
+      pointer.withMemoryRebound(to: integer_t.self, capacity: capacity) {
+        task_info(mach_task_self_, task_flavor_t(TASK_VM_INFO), $0, &count)
+      }
+    }
+    guard status == KERN_SUCCESS, let offset = MemoryLayout<task_vm_info_data_t>.offset(of: \.phys_footprint),
+          Int(count) * MemoryLayout<integer_t>.size >= offset + MemoryLayout.size(ofValue: info.phys_footprint),
+          info.phys_footprint > 0 else { return nil }
+    return info.phys_footprint
+  }
 
   static func read() -> Self {
     var info = mach_task_basic_info_data_t()
@@ -18,10 +36,11 @@ struct ProcessMemory: Encodable {
       }
     }
     guard status == KERN_SUCCESS, count == capacity else {
-      return Self(residentBytes: nil, lifetimePeakResidentBytes: nil)
+      return Self(residentBytes: nil, lifetimePeakResidentBytes: nil, physicalFootprintBytes: footprint())
     }
     return Self(residentBytes: info.resident_size > 0 ? info.resident_size : nil,
-                lifetimePeakResidentBytes: info.resident_size_max > 0 ? info.resident_size_max : nil)
+                lifetimePeakResidentBytes: info.resident_size_max > 0 ? info.resident_size_max : nil,
+                physicalFootprintBytes: footprint())
   }
 }
 
@@ -42,13 +61,17 @@ struct RunMemory: Encodable {
   }
 
   var loadSummary: String {
-    "Process RSS · before \(size(beforeLoad.residentBytes)) · loaded \(size(afterLoad.residentBytes))"
+    """
+    Physical footprint · before \(size(beforeLoad.physicalFootprintBytes)) · loaded \(size(afterLoad.physicalFootprintBytes))
+    Process RSS · before \(size(beforeLoad.residentBytes)) · loaded \(size(afterLoad.residentBytes))
+    """
   }
 
   var summary: String {
     let largest = afterRuns.compactMap(\.residentBytes).max()
     return """
     \(loadSummary)
+    Largest post-run footprint · \(size(afterRuns.compactMap(\.physicalFootprintBytes).max()))
     Largest post-run RSS · \(size(largest))
     Process lifetime peak RSS · \(size(beforeLoad.lifetimePeakResidentBytes)) → \(size(afterRuns.last?.lifetimePeakResidentBytes))
     """
@@ -127,7 +150,7 @@ struct HostConditions: Encodable, Equatable {
     self.thermal = thermal
   }
 
-  init(_ host: HostAdmission) throws {
+  init(_ host: ConcurrencyLimiter) throws {
     callLimit = try host.snapshot().limit
     lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     switch ProcessInfo.processInfo.thermalState {
@@ -182,7 +205,7 @@ struct CPUReference: Encodable {
     }
   }
 
-  static func measure(path: URL, limit: Int, host: HostAdmission, inputs: [String: Tensor],
+  static func measure(path: URL, limit: Int, host: ConcurrencyLimiter, inputs: [String: Tensor],
                       names: [String], candidate: [String: Tensor], count: Int) async throws -> Self {
     let bytes = candidate.values.reduce(0) { $0 + $1.bytes.count }
     guard bytes <= 16 * 1024 * 1024 else {

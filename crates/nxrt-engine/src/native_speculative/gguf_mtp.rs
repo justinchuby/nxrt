@@ -22,7 +22,7 @@ use nxrt_session::Tensor;
 use onnx_gguf_importer as gguf;
 
 use crate::TokenId;
-use crate::engine::{EngineResourceGovernor, GgufImportPolicy};
+use crate::engine::{EngineResources, GgufImportPolicy};
 use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession, RecurrentStateSnapshot};
 use crate::native_model_source::NativeModelSource;
 
@@ -52,7 +52,7 @@ impl GgufMtpRunner {
         context_limit: Option<NonZeroUsize>,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
-        governor: &Arc<EngineResourceGovernor>,
+        governor: &Arc<EngineResources>,
     ) -> anyhow::Result<Self> {
         let selection =
             nxrt_model_io::gguf_source::GgufSourceSelection::Discover(path.to_path_buf());
@@ -109,7 +109,7 @@ impl GgufMtpRunner {
         let cpu_resources = governor.cpu_memory_resources(Default::default());
         let state_scope = crate::ProcessorAllocationScope::external_host(
             Arc::new(governor.memory().clone()),
-            &governor.process_memory_manager(),
+            &governor.allocation_registry(),
         )?;
         let session = NativeDecodeSession::load_with_resources(
             NativeModelSource::KeyedGraph(Box::new(product.graph)),
@@ -126,7 +126,7 @@ impl GgufMtpRunner {
                 #[cfg(feature = "native-cuda")]
                 cuda_memory_governor: Arc::new(governor.memory().clone()),
                 #[cfg(feature = "native-cuda")]
-                process_memory_manager: governor.process_memory_manager(),
+                process_memory_manager: governor.allocation_registry(),
                 io: Some(&decoder_abi),
                 metadata_max_len: Some(max_len),
                 key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,

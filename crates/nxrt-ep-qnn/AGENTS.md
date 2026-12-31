@@ -21,3 +21,32 @@ Declare private rules locally and expose them only in diagnostic builds.
 Register both weight and activation QDQ paths, including matches anchored at
 the trailing quantizer. Validate the candidate before claiming producers. Keep
 vendor compiler internals opaque.
+
+## Typed lowering
+
+Use optimizer selection for private QDQ edges. Probe packed alternatives
+through the EP API in provider order. Keep quantization and device capability
+checks local to each implementation.
+
+Submit every validated QDQ unit through the same Selection reservation.
+Use the last consumed node in the partition schedule as the dispatch and
+publish all ONNX results emitted by the unit. Preserve shared DQ producers
+until all users are accounted for. Record proposals at admission and changes
+only after successful kernel construction. Keep the source rule identity
+independent of the vendor operation name.
+
+Install compiled partition calls in one checked graph transaction.
+Publish the private import only when the resulting graph validates.
+
+Keep the serializable QDQ signatures in `lowering/qdq_fusion/wire` and
+its parent module. Use `lowering::rewrite_qdq` on a provider-owned graph
+for export. Pass live data, scales, optional zero points and immutable
+recipes explicitly. Derive physical packing and widening on the target.
+Never serialize a compiled kernel, provider identity or vendor handle.
+Recheck every port and geometry on reload. An already lowered call must
+not increment source discovery counters. For each new non-weight QDQ signature,
+check independent expected codes after source compilation, ONNX reload
+and mock context restore. Execute the captured vendor parameters and
+check every output port. A mock fallback that fills zeros cannot establish
+numerical correctness.
+Keep QAIRT hardware evidence separate.

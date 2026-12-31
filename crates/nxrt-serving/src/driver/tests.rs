@@ -125,14 +125,8 @@ mod admission_tests {
         path: std::path::PathBuf,
         config: nxrt_engine::EngineConfig,
     ) -> anyhow::Result<(Engine, OwnerEngineWorkerFactory)> {
-        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
-            config.limits.vram_limit,
-        ));
-        let engine = Engine::from_dir_with_memory_authority_provider(
-            &path,
-            config.clone(),
-            provider.clone(),
-        )?;
+        let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
+        let engine = Engine::from_dir_with_resources(&path, config.clone(), provider.clone())?;
         let factory = engine.native_cpu_worker_factory(path, config, provider)?;
         Ok((
             engine,
@@ -821,16 +815,11 @@ mod admission_tests {
             native_state_files: nxrt_engine::NativeStateFilePolicy::Required,
             ..Default::default()
         };
-        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
-            config.limits.vram_limit,
-        ));
+        let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
         let (driver, ()) = EngineDriver::start_workers(
             move || {
-                let engine = Engine::from_dir_with_memory_authority_provider(
-                    &path,
-                    config.clone(),
-                    provider.clone(),
-                )?;
+                let engine =
+                    Engine::from_dir_with_resources(&path, config.clone(), provider.clone())?;
                 let factory = engine.native_cpu_worker_factory(path, config, provider)?;
                 Ok((
                     engine,
@@ -2799,7 +2788,6 @@ mod admission_tests {
 
     #[test]
     fn i32_max_owners_are_refused_by_real_host_backing_before_additional_workers() {
-        use nxrt_engine::MemoryAuthorityProvider;
         use nxrt_memory_api::Tier;
         let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/tiny-native-scalar-gqa");
@@ -2809,19 +2797,14 @@ mod admission_tests {
             ..Default::default()
         };
         config.limits.host_ram_limit = ResourceLimit::Bytes(32 * 1024 * 1024);
-        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
-            config.limits.vram_limit,
-        ));
-        let manager = provider.process_memory_manager();
+        let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
+        let manager = provider.allocation_registry();
         let additions = Arc::new(std::sync::atomic::AtomicUsize::new(0));
         let observed = additions.clone();
         let error = match EngineDriver::start_inner(
             move || {
-                let engine = Engine::from_dir_with_memory_authority_provider(
-                    &path,
-                    config.clone(),
-                    provider.clone(),
-                )?;
+                let engine =
+                    Engine::from_dir_with_resources(&path, config.clone(), provider.clone())?;
                 let factory = engine.native_cpu_worker_factory(path, config, provider)?;
                 Ok((
                     engine,
@@ -2882,25 +2865,19 @@ mod admission_tests {
 
     #[test]
     fn native_partial_startup_joins_owner_and_releases_canonical_memory() {
-        use nxrt_engine::MemoryAuthorityProvider;
         use nxrt_memory_api::Tier;
         let package = crate::tests::external_weight_mtp_worker_fixture();
         let path = package.path().to_path_buf();
         let config = crate::tests::explicit_native_mtp_worker_config(&path);
-        let provider = Arc::new(crate::state::ServerMemoryAuthorities::new(
-            config.limits.vram_limit,
-        ));
-        let manager = provider.process_memory_manager();
+        let provider = Arc::new(nxrt_engine::ResourceManager::new(config.limits.vram_limit));
+        let manager = provider.allocation_registry();
         let observed = manager.clone();
         let caller = thread::current().id();
         let (dropped_tx, dropped_rx) = std::sync::mpsc::sync_channel(1);
         let error = match EngineDriver::start_inner(
             move || {
-                let engine = Engine::from_dir_with_memory_authority_provider(
-                    &path,
-                    config.clone(),
-                    provider.clone(),
-                )?;
+                let engine =
+                    Engine::from_dir_with_resources(&path, config.clone(), provider.clone())?;
                 let factory = engine.native_cpu_worker_factory(path, config, provider)?;
                 Ok((
                     engine,
@@ -3209,13 +3186,13 @@ mod admission_tests {
     -> anyhow::Result<()> {
         use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
         };
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 0,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
@@ -4464,7 +4441,7 @@ mod native_batch_queue_tests {
             ["tok22", "tok23", "tok24", "tok25"],
         )?;
         let mut engine = actual_ngram_engine(root.path())?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let control = nxrt_engine::pipeline::StreamingGenerationControl::new();
         let batches = Arc::new(Mutex::new(Vec::with_capacity(1)));
         let mut sink = CaptureSink {
@@ -4602,7 +4579,7 @@ mod native_batch_queue_tests {
             &std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures"),
         )?;
         let mut engine = actual_ngram_engine(root.path())?;
-        let accounting = engine.governor().memory_accounting();
+        let accounting = engine.resources().memory_accounting();
         let (events, mut receiver) = driver_event_channel(1);
         let mut sink = native_sink(events.clone());
         let observed = Arc::new(std::sync::atomic::AtomicUsize::new(0));

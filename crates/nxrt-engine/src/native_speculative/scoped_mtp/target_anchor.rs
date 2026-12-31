@@ -95,7 +95,7 @@ impl MtpTargetAnchor {
             target.current_len()
         );
         // Obtain the actual target's bound scope, including its process policy.
-        // A governor id alone does not prove identical ProcessMemoryManager:
+        // A governor id alone does not prove identical AllocationRegistry:
         // do not accept an arbitrary caller/head scope and compare only that id.
         let scope = target.semantic_payload_scope()?.clone();
         let history = FrozenMtpHistory::copy(&scope, values)?;

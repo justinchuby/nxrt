@@ -350,9 +350,13 @@ async fn native_literal_deferred_semantic_errors_precede_sse_and_valid_retry_rem
     std::fs::write(&path, serde_json::to_vec(&config).unwrap()).unwrap();
     // Independent, exact upstream tokenizer semantics, not the maintained
     // streaming transform or a hard-coded model-identity assumption.
-    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
-    let canonical = oracle.decode(&[22], true).unwrap();
-    let higher_bias_canonical = oracle.decode(&[23], true).unwrap();
+    let oracle = tokenizers::from_file(&path).unwrap();
+    let canonical = oracle
+        .decode(&[22], &tokenizers::DecodeOptions::default())
+        .unwrap();
+    let higher_bias_canonical = oracle
+        .decode(&[23], &tokenizers::DecodeOptions::default())
+        .unwrap();
     assert_eq!(canonical, "7");
     assert_eq!(serde_json::from_str::<Value>(&canonical).unwrap(), json!(7));
     assert_eq!(higher_bias_canonical, "@bad@");

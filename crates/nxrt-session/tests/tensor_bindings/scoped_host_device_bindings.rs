@@ -3,7 +3,7 @@ use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
 use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{DeviceIoBinding, HostTensorRef, InferenceSession, Tensor};
 use std::{path::Path, sync::Arc};
@@ -67,18 +67,18 @@ fn graph() -> Graph {
 }
 struct Harness {
     session: InferenceSession,
-    governor: Arc<LedgerGovernor>,
+    governor: Arc<MemoryLedger>,
     buffer_memory: CpuBufferMemory,
-    _manager: ProcessMemoryManager,
+    _manager: AllocationRegistry,
 }
 fn harness() -> Harness {
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         4 * 1024 * 1024,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let buffer_memory = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
     let resources = CpuMemoryResources::default()
         .with_buffer_memory(buffer_memory.clone())

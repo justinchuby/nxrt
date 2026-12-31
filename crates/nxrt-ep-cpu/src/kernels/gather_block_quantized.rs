@@ -1,4 +1,4 @@
-//! `com.microsoft::GatherBlockQuantized` — gather rows from a block-quantized
+//! `BlockwiseEmbedding` — gather rows from a block-quantized
 //! `data` tensor and dequantize them on the fly.
 //!
 //! Faithful CPU port of ONNX Runtime's contrib kernel
@@ -60,12 +60,12 @@ impl KernelFactory for GatherBlockQuantizedFactory {
         let bits = node.attr("bits").and_then(|a| a.as_int()).unwrap_or(4);
         if block_size < 16 || (block_size & (block_size - 1)) != 0 {
             return Err(EpError::KernelFailed(format!(
-                "GatherBlockQuantized: block_size must be a power of two >= 16, got {block_size}"
+                "BlockwiseEmbedding: block_size must be a power of two >= 16, got {block_size}"
             )));
         }
         if !matches!(bits, 2 | 4 | 8) {
             return Err(EpError::KernelFailed(format!(
-                "GatherBlockQuantized: only uint8 data with bits in {{2, 4, 8}} is supported, got \
+                "BlockwiseEmbedding: only uint8 data with bits in {{2, 4, 8}} is supported, got \
                  bits={bits}"
             )));
         }
@@ -135,13 +135,13 @@ fn extract_zero_point(zp: &[u8], scale_idx: usize, scale_qaxis_dim: usize, bits:
 impl Kernel for GatherBlockQuantizedKernel {
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         // data, indices, scales required; zero_points optional.
-        check_arity("GatherBlockQuantized", inputs, outputs, 3, 4, 1)?;
+        check_arity("BlockwiseEmbedding", inputs, outputs, 3, 4, 1)?;
 
         let data_shape = inputs[0].shape;
         let data_rank = data_shape.len();
         if data_rank < 2 {
             return Err(EpError::KernelFailed(format!(
-                "GatherBlockQuantized: data must be rank >= 2, got shape {data_shape:?}"
+                "BlockwiseEmbedding: data must be rank >= 2, got shape {data_shape:?}"
             )));
         }
         let normalize_axis = |axis: i64| -> Result<usize> {
@@ -149,7 +149,7 @@ impl Kernel for GatherBlockQuantizedKernel {
             let a = if axis < 0 { axis + rank } else { axis };
             if a < 0 || a >= rank {
                 return Err(EpError::KernelFailed(format!(
-                    "GatherBlockQuantized: axis {axis} out of range for rank {data_rank}"
+                    "BlockwiseEmbedding: axis {axis} out of range for rank {data_rank}"
                 )));
             }
             Ok(a as usize)
@@ -159,7 +159,7 @@ impl Kernel for GatherBlockQuantizedKernel {
         // ORT constrains the uint8 storage path to these axes.
         if gather_axis != 0 || quantize_axis != data_rank - 1 {
             return Err(EpError::KernelFailed(format!(
-                "GatherBlockQuantized: uint8 data requires gather_axis=0 and quantize_axis=last, \
+                "BlockwiseEmbedding: uint8 data requires gather_axis=0 and quantize_axis=last, \
                  got gather_axis={gather_axis}, quantize_axis={quantize_axis} (rank {data_rank})"
             )));
         }
@@ -167,6 +167,32 @@ impl Kernel for GatherBlockQuantizedKernel {
         let components = (8 / self.bits) as usize;
         let bits = self.bits;
         let block_size = self.block_size as usize;
+
+        // Recheck concrete extents before borrowing packed bytes. A symbolic
+        // batch or table dimension can be bound differently at execution.
+        let compatible = |shape: &[usize], last: usize| {
+            shape.len() == data_rank
+                && shape[..quantize_axis] == data_shape[..quantize_axis]
+                && shape[quantize_axis] == last
+        };
+        let width = data_shape[quantize_axis]
+            .checked_mul(components)
+            .ok_or_else(|| {
+                EpError::KernelFailed("BlockwiseEmbedding: row width overflow".into())
+            })?;
+        let blocks = width.div_ceil(block_size);
+        if inputs[0].dtype != DataType::Uint8
+            || !compatible(inputs[2].shape, blocks)
+            || inputs.get(3).is_some_and(|z| {
+                !z.is_absent()
+                    && (z.dtype != DataType::Uint8
+                        || !compatible(z.shape, blocks.div_ceil(components)))
+            })
+        {
+            return Err(EpError::KernelFailed(
+                "BlockwiseEmbedding: incompatible packed table, scales or zero points".into(),
+            ));
+        }
 
         // Logical geometry (ORT `Compute`): reshape data to
         // [gather_M, gather_axis_dim, gather_block] and quantize view to
@@ -208,7 +234,7 @@ impl Kernel for GatherBlockQuantizedKernel {
             };
             scales_f32_owned
         } else {
-            scales_widened = to_dense_f32_widen("GatherBlockQuantized", &inputs[2])?;
+            scales_widened = to_dense_f32_widen("BlockwiseEmbedding", &inputs[2])?;
             &scales_widened
         };
         let zp_owned;
@@ -241,7 +267,7 @@ impl Kernel for GatherBlockQuantizedKernel {
             };
             if indices_val < 0 || indices_val >= gather_axis_dim as i64 {
                 return Err(EpError::KernelFailed(format!(
-                    "GatherBlockQuantized: index {raw} out of bounds for gather axis dim \
+                    "BlockwiseEmbedding: index {raw} out of bounds for gather axis dim \
                      {gather_axis_dim}"
                 )));
             }
@@ -269,7 +295,7 @@ impl Kernel for GatherBlockQuantizedKernel {
             }
         }
 
-        write_dense_f32_narrow("GatherBlockQuantized", &mut outputs[0], &out)?;
+        write_dense_f32_narrow("BlockwiseEmbedding", &mut outputs[0], &out)?;
         Ok(())
     }
 }
@@ -281,8 +307,8 @@ mod tests {
     use nxrt_ir::{Attribute, NodeId};
 
     fn node(bits: i64, block_size: i64, gather_axis: i64, quantize_axis: i64) -> Node {
-        let mut node = Node::new(NodeId(0), "GatherBlockQuantized", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        let mut node = Node::new(NodeId(0), "BlockwiseEmbedding", vec![], vec![]);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes
             .insert("bits".to_string(), Attribute::Int(bits));
         node.attributes

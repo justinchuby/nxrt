@@ -124,7 +124,7 @@ mirrors that with a runtime `sm_XX` query → kernel/tile selection.
 - Same 5th-gen ISA family as `sm_100` but **no 2-SM MMA**, and **GDDR7 instead of
   HBM3e** — a very different bandwidth/latency profile. Decode tiles need
   **separate tuning** from datacenter Blackwell; do not reuse `sm_100` tile sizes.
-- Relevant to the existing `docs/portability/2026-07-25-cuda-consumer-gpu-audit.md`
+- Relevant to the existing `docs/archive/portability/2026-07-25-cuda-consumer-gpu-audit.md`
   consumer-GPU work — cross-reference when that lands on hardware.
 
 ---
@@ -210,7 +210,7 @@ pre-activation values as the parity gate.
 ## 7. RTX / consumer GeForce — performance tuning (correctness already shipped)
 
 **Correctness on consumer cards is already established** (see the audit
-`docs/portability/2026-07-25-cuda-consumer-gpu-audit.md`): the CUDA EP ships no
+`docs/archive/portability/2026-07-25-cuda-consumer-gpu-audit.md`): the CUDA EP ships no
 AOT cubin — every kernel is NVRTC-compiled to the *live device's* compute
 capability, tensor-core/dtype paths are guarded `cc >= 7` with fp32 fallbacks, and
 shared memory is clamped to each device's opt-in ceiling. So RTX cards **run**
@@ -288,7 +288,7 @@ the TMA path.
 - Adoption plans (session artifacts): `trt-llm-port-plan.md`,
   `flakernels-adoption-plan.md` (research agent full reports).
 - `docs/research/decode-remaining-levers-feasibility.md` — the ncu-proven decode floor.
-- `docs/portability/2026-07-25-cuda-consumer-gpu-audit.md` — consumer-GPU audit.
+- `docs/archive/portability/2026-07-25-cuda-consumer-gpu-audit.md` — consumer-GPU audit.
 - TensorRT-LLM: `github.com/NVIDIA/TensorRT-LLM`
   (`kernels/weightOnlyBatchedGemv/`, `cutlass_kernels/fpA_intB_gemm/`,
   `cutlass_kernels/cutlass_preprocessors.cpp`, `cutlass_extensions/.../interleaved_numeric_conversion.h`).

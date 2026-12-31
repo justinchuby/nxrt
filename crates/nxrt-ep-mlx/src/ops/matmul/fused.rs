@@ -182,10 +182,19 @@ impl Matmul<'_> {
         let device_routes = self
             .routing
             .is_some_and(|r| matches!(r.values, RoutingValues::ProvenDevice));
-        let vector = self.k_contiguous
-            && (routes <= SMALL_GROUP_ROWS || device_routes)
-            && total.checked_mul(32).is_some();
-        let (grid, group, name, source, kind) = if vector {
+        const KERNELS: &[KernelKind] = &[KernelKind::Matvec, KernelKind::Tiled];
+        let Some(choice) = nxrt_ep_api::registry::select_kernel(KERNELS, |kind| match kind {
+            KernelKind::Matvec => {
+                self.k_contiguous
+                    && (routes <= SMALL_GROUP_ROWS || device_routes)
+                    && total.checked_mul(32).is_some()
+            }
+            KernelKind::Tiled => true,
+        }) else {
+            return Ok(None);
+        };
+        let kind = *choice.implementation;
+        let (grid, group, name, source) = if kind == KernelKind::Matvec {
             let indices = self
                 .routing
                 .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
@@ -196,7 +205,6 @@ impl Matmul<'_> {
                 [threads.min(256), 1, 1],
                 c"mlx_weight_matvec",
                 include_str!("../../metal/matmul/weight_matvec.metal"),
-                KernelKind::Matvec,
             )
         } else {
             let batches = if let Some(routing) = self.routing {
@@ -229,7 +237,6 @@ impl Matmul<'_> {
                 [128, 1, 1],
                 c"mlx_weight_tiled_matmul",
                 include_str!("../../metal/matmul/weight_matmul.metal"),
-                KernelKind::Tiled,
             )
         };
         // BF16's exponent range must not be restricted to FP16.

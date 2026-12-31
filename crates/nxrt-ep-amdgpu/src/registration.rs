@@ -146,6 +146,10 @@ unsafe fn create_factory(
                 factory.device_initializer_ownership =
                     factory::DeviceInitializerOwnership::Provider;
                 factory.device_initializer_rewrites = true;
+                #[cfg(feature = "fusion-ablation")]
+                {
+                    factory.device_diagnostics = Some(&crate::fusion::DIAGNOSTICS);
+                }
             }
         }
         *bound = Some(api.addr());
@@ -344,29 +348,29 @@ pub unsafe extern "C" fn nxrt_ep_query_extensions_v1(
     error: *mut c_char,
     capacity: usize,
 ) -> i32 {
+    let table = NxrtEpExtensionsV1 {
+        capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
+            | CAP_INDEPENDENT_COMPUTE_INFOS_V1
+            | CAP_ORDERED_DEVICE_COMPUTE_V1
+            | CAP_PROBE_DEVICE_MEMORY_V1
+            | CAP_RETAIN_MODEL_FUNCTION_V1
+            | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
+        create_configured_factory: Some(create_configured),
+        retain_model_function: Some(retain_model_function),
+        retain_configured_model_function: Some(retain_configured_model_function),
+        independent_compute_infos: Some(independent_compute_infos),
+        ordered_device_compute: Some(nxrt_ep_plugin::compute::ordered_device_compute),
+        probe_device_memory: Some(probe_device_memory),
+        ..NxrtEpExtensionsV1::default()
+    };
+    #[cfg(feature = "fusion-ablation")]
+    let table = NxrtEpExtensionsV1 {
+        capabilities: table.capabilities | nxrt_ep_api::abi::extensions::CAP_FUSION_DIAGNOSTICS_V1,
+        fusion_diagnostics: Some(crate::fusion::query),
+        ..table
+    };
     // SAFETY: Caller supplies the versioned extension table header and error buffer.
-    unsafe {
-        respond_extensions_v1(
-            out,
-            error,
-            capacity,
-            NxrtEpExtensionsV1 {
-                capabilities: CAP_CREATE_CONFIGURED_FACTORY_V1
-                    | CAP_INDEPENDENT_COMPUTE_INFOS_V1
-                    | CAP_ORDERED_DEVICE_COMPUTE_V1
-                    | CAP_PROBE_DEVICE_MEMORY_V1
-                    | CAP_RETAIN_MODEL_FUNCTION_V1
-                    | CAP_RETAIN_CONFIGURED_MODEL_FUNCTION_V1,
-                create_configured_factory: Some(create_configured),
-                retain_model_function: Some(retain_model_function),
-                retain_configured_model_function: Some(retain_configured_model_function),
-                independent_compute_infos: Some(independent_compute_infos),
-                ordered_device_compute: Some(nxrt_ep_plugin::compute::ordered_device_compute),
-                probe_device_memory: Some(probe_device_memory),
-                ..NxrtEpExtensionsV1::default()
-            },
-        )
-    }
+    unsafe { respond_extensions_v1(out, error, capacity, table) }
 }
 
 extern "C" fn independent_compute_infos() -> u8 {

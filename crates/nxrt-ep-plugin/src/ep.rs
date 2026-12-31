@@ -316,6 +316,11 @@ pub struct ExportedEp {
     pub(crate) inventories_node_run_state: bool,
     pub(crate) device_initializer_ownership: crate::factory::DeviceInitializerOwnership,
     pub(crate) device_initializer_rewrites: bool,
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) device_fusion: Option<(
+        nxrt_optimizer::ablation::Registration,
+        nxrt_optimizer::ablation::Ablation,
+    )>,
     pub(crate) staged_device_partitions: bool,
     pub(crate) device_region_proposals_only: bool,
 }
@@ -508,6 +513,8 @@ impl ExportedEp {
             workspace_execution: None,
             device_initializer_ownership: crate::factory::DeviceInitializerOwnership::None,
             device_initializer_rewrites: false,
+            #[cfg(feature = "fusion-ablation")]
+            device_fusion: None,
             inventories_node_run_state: false,
             staged_device_partitions: false,
             device_region_proposals_only: false,
@@ -728,6 +735,13 @@ fn ep_get_capability_inner(
                 graph,
                 &strict_initializers,
                 shape_metadata,
+                // Capability probes respect exclusions but never publish.
+                #[cfg(feature = "fusion-ablation")]
+                exported
+                    .device_fusion
+                    .as_ref()
+                    .map(|(_, p)| p.staged())
+                    .as_ref(),
             )
         }
         .and_then(|rewrite| {
@@ -1208,6 +1222,7 @@ unsafe fn plan_device_initializer_rewrite(
     graph: *const ort::OrtGraph,
     owned: &[nxrt_ir::ValueId],
     shape_metadata: &std::collections::HashMap<String, Arc<nxrt_ir::TensorData>>,
+    #[cfg(feature = "fusion-ablation")] stage: Option<&nxrt_optimizer::ablation::Ablation>,
 ) -> Result<Option<crate::compile_optimizer::DeviceRewrite>, String> {
     if !exported.device_initializer_rewrites
         || exported.host_accessible
@@ -1226,6 +1241,8 @@ unsafe fn plan_device_initializer_rewrite(
             provider,
             &exported.registry_entries,
             exported.operator_exclusions,
+            #[cfg(feature = "fusion-ablation")]
+            stage,
         )
     })?;
     Ok(rewrite.filter(|rewrite| {
@@ -1816,6 +1833,10 @@ fn ep_compile_inner(
         })
     });
 
+    // Any early return (including a late upload error) drops every
+    // provisional report from this Compile call.
+    #[cfg(feature = "fusion-ablation")]
+    let stage = exported.device_fusion.as_ref().map(|(_, p)| p.staged());
     for i in 0..count {
         let graph_ptr = unsafe { *graphs.add(i) };
         if graph_ptr.is_null() {
@@ -1997,6 +2018,8 @@ fn ep_compile_inner(
                     graph_ptr,
                     &owned_initializers,
                     shape_metadata,
+                    #[cfg(feature = "fusion-ablation")]
+                    stage.as_ref(),
                 )
             } {
                 Ok(rewrite) => rewrite,
@@ -2024,6 +2047,10 @@ fn ep_compile_inner(
             };
         }
         let binds_private_device_literals = lowered_region.is_some();
+        #[cfg(feature = "fusion-ablation")]
+        if let (Some(stage), Some(rewrite)) = (&stage, &device_rewrite) {
+            rewrite.stage_changes(stage);
+        }
         let (device_rewrite_graph, device_graph_kernels, packed_bindings) = device_rewrite
             .map(|rewrite| {
                 (
@@ -2622,10 +2649,25 @@ fn ep_compile_inner(
         {
             info.configure_fixed_device_capture(ir_graph);
         }
+        #[cfg(feature = "fusion-ablation")]
+        if let Some(stage) = &stage {
+            stage.compiled_partition(view.nodes().map(|id| {
+                let node = view.node(id);
+                if node.is_default_domain() {
+                    node.op_type.clone()
+                } else {
+                    format!("{}::{}", node.domain(), node.op_type)
+                }
+            }));
+        }
         let info_ptr = Box::into_raw(Box::new(info));
         unsafe { *out_infos.add(i) = info_ptr.cast::<ort::OrtNodeComputeInfo>() };
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    if let (Some((_, policy)), Some(stage)) = (&exported.device_fusion, stage) {
+        policy.publish(stage);
+    }
     ok_status()
 }
 
@@ -5122,7 +5164,7 @@ mod tests {
         for (domain, revision, allowed) in [
             ("", Some(27), true),
             ("ai.onnx", Some(28), true),
-            ("com.microsoft", Some(1), true),
+            ("com.microsoft", Some(1), false),
             ("", Some(29), false),
             ("ai.onnx", Some(29), false),
             ("", None, false),
@@ -5153,14 +5195,21 @@ mod tests {
 
             let standalone =
                 super::query_plugin_capabilities(&view, &provider, &[], &[], |_, _| true).unwrap();
-            assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            if domain == "com.microsoft" {
+                assert!(standalone.is_empty(), "ingress must lower contrib nodes");
+            } else {
+                assert_eq!(standalone[0].node_ids, [id], "{domain:?} {revision:?}");
+            }
             let claims = super::query_plugin_capabilities(
                 &view,
                 &provider,
                 &[],
                 super::STANDALONE_CAUSAL_CONV,
                 |_, _| {
-                    assert!(allowed, "{domain:?} {revision:?} reached plugin admission");
+                    assert!(
+                        domain == "com.microsoft" || allowed,
+                        "{domain:?} {revision:?} reached plugin admission"
+                    );
                     true
                 },
             )

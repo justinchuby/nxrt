@@ -273,7 +273,6 @@ fn parameterized(
 
 fn packed_capture_candidate(node: &NodeDesc) -> bool {
     node.qdq.is_none()
-        && node.lut4.is_none()
         && node
             .packed_weight
             .as_ref()
@@ -281,7 +280,7 @@ fn packed_capture_candidate(node: &NodeDesc) -> bool {
 }
 
 fn opaque_inputs(node: &NodeDesc) -> bool {
-    node.qdq.is_some() || node.lut4.is_some() || node.packed_weight.is_some()
+    node.qdq.is_some() || node.packed_weight.is_some()
 }
 // Numeric list attributes own Vec payloads too. Bound their aggregate before
 // any template clone; this is a cold major-copy guard, not runtime accounting.
@@ -327,34 +326,6 @@ fn structurally_eligible(node: &NodeDesc, gpu_lazy: bool) -> bool {
 fn eligible(node: &NodeDesc) -> bool {
     structurally_eligible(node, false)
         && crate::compiled::general_enabled(false, std::slice::from_ref(node))
-}
-fn uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
-    for node in nodes {
-        node.visit_runtime_dependencies(&mut |input| {
-            names.insert(input.name.clone());
-        });
-        for body in &node.subgraphs {
-            // Only lexical captures escape a body scope. Local formals,
-            // produced values and initializers can shadow outer names, even
-            // inside private descriptors or a deeper nested body.
-            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
-            uses(&body.nodes, &mut captures);
-            for name in body.input_names.iter().chain(&body.local_initializer_names) {
-                captures.remove(name);
-            }
-            for inner in &body.nodes {
-                for output in &inner.outputs {
-                    captures.remove(&output.name);
-                }
-                inner.visit_runtime_dependencies(&mut |input| {
-                    if input.source == Src::Initializer {
-                        captures.remove(&input.name);
-                    }
-                });
-            }
-            names.extend(captures);
-        }
-    }
 }
 
 impl Schedule {
@@ -451,7 +422,9 @@ impl Schedule {
             .collect();
         let mut deferred = HashSet::new();
         for node in nodes {
-            if let Some(pattern) = &node.packed_weight {
+            if node.domain.is_empty()
+                && let Some(pattern) = &node.packed_weight
+            {
                 let (root, mut value) = pattern.deferred_weight(node);
                 let mut remaining = nodes.len() + 1;
                 loop {
@@ -575,7 +548,7 @@ impl Schedule {
                 continue;
             }
             let mut live = HashSet::new();
-            uses(&nodes[end..], &mut live);
+            crate::engine::schedule_uses(&nodes[end..], &mut live);
             let outputs: Vec<_> = nodes[start..end]
                 .iter()
                 .flat_map(|n| &n.outputs)

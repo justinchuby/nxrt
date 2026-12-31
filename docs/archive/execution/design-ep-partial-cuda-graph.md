@@ -11,7 +11,7 @@
 **Scope:** pure-Rust CUDA EP (`nxrt-ep-cuda`) + session executor (`nxrt-session`)
 **Related:** [repository rules](../../../RULES.md),
 [original native CUDA decode proposal](NATIVE_CUDA_DECODE.md),
-[`docs/architecture/ORT2.md` §15.1 / §55.6](../../architecture/ORT2.md)
+[`docs/archive/architecture/ORT2.md` §15.1 / §55.6](../architecture/ORT2.md)
 
 ---
 
@@ -452,7 +452,7 @@ gate — worst case it degrades to the exact eager path already shipping.
 - The partition/policy types (`CaptureRegion`, seam kinds, path-kind enum) are pure
   Rust with no CUDA dependency and live behind the same feature gating as the rest of
   the CUDA EP. On targets without CUDA (notably **Windows arm64**, which has no CUDA —
-  see [`docs/architecture/CROSS_PLATFORM.md`](../../architecture/CROSS_PLATFORM.md)), the CUDA EP is not compiled and
+  see [`docs/archive/architecture/CROSS_PLATFORM.md`](../architecture/CROSS_PLATFORM.md)), the CUDA EP is not compiled and
   the design contributes **no** new code to the non-CUDA build. The session executor's
   device-graph lifecycle already no-ops through the EP trait's default
   `Err("... not supported")` implementations for non-graph EPs, so the CPU/eager path
@@ -461,7 +461,7 @@ gate — worst case it degrades to the exact eager path already shipping.
   structure, not compute capability. The design must not gate a region on a specific
   SM/arch; a kernel that needs an SM floor expresses that in its own
   `KernelMatch`/`CaptureSupport` reason, keeping the partitioner arch-agnostic
-  (consistent with `docs/architecture/CROSS_PLATFORM.md` PTX/arch handling).
+  (consistent with `docs/archive/architecture/CROSS_PLATFORM.md` PTX/arch handling).
 - The ORT-backed path (`nxrt-ort`, `gpu_graph_id`) is **out of scope** here but
   shares the annotation-id lesson (§4.5); its `graph_capture` capability gating is
   unchanged.

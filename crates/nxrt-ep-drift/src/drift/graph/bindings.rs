@@ -8,7 +8,7 @@ pub(super) struct Inputs {
     pub(super) chunked: HashMap<ValueId, (Vec<Value>, Option<usize>)>,
 }
 pub(super) fn bind(
-    plan: &plan::LoweringPlan<'_>,
+    plan: &plan::Layout<'_>,
     builder: &mut Builder,
     shifted_filters: &dyn Fn(usize) -> bool,
     chunk_limit: usize,
@@ -16,7 +16,7 @@ pub(super) fn bind(
 ) -> Result<Inputs> {
     let graph = plan.graph;
     let subgroup = plan.subgroup;
-    let plan::LoweringPlan {
+    let plan::Layout {
         aliased_inputs,
         tail_layouts,
         ordered_weight_layouts,
@@ -160,8 +160,9 @@ pub(super) fn bind(
                 .copied()
                 .or_else(|| conv_matrix_port(graph, id))
                 .or_else(|| {
-                    if subgroup {
+                    if subgroup && builder.supports_shader() {
                         dense_filter_port(graph, id)
+                            .or_else(|| transposed_weight_port(graph, id, &plan.skipped_views))
                     } else {
                         None
                     }

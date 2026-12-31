@@ -23,7 +23,7 @@ class BuildSecurity(unittest.TestCase):
             ("nxrt-bench", "nxrt-ep-cuda", "ablate-cuda", "nxrt-ep-cuda/fusion-ablation"),
         ]:
             edge = {"name": dep, "optional": True}
-            features = {gate: [activation], "default": [f"{dep}?/weak"]}
+            features = {gate: sorted({f"dep:{dep}", activation}), "default": [f"{dep}?/weak"]}
             package = {"name": owner, "dependencies": [edge], "features": features, "publish": []}
 
             def rejected(**changes):

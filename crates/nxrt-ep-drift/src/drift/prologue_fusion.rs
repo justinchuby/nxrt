@@ -19,7 +19,7 @@ use nxrt_optimizer::recognition::{capture_node, capture_value};
 
 use super::Result;
 use super::builder::{Builder, Scalar, Tensor, Value};
-use super::graph::{FlatStreamRms, logical_shape, tensor};
+use super::graph::{FlatStreamRms, NgramIndex, logical_shape, tensor};
 use super::rewrite::{closed_options, compile_pattern, no_artifacts_or_overload};
 
 static CONDITIONED_NGRAM_GATE: LazyLock<Pattern> = LazyLock::new(|| {
@@ -62,6 +62,14 @@ fn standard(node: &Node, op: &str) -> bool {
 }
 
 fn read_const_f32_scalar(graph: &Graph, id: ValueId) -> Option<f32> {
+    let shape = logical_shape(graph, id).ok()?;
+    if graph.value(id).dtype() != DataType::Float32
+        || shape.len() > 4
+        || nxrt_ir::checked_numel(&shape) != Some(1)
+    {
+        return None;
+    }
+
     if let Some(WeightRef::Inline(t)) = graph.initializers().get(&id)
         && t.dtype == DataType::Float32
         && nxrt_ir::checked_numel(&t.dims) == Some(1)
@@ -84,6 +92,9 @@ fn read_const_f32_scalar(graph: &Graph, id: ValueId) -> Option<f32> {
 }
 
 fn read_const_i64_values(graph: &Graph, id: ValueId) -> Option<Vec<i64>> {
+    if graph.inputs().contains(&id) || graph.try_value(id)?.dtype() != DataType::Int64 {
+        return None;
+    }
     if let Some(WeightRef::Inline(t)) = graph.initializers().get(&id)
         && t.dtype == DataType::Int64
         && t.checked_expected_bytes() == Some(t.data.len())
@@ -117,13 +128,6 @@ fn private_node(graph: &Graph, val: ValueId, expected_consumer: NodeId) -> Optio
         return None;
     }
     Some(graph.node(graph.value(val).producer()?))
-}
-
-fn rms_epsilon(graph: &Graph, norm_id: NodeId) -> Option<f32> {
-    let node = graph.node(norm_id);
-    let rank = logical_shape(graph, node.inputs()[0]?).ok()?.len();
-    let spec = crate::layer_normalization::Spec::rms(node, graph.effective_opset(node)?, rank)?;
-    Some(spec.epsilon_value())
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -169,23 +173,7 @@ fn resolve_ready_scale(
 // ---------------------------------------------------------------------------
 
 pub(super) struct FusedConditionedNgramGate {
-    pub keys_raw: ValueId,
-    pub scale_k: ValueId,
-    pub eps_k: f32,
-    /// When `scale_q` is `Some((scale, eps))`, `query_src` is raw `hyper` and
-    /// needs grouped RMSNorm; when `None`, `query_src` is already normalized
-    /// (e.g. produced by a preceding `DriftStreamWriteback + flat_grouped_rms`).
-    pub query_src: ValueId,
-    pub query_norm: Option<(ValueId, f32)>,
-    pub values: ValueId,
-    pub scale_c: ValueId,
-    pub eps_c: f32,
-    pub divisor: f32,
-    pub floor_eps: f32,
-    pub raw_out: ValueId,
-    pub norm_out: ValueId,
-    pub streams: i32,
-    pub width: i32,
+    pub op: super::graph::Ngram,
     pub skipped: Vec<NodeId>,
     pub consumed_flat_norms: Vec<NodeId>,
 }
@@ -222,7 +210,10 @@ pub(super) fn match_conditioned_ngram_gate(
         };
 
         let raw_val = conv_rms.input;
-        if graph.outputs().contains(&raw_val) {
+        if conv_rms.private_input_view.is_none()
+            || (!graph.outputs().contains(&conv_rms.output)
+                && graph.consumers(conv_rms.output).is_empty())
+        {
             continue;
         }
         let Some(raw_reshape_id) = graph.value(raw_val).producer() else {
@@ -242,11 +233,29 @@ pub(super) fn match_conditioned_ngram_gate(
                 {
                     return Ok(true);
                 }
-                let raw_reshape = graph.node(raw_reshape_id);
-                let reduce_node = graph.node(capture_node(&matched, "dot_sum")?);
-                let raw_shape_const = capture_value(&matched, "raw_shape")?;
-                let k_sh = capture_value(&matched, "k_sh")?;
-                let q_sh = capture_value(&matched, "q_sh")?;
+
+                if matched.nodes().iter().any(|&id| {
+                    let node = graph.node(id);
+                    if graph.effective_opset(node).unwrap_or(0) < 14
+                        || node
+                            .output_values()
+                            .any(|v| graph.value(v).dtype() != DataType::Float32)
+                    {
+                        return true;
+                    }
+                    match node.op_type.as_str() {
+                        "Reshape" => super::graph::replay_standard(graph, node).is_none(),
+                        "ReduceSum" => node.attributes.iter().any(|(k, v)| match k.as_str() {
+                            "keepdims" => v.as_int() != Some(1),
+                            "noop_with_empty_axes" => !matches!(v.as_int(), Some(0 | 1)),
+                            _ => true,
+                        }),
+                        _ => !node.attributes.is_empty(),
+                    }
+                }) {
+                    return Ok(true);
+                }
+
                 let unsq_axes = capture_value(&matched, "unsq_axes")?;
                 let reduce_axes = capture_value(&matched, "reduce_axes")?;
                 let values_val = capture_value(&matched, "values")?;
@@ -261,19 +270,40 @@ pub(super) fn match_conditioned_ngram_gate(
                 else {
                     return Ok(true);
                 };
-                if !raw_reshape.attributes.is_empty()
-                    || !graph.is_constant_initializer(raw_shape_const)
-                    || !graph.is_constant_initializer(k_sh)
-                    || !graph.is_constant_initializer(q_sh)
+                let immutable = |id: ValueId| {
+                    graph.is_constant_initializer(id)
+                        || (!graph.inputs().contains(&id)
+                            && graph.value(id).producer().is_some_and(|p| {
+                                let n = graph.node(p);
+                                standard(n, "Constant")
+                                    && n.attributes.len() == 1
+                                    && n.inputs().is_empty()
+                                    && n.outputs() == [Some(id)]
+                            }))
+                };
+                if [
+                    capture_value(&matched, "floor_eps")?,
+                    capture_value(&matched, "div_c")?,
+                    unsq_axes,
+                    reduce_axes,
+                ]
+                .into_iter()
+                .any(|v| !immutable(v))
+                    || [unsq_axes, reduce_axes].into_iter().any(|v| {
+                        graph.value(v).dtype() != DataType::Int64
+                            || logical_shape(graph, v).ok().as_deref() != Some(&[1])
+                    })
+                    || logical_shape(graph, values_val).ok().as_deref()
+                        != Some(&[1, 1, width as usize])
+                    || logical_shape(graph, k4_val).ok().as_deref()
+                        != Some(&[1, 1, 4, width as usize])
+                    || logical_shape(graph, q4_val).ok().as_deref()
+                        != Some(&[1, 1, 4, width as usize])
                     || (read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[-2])
                         && read_const_i64_values(graph, unsq_axes).as_deref() != Some(&[2]))
                     || graph.value(values_val).dtype() != DataType::Float32
-                    || tensor(graph, values_val).ok().map(|t| t.shape()) != Some([1, 1, 1, width])
-                    || reduce_node.attr("keepdims").and_then(Attribute::as_int) != Some(1)
                     || (read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[-1])
                         && read_const_i64_values(graph, reduce_axes).as_deref() != Some(&[3]))
-                    || tensor(graph, k4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
-                    || tensor(graph, q4_val).ok().map(|t| t.shape()) != Some([1, 1, streams, width])
                 {
                     return Ok(true);
                 }
@@ -324,16 +354,12 @@ pub(super) fn match_conditioned_ngram_gate(
             };
         let key_fid = flat_by_output[&key_norm_val];
         let key_rms = &flat_norms[&key_fid];
-        if key_rms.streams != streams || key_rms.width != width {
+        if key_rms.private_input_view.is_none()
+            || key_rms.streams != streams
+            || key_rms.width != width
+        {
             continue;
         }
-        let (Some(eps_k), Some(eps_c)) = (
-            rms_epsilon(graph, key_rms.norm),
-            rms_epsilon(graph, conv_rms.norm),
-        ) else {
-            continue;
-        };
-
         let ready = |vid: ValueId| match graph.value(vid).producer() {
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < anchor_pos),
@@ -349,12 +375,13 @@ pub(super) fn match_conditioned_ngram_gate(
             && graph.uses(query_norm_val).as_slice() == [(q_reshape_id, 0)]
         {
             let query_rms = &flat_norms[&query_fid];
-            if query_rms.streams != streams || query_rms.width != width || !ready(query_rms.input) {
+            if query_rms.private_input_view.is_none()
+                || query_rms.streams != streams
+                || query_rms.width != width
+                || !ready(query_rms.input)
+            {
                 continue;
             }
-            let Some(eps_q) = rms_epsilon(graph, query_rms.norm) else {
-                continue;
-            };
             let Some((scale_q, skip_sq)) = resolve_ready_scale(
                 graph,
                 query_rms.scale,
@@ -367,12 +394,15 @@ pub(super) fn match_conditioned_ngram_gate(
             ) else {
                 continue;
             };
+            if scale_q != query_rms.scale && skip_sq.is_none() {
+                continue;
+            }
             consumed_flat_norms.push(query_fid);
             extra_skips.push(query_fid);
             if let Some(s) = skip_sq {
                 extra_skips.push(s);
             }
-            (query_rms.input, Some((scale_q, eps_q)))
+            (query_rms.input, Some((scale_q, query_rms.epsilon)))
         } else {
             // Pre-normalized flat query tensor ([1, 1, 1, streams * width] FP32).
             if graph.value(query_norm_val).dtype() != DataType::Float32
@@ -435,26 +465,36 @@ pub(super) fn match_conditioned_ngram_gate(
             skipped.push(s);
         }
 
+        if (scale_k != key_rms.scale && skip_sk.is_none())
+            || (scale_c != conv_rms.scale && skip_sc.is_none())
+            || skipped.iter().any(|&id| {
+                let n = graph.node(id);
+                n.op_type == "Reshape" && super::graph::replay_standard(graph, n).is_none()
+            })
+        {
+            continue;
+        }
         for &fid in &consumed_flat_norms {
             claimed.insert(fid);
         }
         results.push((
             conv_fid,
             FusedConditionedNgramGate {
-                keys_raw: key_rms.input,
-                scale_k,
-                eps_k,
-                query_src,
-                query_norm,
-                values: values_val,
-                scale_c,
-                eps_c,
-                divisor,
-                floor_eps,
-                raw_out: raw_val,
-                norm_out: conv_rms.output,
-                streams,
-                width,
+                op: super::graph::Ngram {
+                    keys_raw: key_rms.input,
+                    scale_k,
+                    eps_k: key_rms.epsilon,
+                    query_src,
+                    scale_q: query_norm.map(|v| v.0),
+                    eps_q: query_norm.map_or(0., |v| v.1),
+                    values: values_val,
+                    scale_c,
+                    eps_c: conv_rms.epsilon,
+                    divisor,
+                    floor_eps,
+                    raw_out: Some(raw_val),
+                    norm_out: conv_rms.output,
+                },
                 skipped,
                 consumed_flat_norms,
             },
@@ -466,7 +506,8 @@ pub(super) fn match_conditioned_ngram_gate(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_conditioned_ngram_gate(
     builder: &mut Builder,
-    spec: &FusedConditionedNgramGate,
+    spec: &super::graph::Ngram,
+    width: i32,
     keys_raw: &Value,
     scale_k: &Value,
     query_src: &Value,
@@ -476,9 +517,8 @@ pub(super) fn emit_conditioned_ngram_gate(
     raw_out: Tensor,
     norm_out: Tensor,
 ) -> Result<(Value, Value)> {
-    let slices = spec.width / 4;
-    let streams = spec.streams;
-    let width = spec.width;
+    let slices = width / 4;
+    let streams = 4;
     let bind_scale = |val: &Value, name: &str| -> Result<(Value, [String; 4])> {
         let stored = val.storage_view()?;
         let flat = stored.shape() == [1, 1, 1, streams * width];
@@ -502,11 +542,10 @@ pub(super) fn emit_conditioned_ngram_gate(
     };
     let (sk_port, sk) = bind_scale(scale_k, "scale_k")?;
     let (sc_port, sc) = bind_scale(scale_c, "scale_c")?;
-    let sq_bound = match (scale_q, spec.query_norm) {
-        (Some(sq_val), Some((_, eps_q))) => Some((bind_scale(sq_val, "scale_q")?, eps_q)),
-        _ => None,
+    let sq_bound = match scale_q {
+        Some(v) => Some((bind_scale(v, "scale_q")?, spec.eps_q)),
+        None => None,
     };
-
     let eps_k_bits = spec.eps_k.to_bits();
     let eps_c_bits = spec.eps_c.to_bits();
     let div_bits = spec.divisor.to_bits();
@@ -770,7 +809,6 @@ pub(super) struct FusedResidualAddRms {
     pub sum_out: ValueId,
     pub norm_out: ValueId,
     pub streams: i32,
-    pub width: i32,
     pub skipped: Vec<NodeId>,
     pub flat_id: NodeId,
 }
@@ -786,7 +824,11 @@ pub(super) fn match_residual_add_rms(
     let mut claimed_outer: HashSet<NodeId> = HashSet::new();
 
     for (&flat_id, fusion) in flat_norms {
-        if fusion.tokens != 1 || fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048
+        if fusion.private_input_view.is_none()
+            || fusion.tokens != 1
+            || fusion.streams != 4
+            || fusion.width % 4 != 0
+            || fusion.width > 2048
         {
             continue;
         }
@@ -816,6 +858,12 @@ pub(super) fn match_residual_add_rms(
                 return Ok(true);
             }
             let inner_id = capture_node(&matched, "inner")?;
+            if [inner_id, outer_id]
+                .into_iter()
+                .any(|id| super::graph::replay_standard(graph, graph.node(id)).is_none())
+            {
+                return Ok(true);
+            }
             let inner_a = capture_value(&matched, "inner_a")?;
             let inner_b = capture_value(&matched, "inner_b")?;
             let outer_other = capture_value(&matched, "outer_other")?;
@@ -836,9 +884,7 @@ pub(super) fn match_residual_add_rms(
         let Some((inner_id, inner_a, inner_b, outer_other, outer_other_first)) = selected else {
             continue;
         };
-        let Some(eps) = rms_epsilon(graph, fusion.norm) else {
-            continue;
-        };
+        let eps = fusion.epsilon;
         let Some((scale, skip_scale)) = resolve_ready_scale(
             graph,
             fusion.scale,
@@ -855,6 +901,14 @@ pub(super) fn match_residual_add_rms(
             None => true,
             Some(pid) => order_pos.get(&pid).is_some_and(|&p| p < outer_pos),
         };
+        if let Some(id) = skip_scale
+            && super::graph::replay_standard(graph, graph.node(id)).is_none()
+        {
+            continue;
+        }
+        if scale != fusion.scale && skip_scale.is_none() {
+            continue;
+        }
         if !ready(inner_a) || !ready(inner_b) || !ready(outer_other) {
             continue;
         }
@@ -876,7 +930,6 @@ pub(super) fn match_residual_add_rms(
                 sum_out,
                 norm_out: fusion.output,
                 streams: fusion.streams,
-                width: fusion.width,
                 skipped,
                 flat_id,
             },
@@ -888,7 +941,9 @@ pub(super) fn match_residual_add_rms(
 #[allow(clippy::too_many_arguments)]
 pub(super) fn emit_residual_add_rms(
     builder: &mut Builder,
-    spec: &FusedResidualAddRms,
+    width: i32,
+    epsilon: f32,
+    other_first: bool,
     inner_a: &Value,
     inner_b: &Value,
     outer_other: &Value,
@@ -896,9 +951,8 @@ pub(super) fn emit_residual_add_rms(
     sum_out: Tensor,
     norm_out: Tensor,
 ) -> Result<(Value, Value)> {
-    let slices = spec.width / 4;
-    let streams = spec.streams;
-    let width = spec.width;
+    let slices = width / 4;
+    let streams = 4;
     let stored_scale = scale.storage_view()?;
     let flat_scale = stored_scale.shape() == [1, 1, 1, streams * width];
     let scale_port = if flat_scale { &stored_scale } else { scale };
@@ -913,8 +967,8 @@ pub(super) fn emit_residual_add_rms(
     let rs1 = read_scale("local + 128");
     let rs2 = read_scale("local + 256");
     let rs3 = read_scale("local + 384");
-    let eps_bits = spec.eps.to_bits();
-    let combine = if spec.outer_other_first {
+    let eps_bits = epsilon.to_bits();
+    let combine = if other_first {
         "other + (a + b)"
     } else {
         "(a + b) + other"
@@ -1030,16 +1084,7 @@ MAIN_FUNCTION($0) {{
 // ---------------------------------------------------------------------------
 
 pub(super) struct FusedNgramHash {
-    pub past_tokens: ValueId,
-    pub token_ids: ValueId,
-    pub present_tokens: ValueId,
-    pub indices: ValueId,
-    pub context: usize,
-    pub heads_per_order: usize,
-    pub eos_token: i64,
-    pub multipliers: Vec<i64>,
-    pub head_vocab_sizes: Vec<i64>,
-    pub head_offsets: Vec<i64>,
+    pub op: NgramIndex,
     pub skipped: Vec<NodeId>,
 }
 
@@ -1069,6 +1114,108 @@ fn match_slice_1d(
         return None;
     }
     Some(data)
+}
+
+// Specialization drops axes, tables and slice bounds. Every parameter
+// must be immutable, including on the compact host path without Selection.
+fn valid_index_source(g: &Graph, body: &HashSet<NodeId>, op: &NgramIndex) -> bool {
+    if !nxrt_optimizer::selection::observable(g, op.indices) && g.consumers(op.indices).is_empty() {
+        return false;
+    }
+    for &id in body {
+        let n = g.node(id);
+        if g.effective_opset(n).unwrap_or(0) < 18 || !matches!(n.outputs(), [Some(_)]) {
+            return false;
+        }
+        let out = n.outputs()[0].unwrap();
+        let expected = if matches!(n.op_type.as_str(), "Not" | "Equal" | "And") {
+            DataType::Bool
+        } else {
+            DataType::Int64
+        };
+        if g.value(out).dtype() != expected {
+            return false;
+        }
+        if !n
+            .attributes
+            .iter()
+            .all(|(key, v)| match (n.op_type.as_str(), key.as_str()) {
+                ("Concat", "axis") => v.as_int().is_some(),
+                ("Mod", "fmod") => v.as_int() == Some(0),
+                ("Reshape", "allowzero") => matches!(v.as_int(), Some(0 | 1)),
+                _ => false,
+            })
+        {
+            return false;
+        }
+        if n.op_type == "Reshape" {
+            let [Some(data), Some(sh)] = n.inputs() else {
+                return false;
+            };
+            let Ok(target) = logical_shape(g, out) else {
+                return false;
+            };
+            if let Some(parent) = g.value(*sh).producer().filter(|p| body.contains(p)) {
+                let shape = g.node(parent);
+                if !standard(shape, "Shape")
+                    || shape.inputs().len() != 1
+                    || !shape.inputs()[0]
+                        .is_some_and(|v| logical_shape(g, v).ok().as_ref() == Some(&target))
+                {
+                    return false;
+                }
+            } else {
+                let (Ok(shape), Some(dims)) =
+                    (logical_shape(g, *data), read_const_i64_values(g, *sh))
+                else {
+                    return false;
+                };
+                if nxrt_ir::shape_transform::reshape(
+                    &shape,
+                    &dims,
+                    n.attr("allowzero").and_then(Attribute::as_int) == Some(1),
+                )
+                .ok()
+                    != Some(target)
+                {
+                    return false;
+                }
+            }
+        }
+        for (slot, v) in n.inputs().iter().enumerate() {
+            let Some(v) = *v else { continue };
+            if g.value(v).producer().is_some_and(|p| body.contains(&p)) {
+                continue;
+            }
+            if v == op.token_ids || v == op.past_tokens {
+                if !matches!(
+                    (n.op_type.as_str(), slot),
+                    ("Shape", 0) | ("Concat" | "Mul", 0 | 1)
+                ) {
+                    return false;
+                }
+                continue;
+            }
+            if !super::graph::index_parameter(n, slot)
+                || g.value(v).dtype() != DataType::Int64
+                || g.inputs().contains(&v)
+            {
+                return false;
+            }
+            if !g.is_constant_initializer(v)
+                && !g.value(v).producer().is_some_and(|p| {
+                    let c = g.node(p);
+                    standard(c, "Constant")
+                        && c.inputs().is_empty()
+                        && c.outputs() == [Some(v)]
+                        && c.attributes.len() == 1
+                })
+            {
+                return false;
+            }
+        }
+    }
+    true
 }
 
 pub(super) fn match_ngram_hash(
@@ -1309,7 +1456,7 @@ pub(super) fn match_ngram_hash(
                 // prev_val = Reshape(Slice(history, context - shift, -shift), query_shape)
                 let prev_reshape_id = graph.value(*prev_val).producer()?;
                 let prev_reshape = graph.node(prev_reshape_id);
-                if !standard(prev_reshape, "Reshape") || !prev_reshape.attributes.is_empty() {
+                if !standard(prev_reshape, "Reshape") {
                     return None;
                 }
                 internal_nodes.insert(prev_reshape_id);
@@ -1428,7 +1575,7 @@ pub(super) fn match_ngram_hash(
                     }
                     let reshape_id = graph.uses(*sl_out)[0].0;
                     let reshape_node = graph.node(reshape_id);
-                    if !standard(reshape_node, "Reshape") || !reshape_node.attributes.is_empty() {
+                    if !standard(reshape_node, "Reshape") {
                         return None;
                     }
                     let [Some(r_in), Some(r_sh)] = reshape_node.inputs() else {
@@ -1513,24 +1660,26 @@ pub(super) fn match_ngram_hash(
                 return None;
             }
 
+            let op = NgramIndex {
+                past_tokens: *past_tokens,
+                token_ids,
+                present_tokens: Some(present_tokens),
+                indices: *indices_val,
+                eos_token,
+                multipliers,
+                head_vocab_sizes,
+                head_offsets,
+            };
+            op.geometry(graph)?;
+            if !valid_index_source(graph, &internal_nodes, &op) {
+                return None;
+            }
             let skipped: Vec<NodeId> = internal_nodes
                 .into_iter()
                 .filter(|&n| n != concat_id)
                 .collect();
 
-            Some(FusedNgramHash {
-                past_tokens: *past_tokens,
-                token_ids,
-                present_tokens,
-                indices: *indices_val,
-                context,
-                heads_per_order,
-                eos_token,
-                multipliers,
-                head_vocab_sizes,
-                head_offsets,
-                skipped,
-            })
+            Some(FusedNgramHash { op, skipped })
         })() else {
             continue;
         };
@@ -1542,11 +1691,14 @@ pub(super) fn match_ngram_hash(
 
 /// Match a single-token `NGramLookup` hash graph directly from its output
 /// `indices` value, so compact row selection can bypass the general host body.
-pub(super) fn match_ngram_hash_for_indices(
-    graph: &Graph,
-    indices: ValueId,
-) -> Option<FusedNgramHash> {
+pub(super) fn match_ngram_hash_for_indices(graph: &Graph, indices: ValueId) -> Option<NgramIndex> {
     let concat_id = graph.value(indices).producer()?;
+    let n = graph.node(concat_id);
+    if n.domain() == crate::drift::DRIFT_DOMAIN {
+        let op = NgramIndex::parse(n, graph.effective_opset(n)?)?;
+        op.geometry(graph)?;
+        return (op.indices == indices).then_some(op);
+    }
     let order = graph.topological_order().ok()?;
     let order_pos: HashMap<NodeId, usize> = order
         .iter()
@@ -1555,20 +1707,21 @@ pub(super) fn match_ngram_hash_for_indices(
         .collect();
     let empty = HashSet::new();
     let mut matched = match_ngram_hash(graph, &[concat_id], &order_pos, &empty);
-    (matched.len() == 1).then(|| matched.pop().unwrap().1)
+    (matched.len() == 1).then(|| matched.pop().unwrap().1.op)
 }
 
 pub(super) fn emit_ngram_hash(
     builder: &mut Builder,
-    spec: &FusedNgramHash,
+    spec: &NgramIndex,
+    fused: bool,
     past_tokens: &Value,
     token_ids: &Value,
     present_out: Tensor,
     indices_out: Tensor,
-) -> Result<(Value, Value)> {
-    let context = spec.context;
+) -> Result<(Option<Value>, Value)> {
+    let context = spec.multipliers.len() - 1;
     let size = context + 1;
-    let h = spec.heads_per_order;
+    let h = spec.head_vocab_sizes.len() / context;
     let total_heads = context * h;
     let idx_slices = total_heads / 2;
     let past_slices = (2 * context).div_ceil(4);
@@ -1662,6 +1815,17 @@ pub(super) fn emit_ngram_hash(
         .unwrap();
     }
 
+    let history = format!(
+        r#"
+  uint hist_lo[{context}];
+  uint hist_hi[{context}];
+{load_hist}
+  int4 tv = args.token_ids.Read(0, 0, 0);
+  uint tok_lo = ucl::Reinterpret<int, uint>(tv.x);
+  uint tok_hi = ucl::Reinterpret<int, uint>(tv.y);
+"#
+    );
+    let store = if fused { write_present.as_str() } else { "" };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -1675,14 +1839,8 @@ MAIN_FUNCTION($0) {{
   const uint kOffLo[{total_heads}] = {{ {off_lo} }};
   const uint kOffHi[{total_heads}] = {{ {off_hi} }};
 
-  uint hist_lo[{context}];
-  uint hist_hi[{context}];
-{load_hist}
-  int4 tv = args.token_ids.Read(0, 0, 0);
-  uint tok_lo = ucl::Reinterpret<int, uint>(tv.x);
-  uint tok_hi = ucl::Reinterpret<int, uint>(tv.y);
-
-{write_present}
+{history}
+{store}
 
   if (tid >= {idx_slices}) return;
 
@@ -1784,22 +1942,63 @@ MAIN_FUNCTION($0) {{
     let tok_in = builder.reshape(token_ids, tok_flat.shape())?;
     let pres_flat = Tensor::new([1, 1, 1, (2 * context) as i32], Scalar::I32)?;
     let idx_flat = Tensor::new([1, 1, 1, (2 * total_heads) as i32], Scalar::I32)?;
-    // SAFETY: 1 workgroup of `threads` lanes writes disjoint slices of present_tokens and indices.
-    let mut out = unsafe {
-        builder.shader(
-            &source,
-            &[(c"past_tokens", &past_in), (c"token_ids", &tok_in)],
-            &[(c"present_tokens", pres_flat), (c"indices", idx_flat)],
-            Some([threads as u32, 1, 1]),
-            Some([threads as u32, 1, 1]),
-        )?
-    };
-    let idx_v = out.pop().expect("indices");
-    let pres_v = out.pop().expect("present_tokens");
-    let pres_out = if present_out.shape() == pres_flat.shape() {
-        pres_v
+    let inputs = [(c"past_tokens", &past_in), (c"token_ids", &tok_in)];
+    let dispatch = Some([threads as u32, 1, 1]);
+    let (pres_v, idx_v) = if fused {
+        // SAFETY: a lane owns at most one disjoint slice in each output.
+        let mut pair = unsafe {
+            builder.shader(
+                &source,
+                &inputs,
+                &[(c"present_tokens", pres_flat), (c"indices", idx_flat)],
+                dispatch,
+                dispatch,
+            )?
+        };
+        let i = pair.pop().expect("indices");
+        (pair.pop(), i)
     } else {
-        builder.reshape(&pres_v, present_out.shape())?
+        // Keep history and lookup independent in the disabled arm. Both read the
+        // original input so the shift cannot change this token's lookup.
+        let shift = format!(
+            r#"MAIN_FUNCTION($0) {{
+ int tid=ucl::GetGlobalId<0>();
+ {history}
+ {write_present}
+ }}"#
+        );
+        // SAFETY: each dispatch writes only its own output, one int4 per lane.
+        unsafe {
+            let p = if spec.present_tokens.is_some() {
+                Some(
+                    builder.shader(
+                        &shift,
+                        &inputs,
+                        &[(c"present_tokens", pres_flat)],
+                        dispatch,
+                        dispatch,
+                    )?[0]
+                        .clone(),
+                )
+            } else {
+                None
+            };
+            let i = builder.shader(
+                &source,
+                &inputs,
+                &[(c"indices", idx_flat)],
+                dispatch,
+                dispatch,
+            )?[0]
+                .clone();
+            (p, i)
+        }
+    };
+    let pres_out = match pres_v {
+        Some(v) if present_out.shape() != pres_flat.shape() => {
+            Some(builder.reshape(&v, present_out.shape())?)
+        }
+        other => other,
     };
     let idx_out = if indices_out.shape() == idx_flat.shape() {
         idx_v

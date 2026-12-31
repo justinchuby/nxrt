@@ -1,0 +1,22 @@
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "rgb_peak_normalization"
+  input { name: "rgb" type { tensor_type { elem_type: 2 shape {
+    dim { dim_value: 1 } dim { dim_value: 320 } dim { dim_value: 320 } dim { dim_value: 3 }
+  } } } }
+  initializer { name: "one" data_type: 1 float_data: 1 }
+  initializer { name: "mean" data_type: 1 dims: 3 float_data: 0.485 float_data: 0.456 float_data: 0.406 }
+  initializer { name: "std" data_type: 1 dims: 3 float_data: 0.229 float_data: 0.224 float_data: 0.225 }
+  node { input: "rgb" output: "pixels" op_type: "Cast" attribute { name: "to" type: INT i: 1 } }
+  node { input: "pixels" output: "peak" op_type: "ReduceMax" attribute { name: "keepdims" type: INT i: 0 } }
+  node { input: "peak" input: "one" output: "scale" op_type: "Max" }
+  node { input: "pixels" input: "scale" output: "unit" op_type: "Div" }
+  node { input: "unit" input: "mean" output: "centered" op_type: "Sub" }
+  node { input: "centered" input: "std" output: "normalized" op_type: "Div" }
+  node { input: "normalized" output: "input" op_type: "Transpose"
+         attribute { name: "perm" type: INTS ints: 0 ints: 3 ints: 1 ints: 2 } }
+  output { name: "input" type { tensor_type { elem_type: 1 shape {
+    dim { dim_value: 1 } dim { dim_value: 3 } dim { dim_value: 320 } dim { dim_value: 320 }
+  } } } }
+}

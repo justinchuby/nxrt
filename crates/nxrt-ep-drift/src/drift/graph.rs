@@ -40,18 +40,37 @@ mod group;
 mod half_attention;
 mod prepare;
 mod scatter_pairs;
-mod selection;
-pub(crate) use half_attention::dense_float_source;
+pub(crate) use half_attention::{dense_float_source, dense_float_tiles};
+use nxrt_optimizer::selection;
 mod admission;
+mod fixed;
+pub(crate) use fixed::FuseIndex;
+pub(crate) use fixed::FuseRotary;
+use fixed::Q8KvPair;
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+pub(in crate::drift) use fixed::check_replay;
+pub(super) use fixed::streams as stream_calls;
+pub(crate) use fixed::{FuseDense, FuseRounded};
+pub(crate) use fixed::{FuseElementsPair, FuseTensorPair};
+pub(crate) use fixed::{
+    FuseJoint, FuseMixed, FusePacked, FuseProjectionPair, FuseQ8Gate, FuseQ8Pair, FuseRouter,
+    FuseSplit,
+};
+pub(crate) use fixed::{FuseNgram, FuseStreamRms};
+pub(super) use fixed::{Ngram, NgramIndex, index_parameter};
+pub(crate) use plan::FuseGatedRms;
 mod half_causal;
 mod half_layer;
 mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
+mod overlap;
+pub(crate) use math29::split::wire::FuseSplitGlu;
 pub(crate) mod prefix;
 mod row_layer;
 mod snake;
+mod standalone;
 mod transfer;
 pub(crate) use admission::*;
 
@@ -294,6 +313,8 @@ macro_rules! upgrade {
 mod bindings;
 mod emission;
 mod plan;
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+pub(in crate::drift) mod replay;
 fn compile_graph(
     shifted_filters: &dyn Fn(usize) -> bool,
     device: &Device,
@@ -325,26 +346,31 @@ fn compile_graph(
     let api = &stage;
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
-    let prepared = prepare::prepare(api, &device_info, subgroup, graph)?;
-    let graph = prepared.as_ref();
-
-    let plan = plan::discover(
-        graph,
-        &device_info,
-        subgroup,
-        aliased_outputs,
-        #[cfg(feature = "fusion-ablation")]
-        api,
-    )?;
+    let prepared;
+    let plan = if let Some(lowered) = plan::lowered(graph, subgroup)? {
+        lowered
+    } else {
+        prepared = prepare::prepare(api, &device_info, subgroup, graph)?;
+        plan::discover(
+            prepared.as_ref(),
+            &device_info,
+            subgroup,
+            aliased_outputs,
+            #[cfg(feature = "fusion-ablation")]
+            api,
+        )?
+    };
+    let graph = plan.layout.graph;
     let mut builder = device.builder()?;
     let inputs = bindings::bind(
-        &plan,
+        &plan.layout,
         &mut builder,
         shifted_filters,
         chunk_limit,
         row_compiler,
     )?;
     let emission::Program {
+        revision,
         builder,
         outputs,
         index_status,
@@ -360,6 +386,7 @@ fn compile_graph(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
+    drop(revision);
     let compile_started = graph_timer();
     #[cfg(feature = "fusion-ablation")]
     let mut builder = builder;
@@ -383,59 +410,6 @@ fn compile_graph(
         );
     }
     Ok((executable, index_status, bindings, row_bindings))
-}
-
-/// Metal links a trailing Add to a single-output shader already. A paired
-/// dispatch has two independent destinations, so bind each private channel
-/// add at the corresponding store. Never pull a later bias producer forward.
-fn bind_packed_bias(
-    mut admit: impl FnMut(NodeId, ValueId, &mut std::collections::HashSet<NodeId>) -> bool,
-    graph: &Graph,
-    matcher: &MatchSession<'_>,
-    builder: &mut Builder,
-    skipped: &mut std::collections::HashSet<NodeId>,
-    values: &mut HashMap<ValueId, Value>,
-    mut outputs: [ValueId; 2],
-) -> Result<([ValueId; 2], [Option<Value>; 2])> {
-    let mut biases = [None, None];
-
-    for (output, slot) in outputs.iter_mut().zip(&mut biases) {
-        let [add] = *graph.consumers(*output).as_slice() else {
-            continue;
-        };
-        if skipped.contains(&add)
-            || graph.node(add).op_type != "Add"
-            || !graph.node(add).attributes.is_empty()
-        {
-            continue;
-        }
-        let Some(matched) = matcher
-            .match_at_where(&PACKED_BIAS_PATTERN, add, closed_options(), |m| {
-                Ok(no_artifacts_or_overload(graph, m) && capture_value(m, "proj")? == *output)
-            })
-            .map_err(|e| unsupported(graph.node(add), e))?
-        else {
-            continue;
-        };
-        let bias = capture_value(&matched, "bias").map_err(|e| unsupported(graph.node(add), e))?;
-        let result = capture_value(&matched, "out").map_err(|e| unsupported(graph.node(add), e))?;
-        let shape = logical_shape(graph, *output)?;
-        let Some(&width) = shape.last() else { continue };
-        if graph.value(bias).dtype() != DataType::Float32
-            || graph.value(result).dtype() != DataType::Float32
-            || logical_shape(graph, result)? != shape
-            || logical_shape(graph, bias)?.as_slice() != [width]
-            || (!values.contains_key(&bias) && !graph.is_constant_initializer(bias))
-        {
-            continue;
-        }
-        if !admit(add, result, skipped) {
-            continue;
-        }
-        *slot = Some(bind_value(graph, builder, values, bias)?);
-        *output = result;
-    }
-    Ok((outputs, biases))
 }
 
 fn bind_value(
@@ -530,6 +504,7 @@ fn shape_dependencies(graph: &Graph, value: ValueId) -> String {
     detail
 }
 
+pub(super) use plan::replay_standard;
 mod views;
 use views::*;
 pub(super) use views::{constant_i64, int64_fill_value, logical_shape, tensor};
@@ -551,16 +526,29 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
+        "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
+        // Products have a dedicated standalone implementation in GraphOp::resolve.
+        _ if node.domain() == crate::drift::DRIFT_DOMAIN => !matches!(
+            fixed::select(graph, node),
+            None | Some(fixed::Kernel::Product(_))
+        ),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),
-        "RotaryEmbedding" => half_layout::indexed_rotary(graph, node),
+        "RotaryEmbedding" => half_layout::packed_rotary(graph, node),
         "RMSNormalization" => half_rms::epsilon(graph, node).is_some(),
         _ => math29::standalone(graph, node),
     };
     if !supported {
         return false;
     }
-    let slots = node.inputs();
+    let slots = match node.inputs() {
+        [slots @ .., None]
+            if matches!(fixed::select(graph, node), Some(fixed::Kernel::Permuted(_))) =>
+        {
+            slots
+        }
+        slots => slots,
+    };
     slots
         .iter()
         .enumerate()
@@ -575,7 +563,7 @@ pub(crate) fn prepare_graph_op(api: Api, graph: &Graph, node: &Node) -> Result<B
         .map_err(|e| invalid(format!("isolate Drift operation {}: {e}", node.name)))?;
     // The standalone ABI binds weights through its input slots on each run.
     region.clear_initializers();
-    prepare(api, &region)
+    standalone::prepare_call(api, graph, node, region)
 }
 
 pub(crate) fn prepare(api: Api, graph: &Graph) -> Result<Box<dyn Kernel>> {
@@ -648,14 +636,7 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
         }
         "MaxPool" | "AveragePool" | "LpPool" => is_window_pool(node, version),
         "Dropout" => crate::dropout::Dropout::legacy_identity(node, version),
-        "Pow" => {
-            version >= 7
-                && node.attributes.is_empty()
-                && matches!(node.inputs(), [Some(_), Some(_)])
-        }
-        "Log" | "Exp" | "Tanh" => {
-            version >= 6 && node.attributes.is_empty() && matches!(node.inputs(), [Some(_)])
-        }
+        _ if pointwise(node, version).is_some() => true,
         _ if crate::region::Activation::piecewise_code(node, version).is_some() => {
             node.inputs().len() == if node.op_type == "PRelu" { 2 } else { 1 }
                 && node.inputs().iter().all(Option::is_some)
@@ -713,10 +694,12 @@ use spatial::*;
 
 mod execution;
 pub(crate) use execution::SymbolicGraph;
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(super) use execution::import_input;
 use execution::*;
 #[cfg(test)]
 mod tests;
+#[cfg(test)]
+mod tests_fixed_cache;
 #[cfg(test)]
 use tests::{group_graph, run_static_metal, run_typed_metal};

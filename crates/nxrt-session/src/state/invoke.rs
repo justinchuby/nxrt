@@ -82,6 +82,41 @@ pub struct InvocationPort {
     append: Option<(usize, String)>,
 }
 
+impl InvocationPort {
+    fn bind_dimensions(
+        &self,
+        actual: &[usize],
+        symbols: &mut HashMap<nxrt_ir::SymbolId, usize>,
+    ) -> Result<()> {
+        let name = &self.name;
+        let InvocationType::Tensor {
+            shape: Some(shape), ..
+        } = &self.kind
+        else {
+            return Ok(());
+        };
+        if shape.len() != actual.len() {
+            return Err(rejected(format!(
+                "input {name:?} requires rank {}, got {:?}, supply all declared axes",
+                shape.len(),
+                actual
+            )));
+        }
+        for (axis, (&dim, &extent)) in shape.iter().zip(actual).enumerate() {
+            let expected = match dim {
+                nxrt_ir::Dim::Static(n) => n,
+                nxrt_ir::Dim::Symbolic(id) => *symbols.entry(id).or_insert(extent),
+            };
+            if extent != expected {
+                return Err(rejected(format!(
+                    "input {name:?} axis {axis} must match state extent {expected} for {dim:?}, got shape {actual:?}, align the invocation inputs"
+                )));
+            }
+        }
+        Ok(())
+    }
+}
+
 #[derive(Default)]
 pub struct InvocationOutputs {
     outputs: HashMap<String, SessionOutput>,
@@ -158,6 +193,44 @@ impl InvocationSession {
     /// Does not change existing snapshots, graph placement or row dispatch.
     pub fn set_state_allocator(&mut self, allocator: crate::HostTensorAllocator) {
         self.state_allocator = Some(allocator);
+    }
+
+    /// Check the complete named tensor shape signature before choosing a
+    /// prepared session. No tensor data, state, allocation from an owner or
+    /// provider execution is needed. Unknown ranks impose no constraint.
+    /// This does not check dtypes, state compatibility, capacity or contents.
+    /// [Self::invoke] still validates the actual call.
+    pub fn check_tensor_shapes(&self, shapes: &[(&str, &[usize])]) -> Result<()> {
+        let mut symbols = HashMap::new();
+        let mut seen = HashSet::with_capacity(shapes.len().min(self.inputs.len()));
+        for &(name, shape) in shapes {
+            let Some(&index) = self.by_name.get(name) else {
+                return Err(rejected(format!(
+                    "unknown tensor input {name:?}, check inputs()"
+                )));
+            };
+            let port = &self.inputs[index];
+            if !matches!(port.kind, InvocationType::Tensor { .. }) {
+                return Err(rejected(format!(
+                    "input {name:?} is not a tensor, supply only tensor shapes"
+                )));
+            }
+            if !seen.insert(index) {
+                return Err(rejected(format!(
+                    "duplicate input {name:?}, bind each shape once"
+                )));
+            }
+            port.bind_dimensions(shape, &mut symbols)?;
+        }
+        for (index, port) in self.inputs.iter().enumerate() {
+            if matches!(port.kind, InvocationType::Tensor { .. }) && !seen.contains(&index) {
+                return Err(rejected(format!(
+                    "missing tensor shape for {:?}, supply all tensor input shapes",
+                    port.name
+                )));
+            }
+        }
+        Ok(())
     }
 
     fn kv_plan(&self) -> Option<&KvPlan> {
@@ -334,31 +407,7 @@ impl InvocationSession {
             matches!(&self.execution, Execution::Rows {rows, ..} if rows.needs_dimension_join());
         if split || !symbols.is_empty() || self.kv_plan().is_some_and(KvPlan::has_tensor_history) {
             for (name, value) in tensors.iter() {
-                let InvocationType::Tensor {
-                    shape: Some(shape), ..
-                } = &self.inputs[self.by_name[name]].kind
-                else {
-                    continue;
-                };
-                if shape.len() != value.shape().len() {
-                    return Err(rejected(format!(
-                        "input {name:?} requires rank {}, got {:?}, supply all declared axes",
-                        shape.len(),
-                        value.shape()
-                    )));
-                }
-                for (axis, (&dim, &extent)) in shape.iter().zip(value.shape()).enumerate() {
-                    let expected = match dim {
-                        nxrt_ir::Dim::Static(n) => n,
-                        nxrt_ir::Dim::Symbolic(id) => *symbols.entry(id).or_insert(extent),
-                    };
-                    if extent != expected {
-                        return Err(rejected(format!(
-                            "input {name:?} axis {axis} must match state extent {expected} for {dim:?}, got shape {:?}, align the invocation inputs",
-                            value.shape()
-                        )));
-                    }
-                }
+                self.inputs[self.by_name[name]].bind_dimensions(value.shape(), &mut symbols)?;
             }
         }
         if let Some(missing) = self

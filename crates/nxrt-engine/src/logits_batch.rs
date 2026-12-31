@@ -566,18 +566,18 @@ mod tests {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_ir::{DataType, Graph, static_shape};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use nxrt_session::{HostTensorAllocator, InferenceSession};
     fn context(
         limit: u64,
     ) -> (
         HostTensorAllocator,
-        ProcessMemoryManager,
-        Arc<LedgerGovernor>,
+        AllocationRegistry,
+        Arc<MemoryLedger>,
         CpuBufferMemory,
     ) {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,

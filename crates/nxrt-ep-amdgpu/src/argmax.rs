@@ -92,11 +92,7 @@ impl Spec {
             return Err(invalid("bind a nonempty reduced axis"));
         }
         let concrete = nxrt_ir::as_static_shape(shape);
-        if layout.strides.is_some()
-            && !concrete
-                .as_ref()
-                .is_some_and(|shape| layout.is_contiguous(shape))
-        {
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape) {
             return Err(invalid("materialize noncontiguous input before binding"));
         }
         if let Some(shape) = concrete {

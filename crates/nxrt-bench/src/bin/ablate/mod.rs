@@ -2,6 +2,7 @@ mod discovery;
 mod inputs;
 use discovery::Catalog;
 mod provider;
+mod reload;
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_optimizer::ablation::{Ablation, Fusion};
 use nxrt_session::{InferenceSession, Tensor};
@@ -15,12 +16,18 @@ pub struct Args {
     /// Enumerate enrolled rules, including required and opaque boundaries.
     #[arg(long)]
     list: bool,
-    /// Discover a host plugin through its optional V1 extension. Use --ep for its provider name.
+    /// Discover a trusted V1 plugin. --ep amdgpu selects Native strict Device execution.
     #[arg(long)]
     plugin: bool,
+    /// Select masked region or aggregate recording for the strict AMDGPU plugin.
+    #[arg(long,requires="plugin",value_parser=["masked","aggregate"])]
+    amdgpu_profile: Option<String>,
     /// Verify selection and output parity without timing.
     #[arg(long)]
     verify_only: bool,
+    /// After validation, reload the final ONNX graph with optional graph rewrites disabled.
+    #[arg(long)]
+    verify_reload: bool,
     /// Disable named rules independently of family alternatives. Implied by the all sweep.
     #[arg(long)]
     exact: bool,
@@ -55,6 +62,18 @@ fn report(policy: &Ablation) -> Value {
     Value::Object(policy.snapshot().into_iter().map(|(r,c)|(format!("{}/{}",r.key().0,r.key().1),
         json!({"attempts":c.attempts,"proposals":c.proposals,"changed":c.changed,"skipped":c.skipped}))).collect())
 }
+// Empty plugin reports are not executable work. Normalize them before
+// comparing either the rendered plan or the compiler evidence.
+fn partitions(policy: &Ablation) -> Vec<Vec<String>> {
+    policy
+        .partitions()
+        .into_iter()
+        .filter_map(|mut ops| {
+            ops.retain(|op| !op.trim().is_empty());
+            (!ops.is_empty()).then_some(ops)
+        })
+        .collect()
+}
 fn plan(s: &InferenceSession, policy: &Ablation) -> Result<Vec<String>> {
     let g = s.graph();
     Ok(g.topological_order()
@@ -65,8 +84,7 @@ fn plan(s: &InferenceSession, policy: &Ablation) -> Result<Vec<String>> {
             format!("{}::{}", n.domain(), n.op_type)
         })
         .chain(
-            policy
-                .partitions()
+            partitions(policy)
                 .into_iter()
                 .map(|ops| format!("partition {ops:?}")),
         )
@@ -75,25 +93,39 @@ fn plan(s: &InferenceSession, policy: &Ablation) -> Result<Vec<String>> {
 // A diagnostic counter alone cannot distinguish a committed rewrite from
 // a candidate replaced by a fallback. Compiler decisions additionally need
 // observable changes to the provider's executable plan.
-fn verified_change(on: &Ablation, off: &Ablation, original: &[String], other: &[String]) -> bool {
+fn verified_changes(
+    on: &Ablation,
+    off: &Ablation,
+    original: &[String],
+    other: &[String],
+) -> Vec<String> {
     if original == other {
-        return false;
+        return Vec::new();
     }
     let observed = off.snapshot();
-    let partitions = on.partitions();
-    let control = off.partitions();
-    let compiled = !partitions.is_empty() && !control.is_empty() && partitions != control;
-    on.snapshot().iter().any(|(rule, c)| {
-        !off.allows(rule)
-            && (if rule.descriptor().2 == "compiler" {
-                compiled && c.changed > 0
-            } else {
-                c.changed > 0 || c.proposals > 0
-            })
-            && observed
-                .get(rule)
-                .is_some_and(|x| x.skipped > 0 && x.changed == 0)
-    })
+    // A grouped control is invalid if any disabled implementation still
+    // ran, even when another member correctly reported a skip.
+    if observed
+        .iter()
+        .any(|(rule, c)| !off.allows(rule) && c.changed > 0)
+    {
+        return Vec::new();
+    }
+    let active = partitions(on);
+    let control = partitions(off);
+    let compiled = !active.is_empty() && !control.is_empty() && active != control;
+    on.snapshot()
+        .into_iter()
+        .filter(|(rule, c)| {
+            !off.allows(rule)
+                // Another rule may have changed the plan while this
+                // candidate was rejected by the partition boundary.
+                && c.changed > 0
+                && (rule.descriptor().2 != "compiler" || compiled)
+                && observed.get(rule).is_some_and(|x| x.skipped > 0)
+        })
+        .map(|(rule, _)| format!("{}/{}", rule.key().0, rule.key().1))
+        .collect()
 }
 
 #[test]
@@ -105,15 +137,65 @@ fn compiler_counter_without_different_committed_work_is_unverified() {
     assert!(!off.select(rule));
     let plan = ["MatMul".to_string()];
     let other = ["Transpose".to_string()];
-    assert!(!verified_change(&on, &off, &plan, &plan));
-    assert!(!verified_change(&on, &off, &plan, &other));
+    assert!(verified_changes(&on, &off, &plan, &plan).is_empty());
+    assert!(verified_changes(&on, &off, &plan, &other).is_empty());
     on.compiled_partition(plan.clone().into_iter());
+    off.compiled_partition(std::iter::empty());
+    off.compiled_partition(["  ".to_string()].into_iter());
+    assert!(verified_changes(&on, &off, &plan, &other).is_empty());
     off.compiled_partition(plan.clone().into_iter());
-    assert!(!verified_change(&on, &off, &plan, &other));
+    assert!(verified_changes(&on, &off, &plan, &other).is_empty());
     off.compiled_partition(other.clone().into_iter());
-    assert!(verified_change(&on, &off, &plan, &other));
+    assert_eq!(
+        verified_changes(&on, &off, &plan, &other),
+        ["test/projection"]
+    );
+    let hidden = Fusion::new("test", "hidden", "private", None);
+    let both = off.without_exact([hidden.clone()]);
+    both.changed(hidden);
+    assert!(verified_changes(&on, &both, &plan, &other).is_empty());
 }
 
+#[test]
+fn grouped_plan_change_never_credits_a_declined_proposal() {
+    let a = Fusion::new("test", "accepted", "private", None);
+    let b = Fusion::new("test", "rejected", "private", None);
+    let on = Ablation::default().observed();
+    let off = Ablation::default()
+        .without_exact([a.clone(), b.clone()])
+        .observed();
+    assert!(on.select(a.clone()));
+    assert!(on.propose(b.clone()));
+    assert!(!off.select(a));
+    assert!(!off.select(b));
+    assert_eq!(
+        verified_changes(&on, &off, &["fused".into()], &["source".into()]),
+        ["test/accepted"]
+    );
+}
+
+// Timing first use in a separate session would change the provider's
+// instance identity and omit lazy compilation from the qualifying run.
+// Capture once, publish only for arms that pass plan and output checks.
+#[derive(Default)]
+struct Startup {
+    provider_ms: f64,
+    session_ms: f64,
+    first_run_ms: f64,
+}
+impl Startup {
+    fn report(&self) -> Value {
+        json!({"provider_ms":self.provider_ms,"session_ms":self.session_ms,"first_run_ms":self.first_run_ms})
+    }
+}
+fn measure<T>(enabled: bool, ms: &mut f64, run: impl FnOnce() -> Result<T>) -> Result<T> {
+    let start = enabled.then(Instant::now);
+    let value = run()?;
+    if let Some(start) = start {
+        *ms = start.elapsed().as_secs_f64() * 1000.;
+    }
+    Ok(value)
+}
 fn sample(s: &mut InferenceSession, inputs: &[(&str, &Tensor)]) -> Result<f64> {
     let t = Instant::now();
     std::hint::black_box(s.run(inputs)?);
@@ -125,6 +207,10 @@ fn median(v: &mut [f64]) -> f64 {
 }
 impl Args {
     pub fn run(self) -> Result<()> {
+        ensure!(
+            self.amdgpu_profile.is_none() || (self.plugin && self.ep == "amdgpu"),
+            "--amdgpu-profile requires --plugin --ep amdgpu"
+        );
         let catalog = Catalog::discover(&self)?;
         let rules = &catalog.rules;
         if self.list {
@@ -155,27 +241,37 @@ impl Args {
             .context("provide --model model.onnx or --list")?;
         let (g, w) = nxrt_loader::load_model_with_weights(path, &Default::default())?;
         nxrt_session::diagnostics::enable_activation_memory_plan_for_process();
-        let build = |policy: Ablation| -> Result<(InferenceSession, u64)> {
+        let timed = !self.verify_only;
+        let build = |policy: Ablation| -> Result<(InferenceSession, u64, Startup)> {
+            let mut startup = Startup::default();
             let id = discovery::instance_id();
-            let ep = self.provider(policy.clone(), &catalog, id)?;
-            let s = InferenceSession::from_graph_with_provider(
-                g.clone(),
-                w.clone(),
-                path.parent().unwrap(),
-                ep,
-                None,
-            )?;
+            let ep = measure(timed, &mut startup.provider_ms, || {
+                self.provider(policy, &catalog, id)
+            })?;
+            let graph = g.clone();
+            let weights = w.clone();
+            let s = measure(timed, &mut startup.session_ms, || {
+                Ok(InferenceSession::from_graph_with_provider(
+                    graph,
+                    weights,
+                    path.parent().unwrap(),
+                    ep,
+                    None,
+                )?)
+            })?;
             ensure!(
                 s.execution_provider_fallback_report().is_none(),
                 "unexpected fallback"
             );
-            Ok((s, id))
+            Ok((s, id, startup))
         };
         let on = Ablation::default().observed();
-        let (mut reference, reference_id) = build(on.clone())?;
+        let (mut reference, reference_id, mut default_startup) = build(on.clone())?;
         let tensors = self.inputs(&reference)?;
         let inputs: Vec<_> = tensors.iter().map(|(n, t)| (n.as_str(), t)).collect();
-        let expected = reference.run(&inputs)?;
+        let expected = measure(timed, &mut default_startup.first_run_ms, || {
+            Ok(reference.run(&inputs)?)
+        })?;
         // A dynamic provider may defer final selection until its first Compute.
         catalog.import(&on, reference_id)?;
         let original = plan(&reference, &on)?;
@@ -244,7 +340,7 @@ impl Args {
                 Ablation::default().without(group.iter().cloned())
             }
             .observed();
-            let (mut control, control_id) = match build(off.clone()) {
+            let (mut control, control_id, mut disabled_startup) = match build(off.clone()) {
                 Ok(s) => s,
                 Err(e) => {
                     println!(
@@ -255,10 +351,13 @@ impl Args {
                     continue;
                 }
             };
-            let actual = control.run(&inputs)?;
+            let actual = measure(timed, &mut disabled_startup.first_run_ms, || {
+                Ok(control.run(&inputs)?)
+            })?;
             catalog.import(&off, control_id)?;
             let other = plan(&control, &off)?;
-            if !verified_change(&on, &off, &original, &other) {
+            let observed_rules = verified_changes(&on, &off, &original, &other);
+            if observed_rules.is_empty() {
                 println!(
                     "{}",
                     json!({"rules":names,"status":"unverified","stats":report(&off),"plan":other})
@@ -278,7 +377,7 @@ impl Args {
             if self.verify_only {
                 println!(
                     "{}",
-                    json!({"rules":names,"status":"verified","max_abs":max_error,"stats":report(&off),"plan":other})
+                    json!({"rules":names,"status":"verified","observed_rules":observed_rules,"max_abs":max_error,"stats":report(&off),"plan":other})
                 );
                 continue;
             }
@@ -300,13 +399,25 @@ impl Args {
             let (x, y) = (median(&mut a), median(&mut b));
             println!(
                 "{}",
-                json!({"rules":names,"status":"ok","plan":other,"stats":report(&off),"max_abs":max_error,"activation_peak_bytes":control.activation_memory_plan_stats().map(|p|p.peak_bytes),"default_ms":x,"disabled_ms":y,"speedup":y/x,"runs":self.runs})
+                json!({
+                    "rules":names,"observed_rules":observed_rules,"status":"ok","plan":other,
+                    "stats":report(&off),"max_abs":max_error,
+                    "activation_peak_bytes":control.activation_memory_plan_stats().map(|p|p.peak_bytes),
+                    "default_startup":default_startup.report(),
+                    "disabled_startup":disabled_startup.report(),
+                    "default_ms":x,"disabled_ms":y,"speedup":y/x,
+                    "warmup":self.warmup,"runs":self.runs
+                })
             );
         }
         ensure!(
             failures == 0,
             "{failures} ablation arms failed validation, inspect the JSON status and check --list"
         );
+        if self.verify_reload {
+            drop((g, w, on));
+            self.verify_reload(&catalog, reference, &inputs, expected, &original)?;
+        }
         Ok(())
     }
 }

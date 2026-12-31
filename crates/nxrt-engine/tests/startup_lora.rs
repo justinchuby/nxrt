@@ -213,72 +213,25 @@ fn startup_lora_invalid_source_does_not_publish_and_corrected_registration_retri
     Ok(())
 }
 
-struct ProcessPolicy {
-    manager: nxrt_memory_governor::ProcessMemoryManager,
-    host: std::sync::Mutex<Option<nxrt_engine::HostMemoryAuthority>>,
-    device: std::sync::Mutex<Option<nxrt_engine::DeviceMemoryAuthority>>,
-}
-impl nxrt_engine::MemoryAuthorityProvider for ProcessPolicy {
-    fn host_authority(
-        &self,
-        host: u64,
-        disk: u64,
-    ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
-        let mut shared = self.host.lock().unwrap();
-        let authority =
-            shared.get_or_insert_with(|| nxrt_engine::HostMemoryAuthority::new(host, disk));
-        anyhow::ensure!(
-            authority.host_limit() == host && authority.disk_limit() == disk,
-            "test policy must keep one unchanged Host/Disk authority across retry"
-        );
-        Ok(authority.clone())
-    }
-    fn process_memory_manager(&self) -> nxrt_memory_governor::ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn validate_limit(
-        &self,
-        _: &nxrt_engine::DeviceCompatibilityDomain,
-        _: nxrt_engine::ResourceLimit,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &nxrt_engine::DeviceCompatibilityDomain,
-        bytes: u64,
-    ) -> anyhow::Result<nxrt_engine::DeviceMemoryAuthority> {
-        let mut shared = self.device.lock().unwrap();
-        let authority = shared
-            .get_or_insert_with(|| nxrt_engine::DeviceMemoryAuthority::new(domain.clone(), bytes));
-        anyhow::ensure!(
-            authority.domain() == domain && authority.limit_bytes() == bytes,
-            "test device authority must remain unchanged across retry"
-        );
-        Ok(authority.clone())
-    }
-}
-
 #[test]
 fn startup_lora_process_budget_refusal_releases_and_same_authority_retries() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("budgeted.gguf");
     let tokens = package(root.path(), &path, true, false)?;
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: 1,
         ..ProcessMemoryLimits::UNLIMITED
     })?;
-    let policy = std::sync::Arc::new(ProcessPolicy {
-        manager: manager.clone(),
-        host: Default::default(),
-        device: Default::default(),
-    });
+    let policy = std::sync::Arc::new(nxrt_engine::ResourceManager::with_registry(
+        nxrt_engine::ResourceLimits::default().vram_limit,
+        manager.clone(),
+    ));
     // KV descriptor backing is charged during load, before request admission.
     let load = || {
-        Engine::from_dir_with_memory_authority_provider(
+        Engine::from_dir_with_resources(
             root.path(),
             config(path.clone(), -1.0, false),
             policy.clone(),
@@ -315,11 +268,8 @@ fn startup_lora_process_budget_refusal_releases_and_same_authority_retries() -> 
         "failed request and dropped Engine release every admitted owner after refusal"
     );
     manager.set_process_limit(Tier::Host, 64 * 1024 * 1024)?;
-    let mut engine = Engine::from_dir_with_memory_authority_provider(
-        root.path(),
-        config(path, -1.0, false),
-        policy,
-    )?;
+    let mut engine =
+        Engine::from_dir_with_resources(root.path(), config(path, -1.0, false), policy)?;
     assert_eq!(
         engine.generate(request(false))?.token_ids,
         [tokens.negative; 2]
@@ -492,27 +442,22 @@ fn projection_layout(root: &Path, layout: ProjectionLayout) -> anyhow::Result<()
 fn startup_lora_worker_factory_rejects_changed_external_payload_and_retries_same_proof()
 -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
     let root = tempfile::tempdir()?;
     let external = tempfile::tempdir()?;
     let path = external.path().join("frozen.gguf");
     let tokens = package(root.path(), &path, true, false)?;
     let original = std::fs::read(&path)?;
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: 128 * 1024 * 1024,
         ..ProcessMemoryLimits::UNLIMITED
     })?;
-    let policy = std::sync::Arc::new(ProcessPolicy {
-        manager: manager.clone(),
-        host: Default::default(),
-        device: Default::default(),
-    });
+    let policy = std::sync::Arc::new(nxrt_engine::ResourceManager::with_registry(
+        nxrt_engine::ResourceLimits::default().vram_limit,
+        manager.clone(),
+    ));
     let config = config(path.clone(), 1.0, false);
-    let primary = Engine::from_dir_with_memory_authority_provider(
-        root.path(),
-        config.clone(),
-        policy.clone(),
-    )?;
+    let primary = Engine::from_dir_with_resources(root.path(), config.clone(), policy.clone())?;
     let factory = primary.native_cpu_worker_factory(root.path().to_owned(), config, policy)?;
     let before_host = primary.resource_snapshot().host_ram.used;
     let before_process = manager.process_used(Tier::Host);

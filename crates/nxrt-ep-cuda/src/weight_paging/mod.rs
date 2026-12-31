@@ -358,7 +358,7 @@ impl CudaWeightResidency {
     pub fn new_leased(
         runtime: Arc<CudaRuntime>,
         budget_bytes: u64,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<Self, nxrt_memory_api::MemoryError> {
@@ -456,7 +456,7 @@ impl CudaWeightResidency {
     /// now knows.
     pub fn adopt_governed_budget(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64, nxrt_memory_api::MemoryError> {
@@ -1541,7 +1541,7 @@ impl CudaWeightResidency {
     pub fn with_vmm_admission(
         self,
         allocator: Arc<crate::vmm_allocator::CudaVmmAllocator>,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<Self, WeightHandleError> {
         if self.lock().lease.is_some() {
             return Err(WeightHandleError::DeviceBinding(
@@ -1568,7 +1568,7 @@ impl CudaWeightResidency {
     pub(crate) fn install_vmm_admission(
         &self,
         allocator: Arc<crate::vmm_allocator::CudaVmmAllocator>,
-        governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+        governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     ) -> Result<(), WeightHandleError> {
         if self.lock().lease.is_some() {
             return Err(WeightHandleError::DeviceBinding(

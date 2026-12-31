@@ -1,5 +1,5 @@
 --------------------------- MODULE PressureProtocol ---------------------------
-\* Refinement target for HostGovernor pressure tickets.
+\* Refinement target for HostLedger pressure tickets.
 \*
 \* The bounded model includes multiple outstanding tickets per device and
 \* variable request sizes. Ledger-changing actions are atomic critical

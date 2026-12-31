@@ -108,7 +108,7 @@ static FLOAT_DTYPES: &[DataType] = &[
 /// Fail-closed default: only f32.
 static F32_ONLY: &[DataType] = &[DataType::Float32];
 
-/// Every dtype that appears on a `com.microsoft::MatMulNBits` edge.
+/// Every dtype used by a recovered block projection.
 ///
 /// This op is block-quantized, so it is *inherently* mixed-dtype: `A`, `scales`,
 /// the optional `bias` and `Y` are float, `B` and the optional `zero_points` are
@@ -274,7 +274,6 @@ pub fn input_dtype_constraints_for_op(
         (7, QUANTIZED_STORAGE_DTYPES),
     ];
     // X, position_ids, cos_cache, sin_cache.
-    static MSFT_ROTARY_SLOTS: &[(usize, &[DataType])] = &[(1, INDEX_DTYPES)];
     // X, cos_cache, sin_cache, position_ids.
     static ONNX_ROTARY_SLOTS: &[(usize, &[DataType])] = &[(3, INDEX_DTYPES)];
     // query, key, value, past_key, past_value, seqlens_k, total_sequence_length,
@@ -285,15 +284,6 @@ pub fn input_dtype_constraints_for_op(
     // the float union and go to ORT -- the exact bug this table exists to stop.
     static GQA_SLOTS: &[(usize, &[DataType])] =
         &[(5, I32_ONLY), (6, INDEX_DTYPES), (9, INDEX_DTYPES)];
-    // query, key, value, bias, key_padding_mask, attention_bias, past_key, past_value.
-    static MHA_SLOTS: &[(usize, &[DataType])] = &[(4, INDEX_DTYPES)];
-    // input, weights, bias, mask_index, past, attention_bias.
-    static MSFT_ATTENTION_SLOTS: &[(usize, &[DataType])] = &[(3, INDEX_DTYPES)];
-    // query, key, value, bias, token_offset, cumulative_sequence_length.
-    // The last two are strictly int32 (`packed_multi_head_attention.rs`
-    // rejects anything else). ORT has no CPU kernel for this op, so failing
-    // the union here does not fall back -- it fails session creation.
-    static PACKED_MHA_SLOTS: &[(usize, &[DataType])] = &[(4, I32_ONLY), (5, I32_ONLY)];
     // QMoE stores its experts int4/int8-packed in uint8, so the float union
     // rejects the weight and zero-point slots outright. Slot order:
     // input, router_probs, fc1_w, fc1_scales, fc1_bias, fc2_w, fc2_scales,
@@ -364,7 +354,8 @@ pub fn input_dtype_constraints_for_op(
         (nxrt_ir::packed_matmul::HALF_OP, nxrt_ir::RUNTIME_DOMAIN) => {
             packed_matmul::HALF_INPUT_DTYPES
         }
-        ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_SLOTS,
+        ("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN)
+        | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_SLOTS,
         ("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MATMUL_SLOTS,
         ("BlockQuantizedMultiMatMul", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MULTI_MATMUL_SLOTS,
         ("BlockQuantizedSwiGLU", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_SWIGLU_SLOTS,
@@ -372,13 +363,9 @@ pub fn input_dtype_constraints_for_op(
         ("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN) => BLOCK_MOE_SLOTS,
         ("MatMulInteger", "") => INTEGER_SLOTS,
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
-        ("RotaryEmbedding", "com.microsoft") => MSFT_ROTARY_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
-        ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
-        ("MultiHeadAttention", "com.microsoft") => MHA_SLOTS,
-        ("Attention", "com.microsoft") => MSFT_ATTENTION_SLOTS,
-        ("PackedMultiHeadAttention", "com.microsoft") => PACKED_MHA_SLOTS,
-        ("QMoE", "com.microsoft") => QMOE_SLOTS,
+        ("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN) => GQA_SLOTS,
+        ("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN) => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
         ("STFT", "") => STFT_SLOTS,
@@ -654,8 +641,9 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("IsInf", "") | ("IsNaN", "") => FLOAT_DTYPES,
         ("EyeLike", "") => nxrt_ir::eye_like::DTYPES,
         ("Det", "") => nxrt_ep_api::det::DTYPES,
-        ("CDist", "com.microsoft") => &[DataType::Float64],
-        ("Inverse", "com.microsoft") => &[DataType::Float32, DataType::Float64],
+        ("PairwiseDistance" | "PairwiseSquaredDistance", nxrt_ir::RUNTIME_DOMAIN) => {
+            &[DataType::Float64]
+        }
         (
             "linalg_inv" | "linalg_solve_triangular" | "linalg_qr" | "linalg_svd" | "linalg_eigh",
             nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN,
@@ -734,38 +722,28 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         ("DFT", "") => DFT_DTYPES,
         ("STFT", "") => STFT_DTYPES,
 
-        // com.microsoft contrib ops.
-        ("LayerNormalization", "com.microsoft")
-        | ("FusedMatMulBias", "com.microsoft")
-        | ("FusedGemm", "com.microsoft")
-        | ("FusedAttention", "com.microsoft")
-        | ("GroupQueryAttention", "com.microsoft")
-        | ("MultiHeadAttention", "com.microsoft")
-        | ("Attention", "com.microsoft")
-        | ("Gelu", "com.microsoft")
-        | ("BiasGelu", "com.microsoft")
-        | ("FastGelu", "com.microsoft")
-        | ("QuickGelu", "com.microsoft")
-        | ("Silu", "com.microsoft")
-        | ("SkipLayerNormalization", "com.microsoft")
-        | ("SimplifiedLayerNormalization", "com.microsoft")
-        | ("SkipSimplifiedLayerNormalization", "com.microsoft")
-        | ("RotaryEmbedding", "com.microsoft")
-        | ("CausalConvWithState", "com.microsoft")
-        | ("LinearAttention", "com.microsoft")
-        | ("GatherBlockQuantized", "com.microsoft") => FLOAT_DTYPES,
+        // Native results of provider-selected standard subgraphs.
+        ("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN)
+        | ("FusedGemm", nxrt_ir::RUNTIME_DOMAIN)
+        | ("FusedAttention", nxrt_ir::RUNTIME_DOMAIN)
+        | ("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN)
+        | ("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN)
+        | ("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN)
+        | ("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_DTYPES,
 
+        ("ChannelGelu" | "ChannelTanhGelu" | "GuardedSwish", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
         ("SimplifiedLayerNormalization", "") => FLOAT_DTYPES,
         ("LinearAttention", "") | ("CausalConvWithState", "") => FLOAT_COMPUTE_DTYPES,
 
-        ("MatMulNBits", "com.microsoft") => MATMUL_NBITS_DTYPES,
+        ("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN)
+        | (crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN) => MATMUL_NBITS_DTYPES,
         // `moe.rs` widens f16/bf16 to f32, computes, and narrows on the way
         // out, so advertising f32 alone declined every realistic MoE node --
         // production mixtures are exported in half precision. `QMoE` is f32 in
         // and out with the experts carried as packed uint8, whose slots are
         // listed in `input_dtype_constraints_for_op`.
-        ("MoE", "com.microsoft") => FLOAT_COMPUTE_DTYPES,
-        ("QMoE", "com.microsoft") => F32_ONLY,
+        ("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_COMPUTE_DTYPES,
+        ("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
 
         ("DsaIndexSelect", nxrt_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_DTYPES,
         (nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, nxrt_ir::RUNTIME_DOMAIN) => &[
@@ -885,6 +863,8 @@ pub mod dropout;
 pub mod dsa_index_select;
 pub mod einsum;
 pub mod elementwise;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod exact_split;
 pub mod expand;
 pub mod eye_like;
 pub(crate) mod flops;
@@ -939,12 +919,9 @@ pub mod matmul_nbits;
 mod matrix_ops;
 pub mod moe;
 pub mod movement_ops;
-pub mod msft_attention;
-pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
 
 mod packed_matmul;
-pub mod packed_multi_head_attention;
 pub mod packed_varlen_attention;
 pub mod pad;
 pub(crate) mod qgemm_native;
@@ -1286,8 +1263,10 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry, backend| {
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(pooling::GlobalLpPoolFactory),
     );
-    registry.register(
+    registry.register_exact(
         OpKey::new(nxrt_ir::ai_ggml::POOL_2D_BACK, nxrt_ir::RUNTIME_DOMAIN, 1),
+        nxrt_ep_api::registry::CallSignature::new(2..=2, 1..=1),
+        nxrt_ep_api::registry::Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(pooling::Pool2dBackFactory),
     );
@@ -1430,33 +1409,42 @@ pub(crate) fn build_cpu_registry_with_resources(
     let host_cache = resources.expert_cache().clone();
     let derived_weights = resources.weight_memory().clone();
     let dense_weight_cache_bytes = resources.weight_cache_limits().dense_bytes;
+    use nxrt_ep_api::registry::{CallSignature, Exposure};
     let mut rec = OpRegistry::new();
-    rec.register(
+    rec.register_exact(
         OpKey::new(
             nxrt_ir::routed_moe::softmax_first::OP,
             nxrt_ir::RUNTIME_DOMAIN,
             1,
         ),
+        CallSignature::new(2..=8, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(routed_moe::softmax_first::Factory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::routed_moe::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=8, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(routed_moe::Factory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::quantized_grouped::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(4..=5, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(grouped_matmul::AffineFactory),
     );
     if standalone {
-        rec.register_native_only(
+        rec.register_exact(
             OpKey::new(
                 nxrt_ir::packed_matmul::ROUNDED_OP,
                 nxrt_ir::RUNTIME_DOMAIN,
                 1,
             ),
+            CallSignature::new(2..=2, 1..=1),
+            Exposure::Native,
             nxrt_ep_api::WorkspacePlanning::Metadata,
             Box::new(packed_matmul::Factory),
         );
@@ -1491,8 +1479,10 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(grouped_matmul::PackedExpertMlpFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::affine_gather::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=4, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(gather::AffineGatherFactory),
     );
@@ -1503,9 +1493,11 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(bit_packing::Factory),
         );
     }
-    for name in ["CDist", "Inverse"] {
-        rec.register(
-            OpKey::new(name, "com.microsoft", 1),
+    for name in ["PairwiseDistance", "PairwiseSquaredDistance"] {
+        rec.register_exact(
+            OpKey::new(name, nxrt_ir::RUNTIME_DOMAIN, 1),
+            CallSignature::new(2..=2, 1..=1),
+            Exposure::Native,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(matrix_ops::Factory),
         );
@@ -1566,16 +1558,32 @@ pub(crate) fn build_cpu_registry_with_resources(
             backend,
         )),
     );
-    rec.register(
-        OpKey::new("MatMulNBits", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(matmul_nbits::MatMulNBitsFactory::new(
-            resources.clone(),
-            backend,
-        )),
-    );
-    rec.register(
+    for key in [
+        OpKey::new("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1),
+        OpKey::new(crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN, 1),
+    ] {
+        let signature = if key.domain == crate::optimizer::CPU_DOMAIN {
+            CallSignature::new(3..=6, 1..=1)
+                .min_input_slots(6)
+                .checked(|n| matches!(n.inputs().get(5), Some(Some(_))))
+        } else {
+            CallSignature::new(3..=6, 1..=1)
+        };
+        rec.register_exact(
+            key,
+            signature,
+            Exposure::Native,
+            nxrt_ep_api::WorkspacePlanning::Metadata,
+            Box::new(matmul_nbits::MatMulNBitsFactory::new(
+                resources.clone(),
+                backend,
+            )),
+        );
+    }
+    rec.register_exact(
         OpKey::new("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=3, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_matmul::BlockQuantizedMatMulFactory::new(
             derived_weights.clone(),
@@ -1583,76 +1591,109 @@ pub(crate) fn build_cpu_registry_with_resources(
             backend,
         )),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(block_quantized_fused::OP_MULTI, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=17, 2..=8)
+            .min_input_slots(4)
+            .checked(|node| {
+                // Each bank has a weight followed by an optional bias. Only the
+                // last bias slot may be omitted without an explicit hole.
+                let banks = node.outputs().len();
+                (2 * banks..=2 * banks + 1).contains(&node.inputs().len())
+                    && node.outputs().iter().all(Option::is_some)
+                    && (0..banks).all(|i| node.inputs()[1 + 2 * i].is_some())
+            }),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(
             block_quantized_fused::BlockQuantizedMultiMatMulFactory::new(derived_weights.clone()),
         ),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(block_quantized_fused::OP_SWIGLU, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=7, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_fused::BlockQuantizedSwiGluFactory::new(
             derived_weights.clone(),
         )),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(block_quantized_fused::OP_GATED, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=4, 1..=2),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(block_quantized_fused::GatedConvFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(
             block_quantized_fused::OP_SHORTCONV,
             nxrt_ir::RUNTIME_DOMAIN,
             1,
         ),
+        CallSignature::new(3..=8, 1..=2),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_fused::BlockQuantizedShortConvFactory::new(
             derived_weights.clone(),
         )),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("BlockQuantizedMoE", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=9, 1..=1)
+            .min_input_slots(5)
+            .checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(block_quantized_moe::BlockQuantizedMoEFactory::new(
             derived_weights.clone(),
             dense_weight_cache_bytes,
         )),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("IndexShare", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=7, 1..=3)
+            .min_input_slots(6)
+            .checked(|n| {
+                n.inputs().get(5).is_some_and(Option::is_some)
+                    && matches!(n.outputs(), [Some(_)] | [Some(_), Some(_), Some(_)])
+            }),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(index_share::IndexShareFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("DsaIndexSelect", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(4..=4, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(dsa_index_select::DsaIndexSelectFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("VarlenAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(5..=6, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(varlen_attention::VarlenAttentionFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("PackedVarlenAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(5..=5, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(packed_varlen_attention::PackedVarlenAttentionFactory),
     );
-    rec.register(
-        OpKey::new("PackedMultiHeadAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(packed_multi_head_attention::PackedMultiHeadAttentionFactory),
-    );
-    rec.register(
+    rec.register_exact(
         OpKey::new("SparseKvGather", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=3, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::sparse_kv_gather::SparseKvGatherFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new("CompressedSparseAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(11..=20, 3..=6),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(nxrt_ep_ops::compressed_sparse_attention::CompressedSparseAttentionFactory),
     );
@@ -1686,20 +1727,13 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(layernorm::LayerNormFactory),
     );
-    // The optimizer emits fused `LayerNormalization` in the private contrib
-    // domain (`com.microsoft`); bind the same kernel there so dispatch resolves
-    // the fused op by (domain, op_type). The default-domain registration above
-    // still serves standard ONNX `LayerNormalization`.
-    rec.register(
-        OpKey::new("LayerNormalization", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(layernorm::LayerNormFactory),
-    );
     // The optimizer's `MatMul + Add(bias)` fusion emits `FusedMatMulBias` in the
-    // contrib domain; bind its kernel there so dispatch resolves the fused op by
+    // CPU domain; bind its kernel there so dispatch resolves the fused op by
     // (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add.
-    rec.register(
-        OpKey::new("FusedMatMulBias", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=3, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_matmul_bias::FusedMatMulBiasFactory::new(
             resources.clone(),
@@ -1707,11 +1741,13 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     // The optimizer's `MatMul + Add(bias) + Relu` fusion emits `FusedGemm` in
-    // the contrib domain; bind its kernel there so dispatch resolves the fused
+    // the CPU domain; bind its kernel there so dispatch resolves the fused
     // op by (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add
     // + elementwise Relu.
-    rec.register(
-        OpKey::new("FusedGemm", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=3, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_gemm::FusedGemmFactory::new(
             resources.clone(),
@@ -1719,17 +1755,29 @@ pub(crate) fn build_cpu_registry_with_resources(
         )),
     );
     // The optimizer's SDPA-core fusion (MatMul(QKᵀ) → scale → [+mask] → Softmax
-    // → MatMul(·V)) emits `FusedAttention` in the contrib domain; bind its
+    // → MatMul(·V)) emits `FusedAttention` in the CPU domain; bind its
     // kernel there so dispatch resolves the fused op by (domain, op_type). It
     // reuses the shared MatMul GEMM (twice), broadcast-Add (mask) and the
     // extracted last-axis softmax helper.
-    rec.register(
-        OpKey::new("FusedAttention", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("FusedAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=4, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_attention::FusedAttentionFactory::new(backend)),
     );
-    rec.register(
-        OpKey::new("GroupQueryAttention", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=14, 1..=3)
+            .min_input_slots(7)
+            .checked(|n| {
+                matches!(
+                    n.inputs(),
+                    [_, None, None, _, _, Some(_), Some(_), ..]
+                        | [_, Some(_), Some(_), _, _, Some(_), Some(_), ..]
+                )
+            }),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::GroupQueryAttentionFactory),
     );
@@ -1737,36 +1785,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("CompactGroupQueryAttention", "nxrt.internal", 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(group_query_attention::CompactGqaFactory),
-    );
-    // `com.microsoft::MultiHeadAttention` (opset 1): scaled dot-product
-    // attention with separate Q/K/V inputs (value head size may differ from the
-    // query/key head size), an optional Q/K/V bias, key_padding_mask, additive
-    // attention_bias, causal (`unidirectional`) masking, and an in-op KV cache
-    // (`past_*` → `present_*`). f32 reference kernel matching ORT 1.26.0.
-    rec.register(
-        OpKey::new("MultiHeadAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(multi_head_attention::MultiHeadAttentionFactory),
-    );
-    // `com.microsoft::Attention` (opset 1): the packed-QKV BERT/GPT attention
-    // op. Takes the raw hidden state plus a merged Q/K/V projection weight and
-    // bias, projects `input @ weights + bias`, splits into Q/K/V, then runs the
-    // same SDPA math as MHA. Supports `mask_index` (raw/key-length forms),
-    // `attention_bias`, `unidirectional` causal masking, `qkv_hidden_sizes`,
-    // an explicit `scale`, and the `past`→`present` KV cache. f32 reference
-    // kernel matching ORT 1.26.0; unblocks Whisper's packed-QKV encoder.
-    rec.register(
-        OpKey::new("Attention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(msft_attention::MsftAttentionFactory),
-    );
-    // `com.microsoft::CausalConvWithState` and `com.microsoft::LinearAttention`:
-    // the hybrid linear-attention (Gated DeltaNet) primitives used by Qwen3.5 /
-    // Qwen3-Next. Shape-driven and gate-configurable (no model-specific dims).
-    rec.register(
-        OpKey::new("CausalConvWithState", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(causal_conv::CausalConvWithStateFactory),
     );
     // The factory resolves the versioned dilation attribute for the standard op.
     if !standalone {
@@ -1781,11 +1799,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("CausalConvWithState", "", 29),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(causal_conv::CausalConvWithStateFactory),
-    );
-    rec.register(
-        OpKey::new("LinearAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(linear_attention::LinearAttentionFactory),
     );
     if !standalone {
         rec.register_through(
@@ -1802,11 +1815,13 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(linear_attention::LinearAttentionFactory),
         );
     }
-    // `com.microsoft::GatherBlockQuantized`: block-quantized embedding gather
+    // `BlockwiseEmbedding`: block-quantized embedding gather
     // (the Qwen3.5 `embed_tokens` table is uint8 with `bits = 8`). Shape-driven,
     // dequantizes on the fly to the graph's activation dtype.
-    rec.register(
-        OpKey::new("GatherBlockQuantized", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=4, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(gather_block_quantized::GatherBlockQuantizedFactory),
     );
@@ -1823,75 +1838,80 @@ pub(crate) fn build_cpu_registry_with_resources(
         );
     }
     if standalone {
-        rec.register(
+        rec.register_exact(
             OpKey::new(
                 nxrt_ir::storage_attention::WITH_LOG_NORMALIZER,
                 nxrt_ir::RUNTIME_DOMAIN,
                 1,
             ),
+            CallSignature::new(3..=7, 2..=2),
+            Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(attention::AttentionFactory { since_version: 25 }),
         );
     }
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=7, 1..=4),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
-    // Keep an exact-only entry for contrib graphs with lowering disabled or
-    // opset-pinned; both domains execute the same CPU implementation.
-    rec.register(
-        OpKey::new("Gelu", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("ChannelGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=2, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(gelu::GeluFactory),
+        Box::new(contrib_fused::ChannelGeluFactory),
     );
-    rec.register(
-        OpKey::new("BiasGelu", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("ChannelTanhGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=2, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::BiasGeluFactory),
+        Box::new(contrib_fused::ChannelTanhGeluFactory),
     );
-    rec.register(
-        OpKey::new("FastGelu", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("GuardedSwish", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=1, 1..=1),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::FastGeluFactory),
+        Box::new(contrib_fused::GuardedSwishFactory),
     );
-    rec.register(
-        OpKey::new("QuickGelu", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(contrib_fused::QuickGeluFactory),
-    );
-    rec.register(
-        OpKey::new("Silu", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(activations::SiluFactory),
-    );
-    rec.register(
-        OpKey::new("SkipLayerNormalization", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=5, 1..=4),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(contrib_fused::SkipLayerNormFactory),
-    );
-    rec.register(
-        OpKey::new("SimplifiedLayerNormalization", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::Metadata,
-        Box::new(contrib_fused::SimplifiedLayerNormFactory),
     );
     rec.register(
         OpKey::new("SimplifiedLayerNormalization", "", 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(contrib_fused::SimplifiedLayerNormFactory),
     );
-    rec.register(
-        OpKey::new("SkipSimplifiedLayerNormalization", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=4, 1..=4),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(skip_simplified_layernorm::SkipSimplifiedLayerNormFactory),
     );
-    rec.register(
-        OpKey::new("MoE", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(3..=8, 1..=1)
+            .min_input_slots(5)
+            .checked(|n| matches!(n.inputs().get(4), Some(Some(_)))),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(moe::MoEFactory),
     );
-    rec.register(
-        OpKey::new("QMoE", "com.microsoft", 1),
+    rec.register_exact(
+        OpKey::new("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(4..=21, 1..=1)
+            .min_input_slots(7)
+            .checked(|n| matches!(n.inputs(), [_, _, _, _, _, Some(_), Some(_), ..])),
+        Exposure::Native,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(qmoe::QMoEFactory::new(host_cache)),
     );
@@ -1922,13 +1942,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("RotaryEmbedding", "", 23),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(rotary_embedding::RotaryEmbeddingFactory),
-    );
-    // `com.microsoft::RotaryEmbedding` contrib op: same rotation math, but the
-    // inputs are ordered `(X, position_ids, cos_cache, sin_cache)`.
-    rec.register(
-        OpKey::new("RotaryEmbedding", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(rotary_embedding::RotaryEmbeddingContribFactory),
     );
     // `ai.onnx::Swish` added at opset 24: y = x·sigmoid(alpha·x).
     rec.register(
@@ -2247,47 +2260,57 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(dequantize_packed::Factory),
     );
-    rec.register(
-        OpKey::new(
-            nxrt_ir::dequantize_packed_gather::OP,
-            nxrt_ir::RUNTIME_DOMAIN,
-            1,
-        ),
+    let fixed = |arity| CallSignature::new(arity..=arity, 1..=1);
+    nxrt_ep_ops::ops::register_private_op(
+        &mut rec,
+        nxrt_ep_ops::ops::PrivateOp::DequantizePackedGather,
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(dequantize_packed_gather::Factory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::ai_ggml::PACKED_ADD, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=2, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_packed_add::Factory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(
             nxrt_ir::ai_ggml::movement::PACKED_CPY,
             nxrt_ir::RUNTIME_DOMAIN,
             1,
         ),
+        CallSignature::new(1..=1, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_packed_add::CopyFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::ai_ggml::GET_ROWS_BACK, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(2..=2, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_reduction::GetRowsBackFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::ai_ggml::REPEAT_BACK, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=1, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_reduction::RepeatBackFactory),
     );
-    rec.register(
+    rec.register_exact(
         OpKey::new(nxrt_ir::ai_ggml::IM2COL_BACK, nxrt_ir::RUNTIME_DOMAIN, 1),
+        CallSignature::new(1..=1, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_im2col_back::Factory),
     );
     for op in nxrt_ir::ai_ggml::reduction::Reduction::ALL {
-        rec.register(
+        rec.register_exact(
             OpKey::new(op.name(), nxrt_ir::RUNTIME_DOMAIN, 1),
+            fixed(op.input_names().len()),
+            Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(ggml_reduction::Factory),
         );
@@ -2296,32 +2319,40 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ir::ai_ggml::selection::TOP_K,
         nxrt_ir::ai_ggml::selection::ARG_SORT,
     ] {
-        rec.register(
+        rec.register_exact(
             OpKey::new(op, nxrt_ir::RUNTIME_DOMAIN, 1),
+            CallSignature::new(1..=1, 1..=1),
+            Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(ggml_selection::Factory),
         );
     }
-    rec.register(
+    rec.register_exact(
         OpKey::new(
             nxrt_ir::ai_ggml::geometry::UPSCALE,
             nxrt_ir::RUNTIME_DOMAIN,
             1,
         ),
+        CallSignature::new(1..=1, 1..=1),
+        Exposure::PluginAndNative,
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(ggml_upscale::Factory),
     );
     for kind in nxrt_ir::ai_ggml::normalization::Kind::ALL {
-        rec.register(
+        rec.register_exact(
             OpKey::new(kind.name(), nxrt_ir::RUNTIME_DOMAIN, 1),
+            fixed(kind.input_names().len()),
+            Exposure::PluginAndNative,
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(ggml_normalization::Factory),
         );
     }
     for &kind in nxrt_ir::ai_ggml::unary::Kind::ALL {
         if !kind.direct() {
-            rec.register(
+            rec.register_exact(
                 OpKey::new(kind.name(), nxrt_ir::RUNTIME_DOMAIN, 1),
+                fixed(1),
+                Exposure::PluginAndNative,
                 nxrt_ep_api::WorkspacePlanning::None,
                 Box::new(ggml_unary::Factory),
             );
@@ -3366,14 +3397,14 @@ pub(crate) mod testutil {
     pub struct RecordingGovernor(std::sync::Arc<RecordingBooks>);
     #[derive(Debug)]
     struct RecordingBooks {
-        governor: nxrt_memory_governor::LedgerGovernor,
+        governor: nxrt_memory_governor::MemoryLedger,
         claims: std::sync::atomic::AtomicUsize,
         releases: std::sync::atomic::AtomicUsize,
     }
     impl RecordingGovernor {
         pub fn new(host_bytes: u64) -> Self {
             Self(std::sync::Arc::new(RecordingBooks {
-                governor: nxrt_memory_governor::LedgerGovernor::new(
+                governor: nxrt_memory_governor::MemoryLedger::new(
                     nxrt_memory_governor::LeaseLedger::new(0, host_bytes, 0),
                 ),
                 claims: std::sync::atomic::AtomicUsize::new(0),
@@ -3382,7 +3413,7 @@ pub(crate) mod testutil {
         }
         pub fn new_host(host_bytes: u64) -> Self {
             Self(std::sync::Arc::new(RecordingBooks {
-                governor: nxrt_memory_governor::LedgerGovernor::new(
+                governor: nxrt_memory_governor::MemoryLedger::new(
                     nxrt_memory_governor::LeaseLedger::new_for_device(
                         nxrt_memory_api::DeviceKey::HOST,
                         0,
@@ -3418,7 +3449,7 @@ pub(crate) mod testutil {
     }
     impl nxrt_memory_governor::LeaseAccounting for RecordingBooks {
         fn authority_id(&self) -> Option<nxrt_memory_governor::MemoryAuthorityId> {
-            Some(nxrt_memory_governor::MemoryGovernor::authority_id(
+            Some(nxrt_memory_governor::MemoryAuthority::authority_id(
                 &self.governor,
                 nxrt_memory_api::Tier::Host,
             ))
@@ -3443,7 +3474,7 @@ pub(crate) mod testutil {
             );
         }
     }
-    impl nxrt_memory_governor::MemoryGovernor for RecordingGovernor {
+    impl nxrt_memory_governor::MemoryAuthority for RecordingGovernor {
         fn authority_id(
             &self,
             tier: nxrt_memory_api::Tier,
@@ -3764,6 +3795,18 @@ pub(crate) mod testutil {
     }
 }
 
+/// Detached one-output calls for provider tests. Give the registry real
+/// positional slots even when a test only examines the prepared kernel.
+#[cfg(test)]
+pub(crate) fn test_call(id: nxrt_ir::NodeId, op: &str, count: u32) -> nxrt_ir::Node {
+    nxrt_ir::Node::new(
+        id,
+        op,
+        (0..count).map(|i| Some(nxrt_ir::ValueId(i))).collect(),
+        vec![nxrt_ir::ValueId(count)],
+    )
+}
+
 #[cfg(test)]
 mod tests {
 
@@ -3844,7 +3887,7 @@ mod tests {
     /// `int32` `g_idx` alongside its float activation.
     #[test]
     fn matmul_nbits_advertises_its_quantized_edge_dtypes() {
-        let dtypes = supported_dtypes_for_op("MatMulNBits", "com.microsoft");
+        let dtypes = supported_dtypes_for_op("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN);
         for required in [
             DataType::Float32,
             DataType::Float16,
@@ -4268,6 +4311,77 @@ mod tests {
 
     #[cfg(feature = "full")]
     #[test]
+    fn private_registrations_pin_revision_and_validate_calls() {
+        use nxrt_ir::{Node, NodeId, RUNTIME_DOMAIN, ValueId};
+        let reg = build_cpu_registry().unwrap();
+        for key in reg.keys().filter(|k| {
+            matches!(
+                k.domain.as_str(),
+                RUNTIME_DOMAIN | crate::optimizer::CPU_DOMAIN
+            )
+        }) {
+            assert_eq!(reg.explicit_end_version(key), key.since_version, "{key:?}");
+            let blank = Node::new(NodeId(0), &key.op_type, vec![], vec![]).with_domain(&key.domain);
+            assert!(
+                reg.lookup_node(&blank, key.since_version).is_none(),
+                "{key:?}"
+            );
+        }
+        // Exercise real slots as well as the blank negative controls above.
+        // A unary signature on RmsNormMul used to pass those controls.
+        use nxrt_ir::ai_ggml::{normalization::Kind, reduction::Reduction};
+        for name in Kind::ALL
+            .map(Kind::name)
+            .into_iter()
+            .chain(Reduction::ALL.map(Reduction::name))
+        {
+            let arity = if matches!(name, "RmsNormBack" | "RmsNormMul" | "CountEqual") {
+                2
+            } else {
+                1
+            };
+            for len in 1..=3 {
+                let mut node = Node::new(
+                    NodeId(0),
+                    name,
+                    vec![Some(ValueId(0)); len],
+                    vec![ValueId(1)],
+                )
+                .with_domain(RUNTIME_DOMAIN);
+                assert_eq!(
+                    reg.lookup_node(&node, 1).is_some(),
+                    len == arity,
+                    "{name} with {len} slots"
+                );
+                node.set_input(len - 1, None);
+                assert!(
+                    reg.lookup_node(&node, 1).is_none(),
+                    "{name} missing operand"
+                );
+            }
+        }
+        let v = ValueId(0);
+        let mut call = Node::new(
+            NodeId(0),
+            "BlockQuantizedMultiMatMul",
+            vec![Some(v), Some(v), None, Some(v)],
+            vec![ValueId(1), ValueId(2)],
+        )
+        .with_domain(RUNTIME_DOMAIN);
+        assert!(reg.lookup_node(&call, 1).is_some());
+        assert!(reg.lookup_node(&call, 2).is_none());
+        call.version = Some(2);
+        assert!(reg.lookup_node(&call, 1).is_none());
+        call.version = Some(1);
+        call.overload = "different".into();
+        assert!(reg.lookup_node(&call, 1).is_none());
+        call.overload.clear();
+        call.set_input(3, None);
+        assert!(reg.lookup_node(&call, 1).is_none());
+    }
+
+    #[cfg(feature = "full")]
+    #[test]
     fn registry_has_all_phase1_ops() {
         let reg = build_cpu_registry().unwrap();
         let current = nxrt_ir::TARGET_ONNX_OPSET;
@@ -4320,8 +4434,14 @@ mod tests {
                 "missing {op} at opset {current}"
             );
         }
-        assert!(reg.lookup("MatMulNBits", "com.microsoft", 1).is_some());
-        assert!(reg.lookup("QMoE", "com.microsoft", 1).is_some());
+        assert!(
+            reg.lookup("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
+        assert!(
+            reg.lookup("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert_eq!(nxrt_ir::RUNTIME_DOMAIN, "pkg.nxrt._private");
         for key in reg
             .keys()
@@ -4335,7 +4455,10 @@ mod tests {
                 key.since_version
             );
         }
-        assert!(reg.lookup("MoE", "com.microsoft", 1).is_some());
+        assert!(
+            reg.lookup("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert!(reg.lookup("GroupedMatMul", "", 29).is_some());
         assert!(
             reg.lookup("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN, 1)
@@ -4379,7 +4502,7 @@ mod tests {
         );
         assert!(
             reg.lookup("PackedMultiHeadAttention", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
         assert!(
             reg.lookup("SparseKvGather", nxrt_ir::RUNTIME_DOMAIN, 1)
@@ -4389,20 +4512,21 @@ mod tests {
             reg.lookup("CompressedSparseAttention", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
+        assert!(reg.keys().all(|k| k.domain != "com.microsoft"));
         assert!(reg.lookup("Conv", "", 29).is_some());
         assert!(
-            reg.lookup("GroupQueryAttention", "com.microsoft", 1)
+            reg.lookup("GroupQueryAttention", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
         assert!(
             reg.lookup("MultiHeadAttention", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
         assert!(
             reg.lookup("CausalConvWithState", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
-        assert!(reg.lookup("LinearAttention", "com.microsoft", 1).is_some());
+        assert!(reg.lookup("LinearAttention", "com.microsoft", 1).is_none());
         for op in ["LinearAttention", "CausalConvWithState"] {
             assert!(!reg.supports(op, "", 26));
             assert!(!reg.supports(op, "ai.onnx", 28));
@@ -4410,40 +4534,26 @@ mod tests {
             assert!(reg.lookup(op, "", 29).is_some());
         }
         assert!(
-            reg.lookup("GatherBlockQuantized", "com.microsoft", 1)
+            reg.lookup("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
         assert!(reg.lookup("SimplifiedLayerNormalization", "", 29).is_some());
-        // The fused contrib-domain LayerNormalization resolves to the same
-        // kernel as the standard default-domain op.
-        assert!(
-            reg.lookup("LayerNormalization", "com.microsoft", 1)
-                .is_some()
-        );
-        assert!(reg.supports("LayerNormalization", "com.microsoft", 1));
         assert!(reg.supports("MatMul", "ai.onnx", 29));
         // The `MatMul + Add` fusion's contrib op now has a CPU kernel.
-        assert!(reg.supports("FusedMatMulBias", "com.microsoft", 1));
+        assert!(reg.supports("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN, 1));
         // The `MatMul + Add + Relu` fusion's contrib op now has a CPU kernel.
-        assert!(reg.supports("FusedGemm", "com.microsoft", 1));
-        assert!(reg.lookup("FusedGemm", "com.microsoft", 1).is_some());
-        // The exact-GELU fusion's contrib op has a CPU kernel (contrib-only).
-        assert!(reg.supports("Gelu", "com.microsoft", 1));
-        assert!(reg.supports("MoE", "com.microsoft", 1));
-        assert!(reg.lookup("Gelu", "com.microsoft", 1).is_some());
+        assert!(reg.supports("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1));
+        assert!(
+            reg.lookup("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
+        assert!(reg.supports("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1));
         for op in [
-            "BiasGelu",
-            "FastGelu",
-            "QuickGelu",
-            "Silu",
             "SkipLayerNormalization",
-            "SimplifiedLayerNormalization",
             "SkipSimplifiedLayerNormalization",
+            "SimplifiedLayerNormalization",
         ] {
-            assert!(
-                reg.lookup(op, "com.microsoft", 1).is_some(),
-                "missing contrib factory for {op}"
-            );
+            assert!(reg.lookup(op, "com.microsoft", 1).is_none());
         }
         for op in [
             "BatchNormalization",
@@ -4460,7 +4570,7 @@ mod tests {
         ] {
             assert!(reg.lookup(op, "", current).is_some(), "{op}");
         }
-        assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_some());
+        assert!(reg.lookup("RotaryEmbedding", "com.microsoft", 1).is_none());
         for &op in nxrt_ir::linalg_ops::OPS {
             assert!(
                 reg.lookup(op, nxrt_ir::linalg_ops::TORCH_ATEN_DOMAIN, 1)

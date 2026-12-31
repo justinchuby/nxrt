@@ -10,7 +10,7 @@ mod avx2;
 mod neon;
 
 #[cfg(target_arch = "aarch64")]
-pub(super) use neon::{FactoredQ4kBatch, Split21Q4kBatch};
+pub(super) use neon::{ExactSplitQ4kBatch, FactoredQ4kBatch};
 
 /// Exact E2M1 codebook multiplied by 2 so every value fits in signed `i8` for
 /// 1-cycle `vpshufb`/`vqtbl1q_s8` LUT decoding (`decode_e2m1(code) * 2.0`).
@@ -382,10 +382,10 @@ impl Bank<'_> {
     }
 
     #[cfg(target_arch = "aarch64")]
-    pub(super) fn project_q4_k_sdot21_serial(
+    pub(super) fn project_q4_k_exact_sdot_serial(
         &self,
         first: usize,
-        batch: &Split21Q4kBatch,
+        batch: &ExactSplitQ4kBatch,
         batch_row: usize,
         input: &[f32],
         output: &mut [f32],
@@ -396,9 +396,9 @@ impl Bank<'_> {
             self.depth,
             "packed bank dot depth must match validated activation row"
         );
-        // SAFETY: `Split21Q4kBatch::prepare_into` verified NEON+FP16+dotprod and
+        // SAFETY: `ExactSplitQ4kBatch::prepare_into` verified NEON+FP16+dotprod and
         // `self.is_q4_k()` guarantees width=256 and block_bytes=144.
-        unsafe { neon::project_q4_k_sdot21_fp16(self, first, batch, batch_row, input, output) };
+        unsafe { neon::project_q4_k_exact_sdot_fp16(self, first, batch, batch_row, input, output) };
     }
 
     #[cfg(target_arch = "aarch64")]
@@ -1015,20 +1015,23 @@ mod tests {
                 );
             }
         }
-        let mut sdot_batch = Split21Q4kBatch::new();
-        if sdot_batch.prepare_into(&[&input]) {
+        let mut sdot_batch = ExactSplitQ4kBatch::new();
+        if crate::isa::neon_fp16_dotprod() {
+            assert!(sdot_batch.prepare_into(&[&input]));
             let mut actual = vec![f32::NAN; columns];
-            bank.project_q4_k_sdot21_serial(first, &sdot_batch, 0, &input, &mut actual);
+            bank.project_q4_k_exact_sdot_serial(first, &sdot_batch, 0, &input, &mut actual);
             for (i, (&got, &want)) in actual.iter().zip(&expected).enumerate() {
                 let err = (got - want).abs();
                 let tol = 1e-4 + 1e-4 * want.abs();
                 assert!(
                     err <= tol,
-                    "sdot21 row {i}: got={got}, want={want}, err={err}, tol={tol}"
+                    "exact_sdot row {i}: got={got}, want={want}, err={err}, tol={tol}"
                 );
             }
         }
         let mut bad = input;
+        bad[37] = 1. / 3.;
+        assert!(!sdot_batch.prepare_into(&[&bad]));
         bad[37] = f32::NAN;
         assert!(FactoredQ4kBatch::prepare(&[&bad]).is_none());
         assert!(!sdot_batch.prepare_into(&[&bad]));

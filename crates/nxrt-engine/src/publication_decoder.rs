@@ -265,7 +265,7 @@ mod tests {
     use super::*;
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits, ProcessMemoryManager,
+        AllocationRegistry, LeaseLedger, MemoryAuthority as _, MemoryLedger, ProcessMemoryLimits,
     };
     fn tokenizer() -> anyhow::Result<Tokenizer> {
         let root = tempfile::tempdir()?;
@@ -281,11 +281,11 @@ mod tests {
     #[test]
     fn prepared_replay_shares_catalogue_but_admits_an_independent_mutable_owner_before_fork()
     -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 32 * 1024 * 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64 * 1024 * 1024,
@@ -382,11 +382,11 @@ mod tests {
     #[test]
     fn invalid_zero_literal_budget_is_configuration_error_before_process_quota_admission()
     -> anyhow::Result<()> {
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 1,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1,
@@ -433,12 +433,10 @@ mod selected_clock_tests {
     -> anyhow::Result<()> {
         let tokenizer = test_budget_regex_tokenizer()?;
         let ids: Vec<_> = (0..512).map(|index| index % 2).collect();
-        let original = upstream_tokenizers::Tokenizer::from_bytes(
-            tokenizer.inner().to_string(false)?.as_bytes(),
-        )
-        .map_err(anyhow::Error::from_boxed)?;
+        let original = tokenizers::from_bytes(tokenizer.inner().to_string(false)?.as_bytes())
+            .map_err(anyhow::Error::from_boxed)?;
         let expected = original
-            .decode(&ids, true)
+            .decode(&ids, &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         let scope = ProcessorAllocationScope::standalone(64 * 1024 * 1024);
         {

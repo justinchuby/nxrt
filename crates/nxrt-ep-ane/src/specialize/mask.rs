@@ -307,9 +307,20 @@ impl Visibility {
             return Self::same_group(g, n);
         }
         if n.op_type == "Less" {
-            return Self::below(g, n)
-                .or_else(|| Self::lengths(g, n))
-                .or_else(|| Self::prefix(g, n, captured));
+            enum LessMask {
+                Below,
+                Lengths,
+                Prefix,
+            }
+            use LessMask::*;
+            return nxrt_ep_api::registry::probe_kernel(
+                &[Below, Lengths, Prefix],
+                |kind| match kind {
+                    Below => Self::below(g, n),
+                    Lengths => Self::lengths(g, n),
+                    Prefix => Self::prefix(g, n, captured),
+                },
+            );
         }
         if n.op_type != "Cast" || !casts_to(n, DataType::Bool) {
             return None;

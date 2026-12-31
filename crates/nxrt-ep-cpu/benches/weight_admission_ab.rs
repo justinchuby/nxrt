@@ -13,7 +13,7 @@ use nxrt_ep_cpu::{
 };
 use nxrt_ir::{DataType, DeviceId, Node, NodeId};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum WeightFormat {
@@ -32,7 +32,7 @@ struct Case {
     shapes: [[usize; 2]; 3],
     strides: [[i64; 2]; 3],
     format: WeightFormat,
-    governor: LedgerGovernor,
+    governor: MemoryLedger,
 }
 impl Case {
     fn new(
@@ -44,7 +44,7 @@ impl Case {
         retained: bool,
         constant: bool,
     ) -> Self {
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, (k * n * 16) as u64, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, (k * n * 16) as u64, 0));
         let memory = if governed {
             DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap()
         } else {

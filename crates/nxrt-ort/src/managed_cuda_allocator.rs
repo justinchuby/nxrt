@@ -13,9 +13,9 @@ use nxrt_memory_api::{
     AllocationReleaseOutcome, BindingError, DeviceAllocator, DeviceKey, MemoryRole, Tier,
 };
 use nxrt_memory_governor::{
-    AllocationChargeMode, AllocationPublication, AllocationRequest, AllocationSettlementToken,
-    AllocationStepError, AllocationTransactionError, DeviceLossListener, HolderId,
-    ManagedAllocation, MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority,
+    AllocationChargeMode, AllocationPublication, AllocationRegistry, AllocationRequest,
+    AllocationSettlementToken, AllocationStepError, AllocationTransactionError, DeviceLossListener,
+    HolderId, ManagedAllocation, MemoryAuthority, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryHolder, RegisteredMemoryMechanism,
     ScopedMemoryBinding,
 };
@@ -31,19 +31,19 @@ const RESERVATION_VRAM_MULTIPLE: usize = 16;
 const RESERVATION_FLOOR_BYTES: usize = 1 << 40;
 const RESERVATION_MIN_BYTES: usize = 64 << 30;
 
-type SharedGovernor = Arc<dyn MemoryGovernor + Send + Sync>;
+type SharedGovernor = Arc<dyn MemoryAuthority + Send + Sync>;
 
 #[derive(Clone)]
 pub struct ManagedCudaAllocatorConfig {
     device_id: i32,
-    process_memory_manager: ProcessMemoryManager,
+    process_memory_manager: AllocationRegistry,
     governor: SharedGovernor,
 }
 
 impl ManagedCudaAllocatorConfig {
     pub fn new(
         device_id: i32,
-        process_memory_manager: ProcessMemoryManager,
+        process_memory_manager: AllocationRegistry,
         governor: SharedGovernor,
     ) -> Result<Self> {
         let device = u32::try_from(device_id).map_err(|_| {
@@ -73,7 +73,7 @@ impl ManagedCudaAllocatorConfig {
         self.governor.authority_id(Tier::Device)
     }
 
-    pub(crate) fn manager(&self) -> &ProcessMemoryManager {
+    pub(crate) fn manager(&self) -> &AllocationRegistry {
         &self.process_memory_manager
     }
 
@@ -266,12 +266,12 @@ pub(crate) struct ManagedCudaEnvironmentRegistration {
     authority_id: nxrt_memory_governor::MemoryAuthorityId,
     registered_allocator: Box<ManagedCudaOrtAllocator>,
     _loss_listener: Arc<dyn DeviceLossListener>,
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
 }
 
 /// Cleans every manager record if construction fails before ORT registration.
 struct RegistrationRollback {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     context: Option<RegisteredMemoryContext>,
     authority: Option<RegisteredMemoryAuthority>,
     mechanism: Option<RegisteredMemoryMechanism>,
@@ -281,7 +281,7 @@ struct RegistrationRollback {
 }
 
 impl RegistrationRollback {
-    fn new(manager: ProcessMemoryManager) -> Self {
+    fn new(manager: AllocationRegistry) -> Self {
         Self {
             manager,
             context: None,
@@ -781,7 +781,7 @@ fn allocate_transaction(
 fn build_vmm_allocator(
     ordinal: u32,
     context: &Arc<CudaContext>,
-    governor: &dyn MemoryGovernor,
+    governor: &dyn MemoryAuthority,
     reservation_queue: Arc<dyn nxrt_cuda_memory::virtual_memory::DeferredReservationQueue>,
 ) -> Result<Arc<CudaVmmAllocator>> {
     let mut last_error = None;
@@ -870,7 +870,7 @@ mod tests {
 
     #[test]
     fn registration_rollback_removes_every_manager_record() {
-        let manager = ProcessMemoryManager::new().expect("manager");
+        let manager = AllocationRegistry::new().expect("manager");
         let context = manager
             .register_provider_context(DeviceKey::HOST, "test context", Arc::new(Pin))
             .expect("context");

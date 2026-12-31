@@ -7,7 +7,7 @@ use nxrt_ep_api::resources::{
 };
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::ptr::NonNull;
 
 struct Arena {
@@ -32,20 +32,20 @@ unsafe impl NativeResourceLease for Arena {
     }
 }
 
-fn host(manager: &ProcessMemoryManager) -> (Arc<CpuExecutionProvider>, Arc<LedgerGovernor>) {
+fn host(manager: &AllocationRegistry) -> (Arc<CpuExecutionProvider>, Arc<MemoryLedger>) {
     let (cpu, books, _) = host_with_buffers(manager, 1 << 20);
     (cpu, books)
 }
 
 fn host_with_buffers(
-    manager: &ProcessMemoryManager,
+    manager: &AllocationRegistry,
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
-    Arc<LedgerGovernor>,
+    Arc<MemoryLedger>,
     CpuBufferMemory,
 ) {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         limit,
@@ -82,7 +82,7 @@ fn envelope(domain: &ResourceDomain) -> (Arc<ExecutionResources>, u64) {
 
 #[test]
 fn routed_output_copies_charge_the_session_even_when_the_compiler_is_separate() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let owner: Arc<dyn ExecutionProvider> = cpu;
     let funding = owner
@@ -169,7 +169,7 @@ fn routed_output_copies_charge_the_session_even_when_the_compiler_is_separate() 
 
 #[test]
 fn routed_verify_reserves_private_headers_before_build_and_retries_under_pressure() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (owner, books) = host(&manager);
     let graph = build_chain(&["Relu", "Neg"]);
     let mut session = two_region_session(&graph, [cpu_slot(0), cpu_slot(1)]);
@@ -354,7 +354,7 @@ fn check_controlled_device_resources(installed: bool) {
     let seen =
         unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
     let (fixture, ledger, stats) = deferred_region_provider(path, "scoped");
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let weights = weights();
     let (cpu, books) = host(&manager);
     let cpu = if installed {
@@ -496,7 +496,7 @@ fn check_controlled_device_resources(installed: bool) {
 
 #[test]
 fn scoped_host_placement_applies_the_same_limits_to_priority_and_exclusive_covers() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let weights = weights();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let cpu = scoped_compiler(cpu, &weights);
@@ -548,7 +548,7 @@ fn ordered_governed_cover_keeps_the_caller_resource_envelope() {
     let seen =
         unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
     let (fixture, ledger, stats) = deferred_region_provider(path, "scoped");
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let device = Arc::new(
         crate::PluginExecutionProvider::new(fixture.spec().clone(), cpu.clone())
@@ -659,7 +659,7 @@ fn device_resources_stay_with_the_program_through_replay_and_session_drop() {
     let seen =
         unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
     let (fixture, _, stats) = deferred_region_provider(path, "scoped");
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let domain = cpu.resource_domain().unwrap().clone();
     let device = Arc::new(
@@ -751,7 +751,7 @@ fn device_resources_reject_foreign_scopes_and_unused_mappings_before_discovery()
     let counts =
         unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
     let (fixture, _, _) = deferred_region_provider(path, "scoped");
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let domain = cpu.resource_domain().unwrap().clone();
     let device =
@@ -817,7 +817,7 @@ fn device_resources_reach_both_sides_of_a_split() {
         "plugin_ordered_regions.c",
     );
     let (fixture, _, stats) = deferred_region_provider(path, "scoped");
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let (resources, _) = envelope(cpu.resource_domain().unwrap());
     let device = Arc::new(
@@ -871,7 +871,7 @@ fn device_resources_reach_both_sides_of_a_split() {
 
 #[test]
 fn private_if_calls_retain_only_their_own_prepared_resources() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let graph = private_if_with_calls();
     let weights = weights();
@@ -934,7 +934,7 @@ fn private_if_calls_retain_only_their_own_prepared_resources() {
 
 #[test]
 fn scoped_host_forks_preserve_the_registered_owner_in_ordered_and_pinned_plans() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let (resources, _) = envelope(cpu.resource_domain().unwrap());
     let mut graph = build_chain(&["Neg", "Relu"]);
@@ -1023,7 +1023,7 @@ fn scoped_host_forks_preserve_the_registered_owner_in_ordered_and_pinned_plans()
 
 #[test]
 fn scoped_host_forks_finish_with_the_configured_cpu_and_reject_a_foreign_issuer() {
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books, buffers) = host_with_buffers(&manager, 1 << 20);
     let graph = build_chain(&["Neg", "Abs", "Relu"]);
     let [neg, abs, relu] = graph.topological_order().unwrap().try_into().unwrap();
@@ -1106,7 +1106,7 @@ fn host_resources_survive_compiled_cpu_split_and_reject_rebinding() {
         unsafe { image.get::<unsafe extern "C" fn() -> u64>(b"fixture_scope_identity\0") }.unwrap();
     let counts =
         unsafe { image.get::<unsafe extern "C" fn(*mut usize)>(b"fixture_build_stats\0") }.unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let domain = cpu.resource_domain().unwrap().clone();
     let plugin = Arc::new(
@@ -1408,7 +1408,7 @@ fn shared_device_workspace_keeps_one_physical_budget_until_the_last_binding() {
         PluginDeviceFactory, PluginDeviceGeometry, StrictDevicePluginSpec,
     };
     use nxrt_ep_api::abi::{ForeignDeviceGovernor, GovernedDeviceMemory};
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let (cpu, books) = host(&manager);
     let domain = cpu.resource_domain().unwrap();
     let funding = domain.funding(DeviceKey::HOST).unwrap();
@@ -1500,7 +1500,7 @@ fn mlx_shared_workspace_funds_whole_and_mixed_device_regions() {
     };
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceIo};
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").unwrap();
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let weights = weights();
     let (cpu, books, buffers) = host_with_buffers(&manager, 32 << 20);
     assert!(cpu.host_region_compiler().is_none());

@@ -10,6 +10,11 @@ use crate::drift::{
 
 type Shape = [i32; 4];
 
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+fn float_bytes(values: &[f32]) -> Vec<u8> {
+    values.iter().flat_map(|v| v.to_ne_bytes()).collect()
+}
+
 #[derive(Clone, Copy)]
 enum Op {
     MatMul,
@@ -112,12 +117,23 @@ fn block(width: i32, history: i32) -> (Vec<Shape>, Vec<Step>) {
     (inputs, steps)
 }
 
-fn host_run(
+pub(in crate::drift) fn host_run(
     executable: &Executable,
     values: &mut [Vec<f32>],
     input: &[usize],
     output: &[usize],
 ) -> Result<()> {
+    host_run_elapsed(executable, values, input, output).map(|_| ())
+}
+
+// Keep pointer validation and vector allocation outside the synchronous
+// backend interval. As with host_run, completion includes host transfers.
+pub(in crate::drift) fn host_run_elapsed(
+    executable: &Executable,
+    values: &mut [Vec<f32>],
+    input: &[usize],
+    output: &[usize],
+) -> Result<std::time::Duration> {
     assert_eq!(input.len(), executable.inputs.len());
     assert_eq!(output.len(), executable.outputs.len());
     let ptr = values.as_mut_ptr();
@@ -141,6 +157,7 @@ fn host_run(
         })
         .collect();
     let run = entry(executable.device.table().run_host, "run_host")?;
+    let started = Instant::now();
     call("execute decoder block probe", |error| {
         // SAFETY: each live, disjoint output and live input covers its validated port.
         unsafe {
@@ -152,7 +169,8 @@ fn host_run(
                 error.capacity,
             )
         }
-    })
+    })?;
+    Ok(started.elapsed())
 }
 
 fn shared(device: &Device, values: &[f32]) -> Result<Buffer<'static>> {
@@ -400,10 +418,16 @@ fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
         .collect();
     eprintln!("decoder-block-probe mode=provider-tensor-body sample=1");
     kernel.execute(&views, &mut mut_views)?;
-    for (actual, expected) in body_results.iter().zip(&expected) {
-        assert_eq!(actual, expected);
+    // Compare the two bindings of the same fused program exactly. Its
+    // reduction order can differ from the serial reference, whose error
+    // bound was checked above. Both K/V ports remain exact against serial.
+    for (slot, actual) in results.into_iter().zip(&body_results) {
+        assert_eq!(
+            actual, &values[slot],
+            "provider tensor-body output {slot} differs from whole-graph execution"
+        );
     }
-    println!("decoder-block parity mode=provider-tensor-body output_and_kv=exact");
+    println!("decoder-block parity mode=provider-tensor-body reference=whole output_and_kv=exact");
     Ok(())
 }
 
@@ -2264,6 +2288,8 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
             }
             graph.insert_node(node);
         }
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = crate::drift::graph::replay::bound(graph, "NormalizedRouter")?;
         let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut samples = vec![0.0; rows * 128];
         let mut expected_weights = vec![expected_weight; 4];
@@ -3529,7 +3555,7 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         static_shape,
     };
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
@@ -3679,8 +3705,8 @@ fn metal_v5_whole_graph_packed_row_gather() -> anyhow::Result<()> {
         .clone()
         .with_inputs(vec![Some(bank), Some(computed)]);
     derived.replace_node(gather, changed);
-    let manager = ProcessMemoryManager::new()?;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -3935,6 +3961,12 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
         for id in [y, y_next, state_next] {
             graph.add_output(id);
         }
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = if with_prefix {
+            crate::drift::graph::replay::bound(graph, "ConvInputPrefix")?
+        } else {
+            graph
+        };
         let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut values = vec![
             if with_prefix {
@@ -5108,6 +5140,15 @@ fn q4_0_fuses_swiglu_with_tail_columns() -> anyhow::Result<()> {
     check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q4_0; 2], 352, 18, None)
 }
 
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+fn bank_words(bytes: &[u8]) -> Vec<f32> {
+    assert!(bytes.len().is_multiple_of(4));
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
 fn check_packed_swiglu(
     [format, up_format]: [nxrt_ir::dequantize_packed::Format; 2],
     depth: usize,
@@ -5260,6 +5301,38 @@ fn check_packed_swiglu(
         "{format:?}/{up_format:?} SwiGLU pair mismatch"
     );
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    if format == up_format {
+        let mut wire = crate::drift::graph::check_replay(
+            g_swiglu,
+            crate::fusion::Rules::DriftPackedSwiGlu,
+            "PackedSwiGLU",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_gate),
+                    bank_words(&p_up),
+                    vec![f32::NAN; hidden],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_swiglu)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+        // A valid codec with a mismatched byte length must also fail.
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id).attributes_mut().insert(
+            "bits".into(),
+            Attribute::Int(if format == Format::Q8_0 { 4 } else { 8 }),
+        );
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
+
     let exec_gate = crate::drift::graph::compile(&device, &g_gate)?;
     let mut wd_buf = device.allocate(p_down.len(), true)?;
     wd_buf.host_bytes()?.copy_from_slice(&p_down);
@@ -5283,6 +5356,30 @@ fn check_packed_swiglu(
         max_abs_difference(out_gate.host_bytes()?, &exp_gate) < 1e-4,
         "{format:?} scalar gate mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    if format == Format::Q8_0 {
+        crate::drift::graph::check_replay(
+            g_gate,
+            crate::fusion::Rules::DriftQ8ScalarGate,
+            "Q8GatedProjection",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_down),
+                    vec![scalar_val],
+                    vec![f32::NAN; out_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_gate)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+    }
     Ok(())
 }
 
@@ -5377,7 +5474,7 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     let wq = g.create_value(DataType::Uint8, static_shape([p_q.len()]));
     let wk = g.create_value(DataType::Uint8, static_shape([p_k.len()]));
     let wv = g.create_value(DataType::Uint8, static_shape([p_v.len()]));
-    for id in [x, wq, wk, wv] {
+    for id in [x, wq] {
         g.add_input(id);
     }
 
@@ -5395,7 +5492,12 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     let s0_ends = add_i64(&mut g, &[half_width as i64]);
     let s1_starts = add_i64(&mut g, &[half_width as i64]);
     let s1_ends = add_i64(&mut g, &[(2 * half_width) as i64]);
-    let slice_axes = add_i64(&mut g, &[3]);
+    let slice_axes = g.create_value(DataType::Int64, static_shape([1]));
+    let mut literal = Node::new(NodeId(100), "Constant", vec![], vec![slice_axes]);
+    literal
+        .attributes
+        .insert("value_ints".into(), Attribute::Ints(vec![-1]));
+    g.insert_node(literal);
     let shape_flat = add_i64(&mut g, &[1, 1, (groups * half_width) as i64]);
     add_packed_mm(&mut g, 0, x, wq, mq, total_q_cols, depth);
     g.insert_node(Node::new(
@@ -5416,6 +5518,13 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         vec![Some(rq), Some(s1_starts), Some(s1_ends), Some(slice_axes)],
         vec![gate_s],
     ));
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let split = {
+        let mut split = g.clone();
+        split.add_output(gate_s);
+        split.add_output(q_out);
+        split
+    };
     g.insert_node(Node::new(
         NodeId(4),
         "Reshape",
@@ -5429,6 +5538,8 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         vec![gate_sig],
     ));
 
+    g.add_input(wk);
+    g.add_input(wv);
     let k_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
     let v_out = g.create_value(DataType::Float32, static_shape([1, 1, kv_cols]));
     add_packed_mm(&mut g, 6, x, wk, k_out, kv_cols, depth);
@@ -5440,10 +5551,39 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     }
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let pass = crate::drift::graph::FuseSplit;
+        for (value, slot, param) in [
+            (rq, 1, shape_flat),
+            (q_out, 2, s1_ends),
+            (gate_s, 3, s0_starts),
+        ] {
+            let mut malformed = g.clone();
+            malformed.replace_input(g.value(value).producer().unwrap(), slot, Some(param));
+            pass.run(&mut malformed, &PassContext::new())?;
+            assert!(
+                malformed
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "Q8SplitGate")
+            );
+        }
         // Splitting Q/gate and K/V into two shaders would still pass numerical parity.
         return super::assert_single_shader(&g);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let exec = crate::drift::graph::compile(&device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftQkv].changed, 1);
+        let split = &counts[&Rules::DriftQ8SplitGate];
+        assert_eq!((split.proposals, split.changed), (1, 0));
+        let member = &counts[&Rules::DriftParallelPacked];
+        assert_eq!((member.proposals, member.changed), (1, 0));
+    }
     let act = shared(&device, &input)?;
     let mut wq_buf = device.allocate(p_q.len(), true)?;
     wq_buf.host_bytes()?.copy_from_slice(&p_q);
@@ -5491,12 +5631,12 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
     }
     let exp_k: Vec<_> = q8_reference(&p_k, &input)
         .into_iter()
-        .zip(ck)
+        .zip(&ck)
         .map(|(v, b)| v + b)
         .collect();
     let exp_v: Vec<_> = q8_reference(&p_v, &input)
         .into_iter()
-        .zip(cv)
+        .zip(&cv)
         .map(|(v, b)| v + b)
         .collect();
     assert!(
@@ -5515,6 +5655,68 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         max_abs_difference(out_v.host_bytes()?, &exp_v) < 1e-4,
         "Q8KvPair V output mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        use crate::fusion::Rules;
+        let blank = || vec![f32::NAN; groups * half_width];
+        let raw_gate: Vec<_> = ref_q_full
+            .chunks_exact(2 * half_width)
+            .flat_map(|r| r[half_width..].iter().copied())
+            .collect();
+        let mut wire = crate::drift::graph::check_replay(
+            split,
+            Rules::DriftQ8SplitGate,
+            "Q8SplitGate",
+            |exe| {
+                let mut values = vec![input.clone(), bank_words(&p_q), blank(), blank()];
+                host_run(exe, &mut values, &[0, 1], &[2, 3])?;
+                for (actual, expected) in values[2..].iter().zip([&raw_gate, &exp_q]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("groups".into(), Attribute::Int(3));
+        assert!(!crate::drift::graph::admits_source(&wire));
+        let mut wire =
+            crate::drift::graph::check_replay(g, Rules::DriftQkv, "Q8QKVGatedProjection", |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_q),
+                    bank_words(&p_k),
+                    bank_words(&p_v),
+                    ck.clone(),
+                    cv.clone(),
+                    blank(),
+                    blank(),
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7, 8, 9])?;
+                for (actual, expected) in values[6..].iter().zip([&exp_q, &exp_g, &exp_k, &exp_v]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            })?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("sigmoid".into(), Attribute::Int(2));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     // Check the standalone pair too. Exposing one raw product must
     // preserve it without disabling the other bank's bias.
     let mut pair = ir();
@@ -5558,6 +5760,52 @@ fn check_q8_split_gate_and_kv_pair(device: Option<Device>) -> anyhow::Result<()>
         if exposed {
             assert!(max_abs_difference(raw.host_bytes()?, &q8_reference(&p_k, &input)) < 1e-4);
         }
+    }
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        // The raw K product is public. Only V may absorb its bias. Its
+        // schema slot can move ahead of K without changing graph outputs.
+        let mut wire = crate::drift::graph::check_replay(
+            pair,
+            crate::fusion::Rules::DriftParallelPacked,
+            "Q8ProjectionPair",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_k),
+                    ck.clone(),
+                    bank_words(&p_v),
+                    cv.clone(),
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                    vec![f32::NAN; kv_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+                for (actual, expected) in
+                    values[5..]
+                        .iter()
+                        .zip([&exp_k, &exp_v, &q8_reference(&p_k, &input)])
+                {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let (id, n) = wire
+            .nodes()
+            .iter()
+            .find(|(_, n)| n.op_type == "Q8ProjectionPair")
+            .unwrap();
+        assert_eq!(n.inputs().len(), 4);
+        assert_eq!(n.outputs()[1], Some(wire.outputs()[2]));
+        let wrong = wire.inputs()[0];
+        wire.replace_input(id, 3, Some(wrong));
+        assert!(!crate::drift::graph::admits_source(&wire));
     }
     Ok(())
 }
@@ -5653,6 +5901,8 @@ fn check_writeback_grouped_rms(device: Option<&Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&g_wb);
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g_wb = crate::drift::graph::replay::bound(g_wb, "Writeback")?;
     let exec_wb = crate::drift::graph::compile(device, &g_wb)?;
     let orig_v: Vec<f32> = (0..flat)
         .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.25)
@@ -5773,6 +6023,31 @@ fn check_q8_input_gate(device: Option<&Device>) -> anyhow::Result<()> {
     g_ig.add_output(proj_y);
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let mut observed = g_ig.clone();
+        observed.add_output(mul_x);
+        crate::drift::graph::FuseQ8Gate.run(&mut observed, &PassContext::new())?;
+        assert!(
+            observed
+                .nodes()
+                .values()
+                .all(|n| n.op_type != "Q8GatedProjection")
+        );
+        // A shape tensor disagreeing with the declared view cannot disappear.
+        let mut inconsistent = g_ig.clone();
+        let wrong = add_i64(&mut inconsistent, &[1, 2, depth as i64 / 2]);
+        inconsistent.replace_input(
+            inconsistent.value(flat_x).producer().unwrap(),
+            1,
+            Some(wrong),
+        );
+        crate::drift::graph::FuseQ8Gate.run(&mut inconsistent, &PassContext::new())?;
+        assert!(
+            inconsistent
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Reshape")
+        );
         return super::assert_single_shader(&g_ig);
     };
     let exec_ig = crate::drift::graph::compile(device, &g_ig)?;
@@ -5800,6 +6075,35 @@ fn check_q8_input_gate(device: Option<&Device>) -> anyhow::Result<()> {
         max_abs_difference(out_ig.host_bytes()?, &exp_ig) < 1e-4,
         "Q8VectorInputGate projection mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut wire = crate::drift::graph::check_replay(
+            g_ig,
+            crate::fusion::Rules::DriftQ8VectorGate,
+            "Q8GatedProjection",
+            |exe| {
+                let mut values = vec![
+                    attn_v.clone(),
+                    gate_vec.clone(),
+                    bank_words(&packed),
+                    vec![f32::NAN; out_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_ig)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("input_gate".into(), Attribute::Int(0));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 
@@ -5813,6 +6117,13 @@ fn metal_v5_whole_graph_q8_half_pair_and_la_gated_rms() -> anyhow::Result<()> {
 #[test]
 fn linear_attention_fuses_gated_rms() -> anyhow::Result<()> {
     check_la_gated_rms(None)
+}
+
+#[cfg(feature = "fusion-ablation")]
+fn observe_fusions(device: &Device) -> anyhow::Result<Device> {
+    let mut api = device.api().clone();
+    api.ablation = nxrt_optimizer::ablation::Ablation::default().observed();
+    Ok(Device::open_device(api, 0)?)
 }
 
 fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
@@ -5921,10 +6232,30 @@ fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     g.add_output(out);
     g.add_output(present);
 
+    // The provider rewrite must leave this candidate for the larger
+    // linear-attention kernel, including through its static view.
+    let mut candidate = g.clone();
+    nxrt_ir::graph_rewrite::OptimizationPass::run(
+        &crate::drift::graph::FuseGatedRms,
+        &mut candidate,
+        &nxrt_ir::graph_rewrite::PassContext::new(),
+    )?;
+    assert_eq!(candidate.num_nodes(), g.num_nodes());
+
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let exec = crate::drift::graph::compile(&device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        let rms = &counts[&Rules::DriftGatedRms];
+        assert_eq!((rms.proposals, rms.changed), (1, 0));
+        assert_eq!(counts[&Rules::DriftLaGatedRms].changed, 1);
+    }
     let qv: Vec<f32> = (0..qh * dk)
         .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
         .collect();
@@ -6102,6 +6433,36 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
     g2.add_output(biased);
 
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let mut mixed = g2.clone();
+        nxrt_optimizer::packed_matmul::ParallelPackedMatMulFusion::selecting(
+            crate::packed_matmul::parallel::accepts,
+        )
+        .run(&mut mixed, &PassContext::new())?;
+        let mut bad = mixed.clone();
+        bad.value_mut(wq).set_shape(static_shape([p_q8.len() - 4]));
+        crate::drift::graph::FuseMixed.run(&mut bad, &PassContext::new())?;
+        assert!(bad.nodes().values().all(|n| n.op_type != "Q8HalfPair"));
+        let mut exposed = mixed.clone();
+        exposed.add_output(oh);
+        crate::drift::graph::FuseMixed.run(&mut exposed, &PassContext::new())?;
+        assert!(exposed.nodes().values().any(|n| n.op_type == "Add"));
+        assert!(
+            exposed
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "Q8HalfPair" && n.inputs().len() == 3)
+        );
+        crate::drift::graph::FuseMixed.run(&mut mixed, &PassContext::new())?;
+        let pair = mixed
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Q8HalfPair")
+            .unwrap();
+        assert!(crate::drift::graph::standalone_graph_op(&mixed, pair));
+        assert_eq!(pair.inputs()[1], Some(wh));
+        assert_eq!(pair.outputs(), [Some(biased), Some(oq)]);
+
         return super::assert_single_shader(&g2);
     };
     let exec2 = crate::drift::graph::compile(&device, &g2)?;
@@ -6141,6 +6502,60 @@ fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
         max_abs_difference(out_h.host_bytes()?, &exp_h) < 1e-4,
         "Q8HalfPair BF16 output mismatch"
     );
+
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    for ty in [DataType::BFloat16, DataType::Float16] {
+        let mut graph = g2.clone();
+        graph.value_mut(wh).set_dtype(ty);
+        let half_bytes: Vec<_> = half_f32
+            .iter()
+            .flat_map(|&v| {
+                if ty == DataType::Float16 {
+                    half::f16::from_f32(v).to_le_bytes()
+                } else {
+                    half::bf16::from_f32(v).to_le_bytes()
+                }
+            })
+            .collect();
+        let mut wire = crate::drift::graph::check_replay(
+            graph,
+            crate::fusion::Rules::DriftQ8HalfPair,
+            "Q8HalfPair",
+            |exe| {
+                let mut values = vec![
+                    act_v.clone(),
+                    bank_words(&p_q8),
+                    bank_words(&half_bytes),
+                    vec![0.5; half_cols],
+                    vec![f32::NAN; q8_cols],
+                    vec![f32::NAN; half_cols],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2, 3], &[4, 5])?;
+                for (actual, expected) in values[4..].iter().zip([&exp_q, &exp_h]) {
+                    assert!(
+                        actual
+                            .iter()
+                            .zip(expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-4)
+                    );
+                }
+                Ok(())
+            },
+        )?;
+        let node = wire
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Q8HalfPair")
+            .unwrap();
+        assert!(matches!(
+            node.inputs(),
+            [Some(_), Some(_), Some(_), Some(_)]
+        ));
+        let half = node.inputs()[1].unwrap();
+        assert_eq!(wire.value(half).dtype(), ty);
+        wire.value_mut(half).set_dtype(DataType::Float32);
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 
@@ -6380,6 +6795,28 @@ fn check_partial_rotary_shape(
             };
         }
     }
+    #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+    crate::drift::graph::check_replay(
+        g.clone(),
+        crate::fusion::Rules::DriftRotaryLayout,
+        "RotaryLayout",
+        |exe| {
+            let mut data = vec![xv.clone(), sv.clone(), cv.clone(), snv.clone()];
+            let expected = [exp.clone()];
+            let n = data.len();
+            data.extend(expected.iter().map(|v| vec![f32::NAN; v.len()]));
+            host_run(
+                exe,
+                &mut data,
+                &(0..n).collect::<Vec<_>>(),
+                &(n..n + expected.len()).collect::<Vec<_>>(),
+            )?;
+            for (a, b) in data[n..].iter().zip(expected) {
+                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(o_rot.host_bytes()?, &exp) < 1e-4,
         "Fused RMS+RoPE mismatch"
@@ -6672,6 +7109,42 @@ fn check_swiglu_router(
         }
     };
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let pass = crate::drift::graph::FusePacked;
+        let ctx = PassContext::new();
+        let mut observed = g.clone();
+        observed.add_output(mg);
+        let mut integer = g.clone();
+        let gate = integer.value(mg).producer().unwrap();
+        let mut integer_gate = integer.node_mut(gate);
+        let attrs = integer_gate.attributes_mut();
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String("q8_0".into()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(2));
+        for mut rejected in [observed, integer] {
+            pass.run(&mut rejected, &ctx)?;
+            assert_eq!(rejected.nodes().len(), g.nodes().len());
+            assert!(
+                rejected
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "PackedSwiGLU")
+            );
+        }
+        let mut accepted = g.clone();
+        // Model imports can carry the domain version without a local hint.
+        let mut imported = accepted.node(gate).clone();
+        imported.version = None;
+        accepted.replace_node(gate, imported);
+        pass.run(&mut accepted, &ctx)?;
+        assert!(
+            accepted
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "PackedSwiGLU")
+        );
         super::assert_single_shader(&g)?;
         separate(&mut g, &[rt_out, sc_raw]);
         // A distinct activation prevents the triple fusion but keeps the
@@ -6685,6 +7158,8 @@ fn check_swiglu_router(
         assert_eq!(ports, [(3, 1), (3, 2)]);
         return Ok(());
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
     bwg.host_bytes()?.copy_from_slice(&p_gate);
@@ -6719,12 +7194,31 @@ fn check_swiglu_router(
         }])?;
         Ok((sw, rt, sc))
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let original = g.clone();
     let (mut o_sw, mut o_rt, mut o_sc) = run(&g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftSwiGluRouter].changed, 1);
+        for rule in [Rules::DriftOrderedMatMuls, Rules::DriftPackedSwiGlu] {
+            let member = &counts[&rule];
+            assert_eq!((member.proposals, member.changed), (1, 0));
+        }
+    }
     // First isolate SwiGLU, leaving the two projections paired. Then
     // isolate the scalar gate as well to exercise all three schedules.
     for outputs in [&[rt_out, sc_raw][..], &[sc_raw][..]] {
         separate(&mut g, outputs);
         let (mut ref_sw, mut ref_rt, mut ref_sc) = run(&g)?;
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use crate::fusion::Rules;
+            let counts = device.api().ablation.snapshot();
+            assert_eq!(counts[&Rules::DriftOrderedMatMuls].changed, 1);
+            assert_eq!(counts[&Rules::DriftPackedSwiGlu].changed, 3 - outputs.len());
+        }
         assert_eq!(o_sw.host_bytes()?, ref_sw.host_bytes()?, "SwiGLU");
         if !transpose {
             assert_eq!(o_rt.host_bytes()?, ref_rt.host_bytes()?, "router");
@@ -6748,6 +7242,37 @@ fn check_swiglu_router(
         .collect();
     let sc_dot: f32 = (0..depth).map(|k| w_sc[k] * x_in[k]).sum();
     let exp_sc = [1.0f32 / (1.0 + (-sc_dot).exp())];
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    crate::drift::graph::check_replay(
+        original,
+        crate::fusion::Rules::DriftSwiGluRouter,
+        "Q8SwiGLURouter",
+        |exe| {
+            let mut values = vec![
+                x_in.clone(),
+                bank_words(&p_gate),
+                bank_words(&p_up),
+                w_rt.clone(),
+                w_sc.clone(),
+                vec![f32::NAN; sw_cols],
+                vec![f32::NAN; rt_cols],
+                vec![f32::NAN],
+            ];
+            host_run(exe, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+            for (actual, expected) in values[5..]
+                .iter()
+                .zip([exp_sw.as_slice(), &exp_rt, &exp_sc])
+            {
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(o_sw.host_bytes()?, &exp_sw) < 1e-4,
         "Q8SwiGluRouter SwiGLU mismatch"
@@ -6996,6 +7521,35 @@ fn check_rotary_pair_shape(
         }
         exp
     };
+    #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+    crate::drift::graph::check_replay(
+        gr.clone(),
+        crate::fusion::Rules::DriftRotaryRms,
+        "RotaryRmsPair",
+        |exe| {
+            let mut data = vec![
+                xqv.clone(),
+                xkv.clone(),
+                sqv.clone(),
+                skv.clone(),
+                cv.clone(),
+                snv.clone(),
+            ];
+            let expected = [ref_rms_rope(&xqv, &sqv, hq), ref_rms_rope(&xkv, &skv, hk)];
+            let n = data.len();
+            data.extend(expected.iter().map(|v| vec![f32::NAN; v.len()]));
+            host_run(
+                exe,
+                &mut data,
+                &(0..n).collect::<Vec<_>>(),
+                &(n..n + expected.len()).collect::<Vec<_>>(),
+            )?;
+            for (a, b) in data[n..].iter().zip(expected) {
+                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(out_q.host_bytes()?, &ref_rms_rope(&xqv, &sqv, hq)) < 1e-4,
         "RotaryRmsPair Q mismatch"
@@ -7212,7 +7766,6 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
 
     let orig_v: Vec<f32> = (0..flat)
         .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.2)
@@ -7225,6 +7778,28 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
         .map(|i| ((i * 11 % 19) as f32 - 9.0) * 0.05)
         .collect();
     let sc_gate_v = [0.75_f32];
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g = crate::drift::graph::replay::bound_with_inputs(
+        g,
+        "SharedDown",
+        &[
+            &float_bytes(&orig_v),
+            &float_bytes(&wb_gates_v),
+            &float_bytes(&x_moe_v),
+            &p_gate,
+            &p_up,
+            &p_down,
+            &routes_v
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+            &float_bytes(&coeffs_v),
+            &float_bytes(&x_sh_v),
+            &p_sh_down,
+            &float_bytes(&sc_gate_v),
+        ],
+    )?;
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
     let mut actual = vec![0.0_f32; flat];
 
     let kernel_ref = crate::drift::graph::prepare(backend.primitive_api.clone(), &g_ref)?;
@@ -7384,26 +7959,23 @@ fn sliced_gated_rms_fuses_both_head_views() -> anyhow::Result<()> {
     check_sliced_permuted_gated_rms(false, None)
 }
 
-fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> anyhow::Result<()> {
+pub(in crate::drift) fn permuted_rms_graph(
+    flatten: bool,
+    slice: bool,
+    prefix: usize,
+    eps: f32,
+) -> nxrt_ir::Graph {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
-
-    let groups = 2usize;
-    let channels = 3usize;
+    let (groups, channels, width) = (2usize, 3usize, 8usize);
     let heads = groups * channels;
-    let width = 8usize;
     let total = heads * width;
-    let prefix = 16usize;
     let full = prefix + total;
-    let eps = 1e-5_f32;
-
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
     let scale = graph.create_value(DataType::Float32, static_shape([width]));
     let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
-    for id in [x, scale, packed] {
-        graph.add_input(id);
-    }
+
     let c_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
         let bytes: Vec<u8> = vals.iter().flat_map(|v| v.to_le_bytes()).collect();
@@ -7443,18 +8015,25 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
     let out = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
     graph.add_output(out);
 
-    graph.insert_node(Node::new(
-        NodeId(0),
-        "Slice",
-        vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
-        vec![sliced],
-    ));
-    graph.insert_node(Node::new(
-        NodeId(1),
-        "Reshape",
-        vec![Some(sliced), Some(sh_5d)],
-        vec![v5d],
-    ));
+    graph.add_input(x);
+    graph.add_input(scale);
+    if slice {
+        graph.add_input(packed);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(packed), Some(s_start), Some(s_end), Some(s_axis)],
+            vec![sliced],
+        ));
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Reshape",
+            vec![Some(sliced), Some(sh_5d)],
+            vec![v5d],
+        ));
+    } else {
+        graph.add_input(v5d);
+    }
     let mut tnode = Node::new(NodeId(2), "Transpose", vec![Some(v5d)], vec![tr]);
     tnode
         .attributes
@@ -7496,10 +8075,35 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
         vec![out],
     ));
 
+    graph
+}
+
+fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> anyhow::Result<()> {
+    let groups = 2usize;
+    let channels = 3usize;
+    let heads = groups * channels;
+    let width = 8usize;
+    let total = heads * width;
+    let prefix = 16usize;
+    let full = prefix + total;
+    let eps = 0.03125_f32;
+
+    let graph = permuted_rms_graph(flatten, true, prefix, eps);
     let Some(device) = device else {
         return super::assert_single_shader(&graph);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let report = device.api().ablation.snapshot();
+        let gate = &report[&Rules::DriftPermutedGate];
+        // The gate is a candidate, but the RMS upgrade owns the only shader.
+        assert_eq!((gate.proposals, gate.changed), (1, 0));
+        assert_eq!(report[&Rules::DriftGatedRms].changed, 1);
+    }
     let x_vals: Vec<f32> = (0..total)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.1)
         .collect();
@@ -7834,6 +8438,8 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g = crate::drift::graph::replay::bound(g, "LinearAttention")?;
     let exec = crate::drift::graph::compile(&device, &g)?;
     let cxv: Vec<f32> = (0..total_ch)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.08)
@@ -8123,7 +8729,6 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
         assert_eq!(ports(&export_indices)?, separate);
         return Ok(());
     };
-    let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
     let exe_ref = crate::drift::graph::compile(&device, &g_ref)?;
 
     let xv: Vec<f32> = (0..hidden)
@@ -8147,6 +8752,19 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
     let wu_bytes = make_q4k(gate_bytes, 11);
     let wd_bytes = make_q4k(down_bytes, 23);
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let g_fused = crate::drift::graph::replay::bound_with_inputs(
+        g_fused,
+        "RoutedExpert",
+        &[
+            &float_bytes(&xv),
+            &float_bytes(&sv),
+            &wg_bytes,
+            &wu_bytes,
+            &wd_bytes,
+        ],
+    )?;
+    let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
     let b_x = shared(&device, &xv)?;
     let b_s = shared(&device, &sv)?;
     let mut b_wg = device.allocate(gate_bytes, true)?;
@@ -9023,6 +9641,20 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             )
             .is_some();
             assert_eq!(matches, !shared);
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let graph = if !shared {
+                crate::drift::graph::replay::bound_with_inputs(
+                    graph.clone(),
+                    "StreamTail",
+                    &[
+                        &float_bytes(&[1.; 256]),
+                        &weights_bytes,
+                        &float_bytes(&stream_values),
+                    ],
+                )?
+            } else {
+                graph.clone()
+            };
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let mut outputs = vec![y.span(0..16)?];
             if shared {
@@ -9050,12 +9682,8 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     Ok(())
 }
 
-#[test]
-#[ignore = "requires the primitive Drift Metal backend"]
-fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::Result<()> {
+pub(in crate::drift) fn plain_rms_gate_graph() -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
-
-    let device = metal_device()?;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
     let shape = static_shape([1, 1, 2, 128]);
@@ -9081,6 +9709,14 @@ fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::R
         ));
     }
     graph.add_output(output);
+    (graph, normalized)
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_gated_rms_matches_observable_intermediate() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let (mut graph, normalized) = plain_rms_gate_graph();
     let fused = crate::drift::graph::compile(&device, &graph)?;
     graph.add_output(normalized);
     let reference = crate::drift::graph::compile(&device, &graph)?;
@@ -9305,6 +9941,8 @@ fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&graph);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let graph = crate::drift::graph::replay::bound(graph, "StreamProjectionSlices")?;
     let fused = crate::drift::graph::compile(&device, &graph)?;
     let reference = crate::drift::graph::compile(&device, &observable)?;
     let mut values = vec![
@@ -9598,16 +10236,83 @@ fn check_ngram_hash(device: Option<&Device>) -> anyhow::Result<()> {
     g_ng.add_output(pres_out);
     g_ng.add_output(idx_out);
 
+    let cases = [
+        ([100_i64, 200], 300_i64),
+        ([eos, 42], 999),
+        ([7, eos], -5),
+        ([i64::MAX, i64::MIN + 7], i64::MAX - 5),
+    ];
+    let expected = |past_vals: [i64; 2], tok_val: i64| {
+        let s1_ok = past_vals[1] != eos;
+        let s2_ok = s1_ok && past_vals[0] != eos;
+        let sh = [
+            tok_val,
+            if s1_ok { past_vals[1] } else { eos },
+            if s2_ok { past_vals[0] } else { eos },
+        ];
+        let m1 = sh[0].wrapping_mul(mults[0]) ^ sh[1].wrapping_mul(mults[1]);
+        let m2 = m1 ^ sh[2].wrapping_mul(mults[2]);
+        (0..8)
+            .map(|i| (if i < 4 { m1 } else { m2 }).rem_euclid(vocab[i]) + offsets[i])
+            .collect::<Vec<_>>()
+    };
+    let check_compact = |graph: &nxrt_ir::Graph| -> anyhow::Result<()> {
+        for (past, tok) in cases {
+            assert_eq!(
+                crate::drift::row_binding::compact_indices(
+                    graph,
+                    *graph.outputs().last().unwrap(),
+                    past,
+                    tok
+                )?,
+                expected(past, tok)
+            );
+        }
+        Ok(())
+    };
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
         assert_eq!(prologue_ports(&g_ng)?, [(2, 2)]);
+        check_compact(&g_ng)?;
+        let pass = crate::drift::graph::FuseIndex;
+        for id in [c_eos, cm0, c_ax_neg1, c_neg2] {
+            let mut bad = g_ng.clone();
+            bad.add_input(id);
+            pass.run(&mut bad, &PassContext::new())?;
+            assert_eq!(bad.nodes().len(), g_ng.nodes().len());
+        }
+        let mut bad = g_ng.clone();
+        bad.replace_input(NodeId(4), 1, Some(q_sh));
+        pass.run(&mut bad, &PassContext::new())?;
+        assert_eq!(bad.nodes().len(), g_ng.nodes().len());
+        for visible in [true, false] {
+            let mut graph = g_ng.clone();
+            if !visible {
+                graph.set_outputs(vec![idx_out]);
+            }
+            pass.run(&mut graph, &PassContext::new())?;
+            assert_eq!(graph.nodes().len(), 1);
+            let root = graph.nodes().keys().next().unwrap();
+            let node = graph.node(root);
+            assert!(crate::drift::graph::standalone_graph_op(&graph, node));
+            assert_eq!(node.outputs().len(), 1 + usize::from(visible));
+            check_compact(&graph)?;
+            for (name, table) in [
+                ("head_vocab_sizes", vec![0; 8]),
+                ("head_offsets", vec![1; 7]),
+                ("multipliers", vec![]),
+            ] {
+                let mut bad = graph.clone();
+                bad.node_mut(root)
+                    .attributes_mut()
+                    .insert(name.into(), Attribute::Ints(table));
+                assert!(!crate::drift::graph::admits_source(&bad));
+            }
+        }
         return Ok(());
     };
     let exec_ng = crate::drift::graph::compile(device, &g_ng)?;
-    for (past_vals, tok_val) in [
-        ([100_i64, 200], 300_i64),
-        ([eos, 42], 999_i64),
-        ([7, eos], -5_i64),
-    ] {
+    for (past_vals, tok_val) in cases {
         let mut bp = device.allocate(16, true)?;
         let mut bt = device.allocate(8, true)?;
         let mut op = device.allocate(16, true)?;
@@ -9635,24 +10340,63 @@ fn check_ngram_hash(device: Option<&Device>) -> anyhow::Result<()> {
             .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
             .collect();
         assert_eq!(got_pres, vec![past_vals[1], tok_val]);
-        let s1_ok = past_vals[1] != eos;
-        let s2_ok = s1_ok && past_vals[0] != eos;
-        let sh = [
-            tok_val,
-            if s1_ok { past_vals[1] } else { eos },
-            if s2_ok { past_vals[0] } else { eos },
-        ];
-        let m1 = sh[0].wrapping_mul(mults[0]) ^ sh[1].wrapping_mul(mults[1]);
-        let m2 = m1 ^ sh[2].wrapping_mul(mults[2]);
-        let exp_idx: Vec<i64> = (0..8)
-            .map(|i| (if i < 4 { m1 } else { m2 }).rem_euclid(vocab[i]) + offsets[i])
-            .collect();
+        let exp_idx = expected(past_vals, tok_val);
         assert_eq!(
             got_idx, exp_idx,
             "FusedNgramHash mismatch for past={past_vals:?} tok={tok_val}"
         );
     }
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut hidden = g_ng.clone();
+        hidden.set_outputs(vec![idx_out]);
+        nxrt_ir::graph_rewrite::OptimizationPass::run(
+            &crate::drift::graph::FuseIndex,
+            &mut hidden,
+            &nxrt_ir::graph_rewrite::PassContext::new(),
+        )?;
+        let lookup = crate::drift::graph::compile(device, &hidden)?;
+        let wire = crate::drift::graph::check_replay(
+            g_ng,
+            crate::fusion::Rules::DriftNgramHash,
+            "NgramIndex",
+            |exe| {
+                let words = |vals: &[i64]| {
+                    bank_words(
+                        &vals
+                            .iter()
+                            .flat_map(|v| v.to_le_bytes())
+                            .collect::<Vec<_>>(),
+                    )
+                };
+                for (past, tok) in cases {
+                    let mut values = [words(&past), words(&[tok]), vec![0.; 4], vec![0.; 16]];
+                    host_run(exe, &mut values, &[0, 1], &[2, 3])?;
+                    let mut alone = [words(&past), words(&[tok]), vec![0.; 16]];
+                    host_run(&lookup, &mut alone, &[0, 1], &[2])?;
+                    assert!(
+                        alone[2]
+                            .iter()
+                            .map(|x| x.to_bits())
+                            .eq(values[3].iter().map(|x| x.to_bits()))
+                    );
+                    for (got, want) in values[2..]
+                        .iter()
+                        .zip([words(&[past[1], tok]), words(&expected(past, tok))])
+                    {
+                        assert!(
+                            got.iter()
+                                .map(|x| x.to_bits())
+                                .eq(want.iter().map(|x| x.to_bits()))
+                        );
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        check_compact(&wire)?;
+    }
     Ok(())
 }
 
@@ -9843,6 +10587,55 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
         // The gate writes raw and normalized values. The residual consumes
         // the raw value and writes both the sum and its normalization.
         assert_eq!(prologue_ports(&gg)?, [(5, 2), (4, 2)]);
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        // The gate must keep its raw result available to the later
+        // residual, even though it is not a graph output.
+        let mut chain = gg.clone();
+        crate::drift::graph::FuseNgram.run(&mut chain, &PassContext::new())?;
+        crate::drift::graph::FuseStreamRms.run(&mut chain, &PassContext::new())?;
+        chain.validate().unwrap();
+        assert_eq!(chain.num_nodes(), 2);
+        let gate = chain.node(chain.value(raw).producer().unwrap());
+        assert_eq!(gate.op_type, "ConditionedNgramGate");
+        assert_eq!(gate.outputs(), [Some(norm_c), Some(raw)]);
+        assert_eq!(
+            chain.node(chain.value(norm_0).producer().unwrap()).op_type,
+            "ResidualAddRMS"
+        );
+        for parameter in [c_div, c_flr, ax_neg1, ax_neg2] {
+            let mut overridable = gg.clone();
+            overridable.add_input(parameter);
+            crate::drift::graph::FuseNgram.run(&mut overridable, &PassContext::new())?;
+            assert!(
+                overridable
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "ConditionedNgramGate")
+            );
+        }
+        // Omitted axis and explicit default allowzero are equivalent. A
+        // stale type annotation cannot override the actual shape operand.
+        let mut defaults = gg.clone();
+        defaults
+            .node_mut(NodeId(id - 2))
+            .attributes_mut()
+            .remove("axis");
+        defaults
+            .node_mut(NodeId(id - 1))
+            .attributes_mut()
+            .insert("allowzero".into(), Attribute::Int(0));
+        let mut stale = defaults.clone();
+        stale.replace_input(NodeId(id - 1), 1, Some(sh_4d));
+        for (mut candidate, expected) in [(defaults, true), (stale, false)] {
+            crate::drift::graph::FuseStreamRms.run(&mut candidate, &PassContext::new())?;
+            assert_eq!(
+                candidate
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "ResidualAddRMS"),
+                expected
+            );
+        }
         return Ok(());
     };
     let exec_g = crate::drift::graph::compile(device, &gg)?;
@@ -9944,6 +10737,155 @@ fn check_ngram_gate_and_residual(device: Option<&Device>) -> anyhow::Result<()> 
         max_abs_difference(o_n0.host_bytes()?, &exp_n0) < 1e-5,
         "FusedResidualAddRms norm mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let gate_nodes: Vec<_> = (0..id - 5).map(NodeId).collect();
+        let mut gate = gg.isolate_region(
+            &gate_nodes,
+            &[
+                k_raw, q_norm, vals_in, sc_k, sc_c, sh_4d, sh_3d, ax_neg1, ax_neg2, c_div, c_flr,
+            ],
+            &[raw, norm_c],
+        )?;
+        gate.set_inputs(vec![k_raw, q_norm, vals_in, sc_k, sc_c]);
+        let normalize = |v: &[f32], scale: &[f32]| {
+            v.chunks_exact(width)
+                .zip(scale.chunks_exact(width))
+                .flat_map(|(row, scale)| {
+                    let d = (row.iter().map(|x| x * x).sum::<f32>() / width as f32 + eps).sqrt();
+                    row.iter().zip(scale).map(move |(x, s)| x / d * s)
+                })
+                .collect::<Vec<_>>()
+        };
+        let keys = normalize(&v_k, &v_sk);
+        for local in [false, true] {
+            let mut inputs = vec![
+                v_k.clone(),
+                v_q.clone(),
+                v_v.clone(),
+                v_sk.clone(),
+                v_sc.clone(),
+            ];
+            let q = if local {
+                let sq = gate.create_value(DataType::Float32, static_shape([streams, width]));
+                gate.add_input(sq);
+                let mut next = id;
+                let normalized = flat_rms(&mut gate, &mut next, q_norm, sq);
+                gate.replace_input(gate.value(q4).producer().unwrap(), 0, Some(normalized));
+                inputs.push(v_s0.clone());
+                normalize(&v_q, &v_s0)
+            } else {
+                v_q.clone()
+            };
+            let mut raw_ref = Vec::new();
+            for (a, b) in keys.chunks_exact(width).zip(q.chunks_exact(width)) {
+                let dot = a.iter().zip(b).map(|(x, y)| x * y).sum::<f32>() / (width as f32).sqrt();
+                let sign = if dot == 0. { 0. } else { dot.signum() };
+                let w = 1. / (1. + (-sign * dot.abs().max(1e-6).sqrt()).exp());
+                raw_ref.extend(v_v.iter().map(|v| v * w));
+            }
+            let expected = normalize(&raw_ref, &v_sc);
+            if local {
+                gate.set_outputs(vec![norm_c]);
+            }
+            let mut wire = crate::drift::graph::check_replay(
+                gate.clone(),
+                crate::fusion::Rules::DriftConditionedNgramGate,
+                "ConditionedNgramGate",
+                |exe| {
+                    let mut values = inputs.clone();
+                    let n = values.len();
+                    let ports: Vec<_> = (0..n).collect();
+                    values.extend([vec![f32::NAN; flat], vec![f32::NAN; flat]]);
+                    let outs = if local { vec![n + 1] } else { vec![n, n + 1] };
+                    host_run(exe, &mut values, &ports, &outs)?;
+                    if !local {
+                        assert!(
+                            values[n]
+                                .iter()
+                                .zip(&raw_ref)
+                                .all(|(a, b)| (a - b).abs() < 1e-5)
+                        );
+                    }
+                    assert!(
+                        values[n + 1]
+                            .iter()
+                            .zip(&expected)
+                            .all(|(a, b)| (a - b).abs() < 1e-5)
+                    );
+                    Ok(())
+                },
+            )?;
+            let root = wire.nodes().keys().next().unwrap();
+            wire.node_mut(root)
+                .attributes_mut()
+                .insert("divisor".into(), Attribute::Float(0.));
+            assert!(!crate::drift::graph::admits_source(&wire));
+        }
+        let nodes: Vec<_> = (id - 5..id).map(NodeId).collect();
+        let mut source = gg.isolate_region(
+            &nodes,
+            &[raw, conv_out, hyper, sc_0, sh_4d, sh_3d],
+            &[hyper_out, norm_0],
+        )?;
+        source.set_inputs(vec![raw, conv_out, hyper, sc_0]);
+        // Keep the two Adds in their specified order.
+        let raw_values: Vec<_> = v_cv.iter().map(|v| v * 0.5).collect();
+        let sums: Vec<_> = v_h
+            .iter()
+            .zip(&raw_values)
+            .zip(&v_cv)
+            .map(|((&h, &a), &b)| h + (a + b))
+            .collect();
+        let mut norm = sums.clone();
+        for (row, scale) in norm.chunks_exact_mut(width).zip(v_s0.chunks_exact(width)) {
+            let d = (row.iter().map(|v| v * v).sum::<f32>() / width as f32 + eps).sqrt();
+            for (v, s) in row.iter_mut().zip(scale) {
+                *v = (*v / d) * s;
+            }
+        }
+        for expose in [true, false] {
+            if !expose {
+                source.set_outputs(vec![norm_0]);
+            }
+            let mut wire = crate::drift::graph::check_replay(
+                source.clone(),
+                crate::fusion::Rules::DriftResidualAddRms,
+                "ResidualAddRMS",
+                |exe| {
+                    let mut values = vec![
+                        raw_values.clone(),
+                        v_cv.clone(),
+                        v_h.clone(),
+                        v_s0.clone(),
+                        vec![f32::NAN; flat],
+                        vec![f32::NAN; flat],
+                    ];
+                    host_run(
+                        exe,
+                        &mut values,
+                        &[0, 1, 2, 3],
+                        if expose { &[4, 5] } else { &[5] },
+                    )?;
+                    if expose {
+                        assert_eq!(values[4], sums);
+                    }
+                    assert!(
+                        values[5]
+                            .iter()
+                            .zip(&norm)
+                            .all(|(a, b)| (a - b).abs() < 1e-5)
+                    );
+                    Ok(())
+                },
+            )?;
+            let id = wire.nodes().keys().next().unwrap();
+            wire.node_mut(id)
+                .attributes_mut()
+                .insert("other_first".into(), Attribute::Int(2));
+            assert!(!crate::drift::graph::admits_source(&wire));
+        }
+    }
     Ok(())
 }
 
@@ -10225,9 +11167,15 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     let depth = 128usize;
 
     for dtype in [DataType::BFloat16, DataType::Float16] {
-        // Exercise both simdgroup_64x32 (rows=70, cols=40: tail rows & cols)
-        // and narrow prefill (rows=11, cols=1 and cols=5).
-        for (rows, cols) in [(70usize, 40usize), (11usize, 1usize), (11usize, 5usize)] {
+        // Exercise simdgroup_64x32 (rows=70, cols=40),
+        // narrow prefill and mixed tensor ops with partial and complete tiles.
+        for (rows, cols) in [
+            (70usize, 40usize),
+            (11usize, 1usize),
+            (11usize, 5usize),
+            (137, 131),
+            (256, 256),
+        ] {
             let mut weights_bytes = Vec::with_capacity(cols * depth * 2);
             let mut weights_f32 = vec![0.0f32; cols * depth];
             for c in 0..cols {
@@ -10289,7 +11237,7 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
             }])?;
             let tensor_ops = device.supports_tensor_ops()?;
             let diff = max_abs_difference(by.host_bytes()?, &expected);
-            let tol = if !tensor_ops {
+            let tol = if !tensor_ops || rows >= 128 {
                 1e-4
             } else if dtype == DataType::BFloat16 {
                 3e-2
@@ -11390,7 +12338,6 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
 
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
 
     let vq: Vec<f32> = (0..queries * heads * depth)
         .map(|i| (((i * 19 + 7) % 29) as f32 - 14.0) * 0.08)
@@ -11410,6 +12357,23 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::DeviceId;
     let cpu = DeviceId::cpu();
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let graph = crate::drift::graph::replay::bound_with_inputs(
+        graph,
+        "PackedRhsScores",
+        &[
+            &float_bytes(&vq),
+            &vk_f16
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+            &vmask
+                .iter()
+                .flat_map(|v| v.to_ne_bytes())
+                .collect::<Vec<_>>(),
+        ],
+    )?;
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
     let mut actual = vec![0.0_f32; queries * keys];
     kernel.execute(
         &[
@@ -11527,6 +12491,8 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
         .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
     graph.insert_node(t_out);
 
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let graph = crate::drift::graph::replay::bound(graph, "TokenMajorConv")?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let vsrc: Vec<f32> = (0..seq * channels)
         .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.1)
@@ -11837,6 +12803,30 @@ fn metal_v5_flat_stream_rms_prefill_matches_reference() -> anyhow::Result<()> {
         max_abs_difference(by.host_bytes()?, &expected) < 1e-5,
         "multi-token FlatStreamRms mismatch"
     );
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        let mut wire = crate::drift::graph::check_replay(
+            graph,
+            crate::fusion::Rules::DriftFlatStreamRms,
+            "FlatStreamRMS",
+            |exe| {
+                let mut values = vec![vx.clone(), vs.clone(), vec![f32::NAN; expected.len()]];
+                host_run(exe, &mut values, &[0, 1], &[2])?;
+                assert!(
+                    values[2]
+                        .iter()
+                        .zip(&expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-5)
+                );
+                Ok(())
+            },
+        )?;
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id)
+            .attributes_mut()
+            .insert("streams".into(), Attribute::Int(3));
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
     Ok(())
 }
 
@@ -13054,7 +14044,6 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         graph.insert_node(attn);
         graph.add_output(out_id);
 
-        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
         let vq: Vec<f32> = (0..heads * queries * depth)
             .map(|i| (((i * 19 + 5) % 23) as f32 - 11.0) * 0.08)
             .collect();
@@ -13077,6 +14066,21 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
                 };
             }
         }
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let graph = crate::drift::graph::replay::bound_with_inputs(
+            graph,
+            "SparseAttention",
+            &[
+                &float_bytes(&vq),
+                &vk,
+                &vv,
+                &host_idx
+                    .iter()
+                    .flat_map(|v| v.to_ne_bytes())
+                    .collect::<Vec<_>>(),
+            ],
+        )?;
+        let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
         let mut actual = vec![0.0f32; heads * queries * depth];
         kernel.execute(
             &[
@@ -13996,7 +15000,7 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
     // both the 4-column SIMD-group fast path and the tail-column guard.
     let n = 13usize;
     let k = 512usize;
-    for rows in [1, 2, 3, 4, 5, 9, 16, 33] {
+    for rows in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 33] {
         let x_f32: Vec<f32> = (0..rows * k)
             .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
             .collect();
@@ -14700,7 +15704,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     use crate::drift::row_host::test_storage::GovernedHost;
     use nxrt_ep_api::{DeviceBuffer, ExecutionProvider};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
 
     let path = std::env::var_os(crate::BACKEND_PATH)
@@ -14720,8 +15724,8 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     leaf.deallocate(raw)?;
     assert_eq!(readback, [1; 7]);
 
-    let manager = ProcessMemoryManager::new()?;
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new()?;
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024,
@@ -14764,7 +15768,7 @@ fn metal_v5_host_copy_async_completes_before_returning_its_fence() -> anyhow::Re
     Ok(())
 }
 
-fn snake_graph(batch: i32) -> nxrt_ir::Graph {
+pub(in crate::drift) fn snake_graph(batch: i32) -> nxrt_ir::Graph {
     snake_with_scales(batch, 1)
 }
 
@@ -14939,13 +15943,13 @@ fn metal_dense_prefill_keeps_adjacent_rows_independent() -> anyhow::Result<()> {
     let device = metal_device()?;
     // Complete matrix tiles, an overlapping final key tile, paired queries
     // and the odd-row fallback. Even key counts keep both signs balanced.
-    for (queries, keys, heads, kv_heads) in [
-        (1024, 1024, 1, 1),
-        (1056, 1030, 4, 2),
-        (1026, 1024, 1, 1),
-        (1027, 1024, 1, 1),
+    for (queries, keys, heads, kv_heads, dim) in [
+        (1024, 1024, 1, 1, 512),
+        (1056, 1030, 4, 2, 512),
+        (1026, 1024, 1, 1, 512),
+        (1027, 1024, 1, 1, 512),
+        (750, 754, 4, 2, 128),
     ] {
-        let dim = 512;
         let mut graph = ir();
         graph.set_opset_import(String::new(), 29);
         let [q, k, v, y] = [
@@ -15056,6 +16060,123 @@ fn metal_fixed_attention_aligns_queries_to_each_valid_prefix() -> anyhow::Result
                 }
             }
         }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_dense_attention_keeps_last_query_and_key() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    // Only the final key has a nonzero value. Only the final query assigns
+    // extra weight to that key. Alternate signs across independent batches.
+    for (batch, queries, keys, dim) in [
+        (2, 1025, 1025, 64),
+        (2, 1024, 1027, 64),
+        (1, 375, 375, 128),
+        (1, 751, 751, 128),
+    ] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [queries, keys, keys, queries]
+            .map(|n| graph.create_value(DataType::Float32, static_shape([batch, 1, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let last = |n: usize, scale: f32, alternate: bool| {
+            let mut data = vec![0.; batch * n * dim];
+            for (b, rows) in data.chunks_exact_mut(n * dim).enumerate() {
+                rows[(n - 1) * dim..].fill(if alternate && b % 2 != 0 {
+                    -scale
+                } else {
+                    scale
+                });
+            }
+            data
+        };
+        let query = shared(&device, &last(queries, 1. / (dim as f32).sqrt(), false))?;
+        let key = shared(&device, &last(keys, 1., false))?;
+        let value = shared(&device, &last(keys, keys as f32, true))?;
+        let qb = batch * queries * dim * 4;
+        let kb = batch * keys * dim * 4;
+        let mut out = device.allocate(qb, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[query.span(0..qb)?, key.span(0..kb)?, value.span(0..kb)?],
+            outputs: &[out.span(0..qb)?],
+        }])?;
+        let e = std::f32::consts::E;
+        let mut expected = last(queries, keys as f32 * e / (keys as f32 - 1. + e), true);
+        for (b, rows) in expected.chunks_exact_mut(queries * dim).enumerate() {
+            rows[..(queries - 1) * dim].fill(if b % 2 == 0 { 1. } else { -1. });
+        }
+        assert!(max_abs_difference(out.host_bytes()?, &expected) < 1e-4);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_local_prefill_clips_asymmetric_window_at_both_ends() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let device = metal_device()?;
+    let n = 39usize;
+    let dim = 8;
+    for (left, right) in [(0, 0), (16, 3), (2, 17), (5, 0), (7, 55)] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, y] = [2, 1, 1, 2]
+            .map(|heads| graph.create_value(DataType::Float32, static_shape([1, heads, n, dim])));
+        for id in [q, k, v] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        let mut node = Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v)],
+            vec![y],
+        );
+        node.attributes
+            .insert("left_window_size".into(), Attribute::Int(left as i64));
+        node.attributes
+            .insert("right_window_size".into(), Attribute::Int(right as i64));
+        graph.insert_node(node);
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        // Equal logits average the visible absolute key positions.
+        let q = shared(&device, &vec![0.; 2 * n * dim])?;
+        let k = shared(&device, &vec![0.; n * dim])?;
+        let v = shared(
+            &device,
+            &(0..n * dim).map(|i| (i / dim) as f32).collect::<Vec<_>>(),
+        )?;
+        let bytes = n * dim * 4;
+        let mut out = device.allocate(2 * bytes, true)?;
+        device.execute(&[Dispatch {
+            executable: &executable,
+            inputs: &[q.span(0..2 * bytes)?, k.span(0..bytes)?, v.span(0..bytes)?],
+            outputs: &[out.span(0..2 * bytes)?],
+        }])?;
+        let expected = (0..2 * n * dim)
+            .map(|i| {
+                let row = i / dim % n;
+                (row.saturating_sub(left) + (row + right).min(n - 1)) as f32 * 0.5
+            })
+            .collect::<Vec<_>>();
+        assert!(
+            max_abs_difference(out.host_bytes()?, &expected) < 1e-4,
+            "left={left}, right={right}"
+        );
     }
     Ok(())
 }

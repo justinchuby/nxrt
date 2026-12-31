@@ -43,6 +43,79 @@ fn matrix_product_graph(columns: usize) -> Graph {
     graph
 }
 
+fn transposed_product_graph(inner: usize, bias: bool) -> Graph {
+    use nxrt_ir::static_shape;
+    let mut graph = Graph::new();
+    graph.set_opset_import("", 29);
+    let [a, w, b, y] = [[33, inner], [12, inner], [inner, 12], [33, 12]]
+        .map(|s| graph.create_value(DataType::Float32, static_shape(s)));
+    graph.set_inputs(vec![a, w]);
+    graph.set_outputs(vec![y]);
+    if bias {
+        let c = graph.create_value(DataType::Float32, static_shape([12]));
+        graph.add_input(c);
+        let mut node = Node::new(NodeId(0), "Gemm", vec![Some(a), Some(w), Some(c)], vec![y]);
+        node.attributes
+            .insert("transB".into(), nxrt_ir::Attribute::Int(1));
+        graph.insert_node(node);
+        return graph;
+    }
+    graph.insert_node(Node::new(NodeId(0), "Transpose", vec![Some(w)], vec![b]));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "MatMul",
+        vec![Some(a), Some(b)],
+        vec![y],
+    ));
+    graph
+}
+
+#[test]
+fn matrix_layout_requires_a_live_private_transpose() {
+    let mut g = transposed_product_graph(64, false);
+    let w = g.inputs()[1];
+    let t = g.uses(w)[0].0;
+    let view = g.node(t).outputs()[0].unwrap();
+    let biased = transposed_product_graph(65, true);
+    assert!(transposed_weight_port(&biased, biased.inputs()[1], &Default::default()).is_some());
+    for trans in [true, false] {
+        let tail = batched_affine(trans, 5, 29);
+        assert!(transposed_weight_port(&tail, tail.inputs()[1], &Default::default()).is_none());
+    }
+    let empty = Default::default();
+    assert_eq!(
+        transposed_weight_port(&g, w, &empty).unwrap().shape(),
+        [1, 1, 1, 12 * 64]
+    );
+    assert!(transposed_weight_port(&g, w, &[t].into()).is_none());
+    g.add_output(view);
+    assert!(transposed_weight_port(&g, w, &empty).is_none());
+    let mut g = transposed_product_graph(64, false);
+    let w = g.inputs()[1];
+    g.add_output(w);
+    assert!(transposed_weight_port(&g, w, &empty).is_none());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_matrix_transposed_rhs_preserves_rows_and_tails() -> anyhow::Result<()> {
+    for k in [64, 65, 768] {
+        let a: Vec<_> = (0..33 * k).map(|i| (i % 7) as f32 - 2.).collect();
+        let w: Vec<_> = (0..12 * k).map(|i| (i % 29) as f32 - 14.).collect();
+        let actual = run_static_metal(&transposed_product_graph(k, false), &[&a, &w])?;
+        let bias = [3.; 12];
+        let biased = run_static_metal(&transposed_product_graph(k, true), &[&a, &w, &bias])?;
+        assert_eq!(actual.len(), 33 * 12);
+        assert_eq!(biased.len(), actual.len());
+        for (i, &value) in actual.iter().enumerate() {
+            let expected: f32 = (0..k).map(|j| a[i / 12 * k + j] * w[i % 12 * k + j]).sum();
+            assert_eq!(value, expected, "k={k} index={i}");
+            assert_eq!(biased[i], expected + 3., "biased k={k} index={i}");
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn matrix_layout_requires_a_private_right_operand() {
     let mut g = matrix_product_graph(12);
@@ -158,11 +231,54 @@ fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
             vec![Some(x), Some(t)],
             vec![y],
         ));
+        // Serialize the actual selected program, then release the graph
+        // and all compiler state before exercising both device policies.
+        let bytes = {
+            let info = base.info()?;
+            let selected = plan::discover(&g, &info, true, &[], base.api())?;
+            let lowered = selected.program.graph();
+            if rows == 1 {
+                assert_eq!(lowered.num_nodes(), 1);
+                let call = lowered.node(lowered.value(y).producer().unwrap());
+                assert_eq!(call.op_type, "FusedMatMul");
+                assert!(call.attr("body").is_none());
+                assert_eq!(call.inputs(), [Some(x), Some(w)]);
+            } else {
+                assert_eq!(lowered.num_nodes(), 2);
+            }
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+        };
+        drop(g);
+        let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
         let run = |policy: Ablation| -> anyhow::Result<_> {
             let mut api = base.api().clone();
             api.ablation = policy.observed();
             let device = Device::open_device(api, 0)?;
-            let _executable = compile(&device, &g)?;
+            let before = plan::DISCOVERIES.with(|v| v.get());
+            let executable = compile(&device, &g)?;
+            assert_eq!(
+                plan::DISCOVERIES.with(|v| v.get()) - before,
+                usize::from(rows != 1)
+            );
+            let input = device.allocate(rows * 64 * 4, true)?;
+            let weight = device.allocate(32 * 64 * 4, true)?;
+            let output = device.allocate(rows * 32 * 4, true)?;
+            let a = input.span(0..rows * 64 * 4)?;
+            let b = weight.span(0..32 * 64 * 4)?;
+            let y = output.span(0..rows * 32 * 4)?;
+            let encode = |n: usize, f: fn(usize) -> f32| {
+                (0..n).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>()
+            };
+            a.write(&encode(rows * 64, |i| (i % 64 + 1) as f32))?;
+            b.write(&encode(32 * 64, |i| f32::from(i % 64 == i / 64)))?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[a, b],
+                outputs: &[y],
+            }])?;
+            let mut out = vec![0; rows * 32 * 4];
+            y.read(&mut out)?;
+            assert_eq!(out, encode(rows * 32, |i| (i % 32 + 1) as f32));
             let report = &device.api().ablation;
             let counts = report.snapshot().remove(&rule).unwrap_or_default();
             Ok((counts, report.partitions()))
@@ -219,7 +335,8 @@ fn paired_projection_reuses_only_a_private_column() {
     let pairs = |g: &Graph| {
         let (id, weight, _) = direct_matmul_source(g, g.node(NodeId(2))).unwrap();
         pair_ordered_matmuls(
-            |_, _, _, _, _, _| true,
+            &mut selection::Selection::new(g, &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)]),
+            |_| true,
             g,
             &[NodeId(0), NodeId(1), NodeId(2), NodeId(3)],
             &mut HashMap::from([(id, weight)]),
@@ -228,10 +345,37 @@ fn paired_projection_reuses_only_a_private_column() {
         .unwrap()
     };
     let [router, scalar] = pairs(&graph)[&NodeId(0)];
+    let op = fixed::ProjectionPair::from_ports(x, [router, scalar]);
+    assert!(op.admitted(&graph));
+    assert!(
+        !fixed::ProjectionPair {
+            gate: scores,
+            scores: gate,
+            ..op
+        }
+        .admitted(&graph)
+    );
+    assert!(
+        !fixed::ProjectionPair {
+            gate_weights: wide,
+            ..op
+        }
+        .admitted(&graph)
+    );
     assert_eq!(router.output, scores);
     assert_eq!(scalar.output, gate);
     assert_eq!(scalar.weights, column);
     assert_eq!(scalar.layout.shape(), [1, 1, 1, 32]);
+    let mut lowered = graph.clone();
+    FuseProjectionPair
+        .run(&mut lowered, &PassContext::new())
+        .unwrap();
+    lowered.validate().unwrap();
+    assert_eq!(lowered.num_nodes(), 1);
+    let call = lowered.nodes().values().next().unwrap();
+    assert!(standalone_graph_op(&lowered, call));
+    assert_eq!(call.outputs(), &[Some(scores), Some(gate)]);
+    assert_eq!(lowered.outputs(), &[gate, scores]);
     let mut prefill = graph.clone();
     for (id, cols) in [(x, 32), (raw, 1), (gate, 1), (scores, 4)] {
         prefill.value_mut(id).set_shape(static_shape([3, cols]));
@@ -266,8 +410,7 @@ fn inference_admission_rejects_legacy_masks_nonspatial_stats_and_training() {
     assert!(!admits_float_operator(&g, &norm, 15));
 }
 
-#[test]
-fn folded_gate_requires_private_views() {
+pub(super) fn grouped_gate_graph(flatten: bool) -> (Graph, ValueId) {
     use nxrt_ir::{Attribute, TensorData, static_shape};
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
@@ -298,25 +441,85 @@ fn folded_gate_requires_private_views() {
         .attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
     graph.insert_node(transpose);
+    let intermediate = if flatten {
+        let flat = graph.create_value(DataType::Float32, static_shape([1, 1, 48]));
+        let dims = graph.create_value(DataType::Int64, static_shape([3]));
+        graph.set_initializer(
+            dims,
+            WeightRef::Inline(
+                TensorData::from_raw(
+                    DataType::Int64,
+                    vec![3],
+                    [1_i64, 1, -1]
+                        .into_iter()
+                        .flat_map(i64::to_le_bytes)
+                        .collect(),
+                )
+                .into(),
+            ),
+        );
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(tr), Some(dims)],
+            vec![flat],
+        ));
+        flat
+    } else {
+        tr
+    };
     graph.insert_node(Node::new(
-        NodeId(1),
+        NodeId(0),
         "Reshape",
-        vec![Some(tr), Some(shape)],
+        vec![Some(intermediate), Some(shape)],
         vec![view],
     ));
-    graph.insert_node(Node::new(NodeId(2), "Sigmoid", vec![Some(view)], vec![sig]));
+    graph.insert_node(Node::new(NodeId(0), "Sigmoid", vec![Some(view)], vec![sig]));
     graph.insert_node(Node::new(
-        NodeId(3),
+        NodeId(0),
         "Mul",
         vec![Some(sig), Some(data)],
         vec![out],
     ));
-    let matches = |g: &Graph| {
-        permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(NodeId(3))).is_some()
-    };
-    assert!(matches(&graph));
-    graph.add_output(tr);
-    assert!(!matches(&graph));
+    (graph, tr)
+}
+
+#[test]
+fn folded_gate_requires_private_views() {
+    for flat in [false, true] {
+        let (mut graph, tr) = grouped_gate_graph(flat);
+        let root = graph.value(graph.outputs()[0]).producer().unwrap();
+        let matches = |g: &Graph| {
+            permuted_sigmoid_gate(g, &MatchSession::new(g).unwrap(), g.node(root)).is_some()
+        };
+        assert!(matches(&graph));
+        let mut bad = graph.clone();
+        let reshape = bad
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Reshape")
+            .unwrap();
+        let shape = reshape.inputs()[1].unwrap();
+        let dims = if flat {
+            vec![1_i64, 2, 24]
+        } else {
+            vec![1_i64, 1, 8, 6]
+        };
+        bad.set_initializer(
+            shape,
+            WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(
+                    DataType::Int64,
+                    vec![dims.len()],
+                    dims.into_iter().flat_map(i64::to_le_bytes).collect(),
+                )
+                .into(),
+            ),
+        );
+        assert!(!matches(&bad));
+        graph.add_output(tr);
+        assert!(!matches(&graph));
+    }
 }
 
 #[test]
@@ -623,13 +826,13 @@ fn whole_partition_admits_shape_derived_reshape_cast_like_and_prunes_empty_branc
         vec![cast_out],
     ));
     assert!(admits_source(&graph));
-    assert!(admits_default_whole_partition(&graph));
+    assert!(admits_default_whole_partition(&graph, true));
 
     // A genuinely runtime-data-derived Reshape shape must still be rejected.
     let dyn_shape = graph.create_value(DataType::Int64, static_shape([4]));
     graph.add_input(dyn_shape);
     graph.replace_input(NodeId(3), 1, Some(dyn_shape));
-    assert!(!admits_default_whole_partition(&graph));
+    assert!(!admits_default_whole_partition(&graph, true));
 
     // 2) Empty-branch pruning drops zero-byte outputs and zero-element Concat operands.
     let mut multi = Graph::new();
@@ -1139,6 +1342,18 @@ fn metal_group_conv_keeps_per_batch_conditioning() -> anyhow::Result<()> {
             .collect();
         for gated in [false, true] {
             let g = normalized_conv(dtype, gated);
+            let g = if gated {
+                let reloaded = crate::drift::rewrite::reload(g);
+                assert!(
+                    reloaded
+                        .nodes()
+                        .values()
+                        .any(|n| n.op_type == crate::layer_normalization::GROUP_SWISH)
+                );
+                reloaded
+            } else {
+                g
+            };
             let mut args = vec![x.as_slice(), &w, &bias, &eye];
             if gated {
                 args.push(&offsets);
@@ -1196,6 +1411,51 @@ fn packed_residual_conv(dtype: DataType, shape: &[usize], bias: bool) -> Graph {
     g.set_inputs(inputs);
     g.set_outputs(vec![y]);
     g
+}
+
+fn odd_channel_conv(dtype: DataType, width: nxrt_ir::Dim) -> Graph {
+    use nxrt_ir::{Dim::Static, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(dtype, vec![Static(1), Static(9), Static(3), width]);
+    let w = g.create_value(dtype, static_shape([8, 9, 1, 1]));
+    let y = g.create_value(dtype, vec![Static(1), Static(8), Static(3), width]);
+    g.set_inputs(vec![x, w]);
+    g.set_outputs(vec![y]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w)],
+        vec![y],
+    ));
+    g
+}
+
+#[test]
+fn symbolic_packed_conv_accepts_odd_input_channels() {
+    for dtype in [DataType::Float16, DataType::BFloat16] {
+        let g = odd_channel_conv(dtype, nxrt_ir::Dim::Symbolic(nxrt_ir::SymbolId(0)));
+        assert!(admits_source(&g));
+    }
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_packed_conv_reads_last_input_half() -> anyhow::Result<()> {
+    for (dtype, one) in [(DataType::Float16, 0x3c00u16), (DataType::BFloat16, 0x3f80)] {
+        for width in [5, 8] {
+            let g = odd_channel_conv(dtype, nxrt_ir::Dim::Static(width));
+            let plane = 3 * width;
+            let mut x = vec![0; 9 * plane];
+            x[9 * plane - 1] = one;
+            let mut w = [0; 8 * 9];
+            w[8] = one;
+            let mut expected = vec![0; 8 * plane];
+            expected[plane - 1] = one;
+            assert_eq!(run_typed_metal(&g, &[&x, &w], dtype, 0xdead)?, expected);
+        }
+    }
+    Ok(())
 }
 
 #[test]
@@ -1982,6 +2242,42 @@ fn mask_cast_graph() -> Graph {
 }
 
 #[test]
+fn attention_length_must_be_immutable_and_uniform_across_the_batch() {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let lengths = g.create_value(DataType::Int64, static_shape([2]));
+    let mut ports = vec![None; 7];
+    ports[6] = Some(lengths);
+    let node = Node::new(NodeId(0), "Attention", ports, vec![]);
+    for (values, expected) in [([7i64, 6], None), ([7, 7], Some(7))] {
+        let data = TensorData::from_raw(
+            DataType::Int64,
+            vec![2],
+            values.into_iter().flat_map(i64::to_le_bytes).collect(),
+        );
+        g.set_initializer(lengths, WeightRef::Inline(data.into()));
+        assert_eq!(uniform_attention_length(&g, &node), expected);
+    }
+    g.add_input(lengths);
+    assert_eq!(uniform_attention_length(&g, &node), None);
+}
+
+#[test]
+fn high_rank_bool_selection_preserves_broadcast_axes() {
+    let mut g = Graph::new();
+    let shape = [1, 2, 1, 3, 4, 5];
+    let mask = g.create_value(DataType::Bool, nxrt_ir::static_shape(shape));
+    assert_eq!(tensor(&g, mask).unwrap().shape(), [2, 3, 4, 5]);
+    assert_eq!(
+        aligned_wire(&[1, 2, 1, 1, 4, 1], &shape),
+        Some([2, 1, 4, 1])
+    );
+    assert_eq!(aligned_wire(&[3, 1, 5], &shape), Some([1, 3, 1, 5]));
+    assert_eq!(aligned_wire(&[1], &[2, 3, 4, 5, 6]), None);
+}
+
+#[test]
 fn bool_feeds_use_words_only_inside_the_graph() {
     let mut g = mask_cast_graph();
     assert!(admits_source(&g));
@@ -2038,12 +2334,40 @@ fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::Result<()> {
+    check_coalesced_prefill(1, 1026, 1030, 132, 156)?;
+    // Complete query tiles, a partial last key tile and grouped KV heads.
+    for width in (64..=128).step_by(8) {
+        check_coalesced_prefill(1, 1024, 1030, width, width)?;
+    }
+    // Slide the last group by 31, 30 and one row. The odd lengths
+    // also exercise the single-row fallback on devices without tiles.
+    check_coalesced_prefill(1, 257, 258, 64, 64)?;
+    check_coalesced_prefill(1, 1186, 1186, 64, 64)?;
+    check_coalesced_prefill(2, 319, 386, 72, 72)?;
+    check_coalesced_prefill(2, 1025, 130, 64, 64)?;
+    check_coalesced_prefill(2, 1024, 1030, 72, 72)?;
+    check_coalesced_prefill(3, 1024, 1030, 128, 128)?;
+    Ok(())
+}
+
+#[cfg(test)]
+fn check_coalesced_prefill(
+    batch: usize,
+    n: usize,
+    m: usize,
+    d: usize,
+    v: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::static_shape;
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let (n, m, d, v) = (1026, 1030, 132, 156);
-    let [q, k, value, y] = [[1, 4, n, d], [1, 2, m, d], [1, 2, m, v], [1, 4, n, v]]
-        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let [q, k, value, y] = [
+        [batch, 4, n, d],
+        [batch, 2, m, d],
+        [batch, 2, m, v],
+        [batch, 4, n, v],
+    ]
+    .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
     g.set_inputs(vec![q, k, value]);
     g.set_outputs(vec![y]);
     g.insert_node(Node::new(
@@ -2055,22 +2379,22 @@ fn metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes() -> anyhow::R
     // The final Q/K channel sets the logit. Each value lane carries
     // the key sign scaled by a distinct factor within its own KV head.
     let sign = |row: usize| if row.is_multiple_of(2) { 1.0f32 } else { -1.0 };
-    let mut q = vec![0.; 4 * n * d];
-    let mut k = vec![0.; 2 * m * d];
+    let mut q = vec![0.; batch * 4 * n * d];
+    let mut k = vec![0.; batch * 2 * m * d];
     for (i, row) in q.chunks_exact_mut(d).enumerate() {
-        row[d - 1] = sign(i) * (d as f32).sqrt();
+        row[d - 1] = sign(i + i / n / 4) * (d as f32).sqrt();
     }
     for (i, row) in k.chunks_exact_mut(d).enumerate() {
         row[d - 1] = sign(i) * sign(i / m);
     }
-    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / (2 * v) as f32;
-    let values = (0..2 * m * v)
+    let factor = |h: usize, c: usize| (h * v + c + 1) as f32 / (batch * 2 * v) as f32;
+    let values = (0..batch * 2 * m * v)
         .map(|i| sign(i / v) * factor(i / v / m, i % v))
         .collect::<Vec<_>>();
     let out = run_static_metal(&g, &[&q, &k, &values])?;
     for (i, actual) in out.into_iter().enumerate() {
         let h = i / v / n / 2;
-        let expected = sign(i / v) * sign(h) * factor(h, i % v) * 1.0f32.tanh();
+        let expected = sign(i / v + h / 2) * sign(h) * factor(h, i % v) * 1.0f32.tanh();
         assert!(
             (actual - expected).abs() < 1e-4,
             "lane {i}: {actual} vs {expected}"
@@ -2154,6 +2478,19 @@ pub(super) fn run_typed_metal<T: Copy + 'static>(
     dtype: DataType,
     sentinel: T,
 ) -> anyhow::Result<Vec<T>> {
+    let path = std::env::var_os(crate::BACKEND_PATH)
+        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    run_on_api(backend.primitive_api.clone(), g, data, dtype, sentinel)
+}
+
+fn run_on_api<T: Copy + 'static>(
+    api: Api,
+    g: &Graph,
+    data: &[&[T]],
+    dtype: DataType,
+    sentinel: T,
+) -> anyhow::Result<Vec<T>> {
     assert!(
         g.inputs()
             .iter()
@@ -2171,10 +2508,7 @@ pub(super) fn run_typed_metal<T: Copy + 'static>(
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::{DeviceId, compute_contiguous_strides};
     assert!(admits_source(g));
-    let path = std::env::var_os(crate::BACKEND_PATH)
-        .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
-    let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), g)?;
+    let kernel = prepare(api, g)?;
     let layout = |&id: &ValueId| {
         let dims = logical_shape(g, id).unwrap();
         let strides = compute_contiguous_strides(&dims).unwrap();
@@ -3055,6 +3389,87 @@ fn grouped_temporal_filters_keep_their_group_layout() {
 
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
+fn metal_padded_temporal_filter_skips_nonfinite_border_taps() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, w, y] = [[1, 8, 69], [9, 8, 7], [1, 9, 35]]
+        .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+    let bias = g.create_value(DataType::Float32, static_shape([9]));
+    let mut conv = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(x), Some(w), Some(bias)],
+        vec![y],
+    );
+    conv.attributes
+        .insert("pads".into(), Attribute::Ints(vec![3, 3]));
+    conv.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2]));
+    g.insert_node(conv);
+    g.set_inputs(vec![x, w, bias]);
+    g.set_outputs(vec![y]);
+    let mut weights = vec![1.; 9 * 8 * 7];
+    weights[0] = f32::INFINITY;
+    *weights.last_mut().unwrap() = f32::NAN;
+    let out = run_static_metal(&g, &[&[1.; 8 * 69], &weights, &[2.; 9]])?;
+    assert_eq!(out[0], 34.);
+    assert_eq!(out[1], 50.);
+    assert_eq!(out[2], f32::INFINITY);
+    assert_eq!(out[35 + 17], 58.);
+    assert!(out[8 * 35 + 31].is_nan());
+    assert_eq!(out[9 * 35 - 1], 34.);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_dilated_filters_preserve_sparse_taps_and_padded_edges() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    for (taps, dilation) in [(3usize, 3usize), (7, 3), (7, 9)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, w, y] = [[1, 9, 69], [11, 9, taps], [1, 11, 69]]
+            .map(|shape| g.create_value(DataType::Float32, static_shape(shape)));
+        let mut conv = Node::new(NodeId(0), "Conv", vec![Some(x), Some(w)], vec![y]);
+        let pad = taps / 2 * dilation;
+        conv.attributes
+            .insert("pads".into(), Attribute::Ints(vec![pad as i64; 2]));
+        conv.attributes
+            .insert("dilations".into(), Attribute::Ints(vec![dilation as i64]));
+        g.insert_node(conv);
+        g.set_inputs(vec![x, w]);
+        g.set_outputs(vec![y]);
+        let mut weights = (0..11 * 9 * taps)
+            .map(|i| (i % 11) as f32 - 5.)
+            .collect::<Vec<_>>();
+        weights[0] = f32::INFINITY;
+        *weights.last_mut().unwrap() = f32::NAN;
+        let data = (0..9 * 69).map(|i| (i % 17 + 1) as f32).collect::<Vec<_>>();
+        let out = run_static_metal(&g, &[&data, &weights])?;
+        assert_eq!(out.len(), 11 * 69);
+        for (i, &got) in out.iter().enumerate() {
+            let mut sum = 0.;
+            for channel in 0..9 {
+                for tap in 0..taps {
+                    let at = i % 69 + tap * dilation;
+                    if (pad..pad + 69).contains(&at) {
+                        sum += data[channel * 69 + at - pad]
+                            * weights[(i / 69 * 9 + channel) * taps + tap];
+                    }
+                }
+            }
+            assert!(
+                sum == got || sum.is_nan() && got.is_nan(),
+                "{taps}x{dilation} at {i}: {sum} vs {got}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
 fn metal_grouped_temporal_convolution_separates_groups_and_batches() -> anyhow::Result<()> {
     for (batch, groups, taps) in [(1, 2, 1), (1, 2, 3), (2, 4, 3)] {
         let g = grouped_temporal_graph(batch, groups, taps);
@@ -3230,6 +3645,13 @@ fn metal_transpose_patch_input_preserves_channel_and_spatial_order() -> anyhow::
         );
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_long_temporal_transpose_keeps_tail_bias_and_overlap() -> anyhow::Result<()> {
+    // One full patch matrix and a final channel with its own bias.
+    overlap::check_projection([33, 15625, 32], [3, 14, 15], true)
 }
 
 #[test]
@@ -3475,6 +3897,8 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
         let w: Vec<_> = (0..oc * 2 * 3 * 5)
             .map(|i| ((i * 13 % 19) as f32 - 9.) / 8.)
             .collect();
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let g = crate::drift::graph::replay::bound(g, "Filter")?;
         let actual = run_static_metal(&g, &[&x, &w])?;
         let (oh, ow) = if transposed { (5, 11) } else { (3, 7) };
         let mut expected = vec![0f32; batch * oc * oh * ow];
@@ -3504,6 +3928,51 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
             assert_eq!(
                 a, e,
                 "transposed={transposed} batch={batch} oc={oc} index={i}"
+            );
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_gelu_tanh_saturates_without_overflow() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, static_shape};
+    let data = [-100., -14., -10.2, -3., 0., 1., 3., 10., 10.2, 14., 100.];
+    let up = [-2.; 11];
+    for kind in ["Gelu", "GeGLU"] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut inputs = vec![&data[..]];
+        if kind == "GeGLU" {
+            inputs.push(&up[..]);
+        }
+        let ids: Vec<_> = inputs
+            .iter()
+            .map(|_| g.create_value(DataType::Float32, static_shape([1, 11])))
+            .collect();
+        let y = g.create_value(DataType::Float32, static_shape([1, 11]));
+        let mut node = Node::new(
+            NodeId(0),
+            kind,
+            ids.iter().copied().map(Some).collect(),
+            vec![y],
+        );
+        node.attributes
+            .insert("approximate".into(), Attribute::String(b"tanh".to_vec()));
+        g.set_inputs(ids);
+        g.set_outputs(vec![y]);
+        g.insert_node(node);
+        let actual = run_static_metal(&g, &inputs)?;
+        assert_eq!(actual.len(), data.len());
+        for (&x, y) in data.iter().zip(actual) {
+            let expected = 0.5
+                * x
+                * (1. + (0.7978846 * (x + 0.044715 * x.powi(3))).tanh())
+                * if kind == "GeGLU" { -2. } else { 1. };
+            assert!(
+                (y - expected).abs() < 2e-5,
+                "{kind}({x}) = {y}, expected {expected}"
             );
         }
     }
@@ -3847,7 +4316,7 @@ fn symbolic_half_projection_swish_and_resize_stay_in_one_graph() {
         .insert("axes".into(), Attribute::Ints(vec![-1]));
     g.insert_node(resize);
     assert!(admits_source(&g), "{}", diagnose_source_rejection(&g));
-    assert!(admits_default_whole_partition(&g));
+    assert!(admits_default_whole_partition(&g, true));
 }
 
 #[test]
@@ -4015,6 +4484,12 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
         (12, DataType::Float16),
     ] {
         let g = doubled_graph(channels, 12, dtype);
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        let g = if channels == 32 && dtype == DataType::Float32 {
+            crate::drift::graph::replay::bound(g, "ResizeConv")?
+        } else {
+            g
+        };
         let gain = if dtype == DataType::Float32 {
             1. + 1. / 8192.
         } else {
@@ -4073,12 +4548,12 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
     Ok(())
 }
 
-fn grouped_resize_graph() -> Graph {
+fn grouped_resize_graph(input: &[usize], output: &[usize]) -> Graph {
     use nxrt_ir::{Attribute, TensorData, static_shape};
-    let mut g = group_graph(DataType::Float32, &[2, 4, 1, 3], 1e-5);
+    let mut g = group_graph(DataType::Float32, input, 1e-5);
     let y = g.outputs()[0];
-    let z = g.create_value(DataType::Float32, static_shape([2, 4, 1, 3]));
-    let out = g.create_value(DataType::Float32, static_shape([2, 4, 2, 9]));
+    let z = g.create_value(DataType::Float32, static_shape(input.iter().copied()));
+    let out = g.create_value(DataType::Float32, static_shape(output.iter().copied()));
     let sizes = g.create_value(DataType::Int64, static_shape([2]));
     g.set_initializer(
         sizes,
@@ -4098,9 +4573,10 @@ fn grouped_resize_graph() -> Graph {
         vec![Some(z), None, None, Some(sizes)],
         vec![out],
     );
-    resize
-        .attributes
-        .insert("axes".into(), Attribute::Ints(vec![-1, 2]));
+    resize.attributes.insert(
+        "axes".into(),
+        Attribute::Ints(vec![-1, input.len() as i64 - 2]),
+    );
     g.insert_node(resize);
     g.set_outputs(vec![out]);
     g
@@ -4205,7 +4681,19 @@ fn metal_linear_resize_graph_interpolates_both_axes() -> anyhow::Result<()> {
 #[test]
 fn grouped_resize_checks_precision_and_axis_order() {
     use nxrt_ir::Attribute;
-    let mut g = grouped_resize_graph();
+    let mut g = grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]);
+    assert!(admits_source(&grouped_resize_graph(
+        &[2, 4, 1, 1, 3],
+        &[2, 4, 1, 2, 9]
+    )));
+    assert!(!admits_source(&grouped_resize_graph(
+        &[2, 4, 2, 1, 3],
+        &[2, 4, 2, 2, 9]
+    )));
+    assert!(!admits_source(&grouped_resize_graph(
+        &[1, 4, 2, 1, 3],
+        &[1, 4, 1, 2, 9]
+    )));
     assert!(admits_source(&g));
     let resize = g.value(g.outputs()[0]).producer().unwrap();
     assert_eq!(resize_axes(g.node(resize), 29, 4), Some(vec![3, 2]));
@@ -4214,7 +4702,7 @@ fn grouped_resize_checks_precision_and_axis_order() {
         .attributes_mut()
         .insert("axes".into(), Attribute::Ints(vec![2, -2]));
     assert!(!admits_source(&g));
-    let mut g = grouped_resize_graph();
+    let mut g = grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]);
     let norm = g
         .nodes()
         .values()
@@ -4236,7 +4724,15 @@ fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Resul
     let data = (0..24).map(|i| i as f32 - 12.).collect::<Vec<_>>();
     let gain = [1., -0.5, 2., 0.25];
     let bias = [0., 1., -1., 0.25];
-    let out = run_static_metal(&grouped_resize_graph(), &[&data, &gain, &bias])?;
+    let out = run_static_metal(
+        &grouped_resize_graph(&[2, 4, 1, 3], &[2, 4, 2, 9]),
+        &[&data, &gain, &bias],
+    )?;
+    let clip = run_static_metal(
+        &grouped_resize_graph(&[2, 4, 1, 1, 3], &[2, 4, 1, 2, 9]),
+        &[&data, &gain, &bias],
+    )?;
+    assert_eq!(clip, out);
     assert_eq!(out.len(), 144);
     for (i, &actual) in out.iter().enumerate() {
         let channel = i / 18 % 4;
@@ -4253,7 +4749,7 @@ fn metal_grouped_resize_preserves_batches_and_affine_channels() -> anyhow::Resul
 
 #[test]
 fn grouped_channel_layouts_are_admitted() {
-    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4], &[2, 4, 2, 2, 2]] {
         assert!(admits_source(&group_graph(DataType::Float32, shape, 0.25)));
     }
 }
@@ -4275,7 +4771,7 @@ fn metal_group_affine_uses_centered_statistics_per_batch_and_group() -> anyhow::
             expected.extend([normalized * gain[channel] + bias[channel]; 8]);
         }
     }
-    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4]] {
+    for shape in [&[2, 4, 8][..], &[2, 4, 2, 4], &[2, 4, 2, 2, 2]] {
         let actual = run_static_metal(
             &group_graph(DataType::Float32, shape, 0.25),
             &[&data, &gain, &bias],
@@ -4499,6 +4995,132 @@ fn check_bfloat_filter(shape: [usize; 4], shifted: bool) -> anyhow::Result<()> {
     )?;
     for (actual, expected) in out.iter().zip(input) {
         assert_eq!(*actual, expected);
+    }
+    Ok(())
+}
+
+#[test]
+fn gated_rms_provider_preserves_observable_views_and_checks_layout() {
+    use nxrt_ir::static_shape;
+    for flat in [true, false] {
+        let (mut g, transposed) = grouped_gate_graph(flat);
+        let x = g.inputs()[1];
+        let scale = g.create_value(DataType::Float32, static_shape([8]));
+        g.add_input(scale);
+        let rms = g.create_value(DataType::Float32, static_shape([1, 1, 6, 8]));
+        let mul = g.value(g.outputs()[0]).producer().unwrap();
+        g.replace_input(mul, 1, Some(rms));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![rms],
+        ));
+        let rewrite = |graph: &mut Graph| {
+            FuseGatedRms.run(graph, &PassContext::new()).unwrap();
+            graph.validate().unwrap();
+        };
+        let mut exposed = g.clone();
+        exposed.add_output(rms);
+        rewrite(&mut exposed);
+        assert_eq!(exposed.num_nodes(), g.num_nodes());
+        let mut shared = g.clone();
+        shared.add_output(transposed);
+        rewrite(&mut shared);
+        assert!(shared.value(transposed).producer().is_some());
+        assert!(shared.outputs().contains(&transposed));
+        rewrite(&mut g);
+        assert_eq!(g.num_nodes(), 1);
+        let id = g.nodes().keys().next().unwrap();
+        assert!(standalone_graph_op(&g, g.node(id)));
+        let Some(fixed::Kernel::Gated(op)) = fixed::select(&g, g.node(id)) else {
+            panic!("expected gated RMS")
+        };
+        for bad in [
+            fixed::GatedNorm { groups: 3, ..op },
+            fixed::GatedNorm { offset: -4, ..op },
+            fixed::GatedNorm {
+                epsilon: f32::NAN,
+                ..op
+            },
+            fixed::GatedNorm {
+                groups: i64::MAX,
+                ..op
+            },
+        ] {
+            assert!(bad.layout(&g).is_none());
+        }
+        g.value_mut(op.gate)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![48, 48, 8, 16, 1]));
+        assert!(!standalone_graph_op(&g, g.node(id)));
+    }
+}
+
+/// The in-process session may select standalone kernels for these small
+/// graphs. Test the compiler directly so a missing hit cannot pass.
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_spatial_source_ablation() -> anyhow::Result<()> {
+    use crate::fusion::Rules;
+    use nxrt_optimizer::ablation::Ablation;
+    let path =
+        std::env::var_os(crate::BACKEND_PATH).expect("select the native Drift Metal backend");
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for (graph, rule) in [
+        (
+            doubled_graph(32, 12, DataType::Float32),
+            Rules::DriftResizeConv,
+        ),
+        (
+            filter_view_graph(true, 2, 3).0,
+            Rules::DriftChannelsLastFilter,
+        ),
+        (
+            filter_view_graph(false, 2, 3).0,
+            Rules::DriftChannelsLastFilter,
+        ),
+        (
+            group::activated(&[2, 4, 16, 32], 1.).0,
+            Rules::DriftGroupSwish,
+        ),
+    ] {
+        let data: Vec<Vec<f32>> = graph
+            .inputs()
+            .iter()
+            .map(|&id| {
+                let len = logical_shape(&graph, id).unwrap().iter().product::<usize>();
+                (0..len).map(|i| ((i % 19) as f32 - 9.) / 16.).collect()
+            })
+            .collect();
+        let feeds = data.iter().map(Vec::as_slice).collect::<Vec<_>>();
+        let run = |policy: Ablation, enabled: bool| -> anyhow::Result<_> {
+            let mut api = backend.primitive_api.clone();
+            let policy = policy.observed();
+            api.ablation = policy.clone();
+            let out = run_on_api(api, &graph, &feeds, DataType::Float32, f32::NAN)?;
+            let counts = policy.snapshot().remove(&rule).unwrap_or_default();
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(enabled), usize::from(!enabled)),
+                "{:?}",
+                rule.key()
+            );
+            let plans = policy.partitions();
+            assert_eq!(plans.len(), 1);
+            Ok((out, plans))
+        };
+        let (on, a) = run(Ablation::default(), true)?;
+        let (off, b) = run(Ablation::default().without_exact([rule.clone()]), false)?;
+        assert_ne!(a, b, "{:?}", rule.key());
+        assert_eq!(on.len(), off.len());
+        for (i, (x, y)) in on.iter().zip(off).enumerate() {
+            assert!(
+                (x - y).abs() <= 1e-5,
+                "{:?} output {i}: {x} vs {y}",
+                rule.key()
+            );
+        }
     }
     Ok(())
 }

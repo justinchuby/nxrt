@@ -299,7 +299,7 @@ pub(super) unsafe fn tanh_gelu(input: &[f32], output: &mut [f32]) {
 #[inline]
 #[cfg_attr(target_arch = "aarch64", target_feature(enable = "neon"))]
 #[cfg_attr(not(target_arch = "aarch64"), target_feature(enable = "sse2"))]
-unsafe fn exp_lanes(x: float32x4_t) -> float32x4_t {
+pub(in crate::kernels) unsafe fn exp_lanes(x: float32x4_t) -> float32x4_t {
     // IEEE FMIN/FMAX propagate NaNs, matching AVX2's clamp operand order.
     let v = vmaxq_f32(
         vminq_f32(x, vdupq_n_f32(exp_c::UPPER_RANGE)),

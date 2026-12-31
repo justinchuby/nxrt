@@ -75,9 +75,9 @@ pub(super) fn check_affine_expert_source(use_mlx: bool, funded: bool) {
     assert_eq!(body.operands()[2].body_shape(), [96, 2]);
     use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

@@ -1,53 +1,12 @@
 use nxrt_engine::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
-    GeneratePrompt, GenerateRequest, MemoryAuthorityProvider, NativeDecodeDevice, ResourceLimit,
+    Engine, EngineConfig, EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice,
+    ResourceLimit,
 };
 use nxrt_loader::proto::onnx;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
 use prost::Message;
-use std::{
-    path::Path,
-    sync::{
-        Arc,
-        atomic::{AtomicUsize, Ordering},
-    },
-};
-
-struct RealProcessPolicy {
-    manager: ProcessMemoryManager,
-    device_creations: AtomicUsize,
-}
-impl MemoryAuthorityProvider for RealProcessPolicy {
-    fn host_authority(
-        &self,
-        host_bytes: u64,
-        disk_bytes: u64,
-    ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
-        Ok(nxrt_engine::HostMemoryAuthority::new(
-            host_bytes, disk_bytes,
-        ))
-    }
-
-    fn process_memory_manager(&self) -> ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn validate_limit(
-        &self,
-        _: &DeviceCompatibilityDomain,
-        _: ResourceLimit,
-    ) -> anyhow::Result<()> {
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        bytes: u64,
-    ) -> anyhow::Result<DeviceMemoryAuthority> {
-        self.device_creations.fetch_add(1, Ordering::SeqCst);
-        Ok(DeviceMemoryAuthority::new(domain.clone(), bytes))
-    }
-}
+use std::{path::Path, sync::Arc};
 
 #[test]
 fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_policy()
@@ -99,14 +58,14 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
     })
     .collect();
     std::fs::write(root.path().join("model.onnx"), model.encode_to_vec())?;
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: (MAPPED_CAPACITY - 1) as u64,
         ..ProcessMemoryLimits::UNLIMITED
     })?;
-    let policy = Arc::new(RealProcessPolicy {
-        manager: manager.clone(),
-        device_creations: AtomicUsize::new(0),
-    });
+    let policy = Arc::new(nxrt_engine::ResourceManager::with_registry(
+        nxrt_engine::ResourceLimits::default().vram_limit,
+        manager.clone(),
+    ));
     let config = || EngineConfig {
         decode_backend: EngineDecodeBackend::Native,
         native_device: Some(NativeDecodeDevice::Cpu),
@@ -116,11 +75,7 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
         },
         ..Default::default()
     };
-    let error = match Engine::from_dir_with_memory_authority_provider(
-        root.path(),
-        config(),
-        policy.clone(),
-    ) {
+    let error = match Engine::from_dir_with_resources(root.path(), config(), policy.clone()) {
         Ok(_) => anyhow::bail!(
             "early planning must refuse the full 64KiB mapping although only 16 bytes are referenced"
         ),
@@ -139,15 +94,14 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
         "{chain}"
     );
     assert_eq!(
-        policy.device_creations.load(Ordering::SeqCst),
-        0,
+        policy.aggregate_vram()?,
+        None,
         "refusal precedes final device/governor construction"
     );
     assert_eq!(manager.process_used(Tier::Host), 0);
     assert!(manager.snapshot()?.external_capacities.is_empty());
     manager.set_process_limit(Tier::Host, 8 * 1024 * 1024)?;
-    let mut engine =
-        Engine::from_dir_with_memory_authority_provider(root.path(), config(), policy.clone())?;
+    let mut engine = Engine::from_dir_with_resources(root.path(), config(), policy.clone())?;
     let snapshot = manager.snapshot()?;
     assert_eq!(
         snapshot.external_capacities.len(),
@@ -160,11 +114,11 @@ fn native_external_weights_refuse_in_early_planning_and_retry_on_same_process_po
     );
     assert!(
         engine
-            .governor()
-            .process_memory_manager()
+            .resources()
+            .allocation_registry()
             .is_same_instance(&manager)
     );
-    assert!(engine.governor().memory_accounting().host_snapshot().used >= MAPPED_CAPACITY as u64);
+    assert!(engine.resources().memory_accounting().host_snapshot().used >= MAPPED_CAPACITY as u64);
     let mut request = GenerateRequest::new(GeneratePrompt::TokenIds(vec![0]));
     request.options.max_new_tokens = 2;
     request.options.temperature = 0.0;

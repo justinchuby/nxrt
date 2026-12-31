@@ -125,29 +125,30 @@ enum SpeechStream {
 
   static func input(_ sample: [Float]?, ready: Ready, capacity: Int = 64,
                     consume: (Blocks, Int) async throws -> Void) async throws {
-    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(capacity))
-    defer { writer.finish() }
     if let pcm = sample {
-      await ready { writer.finish() }
-      let playback = Task {
-        for start in stride(from: 0, to: pcm.count, by: 1600) {
-          let end = min(start + 1600, pcm.count)
-          try await Task.sleep(for: .milliseconds((end - start) / 16))
-          switch writer.yield(Array(pcm[start..<end])) {
-          case .terminated: return
-          case .dropped:
-            writer.finish(throwing: LabError("Sample backlog exceeded. Close other tasks and retry."))
-            return
-          default: break
-          }
+      // A file can pause between reads. Use absolute deadlines so a slow
+      // prediction skips the delay without dropping any source samples.
+      let cursor = OSAllocatedUnfairLock<Int?>(initialState: 0)
+      await ready { cursor.withLock { $0 = nil } }
+      let origin = ContinuousClock.now
+      let playback = Blocks(unfolding: {
+        try Task.checkCancellation()
+        guard let start = cursor.withLock({ $0 }), start < pcm.count else { return nil }
+        let end = min(start + 1600, pcm.count)
+        try await Task.sleep(until: origin + .milliseconds(end / 16), clock: .continuous)
+        let accepted = cursor.withLock { position in
+          guard position == start else { return false }
+          position = end
+          return true
         }
-        writer.finish()
-      }
-      defer { playback.cancel() }
-      try await consume(blocks, 16_000)
+        return accepted ? Array(pcm[start..<end]) : nil
+      })
+      try await consume(playback, 16_000)
       return
     }
 
+    let (blocks, writer) = Blocks.makeStream(bufferingPolicy: .bufferingOldest(capacity))
+    defer { writer.finish() }
     try Task.checkCancellation()
     try PlaygroundAudio.acquire()
     defer { PlaygroundAudio.release() }
@@ -189,41 +190,24 @@ enum SpeechStream {
     try await consume(blocks, rate)
   }
 
-  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: HostAdmission,
+  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
                   ready: @escaping Ready, update: @escaping Update) async throws {
     let path = try pin.open(in: root)
-    let tokens = try Speech.tokens()
-    let features = try await Stage.load("nemoFeatures", Speech.resource("nemo_features.onnx.textproto"),
-                                          maxLoadBytes: 30_000_000, admission: admission)
-    do {
-      let recognizer = try await Stage.load("nemo", path, maxLoadBytes: 30_000_000, admission: admission)
-      do {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-          let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
-          group.addTask {
-            do { try await capture(sample: sample, ready: ready, into: writer) }
-            catch { writer.finish(throwing: error) }
-          }
-          for try await window in windows {
-            try Task.checkCancellation()
-            let signal = try window.waveform()
-            let inputs = try await features.run(["pcm": signal], outputs: ["audio_signal", "length"])
-            try Task.checkCancellation()
-            let result = try await recognizer.run(inputs, outputs: ["logprobs"])
-            let text = try Speech.decode(result, tokens: tokens)
-            try Task.checkCancellation()
-            await update(text, Int(signal.shape[1]), window.final)
-          }
+    try await Speech.withCTC(path, admission: admission) { recognizer in
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
+        group.addTask {
+          do { try await capture(sample: sample, ready: ready, into: writer) }
+          catch { writer.finish(throwing: error) }
         }
-      } catch {
-        await recognizer.close()
-        throw error
+        for try await window in windows {
+          try Task.checkCancellation()
+          let signal = try window.waveform()
+          let text = try await recognizer.transcribe(signal, sampleRate: 16_000)
+          try Task.checkCancellation()
+          await update(text, Int(signal.shape[1]), window.final)
+        }
       }
-      await recognizer.close()
-    } catch {
-      await features.close()
-      throw error
     }
-    await features.close()
   }
 }

@@ -177,11 +177,11 @@ fn identical_pool_geometry_cannot_authorize_foreign_writes_or_resurrect_revoked_
 fn last_snapshot_owns_the_governor_grant_after_source_teardown() -> anyhow::Result<()> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     let layers = vec![LayerTensorConfig::new(1, 2)];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(4, 1, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     let pool = PagedKvStore::new(PagedKvCache::new_leased(
         4,
         quant,

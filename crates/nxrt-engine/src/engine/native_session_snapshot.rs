@@ -4,7 +4,7 @@
 use super::*;
 use crate::native_decode::NativeSnapshotPurpose;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 
 /// Reusable exact checkpoint for one named Native session and reset epoch.
 /// The immutable boundary is tied to its original physical decoder.
@@ -925,8 +925,8 @@ fn require_healthy(session: SessionId, state: &NativeSessionState) -> anyhow::Re
     Ok(())
 }
 
-pub(super) fn reserve(governor: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
-    MemoryGovernor::reserve(
+pub(super) fn reserve(governor: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
+    MemoryAuthority::reserve(
         governor,
         Tier::Host,
         bytes,
@@ -1550,7 +1550,7 @@ mod tests {
         let mut engine = engine("tiny-native-engine")?;
         let source = engine.create_session()?;
         engine.generate_in_session(source, request(vec![0], 3))?;
-        let used = || MemoryGovernor::used(engine.governor.memory(), Tier::Host);
+        let used = || MemoryAuthority::used(engine.governor.memory(), Tier::Host);
         let before = used();
         let stamp = engine.native_access_counter;
         let capture = engine.capture_native_session(source)?;
@@ -1562,13 +1562,13 @@ mod tests {
             "snapshot must share the funded logical-history owner without copying"
         );
         assert_eq!(
-            MemoryGovernor::used(engine.governor.memory(), Tier::Host) - before,
+            MemoryAuthority::used(engine.governor.memory(), Tier::Host) - before,
             capture.state_bytes()?
         );
         assert_eq!(engine.native_access_counter, stamp);
         drop(capture);
         assert_eq!(
-            MemoryGovernor::used(engine.governor.memory(), Tier::Host),
+            MemoryAuthority::used(engine.governor.memory(), Tier::Host),
             before
         );
         Ok(())

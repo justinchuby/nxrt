@@ -60,6 +60,19 @@ fn cdist_cpu_session_preserves_double_and_handles_empty_and_ieee_values() {
         (Some("euclidean"), 0.125),
     ] {
         let mut session = InferenceSession::from_graph(matrix_graph("CDist", metric)).unwrap();
+        let op = if metric == Some("euclidean") {
+            "PairwiseDistance"
+        } else {
+            "PairwiseSquaredDistance"
+        };
+        assert!(
+            session
+                .graph()
+                .nodes()
+                .values()
+                .any(|n| n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == op),
+            "expected streaming {op} for symbolic matrices"
+        );
         let a = f64_tensor(&[1, 1], &[large]);
         let b = f64_tensor(&[1, 1], &[large + 0.125]);
         let result = session.run(&[("x", &a), ("b", &b)]).unwrap();

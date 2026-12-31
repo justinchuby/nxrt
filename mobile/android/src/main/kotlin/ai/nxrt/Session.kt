@@ -130,6 +130,7 @@ enum class ExecutionDevice(internal val wire: String) {
 }
 
 sealed class PlacementPolicy(val device: ExecutionDevice?) {
+    internal val target: String? get() = if (this === RequireDriftGles) "ml_drift:opengl_es" else device?.wire
     object Automatic : PlacementPolicy(null)
     /** Requires the app's Drift GLES libraries. Host I/O, exclusive plugin ownership. */
     object RequireDriftGles : PlacementPolicy(null)
@@ -198,13 +199,12 @@ class PreparationReport internal constructor(
 
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
 class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy,
-                                  admission: HostAdmission?) : Closeable {
+                                  admission: ConcurrencyLimiter?) : Closeable {
     private val diagnosticsEnabled = diagnostics
     val requestedPlacement = placement
     private val owner = Thread.currentThread()
     private var handle = admission.withGrant { host ->
-        val target = if (placement === PlacementPolicy.RequireDriftGles) "ml_drift:opengl_es" else placement.device?.wire
-        sessionNative.open(path.utf8("Model path"), diagnostics, limit, target?.encodeToByteArray(),
+        sessionNative.open(path.utf8("Model path"), diagnostics, limit, placement.target?.encodeToByteArray(),
             placement is PlacementPolicy.Prefer, host)
     }
 
@@ -224,7 +224,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
          * External mappings and execution memory are separate.
          */
         fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null,
-                 placement: PlacementPolicy = PlacementPolicy.Automatic, admission: HostAdmission? = null): Session {
+                 placement: PlacementPolicy = PlacementPolicy.Automatic, admission: ConcurrencyLimiter? = null): Session {
             require(maxLoadBytes == null || maxLoadBytes > 0) {
                 "Use a positive byte limit or omit maxLoadBytes for loader defaults."
             }

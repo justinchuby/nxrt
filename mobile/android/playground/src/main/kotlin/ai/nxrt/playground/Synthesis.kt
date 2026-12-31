@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import android.content.BroadcastReceiver
@@ -20,9 +20,8 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
 import kotlinx.coroutines.*
-import org.json.JSONObject
 
-private const val rate = 16_000
+internal class SpeechClip(val samples: ShortArray, val rate: Int)
 private const val sample = "Welcome to the playground."
 
 internal class Synthesis(context: Context) {
@@ -31,36 +30,20 @@ internal class Synthesis(context: Context) {
     val model = context.pin("mms.json")
     val vocab = context.pin("mms_vocab.json")
 
-    suspend fun render(root: File, host: HostAdmission, text: String): ShortArray = withContext(Dispatchers.IO) {
-        val table = JSONObject(vocab.open(root).readText())
-        val ids = voiceIds(text) { table.getLong(it.toString()) }
-        val shape = longArrayOf(1, ids.size.toLong())
-        val inputs = mapOf("input_ids" to Tensor.longs(shape, ids),
-            "attention_mask" to Tensor.longs(shape, LongArray(ids.size) { 1L }))
+    suspend fun render(root: File, host: ConcurrencyLimiter, text: String): SpeechClip = withContext(Dispatchers.IO) {
         ensureActive()
-        val output = Stage.open("mms", model.open(root).absolutePath, maxLoadBytes = 128_000_000, admission = host).use {
-            it.run(inputs, listOf("waveform")).getValue("waveform")
+        val waveform = Stage.withModel("mms", model.open(root), maxLoadBytes = 128_000_000,
+            admission = host, sidecar = vocab.open(root) to "vocab.json") {
+            it.prepareSynthesis().synthesize(text)
         }
         ensureActive()
-        voicePcm(output)
+        SpeechClip(voicePcm(waveform.samples, waveform.sampleRate), waveform.sampleRate)
     }
 }
 
-internal fun voiceIds(text: String, lookup: (Char) -> Long): LongArray {
-    require(text.length <= 100 && text.any { it in 'a'..'z' || it in 'A'..'Z' } &&
-        text.all { it in 'a'..'z' || it in 'A'..'Z' || it in " '-.,?!\n" }) {
-        "Enter up to 100 English characters. Spell out numbers and use basic punctuation."
-    }
-    val phrase = text.lowercase().split(Regex("[ .,?!\\n]+")).filter { it.isNotEmpty() }.joinToString(" ")
-    // The pinned VITS export interleaves blank ID zero, including both ends.
-    val ids = LongArray(phrase.length * 2 + 1)
-    phrase.forEachIndexed { i, c -> ids[i * 2 + 1] = lookup(c) }
-    return ids
-}
-
-internal fun voicePcm(output: Tensor): ShortArray {
+internal fun voicePcm(output: Tensor, rate: Int): ShortArray {
     val samples = output.toFloatArray()
-    require(output.shape.contentEquals(longArrayOf(1, samples.size.toLong())) &&
+    require(rate in 8000..192000 && output.shape.contentEquals(longArrayOf(1, samples.size.toLong())) &&
         samples.size in 1..30 * rate && samples.all { it.isFinite() } && samples.any { kotlin.math.abs(it) > .001f }) {
         "Expected up to 30 seconds of audible mono speech. Try a shorter English sentence."
     }
@@ -68,7 +51,7 @@ internal fun voicePcm(output: Tensor): ShortArray {
 }
 
 // Keep PCM in memory. Losing focus or unplugging headphones ends playback.
-private suspend fun Context.playSpeech(samples: ShortArray) {
+private suspend fun Context.playSpeech(samples: ShortArray, rate: Int) {
     val manager = getSystemService(AudioManager::class.java)
     val attributes = AudioAttributes.Builder().setUsage(AudioAttributes.USAGE_MEDIA)
         .setContentType(AudioAttributes.CONTENT_TYPE_SPEECH).build()
@@ -119,7 +102,7 @@ internal fun SynthesisLab(voice: Synthesis, root: File, lifecycle: Lifecycle, id
     val host = LocalAdmission.current
     val context = LocalContext.current.applicationContext
     var text by remember { mutableStateOf(sample) }
-    var pcm by remember { mutableStateOf<ShortArray?>(null) }
+    var pcm by remember { mutableStateOf<SpeechClip?>(null) }
     var playback by remember { mutableStateOf<Job?>(null) }
     DisposableEffect(lifecycle) {
         val observer = LifecycleEventObserver { _, event ->
@@ -141,13 +124,14 @@ internal fun SynthesisLab(voice: Synthesis, root: File, lifecycle: Lifecycle, id
         }
     }, enabled = idle) { Text("Synthesize speech") }
     pcm?.let { audio ->
-        Text("Speech ready · ${audio.size * 1000L / rate} ms · 16 kHz mono")
+        val clock = if (audio.rate % 1000 == 0) "${audio.rate / 1000} kHz" else "${audio.rate} Hz"
+        Text("Speech ready · ${audio.samples.size * 1000L / audio.rate} ms · $clock mono")
         if (playback != null) {
             Button({ playback?.cancel() }) { Text("Stop playback") }
         } else {
             OutlinedButton({ start {
                 playback = currentCoroutineContext().job
-                try { context.playSpeech(audio) } finally { playback = null }
+                try { context.playSpeech(audio.samples, audio.rate) } finally { playback = null }
             } }, enabled = idle) { Text("Play speech") }
         }
     }

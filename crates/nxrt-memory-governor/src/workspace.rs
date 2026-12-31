@@ -10,8 +10,8 @@ use std::sync::{Arc, Mutex};
 
 use crate::host_idle::{HostIdleOwners, HostPoolError, IdlePressure, release_host_owner};
 use crate::{
-    AllocationTransactionError, CapacityRange, ManagedAllocation, MemoryAuthorityId,
-    ProcessMemoryManager, RegisteredMemoryAuthority, RegisteredMemoryHolder, ScopedMemoryBinding,
+    AllocationRegistry, AllocationTransactionError, CapacityRange, ManagedAllocation,
+    MemoryAuthorityId, RegisteredMemoryAuthority, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
 
@@ -105,7 +105,7 @@ impl HostIdleOwners for IdleSlots {
 
 #[derive(Debug)]
 struct HostRegistration {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     context: crate::RegisteredMemoryContext,
     mechanism: crate::RegisteredMemoryMechanism,
 }
@@ -133,7 +133,7 @@ impl Drop for HostRegistration {
 
 #[derive(Debug)]
 struct PoolInner {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     binding: ScopedMemoryBinding,
     context_scope: crate::MemoryContextScope,
     holder: RegisteredMemoryHolder,
@@ -163,7 +163,7 @@ impl Drop for PoolInner {
 pub struct HostWorkspacePool(Arc<PoolInner>);
 impl HostWorkspacePool {
     pub fn new(
-        manager: &ProcessMemoryManager,
+        manager: &AllocationRegistry,
         authority: &RegisteredMemoryAuthority,
         binding: ScopedMemoryBinding,
     ) -> Result<Self, HostPoolError> {
@@ -198,8 +198,8 @@ impl HostWorkspacePool {
     /// Bind an uncached Host backing allocator to the caller's actual books.
     /// Registration is cold and clones share this one resource domain.
     pub fn governed(
-        manager: &ProcessMemoryManager,
-        governor: Arc<dyn crate::MemoryGovernor + Send + Sync>,
+        manager: &AllocationRegistry,
+        governor: Arc<dyn crate::MemoryAuthority + Send + Sync>,
     ) -> Result<Self, HostPoolError> {
         let authority = manager.register_authority(
             nxrt_memory_api::DeviceKey::HOST,
@@ -213,7 +213,7 @@ impl HostWorkspacePool {
     /// Explicitly ungoverned Host workspace. The manager reports physical bytes
     /// as unattributed rather than inventing a private unlimited budget.
     pub fn ungoverned() -> Result<Self, HostPoolError> {
-        let manager = ProcessMemoryManager::new().map_err(AllocationTransactionError::Binding)?;
+        let manager = AllocationRegistry::new().map_err(AllocationTransactionError::Binding)?;
         let authority = manager.register_compatibility_authority(
             nxrt_memory_api::DeviceKey::HOST,
             "ungoverned Host workspace",
@@ -222,7 +222,7 @@ impl HostWorkspacePool {
         Self::with_host_backing(&manager, &authority)
     }
     fn with_host_backing(
-        manager: &ProcessMemoryManager,
+        manager: &AllocationRegistry,
         authority: &RegisteredMemoryAuthority,
     ) -> Result<Self, HostPoolError> {
         let context = manager
@@ -260,12 +260,12 @@ impl HostWorkspacePool {
 
     /// Actual registration owners for cold native-resource preparation. This
     /// borrows the registered authority; it does not reconstruct an ID or limit.
-    pub fn registered_funding(&self) -> (&ProcessMemoryManager, &RegisteredMemoryAuthority) {
+    pub fn registered_funding(&self) -> (&AllocationRegistry, &RegisteredMemoryAuthority) {
         (&self.0.manager, &self.0.authority)
     }
 
     /// Whether this domain uses the exact supplied process manager instance.
-    pub fn uses_process_manager(&self, manager: &ProcessMemoryManager) -> bool {
+    pub fn uses_process_manager(&self, manager: &AllocationRegistry) -> bool {
         self.0.manager.is_same_instance(manager)
     }
 
@@ -531,7 +531,7 @@ impl HostWorkspacePool {
 mod tests {
     use super::*;
     use crate::{
-        HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
+        HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryLease, MemoryLedger,
         PressureRegistry,
     };
     use nxrt_memory_api::{
@@ -541,7 +541,7 @@ mod tests {
 
     #[derive(Debug)]
     struct Books {
-        inner: LedgerGovernor,
+        inner: MemoryLedger,
         claims: AtomicUsize,
         releases: AtomicUsize,
     }
@@ -550,12 +550,7 @@ mod tests {
     impl Counting {
         fn new(bytes: u64) -> Self {
             Self(Arc::new(Books {
-                inner: LedgerGovernor::new(LeaseLedger::new_for_device(
-                    DeviceKey::HOST,
-                    0,
-                    bytes,
-                    0,
-                )),
+                inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0)),
                 claims: AtomicUsize::new(0),
                 releases: AtomicUsize::new(0),
             }))
@@ -580,7 +575,7 @@ mod tests {
             self.inner.ledger().release(tier, bytes);
         }
     }
-    impl MemoryGovernor for Counting {
+    impl MemoryAuthority for Counting {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.0.inner.authority_id(tier)
         }
@@ -629,12 +624,12 @@ mod tests {
         bytes: u64,
     ) -> (
         Counting,
-        ProcessMemoryManager,
+        AllocationRegistry,
         RegisteredMemoryAuthority,
         HostWorkspacePool,
     ) {
         let books = Counting::new(bytes);
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let context = manager
             .register_provider_context(DeviceKey::HOST, "workspace test", Arc::new(()))
             .unwrap();
@@ -942,7 +937,7 @@ mod tests {
     #[test]
     fn cold_replacement_refuses_retired_mechanism_without_consuming_owner() {
         let books = Counting::new(64);
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
         let mut old = Some(pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap());
         let identity = old.as_ref().unwrap().identity();
@@ -965,7 +960,7 @@ mod tests {
     #[test]
     fn owned_host_registration_retires_after_idle_backing_and_its_binding() {
         let books = Counting::new(64);
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
         let mechanism = pool.0._registration.as_ref().unwrap().mechanism.clone();
         let owner = pool.checkout(CapacityRange::exact(64), 16, ROLE).unwrap();
@@ -1120,7 +1115,7 @@ mod tests {
     fn incomplete_physical_release_never_refunds_or_reuses_the_backing() {
         for cold_replace in [false, true] {
             let books = Counting::new(64);
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let context = manager
                 .register_provider_context(DeviceKey::HOST, "failure test", Arc::new(()))
                 .unwrap();
@@ -1186,7 +1181,7 @@ mod tests {
         for (process_limit, authority_limit, granted) in [(48, 96, 48), (96, 48, 48), (16, 16, 16)]
         {
             let books = Counting::new(authority_limit);
-            let manager = ProcessMemoryManager::with_limits(crate::ProcessMemoryLimits {
+            let manager = AllocationRegistry::with_limits(crate::ProcessMemoryLimits {
                 host_bytes: process_limit,
                 ..crate::ProcessMemoryLimits::UNLIMITED
             })

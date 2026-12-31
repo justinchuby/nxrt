@@ -7,6 +7,9 @@ and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
 
 ## What controls execution
 
+See the [contract inventory](CONTRACTS.md) for the nine scenarios, including
+which model assumptions still live in the apps.
+
 The pins in this directory select bytes. The v2 [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. Both apps consume the same declarations. Changes to a physical
@@ -14,7 +17,7 @@ port name belong in the corresponding Invoke step.
 
 ```text
 verified local ONNX + bundled inference_metadata.json
-    → Workflow (Swift / Kotlin) → nxrt_workflow.h → Rust Engine.run_pipeline
+    → Model.inspect → prepareTensors → nxrt_workflow.h → Rust Engine.run_pipeline
     → named application tensors
 ```
 
@@ -29,12 +32,15 @@ Swift and Kotlin supply logical names and request the outputs they consume.
 They do not parse workflow JSON. Change a graph port in one document and
 rebuild the app to ship the resource.
 
-TinyStories, Starling encoder and Nano decoder explicitly enable tensor
-feedback. A matching application input and logical output identifies a carry.
+Each finite stage inspects and prepares once. Repeated calls reuse the model
+with fresh request state. Both simulator suites check this with black and white
+RGB inputs through the same normalizer and compare channels after transposition.
+
+The greedy completion driver uses explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,
-media capture, token selection, prompt construction and rendering.
+media capture, prompt construction and rendering.
 The generic Lab intentionally offers direct ONNX tensor inspection.
 
 | Demo | Declared stages |
@@ -66,14 +72,25 @@ Both apps bundle the following unmodified files for the MobileNetV2 example.
 
 ### Two-stage image inference
 
-Both apps crop and composite onto black in sRGB using platform APIs, then
-run the [same input graph](mobilenet_input.onnx.textproto) and pinned classifier
-with the public CPU SDK. This recipe is specific to the catalog entry.
+Both apps orient the image and composite onto black in sRGB using platform
+APIs. The [RGB workflow](workflows/mobilenet/rgb.json) binds the
+[input graph](mobilenet_input.onnx.textproto) and pinned classifier.
+Call `prepareClassifier` and then `classifyImage` with packed UInt8
+`[1,height,width,3]`. Rust uses bilinear sampling with rounded extents and
+floor-centered offsets. The result includes the exact crop, ranking and
+display names. The normalized tensor entry remains available for the lab.
+
+The optional classification `labels` declaration gives a UTF-8 artifact path
+and format. Use `lines` for one display name per class or `wordnet` for noun
+IDs followed by comma-separated aliases. The first alias is displayed.
+Preparation checks the label count. Dynamic callers can request `canvas`
+and `labels` when declared. Labels are a UInt8 vector of newline-separated
+UTF-8 names in rank order without a trailing newline.
 
 ```text
 rgb    UINT8 [1,224,224,3]   interleaved RGB, no alpha or row padding
   → Cast → divide by 255 → subtract RGB means → divide by RGB std → Transpose
-input  FLOAT [1,3,224,224]   owned output of the first session
+input  FLOAT [1,3,224,224]   intermediate workflow value
   → MobileNetV2
 output FLOAT                 1,000 class scores in synset order
 ```
@@ -122,13 +139,14 @@ A separate alignment tokenizer produces CTC labels. Find the highest-scoring
 path through the 80 ms frames, splitting frames in two if necessary for fast
 speech. Use boundary scores on a 10 ms grid to refine ordered spans within
 480 ms of each anchor, allowing at least 60 ms per unit. Keep CTC times when
-refinement is infeasible. Show “Timing unavailable” if CTC alignment fails.
+refinement is infeasible. A failed requested alignment currently fails that prediction.
 The displayed precision is a grid resolution, not an accuracy guarantee.
 Add the original PCM offset including skipped silence, independent of inference latency.
 
 [Swift](../apple/Playground/Cohere.swift) and [Kotlin](../android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt)
-run the [128-bin log-mel frontend](cohere_features.onnx.textproto) without random
-dither, the audio encoder and a greedy decoder. Nano has no streaming encoder
+prepare the same [paired speech program](workflows/nanoFeatures/paired.json).
+Rust runs the 128-bin log-mel frontend without random dither, the audio
+encoder and a greedy decoder. Nano has no streaming encoder
 cache in this export. Each draft re-encodes the current utterance at 2, 5 and
 10 seconds of input and reuses decoder KV only within that prediction.
 A simple energy gate commits after 800 ms of quiet or at 15 seconds. Very short
@@ -160,7 +178,11 @@ ends the run with an error.
 
 [Starling.swift](../apple/Playground/Starling.swift) and
 [Starling.kt](../android/playground/src/main/kotlin/ai/nxrt/playground/Starling.kt)
-keep four workflow handles open per stream. At 16 kHz the [feature graph](starling_features.py)
+prepare a single [transducer](workflows/starlingEncoder/transducer.json)
+from the four graphs and indexed token list. Rust retains the encoder state,
+prediction and lookahead. Swift reads `withSteps` and Kotlin collects `steps`
+to append UTF-8 deltas, retaining recent text for display. At 16 kHz the
+[feature graph](starling_features.py)
 reads 7,440 samples and advances 5,120 per step. The 320 ms hop is not an
 end-to-end latency claim. The encoder carries 116 cache tensors between calls.
 The greedy transducer reuses the decoder prediction until a token is emitted.
@@ -181,7 +203,7 @@ An RTF of 0.5 means the recognizer averaged 160 ms of work per step. Check
 the number of steps over 320 ms and the slowest step to spot stalls that the
 average can hide. A slow step can be absorbed by the queue.
 
-Both apps use a monotonic clock from the feature input tensor through greedy
+Rust measures each step using a monotonic clock from the feature input tensor through greedy
 decoding, including the first inference. The measurement excludes model
 loading, capture, resampling, waiting for audio, UI updates and the synthetic
 end-of-stream drain. It does not measure microphone-to-screen latency. The
@@ -197,7 +219,17 @@ download against the bundled descriptor before transcribing. The 1,025
 tokens are in ID order with the blank at 1,024. Collapse adjacent repeats
 before dropping blanks, then turn SentencePiece word boundaries into spaces.
 
-The apps use platform audio APIs for PCM and a shared ONNX preprocessing graph.
+Both apps read PCM with platform audio APIs and call `prepareCTC()` on
+the [combined workflow](workflows/nemo/ctc.json). Rust callers can use
+`InspectedModel::prepare_acoustic` and `transcribe`. The same version 1
+`pkg.nxrt.speech.ctc` contract accepts `pcm` (Float32 [1, samples]) and
+`sample_rate` (Int64 [1]) and returns `text` (UInt8 UTF-8 vector) on the
+dynamic endpoint. Each call decodes a complete clip with unpadded logits.
+The token file contains one token per line followed by a space and its
+zero-based decimal ID in ascending order. Consecutive word markers become
+one space and leading and trailing markers are discarded.
+
+The workflow starts with the shared ONNX preprocessing graph.
 Its input is a single Float32 waveform normalized by 32,768 from signed PCM16.
 The graph produces normalized log-mel features in [1, 80, frames] and an Int64
 frame count. Its two outputs feed the recognizer directly. To regenerate the
@@ -220,12 +252,15 @@ The apps bundle two download descriptors and a workflow document. An explicit do
 quantized ONNX graph and tokenizer together. Both files must pass size and
 SHA-256 checks before publication and are rechecked before each generation.
 
-Rust initializes empty past/present tensor feedback. The app sends the full
-prompt once and then only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
+The [completion contract](workflows/tiny/inference_metadata.json) binds
+the tokenizer, mask, positions, logits and row limit. Swift consumes
+`withSnapshots` and Kotlin collects `snapshots` after `prepareCompletion()`.
+Rust initializes empty tensor feedback, runs the full prompt once and
+then passes only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
 32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.
 The session and cache live for one request. The UI tests expect “Once upon a
 time” to continue with “, there was a little girl”. Rust keeps the feedback tensors between calls.
-Only logits and small scalar diagnostics return to the app. Internal copies
+Only decoded text snapshots and scalar diagnostics return to the app. Internal copies
 still depend on the execution provider.
 
 ## Foreground segmentation
@@ -235,15 +270,17 @@ is a [pinned](u2netp.json) Apache-2.0 ONNX mirror. The publisher attributes the
 weights to [U-2-Net](https://github.com/xuebinqin/U-2-Net) and the export to
 [rembg](https://github.com/danielgatis/rembg). The download is optional.
 
-Keep the full oriented image, scale to fit a 320 × 320 black canvas, divide
-RGB by the largest channel value in the frame (at least one), then apply
+Pass packed sRGB8 to `prepareForeground` and `segmentAligned` to obtain the
+canvas and mask together. Rust fits the full oriented image on a 320 × 320
+black canvas using the declared letterbox policy. The input graph divides
+RGB by the largest channel value in the frame (at least one), then applies
 the RGB means and standard deviations from the table in the mobile guide.
 Feed Float32 NCHW to `input.1`. Request the fused foreground output `1959`
 with shape [1,1,320,320]. Display its continuous scores as grayscale. Tint
 pixels at or above 0.5 in the overlay and count them across the padded frame.
 Coverage is an area fraction, not a probability of a correct prediction.
 The sample reuses Chelsea, credited above. Expect roughly 40% coverage.
-Resampling differs across platforms. The live tests accept 30–50%.
+Platform image decoders can differ. The live tests accept 30–50%.
 
 ## Image generation
 
@@ -281,13 +318,15 @@ Tap **Analyze ticket**. Expect Billing for the duplicate charge. Tap
 crash. Change the claim to test a different statement about the text.
 The app makes no routing decisions outside the local example.
 
-One CPU session runs four premise/hypothesis pairs, each at most 128 tokens.
-The pinned tokenizer encodes each text without adding special tokens.
-Assemble CLS (101), ticket, SEP (102), hypothesis, SEP (102). Segment IDs
+One prepared [entailment workflow](workflows/mnli/inference_metadata.json)
+runs four premise/hypothesis pairs, each at most 128 tokens. Swift and Kotlin
+call `prepareEntailment()` and `compare`. The Rust driver calls the pinned
+tokenizer with its pair template enabled. The template emits CLS (101),
+ticket, SEP (102), hypothesis, SEP (102). Segment IDs
 switch from zero to one after the first SEP. All attention-mask entries
 are one. No request is silently truncated.
 
-- Routing uses the first logit (entailment) for each of three fixed
+- Routing uses the named entailment logit for each of three fixed
   hypotheses. Softmax across them gives relative team weights. Even an
   unrelated ticket gets a top team.
 - The editable claim uses a separate softmax over the three
@@ -318,9 +357,11 @@ exercise both tickets in sequence and check stale results are cleared.
    Leaving the foreground stops playback. Backgrounding discards both the
    recording and edited text.
 
-This pinned export uses character IDs. Normalize ASCII letters to lower
-case, treat sentence punctuation and whitespace as boundaries and keep
-apostrophes and hyphens. Interleave zero between characters and at both ends.
+The [Rust character driver](../../crates/nxrt-engine/src/application/synthesis.rs)
+uses the [declared vocabulary and port bindings](workflows/mms/inference_metadata.json).
+It normalizes ASCII letters to lower
+case, treats sentence punctuation and whitespace as boundaries and keeps
+apostrophes and hyphens. It interleaves zero between characters and at both ends.
 The character k itself has ID zero, so every position, even a zero, gets
 attention mask one. Feed two Int64 tensors of shape [1, sequence] named
 `input_ids` and `attention_mask`. Request only the Float32 `waveform` output.

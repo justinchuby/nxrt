@@ -78,7 +78,17 @@ fn check_allocations(op: &str) {
     let (t, e, h, i, k) = (2usize, 128usize, 64usize, 64usize, 32usize);
     let provider = CpuExecutionProvider::new().unwrap();
     for packed in [[false, false], [true, true], [true, false], [false, true]] {
-        let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+        let mut node = Node::new(
+            NodeId(0),
+            op,
+            (0..8)
+                .map(|i| {
+                    (!((packed[0] && matches!(i, 3 | 4)) || (packed[1] && matches!(i, 6 | 7))))
+                        .then_some(nxrt_ir::ValueId(i))
+                })
+                .collect(),
+            vec![nxrt_ir::ValueId(8)],
+        );
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for key in ["first_format", "down_format"] {
             node.attributes

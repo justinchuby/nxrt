@@ -2470,13 +2470,13 @@ pub(crate) fn try_emit_packed_conv(
         nxrt_ep_api::EpError::KernelFailed("Drift packed Conv needs matching dense half input, filter, optional bias and output geometry".into())
     };
     let c = super::Conv2d::new(node, version, shapes)
-        .and_then(|c| super::packed_conv(&c, shapes))
+        .and_then(|c| super::packed_conv(&c, shapes, super::PackedSource::Graph))
         .ok_or_else(fail)?;
     if output != c.output
         || inputs.len() != shapes.len()
         || inputs.iter().zip(shapes).enumerate().any(|(i, (v, s))| {
             let lanes = if doubled && i == 0 { 8 } else { 2 };
-            v.shape() != [1, 1, 1, (s.iter().product::<usize>() / lanes) as i32]
+            v.shape() != [1, 1, 1, s.iter().product::<usize>().div_ceil(lanes) as i32]
         })
     {
         return Err(fail());
@@ -2572,6 +2572,12 @@ fn filter_planes(kw: i32, row_stride: i32, max_workgroup_bytes: u32) -> i32 {
     }
 }
 
+// A 32-wide tile reads 31 + span values. Keep the row pitch at
+// four modulo eight for the SIMD-group loads.
+fn dilated_row_stride(span: i32) -> i32 {
+    ((31 + span + 3) / 8) * 8 + 4
+}
+
 #[allow(clippy::too_many_arguments)]
 fn build_conv3d_fp32_program(
     supports_subgroup: bool,
@@ -2614,7 +2620,11 @@ fn build_conv3d_fp32_program(
     // For three adjacent taps, one 32-channel input window and six
     // 32-channel filter planes fit in the same seven FP32 tiles as
     // paired-batch filter sharing. Each SIMD group still owns eight outputs.
+    // Dilation changes the staged input span, not the number of filter
+    // planes. Bound both the source window and threadgroup allocation.
+    let span = (kw - 1).checked_mul(dw).and_then(|v| v.checked_add(1));
     let wide = sw == 1
+        && dw == 1
         && can_share_fp32_window(kw, ic, ow, oc)
         && float_filter_sharing(has_256_threads, max_workgroup_bytes);
     let tile = if wide { 64 } else { 32 };
@@ -2627,8 +2637,12 @@ fn build_conv3d_fp32_program(
         && batch > 0
         && groups == 1
         && (sw == 1 || (sw == 2 && ic >= 8))
-        && dw == 1
         && (1..=8).contains(&kw)
+        && let Some(span @ 1..=64) = span
+        && (dw == 1
+            || (sw == 1
+                && dw > 1
+                && max_workgroup_bytes >= 32 * (dilated_row_stride(span) + 36) as u32 * 4))
         && (0..=i32::MAX - 48).contains(&pl)
         && ow <= (i32::MAX - 96) / sw
         && iw <= i32::MAX - 3
@@ -2640,7 +2654,12 @@ fn build_conv3d_fp32_program(
         && let Some(z_groups) = channel_tiles.checked_mul(batch)
     {
         let (in_row_w, load_steps, row_stride, tap, [lane0, lane1, lane2, lane3]) =
-            staged_columns(sw, kw);
+            staged_columns(sw, span);
+        let (row_stride, tap) = if dw == 1 {
+            (row_stride, tap)
+        } else {
+            (dilated_row_stride(span), format!("fx * {dw}"))
+        };
         let row_stride = if wide { 36 } else { row_stride };
         let src_slices = (iw + 3) / 4;
         let bias_epilogue = if has_bias {
@@ -2651,14 +2670,14 @@ fn build_conv3d_fp32_program(
         // Zero-filled taps are neutral for finite weights. If a skipped tap
         // held NaN/Inf, recompute only the affected boundary result without it.
         // Test exponent bits so fast-math cannot elide the nonfinite check.
-        let repair = if pl == 0 && (ow - 1) * sw + kw <= iw {
+        let repair = if pl == 0 && (ow - 1) * sw + span <= iw {
             String::new()
         } else {
             format!(
                 r#"
     for(int j=0;j<8;++j) {{
       int ox=ox0+p0+j;
-      if(ox>={ow} || (ox*{sw}>={pl} && ox*{sw}-{pl}+{kw} <= {iw})) continue;
+      if(ox>={ow} || (ox*{sw}>={pl} && ox*{sw}-{pl}+{span} <= {iw})) continue;
       if((as_type<uint>(Ws[ch_local][p0+j]) & 0x7f800000u)!=0x7f800000u) continue;
       float sum=0.0f;
       for(int fz=0;fz<{kd};++fz) {{
@@ -2669,7 +2688,7 @@ fn build_conv3d_fp32_program(
           if(iy<0 || iy>={ih}) continue;
           for(int channel=0;channel<{ic};++channel) {{
             for(int fx=0;fx<{kw};++fx) {{
-              int ix=ox*{sw}-{pl}+fx;
+              int ix=ox*{sw}-{pl}+fx*{dw};
               if(ix<0 || ix>={iw}) continue;
               sum+=args.src.Read(iz*{ih}+iy,channel,ix/4,batch_index)[ix%4]
                   *{boundary_weight};
@@ -2720,7 +2739,7 @@ fn build_conv3d_fp32_program(
 "#
             )
         };
-        let stage = if sw == 1 && kw == 3 && pl == 1 && iw == ow && ow % 32 == 0 {
+        let stage = if sw == 1 && dw == 1 && kw == 3 && pl == 1 && iw == ow && ow % 32 == 0 {
             aligned_stage("", src_slices, "batch_index")
         } else {
             format!(
@@ -3228,7 +3247,7 @@ mod tests {
     }
 
     #[test]
-    fn tiled_convolution_requires_contiguous_taps_and_supported_stride() {
+    fn tiled_convolution_bounds_filter_span_and_supported_stride() {
         let program = |subgroup, channels, stride, dilation| {
             build_conv3d_fp32_program(
                 subgroup,
@@ -3258,5 +3277,13 @@ mod tests {
         assert!(program(false, 8, 2, 1).workgroup.is_none());
         assert!(program(true, 8, 3, 1).workgroup.is_none());
         assert!(program(true, 8, 2, 2).workgroup.is_none());
+        assert!(program(true, 8, 1, 3).workgroup.is_some());
+        assert!(program(true, 8, 1, 9).workgroup.is_some());
+        assert!(program(true, 8, 1, 11).workgroup.is_none());
+        for span in 1..=64 {
+            let pitch = dilated_row_stride(span);
+            assert!((31 + span..31 + span + 8).contains(&pitch));
+            assert_eq!(pitch % 8, 4);
+        }
     }
 }

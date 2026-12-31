@@ -375,7 +375,7 @@ fn native_mtp_fresh_engine_file_failures_preserve_prepared_owner_and_actual_load
 
 fn assert_fresh_mtp_engine_import_failures(root: &Path) -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     fn model(engine: &Engine) -> anyhow::Result<&MtpModel> {
         engine
             .native_proposer
@@ -410,7 +410,7 @@ fn assert_fresh_mtp_engine_import_failures(root: &Path) -> anyhow::Result<()> {
         .capture_execution_state()?
         .semantic_contents()?;
     let memory = destination.governor.memory().clone();
-    let process = destination.governor.process_memory_manager();
+    let process = destination.governor.allocation_registry();
     if let Some(registry) = memory.pressure_registry(Tier::Host) {
         registry.reclaim(u64::MAX)?;
     }
@@ -598,7 +598,7 @@ fn tiered_prefix_excludes_an_independently_stateful_proposer() -> anyhow::Result
 #[test]
 fn native_mtp_required_head_alone_makes_owner_admission_atomic() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let root = session_fixture()?;
     let mut engine = engine(root.path())?;
     let mut reference = self::engine(root.path())?;

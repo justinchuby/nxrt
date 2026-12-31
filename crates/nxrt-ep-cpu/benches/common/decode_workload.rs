@@ -10,7 +10,7 @@
 
 use nxrt_ep_api::{ExecutionProvider, Kernel};
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, Node, NodeId};
+use nxrt_ir::Attribute;
 
 use super::{FloatDType, Tensor};
 
@@ -114,8 +114,8 @@ pub fn build_kernel(
     if zero_points {
         shapes.push(vec![n, blocks.div_ceil(2)]);
     }
-    let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    let mut node = super::test_call("MatMulNBits", shapes.len());
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(k as i64)),
         ("N", Attribute::Int(n as i64)),

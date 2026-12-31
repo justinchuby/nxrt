@@ -2,7 +2,7 @@
 use super::*;
 use crate::native_decode::NativeStateFileLimits;
 use crate::pipeline::NativeGraphPortableLayout;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -94,7 +94,7 @@ impl NativeEagleState {
         &self,
         model: &NativeEagleExecutor,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeEaglePortableLayout> {
         limits.validate()?;
         let physical = model.lock()?;
@@ -225,7 +225,7 @@ impl NativeEagleState {
         layout.payload_bytes()
     }
 }
-fn check_authority(physical: &EaglePhysical, memory: &dyn MemoryGovernor) -> anyhow::Result<()> {
+fn check_authority(physical: &EaglePhysical, memory: &dyn MemoryAuthority) -> anyhow::Result<()> {
     let actual = physical.scope.host_authority_id();
     let supplied = memory.authority_id(nxrt_memory_api::Tier::Host);
     anyhow::ensure!(
@@ -315,7 +315,7 @@ impl NativeEagleExecutor {
         &self,
         layout: NativeEaglePortableLayout,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<ValidatedNativeEaglePortableLayout> {
         let physical = self.lock()?;
         check_authority(&physical, memory)?;
@@ -355,7 +355,7 @@ impl NativeEagleExecutor {
         &self,
         validated: ValidatedNativeEaglePortableLayout,
         reader: &mut impl Read,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         raw_metadata: Arc<MemoryLease>,
         publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativeEagleState> {

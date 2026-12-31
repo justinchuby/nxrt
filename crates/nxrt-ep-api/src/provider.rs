@@ -486,9 +486,20 @@ impl DeviceValidationRegistration {
     /// A successful callback certifies that no outstanding generation still
     /// needs this slot. Call only at final teardown, after any retry policy.
     pub fn retire_with<C: ?Sized + 'static>(
+        self,
+        context: &Arc<C>,
+        unregister: impl FnOnce(&C, &mut Self) -> Result<()>,
+    ) -> Result<()> {
+        // No caller can retry terminal retirement. Neither the registration
+        // destructor nor provider teardown is safe after a failed unregister.
+        self.retire_into(context, unregister, std::mem::forget)
+    }
+
+    fn retire_into<C: ?Sized + 'static>(
         mut self,
         context: &Arc<C>,
         unregister: impl FnOnce(&C, &mut Self) -> Result<()>,
+        quarantine: impl FnOnce((Self, Arc<C>)),
     ) -> Result<()> {
         let owner = self.owner.get();
         let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
@@ -510,9 +521,7 @@ impl DeviceValidationRegistration {
                 EpError::KernelFailed(format!("provider panicked during unregister: {reason}"))
             }
         };
-        // There is no longer a caller that can retry retirement. Neither
-        // the registration destructor nor provider teardown is safe here.
-        let _quarantined = std::mem::ManuallyDrop::new((self, Arc::clone(context)));
+        quarantine((self, Arc::clone(context)));
         Err(EpError::Backend {
             operation: "unregister device validation owner",
             source: Box::new(ValidationRetirementError { owner, source }),
@@ -1994,14 +2003,14 @@ pub trait SealedDeviceAllocation: Send + Sync {
 #[derive(Clone, Debug)]
 pub struct HostPayloadFunding {
     authority: nxrt_memory_governor::MemoryAuthorityId,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+    manager: nxrt_memory_governor::AllocationRegistry,
 }
 impl HostPayloadFunding {
     /// Providers must supply the authority and manager retained by their actual
     /// ordinary-buffer owner, rather than a separately configured budget.
     pub fn new(
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: nxrt_memory_governor::ProcessMemoryManager,
+        manager: nxrt_memory_governor::AllocationRegistry,
     ) -> Self {
         Self { authority, manager }
     }
@@ -2009,7 +2018,7 @@ impl HostPayloadFunding {
     pub fn matches(
         &self,
         authority: nxrt_memory_governor::MemoryAuthorityId,
-        manager: &nxrt_memory_governor::ProcessMemoryManager,
+        manager: &nxrt_memory_governor::AllocationRegistry,
     ) -> bool {
         self.authority == authority && self.manager.is_same_instance(manager)
     }
@@ -2497,7 +2506,8 @@ pub trait ExecutionProvider: Send + Sync {
 
     /// Bare option names accepted by a fresh plugin instance. The outbound
     /// adapter reads only these keys from the provider's ep.<name>. namespace
-    /// during CreateEp and passes their values to initialize. Shared device
+    /// during CreateEp and passes their values to initialize. An explicit
+    /// FUSION_OPTIONS_V1 entry requests the global extension key. Shared device
     /// contexts are configured at factory creation instead.
     fn plugin_session_option_keys(&self) -> &'static [&'static str] {
         &[]
@@ -3348,7 +3358,7 @@ pub trait ExecutionProvider: Send + Sync {
 
     fn adopt_memory_governor(
         &self,
-        _governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        _governor: &dyn nxrt_memory_governor::MemoryAuthority,
         _tier: nxrt_memory_api::Tier,
         _holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {
@@ -3655,6 +3665,15 @@ pub trait ExecutionProvider: Send + Sync {
         Ok(Vec::new())
     }
 
+    /// Opt into rebuilding a single, already lowered Device call from its
+    /// wire signature. The provider must validate all semantics without
+    /// source nodes or runtime artifacts. This does not authorize a kernel
+    /// or transfer ownership. The adapter still requires a graph claim,
+    /// matching registry entry and governed initializer bindings.
+    fn accepts_owned_device_call(&self, _graph: &Graph, _node: &Node) -> bool {
+        false
+    }
+
     /// Offer graph-backed regions before provider optimization. Members and
     /// ordered ports refer to the supplied source graph, not the lowered graph.
     /// Keep the provider's runtime port order; provider-owned inputs such as
@@ -3951,8 +3970,15 @@ mod tests {
 
         let slot = registration(&pending);
         let id = slot.owner().get();
+        // The simulated stream ends at test teardown. Keep both owners
+        // through the assertions, then reclaim them under Miri.
+        let mut retained = None;
         let error = slot
-            .retire_with(&context, |_, _| Err(EpError::NotInitialized))
+            .retire_into(
+                &context,
+                |_, _| Err(EpError::NotInitialized),
+                |pair| retained = Some(pair),
+            )
             .unwrap_err();
         let message = error.to_string();
         assert!(
@@ -3971,6 +3997,9 @@ mod tests {
         assert_eq!(Arc::strong_count(&pending), 2);
         assert_eq!(Arc::strong_count(&context), 2);
         assert_eq!(Arc::strong_count(&retired), 1);
+        drop(retained);
+        assert_eq!(Arc::strong_count(&pending), 1);
+        assert_eq!(Arc::strong_count(&context), 1);
     }
 
     #[test]
@@ -4583,19 +4612,19 @@ mod tests {
     fn a_managed_buffer_keeps_charge_attached_to_bound_ownership() {
         use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger,
+            MemoryAuthority, MemoryLedger,
         };
         use std::sync::Arc;
 
         #[derive(Debug)]
         struct Pin;
 
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let context = manager
             .register_provider_context(DeviceKey::HOST, "host context", Arc::new(Pin))
             .unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,
@@ -4606,7 +4635,7 @@ mod tests {
                 DeviceKey::HOST,
                 "host authority",
                 Arc::new(Pin),
-                governor.clone() as Arc<dyn MemoryGovernor + Send + Sync>,
+                governor.clone() as Arc<dyn MemoryAuthority + Send + Sync>,
             )
             .unwrap();
         let holder = manager
@@ -4667,8 +4696,8 @@ mod tests {
     fn workspace_release_keeps_funding_until_physical_completion() {
         use nxrt_memory_api::{DeviceAllocator, DeviceKey, HostAllocator, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor,
-            ManagedAllocationState, MemoryGovernor, ProcessMemoryManager,
+            AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger,
+            ManagedAllocationState, MemoryAuthority, MemoryLedger,
         };
 
         #[derive(Clone, Copy, Debug)]
@@ -4769,13 +4798,13 @@ mod tests {
         }
 
         for release in [Release::Fail, Release::Abandon, Release::Complete] {
-            let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 1024,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let context = manager
                 .register_provider_context(
                     DeviceKey::HOST,

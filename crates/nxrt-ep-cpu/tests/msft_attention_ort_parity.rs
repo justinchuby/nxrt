@@ -5,7 +5,7 @@
 //! `tests/msft_attention_parity/generate.py`, which builds a single-node
 //! Attention graph per scenario, runs it through ORT's CPU EP on deterministic
 //! random inputs, and records the reference outputs. This test runs the native
-//! CPU kernel on the identical inputs and asserts a max-abs-diff within `1e-4`
+//! CPU session on the identical inputs and asserts a max-abs-diff within `1e-4`
 //! (f32) — covering packed-QKV self-attention (with/without causal mask), an
 //! explicit `scale`, the 1D/2D/3D `mask_index` forms, additive
 //! `attention_bias`, the `past`→`present` KV cache (decode + prefill), and an
@@ -14,9 +14,9 @@
 //! Re-generate goldens with:
 //! `python3 crates/nxrt-ep-cpu/tests/msft_attention_parity/generate.py`
 
-use nxrt_ep_api::{DevicePtr, DevicePtrMut, ExecutionProvider, TensorMut, TensorView};
-use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, DataType, DeviceId, Node, NodeId, compute_contiguous_strides};
+#[path = "common/attention_session.rs"]
+mod attention_session;
+use nxrt_ir::{Attribute, Node, NodeId};
 
 #[derive(Clone)]
 enum InputData {
@@ -48,29 +48,7 @@ struct Case {
 
 include!("msft_attention_parity/cases.rs");
 
-/// Backing storage for a materialized input, kept alive for the kernel call.
-enum Backing {
-    F32(Vec<f32>),
-    I32(Vec<i32>),
-}
-
-impl Backing {
-    fn dtype(&self) -> DataType {
-        match self {
-            Backing::F32(_) => DataType::Float32,
-            Backing::I32(_) => DataType::Int32,
-        }
-    }
-    fn ptr(&self) -> *const std::ffi::c_void {
-        match self {
-            Backing::F32(v) => v.as_ptr().cast(),
-            Backing::I32(v) => v.as_ptr().cast(),
-        }
-    }
-}
-
 fn run_case(case: &Case) -> Vec<Vec<f32>> {
-    // Build the kernel via the contrib-domain registration.
     let mut node = Node::new(NodeId(0), "Attention", vec![], vec![]);
     node.set_domain("com.microsoft");
     node.attributes
@@ -90,75 +68,7 @@ fn run_case(case: &Case) -> Vec<Vec<f32>> {
             .insert("qkv_hidden_sizes".into(), Attribute::Ints(qkv.clone()));
     }
 
-    // Materialize inputs into positional slots, filling gaps with absent views.
-    let max_slot = case.inputs.iter().map(|i| i.slot).max().unwrap_or(0);
-    let n_slots = max_slot + 1;
-    let mut backings: Vec<Option<Backing>> = (0..n_slots).map(|_| None).collect();
-    let mut shapes: Vec<Vec<usize>> = vec![Vec::new(); n_slots];
-    let mut strides: Vec<Vec<i64>> = vec![Vec::new(); n_slots];
-    for input in &case.inputs {
-        backings[input.slot] = Some(match &input.data {
-            InputData::F32(v) => Backing::F32(v.clone()),
-            InputData::I32(v) => Backing::I32(v.clone()),
-        });
-        shapes[input.slot] = input.shape.clone();
-        strides[input.slot] = compute_contiguous_strides(&input.shape)
-            .expect("fixture shape has representable contiguous strides");
-    }
-
-    let input_shapes: Vec<Vec<usize>> = shapes.clone();
-    let kernel = CpuExecutionProvider::new()
-        .unwrap()
-        .get_kernel(&node, &input_shapes, 1)
-        .expect("Attention kernel should be registered");
-
-    let views: Vec<TensorView> = (0..n_slots)
-        .map(|slot| match &backings[slot] {
-            Some(b) => TensorView::new(
-                DevicePtr(b.ptr()),
-                b.dtype(),
-                &shapes[slot],
-                &strides[slot],
-                DeviceId::cpu(),
-            ),
-            None => TensorView::absent(DataType::Float32),
-        })
-        .collect();
-
-    // Allocate output buffers matching the ORT golden shapes.
-    let mut out_storage: Vec<Vec<f32>> = case
-        .outputs
-        .iter()
-        .map(|o| vec![0.0f32; o.shape.iter().product()])
-        .collect();
-    let out_strides: Vec<Vec<i64>> = case
-        .outputs
-        .iter()
-        .map(|o| {
-            compute_contiguous_strides(&o.shape)
-                .expect("fixture shape has representable contiguous strides")
-        })
-        .collect();
-    let mut out_views: Vec<TensorMut> = out_storage
-        .iter_mut()
-        .zip(case.outputs.iter())
-        .zip(out_strides.iter())
-        .map(|((buf, o), st)| {
-            TensorMut::new(
-                DevicePtrMut(buf.as_mut_ptr().cast()),
-                DataType::Float32,
-                &o.shape,
-                st,
-                DeviceId::cpu(),
-            )
-        })
-        .collect();
-
-    kernel
-        .execute(&views, &mut out_views)
-        .unwrap_or_else(|e| panic!("case {}: kernel failed: {e:?}", case.name));
-
-    out_storage
+    attention_session::run(case, node)
 }
 
 #[test]
@@ -184,6 +94,7 @@ fn msft_attention_matches_onnxruntime_1_26_0() {
             );
             let mut max_diff = 0.0f32;
             for (a, e) in actual.iter().zip(expected.data.iter()) {
+                assert!(a.is_finite(), "nonfinite result in {}", case.name);
                 max_diff = max_diff.max((a - e).abs());
             }
             case_max = case_max.max(max_diff);

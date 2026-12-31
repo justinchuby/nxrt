@@ -271,7 +271,7 @@ impl Bindings<'_, Config> {
             .collect()
     }
 
-    pub fn model(&self) -> Result<ConditionalUnet> {
+    pub(super) fn encoder(&self) -> Result<UnetEncoder> {
         let c = self.config;
         let first = c.widths[0];
         let j = c.widths.len() - 1;
@@ -297,11 +297,7 @@ impl Bindings<'_, Config> {
                 })
             })
             .collect::<Result<_>>()?;
-        Ok(ConditionalUnet {
-            clips: c
-                .video_profile()
-                .map(|g| ClipLayout::Fixed([g.batch as i64, g.frames as i64])),
-            output_channels: c.output_channels,
+        Ok(UnetEncoder {
             channels: c.channels,
             input: self.conv("conv_in", c.channels, first, 3, 1)?,
             time: TimeEmbedding {
@@ -312,6 +308,18 @@ impl Bindings<'_, Config> {
             },
             down: self.stages(false)?,
             middle,
+        })
+    }
+
+    pub fn model(&self) -> Result<ConditionalUnet> {
+        let c = self.config;
+        let first = c.widths[0];
+        Ok(ConditionalUnet {
+            clips: c
+                .video_profile()
+                .map(|g| ClipLayout::Fixed([g.batch as i64, g.frames as i64])),
+            output_channels: c.output_channels,
+            encoder: self.encoder()?,
             up: self.stages(true)?,
             norm: self.norm("conv_norm_out", c.eps),
             output: self.conv("conv_out", first, c.output_channels, 3, 1)?,

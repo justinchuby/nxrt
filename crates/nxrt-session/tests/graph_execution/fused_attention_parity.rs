@@ -1,5 +1,5 @@
 //! Synthetic end-to-end parity for the SDPA-core fusion
-//! (`MatMul → (Mul|Div) → [Add] → Softmax → MatMul → com.microsoft::FusedAttention`).
+//! (`MatMul → (Mul|Div) → [Add] → Softmax → MatMul → pkg.nxrt._private::FusedAttention`).
 //!
 //! This constructs a small scaled-dot-product-attention core by hand (via the
 //! ONNX IR API), encodes it to ONNX bytes, and runs it through the production
@@ -8,7 +8,7 @@
 //! * `CpuExecutionProvider::unfused()` — the reference (`MatMul` + `Div` +
 //!   optional `Add` + `Softmax` + `MatMul` standalone kernels);
 //! * the default CPU pipeline, which fuses
-//!   the chain into a single `com.microsoft::FusedAttention` node backed by the
+//!   the chain into a single `pkg.nxrt._private::FusedAttention` node backed by the
 //!   CPU kernel.
 //!
 //! Both variants (unmasked and additively-masked) assert the two outputs match
@@ -172,8 +172,8 @@ fn run_variant(masked: bool) {
         .unwrap();
     assert_eq!(
         fa.domain(),
-        "com.microsoft",
-        "FusedAttention must be emitted in the contrib domain"
+        "pkg.nxrt._private",
+        "FusedAttention must be emitted in the CPU domain"
     );
     assert_eq!(
         fa.attr("scale").and_then(|a| a.as_float()),

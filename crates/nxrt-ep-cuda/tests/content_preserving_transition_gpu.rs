@@ -68,7 +68,7 @@ use nxrt_ep_cuda::granule_transition::{
     transition_granule_range_timed, verify_safe_point,
 };
 use nxrt_memory_api::{DeviceKey, MemoryRole};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 use nxrt_virtual_memory::ReservationBacking;
 
 // ---------------------------------------------------------------------------
@@ -198,14 +198,14 @@ fn assert_gpu_idle_or_warn(label: &str) {
     }
 }
 
-fn make_governor(device: i32, device_bytes: u64, host_bytes: u64) -> &'static LedgerGovernor {
+fn make_governor(device: i32, device_bytes: u64, host_bytes: u64) -> &'static MemoryLedger {
     let ledger = LeaseLedger::new_for_device(
         DeviceKey::device(device as u32),
         device_bytes,
         host_bytes,
         0,
     );
-    Box::leak(Box::new(LedgerGovernor::new(ledger)))
+    Box::leak(Box::new(MemoryLedger::new(ledger)))
 }
 
 fn print_platform() {

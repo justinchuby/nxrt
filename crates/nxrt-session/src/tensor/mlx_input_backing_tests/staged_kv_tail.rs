@@ -597,8 +597,8 @@ fn mlx_staged_kv_tail_through_native() {
             assert!(unsafe { image.get::<unsafe extern "C" fn()>(symbol) }.is_err());
         }
     }
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64 << 20,

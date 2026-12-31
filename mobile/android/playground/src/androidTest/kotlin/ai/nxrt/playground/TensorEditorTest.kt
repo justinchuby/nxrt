@@ -37,7 +37,7 @@ class TensorEditorTest {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val bitmap = context.photo(null)
         val rgb = bitmap.input().data
-        val tensor = ai.nxrt.HostAdmission(1).use { host -> context.normalized(bitmap, host) }
+        val tensor = ai.nxrt.ConcurrencyLimiter(1).use { host -> context.normalized(bitmap, host) }
         check(tensor.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
         val values = tensor.toFloatArray()
         val mean = floatArrayOf(0.485f, 0.456f, 0.406f)

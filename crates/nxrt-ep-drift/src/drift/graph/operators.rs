@@ -1,5 +1,88 @@
 //! Terminal operator dispatch after compound lowering.
 use super::*;
+/// Terminal FP32 primitives use the same name, version and arity checks
+/// when qualifying a reloaded graph and when emitting an ordinary graph.
+pub(super) enum Pointwise {
+    Unary(Unary),
+    Shader(u32),
+    Binary(Binary),
+}
+
+pub(super) fn pointwise(node: &Node, version: u64) -> Option<Pointwise> {
+    if !node.is_default_domain()
+        || !node.attributes.is_empty()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    let name = node.op_type.as_str();
+    match node.inputs() {
+        [Some(_)] => Some(Pointwise::Unary(match name {
+            "Tanh" if version >= 6 => Unary::Tanh,
+            "Log" if version >= 6 => Unary::Log,
+            "Exp" if version >= 6 => Unary::Exp,
+            "Abs" if version >= 6 => Unary::Abs,
+            "Sign" if version >= 9 => Unary::Sign,
+            "Neg" if version >= 6 => Unary::Neg,
+            "Sqrt" if version >= 6 => Unary::Sqrt,
+            "Sigmoid" if version >= 6 => Unary::Sigmoid,
+            "Reciprocal" | "Relu" | "Softplus" | "Cos" | "Sin" => {
+                let crate::Lowering::Elementwise { code, inputs: 1 } =
+                    crate::opcode(node, version)?
+                else {
+                    return None;
+                };
+                return Some(Pointwise::Shader(code));
+            }
+            _ => return None,
+        })),
+        [Some(_), Some(_)] if version >= 7 => Some(Pointwise::Binary(match name {
+            "Pow" => Binary::Pow,
+            "Add" => Binary::Add,
+            "Mul" => Binary::Mul,
+            "Sub" => Binary::Sub,
+            "Min" if version >= 8 => Binary::Min,
+            "Max" if version >= 8 => Binary::Max,
+            "Div" => Binary::Div,
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
+fn transpose_matrix(builder: &mut Builder, x: &Value, shape: &[usize]) -> Result<Value> {
+    let [n, k] = shape else {
+        return builder.transpose(x, [0, 1, 3, 2]);
+    };
+    if x.shape()[2] != 1 || *n == 1 {
+        return builder.transpose(x, [0, 1, 3, 2]);
+    }
+    let [1, 1, 1, words] = x.shape() else {
+        return Err(invalid("expected a flat matrix port"));
+    };
+    if *n == 0 || !n.is_multiple_of(4) || *k < 4 || n.checked_mul(*k) != Some(words as usize) {
+        return Err(invalid("invalid flat matrix dimensions"));
+    }
+    let (n, k) = (*n as i32, *k as i32);
+    let target = Tensor::new([1, 1, k, n], Scalar::F32)?;
+    let source = r#"
+MAIN_FUNCTION($0) {
+    int i = ucl::GetGlobalId<0>();
+    int j = ucl::GetGlobalId<2>();
+    int k = args.output.Width();
+    if (i >= k || j >= args.output.Slices()) return;
+    device const float* p = reinterpret_cast<device const float*>(args.src.GetHandle()) + (4*j)*k + i;
+    args.output.Write(float4(p[0], p[k], p[2*k], p[3*k]), i, 0, j, 0);
+}
+"#;
+    // SAFETY: n consists of full four-row groups, n*k fits i32 and the
+    // scalar loads only require word alignment. Each lane writes one slice.
+    unsafe { builder.shader(source, &[(c"src", x)], &[(c"output", target)], None, None) }
+        .map(|mut out| out.pop().expect("weight transpose output"))
+}
+
 fn emit_gemm(
     graph: &Graph,
     builder: &mut Builder,
@@ -32,7 +115,7 @@ fn emit_gemm(
         a
     };
     let b = if options.trans_b {
-        builder.transpose(b, [0, 1, 3, 2])?
+        transpose_matrix(builder, b, &shapes[1])?
     } else {
         b.clone()
     };
@@ -160,21 +243,6 @@ pub(super) fn emit(
     subgroup: bool,
     projection_view: Option<[i32; 3]>,
 ) -> Result<Value> {
-    if is_drift_op(node, crate::drift::visibility::OP) {
-        let ([indices], [Some(index_id)]) = (inputs, node.inputs()) else {
-            return Err(unsupported(node, "index visibility requires one tensor"));
-        };
-        if graph.value(*index_id).dtype() != DataType::Int64
-            || graph.value(output).dtype() != DataType::Bool
-        {
-            return Err(unsupported(
-                node,
-                "index visibility requires INT64 indices and BOOL output",
-            ));
-        }
-        return crate::drift::visibility::emit(builder, indices, tensor(graph, output)?)
-            .map_err(|error| unsupported(node, error));
-    }
     if node.domain() == nxrt_ir::RUNTIME_DOMAIN
         && node.op_type == nxrt_optimizer::rank_histogram::OP
         && node.version == Some(1)
@@ -191,80 +259,6 @@ pub(super) fn emit(
             tensor(graph, output)?,
         )
         .map_err(|error| unsupported(node, error));
-    }
-    if is_drift_op(node, crate::drift::stream_writeback::MIX_OP) {
-        let [projection, input] = inputs else {
-            return Err(unsupported(
-                node,
-                "stream mix requires a projection and input",
-            ));
-        };
-        let Some(order @ (0 | 1)) = node.attr("gate_first").and_then(|value| value.as_int()) else {
-            return Err(unsupported(
-                node,
-                "stream mix requires the original multiply order",
-            ));
-        };
-        if node
-            .input_values()
-            .chain([output])
-            .any(|id| graph.value(id).dtype() != DataType::Float32)
-        {
-            return Err(unsupported(node, "stream mix requires FP32 tensors"));
-        }
-        let gate_first = order == 1;
-        return crate::drift::stream_writeback::emit_mix(
-            builder,
-            projection,
-            input,
-            tensor(graph, output)?,
-            gate_first,
-        );
-    }
-    if is_drift_op(node, crate::drift::stream_writeback::OP) {
-        let (original, block, gates, second_block) = match inputs {
-            [original, block, gates] => (original, block, gates, None),
-            [original, block, gates, second] => (original, block, gates, Some(second)),
-            _ => {
-                return Err(unsupported(
-                    node,
-                    "stream writeback requires three or four inputs",
-                ));
-            }
-        };
-        let expected = tensor(graph, output)?;
-        let order = node
-            .attr("order")
-            .and_then(|value| value.as_int())
-            .ok_or_else(|| {
-                unsupported(node, "stream writeback requires the original operand order")
-            })?;
-        let [batch, height, width, channels] = expected.shape();
-        if channels % 16 != 0
-            || original.shape() != expected.shape()
-            || block.shape() != [batch, height, width, channels / 4]
-            || gates.shape() != [batch, height, width, 4]
-            || second_block.is_some_and(|value| value.shape() != block.shape())
-            || node
-                .input_values()
-                .chain([output])
-                .any(|id| graph.value(id).dtype() != DataType::Float32)
-        {
-            return Err(unsupported(
-                node,
-                "stream writeback requires matching FP32 leading coordinates and four aligned streams",
-            ));
-        }
-        return crate::drift::stream_writeback::emit(
-            builder,
-            original,
-            block,
-            gates,
-            second_block,
-            expected,
-            order,
-            None,
-        );
     }
     if half_projection::is_product(graph, node) {
         let projection = half_projection::Projection::parse(graph, node).ok_or_else(|| {
@@ -666,44 +660,15 @@ pub(super) fn emit(
         let ([left, right], [Some(a), Some(b)]) = (inputs, node.inputs()) else {
             return Err(unsupported(node, "packed arithmetic requires two inputs"));
         };
-        let geometry =
-            NarrowBinaryGeometry::checked(&logical_shape(graph, *a)?, &logical_shape(graph, *b)?)
-                .map_err(|error| unsupported(node, error))?;
-        let NarrowBinaryGeometry::Dense(geometry) = geometry else {
-            return Err(unsupported(
-                node,
-                "empty packed arithmetic requires per-node dispatch",
-            ));
-        };
-        if geometry.output != logical_shape(graph, output)? {
-            return Err(unsupported(
-                node,
-                "packed arithmetic broadcast result differs from the declared shape",
-            ));
-        }
-        let format = crate::elementwise::narrow_format(dtype)
-            .ok_or_else(|| unsupported(node, "expected FP16 or BF16 arithmetic"))?;
-        let (grid, code) =
-            crate::region::word_cast_shader::packed_binary(&geometry, format, subgroup, code)?;
-        let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
-        if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
-            return Err(unsupported(
-                node,
-                "expected densely packed arithmetic operands",
-            ));
-        }
-        // SAFETY: The checked broadcast maps every logical output to a valid
-        // element in each flat input. The shader zeroes unused word lanes.
-        let values = unsafe {
-            builder.shader(
-                &code,
-                &[(c"left", left), (c"right", right)],
-                &[(c"output", tensor(graph, output)?)],
-                Some(grid.map(|n| n as u32)),
-                None,
-            )
-        }?;
-        return Ok(values[0].clone());
+        return packed_binary(
+            graph,
+            builder,
+            node,
+            [(*a, left), (*b, right)],
+            output,
+            subgroup,
+            code,
+        );
     }
     if node.op_type == "Transpose"
         && node
@@ -946,16 +911,6 @@ pub(super) fn emit(
     }
     let rank = first.len();
     let kept = retained_axes(&first);
-    let axis = |raw: i64| {
-        if kept.len() > 4 {
-            return None;
-        }
-        let rank = rank as i64;
-        let normalized = if raw < 0 { raw + rank } else { raw };
-        kept.iter()
-            .position(|&axis| axis as i64 == normalized)
-            .map(|slot| 4 - kept.len() + slot)
-    };
     let attributes = &node.attributes;
     let glu = nxrt_ir::standard_math::gated(node, version);
     if glu.is_some() {
@@ -973,6 +928,53 @@ pub(super) fn emit(
                 "GLU requires identical input and output shapes",
             ));
         }
+    }
+    if let Some(primitive) = pointwise(node, version) {
+        return match (primitive, inputs) {
+            (Pointwise::Unary(op), [x]) => builder.unary(op, x),
+            (Pointwise::Shader(opcode), [x]) => {
+                let shader = crate::unary_shader::shader_source(opcode)?;
+                // SAFETY: this shared unary shader reads and writes the same checked geometry.
+                let result = unsafe {
+                    builder.shader(
+                        &shader,
+                        &[(c"input", x)],
+                        &[(c"output", tensor(graph, output)?)],
+                        None,
+                        None,
+                    )
+                }?;
+                Ok(result[0].clone())
+            }
+            (Pointwise::Binary(op), [a, b]) => {
+                let rhs = logical_shape(graph, node.input_values().nth(1).unwrap())?;
+                let shape = nxrt_ir::broadcast_shapes(&first, &rhs)
+                    .map_err(|error| unsupported(node, error))?;
+                if shape != logical_shape(graph, output)? {
+                    return Err(unsupported(
+                        node,
+                        "binary broadcast shape differs from the declaration",
+                    ));
+                }
+                if shape.len() > 4 {
+                    let (_, ports, _) =
+                        crate::folded_broadcast(&[&first, &rhs]).ok_or_else(|| {
+                            unsupported(node, "broadcast stride groups exceed device layout")
+                        })?;
+                    let left = builder.reshape(a, ports[0])?;
+                    let right = builder.reshape(b, ports[1])?;
+                    let result = broadcast_binary(builder, node, op, &left, &right)?;
+                    builder.reshape(&result, tensor(graph, output)?.shape())
+                } else {
+                    broadcast_binary(builder, node, op, a, b)
+                }
+            }
+            _ => Err(unsupported(
+                node,
+                "primitive input bindings differ from its declared ports",
+            )),
+        }
+        .map_err(|error| unsupported(node, error));
     }
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b]) if rank > 4 && attributes.is_empty() && version >= 1 => {
@@ -1114,40 +1116,6 @@ MAIN_FUNCTION($0) {{
                 builder.matmul(a, b)
             }
         }
-        (op @ ("Add" | "Mul" | "Sub" | "Div" | "Min" | "Max" | "Pow"), [a, b])
-            if attributes.is_empty()
-                && version >= if matches!(op, "Min" | "Max") { 8 } else { 7 } =>
-        {
-            let op = match node.op_type.as_str() {
-                "Pow" => Binary::Pow,
-                "Add" => Binary::Add,
-                "Mul" => Binary::Mul,
-                "Sub" => Binary::Sub,
-                "Min" => Binary::Min,
-                "Max" => Binary::Max,
-                _ => Binary::Div,
-            };
-            let rhs = logical_shape(graph, node.input_values().nth(1).unwrap())?;
-            let shape = nxrt_ir::broadcast_shapes(&first, &rhs)
-                .map_err(|error| unsupported(node, error))?;
-            if shape != logical_shape(graph, output)? {
-                return Err(unsupported(
-                    node,
-                    "binary broadcast shape differs from the declaration",
-                ));
-            }
-            if shape.len() > 4 {
-                let (_, ports, _) = crate::folded_broadcast(&[&first, &rhs]).ok_or_else(|| {
-                    unsupported(node, "broadcast stride groups exceed device layout")
-                })?;
-                let left = builder.reshape(a, ports[0])?;
-                let right = builder.reshape(b, ports[1])?;
-                let result = broadcast_binary(builder, node, op, &left, &right)?;
-                builder.reshape(&result, tensor(graph, output)?.shape())
-            } else {
-                broadcast_binary(builder, node, op, a, b)
-            }
-        }
         ("Gelu", [x]) | ("GeGLU", [x, _])
             if (node.op_type == "Gelu" && version >= 20) || glu.is_some() =>
         {
@@ -1169,6 +1137,9 @@ MAIN_FUNCTION($0) {{
                     r#"
   float4 v = args.src.Read(x, y, s, b);
   float4 k = ucl::Init<float4>(0.7978845608f) * (v + ucl::Init<float4>(0.044715f) * v * v * v);
+  // Metal fast tanh can overflow for large positive arguments. At
+  // +/-10 the FP32 gate has rounded to +/-1. Keep v unbounded.
+  k = clamp(k, ucl::Init<float4>(-10.0f), ucl::Init<float4>(10.0f));
   float4 res = select(ucl::Init<float4>(0.5f) * v * (ucl::Init<float4>(1.0f) + tanh(k)), ucl::Init<float4>(0.0f), isinf(v) && (v < ucl::Init<float4>(0.0f)));
 
 "#
@@ -1215,27 +1186,11 @@ MAIN_FUNCTION($0) {{
             .map(|mut outs| outs.pop().expect("gelu output"))
         }
         ("LayerNormalization", [x, scale] | [x, scale, _])
-            if version >= 17
-                && node.outputs().len() == 1
-                && node
-                    .attr("stash_type")
-                    .and_then(|a| a.as_int())
-                    .unwrap_or(1)
-                    == 1 =>
+            if node.outputs().len() == 1 && kept.len() <= 4 =>
         {
-            let raw_axis = node.attr("axis").and_then(|a| a.as_int()).unwrap_or(-1);
-            let norm_axis = nxrt_ir::squeeze::normalize_axes(&[raw_axis], rank)
-                .map_err(|error| unsupported(node, error))?[0];
-            let eps = node
-                .attr("epsilon")
-                .and_then(|a| a.as_float())
-                .unwrap_or(1e-5);
-            if !eps.is_finite() || eps < 0.0 || kept.len() > 4 {
-                return Err(unsupported(
-                    node,
-                    "LayerNormalization invalid epsilon or rank",
-                ));
-            }
+            let (norm_axis, eps) =
+                crate::layer_normalization::Spec::layer_parameters(node, version, rank)
+                    .map_err(|error| unsupported(node, error))?;
             let mut mask = 0u32;
             for (slot, &logical) in kept.iter().enumerate() {
                 if logical >= norm_axis {
@@ -1318,47 +1273,7 @@ MAIN_FUNCTION($0) {{
             }?;
             Ok(result[0].clone())
         }
-        ("Reciprocal" | "Relu" | "Softplus" | "Cos" | "Sin", [x])
-            if attributes.is_empty()
-                && let Some(crate::Lowering::Elementwise {
-                    code: opcode,
-                    inputs: 1,
-                }) = crate::opcode(node, version) =>
-        {
-            let shader = crate::unary_shader::shader_source(opcode)?;
-            // SAFETY: this shared unary shader reads and writes the same checked geometry.
-            let result = unsafe {
-                builder.shader(
-                    &shader,
-                    &[(c"input", x)],
-                    &[(c"output", tensor(graph, output)?)],
-                    None,
-                    None,
-                )
-            }?;
-            Ok(result[0].clone())
-        }
-        ("Tanh", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Tanh, x),
-        ("Log", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Log, x),
-        ("Exp", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Exp, x),
-        ("Abs", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Abs, x),
-        ("Sign", [x]) if attributes.is_empty() && version >= 9 => builder.unary(Unary::Sign, x),
-        ("Neg", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Neg, x),
-        ("Sqrt", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Sqrt, x),
-        ("Sigmoid", [x]) if attributes.is_empty() && version >= 6 => {
-            builder.unary(Unary::Sigmoid, x)
-        }
-        ("Softmax", [x])
-            if version >= 13
-                && rank > 0
-                && axis(-1) == Some(3)
-                && (attributes.is_empty()
-                    || (attributes.len() == 1
-                        && node.attr("axis").and_then(|a| a.as_int()).and_then(axis)
-                            == Some(3))) =>
-        {
-            builder.softmax(x)
-        }
+        ("Softmax", [x]) if channel_softmax(node, version, rank, &kept) => builder.softmax(x),
         ("Transpose", [x])
             if version >= 1
                 && (attributes.is_empty()
@@ -1388,6 +1303,9 @@ MAIN_FUNCTION($0) {{
                     node,
                     "Transpose shape differs from the declaration",
                 ));
+            }
+            if first.len() == 2 && perm == [1, 0] && dtype == DataType::Float32 {
+                return transpose_matrix(builder, x, &first);
             }
             if index_transpose {
                 // Treat the two words of each INT64 as a trailing axis that
@@ -1431,4 +1349,92 @@ MAIN_FUNCTION($0) {{
         }
     };
     value.map_err(|error| unsupported(node, error))
+}
+
+pub(super) fn packed_binary(
+    graph: &Graph,
+    builder: &mut Builder,
+    node: &Node,
+    [(a, left), (b, right)]: [(ValueId, &Value); 2],
+    output: ValueId,
+    subgroup: bool,
+    code: u32,
+) -> Result<Value> {
+    packed_binary_dense(
+        builder,
+        node,
+        [
+            (&logical_shape(graph, a)?, left),
+            (&logical_shape(graph, b)?, right),
+        ],
+        (
+            &logical_shape(graph, output)?,
+            tensor(graph, output)?,
+            graph.value(output).dtype(),
+        ),
+        subgroup,
+        code,
+    )
+}
+pub(super) fn packed_binary_dense(
+    builder: &mut Builder,
+    node: &Node,
+    [(a, left), (b, right)]: [(&[usize], &Value); 2],
+    (shape, target, dtype): (&[usize], Tensor, DataType),
+    subgroup: bool,
+    code: u32,
+) -> Result<Value> {
+    let geometry = NarrowBinaryGeometry::checked(a, b).map_err(|error| unsupported(node, error))?;
+    let NarrowBinaryGeometry::Dense(geometry) = geometry else {
+        return Err(unsupported(
+            node,
+            "empty packed arithmetic requires per-node dispatch",
+        ));
+    };
+    if geometry.output != shape {
+        return Err(unsupported(
+            node,
+            "packed arithmetic broadcast result differs from the declared shape",
+        ));
+    }
+    let format = crate::elementwise::narrow_format(dtype)
+        .ok_or_else(|| unsupported(node, "expected FP16 or BF16 arithmetic"))?;
+    let (grid, code) =
+        crate::region::word_cast_shader::packed_binary(&geometry, format, subgroup, code)?;
+    let words = |dims: [i32; 4]| [1, 1, 1, (dims.iter().product::<i32>() + 1) / 2];
+    if left.shape() != words(geometry.left) || right.shape() != words(geometry.right) {
+        return Err(unsupported(
+            node,
+            "expected densely packed arithmetic operands",
+        ));
+    }
+    // SAFETY: The checked broadcast maps every logical output to a valid
+    // element in each flat input. The shader zeroes unused word lanes.
+    let values = unsafe {
+        builder.shader(
+            &code,
+            &[(c"left", left), (c"right", right)],
+            &[(c"output", target)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    Ok(values[0].clone())
+}
+
+/// Drift reduces physical channels. Compaction must retain the logical
+/// final axis and the ONNX axis must name that same dimension.
+pub(super) fn channel_softmax(node: &Node, version: u64, rank: usize, kept: &[usize]) -> bool {
+    if version < 13 || rank == 0 || kept.len() > 4 || kept.last() != Some(&(rank - 1)) {
+        return false;
+    }
+    match node.attr("axis") {
+        None => node.attributes.is_empty(),
+        Some(axis) => {
+            node.attributes.len() == 1
+                && axis
+                    .as_int()
+                    .is_some_and(|a| a == -1 || a == (rank - 1) as i64)
+        }
+    }
 }

@@ -36,7 +36,7 @@ let weights = imported.weights; // Keep with the graph; owns the original byte w
 ```
 
 To supply your own KV history, use
-`import_dense_with_history_checkpoint(directory, admission, options, None, None)`.
+`import_dense_with_history_checkpoint(directory, admission, options, None, DenseHistoryOptions::default())`.
 Pass `Some(&resolvers)` as the fourth argument for registered dense architectures. The result contains
 a raw graph, its original weight mappings and an effective context limit.
 Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
@@ -44,8 +44,13 @@ Bind one opaque owner per `past.i` in an `InvocationSession`. Pass the returned
 The [two-layer example](tests/support/dense_history.rs) checks both branches
 against full-prefix evaluation.
 
-The last argument names an optional INT64 [batch,total_tokens] key mask.
-Pass `None` for unpadded chunks. For example, with `Some("attention_mask")`
+The last argument selects the ports. By default the graph returns all logits
+and KV successors. Set `output_hidden_state: true` for the full hidden segment.
+Use `logits_rows: LogitsRows::Shared("rows")` or `LogitsRows::PerLane("rows")`
+to [select segment rows before projection](../../docs/state/STATEFUL_INFERENCE.md#select-logits-before-projection).
+
+The optional INT64 [batch,total_tokens] key mask defaults to absent.
+With `attention_mask_input: Some("attention_mask")`
 the caller supplies one row per lane covering both past and new keys.
 Zero hides a key. Every token still contributes to the next history.
 Full and windowed layers reuse the same projected Boolean mask.
@@ -2454,7 +2459,10 @@ and emits logits only for the new tokens. Cross-attention reads the encoder
 outputs without retaining a separate cross-attention cache.
 
 `import_t5_encoder_checkpoint` and `import_t5_encoder_batch` accept
-standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. Both take
+standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. When both
+default weight files are absent, a declared float16 or bfloat16 dtype also
+accepts the corresponding Diffusers variant (for example,
+`model.fp16.safetensors` or `model.safetensors.index.fp16.json`). Both take
 Int64 token IDs and attention masks. UMT5 defaults to gated GELU and
 requires a separate relative position bias table in each block. T5 uses
 the first block's table throughout the encoder.

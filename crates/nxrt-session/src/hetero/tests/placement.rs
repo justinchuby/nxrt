@@ -1317,9 +1317,9 @@ fn automatic_whole_host_offer_binds_once_without_ordinary_preparation() {
 fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,
@@ -1505,9 +1505,9 @@ fn session_keeps_a_complete_multi_region_host_cover_on_one_provider() {
 fn ordered_host_resources_allow_compiled_offers_without_funding_an_unused_fallback() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1 << 20,

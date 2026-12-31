@@ -188,7 +188,7 @@ fn native_core_fork_stale_reset_close_and_semantic_version() -> anyhow::Result<(
 #[test]
 fn native_core_fork_funding_denial_and_shared_owner_lifetime() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     let mut engine = engine("tiny-native-scalar-gqa")?;
     let source = engine.create_session()?;
     engine.generate_in_session(source, request([0], 2))?;
@@ -213,26 +213,26 @@ fn native_core_fork_funding_denial_and_shared_owner_lifetime() -> anyhow::Result
             .host_contents(),
         before.host_contents()
     );
-    let used_before = MemoryGovernor::used(&memory, Tier::Host);
+    let used_before = MemoryAuthority::used(&memory, Tier::Host);
     let plan = engine.prepare_session_fork(source, position)?;
-    let used_captured = MemoryGovernor::used(&memory, Tier::Host);
+    let used_captured = MemoryAuthority::used(&memory, Tier::Host);
     assert!(used_captured > used_before);
     let child = engine.fork_session(plan)?;
     let child_plan = engine.prepare_session_fork(child, position)?;
     assert_eq!(
-        MemoryGovernor::used(&memory, Tier::Host),
+        MemoryAuthority::used(&memory, Tier::Host),
         used_captured,
         "dormant immutable boundary sharing keeps its original lease, without a duplicate charge"
     );
     let second_child = engine.fork_session(child_plan)?;
     engine.close_session(child)?;
     assert_eq!(
-        MemoryGovernor::used(&memory, Tier::Host),
+        MemoryAuthority::used(&memory, Tier::Host),
         used_captured,
         "the last capsule owner still funds the physical backing"
     );
     engine.close_session(second_child)?;
-    assert_eq!(MemoryGovernor::used(&memory, Tier::Host), used_before);
+    assert_eq!(MemoryAuthority::used(&memory, Tier::Host), used_before);
     Ok(())
 }
 
@@ -502,7 +502,7 @@ fn extend(engine: &mut Engine, id: SessionId, count: usize) -> anyhow::Result<Ge
 #[test]
 fn pinned_fork_native_shares_funding_scope_and_only_the_original_parent() -> anyhow::Result<()> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
     for fixture in [
         "tiny-native-random-state",
         "tiny-native-scalar-gqa",
@@ -527,9 +527,9 @@ fn pinned_fork_native_shares_funding_scope_and_only_the_original_parent() -> any
         host.native_retention = crate::engine::NativeSessionRetention::Lru(0);
         assert_eq!(host.session_version(parent)?, base);
         let memory = host.governor.memory().clone();
-        let charged = MemoryGovernor::used(&memory, Tier::Host);
+        let charged = MemoryAuthority::used(&memory, Tier::Host);
         let child = pin.fork(&mut host)?;
-        assert_eq!(MemoryGovernor::used(&memory, Tier::Host), charged);
+        assert_eq!(MemoryAuthority::used(&memory, Tier::Host), charged);
         assert_eq!(host.native_active_session, Some(parent));
         assert_eq!(host.native_sessions[&child].prefix_scope, Some(scope));
         let oracle = extend(&mut host, child, 3)?.token_ids;

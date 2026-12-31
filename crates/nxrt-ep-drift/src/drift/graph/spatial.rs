@@ -37,7 +37,13 @@ pub(super) fn packed_convolution(g: &Graph, n: &Node) -> bool {
         .input_values()
         .map(|id| g.value(id).dtype())
         .collect::<Vec<_>>();
-    crate::region::supports_packed_conv(n, g.effective_opset(n).unwrap_or(0), &shapes, &dtypes)
+    crate::region::supports_packed_conv_source(
+        n,
+        g.effective_opset(n).unwrap_or(0),
+        &shapes,
+        &dtypes,
+        crate::region::PackedSource::Graph,
+    )
 }
 
 /// Whole-graph admission for FP32 convolution and transposed convolution.
@@ -342,9 +348,9 @@ pub(super) fn emit_graph_conv_or_transpose(
     let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
     match x_shape.len() {
         3 | 4 if node.op_type == "ConvTranspose" && (x_shape.len() == 4 || x_shape[0] > 1) => {
-            emit_transpose_patches(graph, builder, node, inputs, output)
+            emit_transpose_patches(graph, builder, node, inputs, output, false, i32::MAX)
         }
-        3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
+        3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output, subgroup),
         4 | 5 if node.op_type == "Conv" => {
             emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None)
         }
@@ -411,6 +417,10 @@ fn transpose_patch_channels(positions: i32, taps: i32, channels: i32) -> Option<
 
 #[test]
 fn transpose_patch_tiles_keep_whole_channels_and_bound_gemm_indices() {
+    assert_eq!(temporal_patch_limit(64, 33, 32, 15625), Some(32));
+    assert_eq!(temporal_patch_limit(63, 33, 32, 15625), None);
+    assert_eq!(temporal_patch_limit(128, 65, 4, 4_000_000), None);
+    assert_eq!(temporal_patch_limit(128, 1, 4, 4_000_001), None);
     assert_eq!(transpose_patch_channels(2 * 1024 * 512, 12, 256), Some(128));
     assert_eq!(transpose_patch_channels(2 * 512 * 512, 12, 256), Some(256));
     assert_eq!(transpose_patch_channels(i32::MAX, 2, 1), None);
@@ -423,12 +433,14 @@ fn transpose_patch_tiles_keep_whole_channels_and_bound_gemm_indices() {
 
 /// Form patches using the original filter storage. IOHW multiplies on the
 /// right, OHWI on the left. Both share the filter across all images.
-fn emit_transpose_patches(
+pub(super) fn emit_transpose_patches(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
+    ohwi: bool,
+    channel_limit: i32,
 ) -> Result<Value> {
     let [x, w, rest @ ..] = inputs else {
         return Err(unsupported(node, "ConvTranspose needs data and filters"));
@@ -453,7 +465,13 @@ fn emit_transpose_patches(
         Ok(d.map(|v| v as i32))
     };
     let [batch, ic, ih, iw] = dims(node.inputs()[0].unwrap())?;
-    let [wc, oc, kh, kw] = dims(node.inputs()[1].unwrap())?;
+    let weight = dims(node.inputs()[1].unwrap())?;
+    let [wc, oc, kh, kw] = if ohwi {
+        let [oc, kh, kw, wc] = weight;
+        [wc, oc, kh, kw]
+    } else {
+        weight
+    };
     let [ob, co, oh, ow] = dims(output)?;
     if batch != ob || ic != wc || co != oc {
         return Err(unsupported(node, "ConvTranspose batch or channel mismatch"));
@@ -491,8 +509,10 @@ fn emit_transpose_patches(
             "one ConvTranspose output channel exceeds i32 patch indexing",
         )
     })?;
-    let channels_last = channels_last_filter(graph, node).is_some();
-    let (input, filter) = if channels_last {
+    let tile = tile.min(channel_limit);
+    // A disabled transpose fold already materialized the standard
+    // filter. Only a selected private call can bind the pre-view data.
+    let (input, filter) = if ohwi {
         // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
         // needs only views. For larger batches interchange B and I once.
         let input = builder.reshape(x, [batch, ic, ih, iw])?;
@@ -519,7 +539,7 @@ fn emit_transpose_patches(
         let oc = tile.min(oc - start);
         let lo = start * kh * kw;
         let hi = (start + oc) * kh * kw;
-        let (patches, read_patch) = if channels_last {
+        let (patches, read_patch) = if ohwi {
             let rows = builder.slice(&filter, [0, 0, lo, 0], [1, 1, hi, ic], [1; 4])?;
             (
                 builder.matmul(&rows, &input)?,
@@ -641,7 +661,15 @@ pub(super) fn emit_spatial_conv(
 ) -> Result<Value> {
     let lower = |builder: &mut Builder, inputs: &[Value], doubled: bool| {
         if graph.value(output).dtype() == DataType::Float32 {
-            return try_emit_float_conv(graph, builder, node, inputs, output, subgroup, doubled);
+            return try_emit_float_conv(
+                graph,
+                builder,
+                node,
+                inputs,
+                output,
+                subgroup,
+                (doubled, None),
+            );
         }
         let shapes = node
             .input_values()
@@ -688,14 +716,14 @@ pub(super) fn emit_spatial_conv(
     lower(builder, inputs, false)?.ok_or_else(|| unsupported(node, "missing convolution program"))
 }
 
-fn try_emit_float_conv(
+pub(super) fn try_emit_float_conv(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
-    doubled: bool,
+    (doubled, filter_layout): (bool, Option<bool>),
 ) -> Result<Option<Value>> {
     let (x, w, bias) = match inputs {
         [x, w] => (x, w, None),
@@ -705,8 +733,16 @@ fn try_emit_float_conv(
     let x_id = node.inputs()[0].unwrap();
     let w_id = node.inputs()[1].unwrap();
     let b_id = node.inputs().get(2).copied().flatten();
-    let x_shape = logical_shape(graph, x_id)?;
-    let w_shape = logical_shape(graph, w_id)?;
+    let mut x_shape = logical_shape(graph, x_id)?;
+    let ohwi = filter_layout.unwrap_or(false);
+    if doubled && filter_layout.is_some() {
+        x_shape[2] *= 2;
+        x_shape[3] *= 2;
+    }
+    let mut w_shape = logical_shape(graph, w_id)?;
+    if ohwi {
+        w_shape[1..].rotate_right(1);
+    }
     let y_shape = logical_shape(graph, output)?;
     let spatial_rank = x_shape.len() - 2;
     let (batch, ic, id, ih, iw, oc, w_ic, kd, kh, kw, out_b, out_oc, od, oh, ow) =
@@ -834,9 +870,10 @@ fn try_emit_float_conv(
     };
     let x_4d = builder.reshape(x, input_shape)?;
 
-    let channels_last = channels_last_filter(graph, node).is_some();
-    let dense = !channels_last
-        && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
+    // Never infer the physical layout from a candidate that selection
+    // may have rejected or disabled.
+    let dense =
+        !ohwi && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
     let flat_dtype = half_conv_source(graph, w_id)
         .map(|(_, dtype)| dtype)
         .or_else(|| dense.then_some(DataType::Float32));
@@ -886,7 +923,7 @@ fn try_emit_float_conv(
         let w_ic_i32 = i32::try_from(w_ic).map_err(|_| unsupported(node, "Conv w_ic overflow"))?;
         let group_i32 =
             i32::try_from(group).map_err(|_| unsupported(node, "Conv group overflow"))?;
-        let layout = if channels_last {
+        let layout = if ohwi {
             [oc_i32, kd_kh, k_dhw[2], w_ic_i32]
         } else {
             [oc_i32, w_ic_i32, kd_kh, k_dhw[2]]
@@ -909,7 +946,7 @@ fn try_emit_float_conv(
             dilations,
             pads_before,
             group_i32,
-            channels_last,
+            ohwi,
         )?
     };
     let target = tensor(graph, output)?.shape();
@@ -971,7 +1008,7 @@ fn constant_f32_vec(graph: &Graph, node: &Node, slot: usize) -> Result<Vec<f32>>
 pub(super) fn resize_axes(node: &Node, version: u64, rank: usize) -> Option<Vec<usize>> {
     match node.attr("axes") {
         None => Some((0..rank).collect()),
-        Some(attr) if version >= 18 && rank <= 4 => {
+        Some(attr) if version >= 18 => {
             let axes = attr.as_ints()?;
             if axes.is_empty() {
                 return None;
@@ -1089,6 +1126,24 @@ pub(super) fn is_graph_resize(graph: &Graph, node: &Node) -> bool {
             .is_some_and(|v| v != 0)
     {
         return false;
+    }
+    if node.attr("axes").is_some()
+        && graph
+            .value(*x_id)
+            .tensor_shape()
+            .is_some_and(|s| s.len() > 4)
+    {
+        let (Ok(input), Ok(output)) = (logical_shape(graph, *x_id), logical_shape(graph, *y_id))
+        else {
+            return false;
+        };
+        // Compact singleton axes only when they need no coordinate mapping.
+        if input.len() != output.len()
+            || retained_axes(&output).len() > 4
+            || input.iter().zip(&output).any(|(&x, &y)| y == 1 && x != 1)
+        {
+            return false;
+        }
     }
     let has_scales = node.inputs().get(2).copied().flatten().is_some();
     let has_sizes = node.inputs().get(3).copied().flatten().is_some();
@@ -1827,18 +1882,29 @@ MAIN_FUNCTION($0) {{
     Ok(res[0].clone())
 }
 
-pub(super) const MAX_IM2COL_WIDTH: usize = 16_000_000 / 64;
+const TEMPORAL_PATCH_ELEMENTS: usize = 16_000_000;
+pub(super) const MAX_IM2COL_WIDTH: usize = TEMPORAL_PATCH_ELEMENTS / 64;
 
-pub(super) fn transpose_columns_fit(columns: usize, width: usize) -> bool {
-    columns.checked_mul(width).is_some_and(|n| n <= 16_000_000)
+// Bound each intermediate to the same budget as the full projection. Avoid
+// expanding a single direct dispatch into an unbounded number of graph nodes.
+fn temporal_patch_limit(ic: usize, oc: usize, taps: usize, width: usize) -> Option<i32> {
+    let limit = TEMPORAL_PATCH_ELEMENTS
+        .checked_div(width)?
+        .checked_div(taps)?;
+    (ic >= 64 && limit > 0 && oc.div_ceil(limit) <= 64).then_some(limit as i32)
 }
-
+pub(super) fn transpose_columns_fit(columns: usize, width: usize) -> bool {
+    columns
+        .checked_mul(width)
+        .is_some_and(|n| n <= TEMPORAL_PATCH_ELEMENTS)
+}
 fn emit_graph_conv1d_or_transpose(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
+    subgroup: bool,
 ) -> Result<Value> {
     let transposed = node.op_type == "ConvTranspose";
     let (x, w, bias) = match inputs {
@@ -1864,7 +1930,7 @@ fn emit_graph_conv1d_or_transpose(
         .filter(|&g| g > 0 && ic.is_multiple_of(g) && oc.is_multiple_of(g))
         .ok_or_else(|| unsupported(node, "Conv1d groups must divide both channel counts"))?;
     let inputs_per_group = ic / groups;
-    let outputs_per_group = oc / groups;
+
     if transposed {
         if groups != 1 || w0 != ic || w1 != oc {
             return Err(unsupported(node, "ConvTranspose1d weight shape mismatch"));
@@ -1962,6 +2028,22 @@ MAIN_FUNCTION($0) {{
                 )
             }?;
             return Ok(res[0].clone());
+        }
+        if batch == 1
+            && dw == 1
+            && subgroup
+            && let Some(result) =
+                overlap::project(builder, &x_4d, w, bias, [ic, iw, oc, ow, kw], [sw, pl, pr])?
+        {
+            return Ok(result);
+        }
+        // For long signals reuse the batched patch path. Each tile owns
+        // whole output channels, so overlap only needs a local reduction.
+        if batch == 1
+            && dw == 1
+            && let Some(limit) = temporal_patch_limit(ic, oc, kw, iw)
+        {
+            return emit_transpose_patches(graph, builder, node, inputs, output, false, limit);
         }
         // General direct 1D ConvTranspose fallback.
         let w_4d = builder.reshape(w, [1, ic as i32, oc as i32, kw as i32])?;
@@ -2107,10 +2189,13 @@ MAIN_FUNCTION($0) {{
             builder.matmul(&w_mat, &col[0])
         };
 
-        let y = if ic_kw.checked_mul(ow).is_some_and(|n| n <= 16_000_000) {
+        let y = if ic_kw
+            .checked_mul(ow)
+            .is_some_and(|n| n <= TEMPORAL_PATCH_ELEMENTS)
+        {
             emit_im2col_chunk(builder, &x_4d, 0, ow)?
         } else {
-            let max_chunk_w = ((16_000_000 / ic_kw) & !3).max(64);
+            let max_chunk_w = ((TEMPORAL_PATCH_ELEMENTS / ic_kw) & !3).max(64);
             let mut chunks = Vec::new();
             let mut pos = 0usize;
             while pos < ow {
@@ -2126,62 +2211,28 @@ MAIN_FUNCTION($0) {{
         };
     }
 
-    // Case 3: Zero-scratch direct weight-hoisted 1D Conv for long sequences
-    // (e.g. final 48 kHz waveform layers with L=36480, IC<=320).
-    let w_4d = builder.reshape(w, [1, oc as i32, inputs_per_group as i32, kw as i32])?;
-    let bias_expr = if bias.is_some() {
-        "args.bias.Read(0, 0, c / 4, 0)[c % 4]"
-    } else {
-        "0.0f"
-    };
-    let shader = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  int s = ucl::GetGlobalId<0>();
-  int c = ucl::GetGlobalId<1>();
-  int b = ucl::GetGlobalId<2>();
-  if (s >= args.output.Slices() || c >= {oc} || b >= {batch}) return;
-  float b_val = {bias_expr};
-  float4 res = ucl::Init<float4>(b_val);
-  int ox0 = s * 4;
-  int base = (c / {outputs_per_group}) * {inputs_per_group};
-  for (int ic_i = 0; ic_i < {inputs_per_group}; ++ic_i) {{
-    for (int fx = 0; fx < {kw}; ++fx) {{
-      float wv = args.weights.Read(ic_i, c, fx / 4, 0)[fx % 4];
-      int tap_off = fx * {dw} - {pl};
-      for (int lane = 0; lane < 4; ++lane) {{
-        int ox = ox0 + lane;
-        if (ox >= {ow}) continue;
-        int ix = ox * {sw} + tap_off;
-        if (ix >= 0 && ix < {iw}) {{
-          res[lane] += args.src.Read(base + ic_i, b, ix / 4, 0)[ix % 4] * wv;
-        }}
-      }}
-    }}
-  }}
-  for (int lane = 0; lane < 4; ++lane) {{
-    if (ox0 + lane >= {ow}) res[lane] = 0.0f;
-  }}
-  args.output.Write(res, c, b, s, 0);
-}}
-"#
-    );
-    let b_flat = bias
-        .map(|b| builder.reshape(b, [1, 1, 1, oc as i32]))
+    // Treat NCW as NCHW with a singleton height. The spatial program
+    // tiles dense filters and skips out-of-range taps even for nonfinite
+    // runtime weights. Grouped and dilated filters use its scalar fallback.
+    let x = builder.reshape(x, [batch as i32, ic as i32, 1, iw as i32])?;
+    let w = builder.reshape(w, [oc as i32, inputs_per_group as i32, 1, kw as i32])?;
+    let bias = bias
+        .map(|b| builder.reshape(b, [1, oc as i32, 1, 1]))
         .transpose()?;
-    let mut sh_ins: Vec<(&std::ffi::CStr, &Value)> = vec![(c"src", &x_4d), (c"weights", &w_4d)];
-    if let Some(bf) = b_flat.as_ref() {
-        sh_ins.push((c"bias", bf));
-    }
-    // SAFETY: all source/weight/output accesses are explicitly bounds-checked.
-    let res = unsafe {
-        builder.shader(
-            &shader,
-            &sh_ins,
-            &[(c"output", Tensor::new(out_shape, Scalar::F32)?)],
-            Some([slices, oc as u32, batch as u32]),
-            None,
-        )
-    }?;
-    Ok(res[0].clone())
+    let y = crate::region::spatial::emit_graph_conv3d(
+        builder,
+        subgroup,
+        &x,
+        &w,
+        bias.as_ref(),
+        [1, 1, iw as i32],
+        [1, 1, kw as i32],
+        [1, 1, ow as i32],
+        [1, 1, sw],
+        [1, 1, dw],
+        [0, 0, pl],
+        groups as i32,
+        false,
+    )?;
+    builder.reshape(&y, out_shape)
 }

@@ -14,7 +14,7 @@ use nxrt_ep_cpu::{
 use nxrt_ir::{DataType, WeightRef};
 use nxrt_loader::{WeightStore, load_model_with_weights};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::{hint::black_box, path::Path};
 
 fn mapped<'a>(store: &'a WeightStore, weight: &'a WeightRef, strides: &'a [i64]) -> TensorView<'a> {
@@ -85,6 +85,9 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
         .iter()
         .find_map(|(_, n)| (n.op_type == "QMoE").then_some(n))
         .unwrap();
+    let mut node = node.clone();
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
+    node.op_type = "SelectedQuantizedExperts".into();
     let refs = [2, 3, 5, 6].map(|i| &graph.initializers()[&node.inputs()[i].unwrap()]);
     let strides = refs.map(|weight| {
         let mut stride = 1i64;
@@ -122,7 +125,7 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
         for governed in [false, true] {
             // Ungoverned execution cannot construct the reuse window and is a
             // numerical/allocation control, not an alternative timed governor.
-            let governor = LedgerGovernor::new(LeaseLedger::new_for_device(
+            let governor = MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 (2 * FC_BYTES) as u64,
@@ -144,7 +147,7 @@ fn serial_qmoe_reuses_fc_backing_after_the_first_expert() {
                 .unwrap(),
             )
             .unwrap();
-            let kernel = cpu.get_kernel(node, &[], 1).unwrap();
+            let kernel = cpu.get_kernel(&node, &[], 1).unwrap();
             let mut output = Tensor::zeros(FloatDType::F32, &[R, H]);
             let mut prepared = PreparedKernel::new(&cpu, kernel, &inputs, &[output.view_mut()]);
             prepared.execute(&inputs, &mut [output.view_mut()]).unwrap();

@@ -927,6 +927,373 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         assert_eq!(model.text(&c)?, text);
         let mut replay = model.start(&audio, None, None)?;
         assert_eq!(model.step(&mut replay)?, c.tokens().first().copied());
+        let options = nxrt_engine::transcription::paired::SpeechOptions {
+            language: None,
+            mode: None,
+            timing: true,
+            resample: false,
+            max_window_samples: (model.profile().frontend.max_audio_clip_s
+                * wav.sample_rate as usize)
+                .try_into()?,
+        };
+        let origin = 12345;
+        if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+            let units = times
+                .iter()
+                .map(|unit| {
+                    json!({
+                        "text":unit.text, "start":origin + unit.samples.start as u64,
+                        "end":origin + unit.samples.end as u64,
+                    })
+                })
+                .collect::<Vec<_>>();
+            let record = json!({
+                "locale":language, "text":text, "stop":"end", "units":units,
+                "origin":origin, "end":origin + wav.samples.len() as u64,
+                "rate":wav.sample_rate,
+            });
+            eprintln!("NXRT_SPEECH_TRACE {record}");
+        }
+        assert!(model.stream(origin, 0, options).is_err());
+        assert!(model.stream(origin, 48000, options).is_err());
+        if language == "en" {
+            let mut pcm = wav.samples.iter().flat_map(|s| [*s; 3]).collect::<Vec<_>>();
+            pcm.push(0.);
+            let mut previous = None;
+            for width in [pcm.len(), 811] {
+                let mut stream = model.stream(
+                    origin,
+                    48000,
+                    nxrt_engine::transcription::paired::SpeechOptions {
+                        resample: true,
+                        ..options
+                    },
+                )?;
+                for (i, chunk) in pcm.chunks(width).enumerate() {
+                    stream.push(
+                        origin + (i * width) as u64,
+                        chunk,
+                        || Ok(()),
+                        |_| anyhow::bail!("early resampled output"),
+                    )?;
+                }
+                let mut windows = Vec::new();
+                stream.finish(
+                    || Ok(()),
+                    |w| {
+                        windows.push(w);
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(windows.len(), 1);
+                let window = &windows[0];
+                assert_eq!(window.sample_rate, 48000);
+                assert_eq!(window.coverage, origin..origin + pcm.len() as u64);
+                assert!(window.transcript.contains(expected));
+                assert!(
+                    window
+                        .units
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .all(|u| u.samples.start >= origin && u.samples.end <= window.coverage.end)
+                );
+                if let Some(reference) = previous {
+                    assert_eq!(windows, reference);
+                }
+                previous = Some(windows);
+            }
+        }
+        assert!(
+            model
+                .stream(
+                    origin,
+                    wav.sample_rate,
+                    nxrt_engine::transcription::paired::SpeechOptions {
+                        language: Some("unknown"),
+                        ..options
+                    }
+                )
+                .is_err()
+        );
+        use nxrt_engine::application::transport::{Delivery, Limits};
+        use nxrt_engine::transcription::paired::{PcmPacket, SpeechStatus};
+        let limits = Limits {
+            items: 1.try_into()?,
+            bytes: (wav.samples.len() * 4).try_into()?,
+        };
+        let stream = model.stream(origin, wav.sample_rate, options)?;
+        let mut run = stream.endpoints(limits, limits);
+        run.control.cancel();
+        stream.drive(run.worker);
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Terminal(s) if matches!(s.status,SpeechStatus::Cancelled) && s.published_end.is_none())
+        );
+
+        let stream = model.stream(origin, wav.sample_rate, options)?;
+        let mut run = stream.endpoints(limits, limits);
+        run.sender
+            .try_send(PcmPacket {
+                offset: origin,
+                samples: wav.samples.to_vec().into_boxed_slice(),
+            })
+            .unwrap();
+        run.sender.finish();
+        stream.drive(run.worker);
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Publication(p) if p.transcript==text && Some(p.stop)==c.stop())
+        );
+        assert!(
+            matches!(run.reader.try_next(),Delivery::Terminal(s) if matches!(s.status,SpeechStatus::Completed) && s.published_end==Some(origin+wav.samples.len() as u64))
+        );
+        assert!(matches!(run.reader.try_next(), Delivery::End));
+        for widths in [
+            &[16][..],
+            &[272],
+            &[1600],
+            &[7, 131, 10, 1001, 911, 993],
+            &[wav.samples.len()],
+        ] {
+            let mut stream = model.stream(origin, wav.sample_rate, options)?;
+            let mut offset = 0;
+            for &width in widths.iter().cycle() {
+                let end = wav.samples.len().min(offset + width);
+                stream.push(
+                    origin + offset as u64,
+                    &wav.samples[offset..end],
+                    || Ok(()),
+                    |_| anyhow::bail!("short clip emitted before EOF"),
+                )?;
+                offset = end;
+                if end == wav.samples.len() {
+                    break;
+                }
+            }
+            let mut delivered = false;
+            stream.finish(
+                || Ok(()),
+                |caption| {
+                    delivered = true;
+                    assert_eq!(caption.transcript, text);
+                    assert_eq!(Some(caption.stop), c.stop());
+                    assert_eq!(caption.coverage, origin..origin + wav.samples.len() as u64);
+                    let units = caption.units.unwrap();
+                    assert_eq!(units.len(), times.len());
+                    for (unit, time) in units.iter().zip(&times) {
+                        assert_eq!(unit.text, time.text);
+                        assert_eq!(
+                            unit.samples,
+                            origin + time.samples.start as u64..origin + time.samples.end as u64
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
+            assert!(delivered);
+        }
     }
+    let expected_languages = model.languages().map(str::to_owned).collect::<Vec<_>>();
+    drop(model);
+    let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
+    let descriptors: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    let speech = descriptors
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|d| d["contract"] == nxrt_metadata::transcription::paired::ID)
+        .unwrap();
+    let io = &speech["availability"]["io"];
+    assert_eq!(io["languages"], json!(expected_languages));
+    assert_eq!(io["delivery"], "windowed");
+    if std::env::var_os("NXRT_SPEECH_TRACE").is_some() {
+        eprintln!("NXRT_SPEECH_DESCRIPTOR {speech}");
+    }
+    let mut model = inspected.prepare_speech()?;
+    assert_eq!(io["sample_rate"], model.profile().frontend.sampling_rate);
+    // Long silence exercises first delivery before EOF and the overlap-only
+    // prefix of the final partial window without requiring word alignment.
+    let frontend = &model.profile().frontend;
+    let rate = frontend.sampling_rate;
+    let size = frontend.max_audio_clip_s * rate as usize;
+    let overlap = frontend.overlap_chunk_second * rate as usize;
+    let tail = rate as usize;
+    let silence = vec![0.; size + tail];
+    let options = nxrt_engine::transcription::paired::SpeechOptions {
+        language: None,
+        mode: None,
+        timing: false,
+        resample: false,
+        max_window_samples: size.try_into()?,
+    };
+    let mut stream = model.stream(0, rate, options)?;
+    let mut windows = Vec::new();
+    stream.push(
+        0,
+        &silence,
+        || Ok(()),
+        |w| {
+            windows.push(w);
+            Ok(())
+        },
+    )?;
+    assert_eq!(windows.len(), 1);
+    assert_eq!(windows[0].coverage, 0..size as u64);
+    stream.finish(
+        || Ok(()),
+        |w| {
+            windows.push(w);
+            Ok(())
+        },
+    )?;
+    assert_eq!(windows.len(), 2);
+    assert_eq!(
+        windows[1].context,
+        (size - overlap) as u64..silence.len() as u64
+    );
+    assert_eq!(windows[1].coverage, size as u64..silence.len() as u64);
+    for w in windows {
+        assert!(w.units.is_none());
+        let encoded = model.encode(
+            &silence[w.context.start as usize..w.context.end as usize],
+            rate,
+        )?;
+        let cursor = model.transcribe(&encoded, None, None)?;
+        assert_eq!(Some(w.stop), cursor.stop());
+        assert_eq!(w.transcript, model.text(&cursor)?);
+    }
+    drop(model);
+    use nxrt_engine::application::transport::{Delivery, Limits};
+    use nxrt_engine::transcription::paired::{SpeechRequest, SpeechStatus};
+    let inspected = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?;
+    let mut runner = nxrt_engine::application::StreamRunner::<SpeechRequest>::prepare(
+        move || inspected.prepare_speech(),
+        None,
+    )?;
+    let limits = Limits {
+        items: 1.try_into()?,
+        bytes: (size * 4).try_into()?,
+    };
+    let make_request = || SpeechRequest {
+        origin: 0,
+        sample_rate: rate,
+        language: None,
+        mode: None,
+        timing: false,
+        resample: false,
+        max_window_samples: options.max_window_samples,
+        input: limits,
+        output: limits,
+    };
+    let mut bad = make_request();
+    bad.sample_rate = 0;
+    assert!(runner.start(bad).is_err());
+    let mut run = runner.start(make_request())?;
+    assert!(
+        runner
+            .start(make_request())
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("busy")
+    );
+    run.control.cancel();
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Terminal(outcome) => {
+                assert!(matches!(outcome.status, SpeechStatus::Cancelled));
+                break;
+            }
+            _ => panic!("cancelled before input"),
+        }
+    }
+    // Keep one real publication leased across cancellation and runner reuse.
+    // Capacity one forces the tail to wait even though the FIFO looks empty.
+    use nxrt_engine::transcription::paired::PcmPacket;
+    let mut run = runner.start(make_request())?;
+    run.input
+        .try_send(PcmPacket {
+            offset: 0,
+            samples: silence[..size].to_vec().into_boxed_slice(),
+        })
+        .unwrap();
+    let held = loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Publication(caption) => break caption,
+            _ => panic!("missing first window before EOF"),
+        }
+    };
+    assert_eq!(held.coverage, 0..size as u64);
+    let mut packet = PcmPacket {
+        offset: size as u64,
+        samples: silence[size..].to_vec().into_boxed_slice(),
+    };
+    loop {
+        let epoch = run.control.epoch();
+        match run.input.try_send(packet) {
+            Ok(()) => break,
+            Err(nxrt_engine::application::transport::Rejected::WouldBlock(p)) => {
+                packet = p;
+                run.control.wait(epoch);
+            }
+            Err(e) => panic!("unexpected tail rejection {e:?}"),
+        }
+    }
+    run.input.finish();
+    let deadline = std::time::Instant::now() + std::time::Duration::from_secs(120);
+    while run.control.metrics().output.blocked_attempts == 0 {
+        assert!(run.control.outcome().is_none(), "tail bypassed the lease");
+        assert!(
+            std::time::Instant::now() < deadline,
+            "tail did not reach the queue"
+        );
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    run.control.cancel();
+    loop {
+        let epoch = run.control.epoch();
+        match run.output.try_next() {
+            Delivery::Pending => run.control.wait(epoch),
+            Delivery::Terminal(outcome) => {
+                assert!(matches!(outcome.status, SpeechStatus::Cancelled));
+                assert_eq!(outcome.published_end, Some(size as u64));
+                break;
+            }
+            _ => panic!("unexpected publication after cancelling blocked tail"),
+        }
+    }
+    let stats = run.control.metrics();
+    eprintln!("paired speech held-lease trace {stats:?}");
+    assert_eq!(stats.input.accepted, 2);
+    assert_eq!(stats.input.peak_items, 1);
+    assert_eq!(stats.input.peak_bytes, size * 4);
+    assert_eq!(stats.output.accepted, 1);
+    assert_eq!(stats.output.peak_items, 1);
+    assert!(stats.first_publication.is_some());
+    assert!(stats.cancellation_to_outcome.is_some());
+    drop(run);
+    let mut run = runner.start(make_request())?;
+    run.input.finish();
+    loop {
+        let epoch = run.control.epoch();
+        if let Some(outcome) = run.control.outcome() {
+            assert!(matches!(outcome.status, SpeechStatus::Completed));
+            break;
+        }
+        run.control.wait(epoch);
+    }
+    assert_eq!(held.coverage.end, size as u64);
+    drop(held);
+    let run = runner.start(make_request())?;
+    runner.close();
+    runner.close();
+    assert!(matches!(
+        run.control.outcome().unwrap().status,
+        SpeechStatus::Cancelled
+    ));
+    assert!(runner.start(make_request()).is_err());
     Ok(())
 }

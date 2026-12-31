@@ -9,6 +9,7 @@ use std::collections::BTreeMap;
 pub struct PendingAppendChunk<C = ()> {
     pending: PendingInvocation<StateSlots<C>>,
     rows: NonZeroUsize,
+    valid_rows: usize,
     // Original logical lengths can differ even when the width is shared.
     cuts: BTreeMap<Arc<str>, Cut>,
 }
@@ -132,14 +133,41 @@ impl BoundInvocation {
         Ok(PendingAppendChunk {
             pending,
             rows,
+            valid_rows: rows.get(),
             cuts,
         })
     }
 }
 
 impl<C> PendingAppendChunk<C> {
+    /// Physical width of the staged append, including any trailing padding.
     pub fn rows(&self) -> NonZeroUsize {
         self.rows
+    }
+
+    /// Maximum publishable prefix across all synchronized slots and lanes.
+    pub fn valid_rows(&self) -> usize {
+        self.valid_rows
+    }
+
+    /// Restrict publication to a caller-proven leading segment. This may
+    /// only narrow the current bound. All staged tensors remain physical
+    /// decision inputs. Group lanes with different valid lengths separately.
+    pub fn limit_valid_rows(mut self, valid: usize) -> Result<Self> {
+        self.pending.ticket.ensure_active()?;
+        self.check_prefix(valid)?;
+        self.valid_rows = valid;
+        Ok(self)
+    }
+
+    fn check_prefix(&self, count: usize) -> Result<()> {
+        if count > self.valid_rows {
+            return Err(rejected(format!(
+                "requested {count} rows from a {}-row chunk, choose at most {} valid rows or drop this chunk",
+                self.rows, self.valid_rows
+            )));
+        }
+        Ok(())
     }
 
     pub fn cancellation(&self) -> crate::state::WriteCancellation {
@@ -161,14 +189,9 @@ impl<C> PendingAppendChunk<C> {
     /// For application data, pass the carry at the chosen cut to
     /// [PendingInvocation::publish_with] after all corrections.
     pub fn select_prefix(self, accepted: usize) -> Result<PendingInvocation<StateSlots<C>>> {
+        self.pending.ticket.ensure_active()?;
+        self.check_prefix(accepted)?;
         let PendingInvocation { ticket, point } = self.pending;
-        ticket.ensure_active()?;
-        if accepted > self.rows.get() {
-            return Err(rejected(format!(
-                "requested {accepted} rows, choose at most {} or drop this chunk",
-                self.rows
-            )));
-        }
         let Candidate { mut state, outputs } = point;
         drop(outputs);
         if accepted < self.rows.get() {

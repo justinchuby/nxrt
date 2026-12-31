@@ -1,5 +1,10 @@
 # EP-owned graph preparation
 
+See [the runtime design](RUNTIME_ARCHITECTURE.md#how-much-compiler-does-a-provider-need)
+for the boundary between graph rewrites, kernel choices and prepared regions.
+A provider can bind an existing implementation directly. A new tile size,
+ISA or weight pack alone does not require a new graph operator.
+
 ## Authored graphs
 
 First-party importers and graph builders use `nxrt_ir::TARGET_ONNX_OPSET`
@@ -411,6 +416,21 @@ Export suppresses optional upgrades even in mixed partitions.
 
 ## Native compiled graph replay
 
+**Replay is conditional.** A stable source region can still need new bindings or preparation. A provider may decline capture and execute prepared steps.
+
+```mermaid
+flowchart TD
+  A["Prepared steps and current bindings"] --> B{"Replay supported and safe?"}
+  B -->|no| E["Submit prepared steps"]
+  B -->|yes| C{"Capture guards still hold?"}
+  C -->|yes| D["Replay with validated bindings"]
+  C -->|no| F["Rebind or rebuild before use"]
+  F -->|ordinary route valid| E
+  F -->|new capture validated| D
+  D --> G["Wait for completion before releasing uses"]
+  E --> G
+```
+
 A compiled partition belongs to the session graph that uses it. Two sessions
 can bind different binaries with identical graph names through one provider.
 
@@ -550,6 +570,24 @@ committed partition plans. The host copies the data before releasing the
 library. An absent callback makes the experiment unsupported. Production
 plugins need no new entry point.
 
+On Linux, use a trusted first-party AMDGPU library built with
+`fusion-ablation`. List the strict Device catalog without initializing HIP.
+
+```sh
+cargo build --locked -p nxrt-ep-amdgpu --features fusion-ablation
+cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+target/debug/nxrt-bench ablate --ep amdgpu --plugin --library target/debug/libnxrt_ep_amdgpu.so --list
+```
+
+For a static model, replace `--list` with `--device 0 --model model.onnx
+--fusion amdgpu-fuse-swish-mul --exact --verify-only`. The default mode
+uses HIPRTC when available. Select `--amdgpu-profile masked` for region
+recording or `--amdgpu-profile aggregate` for cooperating projections,
+recurrent and shared-mask calls. Both arms must run on the same strict
+Device profile. A source graph without a supported unfused Device path
+cannot substantiate a speedup. The private partition inside the plugin
+is separate from the session graph exported by `--verify-reload`.
+
 Use `--fusion owner/name` to disambiguate names. The default disables family
 alternatives. Add `--exact` to disable just the selected sites. An explicit
 unmatched request fails validation. The all sweep uses exact selections.
@@ -562,6 +600,15 @@ target/release/nxrt-bench ablate --ep cpu --list
 target/release/nxrt-bench ablate --model net.onnx --fusion Activation --verify-only
 tq run target/release/nxrt-bench ablate --model net.onnx --fusion all --runs 15
 ```
+
+Add `--verify-reload` to qualify the active graph after the comparison.
+The command appends a `reloaded` JSON record only after a new session
+reproduces the graph calls, execution plan and exact output bytes.
+Optional graph rewrites are disabled on reload. Physical compiler choices
+stay available. The check serializes the final graph with inline weights
+in memory, so use bounded fixtures. It requires host-readable output
+tensors and does not measure replay latency. A plugin whose internal
+lowering is opaque can only demonstrate replay of its visible graph.
 
 Use `ablate-cuda`, `ablate-amdgpu`, `ablate-drift` or `ablate-ane` for the
 corresponding direct adapter. Supply a trusted `--library` for Drift or MLX,
@@ -585,6 +632,29 @@ shape, type and values before timing. Unsupported, unverified and unmatched
 cases carry no speedup claim. Timings alternate execution order after warmup.
 Speedup is disabled median divided by default median. The activation estimate
 covers the session memory plan only. Vendor compiler internals remain opaque.
+
+The `rules` array describes the requested control. `observed_rules`
+lists disabled sites with a committed default change and a
+corresponding skip in the control. A grouped result measures the whole
+group. It cannot attribute a speedup to each member. Empty partitions
+and blank operations contribute no compiler evidence. A control with
+any disabled site still reporting a committed change is unverified.
+
+Timed results include `default_startup` and `disabled_startup`. Each
+records three wall-clock observations in milliseconds.
+
+| Field | Scope |
+| --- | --- |
+| `provider_ms` | Construct the selected EP after discovery. |
+| `session_ms` | Build the session on an already cloned graph and weights, including eager compilation. |
+| `first_run_ms` | Run the parity inputs once, including deferred provider work. |
+
+The default startup is measured once per invocation and reused across
+controls. Model loading, catalog discovery, input generation and report
+import are outside these intervals. Caches can carry across sessions.
+For kernel compilation alone, collect the provider's own trace separately.
+`default_ms` and `disabled_ms` remain medians after the indicated warmup
+count. Verification-only, mismatched and unverified arms omit timings.
 
 For the packed CPU probe, run from the checkout root under the default
 shared queue. For CUDA add `gpu-tests` and select `packed_fusion_cuda_release_ab`.

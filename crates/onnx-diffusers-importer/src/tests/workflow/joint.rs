@@ -40,7 +40,13 @@ fn face_weights(t: &mut TensorWriter<'_>) {
         t(&format!("{n}.1.3.weight"), &[8, 16]);
     }
 }
-fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
+pub(super) fn weights(
+    t: &mut TensorWriter<'_>,
+    easy: bool,
+    temporal: bool,
+    out: usize,
+    text: usize,
+) {
     let prefix = if easy { "" } else { "patch_embed." };
     if temporal {
         linear(t, "patch_embed.proj", 16, 32);
@@ -51,7 +57,7 @@ fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
         );
         t(&format!("{prefix}proj.bias"), &[32]);
     }
-    linear(t, &format!("{prefix}text_proj"), 10, 32);
+    linear(t, &format!("{prefix}text_proj"), text, 32);
     linear(t, "time_embedding.linear_1", 32, 12);
     linear(t, "time_embedding.linear_2", 12, 12);
     if temporal {
@@ -93,7 +99,7 @@ fn weights(t: &mut TensorWriter<'_>, easy: bool, temporal: bool) {
     norm(t, "norm_final", 32);
     norm(t, "norm_out.norm", 32);
     linear(t, "norm_out.linear", 12, 64);
-    linear(t, "proj_out", 32, if temporal { 8 } else { 4 });
+    linear(t, "proj_out", 32, out * if temporal { 8 } else { 4 });
 }
 
 #[test]
@@ -186,14 +192,15 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 v
             },
             |t| {
-                weights(t, easy, temporal);
+                weights(t, easy, temporal, 1, 10);
                 if face {
                     face_weights(t);
                 }
             },
         );
-        let build = || {
+        let at_size = |latent_size| {
             JointClip {
+                latent_size,
                 model,
                 batch: 1,
                 frames: 2,
@@ -207,7 +214,29 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                 Arc::new(Admission),
             )
         };
-        let graph = build()?;
+        let build = || at_size(None);
+        assert!(at_size(Some([0, 4])).is_err());
+        assert!(at_size(Some([3, 4])).is_err());
+        if temporal {
+            assert!(at_size(Some([6, 6])).is_err());
+        }
+        // Use a different training aspect ratio for the same reference
+        // output. A centered rotary crop instead of a prefix changes it.
+        let graph = if easy || face {
+            build()?
+        } else {
+            let mut larger = cfg.clone();
+            // The original 2B config predates the learned-position flag.
+            larger
+                .as_object_mut()
+                .unwrap()
+                .remove("use_learned_positional_embeddings");
+            larger["sample_height"] = json!(8);
+            write(&dir, "config.json", larger);
+            let resized = at_size(Some([4, 6]))?;
+            write(&dir, "config.json", cfg.clone());
+            resized
+        };
         crate::tests::quality::assert_clean(&graph.graph);
         let count = |op: &str| {
             graph

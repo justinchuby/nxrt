@@ -26,3 +26,38 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 Keep generic matching, use and capture analysis, boundary proofs and graph
 mutation here. Put reusable ONNX fusion patterns and their rewrite decisions in
 `nxrt-optimizer`. Keep rule catalogs and observers outside the IR.
+
+## Typed lowering
+
+Keep typed views in `operator` independent of the provider catalog. Define
+concrete schemas in the owning crate. Body ports are positional and body IDs
+are local. Keep layout facts portable and check block size arithmetic.
+
+Use the owned form of `define_operator!` for ordered ONNX list attributes.
+Keep table lengths, value ranges and device constraints in the owning
+schema or kernel. Preserve Copy for existing fixed scalar descriptors.
+
+Use `operator::Ports` for positional input and output groups. Preserve
+holes in a counted prefix, read required groups atomically and finish
+the list explicitly. Keep the meaning of counts and tensor roles local
+to each schema.
+
+Keep layout predicates on declared tensor metadata. Check the ports of
+the supplied candidate, including outputs and present optional inputs.
+Neither an alternative layout nor a physical allocation is implicit.
+
+Use `Graph::try_replace_node_groups` for fallible batch installation.
+Preserve arena reuse order, repeated input slots, nested bodies and
+artifact ownership on rollback. Keep the journal local to the edit.
+Do not clone unrelated graphs or initializer data for recovery.
+
+For explicit row-major strides, prove each stored suffix product without
+allocating a concrete shape. A leading symbol does not affect a stride.
+Keep element count, bounds and empty-tensor policy separate.
+
+For checked grouped replacement, disconnect all members before collecting orphan
+values. Preserve the final member's arena slot for the replacement and
+restore the previous allocation order if validation fails.
+
+Keep GGML normalization and reduction input roles in wire order on the
+operator kind. Use the same contract for lowering and provider registration.

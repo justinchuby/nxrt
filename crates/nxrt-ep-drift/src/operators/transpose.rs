@@ -19,6 +19,10 @@ pub(super) struct FlatTranspose {
 }
 
 impl FlatTranspose {
+    pub(super) fn output_shape(&self) -> &[usize] {
+        &self.output
+    }
+
     pub(super) fn parse(node: &Node, opset: u64, shapes: &[Vec<usize>]) -> Option<Self> {
         if !node.is_default_domain()
             || node.op_type != "Transpose"

@@ -35,6 +35,7 @@ mod tiling;
 
 mod pillow;
 mod transform;
+pub use transform::CanvasPolicy;
 
 mod program;
 pub use program::ImagePreprocessor;

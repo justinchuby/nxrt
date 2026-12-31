@@ -2,7 +2,7 @@
 use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuCacheRetention, CpuExecutionProvider};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 use nxrt_session::{HostTensorAllocator, InferenceSession, OwnedHostArray};
 use std::sync::{
     Mutex,
@@ -19,14 +19,14 @@ fn managed_engine_with_memory() -> anyhow::Result<(Engine, HostTensorAllocator, 
         host_ram_limit: ResourceLimit::Bytes(1024 * 1024),
         ..ResourceLimits::default()
     };
-    let governor = Arc::new(EngineResourceGovernor::new(
+    let governor = Arc::new(EngineResources::new(
         limits,
         false,
         ModelKvConfig::known(1, 1),
         0,
     )?);
     let memory = CpuBufferMemory::governed(
-        &governor.process_memory_manager(),
+        &governor.allocation_registry(),
         Arc::new(governor.memory().clone()),
     )?;
     let resources = governor
@@ -99,7 +99,7 @@ fn numeric_admission_bytes(
         .context("fixture scoring row")?;
     let scope = engine.processor_allocation_scope()?;
     let before = scope.memory_governor().used(Tier::Host);
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let process_before = manager.process_used(Tier::Host);
     let probe = crate::decode_loop::ProbabilitySnapshot::capture(options, &row, &scope, None)?
         .context("fixture must request numeric probabilities")?;
@@ -270,19 +270,18 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
 -> anyhow::Result<()> {
     let (engine, context, pool) = managed_engine_with_memory()?;
     let memory = engine.governor.memory().clone();
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let funding = context
         .host_payload_funding()
         .expect("real managed fixture must report its allocation domain");
     assert!(funding.matches(memory.authority_id(Tier::Host), &manager));
-    let unrelated = nxrt_memory_governor::LedgerGovernor::new(
-        nxrt_memory_governor::LeaseLedger::new_for_device(
+    let unrelated =
+        nxrt_memory_governor::MemoryLedger::new(nxrt_memory_governor::LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
-        ),
-    );
+        ));
     assert!(
         !funding.matches(unrelated.authority_id(Tier::Host), &manager),
         "matching manager alone must not establish this Engine's funding authority"
@@ -313,8 +312,8 @@ fn native_token_history_matching_managed_domain_funds_exactly_one_owner_and_alia
 fn native_token_history_foreign_allocator_uses_own_shared_process_capacity() -> anyhow::Result<()> {
     let (mut engine, _context) = managed_engine()?;
     let memory = engine.governor.memory().clone();
-    let manager = engine.governor.process_memory_manager();
-    let foreign = nxrt_memory_governor::ProcessMemoryManager::new()?;
+    let manager = engine.governor.allocation_registry();
+    let foreign = nxrt_memory_governor::AllocationRegistry::new()?;
     assert!(!manager.is_same_instance(&foreign));
     let resources = nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(
         CpuBufferMemory::governed(&foreign, Arc::new(memory.clone()))?,
@@ -477,7 +476,7 @@ fn actual_native_sampler_preflight_denial_after_forward_rolls_back_and_retry_kee
 fn actual_native_result_and_callback_text_keep_their_process_owned_payloads_after_engine_drop()
 -> anyhow::Result<()> {
     let (mut engine, context) = managed_engine()?;
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let session = engine.create_session()?;
     let mut callbacks = Vec::new();
     let mut configured = request(crate::LogprobSource::Model);
@@ -596,7 +595,7 @@ fn actual_native_late_commit_denial_releases_prepared_result_and_callback_owners
 fn actual_native_probability_result_without_callback_retains_prepared_text_capability_after_engine_drop()
 -> anyhow::Result<()> {
     let (mut engine, context) = managed_engine()?;
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let session = engine.create_session()?;
     let result = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;
     let reporting = result
@@ -641,7 +640,7 @@ fn actual_native_probability_result_without_callback_retains_prepared_text_capab
 fn actual_native_numeric_probability_owner_survives_without_text_and_refunds_last_clone()
 -> anyhow::Result<()> {
     let (mut engine, context, pool) = managed_engine_with_memory()?;
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let scope = engine.processor_allocation_scope()?;
     let session = engine.create_session()?;
     let result = engine.generate_in_session(session, request(crate::LogprobSource::Model))?;

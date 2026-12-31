@@ -25,7 +25,7 @@ if arguments.count == 6 && arguments[1] == "--replay" {
   let key = config.count == 4 ? String(config[3]) : "external"
   precondition(fixture.recipe == key + "-zero-v1")
   let limit = Int(config[1])!
-  let admission = try HostAdmission(limit: UInt32(config[2])!)
+  let admission = try ConcurrencyLimiter(limit: UInt32(config[2])!)
   let file = URL(fileURLWithPath: arguments[3])
   let zeros = [Float](repeating: 0, count: Int(fixture.shape.reduce(1, *)))
   let inputs = [fixture.input: Tensor(zeros, shape: fixture.shape)]
@@ -146,7 +146,7 @@ let file = URL(fileURLWithPath: arguments[2])
 func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 let start = now()
 precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK versions differ")
-let host = try HostAdmission(limit: 1)
+let host = try ConcurrencyLimiter(limit: 1)
 let initialized = now()
 let model = try await Session.load(file, diagnostics: true, admission: host)
 let loaded = now()
@@ -457,4 +457,286 @@ try await GenerationModel.withModel(conversation) { decoder in
   }
 }
 print("NXRT packaged generation passed")
+#endif
+
+#if CHECK_WORKFLOW
+import NXRTWorkflow
+
+func checkInspectedTensors(_ catalog: URL) async throws {
+  let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: catalog.appendingPathComponent("workflows/normalize/inference_metadata.json"),
+                  to: root.appendingPathComponent("inference_metadata.json"))
+  try fm.copyItem(at: catalog.appendingPathComponent("mobilenet_input.onnx.textproto"),
+                  to: root.appendingPathComponent("model.onnx.textproto"))
+  let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(count: 224 * 224 * 3))
+  let direct = try await Workflow.load(root)
+  let reference = try await direct.run(["rgb": rgb], outputs: ["input"])
+  await direct.close()
+  guard let expected = reference["input"] else { fatalError("Missing normalized tensor") }
+  let strict = try await Model.inspect(root, placement: .require(.webGPU))
+  precondition(strict.descriptors.first?.availability.field == "execution.device")
+  await strict.close()
+  let inspected = try await Model.inspect(root, placement: .prefer(.webGPU))
+  let execution = inspected.descriptors[0].execution
+  precondition(execution.device == "cpu:0" && execution.fallback != nil)
+  precondition(execution.workflowIOBytes == 224 * 224 * 3 * 5)
+  precondition(inspected.speech == nil && inspected.descriptors.map(\.contract) == ["nxrt.tensor"])
+  let prepared = try await inspected.prepareTensors()
+  for _ in 0..<2 {
+    let outputs = try await prepared.run(["rgb": rgb], outputs: ["input"])
+    precondition(outputs["input"]?.shape == [1, 3, 224, 224])
+    precondition(outputs["input"]?.bytes == expected.bytes)
+  }
+  await inspected.close()
+}
+try await checkInspectedTensors(URL(fileURLWithPath: arguments[3]).deletingLastPathComponent())
+print("NXRT inspected tensors passed")
+
+func checkClassifier(_ native: URL) async throws {
+  let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: native.appendingPathComponent("tests/classifier.json"),
+                  to: root.appendingPathComponent("inference_metadata.json"))
+  try fm.copyItem(at: native.appendingPathComponent("relu.onnx.textproto"),
+                  to: root.appendingPathComponent("model.onnx.textproto"))
+  let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
+  let inspected = try await Model.inspect(root)
+  let stream = try await Model.inspect(root).prepareTensorStream()
+  let expected: [Float] = [0, 2, 0, 3]
+  for count in [1, 3] {
+    let packets = AsyncStream<Tensor> { sink in
+      for _ in 0..<3 { sink.yield(input) }
+      sink.finish()
+    }
+    let (traces, sink) = AsyncStream<StreamMetrics>.makeStream()
+    let received = try await stream.withOutputs(
+      packets, input: "pixels", output: "scores", inputBytes: 16, outputBytes: 16,
+      queueItems: 1, onMetrics: { sink.yield($0) }
+    ) { events in
+      var seen = 0
+      for try await result in events {
+        let values = try result.floats()
+        precondition(values == expected)
+        seen += 1
+        if count == 1 { break }
+      }
+      return seen
+    }
+    sink.finish()
+    var snapshots = 0
+    for await trace in traces {
+      snapshots += 1
+      for queue in [trace.input, trace.output] {
+        precondition(queue.peakItems == 1 && queue.peakBytes == 16 && queue.accepted >= count)
+      }
+      precondition(trace.firstPublicationNs != nil)
+      precondition((trace.cancellationToOutcomeNs != nil) == (count == 1))
+      if count == 3 { precondition(trace.input.accepted == 3 && trace.output.accepted == 3) }
+    }
+    precondition(received == count && snapshots == 1)
+  }
+  await stream.close()
+  let upload = try await Model.inspect(root).prepareUpload()
+  for offset in [1, 2] {
+    let source = AsyncStream<TensorChunk> { sink in
+      sink.yield(TensorChunk(offset: 0, values: Tensor([-1, 2], shape: [2])))
+      sink.yield(TensorChunk(offset: offset, values: Tensor([0, 3], shape: [2])))
+      sink.finish()
+    }
+    do {
+      let result = try await upload.upload(source, input: "pixels", outputs: ["scores"],
+                                           stagingBytes: 16, inputBytes: 8, outputBytes: 16, queueItems: 1)
+      let values = try result["scores"]?.floats()
+      precondition(offset == 2 && values == expected)
+    } catch let error as NXRTError where offset == 1 {
+      precondition(error.message.contains("resume at 2"))
+    }
+  }
+  await upload.close()
+  let classifier = try await inspected.prepareClassifier()
+  let ranking = try await classifier.classify(input)
+  await inspected.close()
+  precondition(ranking.indices == [3, 1, 0, 2])
+  let reopened = try await Model.inspect(root)
+  let dynamic = try await reopened.prepareTensors(contract: "pkg.nxrt.classification")
+  let result = try await dynamic.run(["input": input], outputs: ["probabilities"])
+  let probabilities = try result["probabilities"]?.floats()
+  precondition(probabilities == ranking.probabilities)
+  await reopened.close()
+
+  let manifest = root.appendingPathComponent("inference_metadata.json")
+  try Data(contentsOf: native.appendingPathComponent("tests/publications.json")).write(to: manifest)
+  let owner = try await Model.inspect(root)
+  precondition(owner.descriptors.first?.contract == "nxrt.publications")
+  let journal = try await owner.preparePublications()
+  do {
+    _ = try await journal.run(["pixels": input], maxItems: 5, maxBytes: 47)
+    preconditionFailure("Oversized journal committed")
+  } catch {
+    precondition(String(describing: error).contains("before commit"))
+  }
+  let rows = try await journal.run(["pixels": input], maxItems: 5, maxBytes: 48)
+  await journal.close()
+  precondition(rows.map { $0.kind } == [.materialized, .event, .revision, .revision])
+  precondition(rows.map { $0.output } == ["scores", "pulse", "draft", "draft"])
+  precondition(rows.map { $0.operation } == [.replace, .none, .append, .finalize])
+  precondition(rows.allSatisfy { !$0.provisional })
+  precondition(rows[1].sequence == 1 && rows[1].stream == "pulse")
+  precondition(rows[2].lineage == rows[3].base && rows[3].revision == 2)
+  precondition(rows[2].transaction == rows[3].transaction && rows[3].payload == nil)
+  for row in rows.prefix(3) {
+    let data = try row.payload?.floats()
+    precondition(data == [0, 2, 0, 3])
+  }
+  try Data(contentsOf: native.appendingPathComponent("tests/revisions.json")).write(to: manifest)
+  let revisions = try await Model.inspect(root).preparePublications()
+  let trace = try await revisions.run(["pixels": input], maxItems: 2, maxBytes: 16)
+  await revisions.close()
+  precondition(trace.map { $0.kind } == [.revision, .revision, .commit])
+  precondition(trace.map { $0.provisional } == [true, true, false])
+  precondition(trace.allSatisfy { $0.transaction == trace[2].transaction })
+  precondition(trace[1].operation == .finalize && trace[2].payload == nil)
+  let live = try await Model.inspect(root).preparePreview()
+  for proceed in [false, true] {
+    let result = try await live.preview(["pixels": input], maxItems: 2, maxBytes: 16, queueBytes: 16) { row in
+      precondition(row.kind == .revision && row.provisional && row.output == "draft")
+      return proceed
+    }
+    switch result.outcome {
+    case .committed: precondition(proceed)
+    case .aborted(let reason, let cursors, _):
+      precondition(!proceed && reason == .cancellation)
+      precondition(cursors.first?.output == "draft" && cursors.first?.head == 0)
+    }
+  }
+  await live.close()
+  print("NXRT publications passed")
+}
+try await checkClassifier(file.deletingLastPathComponent())
+print("NXRT classification passed")
+
+#if targetEnvironment(simulator)
+private enum SpeechFailure: Error { case mismatch(String) }
+
+private struct Packets: AsyncSequence, AsyncIteratorProtocol, Sendable {
+  let pcm: [Float]
+  let widths: [Int]
+  var offset = 0
+  var packet = 0
+
+  func makeAsyncIterator() -> Self { self }
+
+  mutating func next() async -> [Float]? {
+    guard offset < pcm.count else { return nil }
+    let end = Swift.min(offset + widths[packet % widths.count], pcm.count)
+    defer { offset = end; packet += 1 }
+    return Array(pcm[offset..<end])
+  }
+}
+
+private struct Reference: Decodable {
+  struct Unit: Decodable {
+    let text: String
+    let start, end: UInt64
+  }
+  let text, stop: String
+  let origin, end: UInt64
+  let rate: UInt32
+  let units: [Unit]
+}
+
+private func oneCaption(_ speech: SpeechModel, pcm: [Float], widths: [Int]? = nil,
+                        options: SpeechModel.Options) async throws -> CaptionWindow {
+  try await speech.withCaptions(Packets(pcm: pcm, widths: widths ?? [pcm.count]), options: options) { captions in
+    var it = captions.makeAsyncIterator()
+    guard let result = try await it.next(), try await it.next() == nil else {
+      throw SpeechFailure.mismatch("Expected one complete speech window")
+    }
+    return result
+  }
+}
+
+private func checkSpeech(_ root: URL) async throws {
+  let data = try Data(contentsOf: root.appendingPathComponent("expected.json"))
+  let fixture = try JSONSerialization.jsonObject(with: data) as? [String: Any]
+  let model = try await Model.inspect(root.appendingPathComponent("speech.nxrtpackage"))
+  do {
+    guard let capability = model.speech,
+          let reference = fixture?["descriptor"] as? NSDictionary,
+          let contract = reference["contract"] as? String,
+          let descriptors = try JSONSerialization.jsonObject(with: model.descriptorData) as? [NSDictionary],
+          descriptors.filter({ $0["contract"] as? String == contract }) == [reference] else {
+      throw SpeechFailure.mismatch("Speech descriptor differs from Rust")
+    }
+    let speech = try await model.prepareSpeech()
+    for language in ["en", "zh", "ja"] {
+      guard let record = fixture?[language] else { throw SpeechFailure.mismatch("Missing reference for \(language)") }
+      let expected = try JSONDecoder().decode(Reference.self, from: JSONSerialization.data(withJSONObject: record))
+      let bytes = try Data(contentsOf: root.appendingPathComponent(language + ".pcm"))
+      let pcm = bytes.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+      var options = SpeechModel.Options(sampleRate: expected.rate, maxWindowSamples: capability.windowSamples)
+      options.origin = expected.origin
+      options.timing = true
+      options.queueItems = 1
+      options.inputBytes = bytes.count
+      if language == "en" {
+        var invalidRate = options
+        invalidRate.sampleRate = 1
+        var tooSmall = options
+        tooSmall.inputBytes = 4
+        for bad in [invalidRate, tooSmall] {
+          do {
+            _ = try await oneCaption(speech, pcm: [0, 0], options: bad)
+            throw SpeechFailure.mismatch("Invalid speech request accepted")
+          } catch let error as NXRTError {
+            precondition(!error.message.isEmpty)
+          }
+        }
+        let second = try await Model.inspect(root.appendingPathComponent("speech.nxrtpackage"))
+        let peer = try await second.prepareSpeech()
+        var other = options
+        other.origin = 0
+        async let peerResult = oneCaption(peer, pcm: pcm, options: other)
+        let primary = try await oneCaption(speech, pcm: pcm, options: options)
+        let independent = try await peerResult
+        await second.close()
+        await second.close()
+        precondition(primary.transcript == independent.transcript && independent.coverage.lowerBound == 0)
+        precondition(primary.coverage.lowerBound == options.origin)
+        guard let a = primary.units?.first, let b = independent.units?.first,
+              a.samples.lowerBound == b.samples.lowerBound + options.origin else {
+          throw SpeechFailure.mismatch("Independent caption clocks disagree")
+        }
+      }
+      for widths in [[16], [272], [1600], [7, 131, 10, 1001, 911, 993], [pcm.count]] {
+        let window = try await oneCaption(speech, pcm: pcm, widths: widths, options: options)
+        guard window.transcript.utf8.elementsEqual(expected.text.utf8),
+              window.stop == .end, expected.stop == "end", window.sampleRate == expected.rate,
+              window.context == expected.origin..<expected.end, window.coverage == window.context,
+              let units = window.units, units.count == expected.units.count else {
+          throw SpeechFailure.mismatch("Caption mismatch for \(language) with packets \(widths)")
+        }
+        for (unit, ref) in zip(units, expected.units) {
+          guard unit.text.utf8.elementsEqual(ref.text.utf8), unit.samples == ref.start..<ref.end else {
+            throw SpeechFailure.mismatch("Alignment mismatch for \(language) at \(ref.start) with packets \(widths)")
+          }
+        }
+      }
+    }
+  } catch {
+    await model.close()
+    throw error
+  }
+  await model.close()
+}
+if let path = ProcessInfo.processInfo.environment["NXRT_SPEECH_FIXTURES"] {
+  try await checkSpeech(URL(fileURLWithPath: path))
+  print("NXRT speech passed")
+}
+#endif
 #endif

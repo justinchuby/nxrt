@@ -3,7 +3,7 @@ use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
 use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
+    HolderId, LeaseAccounting, LeaseLedger, MemoryAuthority, MemoryLease, MemoryLedger,
 };
 
 #[derive(Debug)]
@@ -92,7 +92,7 @@ fn invalid_zero_and_whole_splits_never_lose_or_duplicate_a_grant() {
 
 #[test]
 fn split_and_absorb_preserve_real_ledger_headroom() {
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, 100, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, 100, 0));
     let mut group = governor
         .reserve(Tier::Host, 100, MemoryRole::Weights, HolderId::new(77))
         .unwrap();

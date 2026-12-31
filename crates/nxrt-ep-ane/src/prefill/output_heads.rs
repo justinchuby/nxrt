@@ -92,14 +92,10 @@ struct Pattern {
 }
 
 fn next(g: &Graph, v: ValueId) -> Option<(&Node, ValueId)> {
-    let [id] = g.consumers(v)[..] else {
-        return None;
-    };
+    let (id, _) = nxrt_optimizer::selection::private_use(g, v)?;
     let n = g.node(id);
     let [Some(y)] = n.outputs() else { return None };
-    (g.num_uses(v) == 1
-        && !g.outputs().contains(&v)
-        && n.is_default_domain()
+    (n.is_default_domain()
         && n.overload.is_empty()
         && !n.has_runtime_artifact()
         && n.inputs().first() == Some(&Some(v))
@@ -210,6 +206,19 @@ pub(super) fn fold(g: &mut Graph, id: NodeId) {
         let Some(p) = candidate else {
             continue;
         };
+        // Each bank keeps its own result. Rotary side inputs remain
+        // dependencies even if the projection cannot absorb the rotation.
+        let mut members = vec![p.view, p.transpose];
+        let mut inputs = vec![Some(p.raw)];
+        if let Some(rotary) = p.rotary {
+            members.push(rotary);
+            inputs.extend_from_slice(&g.node(rotary).inputs()[1..]);
+        }
+        if !residual::dense_inputs(g, &inputs)
+            || !nxrt_optimizer::selection::can_materialize(g, members, &inputs, &[p.result])
+        {
+            continue;
+        }
         let shape = g.create_value(DataType::Int64, static_shape([4]));
         g.set_initializer(
             shape,

@@ -9,10 +9,10 @@ use nxrt_ir::Graph;
 /// A successful graph lookup carries the validated arguments into preparation.
 /// Both callbacks resolve against their current graph, including after rewrites.
 pub(super) enum GraphOp<'a> {
-    Indexed(&'a attention::indexed::Plan),
-    Prefix(&'a Graph),
+    Indexed(Box<attention::indexed::Plan>),
+    Prefix(Box<std::borrow::Cow<'a, Graph>>),
     Standalone,
-    PrivateMatMul,
+    PrivateMatMul(fused_matmul::DenseProduct),
     OnnxMatrixProduct,
     Reduction(reduction::Reduction),
     DilatedConv,
@@ -29,17 +29,56 @@ pub(super) enum GraphOp<'a> {
 }
 
 impl<'a> GraphOp<'a> {
-    pub(super) fn resolve(
-        graph: &Graph,
+    pub(super) fn resolve<'device>(
+        graph: &'a Graph,
         node: &'a Node,
         opset: u64,
-        supports_whole_graph: impl FnOnce() -> bool,
+        device: impl FnOnce() -> &'device Backend,
     ) -> Option<Self> {
-        if let Some(plan) = attention::indexed::Plan::resolve(graph, node) {
-            return Some(Self::Indexed(plan));
-        }
-        if let Some(body) = drift::graph::prefix::body(graph, node) {
-            return Some(Self::Prefix(body));
+        // A serialized call can originate on another device. Repeat the
+        // same capability checks at claim and construction, before lowering.
+        if node.domain() == drift::DRIFT_DOMAIN {
+            match node.op_type.as_str() {
+                attention::indexed::OP => {
+                    if opset != 1 {
+                        return None;
+                    }
+                    let backend = device();
+                    if !backend.supports_whole_graph() {
+                        return None;
+                    }
+                    let plan = attention::indexed::Plan::decode(
+                        graph,
+                        node,
+                        backend.builder_api.supports_subgroup(),
+                    )?;
+                    return Some(Self::Indexed(Box::new(plan)));
+                }
+                drift::graph::prefix::OP => {
+                    if opset != 1 || !device().supports_whole_graph() {
+                        return None;
+                    }
+                    return Some(Self::Prefix(Box::new(drift::graph::prefix::body(
+                        graph, node,
+                    )?)));
+                }
+                layer_normalization::GROUP_SWISH => {
+                    if opset != 1 {
+                        return None;
+                    }
+                    let spec = layer_normalization::Spec::claim_channel(node, graph, opset)?;
+                    let backend = device();
+                    if backend.name != "metal"
+                        || !backend.builder_api.supports_subgroup()
+                        || (graph.value(node.inputs()[0]?).dtype() == DataType::BFloat16
+                            && !backend.builder_api.supports_tensor_ops())
+                    {
+                        return None;
+                    }
+                    return Some(Self::Normalization(spec));
+                }
+                _ => {}
+            }
         }
         if region::is_region(node) {
             return Some(Self::Region);
@@ -47,11 +86,13 @@ impl<'a> GraphOp<'a> {
         if region::is_cast_view(node) {
             return Some(Self::CastView);
         }
-        if drift::graph::standalone_graph_op(graph, node) && supports_whole_graph() {
+        if drift::graph::standalone_graph_op(graph, node) && device().supports_whole_graph() {
             return Some(Self::Standalone);
         }
-        if opset == 1 && fused_matmul::claims_private(graph, node) {
-            return Some(Self::PrivateMatMul);
+        if opset == 1
+            && let Some(kernel) = fused_matmul::private_kernel(graph, node)
+        {
+            return Some(Self::PrivateMatMul(kernel));
         }
         if fused_matmul::claims_onnx_matrix_product(graph, node) {
             return Some(Self::OnnxMatrixProduct);
@@ -88,7 +129,32 @@ impl<'a> GraphOp<'a> {
     // A one-node upgrade preserves every operand and result ID. Only
     // kernels that use the source graph for port metadata alone may
     // dispatch from the converted node without rewriting its siblings.
-    pub(super) fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
+    pub(super) fn resolve_converted(
+        graph: &Graph,
+        node: &Node,
+        opset: u64,
+        supports_whole_graph: impl FnOnce() -> bool,
+    ) -> Option<Self> {
+        // Standalone preparation isolates the original node by ID. Only
+        // reuse it across revisions when both describe the same writer.
+        if scatter::is_tensor_scatter(node, opset)
+            && let Some(source) = graph.try_node(node.id())
+            && source.op_type == node.op_type
+            && source.inputs() == node.inputs()
+            && source.outputs() == node.outputs()
+            && drift::graph::standalone_graph_op(graph, source)
+            && let Some(data) = source.input_values().next()
+            && let Some(shape) = graph.value(data).tensor_shape()
+            && let Some(mode) = scatter::tensor_scatter_axis_mode(source, shape.len())
+            && scatter::tensor_scatter_axis_mode(node, shape.len()) == Some(mode)
+            && supports_whole_graph()
+        {
+            return Some(Self::Standalone);
+        }
+        Self::resolve_ports(graph, node, opset)
+    }
+
+    fn resolve_ports(graph: &Graph, node: &Node, opset: u64) -> Option<Self> {
         if let Some(op) = bitwise::SignedUnary::claim(graph, node, opset) {
             return Some(Self::SignedUnary(op));
         }
@@ -107,12 +173,12 @@ impl<'a> GraphOp<'a> {
         match self {
             Self::Indexed(plan) => plan.prepare(Arc::clone(backend)),
             Self::Prefix(body) => {
-                provider.prepare_graph(body, request.execution_resources, request.scope)
+                provider.prepare_graph(&body, request.execution_resources, request.scope)
             }
             Self::Standalone => {
                 drift::graph::prepare_graph_op(backend.primitive_api.clone(), graph, node)
             }
-            Self::PrivateMatMul => fused_matmul::prepare(node, Arc::clone(backend)),
+            Self::PrivateMatMul(kernel) => Ok(kernel.prepare(Arc::clone(backend))),
             Self::OnnxMatrixProduct => Ok(fused_matmul::prepare_onnx(Arc::clone(backend))),
             Self::Reduction(spec) => spec.compile(Arc::clone(backend), shapes),
             Self::DilatedConv => {
@@ -432,7 +498,9 @@ pub(super) struct MetadataOp<'a> {
 
 impl<'a> MetadataOp<'a> {
     pub(super) fn resolve(node: &'a Node, opset: u64) -> Option<Self> {
-        let registration = METADATA.iter().find(|op| (op.matches)(node, opset))?;
+        let registration =
+            nxrt_ep_api::registry::select_kernel(METADATA, |op| (op.matches)(node, opset))?
+                .implementation;
         Some(Self {
             node,
             opset,
@@ -616,7 +684,7 @@ mod tests {
             assert_eq!(
                 matches!(
                     GraphOp::resolve(&graph, &op, 1, no_probe),
-                    Some(GraphOp::PrivateMatMul)
+                    Some(GraphOp::PrivateMatMul(_))
                 ),
                 valid
             );

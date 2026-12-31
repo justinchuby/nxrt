@@ -1047,7 +1047,7 @@ impl BlockQuantizedMultiMatMulKernel {
             });
         }
         // On aarch64, standalone Float32 Q8_0 routes through `project_q8_0_f32_neon`
-        // (15-bit SDOT8/SDOT4 reductions whose rounding depends on bank width and
+        // (split-byte SDOT8/SDOT4 reductions whose rounding depends on bank width and
         // chunk partition) whenever it does not take the dense weight cache
         // (`workspace.is_none()`, non-constant weights, or `K * N >= 16_384`).
         // Mirror that exact selection rule so fused multi-matmul preserves
@@ -3768,7 +3768,7 @@ mod tests {
     fn multi_q8k_constant_q4k_banks_use_governed_rows8_repack_with_identical_bits() {
         use crate::kernels::packed_projection::q8_k_rows8;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let k = 512usize;
         let ns = [24usize, 13, 40];
         let q4k = BlockFormat::Onnx(Format::Q4K);
@@ -3860,7 +3860,7 @@ mod tests {
             }
 
             // Exact governed budget: build once per eligible bank, then reuse.
-            let exact = LedgerGovernor::new(LeaseLedger::new(0, rows8_total as u64, 0));
+            let exact = MemoryLedger::new(LeaseLedger::new(0, rows8_total as u64, 0));
             {
                 let memory =
                     crate::DerivedWeightMemory::governed(&exact, HolderId::new(21)).unwrap();
@@ -3884,7 +3884,7 @@ mod tests {
 
             // One byte short: the final eligible bank declines before
             // building; it falls back to original-layout tiles, same bits.
-            let short = LedgerGovernor::new(LeaseLedger::new(0, rows8_total as u64 - 1, 0));
+            let short = MemoryLedger::new(LeaseLedger::new(0, rows8_total as u64 - 1, 0));
             let memory = crate::DerivedWeightMemory::governed(&short, HolderId::new(22)).unwrap();
             let mut kernel = BlockQuantizedMultiMatMulFactory::new(memory)
                 .build(&node)
@@ -4367,7 +4367,7 @@ mod tests {
     fn swiglu_integer_banks_match_standalone_chain_with_float32_precedence() {
         use crate::kernels::packed_projection::q8_k_rows8;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
         let k = 512usize;
         let n_ff = 256usize;
@@ -4398,7 +4398,7 @@ mod tests {
         // Constant weights: the q8_k Q4_K gate bank uses its persistent rows8
         // repack (float32 up and Q6_K down stay on their own paths).
         let repack_bytes = q8_k_rows8::bytes(fmt_g, k, n_ff).unwrap() as u64;
-        let books = LedgerGovernor::new(LeaseLedger::new(0, repack_bytes, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, repack_bytes, 0));
         let memory = crate::DerivedWeightMemory::governed(&books, HolderId::new(43)).unwrap();
         let factory = BlockQuantizedSwiGluFactory { memory };
         let mut state = None;

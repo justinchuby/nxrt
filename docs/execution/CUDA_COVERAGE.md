@@ -457,6 +457,10 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
+- `pkg.nxrt._private.cpu::MatMulNBitsBias` encodes the CPU projection
+  store followed by a broadcast Add. CUDA selects its own post-round
+  epilogue on an eligible source graph and does not consume CPU plans.
+
 - `ai.onnx.ml::CategoryMapper` maps between integers and managed strings.
   Keep this operation on a provider supporting string tensors.
 - Deliberately CPU-only (managed host strings): `ai.onnx::RegexFullMatch`,
@@ -464,10 +468,23 @@ record what each wave landed and are not a statement about today.
 - `ai.onnx::MatMulInteger` returns the raw Int32 accumulators. The CUDA
   `QLinearMatMul` kernel requantizes its output to Int8 or Uint8, so it
   cannot serve this contract.
-- Open standard/contrib implementation gaps: `com.microsoft::CDist` and
-  `com.microsoft::FusedAttention`.
-- Deliberate `com.microsoft` non-gaps: `com.microsoft::Inverse`,
-  `com.microsoft::MoE`, and `com.microsoft::PackedMultiHeadAttention`.
+- Private CPU targets selected after ingress lowering include
+  `pkg.nxrt._private::BlockwiseEmbedding`,
+  `pkg.nxrt._private::ChannelGelu`,
+  `pkg.nxrt._private::ChannelTanhGelu`,
+  `pkg.nxrt._private::FusedAttention`,
+  `pkg.nxrt._private::FusedGemm`,
+  `pkg.nxrt._private::FusedMatMulBias`,
+  `pkg.nxrt._private::GroupQueryAttention`,
+  `pkg.nxrt._private::GuardedSwish`,
+  `pkg.nxrt._private::MatMulNBits`,
+  `pkg.nxrt._private::PairwiseDistance`,
+  `pkg.nxrt._private::PairwiseSquaredDistance`,
+  `pkg.nxrt._private::ResidualLayerNormalization`,
+  `pkg.nxrt._private::ResidualRmsNormalization`,
+  `pkg.nxrt._private::SelectedExperts`,
+  `pkg.nxrt._private::SelectedQuantizedExperts`.
+  Equivalent CUDA source semantics require independent CUDA selection.
 - The CPU rewrite `pkg.nxrt._private::AttentionWithLogNormalizer` produces
   both attention output and row log Z without storing the full score matrix.
   CUDA must preserve the original computation unless it can produce both
@@ -557,13 +574,6 @@ The decode/transformer-oriented priority set from issue #67 is already covered:
 also already registered and GPU-tested; they require no kernel change in this
 batch.
 
-For `com.microsoft`, `FusedAttention` and `CDist` are the open CPU-only
-implementation gaps. `Inverse` (conditionally lowered to
-`pkg.torch.aten::linalg_inv` under default optimization), `MoE`, and
-`PackedMultiHeadAttention` are deliberate non-gaps explained above and below.
-`BiasGelu`, `FastGelu`, and `QuickGelu` are covered by `fused_gelu.rs`. CUDA
-additionally exposes `com.microsoft::Attention`.
-
 The three standard-domain text operators listed above consume managed string
 tensors, which stay on the host. There are no CUDA kernels for these operators.
 `Compress` with `tensor(string)` data also runs on the host, using its rank-one
@@ -571,76 +581,6 @@ BOOL condition; CUDA's `Compress` kernel accepts only fixed-width data.
 Standalone nxrt can still place eligible numeric subgraphs on CUDA when CPU
 fallback is allowed; strict CUDA placement rejects graphs that require managed
 strings.
-
-`com.microsoft::MoE` (the float/unquantized form, with dense f32/f16/bf16 FC
-weight tensors) is present in the CPU EP but is **not a real CUDA gap**: no
-Mobius-exported model fixture emits it — every MoE model we target uses
-`com.microsoft::QMoE` (INT4/INT8 packed weights, covered by `qmoe.rs`) or
-`pkg.nxrt._private::BlockQuantizedMoE`. The only `MoE` producers in the repo are synthetic
-benchmark harnesses (`scripts/ort_ab/gen_moe.py`) and CPU-EP-only e2e test
-fixtures. Registering a CUDA `MoE` kernel would be dead code for current targets;
-this non-gap is explicitly recorded here to prevent future re-investigation.
-
-`com.microsoft::PackedMultiHeadAttention` is present in the CPU EP
-(`packed_multi_head_attention.rs`) but is **not a real CUDA gap** — for the same
-"no real producer" reason as `MoE`, though the failure surface is different and
-worth stating precisely:
-
-* **No target model emits it.** Upstream ONNX Runtime produces
-  `PackedMultiHeadAttention` only from its **opt-in packing-mode conversion
-  tool** (`python/tools/transformers/convert_to_packing_mode.py`, class
-  `PackingMultiHeadAttention`), which removes padding from variable-length
-  batched encoder sequences for throughput. This is a separate transformation a
-  user runs deliberately — **not** part of default graph optimization — so it
-  cannot arrive through an ordinary PyTorch/TF export. It never appears on the
-  decoder-only autoregressive LLM path this project targets, which uses
-  `Attention` / `MultiHeadAttention` / `GroupQueryAttention` with a KV cache. The
-  real Qwen3.5-0.8B hybrid decode graph (1289 nodes) places on CUDA with **zero
-  declines** (`tests/qwen35_0_8b_placement_lock.rs`, which panics rather than
-  passing if the GPU or model is absent), so it contains no such node.
-  Encoder-decoder models in scope are unaffected for the same reason: Whisper's
-  encoder consumes fixed-length 1500-frame mel features, so there is no padding
-  to pack out, and its exports carry `MultiHeadAttention`. Across every
-  `*.textproto` fixture in the repo the attention ops are `Attention`,
-  `GroupQueryAttention` and `MultiHeadAttention` — never the packed variant.
-  This project's own packed variable-length attention is the runtime-invented
-  `pkg.nxrt._private::PackedVarlenAttention` (already CUDA-covered,
-  `packed_varlen_attention.rs`) — the exact analogue of `MoE`→`QMoE` /
-  `BlockQuantizedMoE`. The only producer of `com.microsoft::PackedMultiHeadAttention`
-  in the repo is one synthetic CPU-EP e2e fixture
-  (`crates/nxrt-ep-cpu-plugin/tests/fixtures/packed_mha_assignment_f32/`).
-
-* **Why the CPU EP still implements it, and why CUDA need not.** ORT has **no CPU
-  kernel** for this op (verified upstream and recorded in
-  `packed_multi_head_attention.rs` and the `plugin_ort_e2e.rs` assignment table),
-  so a CPU-EP decline of a node that *did* appear would be a hard *session-load*
-  failure rather than a slow fallback — hence the CPU EP carries it defensively.
-  ORT **does** ship a native CUDA kernel
-  (`contrib_ops/cuda/bert/packed_multihead_attention.cc`), so when a session that
-  contains this op also has ORT's native CUDA EP available, a CUDA-plugin decline
-  is harmless (ORT runs its own CUDA kernel). Because no target model contains the
-  node at all, the harder `[plugin-CUDA-EP, ORT-CPU-EP-only]` failure mode is
-  unreachable for current workloads.
-
-* **This is a riskier non-gap than `MoE`, so state the trigger plainly.** For
-  `MoE`, ORT *does* have a CPU kernel, so calling it a non-gap wrongly would cost
-  only a slow fallback. Here there is no CPU kernel anywhere, so a wrong call
-  costs a hard session-load failure. Exactly one condition flips this decision:
-  **a model that was pre-converted with ORT's packing-mode tool, loaded on a
-  session that does not have ORT's native CUDA EP in its fallback chain.** If
-  that combination ever ships, implement the adapter below. Note that the
-  "declining is harmless" argument rests on that fallback chain, which has not
-  been verified end to end in production configurations — the load-bearing
-  evidence for this decision is the absence of any producer, not the fallback.
-
-* **If it ever became real, it is a small adapter, not new kernels.** The CUDA
-  `PackedVarlenAttention` kernel already runs cumulative-seqlen packed SDPA over
-  the shared attention core, so a `PackedMultiHeadAttention` kernel would be an
-  input-reshaping adapter onto that core (separate Q/K/V `[total_tokens, hidden]`
-  + `cumulative_sequence_length`, non-causal), mirroring the CPU adapter. It is
-  left unimplemented because it would be dead code for current targets; this
-  non-gap is recorded here (and pinned by a unit test in `kernels/mod.rs`) to
-  prevent future re-investigation.
 
 `ai.onnx::DFT` and `ai.onnx::STFT` are implemented for CUDA in `kernels/dft.rs`
 and `kernels/stft.rs`. DFT packs arbitrary ONNX signal axes into contiguous

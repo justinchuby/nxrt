@@ -12,7 +12,7 @@
 //! * `CpuExecutionProvider::unfused()` — the reference (`MatMul` + `Add` + `Relu`
 //!   standalone kernels);
 //! * the default CPU pipeline, which fuses
-//!   the three ops into a single `com.microsoft::FusedGemm` node backed by the
+//!   the three ops into a single `pkg.nxrt._private::FusedGemm` node backed by the
 //!   CPU kernel.
 //!
 //! We assert the two outputs are numerically identical (both paths use the same
@@ -110,7 +110,7 @@ fn fused_gemm_parity_and_fusion_fires() {
         .build()
         .expect("build fused session");
 
-    // Proof the fusion fired: exactly one FusedGemm (contrib domain), and no
+    // Proof the fusion fired: exactly one FusedGemm (internal domain), and no
     // standalone MatMul/Add/Relu survived for this region.
     let fg = fused.graph();
     assert_eq!(
@@ -132,8 +132,8 @@ fn fused_gemm_parity_and_fusion_fires() {
         .unwrap();
     assert_eq!(
         fused_node.domain(),
-        "com.microsoft",
-        "FusedGemm must be emitted in the contrib domain"
+        nxrt_ir::RUNTIME_DOMAIN,
+        "FusedGemm must be emitted in the internal domain"
     );
 
     let fused_out = fused.run(&[("X", &x)]).expect("run fused");

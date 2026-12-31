@@ -39,11 +39,13 @@ fn matmul_add_graph() -> Graph {
 fn fuses_matmul_add() {
     let mut g = matmul_add_graph();
     assert_eq!(g.num_nodes(), 2);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 1);
     let fused = g.nodes().values().next().unwrap();
     assert_eq!(fused.op_type, "FusedMatMulBias");
-    assert_eq!(fused.domain(), CONTRIB_DOMAIN);
+    assert_eq!(fused.domain(), "test.private");
     // Inputs are [a, w, bias].
     assert_eq!(fused.inputs().len(), 3);
     assert!(g.validate().is_ok());
@@ -80,11 +82,13 @@ fn fuses_matmul_add_relu_before_matmul_add() {
     g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(s)], vec![out]));
     g.add_output(out);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 1);
     let fused = g.nodes().values().next().unwrap();
     assert_eq!(fused.op_type, "FusedGemm");
-    assert_eq!(fused.domain(), CONTRIB_DOMAIN);
+    assert_eq!(fused.domain(), "test.private");
     assert!(g.validate().is_ok());
 }
 
@@ -103,7 +107,9 @@ fn does_not_fuse_when_intermediate_has_second_consumer() {
     g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(m)], vec![side]));
     g.add_output(side);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     // MatMul's output escapes to the side Relu, so no fusion.
     assert!(
         g.nodes().values().any(|n| n.op_type == "MatMul"),
@@ -134,7 +140,7 @@ fn ir_boundary_preserves_intermediates_captured_by_nested_graphs() {
     graph.insert_node(owner);
     graph.add_output(outer_out);
 
-    OpFusion::new()
+    OpFusion::new("test.private")
         .run(&mut graph, &PassContext::new())
         .unwrap();
 
@@ -150,8 +156,14 @@ fn ir_boundary_preserves_intermediates_captured_by_nested_graphs() {
 
 #[test]
 fn ir_preparation_errors_are_not_reported_as_no_match() {
-    assert!(FusionPattern::new("empty", &[], "Invalid").is_err());
-    let pattern = FusionPattern::new("bias", &["MatMul", "Add"], "FusedMatMulBias").unwrap();
+    assert!(FusionPattern::new("test.private", "empty", &[], "Invalid").is_err());
+    let pattern = FusionPattern::new(
+        "test.private",
+        "bias",
+        &["MatMul", "Add"],
+        "FusedMatMulBias",
+    )
+    .unwrap();
     let mut graph = matmul_add_graph();
     graph.set_inputs(graph.inputs().iter().copied().skip(1).collect());
     let error = pattern.find_match(&graph, &PassContext::new()).unwrap_err();
@@ -173,7 +185,13 @@ fn no_match_returns_none() {
     let out = val(&mut g, "out");
     g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(a)], vec![out]));
     g.add_output(out);
-    let p = FusionPattern::new("MatMul+Bias", &["MatMul", "Add"], "FusedMatMulBias").unwrap();
+    let p = FusionPattern::new(
+        "test.private",
+        "MatMul+Bias",
+        &["MatMul", "Add"],
+        "FusedMatMulBias",
+    )
+    .unwrap();
     assert!(p.find_match(&g, &PassContext::new()).unwrap().is_none());
 }
 
@@ -287,12 +305,14 @@ fn fuses_layernorm_chain() {
     let scale = vid("scale");
     let bias = vid("bias");
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
 
     assert_eq!(g.num_nodes(), 1, "9-op chain collapses to one node");
     let fused = g.nodes().values().next().unwrap();
     assert_eq!(fused.op_type, "LayerNormalization");
-    assert_eq!(fused.domain(), CONTRIB_DOMAIN);
+    assert!(fused.is_default_domain());
     // Schema-conformant inputs: exactly [X, Scale, B] — NOT the intermediate
     // pow-exponent / epsilon tensors.
     assert_eq!(fused.inputs(), vec![Some(x), Some(scale), Some(bias)]);
@@ -327,7 +347,9 @@ fn layernorm_count_bookkeeping() {
         .values()
         .filter(|n| n.op_type == "ReduceMean")
         .count();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     let ln_after = g
         .nodes()
         .values()
@@ -467,12 +489,14 @@ fn fuses_layernorm_split_chain() {
     let scale = vid("scale");
     let bias = vid("bias");
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
 
     assert_eq!(g.num_nodes(), 1, "10-op split chain collapses to one node");
     let fused = g.nodes().values().next().unwrap();
     assert_eq!(fused.op_type, "LayerNormalization");
-    assert_eq!(fused.domain(), CONTRIB_DOMAIN);
+    assert!(fused.is_default_domain());
     // Schema-conformant inputs: exactly [X, Scale, B].
     assert_eq!(fused.inputs(), vec![Some(x), Some(scale), Some(bias)]);
     assert_eq!(
@@ -502,7 +526,9 @@ fn declines_layernorm_when_numerator_sub_reversed() {
     assert_eq!(g.num_nodes(), 10);
     assert!(g.validate().is_ok());
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
 
     assert!(
         g.nodes()
@@ -570,7 +596,9 @@ fn fuses_two_independent_matmul_adds() {
         ));
         g.add_output(out);
     }
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 2);
     assert!(g.nodes().values().all(|n| n.op_type == "FusedMatMulBias"));
     assert!(g.validate().is_ok());
@@ -579,7 +607,13 @@ fn fuses_two_independent_matmul_adds() {
 #[test]
 fn find_match_reports_correct_shape() {
     let g = matmul_add_graph();
-    let p = FusionPattern::new("MatMul+Bias", &["MatMul", "Add"], "FusedMatMulBias").unwrap();
+    let p = FusionPattern::new(
+        "test.private",
+        "MatMul+Bias",
+        &["MatMul", "Add"],
+        "FusedMatMulBias",
+    )
+    .unwrap();
     let m = p
         .find_match(&g, &PassContext::new())
         .unwrap()
@@ -622,7 +656,9 @@ fn fuses_layernorm_when_axes_is_input() {
     assert!(g.validate().is_ok());
 
     assert_eq!(g.num_nodes(), 9);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     let layernorms: Vec<_> = g
         .nodes()
         .values()
@@ -659,7 +695,9 @@ fn declines_layernorm_when_reduce_axes_disagree() {
     assert!(g.validate().is_ok());
 
     assert_eq!(g.num_nodes(), 9);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(
         g.nodes()
             .values()
@@ -693,7 +731,9 @@ fn declines_layernorm_when_reduce_keepdims_zero() {
         .insert("keepdims".into(), Attribute::Int(0));
 
     assert_eq!(g.num_nodes(), 9);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(
         g.nodes()
             .values()
@@ -739,7 +779,9 @@ fn fuses_layernorm_when_axes_is_unfolded_constant_node() {
     convert_reduce_to_axes_constant(&mut g, "var", "var_axes_const", &[-1]);
     assert!(g.validate().is_ok());
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     let layernorms: Vec<_> = g
         .nodes()
         .values()
@@ -872,7 +914,9 @@ fn declines_layernorm_when_epsilon_not_constant() {
     assert!(g.validate().is_ok());
 
     assert_eq!(g.num_nodes(), 9);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(
         g.num_nodes(),
         9,
@@ -917,7 +961,9 @@ fn declines_matmul_add_when_bias_expands() {
     g.add_output(out);
 
     assert_eq!(g.num_nodes(), 2);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 2, "expanding bias must NOT fuse");
     assert!(g.nodes().values().any(|n| n.op_type == "MatMul"));
     assert!(g.nodes().values().any(|n| n.op_type == "Add"));
@@ -953,7 +999,9 @@ fn fuses_matmul_add_with_trailing_broadcast_bias() {
     ));
     g.add_output(out);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 1, "trailing-broadcast bias must fuse");
     assert_eq!(
         g.nodes().values().next().unwrap().op_type,
@@ -991,7 +1039,9 @@ fn declines_matmul_add_when_shape_unknown() {
     ));
     g.add_output(out);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(g.num_nodes(), 2, "unknown matmul shape must NOT fuse");
     assert!(g.nodes().values().all(|n| n.op_type != "FusedMatMulBias"));
     assert!(g.validate().is_ok());
@@ -1031,7 +1081,9 @@ fn declines_fused_gemm_when_bias_expands() {
     g.add_output(out);
 
     assert_eq!(g.num_nodes(), 3);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(
         g.num_nodes(),
         3,
@@ -1141,7 +1193,9 @@ fn fuses_sdpa_unmasked_pretransposed_k() {
     let q = value_id(&g, "Q");
     let k = value_id(&g, "K");
     let v = value_id(&g, "V");
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
 
     // Exactly one FusedAttention; no surviving Softmax/MatMul/Div.
     assert_eq!(
@@ -1156,7 +1210,7 @@ fn fuses_sdpa_unmasked_pretransposed_k() {
     assert!(g.nodes().values().all(|n| n.op_type != "Div"));
 
     let fa = fused_attention_node(&g).unwrap();
-    assert_eq!(fa.domain(), CONTRIB_DOMAIN);
+    assert_eq!(fa.domain(), "test.private");
     assert_eq!(fa.inputs(), vec![Some(q), Some(k), Some(v)]);
     // scale = 1/c = 1/2 = 0.5; K used as-is → k_transposed = 1.
     assert_eq!(fa.attr("scale").and_then(Attribute::as_float), Some(0.5));
@@ -1173,7 +1227,9 @@ fn fuses_sdpa_masked() {
         value_id(&g, "V"),
         value_id(&g, "mask"),
     );
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
 
     assert_eq!(
         g.nodes()
@@ -1239,7 +1295,9 @@ fn fuses_sdpa_absorbing_clean_transpose_sets_k_transposed_0() {
     ));
     g.add_output(out);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(
         g.nodes().values().all(|n| n.op_type != "Transpose"),
         "clean Kᵀ Transpose absorbed"
@@ -1261,7 +1319,9 @@ fn declines_sdpa_when_softmax_axis_not_last() {
     // axis 1 on a rank-4 score tensor is not the last axis → decline.
     let mut g = sdpa_graph(false, 1);
     let before = g.num_nodes();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "FusedAttention"));
     assert!(g.nodes().values().any(|n| n.op_type == "Softmax"));
     assert_eq!(g.num_nodes(), before, "no fusion when axis is not last");
@@ -1309,7 +1369,9 @@ fn declines_sdpa_when_scale_is_not_scalar_constant() {
     g.add_output(out);
 
     let before = g.num_nodes();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "FusedAttention"));
     assert_eq!(g.num_nodes(), before, "non-constant scale must NOT fuse");
 }
@@ -1356,7 +1418,9 @@ fn declines_sdpa_when_softmax_is_right_operand_of_output_matmul() {
     g.add_output(out);
 
     let before = g.num_nodes();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "FusedAttention"));
     assert!(g.nodes().values().any(|n| n.op_type == "Softmax"));
     assert_eq!(g.num_nodes(), before);
@@ -1437,11 +1501,13 @@ fn gelu_graph(inner_div_sqrt2: bool, half_mul: bool) -> Graph {
 fn fuses_gelu_div_sqrt2() {
     let mut g = gelu_graph(true, true);
     assert_eq!(g.num_nodes(), 5);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     let gelu: Vec<_> = g.nodes().values().filter(|n| n.op_type == "Gelu").collect();
     assert_eq!(gelu.len(), 1, "the Erf decomposition must fuse to one Gelu");
     let fused = gelu[0];
-    assert_eq!(fused.domain(), CONTRIB_DOMAIN);
+    assert!(fused.is_default_domain());
     assert_eq!(fused.inputs().len(), 1, "Gelu takes the single input x");
     assert!(fused.attributes.is_empty(), "exact Gelu has no attributes");
     // Single input is the graph input `x`.
@@ -1461,7 +1527,9 @@ fn fuses_gelu_div_sqrt2() {
 fn fuses_gelu_mul_reciprocal_and_div_two() {
     // Equivalent encodings: inner Mul(x, 1/√2), half Div(x, 2.0).
     let mut g = gelu_graph(false, false);
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert_eq!(
         g.nodes().values().filter(|n| n.op_type == "Gelu").count(),
         1,
@@ -1513,7 +1581,9 @@ fn declines_gelu_wrong_inner_constant() {
     g.add_output(out);
 
     let before = g.num_nodes();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "Gelu"));
     assert!(g.nodes().values().any(|n| n.op_type == "Erf"));
     assert_eq!(g.num_nodes(), before);
@@ -1537,7 +1607,9 @@ fn declines_gelu_wrong_half_constant() {
         ),
     );
     let before = g.num_nodes();
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "Gelu"));
     assert_eq!(g.num_nodes(), before);
 }
@@ -1588,7 +1660,9 @@ fn declines_gelu_when_half_uses_different_x() {
     ));
     g.add_output(out);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(g.nodes().values().all(|n| n.op_type != "Gelu"));
     assert!(g.nodes().values().any(|n| n.op_type == "Erf"));
 }
@@ -1608,7 +1682,9 @@ fn declines_gelu_when_interior_escapes() {
     g.insert_node(Node::new(NodeId(0), "Erf", vec![Some(e)], vec![side]));
     g.add_output(side);
 
-    OpFusion::new().run(&mut g, &PassContext::new()).unwrap();
+    OpFusion::new("test.private")
+        .run(&mut g, &PassContext::new())
+        .unwrap();
     assert!(
         g.nodes().values().all(|n| n.op_type != "Gelu"),
         "must not fuse when an interior value escapes"
@@ -1654,7 +1730,8 @@ fn cached_overlapping_regions_cannot_rebind_reused_node_ids() {
     graph.add_output(out);
     assert!(low < high);
     graph.validate().unwrap();
-    let pattern = FusionPattern::new("LinkPair", &["Link", "Link"], "Joined").unwrap();
+    let pattern =
+        FusionPattern::new("test.private", "LinkPair", &["Link", "Link"], "Joined").unwrap();
     let mut actual = graph.clone();
     let mut replacements = Vec::new();
     OpFusion::with_patterns(vec![pattern.clone()])
@@ -2082,15 +2159,20 @@ fn randomized_fusion_graph(rng: &mut FusionTestRng) -> Graph {
 }
 
 fn differential_patterns() -> Vec<FusionPattern> {
-    let mut patterns = default_fusion_patterns();
+    let mut patterns = default_fusion_patterns("test.private");
     // Unlike production replacements, this test-only standard-domain op can
     // immediately match the next ChainLink. Its NodeId has already been
     // passed by the ascending cursor, so correctness requires a lower-id
     // revisit after every fusion until the chain reaches its fixpoint.
     patterns.push(
-        FusionPattern::new("ResumableChain", &["ChainStart", "ChainLink"], "ChainStart")
-            .unwrap()
-            .with_replacement_domain(""),
+        FusionPattern::new(
+            "test.private",
+            "ResumableChain",
+            &["ChainStart", "ChainLink"],
+            "ChainStart",
+        )
+        .unwrap()
+        .with_replacement_domain(""),
     );
     patterns
 }
@@ -2266,6 +2348,7 @@ fn affected_revisit_case(seed: u64) -> AffectedRevisitCase {
 fn affected_candidate_starts_revisits_newly_eligible_lower_ids() {
     const TRIALS: usize = 5_000;
     let pattern = FusionPattern::new(
+        "test.private",
         "AffectedBehindCursor",
         &["AdversaryStart", "AdversaryMiddle", "AdversaryTail"],
         "AdversaryMiddle",
@@ -2410,7 +2493,10 @@ fn resumable_scan_matches_restart_reference_on_randomized_graphs() {
     const REGISTERED_PATTERNS: usize = 5;
     let mut rng = FusionTestRng(0x6a09_e667_f3bc_c909);
     let patterns = differential_patterns();
-    assert_eq!(default_fusion_patterns().len(), REGISTERED_PATTERNS);
+    assert_eq!(
+        default_fusion_patterns("test.private").len(),
+        REGISTERED_PATTERNS
+    );
 
     let mut saw_non_topological_ids = false;
     for trial in 0..TRIALS {
@@ -2524,7 +2610,7 @@ fn layernorm_requires_square_and_scalar_rank_preserving_coefficients() {
                 WeightRef::Inline(TensorData::from_raw(DataType::Float32, dims, data).into()),
             );
         }
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -2559,7 +2645,7 @@ fn scalar_coefficients_keep_singleton_broadcasts_without_expanding_rank() {
         std::sync::Arc::make_mut(tensor).dims = vec![1];
         graph.value_mut(value).set_shape(vec![1.into()]);
     }
-    OpFusion::new()
+    OpFusion::new("test.private")
         .run(&mut graph, &PassContext::new())
         .unwrap();
     assert_eq!(graph.num_nodes(), 1);
@@ -2615,7 +2701,7 @@ fn layernorm_only_reduces_a_complete_suffix_with_matching_affine_tensors() {
         (vec![1], false),
     ] {
         let mut graph = shaped_layernorm_graph(&[2, 3, 4], &axes);
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -2646,7 +2732,7 @@ fn layernorm_only_reduces_a_complete_suffix_with_matching_affine_tensors() {
             .unwrap()
             .0;
         graph.value_mut(value).set_shape(vec![]);
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -2684,7 +2770,7 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
             graph
                 .value_mut(value)
                 .set_shape(static_shape(shape.iter().copied()));
-            OpFusion::new()
+            OpFusion::new("test.private")
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(
@@ -2712,7 +2798,7 @@ fn layernorm_affine_fusion_requires_proven_unidirectional_broadcasts() {
     for value in outputs {
         graph.value_mut(value).set_shape(static_shape([2, 3, 4]));
     }
-    OpFusion::new()
+    OpFusion::new("test.private")
         .run(&mut graph, &PassContext::new())
         .unwrap();
     assert_eq!(
@@ -2749,7 +2835,7 @@ fn layernorm_affine_fusion_accepts_equal_symbols_without_guessing_unrelated_ones
             Dim::Static(1),
             Dim::Static(1),
         ]);
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -2847,7 +2933,7 @@ fn mapped_layernorm_literals_require_resolved_immutable_well_formed_bytes() {
         } else {
             PassContext::new().with_initializer_resolver(std::sync::Arc::new(Resolver(data)))
         };
-        OpFusion::new().run(&mut graph, &ctx).unwrap();
+        OpFusion::new("test.private").run(&mut graph, &ctx).unwrap();
         assert_eq!(
             graph.num_nodes(),
             if case == 1 { 1 } else { 9 },
@@ -2880,7 +2966,7 @@ fn layernorm_fusion_requires_a_provably_nonempty_normalized_suffix() {
                 value.set_shape(vec![width]);
             }
         }
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -2911,7 +2997,7 @@ fn projection_fusion_preserves_unrepresentable_dtype_boundaries_and_validation()
             .unwrap()
             .0;
         graph.value_mut(intermediate).set_dtype(dtype);
-        OpFusion::new()
+        OpFusion::new("test.private")
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(graph.num_nodes(), 2, "{dtype:?}");
@@ -2922,7 +3008,7 @@ fn projection_fusion_preserves_unrepresentable_dtype_boundaries_and_validation()
     for mut value in graph.values_mut() {
         value.set_dtype(DataType::Int64);
     }
-    OpFusion::new()
+    OpFusion::new("test.private")
         .run(&mut graph, &PassContext::new())
         .unwrap();
     assert_eq!(

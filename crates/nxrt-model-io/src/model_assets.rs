@@ -694,12 +694,29 @@ impl crate::PipelineAssets {
         limits: &nxrt_loader::OnnxLoadLimits,
         managed_only: bool,
     ) -> Result<Option<(Vec<Self>, crate::PackageSource)>> {
-        use nxrt_loader::PackageMembers;
-        use std::io::Read;
+        InspectedPackage::read(root, limits, managed_only)?
+            .map(|inspection| inspection.load(entrypoints))
+            .transpose()
+    }
+}
+
+/// Validated workflow metadata and its original loader limits. Inspection
+/// touches no tokenizer, input tensor, graph or external weight payload.
+/// Keep installed files immutable while in use. Archives retain the open
+/// source even if a new package is installed at the same path.
+pub struct InspectedPackage {
+    source: crate::PackageSource,
+    limits: nxrt_loader::OnnxLoadLimits,
+    metadata: InferenceMetadata,
+    metadata_path: PathBuf,
+    document: String,
+}
+
+impl crate::PackageSource {
+    fn metadata_name(&self) -> Result<&'static str> {
         let invalid = ModelIoError::InvalidArgument;
-        let package = crate::PackageSource::open(root, limits)?;
-        let root = package.root.clone();
-        let archive = &package.archive;
+        let archive = &self.archive;
+        let root = &self.root;
         let mut declared = Vec::new();
         for name in nxrt_metadata::METADATA_FILE_NAMES {
             if match archive {
@@ -721,51 +738,122 @@ impl crate::PipelineAssets {
                 "ambiguous package metadata {name} and {other}, keep exactly one document"
             )));
         }
-        let artifact = |location: &str, field: &str| {
-            if !nxrt_metadata::schema::is_package_artifact_path(location) {
+        Ok(name)
+    }
+
+    fn artifact(&self, location: &str, field: &str) -> Result<PathBuf> {
+        let invalid = ModelIoError::InvalidArgument;
+        let archive = &self.archive;
+        let root = &self.root;
+        if !nxrt_metadata::schema::is_package_artifact_path(location) {
+            return Err(invalid(format!(
+                "{field} {location:?} must use package-relative path segments"
+            )));
+        }
+        if let Some(source) = archive {
+            if !source
+                .contains(location)
+                .map_err(|e| invalid(e.to_string()))?
+            {
                 return Err(invalid(format!(
-                    "{field} {location:?} must use package-relative path segments"
+                    "missing {field} member {location:?}, include it in the package"
                 )));
             }
-            if let Some(source) = archive {
-                if !source
-                    .contains(location)
-                    .map_err(|e| invalid(e.to_string()))?
-                {
-                    return Err(invalid(format!(
-                        "missing {field} member {location:?}, include it in the package"
-                    )));
-                }
-                return Ok(root.join(location));
-            }
-            nxrt_metadata::resolve_package_artifact(&root, location, field)
-                .map_err(|e| invalid(e.to_string()))
+            return Ok(root.join(location));
+        }
+        nxrt_metadata::resolve_package_artifact(root, location, field)
+            .map_err(|e| invalid(e.to_string()))
+    }
+
+    fn read_text(&self, name: &str, field: &str, max: usize) -> Result<String> {
+        use nxrt_loader::PackageMembers;
+        use std::io::Read;
+        let invalid = ModelIoError::InvalidArgument;
+        let archive = &self.archive;
+        let path = self.artifact(name, field)?;
+        let text = if let Some(source) = archive {
+            let bytes = source
+                .read(Path::new(name), max as u64)
+                .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
+            String::from_utf8(bytes).map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
+        } else {
+            let mut text = String::new();
+            std::fs::File::open(&path)?
+                .take(max.saturating_add(1) as u64)
+                .read_to_string(&mut text)?;
+            text
         };
-        let metadata_path = artifact(name, "inference metadata")?;
-        let max = limits.text_bytes.get();
-        let read_text = |name: &str, field: &str| -> Result<String> {
-            let path = artifact(name, field)?;
-            let text = if let Some(source) = archive {
-                let bytes = source
-                    .read(Path::new(name), max as u64)
-                    .map_err(|e| invalid(format!("{name} under text_bytes limit {max}: {e}")))?;
-                String::from_utf8(bytes)
-                    .map_err(|e| invalid(format!("{name} requires UTF-8: {e}")))?
-            } else {
-                let mut text = String::new();
-                std::fs::File::open(&path)?
-                    .take(max.saturating_add(1) as u64)
-                    .read_to_string(&mut text)?;
-                text
-            };
-            if text.len() > max {
-                return Err(invalid(format!(
-                    "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
+        if text.len() > max {
+            return Err(invalid(format!(
+                "{name} exceeds the text_bytes limit {max}, reduce the document or raise the load limit"
+            )));
+        }
+        Ok(text)
+    }
+}
+
+impl InspectedPackage {
+    pub fn open(root: &Path, limits: &nxrt_loader::OnnxLoadLimits) -> Result<Self> {
+        Self::read(root, limits, false)?.ok_or_else(|| {
+            ModelIoError::InvalidArgument(format!(
+                "expected a workflow at '{}', select a package with pipeline.workflow",
+                root.display()
+            ))
+        })
+    }
+
+    pub fn metadata(&self) -> &InferenceMetadata {
+        &self.metadata
+    }
+
+    /// Read a declared UTF-8 sidecar from the same source with the inspection limit.
+    pub fn text_artifact(&self, location: &str, field: &str) -> Result<String> {
+        self.recheck()?;
+        self.source
+            .read_text(location, field, self.limits.text_bytes.get())
+    }
+
+    /// Directory-only executors must not reopen a pinned archive by filename.
+    /// The caller keeps the installed files immutable until the model closes.
+    pub fn checked_directory(&self) -> Result<&Path> {
+        if self.source.archive.is_some() {
+            return Err(ModelIoError::InvalidArgument(
+                "this executor requires directory storage, install a workflow directory".into(),
+            ));
+        }
+        self.recheck()?;
+        Ok(&self.source.root)
+    }
+
+    fn recheck(&self) -> Result<()> {
+        if self.source.archive.is_none() {
+            let name = self.source.metadata_name()?;
+            if self.source.artifact(name, "inference metadata")? != self.metadata_path
+                || self.source.read_text(
+                    name,
+                    "inference metadata",
+                    self.limits.text_bytes.get(),
+                )? != self.document
+            {
+                return Err(ModelIoError::InvalidArgument(format!(
+                    "inference metadata at '{}' changed after inspection, inspect the installed package again",
+                    self.metadata_path.display()
                 )));
             }
-            Ok(text)
-        };
-        let text = read_text(name, "inference metadata")?;
+        }
+        Ok(())
+    }
+
+    fn read(
+        root: &Path,
+        limits: &nxrt_loader::OnnxLoadLimits,
+        managed_only: bool,
+    ) -> Result<Option<Self>> {
+        let invalid = ModelIoError::InvalidArgument;
+        let source = crate::PackageSource::open(root, limits)?;
+        let name = source.metadata_name()?;
+        let metadata_path = source.artifact(name, "inference metadata")?;
+        let text = source.read_text(name, "inference metadata", limits.text_bytes.get())?;
         let metadata = nxrt_metadata::parse_metadata(
             &text,
             Path::new(name).extension().and_then(|s| s.to_str()),
@@ -781,6 +869,60 @@ impl crate::PipelineAssets {
         }
         nxrt_metadata::validate_metadata(&metadata)
             .map_err(|errors| invalid(format!("{name}: {}", errors.join(", "))))?;
+        Ok(Some(Self {
+            source,
+            limits: *limits,
+            metadata,
+            metadata_path,
+            document: text,
+        }))
+    }
+
+    /// Consume the inspection to prepare exactly one program. Directories
+    /// have no pinned archive, so recheck the document before reading assets.
+    pub fn select(
+        self,
+        entrypoint: Option<&str>,
+    ) -> Result<(crate::PipelineAssets, crate::PackageSource)> {
+        let (mut programs, source) = self.select_group(&[entrypoint])?;
+        Ok((programs.pop().expect("one selected workflow"), source))
+    }
+
+    /// Recheck the same declaration once and admit related programs from one source.
+    pub fn select_group(
+        self,
+        entrypoints: &[Option<&str>],
+    ) -> Result<(Vec<crate::PipelineAssets>, crate::PackageSource)> {
+        if entrypoints.is_empty() {
+            return Err(ModelIoError::InvalidArgument(
+                "select at least one package workflow".into(),
+            ));
+        }
+        self.recheck()?;
+        self.load(entrypoints)
+    }
+
+    fn load(
+        self,
+        entrypoints: &[Option<&str>],
+    ) -> Result<(Vec<crate::PipelineAssets>, crate::PackageSource)> {
+        use nxrt_loader::PackageMembers;
+        use std::io::Read;
+        let invalid = ModelIoError::InvalidArgument;
+        let Self {
+            source: package,
+            limits,
+            metadata,
+            metadata_path,
+            ..
+        } = self;
+        let limits = &limits;
+        let root = package.root.clone();
+        let archive = &package.archive;
+        let max = limits.text_bytes.get();
+        let artifact = |location: &str, field: &str| package.artifact(location, field);
+        let read_text = |name: &str, field: &str| package.read_text(name, field, max);
+        let name = metadata_path.display();
         let pipeline = metadata
             .pipeline
             .as_ref()
@@ -913,13 +1055,13 @@ impl crate::PipelineAssets {
                 model_paths,
                 tokenizer_assets,
             };
-            let mut assets = Self::hosted(directory, *limits, tokenizer);
+            let mut assets = crate::PipelineAssets::hosted(directory, *limits, tokenizer);
             assets.tokenizers = tokenizers;
             assets.input_artifacts = input_artifacts;
             assets.prompt_template = prompt_template;
             programs.push(assets);
         }
-        Ok(Some((programs, package)))
+        Ok((programs, package))
     }
 }
 

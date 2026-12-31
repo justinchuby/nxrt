@@ -908,7 +908,7 @@ mod tests {
     -> anyhow::Result<()> {
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
         };
         use std::sync::Arc;
         const BUDGET: u64 = 65536;
@@ -922,11 +922,11 @@ mod tests {
             }))?,
         )?;
         let tokenizer = Tokenizer::from_file(path)?;
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: BUDGET,
             ..ProcessMemoryLimits::UNLIMITED
         })?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             BUDGET,
@@ -1355,17 +1355,16 @@ mod tests {
                 "model":{"type":"BPE","vocab":{"a":0,"b":1},"merges":[]}
             }))?,
         )?;
-        let oracle =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let oracle = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             oracle
-                .decode(&[0], true)
+                .decode(&[0], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "X"
         );
         assert_eq!(
             oracle
-                .decode(&[0, 1], true)
+                .decode(&[0, 1], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "ab"
         );
@@ -1434,13 +1433,12 @@ mod tests {
                 "model":{"type":"BPE","vocab":{"a</w>c":0,"b":1},"merges":[]}
             }))?,
         )?;
-        let oracle =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let oracle = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         let first = oracle
-            .decode(&[0], true)
+            .decode(&[0], &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         let next = oracle
-            .decode(&[0, 1], true)
+            .decode(&[0, 1], &tokenizers::DecodeOptions::default())
             .map_err(anyhow::Error::from_boxed)?;
         assert_eq!(first, "ac");
         assert_eq!(next, "a cb");

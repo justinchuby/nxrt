@@ -5,7 +5,7 @@ use std::sync::Arc;
 
 use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
-use nxrt_ir::{DataType, Node};
+use nxrt_ir::{Attribute, DataType, Node};
 
 use crate::error::{driver_err, not_implemented};
 use crate::runtime::{CudaRuntime, cuptr};
@@ -295,6 +295,9 @@ pub struct LpNormalizationFactory {
 
 impl KernelFactory for LpNormalizationFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
+        let native = node.domain() == crate::CUDA_DOMAIN;
+        let ort = node.runtime_artifact::<crate::optimizer::OrtL2>();
         let p = node
             .attr("p")
             .and_then(|attribute| attribute.as_int())
@@ -310,26 +313,17 @@ impl KernelFactory for LpNormalizationFactory {
                 .and_then(|attribute| attribute.as_int())
                 .unwrap_or(-1),
             p: p as i32,
-            // Private marker set by `CudaL2NormalizeFusion` when this node
-            // replaces an exported `ReduceSumSquare -> Sqrt -> Div` L2-normalize
-            // chain: route to the byte-faithful kernel so decode stays
-            // token-identical to the unfused graph. Absent (or p != 2) → the
-            // standard, strictly-more-accurate fp32 `lp_normalization` kernel.
-            faithful_chain: p == 2
-                && node
-                    .attr("fused_reduce_chain")
-                    .and_then(|attribute| attribute.as_int())
-                    .unwrap_or(0)
-                    == 1,
-            // Private markers for the `Mul(x, x) -> ReduceSum [-> Add(eps)]`
-            // form of the chain (see `CudaL2NormalizeFusion`).
-            square_rounded: node
-                .attr("fused_square_rounded")
-                .and_then(|attribute| attribute.as_int())
-                == Some(1),
-            epsilon: node
-                .attr("fused_epsilon")
-                .and_then(|attribute| attribute.as_float()),
+            faithful_chain: native || ort.is_some(),
+            square_rounded: if native {
+                node.attr("round_square").and_then(Attribute::as_int) == Some(1)
+            } else {
+                ort.is_some_and(|op| op.square_rounded)
+            },
+            epsilon: if native {
+                node.attr("epsilon").and_then(Attribute::as_float)
+            } else {
+                ort.and_then(|op| op.epsilon)
+            },
             runtime: self.runtime.clone(),
         }))
     }
@@ -347,6 +341,19 @@ struct LpNormalizationKernel {
 }
 
 impl Kernel for LpNormalizationKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.faithful_chain
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        super::unary_output_shape(inputs)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         if inputs.len() != 1 || outputs.len() != 1 {
             return Err(EpError::KernelFailed(
@@ -383,6 +390,9 @@ impl Kernel for LpNormalizationKernel {
         let axis = axis as usize;
         let outer = input.shape[..axis].iter().product::<usize>();
         let axis_length = input.shape[axis];
+        if self.square_rounded && !(1..=256).contains(&axis_length) {
+            return Err(EpError::KernelFailed("cuda_ep RoundedL2: rounded squares require a reduction axis of length 1 through 256".into()));
+        }
         let inner = input.shape[axis + 1..].iter().product::<usize>();
         let groups = outer.saturating_mul(inner) as u64;
         if groups == 0 || axis_length == 0 {

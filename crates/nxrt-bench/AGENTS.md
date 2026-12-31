@@ -15,6 +15,11 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Fusion ablation
 
+Gate linked GPU fixtures behind their explicit ablate-* feature. Use
+dep: syntax to suppress implicit provider switches and weak forwarding
+for toolkit versions. Keep the default and plugin-only binary independent
+of linked GPU providers.
+
 Discover rules and supported controls from the selected diagnostics-enabled
 provider. Keep provider setup separate from rule discovery. Do not maintain
 a private rule list here. Treat missing diagnostics as unsupported and keep
@@ -31,4 +36,30 @@ describes provider discovery and the optional V1 plugin protocol.
 Read each dynamic plugin's V1 report once, after the corresponding successful
 qualification run and before timed samples. Preserve plugin instance identity
 until then. Treat opaque or indistinguishable paths as unverified. See the
-[Drift and MLX verification plan](../../docs/architecture/DRIFT_MLX_PLAN.md).
+[Drift and MLX verification procedure](../../docs/architecture/FUSION.md#drift-and-mlx-verification).
+
+Keep provider setup, session construction, first use and warm samples
+separate. Reuse the qualifying first run for lazy providers. Publish startup
+observations only on verified timed arms. Ignore blank partition evidence
+and reject any control that still commits a disabled implementation.
+
+Use `ablate --verify-reload` to qualify a serialized active graph after
+the control runs. Release the source session before loading its bytes.
+Disable optional graph rewrites on a fresh provider, keep physical
+selection active and require identical plans and all output bytes.
+Keep this stage outside warm and startup timing.
+
+Require committed changes for each credited rule, including grouped
+controls. A proposal can be rejected even when a sibling changes the plan.
+Keep strict Device plugin profiles exclusive in both arms.
+
+For checkpoint comparisons, identify the requested plugin and report the
+actual compiled partition count separately. Preserve the plan for inspection.
+A nonempty claim alone cannot establish full-device execution. Compare every
+logit on identical histories and record cross-reference failures even when
+the selected tokens agree.
+
+For a GGUF FP32 reference, explicitly request both FP32 packed activation
+arithmetic and FP32 KV storage. Record the requested policy separately
+from the compiled projection attributes. A plugin may leave packed CPU
+projections outside its partitions.

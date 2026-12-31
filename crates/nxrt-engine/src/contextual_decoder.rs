@@ -914,7 +914,7 @@ mod tests {
 
     struct Fixture {
         runtime: Tokenizer,
-        original: upstream_tokenizers::Tokenizer,
+        original: tokenizers::Tokenizer,
     }
     impl std::ops::Deref for Fixture {
         type Target = Tokenizer;
@@ -935,8 +935,7 @@ mod tests {
         )?;
         Ok(Fixture {
             runtime: Tokenizer::from_file(&path)?,
-            original: upstream_tokenizers::Tokenizer::from_file(&path)
-                .map_err(anyhow::Error::from_boxed)?,
+            original: crate::tokenization::sparse_inventory_tests::sparse_decoder_reference(&path)?,
         })
     }
     fn options() -> crate::GenerateOptions {
@@ -1022,13 +1021,12 @@ mod tests {
             },
         )?;
         assert!(ended[3].is_finite());
-        let original =
-            upstream_tokenizers::Tokenizer::from_file(path).map_err(anyhow::Error::from_boxed)?;
+        let original = tokenizers::from_file(path).map_err(anyhow::Error::from_boxed)?;
         for ids in [vec![4], vec![4, 7], vec![3, 4], vec![4, 3]] {
             assert_eq!(
                 tokenizer.decode(&ids)?,
                 original
-                    .decode(&ids, true)
+                    .decode(&ids, &tokenizers::DecodeOptions::default())
                     .map_err(anyhow::Error::from_boxed)?
             );
         }
@@ -1064,6 +1062,39 @@ mod tests {
     #[test]
     fn explicit_plain_fuse_regex_preserves_unit_boundaries_utf8_hex_text_and_true_eof()
     -> anyhow::Result<()> {
+        // The 1.x decoder matches ^a+$ after a newline. For this legacy
+        // fixture, evaluate the original regex flags with upstream fancy-regex,
+        // separately from NXRT's streaming matcher. Replacement is literal.
+        fn reference(
+            ids: &[u32],
+            regex: &upstream_fancy_regex::Regex,
+            before_fuse: bool,
+            content: &str,
+        ) -> anyhow::Result<Option<String>> {
+            let replace = |text: &str| -> anyhow::Result<String> {
+                if text.is_empty() {
+                    return Ok(String::new());
+                }
+                Ok(regex
+                    .try_replacen(text, 0, upstream_fancy_regex::NoExpand(content))?
+                    .into_owned())
+            };
+            let mut fused = String::new();
+            for &id in ids.iter().filter(|&&id| id != 0) {
+                let piece = ["", "a", "b", "é", "<0xC3>", "<0xA9>", "x", " ", "\n"][id as usize];
+                let piece = piece.strip_prefix(' ').unwrap_or(piece);
+                if before_fuse {
+                    fused.push_str(&replace(piece)?);
+                } else {
+                    fused.push_str(piece);
+                }
+            }
+            if !before_fuse {
+                fused = replace(&fused)?;
+            }
+            // Legacy Strip(stop=1) is undefined on an empty fused string.
+            Ok((!fused.is_empty()).then(|| fused.strip_suffix(' ').unwrap_or(&fused).to_owned()))
+        }
         let mut defined = 0usize;
         let mut undefined = 0usize;
         for pattern in [
@@ -1075,6 +1106,7 @@ mod tests {
             "a(?=b)",
             "(?:)",
         ] {
+            let regex = upstream_fancy_regex::Regex::new(pattern)?;
             for before_fuse in [false, true] {
                 for content in ["", "X", "$1é"] {
                     let replace =
@@ -1115,15 +1147,7 @@ mod tests {
                         vec![8, 1],
                         vec![0, 1, 0],
                     ] {
-                        // Invoke the unmodified oracle even for its real Strip
-                        // panic cases. Undefined is distinct from quota refusal.
-                        let expected =
-                            match std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                                tokenizer.original.decode(&ids, true)
-                            })) {
-                                Ok(result) => Some(result.map_err(anyhow::Error::from_boxed)?),
-                                Err(_) => None,
-                            };
+                        let expected = reference(&ids, &regex, before_fuse, content)?;
                         let budget = plan.operation_budget(crate::decoded_text_control::probe());
                         let terminal = plan.decode(&ids, &budget);
                         let partitioned = (|| -> anyhow::Result<String> {
@@ -1224,7 +1248,7 @@ mod tests {
                     ] {
                         let expected = tokenizer
                             .original
-                            .decode(&ids, true)
+                            .decode(&ids, &tokenizers::DecodeOptions::default())
                             .map_err(anyhow::Error::from_boxed)?;
                         let budget = plan.operation_budget(crate::decoded_text_control::probe());
                         assert_eq!(
@@ -1293,14 +1317,14 @@ mod tests {
         assert_eq!(
             tokenizer
                 .original
-                .decode(&[1, 1], true)
+                .decode(&[1, 1], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "X"
         );
         assert_eq!(
             tokenizer
                 .original
-                .decode(&[1, 2], true)
+                .decode(&[1, 2], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "Xb"
         );
@@ -1326,10 +1350,10 @@ mod tests {
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
         let tokenizer = Tokenizer::from_file(&path)?;
         let original =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+            crate::tokenization::sparse_inventory_tests::sparse_decoder_reference(&path)?;
         assert_eq!(
             original
-                .decode(&[empty_id, empty_id], true)
+                .decode(&[empty_id, empty_id], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             ""
         );
@@ -1460,7 +1484,7 @@ mod tests {
                 output,
                 tokenizer
                     .original
-                    .decode(&[6, 6, 1, 1], true)
+                    .decode(&[6, 6, 1, 1], &tokenizers::DecodeOptions::default())
                     .map_err(anyhow::Error::from_boxed)?
             );
             let mut fork_output = "xx".to_owned();
@@ -1470,7 +1494,7 @@ mod tests {
                 fork_output,
                 tokenizer
                     .original
-                    .decode(&[6, 6, 1, 2], true)
+                    .decode(&[6, 6, 1, 2], &tokenizers::DecodeOptions::default())
                     .map_err(anyhow::Error::from_boxed)?
             );
         }
@@ -1490,7 +1514,7 @@ mod tests {
         assert_eq!(
             tokenizer
                 .original
-                .decode(&[1, 1], true)
+                .decode(&[1, 1], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "X"
         );
@@ -1538,7 +1562,7 @@ mod tests {
             decoder.finish(&tokenizer)?,
             tokenizer
                 .original
-                .decode(&ids, true)
+                .decode(&ids, &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?
         );
         Ok(())

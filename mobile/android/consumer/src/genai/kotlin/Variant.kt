@@ -17,6 +17,7 @@ import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
 fun checkVariant(context: Context) {
+    checkInspectedTensors(context)
     checkHub(context)
     checkText(context)
     val dir = File(context.cacheDir, "generation")

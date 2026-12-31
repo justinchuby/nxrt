@@ -176,6 +176,21 @@ pub mod ops {
             VERSION
         }
 
+        fn signature(self) -> nxrt_ep_api::registry::CallSignature {
+            use nxrt_ep_api::registry::CallSignature;
+            let count = match self {
+                Self::PackedMatMul | Self::HalfWeightMatMul | Self::DequantizePackedGather => 2,
+                Self::PackedGroupedMatMul => 3,
+                Self::PackedGroupedSwiGLU => 4,
+                Self::PackedExpertMlp => 6,
+                Self::ParallelPackedMatMul => {
+                    return CallSignature::new(2..=usize::MAX, 1..=usize::MAX)
+                        .checked(|node| nxrt_ir::packed_matmul::parallel_metadata(node).is_ok());
+                }
+            };
+            CallSignature::new(count..=count, 1..=1)
+        }
+
         /// Build the [`OpKey`] used to register this private op in an [`OpRegistry`].
         pub fn op_key(self) -> OpKey {
             OpKey::new(self.op_type(), DOMAIN, VERSION)
@@ -234,7 +249,13 @@ pub mod ops {
         planning: WorkspacePlanning,
         factory: Box<dyn KernelFactory>,
     ) {
-        registry.register(op.op_key(), planning, factory);
+        registry.register_exact(
+            op.op_key(),
+            op.signature(),
+            nxrt_ep_api::registry::Exposure::PluginAndNative,
+            planning,
+            factory,
+        );
     }
 
     /// Register a common private `pkg.nxrt._private` operator as native-only so
@@ -245,7 +266,13 @@ pub mod ops {
         planning: WorkspacePlanning,
         factory: Box<dyn KernelFactory>,
     ) {
-        registry.register_native_only(op.op_key(), planning, factory);
+        registry.register_exact(
+            op.op_key(),
+            op.signature(),
+            nxrt_ep_api::registry::Exposure::Native,
+            planning,
+            factory,
+        );
     }
 }
 
@@ -632,6 +659,7 @@ mod tests {
                 Box::new(StubFactory),
             );
             assert!(registry.supports(op.op_type(), ops::DOMAIN, ops::VERSION));
+            assert!(!registry.supports(op.op_type(), ops::DOMAIN, ops::VERSION + 1));
             assert_eq!(ops::PrivateOp::from_op(op.op_type(), ops::DOMAIN), Some(op));
             assert!(!op.input_dtypes().is_empty());
             assert!(!op.output_dtypes().is_empty());

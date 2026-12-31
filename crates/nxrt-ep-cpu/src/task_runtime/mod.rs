@@ -586,10 +586,14 @@ where
     if total == 0 {
         return Ok(Backend::Serial);
     }
-    // Already inside a task on either pool: splitting again would put a second
-    // region inside the first, and every thread in the outer region would try
-    // it at once.
-    if testing::forced_serial() || host_parallel::in_host_task() || in_task() {
+    // If the grain cannot admit two tasks, neither a Host preference
+    // probe nor constructing the native pool can change the decision.
+    // Nested fan-outs must also stay on their current worker.
+    if total / min_grain.max(1) < 2
+        || testing::forced_serial()
+        || host_parallel::in_host_task()
+        || in_task()
+    {
         prepare(1)?(0, 0, total);
         return Ok(Backend::Serial);
     }
@@ -1495,6 +1499,8 @@ mod scratch_tests {
         };
         host_parallel::scope(host, || {
             let slots = range_scratch_slots(128, 1);
+            let backend = for_each_range(9, 9, |start, end| assert_eq!((start, end), (0, 9)));
+            assert_eq!(backend, Backend::Serial);
             assert_eq!(probe.load(Ordering::Relaxed), 0);
             assert_eq!(launches.load(Ordering::Relaxed), 0);
             let mut scratch = vec![29f32; slots * 4];
@@ -1597,6 +1603,14 @@ mod scratch_tests {
         assert!(built_pool().is_none());
         assert!(range_scratch_slots(4096, 1) >= 1);
         assert!(built_pool().is_none());
+        // One row or a partial second grain cannot justify pool startup.
+        for (total, grain) in [(1, 0), (9, 9), (17, 9)] {
+            let mut rows = vec![0; total];
+            let backend = chunks_mut(&mut rows, 1, grain, |i, row| row[0] = i + 1);
+            assert_eq!(backend, Backend::Serial);
+            assert_eq!(rows, (1..=total).collect::<Vec<_>>());
+            assert!(built_pool().is_none());
+        }
     }
 
     #[cfg(all(not(miri), any(target_arch = "aarch64", target_arch = "x86_64")))]

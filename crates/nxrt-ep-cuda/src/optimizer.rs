@@ -4,7 +4,7 @@ use nxrt_ir::{
 };
 use nxrt_optimizer::RecognitionRule;
 use nxrt_optimizer::recognition::{
-    MATMUL_NBITS_BIAS, SILU_DECOMPOSITION, capture_node, capture_value,
+    SILU_DECOMPOSITION, capture_node, capture_value, rewrite_matmul_nbits_bias,
 };
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
@@ -32,45 +32,31 @@ impl OptimizationPass for CudaStorageAttentionFusion {
     }
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> OptimizerResult<()> {
-        use nxrt_ir::storage_attention::{KvComputePrecision, Recognition, recognize};
-
-        let session = MatchSession::new(graph)?;
-        let mut regions = Vec::new();
-        for (id, node) in graph.nodes().iter() {
-            if !node.is_default_domain() || node.op_type != "Attention" {
-                continue;
-            }
-            let Recognition::Matched(region) =
-                recognize(graph, &session, id, KvComputePrecision::Storage)?
-            else {
-                continue;
-            };
-            // A KV-shared layer may consume the stored present directly. It
-            // reads the same bound capacity buffer after lowering, and the
-            // executor keys such consumers on that physical extent.
-            if region.has_present_shape_observers() {
-                continue;
-            }
-            let node = region.replacement();
-            let dtypes = node
-                .inputs()
-                .iter()
-                .map(|value| value.map_or(DataType::Undefined, |value| graph.value(value).dtype()))
-                .collect::<Vec<_>>();
-            let q_rank = node.inputs()[0].map(|value| graph.value(value).shape().len());
-            if crate::kernels::standard_attention::validate_logical_storage_attention(
-                node, q_rank, &dtypes,
-            )
-            .is_ok()
-            {
-                regions.push(region);
-            }
-        }
-        drop(session);
-        for region in regions {
-            region.apply(graph)?;
-        }
-        Ok(())
+        nxrt_optimizer::recognition::rewrite_storage_attention(
+            graph,
+            nxrt_ir::storage_attention::KvComputePrecision::Storage,
+            |graph, region| {
+                // A KV-shared layer may consume the stored present directly. It
+                // reads the same bound capacity buffer after lowering, and the
+                // executor keys such consumers on that physical extent.
+                if region.has_present_shape_observers() {
+                    return false;
+                }
+                let node = region.replacement();
+                let dtypes = node
+                    .inputs()
+                    .iter()
+                    .map(|value| {
+                        value.map_or(DataType::Undefined, |value| graph.value(value).dtype())
+                    })
+                    .collect::<Vec<_>>();
+                let q_rank = node.inputs()[0].map(|value| graph.value(value).shape().len());
+                crate::kernels::standard_attention::validate_logical_storage_attention(
+                    node, q_rank, &dtypes,
+                )
+                .is_ok()
+            },
+        )
     }
 }
 
@@ -208,15 +194,38 @@ static SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
     .expect("built-in SwiGLU pattern must compile; fix its textual definition")
 });
 
+pub(crate) const SILU_MUL_OP: &str = "SiluMul";
+pub(crate) const GATE_UP_OP: &str = "GateUpQ4";
+pub(crate) const ROUND_SIGMOID: &str = "round_sigmoid";
+
+pub(crate) fn native_pair(n: &Node) -> bool {
+    n.domain() == CUDA_DOMAIN && n.op_type == GATE_UP_OP
+}
+
+fn paired(n: &Node) -> bool {
+    native_pair(n) || n.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some()
+}
+
+pub(crate) fn round_sigmoid(n: &Node) -> bool {
+    let key = if n.domain() == CUDA_DOMAIN {
+        ROUND_SIGMOID
+    } else {
+        DECOMPOSED_SILU_ATTR
+    };
+    n.attr(key).and_then(Attribute::as_int) == Some(1)
+}
+
 static GATE_UP_SWIGLU: LazyLock<RecognitionRule> = LazyLock::new(|| {
     RecognitionRule::parse(
         "CUDA gate/up SwiGLU",
-        "(x, gs:slots[0:*], us:slots[0:*]) => {
+        &format!(
+            "(x, gs:slots[0:*], us:slots[0:*]) => {{
             gate = com.microsoft.MatMulNBits(x, ...gs)
             up = com.microsoft.MatMulNBits(x, ...us)
-            out = Mul(gate, up) | SwiGLU(gate, up)
+            out = Mul(gate, up) | SwiGLU(gate, up) | {CUDA_DOMAIN}::{SILU_MUL_OP}(gate, up)
             return out
-        }",
+        }}"
+        ),
         "out",
     )
     .expect("built-in gate/up SwiGLU pattern must compile; fix its textual definition")
@@ -283,16 +292,16 @@ use crate::runtime::CudaDeviceCapabilities;
 pub(crate) const SILU_MUL_FUSION_ATTR: &str = "_cuda_silu_mul";
 pub(crate) const DECOMPOSED_SILU_ATTR: &str = "_cuda_decomposed_silu";
 
-/// Private marker set by [`CudaRsqrtFusion`] on a `Reciprocal` node whose input
-/// was a single-consumer `Sqrt`. The fusion rewires the `Reciprocal` to read the
-/// pre-`Sqrt` value and deletes the `Sqrt`; the CUDA unary-math factory
-/// ([`crate::kernels::pointwise::UnaryMathFactory`]) sees this marker and
-/// dispatches the single-kernel `rsqrt_{dtype}` (byte-identical double-round)
-/// instead of the plain `reciprocal_{dtype}`. The node keeps op_type
-/// `Reciprocal` in the default domain so standard unary shape inference and
-/// registry dispatch are unchanged, and the session restores the pre-pass graph
-/// before any non-CUDA fallback so no other EP observes the rewired node.
-pub(crate) const CUDA_RSQRT_ATTR: &str = "_cuda_rsqrt";
+pub(crate) const RSQRT_OP: &str = "RoundedRsqrt";
+pub(crate) const L2_OP: &str = "RoundedL2";
+
+/// ORT requires advertised standard shape rules inside its compilation
+/// checkpoint. Keep its nonstandard arithmetic out of serialized models.
+pub(crate) struct OrtRsqrt;
+pub(crate) struct OrtL2 {
+    pub square_rounded: bool,
+    pub epsilon: Option<f32>,
+}
 
 /// Private marker set on a `MatMulNBits` node whose trailing bias input came
 /// from folding a *separate* elementwise `Add(MatMulNBits(x), bias)`.
@@ -354,13 +363,10 @@ const MICROSOFT_DOMAIN: &str = "com.microsoft";
 const GATE_UP_SWIGLU_SUPPORTED_BLOCK_SIZE: usize = 32;
 const GATE_UP_SWIGLU_SUPPORTED_BITS: i64 = 4;
 
-/// Fuse `Mul(Silu(gate), up)` into CUDA's tagged two-input `Mul` variant.
-///
-/// Keeping the node as standard `Mul` preserves ordinary binary shape
-/// inference. The private marker is consumed only by the CUDA kernel factory;
-/// the session restores the pre-pass graph before falling back to another EP.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaSwiGluFusion;
+/// Preserve the rounding contract explicitly on native calls. The ORT
+/// checkpoint uses its advertised binary shape rule.
+#[derive(Clone, Copy, Debug)]
+struct CudaSwiGluFusion(CudaRewriteTarget);
 
 #[derive(Clone, Copy, Debug)]
 pub(crate) enum CudaRewriteTarget {
@@ -397,73 +403,25 @@ pub(crate) struct OrtDecomposedSilu;
 
 pub(crate) struct OrtDecomposedBiasGelu;
 
-/// A CUDA-private node is executable only as the product of a native rewrite.
-pub(crate) struct StandaloneCudaRewrite {
-    op: &'static str,
-    inputs: Box<[Option<ValueId>]>,
-    outputs: Box<[Option<ValueId>]>,
-    epsilon: Option<f32>,
-}
-
-/// CUDA executes the derived node using its internal attributes, not ONNX semantics.
-struct StandaloneDecomposedSwiGlu;
-
-impl StandaloneCudaRewrite {
-    fn stamp(node: &mut Node, op: &'static str) {
-        Self::stamp_with_epsilon(node, op, None);
-    }
-
-    fn stamp_with_epsilon(node: &mut Node, op: &'static str, epsilon: Option<f32>) {
-        node.op_type = op.into();
-        node.set_domain(CUDA_DOMAIN);
-        node.set_required_runtime_artifact(Arc::new(Self {
-            op,
-            inputs: node.inputs().into(),
-            outputs: node.outputs().into(),
-            epsilon,
-        }));
-    }
-
-    pub(crate) fn epsilon(node: &Node) -> Option<f32> {
-        node.runtime_artifact::<Self>()?.epsilon
-    }
-
-    pub(crate) fn matches(node: &Node) -> bool {
-        node.domain() == CUDA_DOMAIN
-            && node.attributes.is_empty()
-            && node.overload.is_empty()
-            && node.version.is_none_or(|version| version == 1)
-            && node.runtime_artifact::<Self>().is_some_and(|rewrite| {
-                rewrite.op == node.op_type
-                    && rewrite.inputs.as_ref() == node.inputs()
-                    && rewrite.outputs.as_ref() == node.outputs()
-            })
-    }
-
-    fn protects_uses_of(graph: &Graph, value: ValueId) -> bool {
-        graph
-            .consumers(value)
-            .iter()
-            .any(|&consumer| Self::matches(graph.node(consumer)))
-    }
-
-    pub(crate) fn validate(node: &Node) -> nxrt_ep_api::Result<()> {
-        if node.domain() == CUDA_DOMAIN && !Self::matches(node) {
-            return Err(nxrt_ep_api::EpError::KernelFailed(format!(
-                "cuda_ep: {}::{} lacks a CUDA rewrite artifact for its exact configuration and bindings; export the equivalent standard ONNX operators instead",
-                node.domain(),
-                node.op_type,
-            )));
-        }
-        Ok(())
-    }
-}
+mod private;
+pub(crate) use private::StandaloneCudaRewrite;
 
 pub(crate) fn cuda_optimization_passes(
     device: Option<CudaDeviceCapabilities>,
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::grouped_attention::GroupedAttentionFusion {
+            domain: "com.microsoft",
+        }),
+        Box::new(nxrt_optimizer::quantized_matmul::SelectedExpertsFusion {
+            domain: "com.microsoft",
+            floating: None,
+            packed: "QMoE",
+        }),
+        Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
+            domain: "com.microsoft",
+        }),
         // Read half-precision projection weights in place before the constant
         // folds could widen an inline copy of them.
         Box::new(CudaHalfWeightMatMulFusion(target)),
@@ -474,14 +432,14 @@ pub(crate) fn cuda_optimization_passes(
         // glue into a single byte-identical `rsqrt` kernel (drops the standalone
         // reciprocal kernel + its fp16 intermediate round-trip, ~1.2% of decode
         // GPU-kernel time on qwen3.5-0.8b-hybrid; see the profiling drop).
-        Box::new(CudaRsqrtFusion),
+        Box::new(CudaRsqrtFusion(target)),
         // Collapse the Gated-DeltaNet Q/K L2-normalize glue
         // `Div(x, Sqrt(ReduceSumSquare(x, axis)))` into a single fused
         // `LpNormalization` (p=2) kernel — one pass over HBM instead of three
         // launches (ReduceSumSquare + Sqrt + Div) per site, 96 sites/token on
         // Qwen3.8-27B. The fused node runs a byte-faithful kernel that replays the
         // chain's intermediate rounding, so greedy decode stays token-identical.
-        Box::new(CudaL2NormalizeFusion),
+        Box::new(CudaL2NormalizeFusion(target)),
         // Fold the gated-delta `LinearAttention` beta-`Sigmoid` and decay
         // `Softplus` gate chains into the kernel while they are still in their
         // pristine exported form (before the cast-dropping passes run). Drops a
@@ -507,8 +465,8 @@ pub(crate) fn cuda_optimization_passes(
         // Seal the SiLU operand only after producer folds have finished
         // redirecting values such as MatMulNBits' fused bias output.
         Box::new(CudaSiluFusion(target)),
-        Box::new(CudaSwiGluFusion),
-        Box::new(CudaGateUpSwiGluFusion),
+        Box::new(CudaSwiGluFusion(target)),
+        Box::new(CudaGateUpSwiGluFusion(target)),
         Box::new(CudaSkipRmsNormMatMulFusion::for_device(device)),
         // Lower a capture-unsafe LongRoPE-style `If(Greater, const, const)` cos/sin
         // cache selector into an on-device `Where`, collapsing the per-token host
@@ -530,6 +488,7 @@ pub(crate) fn cuda_optimization_passes(
     ));
     passes.push(Box::new(
         nxrt_optimizer::quantized_matmul::AffineMatMulFusion {
+            packed_domain: "com.microsoft",
             single_row_only: true,
             max_columns: device
                 .filter(|caps| {
@@ -636,12 +595,9 @@ impl OptimizationPass for CudaHalfWeightMatMulFusion {
             return Ok(());
         }
         let op = crate::kernels::half_weight_matmul::OP;
-        // Subgraph captures are not ordinary uses; keep captured producers.
-        let captured: std::collections::HashSet<ValueId> = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect();
+        // Replacement only rewires ordinary edges. Check those live after
+        // each replacement, keeping output and capture visibility fixed.
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         for (id, plan) in plans {
             let mut replacement = Node::new(
                 NodeId(0),
@@ -656,8 +612,7 @@ impl OptimizationPass for CudaHalfWeightMatMulFusion {
             for (node, value) in plan.chain.into_iter().rev().flatten() {
                 if graph.try_node(node).is_some()
                     && !graph.has_uses(value)
-                    && !captured.contains(&value)
-                    && !graph.outputs().contains(&value)
+                    && !exposed.contains(&value)
                 {
                     graph.remove_node(node);
                 }
@@ -878,108 +833,206 @@ impl OptimizationPass for CudaSiluFusion {
 ///
 /// ## The rewrite
 ///
-/// For every `Sqrt` whose single output is consumed *only* by one `Reciprocal`
-/// (and is not a graph output), this pass rewires the `Reciprocal` to read the
-/// `Sqrt`'s input directly, tags it with [`CUDA_RSQRT_ATTR`], and deletes the
-/// `Sqrt`. The node keeps op_type `Reciprocal` in the default domain, so
-/// standard unary shape inference and kernel-registry dispatch are unchanged;
-/// the CUDA unary-math factory reads the marker and launches the fused
-/// `rsqrt_{dtype}` kernel, which reproduces the exact two-kernel rounding
-/// (`Sqrt` rounds `sqrtf(x)` to the storage dtype, then `Reciprocal` reads that
-/// back) so greedy tokens stay byte-identical while the intermediate tensor's
-/// global round-trip and one kernel launch are eliminated.
-///
-/// This is model-agnostic: it matches the structural `Sqrt → Reciprocal` glue
-/// on any shape/dtype the unary kernels support (f32/f16/bf16), not a single
-/// architecture. The single-consumer / no-escape guard guarantees the fusion
-/// never removes a `Sqrt` value another node still observes.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaRsqrtFusion;
+/// The reciprocal reads the rounded square root, even when both arithmetic
+/// operations share a launch. Only the standard ORT checkpoint uses a tag.
+pub(crate) struct CudaRsqrtFusion(CudaRewriteTarget);
+pub(crate) struct CudaL2NormalizeFusion(CudaRewriteTarget);
+
+#[derive(Clone, Copy)]
+enum RoundingChain {
+    Rsqrt,
+    SumSquare,
+    SquareSum,
+    SquareSumEpsilon,
+}
+
+impl RoundingChain {
+    fn rule(self) -> &'static RecognitionRule {
+        match self {
+            Self::Rsqrt => &RSQRT,
+            Self::SumSquare => &L2_NORMALIZE,
+            Self::SquareSum => &L2_NORMALIZE_SQUARE,
+            Self::SquareSumEpsilon => &L2_NORMALIZE_SQUARE_EPS,
+        }
+    }
+
+    fn prepare(
+        self,
+        graph: &Graph,
+        matched: &nxrt_ir::pattern::Match<'_>,
+        target: CudaRewriteTarget,
+    ) -> OptimizerResult<Option<(Vec<NodeId>, Node)>> {
+        let x = capture_value(matched, "x")?;
+        let dtype = graph.value(x).dtype();
+        if !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Ok(None);
+        }
+        let root = capture_node(matched, "out")?;
+        let mut call = graph.node(root).clone();
+        let mut members = vec![root];
+        call.set_inputs(vec![Some(x)]);
+        call.attributes.clear();
+        call.version = None;
+        if matches!(self, Self::Rsqrt) {
+            members.push(capture_node(matched, "sqrt")?);
+            match target {
+                CudaRewriteTarget::Standalone => StandaloneCudaRewrite::stamp(&mut call, RSQRT_OP),
+                CudaRewriteTarget::OrtPlugin => call.set_runtime_artifact(Arc::new(OrtRsqrt)),
+            }
+        } else {
+            let square_rounded = !matches!(self, Self::SumSquare);
+            let reduce = capture_node(matched, if square_rounded { "sum" } else { "sq" })?;
+            members.extend([capture_node(matched, "nrm")?, reduce]);
+            let Some(axis) = CudaL2NormalizeFusion::reduce_axis(graph, graph.node(reduce)) else {
+                return Ok(None);
+            };
+            let shape = graph.value(x).shape();
+            if !private::valid_l2_axis(shape, axis, square_rounded) {
+                return Ok(None);
+            }
+            if square_rounded {
+                members.push(capture_node(matched, "sq")?);
+            }
+            let epsilon = if matches!(self, Self::SquareSumEpsilon) {
+                members.push(capture_node(matched, "biased")?);
+                let eps = capture_value(matched, "eps")?;
+                let Some(WeightRef::Inline(t)) = graph.initializers().get(&eps) else {
+                    return Ok(None);
+                };
+                if !graph.is_constant_initializer(eps)
+                    || t.dims.len().max(graph.value(eps).shape().len()) > shape.len()
+                {
+                    return Ok(None);
+                }
+                let Some(value) = scalar_float(graph, eps, dtype) else {
+                    return Ok(None);
+                };
+                Some(value)
+            } else {
+                None
+            };
+            call.attributes.insert("axis".into(), Attribute::Int(axis));
+            match target {
+                CudaRewriteTarget::Standalone => {
+                    StandaloneCudaRewrite::stamp(&mut call, L2_OP);
+                    call.attributes.insert(
+                        "round_square".into(),
+                        Attribute::Int(i64::from(square_rounded)),
+                    );
+                    if let Some(eps) = epsilon {
+                        call.attributes
+                            .insert("epsilon".into(), Attribute::Float(eps));
+                    }
+                }
+                CudaRewriteTarget::OrtPlugin => {
+                    call.op_type = "LpNormalization".into();
+                    call.set_domain("");
+                    call.attributes.insert("p".into(), Attribute::Int(2));
+                    call.set_runtime_artifact(Arc::new(OrtL2 {
+                        square_rounded,
+                        epsilon,
+                    }));
+                }
+            }
+        }
+        // A widened intermediate changes the storage rounding points.
+        if members.iter().any(|&id| {
+            let n = graph.node(id);
+            !n.overload.is_empty()
+                || n.has_runtime_artifact()
+                || (!matches!(n.op_type.as_str(), "ReduceSum" | "ReduceSumSquare")
+                    && !n.attributes.is_empty())
+                || n.outputs().len() != 1
+                || n.output_values().any(|v| graph.value(v).dtype() != dtype)
+        }) || call
+            .output_values()
+            .any(|v| graph.value(v).shape() != graph.value(x).shape())
+        {
+            return Ok(None);
+        }
+        Ok(Some((members, call)))
+    }
+}
+
+fn rewrite_rounding_chains(
+    graph: &mut Graph,
+    target: CudaRewriteTarget,
+    rules: &[RoundingChain],
+) -> OptimizerResult<()> {
+    if matches!(target, CudaRewriteTarget::Standalone) {
+        nxrt_optimizer::selection::rewrite_batch(graph, CUDA_DOMAIN, 1, |g, batch| {
+            let session = MatchSession::new(g)?;
+            for &chain in rules {
+                for (_, m) in chain.rule().candidates(&session)? {
+                    if let Some((ids, node)) = chain.prepare(g, &m, target)? {
+                        batch.offer(ids, node)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        // ORT keeps the original node ID for its compiled shape plan.
+        for &chain in rules {
+            chain.rule().rewrite(
+                graph,
+                |g, m| {
+                    Ok(chain.prepare(g, m, target)?.filter(|(ids, n)| {
+                        nxrt_optimizer::selection::can_materialize(
+                            g,
+                            ids.clone(),
+                            n.inputs(),
+                            &n.output_values().collect::<Vec<_>>(),
+                        )
+                    }))
+                },
+                |g, (ids, n)| {
+                    g.replace_node(ids[0], n);
+                    for &id in &ids[1..] {
+                        g.remove_node(id);
+                    }
+                },
+            )?;
+        }
+        graph.validate().map_err(OptimizerError::from)?;
+    }
+    Ok(())
+}
 
 impl OptimizationPass for CudaRsqrtFusion {
     fn name(&self) -> &str {
         "CudaRsqrtFusion"
     }
-
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = RSQRT.rewrite(
-            graph,
-            |graph, matched| {
-                let sqrt_id = capture_node(matched, "sqrt")?;
-                let sqrt_output = capture_value(matched, "sqrt")?;
-                let recip_id = capture_node(matched, "out")?;
-                let x = capture_value(matched, "x")?;
-                // The fused `rsqrt` kernel exists for f32/f16/bf16 and reproduces the
-                // two-op rounding exactly, so restrict the fusion to those dtypes.
-                if !matches!(
-                    graph.value(x).dtype(),
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                let recip = graph.node(recip_id);
-                Ok((!graph.outputs().contains(&sqrt_output)
-                    && graph.consumers(sqrt_output) == [recip_id]
-                    && recip.attr(CUDA_RSQRT_ATTR).is_none())
-                .then_some((sqrt_id, recip_id, x)))
-            },
-            |graph, (sqrt_id, recip_id, x)| {
-                let recip = graph.node(recip_id);
-                let mut rsqrt = recip.clone();
-                rsqrt.set_inputs(vec![Some(x)]);
-                rsqrt
-                    .attributes
-                    .insert(CUDA_RSQRT_ATTR.into(), Attribute::Int(1));
-                graph.replace_node(recip_id, rsqrt);
-                graph.remove_node(sqrt_id);
-            },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
+    fn run(&self, g: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
         }
-        Ok(())
+        rewrite_rounding_chains(g, self.0, &[RoundingChain::Rsqrt])
     }
 }
 
-/// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
-/// `Div(x, Sqrt(ReduceSumSquare(x, axis)))` into a single fused
-/// `LpNormalization` (`p = 2`) node.
-///
-/// ## The pattern (Qwen3.8 / Qwen3-Next Gated-DeltaNet, exported by mobius)
-///
-/// Each linear-attention sublayer L2-normalizes its query and key head vectors
-/// along the last (`head_dim`) axis:
-///
-/// ```text
-///   sq  = ReduceSumSquare(x, axes=[axis], keepdims=1)   // Σ x²
-///   nrm = Sqrt(sq)                                        // ‖x‖₂
-///   y   = Div(x, nrm)                                     // x / ‖x‖₂
-/// ```
-///
-/// That is exactly `LpNormalization(x, p=2, axis)`, for which the CUDA EP
-/// already has a single fused NVRTC kernel (`global_reduction::lp_normalization`)
-/// that does the sum-of-squares reduction, the `sqrt`, and the divide in **one**
-/// pass over a single HBM read — replacing three separate kernel launches (and
-/// two intermediate tensor round-trips) per site. On Qwen3.8-27B there are 96
-/// such sites per decode step (48 linear-attention layers × {query, key}), so the
-/// fold removes ~192 tiny launches from the captured decode graph.
-///
-/// ## Numerics
-///
-/// The fused node is tagged so the CUDA EP runs a **byte-faithful** L2-normalize
-/// kernel (`global_reduction::l2_normalize_faithful`) that reproduces the exported
-/// chain's arithmetic *exactly*: it accumulates `Σ x²` in fp32 with the same
-/// 256-way shared-memory tree reduce the EP already uses to lower
-/// `ReduceSumSquare`, then rounds the sum to the activation dtype, takes the fp32
-/// `sqrt` and rounds again, and finally divides in fp32 and rounds the result —
-/// matching the intermediate rounds of the separate `ReduceSumSquare`, `Sqrt`,
-/// and `Div` ops. The output is therefore **bit-identical** to the unfused graph
-/// (greedy decode stays token-identical on the validated 27B models), while
-/// collapsing three launches into one. The fold is refused unless the activation
-/// dtype is one the kernel serves (f32/f16/bf16) and the reduce is a single-axis
-/// `keepdims=1` reduction.
-pub(crate) struct CudaL2NormalizeFusion;
+impl OptimizationPass for CudaL2NormalizeFusion {
+    fn name(&self) -> &str {
+        "CudaL2NormalizeFusion"
+    }
+    fn run(&self, g: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
+        rewrite_rounding_chains(
+            g,
+            self.0,
+            &[
+                RoundingChain::SumSquare,
+                RoundingChain::SquareSum,
+                RoundingChain::SquareSumEpsilon,
+            ],
+        )
+    }
+}
 
 impl CudaL2NormalizeFusion {
     /// The single reduced axis of a `ReduceSumSquare`, if it reduces exactly one
@@ -1002,15 +1055,20 @@ impl CudaL2NormalizeFusion {
         let noop_with_empty_axes =
             rss.attr("noop_with_empty_axes").and_then(Attribute::as_int) == Some(1);
         // opset < 18: axes attribute.
-        if let Some(axes) = rss.attr("axes").and_then(Attribute::as_ints) {
+        if let Some(attr) = rss.attr("axes") {
+            if rss.inputs().get(1).is_some_and(Option::is_some) {
+                return None;
+            }
+            let axes = attr.as_ints()?;
             return (axes.len() == 1).then(|| axes[0]);
         }
         // opset >= 18: axes is the second (optional) input, an int64 initializer.
         if let Some(Some(axes_val)) = rss.inputs().get(1) {
-            if let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
+            if graph.is_constant_initializer(*axes_val)
+                && let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
                 && t.dtype == DataType::Int64
-                && t.numel() == 1
-                && t.data.len() >= 8
+                && t.dims == [1]
+                && t.data.len() == 8
             {
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(&t.data[..8]);
@@ -1035,194 +1093,19 @@ impl CudaL2NormalizeFusion {
             let (Some(a), Some(b)) = (a.as_static(), b.as_static()) else {
                 return None;
             };
+            // Without axes the reduction spans every dimension. A single
+            // axis is equivalent only when all remaining extents are one.
+            if b != 1 {
+                return None;
+            }
             if a != b {
-                if b != 1 || axis.is_some() {
+                if axis.is_some() {
                     return None;
                 }
                 axis = Some(index as i64);
             }
         }
         axis
-    }
-}
-
-impl OptimizationPass for CudaL2NormalizeFusion {
-    fn name(&self) -> &str {
-        "CudaL2NormalizeFusion"
-    }
-
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = L2_NORMALIZE.rewrite(
-            graph,
-            |graph, matched| {
-                let div_id = capture_node(matched, "out")?;
-                let sqrt_id = capture_node(matched, "nrm")?;
-                let rss_id = capture_node(matched, "sq")?;
-                let x = capture_value(matched, "x")?;
-                let nrm = capture_value(matched, "nrm")?;
-                let sq = capture_value(matched, "sq")?;
-                // The activation dtype must be one the LpNormalization kernel serves.
-                if !matches!(
-                    graph.value(x).dtype(),
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                if graph.value(nrm).is_graph_output() || graph.consumers(nrm).len() != 1 {
-                    return Ok(None);
-                }
-                let rss = graph.node(rss_id);
-                if graph.value(sq).is_graph_output() || graph.consumers(sq).len() != 1 {
-                    return Ok(None);
-                }
-                let Some(axis) = Self::reduce_axis(graph, rss) else {
-                    return Ok(None);
-                };
-                Ok(Some((div_id, sqrt_id, rss_id, x, axis)))
-            },
-            |graph, (div_id, sqrt_id, rss_id, x, axis)| {
-                let div = graph.node(div_id);
-                // Rewrite the Div into a single fused LpNormalization(p=2) that reads
-                // `x` directly and keeps the Div's output value (downstream untouched);
-                // then drop the now-dead Sqrt and ReduceSumSquare.
-                let mut lpnorm = div.clone();
-                lpnorm.op_type = "LpNormalization".to_string();
-                lpnorm.set_domain(String::new());
-                lpnorm.version = None;
-                lpnorm.set_inputs(vec![Some(x)]);
-                lpnorm.attributes.clear();
-                lpnorm.attributes.insert("p".into(), Attribute::Int(2));
-                lpnorm
-                    .attributes
-                    .insert("axis".into(), Attribute::Int(axis));
-                // Private marker: route to the byte-faithful L2-normalize kernel that
-                // reproduces the exported chain's intermediate rounding, so greedy
-                // decode stays token-identical to the unfused graph.
-                lpnorm
-                    .attributes
-                    .insert("fused_reduce_chain".into(), Attribute::Int(1));
-                graph.replace_node(div_id, lpnorm);
-                graph.remove_node(sqrt_id);
-                graph.remove_node(rss_id);
-            },
-        )?;
-        let squared = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE, false)?;
-        let squared_eps = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE_EPS, true)?;
-
-        if changed || squared || squared_eps {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
-impl CudaL2NormalizeFusion {
-    /// Fold `Div(x, Sqrt([Add(]ReduceSum(Mul(x, x))[, eps)]))` into the
-    /// byte-faithful kernel. The unfused `ReduceSum` is faithful to the
-    /// kernel's 256-lane tree only on its NVRTC block route, which every group
-    /// of at most 256 elements takes, so the reduced axis must be static and
-    /// at most that long.
-    fn fuse_square_form(
-        graph: &mut Graph,
-        rule: &RecognitionRule,
-        with_epsilon: bool,
-    ) -> OptimizerResult<bool> {
-        rule.rewrite(
-            graph,
-            |graph, matched| {
-                let x = capture_value(matched, "x")?;
-                let dtype = graph.value(x).dtype();
-                if !matches!(
-                    dtype,
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                let mut removed = vec![
-                    capture_node(matched, "nrm")?,
-                    capture_node(matched, "sum")?,
-                    capture_node(matched, "sq")?,
-                ];
-                let mut private = vec![
-                    capture_value(matched, "nrm")?,
-                    capture_value(matched, "sum")?,
-                    capture_value(matched, "sq")?,
-                ];
-                let epsilon = if with_epsilon {
-                    removed.push(capture_node(matched, "biased")?);
-                    private.push(capture_value(matched, "biased")?);
-                    let Some(epsilon) = scalar_float(graph, capture_value(matched, "eps")?, dtype)
-                    else {
-                        return Ok(None);
-                    };
-                    // A one-element epsilon of higher rank broadcasts the
-                    // output to more dimensions than `x` has.
-                    let eps = capture_value(matched, "eps")?;
-                    let eps_rank = match graph.initializers().get(&eps) {
-                        Some(WeightRef::Inline(tensor)) => tensor.dims.len(),
-                        _ => return Ok(None),
-                    }
-                    .max(graph.value(eps).shape().len());
-                    if eps_rank > graph.value(x).shape().len() {
-                        return Ok(None);
-                    }
-                    Some(epsilon)
-                } else {
-                    None
-                };
-                if private.iter().any(|&value| {
-                    graph.value(value).is_graph_output() || graph.consumers(value).len() != 1
-                }) {
-                    return Ok(None);
-                }
-                let Some(axis) = Self::reduce_axis(graph, graph.node(removed[1])) else {
-                    return Ok(None);
-                };
-                let shape = graph.value(x).shape();
-                let rank = shape.len() as i64;
-                let length = (-rank..rank)
-                    .contains(&axis)
-                    .then(|| shape[axis.rem_euclid(rank.max(1)) as usize].as_static())
-                    .flatten();
-                if !length.is_some_and(|length| (1..=256).contains(&length)) {
-                    return Ok(None);
-                }
-                Ok(Some((
-                    capture_node(matched, "out")?,
-                    removed,
-                    x,
-                    axis,
-                    epsilon,
-                )))
-            },
-            |graph, (div_id, removed, x, axis, epsilon)| {
-                let mut lpnorm = graph.node(div_id).clone();
-                lpnorm.op_type = "LpNormalization".to_string();
-                lpnorm.set_domain(String::new());
-                lpnorm.version = None;
-                lpnorm.set_inputs(vec![Some(x)]);
-                lpnorm.attributes.clear();
-                lpnorm.attributes.insert("p".into(), Attribute::Int(2));
-                lpnorm
-                    .attributes
-                    .insert("axis".into(), Attribute::Int(axis));
-                lpnorm
-                    .attributes
-                    .insert("fused_reduce_chain".into(), Attribute::Int(1));
-                lpnorm
-                    .attributes
-                    .insert("fused_square_rounded".into(), Attribute::Int(1));
-                if let Some(epsilon) = epsilon {
-                    lpnorm
-                        .attributes
-                        .insert("fused_epsilon".into(), Attribute::Float(epsilon));
-                }
-                graph.replace_node(div_id, lpnorm);
-                for node in removed {
-                    graph.remove_node(node);
-                }
-            },
-        )
     }
 }
 
@@ -1336,7 +1219,7 @@ impl CudaLinearAttentionGatingFusion {
         la_id: NodeId,
         io_dtype: DataType,
     ) -> OptimizerResult<Option<BetaSigmoidFold>> {
-        if graph.outputs().contains(&beta) || graph.consumers(beta) != [la_id] {
+        if nxrt_optimizer::selection::private_reader(graph, beta) != Some(la_id) {
             return Ok(None);
         }
         let Some(sigmoid_id) = graph.value(beta).producer() else {
@@ -1569,8 +1452,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 /// ## The rewrite
 ///
 /// For a matching norm this pass rewires each activation input to the narrow
-/// value feeding its `Cast`, retypes the consumed norm outputs to that same
-/// narrow dtype, and bypasses/deletes the surrounding `Cast` nodes. The CUDA
+/// value feeding its `Cast` and binds each consumed result to an existing
+/// narrow output before deleting its surrounding `Cast` nodes. The CUDA
 /// norm kernels already accept fp16/bf16 activations with fp32 accumulation (and
 /// either a narrow or fp32 `gamma`/`scale`), so the fp32 scale weight is left
 /// untouched — the arithmetic is the same fp32-accumulate / narrow-rounded
@@ -1588,7 +1471,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 ///   producer-less initializers or non-activation inputs, so they never match
 ///   and are left alone;
 /// * every consumed norm output feeds only `Cast(→ narrow)` nodes (matching the
-///   activation dtype) and is not a graph output;
+///   activation dtype). No FP32 result is public or captured and at most
+///   one narrowed result per slot is public or captured;
 /// * an optional norm bias is required absent (kept conservative).
 ///
 /// When any condition fails the norm is left exactly as exported. Input `Cast`
@@ -1600,19 +1484,12 @@ pub(crate) struct CudaDropNormalizationCasts;
 /// A planned rewrite of one cast-wrapped normalization node.
 struct NormCastFoldPlan {
     node_id: NodeId,
-    /// The narrow activation storage dtype (fp16 or bf16) the norm is rewired to
-    /// run on directly. Every un-cast activation input and every retyped output
-    /// share this dtype.
-    narrow_dtype: DataType,
-    /// Full input vector with each cast activation input rewired to the pre-cast
-    /// narrow (fp16/bf16) source value.
     new_inputs: Vec<Option<ValueId>>,
-    /// Norm outputs to retype from fp32 to the narrow activation dtype (the
-    /// consumed float results).
-    retyped_outputs: Vec<ValueId>,
-    /// `(cast_output, norm_output, cast_node)` triples: downstream uses of
-    /// `cast_output` are moved onto `norm_output` and the `Cast` is deleted.
-    output_cast_bypass: Vec<(ValueId, ValueId, NodeId)>,
+    /// Keep the actual narrow SSA ports, including externally named results.
+    new_outputs: Vec<Option<ValueId>>,
+    output_casts: Vec<NodeId>,
+    /// Only unobservable duplicates may be redirected to a retained port.
+    aliases: Vec<(ValueId, ValueId)>,
     /// Input `Cast` nodes to delete once they are left with no consumers.
     dead_input_casts: Vec<NodeId>,
 }
@@ -1628,6 +1505,8 @@ impl OptimizationPass for CudaDropNormalizationCasts {
         // its neighbour's plan referenced; re-planning after every rewrite keeps
         // every source value current. Each fold deletes at least one `Cast`, so
         // the loop strictly shrinks the graph and always terminates.
+        // Neither public ports nor captured value IDs change during a fold.
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         let mut changed = false;
         loop {
             let session = MatchSession::new(graph)?;
@@ -1639,7 +1518,7 @@ impl OptimizationPass for CudaDropNormalizationCasts {
                 .collect();
             let Some(plan) = candidates
                 .into_iter()
-                .find_map(|id| self.plan_fold(graph, id, &casts))
+                .find_map(|id| self.plan_fold(graph, id, &casts, &exposed))
             else {
                 break;
             };
@@ -1656,15 +1535,15 @@ impl OptimizationPass for CudaDropNormalizationCasts {
 
 impl CudaDropNormalizationCasts {
     fn apply_fold(&self, graph: &mut Graph, plan: NormCastFoldPlan) {
-        // 1. Rewire the norm onto its pre-cast fp16 activation inputs.
+        // Rewire the norm onto its pre-cast FP16 or BF16 activation inputs.
         let mut node = graph.node(plan.node_id).clone();
         node.set_inputs(plan.new_inputs);
         // `RMSNormalization` (ai.onnx opset 23) is the one supported norm whose
-        // output element type follows the *scale* (`V`), not the activation `X`
+        // output element type follows the *scale* (`V`) independently of activation `X`
         // (`T`) — see the ONNX schema and `rms_norm` in the shape-inference
         // crate. Muse-Glimmer keeps an f32 scale (`Add(Cast(weight_bf16→f32), 1)`)
         // even for its bf16 activations, so re-running shape inference after this
-        // pass would clobber the narrow output we just retyped back to f32 (the
+        // pass would widen the retained narrow output back to f32 (the
         // scale dtype), leaving a bf16-in / f32-out norm the kernel rejects.
         // `SimplifiedLayerNormalization` is the identical operation (RMS scaling,
         // no mean subtraction) whose output follows `X`; both ops map to the same
@@ -1676,21 +1555,17 @@ impl CudaDropNormalizationCasts {
         if node.op_type == "RMSNormalization" && matches!(node.domain(), "" | "ai.onnx") {
             node.op_type = "SimplifiedLayerNormalization".into();
         }
-        graph.replace_node(plan.node_id, node);
-
-        // 2. Retype the consumed float outputs to the narrow activation dtype to
-        //    match the inputs.
-        for output in plan.retyped_outputs {
-            graph.value_mut(output).set_dtype(plan.narrow_dtype);
+        // A graph output or captured branch input cannot be renamed to the
+        // former FP32 result. Transfer its producer in one group replacement.
+        node.set_outputs(plan.new_outputs);
+        for (old, retained) in plan.aliases {
+            graph.replace_all_uses(old, retained);
         }
+        let mut removed = plan.output_casts;
+        removed.push(plan.node_id);
+        let outputs = graph.outputs().iter().copied().collect();
+        graph.replace_node_groups(vec![(removed, node)], &outputs);
 
-        // 3. Bypass and delete the output `Cast` nodes.
-        for (cast_output, norm_output, cast_id) in plan.output_cast_bypass {
-            graph.replace_all_uses(cast_output, norm_output);
-            graph.remove_node(cast_id);
-        }
-
-        // 4. Delete the input `Cast` nodes that are now orphaned.
         for cast_id in plan.dead_input_casts {
             if let Some(cast) = graph.try_node(cast_id) {
                 let cast_output = cast
@@ -1761,6 +1636,7 @@ impl CudaDropNormalizationCasts {
         graph: &Graph,
         node_id: NodeId,
         casts: &CastIndex,
+        exposed: &std::collections::HashSet<ValueId>,
     ) -> Option<NormCastFoldPlan> {
         let node = graph.try_node(node_id)?;
         let activation_indices = Self::activation_input_indices(node)?;
@@ -1796,49 +1672,60 @@ impl CudaDropNormalizationCasts {
                 return None;
             }
             new_inputs[index] = Some(source);
-            dead_input_casts.push(cast_id);
+            if !exposed.contains(&value) {
+                dead_input_casts.push(cast_id);
+            }
         }
         let narrow_dtype = narrow_dtype?;
 
         // Every consumed float output must feed only `Cast(→ narrow)` nodes,
         // where `narrow` matches the activation dtype.
-        let mut retyped_outputs = Vec::new();
-        let mut output_cast_bypass = Vec::new();
-        for output in node.output_values() {
-            if graph.value(output).is_graph_output() {
+        let mut new_outputs = node.outputs().to_vec();
+        let mut output_casts = Vec::new();
+        let mut aliases = Vec::new();
+        for port in &mut new_outputs {
+            let Some(output) = *port else { continue };
+            if exposed.contains(&output) {
                 return None;
             }
-            let consumers = graph.consumers(output);
-            if consumers.is_empty() {
-                continue;
-            }
-            for consumer in &consumers {
-                let cast = graph.try_node(*consumer)?;
-                let &(source, cast_output) = casts.get(consumer)?;
+            let mut narrow = Vec::new();
+            let mut public = None;
+            for consumer in graph.consumers(output) {
+                let cast = graph.try_node(consumer)?;
+                let &(source, result) = casts.get(&consumer)?;
                 debug_assert_eq!(source, output);
                 if cast_target(cast)? != narrow_dtype
-                    || StandaloneCudaRewrite::protects_uses_of(graph, cast_output)
+                    || graph.value(result).dtype() != narrow_dtype
+                    || StandaloneCudaRewrite::protects_uses_of(graph, result)
                 {
                     return None;
                 }
-                output_cast_bypass.push((cast_output, output, *consumer));
+                // One norm slot cannot define two different externally visible names.
+                if exposed.contains(&result) && public.replace(result).is_some() {
+                    return None;
+                }
+                narrow.push(result);
+                output_casts.push(consumer);
             }
-            retyped_outputs.push(output);
+            if let Some(retained) = public.or_else(|| narrow.first().copied()) {
+                *port = Some(retained);
+                aliases.extend(
+                    narrow
+                        .into_iter()
+                        .filter(|&v| v != retained)
+                        .map(|v| (v, retained)),
+                );
+            }
         }
-
-        // The primary (normalized) output must actually be one we retyped; the
-        // kernel requires the output dtype to match the narrow input dtype.
-        let primary = node.outputs().first().copied().flatten()?;
-        if !retyped_outputs.contains(&primary) {
+        if new_outputs.first()?.is_none() || new_outputs[0] == node.outputs()[0] {
             return None;
         }
-
         Some(NormCastFoldPlan {
             node_id,
-            narrow_dtype,
             new_inputs,
-            retyped_outputs,
-            output_cast_bypass,
+            new_outputs,
+            output_casts,
+            aliases,
             dead_input_casts,
         })
     }
@@ -1940,7 +1827,7 @@ impl OptimizationPass for CudaSkipRmsNormFusion {
                     CudaRewriteTarget::Standalone => StandaloneCudaRewrite::stamp_with_epsilon(
                         &mut skip,
                         "SkipSimplifiedLayerNormalization",
-                        Some(plan.epsilon),
+                        plan.epsilon,
                     ),
                     CudaRewriteTarget::OrtPlugin => {
                         skip.set_domain(MICROSOFT_DOMAIN);
@@ -2078,11 +1965,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
         {
             return Ok(());
         }
-        let captured = graph
-            .captured_inputs_by_node()
-            .into_values()
-            .flatten()
-            .collect::<std::collections::HashSet<_>>();
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         let changed = SKIP_RMSNORM.rewrite(
             graph,
             |graph, matched| {
@@ -2110,9 +1993,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
                         .keys()
                         .all(|key| matches!(key.as_str(), "stash_type" | "epsilon" | "axis"))
                     || !matches!(rms.attr("stash_type"), None | Some(Attribute::Int(1)))
-                    || [*sum, *y]
-                        .into_iter()
-                        .any(|id| graph.outputs().contains(&id) || captured.contains(&id))
+                    || [*sum, *y].into_iter().any(|id| exposed.contains(&id))
                 {
                     return Ok(None);
                 }
@@ -2151,7 +2032,7 @@ impl OptimizationPass for CudaFp32ResidualRmsFusion {
                     vec![Some(*a), Some(*b), Some(*scale)],
                     vec![*y, *sum],
                 );
-                StandaloneCudaRewrite::stamp_with_epsilon(&mut fused, op, Some(epsilon));
+                StandaloneCudaRewrite::stamp_with_epsilon(&mut fused, op, epsilon);
                 Ok(Some((add_id, rms_id, fused)))
             },
             |graph, (add_id, rms_id, fused)| {
@@ -2668,9 +2549,8 @@ impl OptimizationPass for CudaDropIdentityCast {
     }
 }
 
-///
-/// Only the exact QKV-style decode pattern is fused: a `MatMulNBits` with no
-/// zero-points / group-index / existing bias, whose sole consumer is a plain
+/// Match a `MatMulNBits` with optional zero points and no group index or
+/// existing bias. Its sole consumer must be a plain
 /// two-input `Add` against a 1-D initializer bias of shape `[N]` and matching
 /// element type. The fused node keeps its standard `MatMulNBits` op type (so
 /// ordinary shape inference and non-CUDA fallback are unaffected) and gains the
@@ -2685,163 +2565,21 @@ impl OptimizationPass for CudaMatMulNBitsBiasFusion {
     }
 
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = MATMUL_NBITS_BIAS.rewrite(
+        rewrite_matmul_nbits_bias(
+            "com.microsoft",
+            None,
             graph,
-            |graph, matched| {
-                let add_id = capture_node(matched, "out")?;
-                if !graph.node(add_id).attributes.is_empty() {
-                    return Ok(None);
-                }
-                Ok(self.plan_fold(
-                    graph,
-                    add_id,
-                    capture_node(matched, "projection")?,
-                    capture_value(matched, "projection")?,
-                    capture_value(matched, "bias")?,
-                ))
+            |g, op| {
+                // Group indices have no fused launch. Capture requires a persistent bank.
+                op.group_index.is_none()
+                    && g.is_constant_initializer(op.bias)
+                    && !StandaloneCudaRewrite::protects_uses_of(g, op.result)
             },
-            |graph, plan| {
-                // Rewire `add_out`'s consumers (and any graph-output slot) onto the
-                // MatMulNBits output, drop the now-dead Add, then rebuild the
-                // MatMulNBits node with the bias slot populated. Ordering keeps the
-                // arena free of dangling values at every step. The surviving value
-                // inherits the Add output's name so downstream/output binding by
-                // name is unaffected.
-                let downstream_name = graph.value(plan.add_out).name.clone();
-                graph.replace_all_uses(plan.add_out, plan.matmul_out);
-                graph.remove_node(plan.add_id);
-                if downstream_name.is_some() {
-                    graph.value_mut(plan.matmul_out).set_name(downstream_name);
-                }
-
-                let mut fused = graph.node(plan.matmul_id).clone();
-                fused.set_inputs(vec![
-                    plan.matmul_inputs[0],
-                    plan.matmul_inputs[1],
-                    plan.matmul_inputs[2],
-                    // Zero-points, when the source node had them. The folded bias is
-                    // an output-side epilogue and does not interact with dequant, so
-                    // this input passes straight through.
-                    plan.matmul_inputs[3],
-                    // Group index: the fold declines any node that has one, so this
-                    // slot is always empty here.
-                    None,
-                    Some(plan.bias),
-                ]);
-                fused
-                    .attributes
+            |n| {
+                n.attributes
                     .insert(MATMUL_NBITS_FOLDED_BIAS_ATTR.into(), Attribute::Int(1));
-                graph.replace_node(plan.matmul_id, fused);
             },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
-struct BiasFoldPlan {
-    add_id: NodeId,
-    matmul_id: NodeId,
-    matmul_inputs: [Option<ValueId>; 4],
-    matmul_out: ValueId,
-    add_out: ValueId,
-    bias: ValueId,
-}
-
-impl CudaMatMulNBitsBiasFusion {
-    fn plan_fold(
-        &self,
-        graph: &Graph,
-        add_id: NodeId,
-        matmul_id: NodeId,
-        matmul_out: ValueId,
-        bias: ValueId,
-    ) -> Option<BiasFoldPlan> {
-        let add = graph.try_node(add_id)?;
-        let add_out = add.outputs()[0]?;
-        if StandaloneCudaRewrite::protects_uses_of(graph, add_out) {
-            return None;
-        }
-
-        // The GEMV output must feed only this Add and must not escape as a
-        // graph output (folding would otherwise drop an observable value).
-        if graph.consumers(matmul_out).len() != 1 || graph.value(matmul_out).is_graph_output() {
-            return None;
-        }
-
-        let matmul = graph.node(matmul_id);
-        // The folded bias is an output-side epilogue — the kernel reproduces
-        // `fp16(fp16(acc) + bias)` after the GEMV completes (see
-        // `fold_bias_post_round`) — so it is orthogonal to how the weights were
-        // dequantized. Zero-points are therefore fine; what must be absent is a
-        // group index (input 4, which the fused entry does not thread through)
-        // and a pre-existing bias (input 5, which this fold would double-apply).
-        //
-        // This gate used to require exactly the A/B/scales form, which silently
-        // excluded every asymmetrically-quantized model. On qwen2.5-0.5B that
-        // left 72 QKV bias `Add`s running as separate kernels at ~24% of decode
-        // time, each costing about as much as the int4 GEMV it followed.
-        const MATMUL_NBITS_ZERO_POINTS_INPUT: usize = 3;
-        const MATMUL_NBITS_GROUP_INDEX_INPUT: usize = 4;
-        if matmul.inputs().len() > MATMUL_NBITS_GROUP_INDEX_INPUT
-            && matmul
-                .inputs()
-                .iter()
-                .skip(MATMUL_NBITS_GROUP_INDEX_INPUT)
-                .any(Option::is_some)
-        {
-            return None;
-        }
-        if matmul.inputs().first().copied().flatten().is_none()
-            || matmul.inputs().get(1).copied().flatten().is_none()
-            || matmul.inputs().get(2).copied().flatten().is_none()
-        {
-            return None;
-        }
-        let zero_points = matmul
-            .inputs()
-            .get(MATMUL_NBITS_ZERO_POINTS_INPUT)
-            .copied()
-            .flatten();
-        let n = matmul.attr("N").and_then(Attribute::as_int)? as usize;
-
-        // Bias must be a persistent 1-D `[N]` initializer whose element type
-        // matches the GEMV output, so the fused node is capture-safe and the
-        // epilogue add is well-typed.
-        if !graph.initializers().contains_key(&bias) {
-            return None;
-        }
-        let bias_value = graph.value(bias);
-        let out_value = graph.value(matmul_out);
-        if bias_value.dtype() != out_value.dtype()
-            || !matches!(
-                bias_value.dtype(),
-                DataType::Float16 | DataType::Float32 | DataType::BFloat16
-            )
-        {
-            return None;
-        }
-        let bias_dims = nxrt_ir::as_static_shape(bias_value.shape())?;
-        if bias_dims != [n] {
-            return None;
-        }
-
-        Some(BiasFoldPlan {
-            add_id,
-            matmul_id,
-            matmul_inputs: [
-                matmul.inputs()[0],
-                matmul.inputs()[1],
-                matmul.inputs()[2],
-                zero_points,
-            ],
-            matmul_out,
-            add_out,
-            bias,
-        })
+        )
     }
 }
 
@@ -3169,22 +2907,24 @@ impl OptimizationPass for CudaSkipRmsNormMatMulFusion {
             //    bias, so its gamma lands at slot 6.
             for following_id in &plan.following_ids {
                 let mut fused = graph.node(*following_id).clone();
-                let gamma_slot = if fused.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some() {
-                    5
-                } else {
-                    6
-                };
+                let gamma_slot = if paired(&fused) { 5 } else { 6 };
                 while fused.inputs().len() <= gamma_slot {
                     fused.push_input(None);
                 }
                 fused.set_input(gamma_slot, Some(plan.gamma));
-                fused
-                    .attributes
-                    .insert(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR.into(), Attribute::Int(1));
-                fused.attributes.insert(
-                    MATMUL_NBITS_RMSNORM_EPSILON_ATTR.into(),
-                    Attribute::Float(plan.epsilon),
-                );
+                if native_pair(&fused) {
+                    fused
+                        .attributes
+                        .insert("epsilon".into(), Attribute::Float(plan.epsilon));
+                } else {
+                    fused
+                        .attributes
+                        .insert(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR.into(), Attribute::Int(1));
+                    fused.attributes.insert(
+                        MATMUL_NBITS_RMSNORM_EPSILON_ATTR.into(),
+                        Attribute::Float(plan.epsilon),
+                    );
+                }
                 graph.replace_node(*following_id, fused);
             }
 
@@ -3320,7 +3060,10 @@ impl CudaSkipRmsNormMatMulFusion {
 
         if graph.value(normalized_out).is_graph_output()
             || captured.contains(&normalized_out)
-            || StandaloneCudaRewrite::protects_uses_of(graph, normalized_out)
+            || graph.consumers(normalized_out).iter().any(|&id| {
+                let node = graph.node(id);
+                StandaloneCudaRewrite::matches(node) && !native_pair(node)
+            })
         {
             return None;
         }
@@ -3483,10 +3226,12 @@ impl CudaSkipRmsNormMatMulFusion {
         if !projections.contains(&producer) {
             return Err("producer is not a com.microsoft MatMulNBits");
         }
-        if node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some() {
+        if paired(node) {
             return Err("producer already carries the gate/up SwiGLU fusion");
         }
-        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some() {
+        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()
+            || (native_pair(node) && node.attr("epsilon").is_some())
+        {
             return Err("producer already carries an RMSNorm prologue");
         }
         // A/B/scales with an optional asymmetric zero point (slot 3); no group
@@ -3533,11 +3278,14 @@ impl CudaSkipRmsNormMatMulFusion {
         let Some(node) = graph.try_node(id) else {
             return false;
         };
-        if !projections.contains(&id) {
+        let typed_pair = native_pair(node) && StandaloneCudaRewrite::selected(graph, node);
+        if !projections.contains(&id) && !typed_pair {
             return false;
         }
         // A node that already carries the RMS prologue cannot take a second one.
-        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some() {
+        if node.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_some()
+            || (native_pair(node) && node.attr("epsilon").is_some())
+        {
             return false;
         }
         if !self.is_fusable_bits_fp16_matmul(graph, node) {
@@ -3556,7 +3304,7 @@ impl CudaSkipRmsNormMatMulFusion {
         // slot and both projections' zero points for asymmetric weights; the up
         // scales at slot 4 are legitimate, so the plain zero-point/group-index
         // slot checks below do not apply.
-        if node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some() {
+        if paired(node) {
             let value_count = node.input_values().count();
             return (value_count == 5 || value_count == 7) && k <= n;
         }
@@ -3651,8 +3399,9 @@ impl OptimizationPass for CudaSwiGluFusion {
                 let silu = graph.node(silu_id);
                 let mul = graph.node(mul_id);
                 if !Self::is_silu(silu)
-                    || graph.outputs().contains(&silu_output)
-                    || graph.consumers(silu_output) != [mul_id]
+                    || mul.has_runtime_artifact()
+                    || !mul.overload.is_empty()
+                    || nxrt_optimizer::selection::private_reader(graph, silu_output) != Some(mul_id)
                     || !mul.attributes.is_empty()
                 {
                     return Ok(None);
@@ -3680,15 +3429,20 @@ impl OptimizationPass for CudaSwiGluFusion {
                 let mul = graph.node(mul_id);
                 let mut fused = mul.clone();
                 fused.set_inputs(vec![Some(gate), Some(up)]);
-                fused
-                    .attributes
-                    .insert(SILU_MUL_FUSION_ATTR.into(), Attribute::Int(1));
-                if decomposed {
+                if matches!(self.0, CudaRewriteTarget::Standalone) {
+                    StandaloneCudaRewrite::stamp(&mut fused, SILU_MUL_OP);
                     fused
                         .attributes
-                        .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
-                    if graph.node(silu_id).requires_runtime_artifact() {
-                        fused.set_required_runtime_artifact(Arc::new(StandaloneDecomposedSwiGlu));
+                        .insert(ROUND_SIGMOID.into(), Attribute::Int(decomposed.into()));
+                    graph.ensure_opset_import(CUDA_DOMAIN, 1);
+                } else {
+                    fused
+                        .attributes
+                        .insert(SILU_MUL_FUSION_ATTR.into(), Attribute::Int(1));
+                    if decomposed {
+                        fused
+                            .attributes
+                            .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
                     }
                 }
                 graph.replace_node(mul_id, fused);
@@ -3703,30 +3457,12 @@ impl OptimizationPass for CudaSwiGluFusion {
     }
 }
 
-/// Fuse the paired gate/up projections plus their `Silu(gate) * up` (SwiGLU)
-/// into one synthetic `MatMulNBits` node consumed by a dedicated CUDA kernel.
-///
-/// Runs *after* [`CudaSwiGluFusion`], so the trailing multiply is already the
-/// tagged two-input `Mul[_cuda_silu_mul](gate, up)`. When `gate` and `up` are
-/// each produced by a three- or four-input `MatMulNBits` sharing the *same*
-/// activation, structurally paired (`gate.N == up.N`, `gate.K == up.K`), and
-/// compatible with the paired kernel (block-32, 4-bit, fp16 activation/scales/
-/// output, persistent weights), the three ops collapse into a single node
-/// marked [`GATE_UP_SWIGLU_FUSION_ATTR`] whose inputs are
-/// `[x, W_gate, scales_gate, W_up, scales_up]` for symmetric weights, or those
-/// five plus a reserved gamma slot and both projections' asymmetric zero points
-/// (`[.., None, zp_gate, zp_up]`) for asymmetric weights. The paired kernel
-/// reads the activation once, runs both GEMVs (dequantizing `(code - zp) *
-/// scale`), and writes `silu(gate)*up` directly — reproducing the two-op fp16
-/// rounding so greedy tokens stay byte-identical.
-///
-/// The gate is purely structural + capability: it detects the op/topology
-/// pattern and checks dtype/shape *compatibility*, never a specific model's
-/// `K`/`N`. Any shape/dtype/structure mismatch leaves the separate GEMVs +
-/// tagged `silu_mul` in place (the existing fallback path), so the pass never
-/// misfires.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaGateUpSwiGluFusion;
+/// Fuse compatible block-32 int4 projections and their SwiGLU. Native
+/// GateUpQ4 has ordered activation, gate weight/scale, up weight/scale,
+/// optional RMS gamma and a pair of optional packed zero points. The
+/// ORT checkpoint retains the MatMulNBits shape rule.
+#[derive(Clone, Copy, Debug)]
+struct CudaGateUpSwiGluFusion(CudaRewriteTarget);
 
 struct GateUpSwiGluPlan {
     mul_id: NodeId,
@@ -3758,12 +3494,17 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
             |graph, matched| {
                 let mul_id = capture_node(matched, "out")?;
                 let product = graph.node(mul_id);
-                let fused_mul = product.op_type == "Mul"
+                let fused_mul = matches!(self.0, CudaRewriteTarget::OrtPlugin)
+                    && product.op_type == "Mul"
                     && product
                         .attr(SILU_MUL_FUSION_ATTR)
                         .and_then(Attribute::as_int)
                         == Some(1);
-                if !fused_mul && !nxrt_ir::standard_math::is_unit_swiglu(graph, product) {
+                let native = matches!(self.0, CudaRewriteTarget::Standalone)
+                    && product.op_type == SILU_MUL_OP
+                    && StandaloneCudaRewrite::selected(graph, product);
+                if !fused_mul && !native && !nxrt_ir::standard_math::is_unit_swiglu(graph, product)
+                {
                     return Ok(None);
                 }
                 Ok(self.plan_fuse(
@@ -3799,15 +3540,25 @@ impl OptimizationPass for CudaGateUpSwiGluFusion {
                     fused.push_input(Some(up_zp));
                 }
                 fused.set_outputs(graph.node(plan.mul_id).outputs().to_vec());
-                fused
-                    .attributes
-                    .insert(GATE_UP_SWIGLU_FUSION_ATTR.into(), Attribute::Int(1));
-                if plan.decomposed_silu {
+                if matches!(self.0, CudaRewriteTarget::Standalone) {
+                    StandaloneCudaRewrite::stamp(&mut fused, GATE_UP_OP);
                     fused
                         .attributes
-                        .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
-                    if graph.node(plan.mul_id).requires_runtime_artifact() {
-                        fused.set_required_runtime_artifact(Arc::new(StandaloneDecomposedSwiGlu));
+                        .retain(|key, _| matches!(key.as_str(), "K" | "N" | "block_size"));
+                    fused.attributes.insert("bits".into(), Attribute::Int(4));
+                    fused.attributes.insert(
+                        ROUND_SIGMOID.into(),
+                        Attribute::Int(plan.decomposed_silu.into()),
+                    );
+                    graph.ensure_opset_import(CUDA_DOMAIN, 1);
+                } else {
+                    fused
+                        .attributes
+                        .insert(GATE_UP_SWIGLU_FUSION_ATTR.into(), Attribute::Int(1));
+                    if plan.decomposed_silu {
+                        fused
+                            .attributes
+                            .insert(DECOMPOSED_SILU_ATTR.into(), Attribute::Int(1));
                     }
                 }
                 graph.replace_node(plan.mul_id, fused);
@@ -3844,7 +3595,7 @@ impl CudaGateUpSwiGluFusion {
         // Each projection output must feed only this multiply and must not
         // escape as a graph output.
         for out in [gate_out, up_out] {
-            if graph.consumers(out).len() != 1 || graph.value(out).is_graph_output() {
+            if nxrt_optimizer::selection::private_reader(graph, out) != Some(mul_id) {
                 return None;
             }
         }
@@ -3879,7 +3630,7 @@ impl CudaGateUpSwiGluFusion {
             up_zero_points: up.zero_points,
             gate_out,
             up_out,
-            decomposed_silu: mul.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int) == Some(1),
+            decomposed_silu: round_sigmoid(mul),
         })
     }
 
@@ -3889,6 +3640,22 @@ impl CudaGateUpSwiGluFusion {
     /// structural pairing.
     fn eligible_projection(&self, graph: &Graph, matmul_id: NodeId) -> Option<Projection> {
         let matmul = graph.try_node(matmul_id)?;
+        if matmul.outputs().len() != 1
+            || matmul.has_runtime_artifact()
+            || !matmul.overload.is_empty()
+            || matmul
+                .attr("weight_prepacked")
+                .is_some_and(|a| a.as_int() != Some(0))
+            || matmul
+                .attr(nxrt_optimizer::quantized_matmul::ROUND_AFFINE_WEIGHTS)
+                .is_some_and(|a| a.as_int() != Some(0))
+            || matmul
+                .attr("accuracy_level")
+                .is_some_and(|a| !matches!(a.as_int(), Some(0..=4)))
+        {
+            return None;
+        }
+
         // A/B/scales with an optional asymmetric zero-point (slot 3). The paired
         // kernel dequantizes `(code - zp) * scale` per block, so a 4-input
         // MatMulNBits (Phi-4-mini) fuses just like the 3-input symmetric form
@@ -3939,20 +3706,31 @@ impl CudaGateUpSwiGluFusion {
         {
             return None;
         }
-        if !graph.initializers().contains_key(&weight)
-            || !graph.initializers().contains_key(&scales)
-        {
+        if !private::packed_owner(graph, weight) || !private::packed_owner(graph, scales) {
             return None;
         }
         // A persistent zero point (uint8 initializer) is required when present so
         // the fused kernel's fixed device signature stays capture-safe.
         if let Some(zero_points) = zero_points
             && (graph.value(zero_points).dtype() != DataType::Uint8
-                || !graph.initializers().contains_key(&zero_points))
+                || !private::packed_owner(graph, zero_points))
         {
             return None;
         }
 
+        if matches!(self.0, CudaRewriteTarget::Standalone)
+            && (graph.value(weight).tensor_dtype() != Some(DataType::Uint8)
+                || graph.value(activation).shape().last() != Some(&Dim::Static(k))
+                || !private::projection_shape(
+                    k,
+                    n,
+                    graph.value(weight).shape(),
+                    graph.value(scales).shape(),
+                    zero_points.map(|id| graph.value(id).shape()),
+                ))
+        {
+            return None;
+        }
         Some(Projection {
             activation,
             weight,
@@ -5301,7 +5079,7 @@ mod tests {
             let mut altered = skip.clone();
             altered
                 .attributes
-                .insert("epsilon".into(), Attribute::Float(0.1));
+                .insert("epsilon".into(), Attribute::Float(f32::NAN));
             assert!(StandaloneCudaRewrite::validate(&altered).is_err());
             assert_eq!(
                 skip.inputs(),
@@ -5426,7 +5204,7 @@ mod tests {
         // marker this pass writes, also blocked the paired gate/up GEMV.
         for alpha in [None, Some(1.0)] {
             let mut graph = swish_swiglu_graph(alpha);
-            CudaSwiGluFusion
+            CudaSwiGluFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
 
@@ -5448,7 +5226,7 @@ mod tests {
         // fused kernel hard-codes that. Anything else must stay separate rather
         // than silently computing a different activation.
         let mut graph = swish_swiglu_graph(Some(1.702));
-        CudaSwiGluFusion
+        CudaSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5464,7 +5242,7 @@ mod tests {
     #[test]
     fn fuses_equal_shape_silu_mul() {
         let mut graph = swiglu_graph(DataType::Float16, 7, 7);
-        CudaSwiGluFusion
+        CudaSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5482,7 +5260,7 @@ mod tests {
     #[test]
     fn leaves_broadcast_silu_mul_separate() {
         let mut graph = swiglu_graph(DataType::Float16, 7, 1);
-        CudaSwiGluFusion
+        CudaSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5552,19 +5330,26 @@ mod tests {
                     assert!(silu.runtime_artifact::<OrtDecomposedSilu>().is_some());
                     assert!(!graph.opset_imports().contains_key(CUDA_DOMAIN));
                 }
-                CudaSwiGluFusion
+                CudaSwiGluFusion(target)
                     .run(&mut graph, &PassContext::new())
                     .unwrap();
 
                 assert_eq!(graph.num_nodes(), 1, "Sigmoid + inner Mul must be removed");
                 let fused = graph.nodes().values().next().unwrap();
-                assert_eq!(fused.op_type, "Mul");
+
                 assert_eq!(
                     fused.inputs(),
                     graph.inputs().iter().copied().map(Some).collect::<Vec<_>>()
                 );
-                for marker in [SILU_MUL_FUSION_ATTR, DECOMPOSED_SILU_ATTR] {
-                    assert_eq!(fused.attr(marker).and_then(Attribute::as_int), Some(1));
+                if matches!(target, CudaRewriteTarget::Standalone) {
+                    assert_eq!(fused.op_type, SILU_MUL_OP);
+                    assert!(round_sigmoid(fused));
+                    assert!(StandaloneCudaRewrite::selected(&graph, fused));
+                } else {
+                    assert_eq!(fused.op_type, "Mul");
+                    for marker in [SILU_MUL_FUSION_ATTR, DECOMPOSED_SILU_ATTR] {
+                        assert_eq!(fused.attr(marker).and_then(Attribute::as_int), Some(1));
+                    }
                 }
                 graph.validate().unwrap();
             }
@@ -5587,7 +5372,7 @@ mod tests {
             CudaSiluFusion(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
-            CudaSwiGluFusion
+            CudaSwiGluFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
 
@@ -5628,31 +5413,34 @@ mod tests {
     }
 
     #[test]
-    fn decomposed_swiglu_cannot_hide_a_runtime_only_activation_from_export() {
-        let export = PassContext::new().with_serializable_graph();
-        let normal = PassContext::new();
+    fn decomposed_swiglu_reloads_at_both_native_boundaries() {
         let mut graph = decomposed_swiglu_glue_graph(DataType::Float16);
         CudaSiluFusion(CudaRewriteTarget::Standalone)
-            .run(&mut graph, &normal)
+            .run(&mut graph, &PassContext::new())
             .unwrap();
-        CudaSwiGluFusion.run(&mut graph, &export).unwrap();
+        let pass = CudaSwiGluFusion(CudaRewriteTarget::Standalone);
+        pass.run(&mut graph, &PassContext::new().with_serializable_graph())
+            .unwrap();
         assert_eq!(graph.num_nodes(), 2);
-        let encode_error = |graph: &Graph| {
-            nxrt_loader::encode_model(&nxrt_loader::Model::new(graph))
-                .unwrap_err()
-                .to_string()
-        };
-        assert!(encode_error(&graph).contains("DecomposedSilu"));
-
-        CudaSwiGluFusion.run(&mut graph, &normal).unwrap();
-        assert_eq!(graph.num_nodes(), 1);
+        let mut graph = reload(graph);
+        let silu = graph
+            .nodes()
+            .values()
+            .find(|n| n.domain() == CUDA_DOMAIN)
+            .unwrap();
+        assert!(StandaloneCudaRewrite::selected(&graph, silu));
+        pass.run(&mut graph, &PassContext::new()).unwrap();
+        let graph = reload(graph);
         let node = graph.nodes().values().next().unwrap();
-        assert_eq!(
-            node.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert!(node.requires_runtime_artifact());
-        assert!(encode_error(&graph).contains("requires a runtime-only artifact"));
+        assert_eq!(node.op_type, SILU_MUL_OP);
+        assert!(round_sigmoid(node));
+        assert!(StandaloneCudaRewrite::selected(&graph, node));
+    }
+
+    fn reload(graph: Graph) -> Graph {
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+        drop(graph);
+        nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap()
     }
 
     #[test]
@@ -5772,7 +5560,7 @@ mod tests {
     #[test]
     fn fuses_fp16_reciprocal_of_sqrt() {
         let (mut graph, denom, _root) = rsqrt_glue_graph(DataType::Float16);
-        CudaRsqrtFusion
+        CudaRsqrtFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5791,11 +5579,7 @@ mod tests {
             recip.is_default_domain(),
             "node stays a standard Reciprocal"
         );
-        assert_eq!(
-            recip.attr(CUDA_RSQRT_ATTR).and_then(Attribute::as_int),
-            Some(1),
-            "fused Reciprocal must carry the rsqrt marker"
-        );
+        assert!(recip.runtime_artifact::<OrtRsqrt>().is_some());
         // Reciprocal now reads the pre-Sqrt value ("denom"), not the Sqrt output.
         assert_eq!(recip.inputs()[0], Some(denom));
         assert!(graph.validate().is_ok());
@@ -5810,7 +5594,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(root)], vec![sink]));
         graph.add_output(sink);
 
-        CudaRsqrtFusion
+        CudaRsqrtFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -5822,7 +5606,7 @@ mod tests {
                 .nodes()
                 .values()
                 .filter(|n| n.op_type == "Reciprocal")
-                .all(|n| n.attr(CUDA_RSQRT_ATTR).is_none()),
+                .all(|n| n.runtime_artifact::<OrtRsqrt>().is_none()),
             "Reciprocal must not be retagged when Sqrt escapes"
         );
     }
@@ -5862,7 +5646,7 @@ mod tests {
         let (mut graph, _sq, _nrm) = l2_norm_glue_graph(DataType::BFloat16, 8);
         let x = value_id_by_name(&graph, "x");
         let output = value_id_by_name(&graph, "output");
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5912,11 +5696,8 @@ mod tests {
             Some(-1),
             "axis carried over from the ReduceSumSquare axes"
         );
-        assert_eq!(
-            lp.attr("fused_reduce_chain").and_then(Attribute::as_int),
-            Some(1),
-            "fused node is marked to run the byte-faithful L2-normalize kernel"
-        );
+        let artifact = lp.runtime_artifact::<OrtL2>().unwrap();
+        assert!(!artifact.square_rounded && artifact.epsilon.is_none());
         assert!(graph.validate().is_ok());
     }
 
@@ -5999,13 +5780,138 @@ mod tests {
     }
 
     #[test]
+    fn rounding_chains_reload_without_source_or_checkpoint() {
+        for (mut graph, op, square, eps) in [
+            (rsqrt_glue_graph(DataType::Float16).0, RSQRT_OP, None, None),
+            (
+                l2_norm_glue_graph(DataType::BFloat16, 512).0,
+                L2_OP,
+                Some(0),
+                None,
+            ),
+            (l2_square_glue_graph(256, None).0, L2_OP, Some(1), None),
+            (
+                l2_square_glue_graph(64, Some((0f32.to_le_bytes().to_vec(), true))).0,
+                L2_OP,
+                Some(1),
+                Some(0.),
+            ),
+            (
+                l2_square_glue_graph(128, Some((1e-6f32.to_le_bytes().to_vec(), false))).0,
+                L2_OP,
+                Some(1),
+                Some(1e-6),
+            ),
+        ] {
+            let target = CudaRewriteTarget::Standalone;
+            CudaRsqrtFusion(target)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            CudaL2NormalizeFusion(target)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let graph = reload(graph);
+            let n = graph
+                .nodes()
+                .values()
+                .find(|n| n.domain() == CUDA_DOMAIN)
+                .unwrap();
+            assert_eq!(n.op_type, op);
+            assert_eq!(n.attr("round_square").and_then(Attribute::as_int), square);
+            assert_eq!(n.attr("epsilon").and_then(Attribute::as_float), eps);
+            assert!(StandaloneCudaRewrite::selected(&graph, n));
+            if op == L2_OP {
+                let mut bad = n.clone();
+                bad.attributes.insert("axis".into(), Attribute::Int(2));
+                assert!(!StandaloneCudaRewrite::accepts(
+                    &bad,
+                    &[static_shape([1, 128])],
+                    &[DataType::Float32]
+                ));
+                if square == Some(1) {
+                    assert!(!StandaloneCudaRewrite::accepts(
+                        n,
+                        &[static_shape([1, 257])],
+                        &[DataType::Float32]
+                    ));
+                }
+                bad.attributes
+                    .insert("epsilon".into(), Attribute::Float(f32::NAN));
+                assert!(StandaloneCudaRewrite::validate(&bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_chains_preserve_portable_export_and_size_symbolic_rows() {
+        for target in [CudaRewriteTarget::Standalone, CudaRewriteTarget::OrtPlugin] {
+            for (mut graph, pass) in [
+                (
+                    rsqrt_glue_graph(DataType::BFloat16).0,
+                    Box::new(CudaRsqrtFusion(target)) as Box<dyn OptimizationPass>,
+                ),
+                (
+                    l2_square_glue_graph(128, None).0,
+                    Box::new(CudaL2NormalizeFusion(target)),
+                ),
+            ] {
+                let before = graph.num_nodes();
+                pass.run(&mut graph, &PassContext::new().with_serializable_graph())
+                    .unwrap();
+                assert_eq!(reload(graph.clone()).num_nodes(), before);
+                let batch = graph.create_symbol(Some("batch".into()));
+                let ids: Vec<_> = graph.values().keys().collect();
+                for id in ids {
+                    let mut shape = graph.value(id).shape().to_vec();
+                    if shape.len() == 2 {
+                        shape[0] = Dim::Symbolic(batch);
+                        graph.value_mut(id).set_shape(shape);
+                    }
+                }
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+                assert!(graph.num_nodes() < before);
+                if matches!(target, CudaRewriteTarget::Standalone) {
+                    let loaded = reload(graph);
+                    let call = loaded
+                        .nodes()
+                        .values()
+                        .find(|n| n.domain() == CUDA_DOMAIN)
+                        .unwrap();
+                    assert!(StandaloneCudaRewrite::needs_sizing(&loaded, call).unwrap());
+                } else {
+                    assert!(graph.nodes().values().any(|n| n.has_runtime_artifact()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_chains_keep_overridable_literals_and_escaping_values() {
+        for name in ["eps", "axes", "sum"] {
+            let (mut graph, _) =
+                l2_square_glue_graph(128, Some((1e-6f32.to_le_bytes().to_vec(), false)));
+            let v = value_id_by_name(&graph, name);
+            if name == "sum" {
+                graph.add_output(v);
+            } else {
+                graph.add_input(v);
+            }
+            let before = graph.num_nodes();
+            CudaL2NormalizeFusion(CudaRewriteTarget::Standalone)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.num_nodes(), before, "{name}");
+            assert!(graph.opset_import(CUDA_DOMAIN).is_none());
+        }
+    }
+    #[test]
     fn fuses_mul_square_l2_normalize_with_and_without_epsilon() {
         let eps = 1.0e-6f32.to_le_bytes().to_vec();
         for epsilon in [None, Some((eps.clone(), false)), Some((eps.clone(), true))] {
             let with_eps = epsilon.is_some();
             let (mut graph, _) = l2_square_glue_graph(128, epsilon);
             let x = value_id_by_name(&graph, "x");
-            CudaL2NormalizeFusion
+            CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(
@@ -6017,18 +5923,9 @@ mod tests {
             assert_eq!(lp.op_type, "LpNormalization");
             assert_eq!(lp.inputs(), vec![Some(x)]);
             assert_eq!(lp.attr("axis").and_then(Attribute::as_int), Some(-1));
-            assert_eq!(
-                lp.attr("fused_reduce_chain").and_then(Attribute::as_int),
-                Some(1)
-            );
-            assert_eq!(
-                lp.attr("fused_square_rounded").and_then(Attribute::as_int),
-                Some(1)
-            );
-            assert_eq!(
-                lp.attr("fused_epsilon").and_then(Attribute::as_float),
-                with_eps.then_some(1.0e-6)
-            );
+            let artifact = lp.runtime_artifact::<OrtL2>().unwrap();
+            assert!(artifact.square_rounded);
+            assert_eq!(artifact.epsilon, with_eps.then_some(1.0e-6));
             assert!(graph.validate().is_ok());
         }
     }
@@ -6077,7 +5974,7 @@ mod tests {
             ("identity reduce", identity),
         ] {
             let before = graph.num_nodes();
-            CudaL2NormalizeFusion
+            CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.num_nodes(), before, "{label} must stay unfused");
@@ -6107,7 +6004,7 @@ mod tests {
         rss.attributes.remove("axes");
         graph.replace_node(rss_id, rss);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let lp = graph
@@ -6131,7 +6028,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(nrm)], vec![sink]));
         graph.add_output(sink);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -6169,7 +6066,7 @@ mod tests {
         div.set_input(0, Some(other)); // divide a *different* tensor by ‖x‖₂
         graph.replace_node(div_id, div);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -6795,6 +6692,56 @@ mod tests {
         assert!(graph.validate().is_ok());
     }
 
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn cuda_post_bias_respects_ablation() {
+        use nxrt_optimizer::ablation::Ablation;
+        let rule = crate::fusion::Rules::CudaMatMulNBitsBiasFusion;
+        for enabled in [false, true] {
+            let mut graph = qkv_bias_graph(DataType::Float16, 32, true);
+            let result = graph.outputs()[0];
+            let mut policy = Ablation::default()
+                .observed()
+                .with_registry(crate::fusion::Rules::RULES);
+            if !enabled {
+                policy = policy.without_exact([rule.clone()]);
+            }
+            let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
+            policy.register(&mut passes);
+            for pass in passes
+                .into_iter()
+                .filter(|p| p.name() == "CudaMatMulNBitsBiasFusion")
+            {
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+            }
+            let counts = &policy.snapshot()[&rule];
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(enabled), usize::from(!enabled))
+            );
+            assert_eq!(graph.outputs(), [result]);
+            let n = graph.node(graph.value(result).producer().unwrap());
+            assert_eq!(n.attr(MATMUL_NBITS_FOLDED_BIAS_ATTR).is_some(), enabled);
+        }
+    }
+
+    #[test]
+    fn respects_overridable_bias() {
+        let mut graph = qkv_bias_graph(DataType::Float16, 32, true);
+        let bias = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "Add")
+            .unwrap()
+            .inputs()[1]
+            .unwrap();
+        graph.add_input(bias);
+        CudaMatMulNBitsBiasFusion
+            .run(&mut graph, &PassContext::new())
+            .unwrap();
+        assert!(graph.nodes().values().any(|n| n.op_type == "Add"));
+    }
+
     #[test]
     fn does_not_fold_non_initializer_bias() {
         let mut graph = qkv_bias_graph(DataType::Float16, 1152, false);
@@ -6880,12 +6827,11 @@ mod tests {
         n: usize,
         dtype: DataType,
     ) -> ValueId {
-        let scale_bytes = if dtype == DataType::Float16 { 2 } else { 4 };
-        let packed = vec1d(
-            graph,
-            &format!("{tag}_packed"),
+        let scale_bytes = if dtype == DataType::Float32 { 4 } else { 2 };
+        let packed = graph.create_named_value(
+            format!("{tag}_packed"),
             DataType::Uint8,
-            n * (k / 32) * 16,
+            static_shape([n, k / 32, 16]),
         );
         let scales = vec1d(graph, &format!("{tag}_scales"), dtype, n * (k / 32));
         let out = value(graph, &format!("{tag}_out"), dtype, n);
@@ -6894,7 +6840,7 @@ mod tests {
             WeightRef::Inline(
                 TensorData::from_raw(
                     DataType::Uint8,
-                    vec![n * (k / 32) * 16],
+                    vec![n, k / 32, 16],
                     vec![0u8; n * (k / 32) * 16],
                 )
                 .into(),
@@ -6993,7 +6939,7 @@ mod tests {
         // which exist only for this fusion — so BFloat16 reaches the very same
         // paired kernel and must fuse exactly like Float16 does.
         let mut graph = gate_up_graph_dtype(QWEN_GATE_UP_K, QWEN_GATE_UP_N, DataType::BFloat16);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -7026,10 +6972,20 @@ mod tests {
             .and_then(|node| node.inputs()[2])
             .expect("the projection carries a scales input");
         graph.value_mut(scales).set_dtype(DataType::Float16);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         asserts_not_fused(&graph);
+    }
+
+    fn standard_gate_up(k: usize, n: usize, dtype: DataType) -> Graph {
+        let mut graph = gate_up_graph_dtype(k, n, dtype);
+        graph.set_opset_import("", 29);
+        let id = graph.value(graph.outputs()[0]).producer().unwrap();
+        let mut node = graph.node_mut(id);
+        node.set_op_type("SwiGLU");
+        node.attributes_mut().clear();
+        graph
     }
 
     #[test]
@@ -7043,7 +6999,7 @@ mod tests {
             node.attributes_mut().clear();
             node.attributes_mut()
                 .insert("alpha".into(), Attribute::Float(alpha));
-            CudaGateUpSwiGluFusion
+            CudaGateUpSwiGluFusion(CudaRewriteTarget::Standalone)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.num_nodes(), expected);
@@ -7053,7 +7009,7 @@ mod tests {
     #[test]
     fn fuses_paired_gate_up_swiglu() {
         let mut graph = gate_up_graph(QWEN_GATE_UP_K, QWEN_GATE_UP_N, true);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -7101,7 +7057,7 @@ mod tests {
         // the paired op/topology.
         for (k, n) in NON_QWEN_GATE_UP_SHAPES {
             let mut graph = gate_up_graph(k, n, true);
-            CudaGateUpSwiGluFusion
+            CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(
@@ -7125,7 +7081,7 @@ mod tests {
     #[test]
     fn does_not_fuse_when_activation_differs() {
         let mut graph = gate_up_graph(QWEN_GATE_UP_K, QWEN_GATE_UP_N, false);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(
@@ -7176,7 +7132,7 @@ mod tests {
         // scale indexing only maps for block-32 quantization.
         let mut graph = gate_up_graph(QWEN_GATE_UP_K, QWEN_GATE_UP_N, true);
         set_matmul_attr(&mut graph, "block_size", 64);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         asserts_not_fused(&graph);
@@ -7188,7 +7144,7 @@ mod tests {
         // nibbles only.
         let mut graph = gate_up_graph(QWEN_GATE_UP_K, QWEN_GATE_UP_N, true);
         set_matmul_attr(&mut graph, "bits", 8);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         asserts_not_fused(&graph);
@@ -7198,7 +7154,7 @@ mod tests {
     fn does_not_fuse_non_fp16_projection() {
         // fp32 activation/scales/output: the paired kernel is fp16-only.
         let mut graph = gate_up_graph_dtype(QWEN_GATE_UP_K, QWEN_GATE_UP_N, DataType::Float32);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         asserts_not_fused(&graph);
@@ -7210,7 +7166,7 @@ mod tests {
         // feeding one elementwise Mul must share output width.
         let mut graph =
             gate_up_graph_asymmetric(QWEN_GATE_UP_K, QWEN_GATE_UP_N, QWEN_GATE_UP_N / 2);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         // The mismatched-width Mul is not even a valid SwiGLU pairing, so the
@@ -7237,11 +7193,78 @@ mod tests {
             .node_mut(mul_id)
             .attributes_mut()
             .remove(SILU_MUL_FUSION_ATTR);
-        CudaGateUpSwiGluFusion
+        CudaGateUpSwiGluFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert_eq!(graph.num_nodes(), 3, "an untagged Mul must not be fused");
     }
+
+    #[test]
+    fn native_swiglu_preserves_asymmetric_ports_and_layout() {
+        for dtype in DECOMPOSED_SILU_DTYPES {
+            let mut graph = standard_gate_up(96, 16, dtype);
+            let ids = graph
+                .nodes()
+                .iter()
+                .filter_map(|(id, n)| (n.op_type == "MatMulNBits").then_some(id))
+                .collect::<Vec<_>>();
+            for (i, id) in ids.into_iter().enumerate() {
+                let zp = vec1d(&mut graph, &format!("zp{i}"), DataType::Uint8, 32);
+                graph.set_initializer(
+                    zp,
+                    WeightRef::Inline(
+                        TensorData::from_raw(DataType::Uint8, vec![32], vec![0; 32]).into(),
+                    ),
+                );
+                let mut n = graph.node(id).clone();
+                n.push_input(Some(zp));
+                graph.replace_node(id, n);
+            }
+            CudaGateUpSwiGluFusion(CudaRewriteTarget::Standalone)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let mut dynamic = graph.clone();
+            let rows = dynamic.intern_symbol("rows");
+            let x = dynamic.inputs()[0];
+            let y = dynamic.outputs()[0];
+            dynamic
+                .value_mut(x)
+                .set_shape(vec![rows.into(), Dim::Static(96)]);
+            dynamic
+                .value_mut(y)
+                .set_shape(vec![rows.into(), Dim::Static(16)]);
+            let dynamic = reload(dynamic);
+            let call = dynamic.nodes().values().next().unwrap();
+            assert!(StandaloneCudaRewrite::needs_sizing(&dynamic, call).unwrap());
+            let mut graph = reload(graph);
+            let n = graph.nodes().values().next().unwrap();
+            assert_eq!(n.inputs().len(), 8);
+            assert_eq!(n.inputs()[5], None);
+            assert!(!round_sigmoid(n));
+            assert!(StandaloneCudaRewrite::selected(&graph, n));
+            let id = n.id();
+            let mut corrupt = graph.clone();
+            corrupt.replace_input(id, 6, None);
+            assert!(!StandaloneCudaRewrite::selected(&corrupt, corrupt.node(id)));
+            let weight = n.inputs()[1].unwrap();
+            let mut truncated = graph.clone();
+            truncated.set_initializer(
+                weight,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Uint8, vec![16, 3, 16], vec![0]).into(),
+                ),
+            );
+            assert!(!StandaloneCudaRewrite::selected(
+                &truncated,
+                truncated.node(id)
+            ));
+            graph.add_input(weight);
+            assert!(!StandaloneCudaRewrite::selected(&graph, graph.node(id)));
+        }
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    mod source_ablation;
 
     #[test]
     fn gate_up_pass_chains_after_swiglu_fusion() {
@@ -7283,18 +7306,12 @@ mod tests {
 
         assert_eq!(graph.num_nodes(), 1);
         let fused = graph.nodes().values().next().unwrap();
-        assert_eq!(fused.op_type, "MatMulNBits");
-        assert_eq!(
-            fused
-                .attr(GATE_UP_SWIGLU_FUSION_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert_eq!(
-            fused.attr(DECOMPOSED_SILU_ATTR).and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert!(fused.requires_runtime_artifact());
+        assert!(native_pair(fused));
+        assert!(round_sigmoid(fused));
+        let graph = reload(graph);
+        let fused = graph.nodes().values().next().unwrap();
+        assert!(StandaloneCudaRewrite::selected(&graph, fused));
+        assert!(round_sigmoid(fused));
         assert!(graph.validate().is_ok());
     }
 
@@ -7960,7 +7977,7 @@ mod tests {
         let swiglu = graph
             .nodes()
             .values()
-            .find(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some())
+            .find(|node| native_pair(node))
             .expect("a fused gate/up SwiGLU node must exist");
 
         let pre_out = value_id_by_name(&graph, "pre_out");
@@ -7976,16 +7993,9 @@ mod tests {
         );
         assert_eq!(swiglu.inputs().len(), 6, "gamma appended at slot 5");
         assert_eq!(swiglu.inputs().get(5).copied().flatten(), Some(gamma));
+        assert!(StandaloneCudaRewrite::selected(&graph, swiglu));
         assert_eq!(
-            swiglu
-                .attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR)
-                .and_then(Attribute::as_int),
-            Some(1)
-        );
-        assert_eq!(
-            swiglu
-                .attr(MATMUL_NBITS_RMSNORM_EPSILON_ATTR)
-                .and_then(Attribute::as_float),
+            swiglu.attr("epsilon").and_then(Attribute::as_float),
             Some(9.999_999e-7)
         );
         assert!(graph.validate().is_ok());
@@ -8014,10 +8024,10 @@ mod tests {
         let swiglu = graph
             .nodes()
             .values()
-            .find(|node| node.attr(GATE_UP_SWIGLU_FUSION_ATTR).is_some())
+            .find(|node| native_pair(node))
             .expect("the gate/up pair still fuses on its own");
         assert!(
-            swiglu.attr(MATMUL_NBITS_RMSNORM_PROLOGUE_ATTR).is_none(),
+            swiglu.attr("epsilon").is_none(),
             "the SwiGLU node must not carry an RMS prologue below the floor"
         );
     }
@@ -8206,6 +8216,90 @@ mod tests {
         graph.add_output(normalized);
         graph.add_output(residual_out);
         (graph, residual, mm, gamma)
+    }
+
+    #[test]
+    fn normalization_cast_fold_preserves_visible_ports_and_captures() {
+        for (name, dtype, remaining) in [
+            ("in0", DataType::Float32, 1),
+            ("norm_out", DataType::Float32, 4),
+            ("normalized", DataType::Float16, 0),
+        ] {
+            let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
+            let captured = value_id_by_name(&graph, name);
+            let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
+            graph.add_input(cond);
+            let mut branch = Graph::new();
+            branch.set_opset_import("", 17);
+            let cap = value(&mut branch, name, dtype, 128);
+            let result = value(&mut branch, "result", dtype, 128);
+            branch.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(cap)],
+                vec![result],
+            ));
+            branch.add_output(result);
+            let out = value(&mut graph, "branch", dtype, 128);
+            let id = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
+            graph.set_subgraph(id, "then_branch", branch.clone());
+            graph.set_subgraph(id, "else_branch", branch);
+            graph.add_output(out);
+            let outputs = graph.outputs().to_vec();
+            CudaDropNormalizationCasts
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.outputs(), outputs);
+            assert_eq!(
+                graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "Cast")
+                    .count(),
+                remaining,
+                "{name}"
+            );
+            assert!(graph.captured_inputs_by_node()[&id].contains(&captured));
+            assert!(graph.value(captured).producer().is_some());
+            let fresh = reload(graph);
+            for (port, expected) in
+                fresh
+                    .outputs()
+                    .iter()
+                    .zip(["normalized", "residual_out", "branch"])
+            {
+                assert_eq!(fresh.value(*port).name.as_deref(), Some(expected));
+            }
+            assert_eq!(fresh.value(value_id_by_name(&fresh, name)).dtype(), dtype);
+        }
+    }
+
+    #[test]
+    fn normalization_cast_fold_coalesces_only_unexposed_duplicate_casts() {
+        for visible in [false, true] {
+            let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
+            let norm = value_id_by_name(&graph, "norm_out");
+            let extra = cast_node(&mut graph, "extra", norm, DataType::Float16, 128);
+            let last = if visible {
+                extra
+            } else {
+                let out = value(&mut graph, "last", DataType::Float16, 128);
+                graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(extra)], vec![out]));
+                out
+            };
+            graph.add_output(last);
+            let outputs = graph.outputs().to_vec();
+            CudaDropNormalizationCasts
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.outputs(), outputs);
+            if visible {
+                assert_eq!(node_producing(&graph, extra).op_type, "Cast");
+            } else {
+                assert_eq!(node_producing(&graph, last).inputs(), [Some(outputs[0])]);
+            }
+            graph.validate().unwrap();
+        }
     }
 
     #[test]
@@ -8491,8 +8585,14 @@ mod tests {
                 "both norms read the shared pre-cast fp16 source"
             );
         }
-        assert_eq!(graph.value(norm_a).dtype(), DataType::Float16);
-        assert_eq!(graph.value(norm_b).dtype(), DataType::Float16);
+        assert_eq!(graph.outputs(), [out_a, out_b]);
+        for id in [out_a, out_b] {
+            assert_eq!(graph.value(id).dtype(), DataType::Float16);
+            assert_eq!(
+                node_producing(&graph, id).op_type,
+                "SkipSimplifiedLayerNormalization"
+            );
+        }
         assert!(graph.validate().is_ok());
     }
 
@@ -9332,13 +9432,7 @@ mod tests {
         assert_eq!(fused, 1, "opt-in flag enables the fusion");
     }
 
-    /// `x -> Cast(f32->f32) -> y -> Relu -> out`: the identity cast is removed
-    /// and `Relu` is rewired directly onto `x`, leaving a byte-identical graph.
-    #[test]
-    fn drops_identity_cast_and_rewires_consumer() {
-        // Default-reader of the identity-cast disable flag; serialise against the
-        // opt-out test that sets it.
-        let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
+    fn identity_cast_graph() -> Graph {
         let mut g = Graph::new();
         g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
@@ -9348,6 +9442,18 @@ mod tests {
         g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![out]));
         g.add_output(out);
 
+        g
+    }
+
+    /// `x -> Cast(f32->f32) -> y -> Relu -> out`: the identity cast is removed
+    /// and `Relu` is rewired directly onto `x`, leaving a byte-identical graph.
+    #[test]
+    fn drops_identity_cast_and_rewires_consumer() {
+        // Default-reader of the identity-cast disable flag; serialise against the
+        // opt-out test that sets it.
+        let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
+        let mut g = identity_cast_graph();
+        let x = g.inputs()[0];
         assert_eq!(
             g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             1
@@ -10058,8 +10164,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cuda_epilogues_recover_standard_subgraphs_in_both_execution_surfaces() {
+    fn epilogue_graph() -> Graph {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 20);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 3]));
@@ -10075,7 +10180,7 @@ mod tests {
         // MatMul + Add + Relu -> FusedGemm
         let mm1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
         let s1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
-        let r1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
+        let r1 = graph.create_named_value("r1", DataType::Float32, static_shape([2, 4]));
         graph.insert_node(Node::new(
             NodeId(0),
             "MatMul",
@@ -10092,7 +10197,7 @@ mod tests {
 
         // MatMul + Add -> FusedMatMulBias
         let mm2 = graph.create_value(DataType::Float32, static_shape([2, 4]));
-        let s2 = graph.create_value(DataType::Float32, static_shape([2, 4]));
+        let s2 = graph.create_named_value("s2", DataType::Float32, static_shape([2, 4]));
         graph.insert_node(Node::new(
             NodeId(0),
             "MatMul",
@@ -10106,7 +10211,6 @@ mod tests {
             vec![s2],
         ));
 
-        let mut gelu_outputs = Vec::new();
         for approximation in ["none", "tanh"] {
             let sum = graph.create_value(DataType::Float32, static_shape([2, 4]));
             let y = graph.create_value(DataType::Float32, static_shape([2, 4]));
@@ -10123,9 +10227,18 @@ mod tests {
             );
             graph.insert_node(gelu);
             graph.add_output(y);
-            gelu_outputs.push(y);
         }
 
+        graph
+    }
+
+    #[test]
+    fn cuda_epilogues_recover_standard_subgraphs_in_both_execution_surfaces() {
+        let mut graph = epilogue_graph();
+        let [a, b1, bias1, b2, bias2, bias3, r1, s2] =
+            ["a", "b1", "bias1", "b2", "bias2", "bias3", "r1", "s2"]
+                .map(|name| value_id_by_name(&graph, name));
+        let gelu_outputs = graph.outputs().to_vec();
         // Off by default so capturable 2-D MatMul chains keep CUDA graph capture.
         // Hold the process-global env lock while checking the default-off path so
         // concurrent tests enabling `FUSED_GEMM_FUSION_ENABLE_ENV` cannot race.
@@ -10481,7 +10594,7 @@ mod gguf_packed_arithmetic_tests {
     use nxrt_ir::packed_arithmetic::{ActivationArithmetic, ArithmeticPreference};
 
     /// `x[1, 256]` times a verified packed `pkg.gguf::MulMat` over `format`.
-    fn packed_mul_mat(format: Format) -> (Graph, NodeId) {
+    pub(super) fn packed_mul_mat(format: Format) -> (Graph, NodeId) {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 29);
@@ -10624,7 +10737,7 @@ mod half_weight_matmul_tests {
     use crate::kernels::half_weight_matmul::OP;
 
     /// `x[2, 4] (f32)` times a `[3, 4]` weight initializer of `dtype`.
-    fn graph_with(
+    pub(super) fn graph_with(
         dtype: DataType,
         build: impl FnOnce(&mut Graph, ValueId, ValueId, ValueId),
     ) -> Graph {
@@ -10655,7 +10768,7 @@ mod half_weight_matmul_tests {
         wide
     }
 
-    fn matmul_of_transposed_cast(
+    pub(super) fn matmul_of_transposed_cast(
         perm: Option<Vec<i64>>,
     ) -> impl FnOnce(&mut Graph, ValueId, ValueId, ValueId) {
         move |graph, x, weight, y| {

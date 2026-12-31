@@ -620,7 +620,10 @@ impl ExecutionProvider for CudaExecutionProvider {
         }
         // Keyed on (op_type, domain, opset) via the registry, the same single
         // source of truth the CPU EP uses.
-        let Some(factory) = self.registry.lookup(&op.op_type, op.domain(), opset) else {
+        let Some(factory) = self.registry.lookup_node(op, opset) else {
+            if let Some(reason) = self.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
+            }
             let domain = if op.domain().is_empty() {
                 "ai.onnx"
             } else {
@@ -646,6 +649,12 @@ impl ExecutionProvider for CudaExecutionProvider {
                 opset
             );
         };
+        if op.domain() == CUDA_DOMAIN && !StandaloneCudaRewrite::accepts(op, shapes, input_dtypes) {
+            deny!(
+                "{}: unsupported CUDA private input shapes or dtypes",
+                op.op_type
+            );
+        }
         if let Some(reason) = factory.unsupported_reason(op, opset, shapes, input_dtypes) {
             return KernelMatch::unsupported(reason);
         }
@@ -1047,7 +1056,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             return self.weight_delivery(&executed, version);
         }
         self.registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(nxrt_ep_api::NodeWeightDelivery::Resident, |factory| {
                 factory.weight_delivery(node)
             })
@@ -1059,10 +1068,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         node: &Node,
     ) -> Result<Vec<nxrt_ep_api::ExpertBankMetadata>> {
         if let Some((specialized, spec_opset)) = self.specialized_gguf_node(node) {
-            let Some(factory) =
-                self.registry
-                    .lookup(&specialized.op_type, specialized.domain(), spec_opset)
-            else {
+            let Some(factory) = self.registry.lookup_node(&specialized, spec_opset) else {
                 return Ok(Vec::new());
             };
             return factory.expert_bank_metadata(graph, &specialized);
@@ -1070,7 +1076,7 @@ impl ExecutionProvider for CudaExecutionProvider {
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(Vec::new());
         };
-        let Some(factory) = self.registry.lookup(&node.op_type, node.domain(), opset) else {
+        let Some(factory) = self.registry.lookup_node(node, opset) else {
             return Ok(Vec::new());
         };
         factory.expert_bank_metadata(graph, node)
@@ -1099,6 +1105,11 @@ impl ExecutionProvider for CudaExecutionProvider {
         self.create_registered_kernel(op, shapes, opset)
     }
 
+    fn accepts_owned_device_call(&self, graph: &Graph, node: &Node) -> bool {
+        self.fixed_pair_replay
+            .is_some_and(|profile| crate::fixed_pair_replay::claims(graph, node, profile))
+    }
+
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
         if let Some(profile) = self.fixed_pair_replay {
             return Ok(graph
@@ -1115,35 +1126,27 @@ impl ExecutionProvider for CudaExecutionProvider {
         ) {
             return Ok(Vec::new());
         }
-        // Private rewrites have no shared shape rules. Dispatch unresolved
-        // outputs through the kernel's metadata sizing hook.
-        Ok(graph
-            .nodes()
-            .iter()
-            .filter_map(|(id, node)| {
-                if !StandaloneCudaRewrite::matches(node)
-                    || node.output_values().all(|value| {
-                        graph
-                            .value(value)
-                            .tensor_shape()
-                            .is_some_and(|shape| shape.iter().all(|dim| dim.is_static()))
-                    })
-                {
-                    return None;
-                }
-                let opset = graph.effective_opset(node)?;
-                let (shapes, dtypes): (Vec<_>, Vec<_>) = node
-                    .input_values()
-                    .map(|id| {
-                        let value = graph.value(id);
-                        (value.shape().to_vec(), value.dtype())
-                    })
-                    .unzip();
-                self.supports_op(node, opset, &shapes, &dtypes, &[])
-                    .is_supported()
-                    .then_some(id)
-            })
-            .collect())
+        let mut symbolic = Vec::new();
+        for (id, node) in graph.nodes().iter() {
+            if node.domain() != CUDA_DOMAIN || !StandaloneCudaRewrite::needs_sizing(graph, node)? {
+                continue;
+            }
+            let (shapes, dtypes): (Vec<_>, Vec<_>) = node
+                .input_values()
+                .map(|id| {
+                    let value = graph.value(id);
+                    (value.shape().to_vec(), value.dtype())
+                })
+                .unzip();
+            // Only revision 1 is admitted by the typed decoder above.
+            if self
+                .supports_op(node, 1, &shapes, &dtypes, &[])
+                .is_supported()
+            {
+                symbolic.push(id);
+            }
+        }
+        Ok(symbolic)
     }
 
     fn get_graph_kernel(
@@ -1170,7 +1173,7 @@ impl ExecutionProvider for CudaExecutionProvider {
             );
         }
         StandaloneCudaRewrite::validate(request.node)?;
-        if !StandaloneCudaRewrite::matches(request.node) {
+        if !StandaloneCudaRewrite::selected(request.graph, request.node) {
             return Err(EpError::NoEpForOp {
                 domain: request.node.domain().to_owned(),
                 op_type: request.node.op_type.clone(),
@@ -2378,7 +2381,7 @@ impl ExecutionProvider for CudaExecutionProvider {
 
     fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {

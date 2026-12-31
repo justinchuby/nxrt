@@ -326,29 +326,24 @@ fn host_view_and_address_refusal_precedes_any_pointer_access_even_when_empty() {
             }
             1 => {
                 out.device = nxrt_ir::DeviceId::cuda(0);
-                out.data =
-                    nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(4));
+                out.data = nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(4));
             }
             2 => source.strides = &[],
             3 => out.strides = &[],
             4 => {
-                source.data =
-                    nxrt_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
+                source.data = nxrt_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
                 source.byte_offset = 8;
             }
             5 => {
-                source.data =
-                    nxrt_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
+                source.data = nxrt_ep_api::DevicePtr(std::ptr::without_provenance(usize::MAX - 3));
             }
             6 => {
-                out.data = nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(
-                    usize::MAX - 3,
-                ));
+                out.data =
+                    nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(usize::MAX - 3));
             }
             _ => {
-                out.data = nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(
-                    usize::MAX - 3,
-                ));
+                out.data =
+                    nxrt_ep_api::DevicePtrMut(std::ptr::without_provenance_mut(usize::MAX - 3));
                 out.byte_offset = 8;
             }
         }
@@ -484,12 +479,10 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
-    };
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let books = Arc::new(RecordingGovernor::new_host(32));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -549,9 +542,7 @@ fn governed_snapshot_reuses_one_peak_and_direct_calls_make_no_warm_issuer_callba
         let request = refined(&k, &x.view(), &output).unwrap();
         let mut allocation = provider
             .allocate_workspace(
-                nxrt_ep_api::CapacityRange::exact(
-                    (request.capacity.minimum() as usize) as u64,
-                ),
+                nxrt_ep_api::CapacityRange::exact((request.capacity.minimum() as usize) as u64),
                 request.alignment,
                 request.role(),
             )
@@ -665,7 +656,11 @@ fn simd_tiled_and_parallel_mvn_paths_are_bit_exact() {
         for r in 0..red_w {
             let idx = r * d2 + col;
             let want = (vals_f32[idx] - mean) / denom;
-            assert_eq!(got_s32[idx].to_bits(), want.to_bits(), "strided f32 r={r} col={col}");
+            assert_eq!(
+                got_s32[idx].to_bits(),
+                want.to_bits(),
+                "strided f32 r={r} col={col}"
+            );
         }
     }
 
@@ -694,7 +689,11 @@ fn simd_tiled_and_parallel_mvn_paths_are_bit_exact() {
         for r in 0..red_w {
             let idx = r * d2 + col;
             let want = (vals_f64[idx] - mean) / denom;
-            assert_eq!(got_s64[idx].to_bits(), want.to_bits(), "strided f64 r={r} col={col}");
+            assert_eq!(
+                got_s64[idx].to_bits(),
+                want.to_bits(),
+                "strided f64 r={r} col={col}"
+            );
         }
     }
 

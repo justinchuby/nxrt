@@ -451,7 +451,7 @@ pub(crate) fn lowered_unary_work(
     let shape = input.tensor_shape()?;
     if [input, output].iter().any(|value| {
         value.tensor_dtype() != Some(storage)
-            || value.layout.strides.is_some()
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
             || value.tensor_shape() != Some(shape)
     }) {
         return None;
@@ -849,14 +849,13 @@ pub struct BinaryFactory {
 impl KernelFactory for BinaryFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
         if self.op == BinaryOp::Mul
-            && node.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int) == Some(1)
+            && ((node.domain() == crate::CUDA_DOMAIN
+                && node.op_type == crate::optimizer::SILU_MUL_OP)
+                || node.attr(SILU_MUL_FUSION_ATTR).and_then(Attribute::as_int) == Some(1))
         {
             return Ok(Box::new(SiluMulKernel {
                 runtime: self.runtime.clone(),
-                decomposed: node
-                    .attr(crate::optimizer::DECOMPOSED_SILU_ATTR)
-                    .and_then(Attribute::as_int)
-                    == Some(1),
+                decomposed: crate::optimizer::round_sigmoid(node),
                 last_capture_safe_signature: Mutex::new(None),
                 capture_seq_independent: false,
             }));
@@ -1215,6 +1214,28 @@ impl SiluMulKernel {
 }
 
 impl Kernel for SiluMulKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        match inputs {
+            [gate, up]
+                if gate.present
+                    && up.present
+                    && gate.shape == up.shape
+                    && gate.dtype == up.dtype =>
+            {
+                Ok(Some(vec![gate.shape.to_vec()]))
+            }
+            _ => Err(EpError::KernelFailed(
+                "CUDA SiluMul requires two equal-shape inputs of the same type".into(),
+            )),
+        }
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs)
     }

@@ -152,7 +152,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "true"
           NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
         run: |
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          export NXRT_ML_DRIFT_TEST_PLUGIN
+          NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           for test in strict_matrix_admission strict_cdist_and_inverse strict_matrix_cpu_fallback strict_tensor_scatter strict_rms_admission strict_projection_accounting strict_recurrent_admission strict_narrow_swish strict_range strict_session strict_numeric_cast; do
             log="drift-artifacts/${test//_/-}.log"
             cargo test --locked --release -p nxrt-ep-drift \
@@ -230,21 +231,77 @@ jobs:
             drift::graph::math29::tests::metal_math29
             drift::graph::math29::tests::metal_math29_half
             drift::graph::math29::tests::metal_projected_gate_preserves_both_rounding_points
-            drift::graph::metal_batched_attention_keeps_query_pairs_and_kv_groups
-            drift::graph::metal_flat_float_filter_preserves_padded_edges_and_channel_tiles
-            drift::graph::metal_packed_add_broadcasts_without_widened_buffers
-            drift::graph::metal_matrix_right_operand_preserves_dense_rows_and_tails
-            drift::graph::metal_matrix_profile_keeps_only_aligned_imports
+            drift::graph::tests::metal_batched_attention_keeps_query_pairs_and_kv_groups
+            drift::graph::tests::metal_flat_float_filter_preserves_padded_edges_and_channel_tiles
+            drift::graph::tests::metal_packed_add_broadcasts_without_widened_buffers
+            drift::graph::tests::metal_matrix_right_operand_preserves_dense_rows_and_tails
+            drift::graph::tests::metal_matrix_profile_keeps_only_aligned_imports
             drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows
             drift::tests::decoder_block::metal_v5_whole_graph_onnx_attention
+            drift::graph::group::metal_long_group_uses_global_center_across_tiles
+            drift::graph::half_layout::tests::metal_preselected_half_rotary_uses_each_batch_and_token
+            drift::graph::overlap::metal_overlap_projection_handles_halos_and_partial_windows
+            drift::graph::tests::metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes
+            drift::graph::tests::metal_dilated_filters_preserve_sparse_taps_and_padded_edges
+            drift::graph::tests::metal_gelu_tanh_saturates_without_overflow
+            drift::graph::tests::metal_grouped_resize_preserves_batches_and_affine_channels
+            drift::graph::tests::metal_long_temporal_transpose_keeps_tail_bias_and_overlap
+            drift::graph::tests::metal_matrix_transposed_rhs_preserves_rows_and_tails
+            drift::graph::tests::metal_native_glu_matches_ordered_gate_and_up
+            drift::graph::tests::metal_packed_conv_reads_last_input_half
+            drift::graph::tests::metal_padded_temporal_filter_skips_nonfinite_border_taps
+            drift::tests::decoder_block::metal_dense_attention_keeps_last_query_and_key
+            drift::tests::decoder_block::metal_local_prefill_clips_asymmetric_window_at_both_ends
+            drift::tests::decoder_block::metal_v5_half_prefill_gemm_matches_reference
           )
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
+          replay_tests=(
+            attention::indexed::tests::metal_expanded_scalar_rebinds_over_paged_prefixes
+            attention::indexed::tests::metal_packed_visibility_crosses_word_and_vector_boundaries
+            attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
+            attention::indexed::tests::metal_row_bounds_clip_signed_limits_on_both_indexed_paths
+            drift::graph::prefix::tests::metal_reloaded_prefix_binds_formal_inputs_by_position
+            drift::graph::tests::metal_group_conv_keeps_per_batch_conditioning
+            drift::graph::affine_projection::tests::metal_affine_embedding
+            drift::graph::affine_projection::tests::metal_affine_projection
+            drift::graph::group::metal_spatial_group_matches_unfused_rounding
+            drift::graph::replay::metal_reloaded_conv_parts_preserve_slice_order
+            drift::graph::tests::metal_channels_last_filter_matches_reference
+            drift::graph::tests::metal_doubled_resize_checks_halos_and_fallback
+            drift::tests::decoder_block::metal_v5_causal_conv_token_major_prefill_matches_reference
+            drift::tests::decoder_block::metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference
+            drift::tests::decoder_block::metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference
+            drift::tests::decoder_block::metal_v5_stream_tail_preserves_shared_projection
+            drift::tests::decoder_block::metal_v5_whole_graph_causal_conv_state_stays_on_device
+            drift::tests::decoder_block::metal_v5_whole_graph_conv_la_gated_rms
+            drift::tests::decoder_block::metal_v5_whole_graph_grouped_shared_down
+            drift::tests::decoder_block::metal_v5_whole_graph_pairs_stream_projection_slices
+            drift::tests::decoder_block::metal_v5_whole_graph_router_packed_grouped
+            drift::tests::decoder_block::metal_v5_whole_graph_router_preserves_ties_and_denominator_floor
+            drift::tests::decoder_block::metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate
+            drift::graph::fixed::elements_pair::tests::metal_reloaded_elements_pair_checks_signed_positions
+            drift::graph::fixed::streams::tests::metal_stream_and_visibility_replay
+            drift::graph::fixed::tensor_pair::tests::metal_reloaded_tensor_pair_checks_both_caches
+            drift::graph::fixed::tests::metal_reloaded_gated_rms_preserves_head_order_and_range
+            drift::graph::fixed::tests::metal_reloaded_permuted_gate_checks_both_views
+            drift::graph::fixed::tests::metal_reloaded_projection_pair_keeps_both_outputs
+            drift::graph::fixed::tests::metal_reloaded_snake_runs_both_kernels_without_discovery
+            drift::graph::fixed::tests::metal_reloaded_snake_with_standard_pointwise_consumers
+            drift::graph::fixed::view_tests::metal_reloaded_snake_with_static_views
+            drift::graph::fixed::terminal_tests::metal_reloaded_snake_with_terminal_math
+            drift::graph::tests_fixed_cache::metal_fp32_tensor_scatter_alias_with_external_attention_lengths
+            drift::graph::fixed::tests::metal_reloaded_sum_squares_preserves_normalization
+          )
+          cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
+            --ignored --exact --test-threads=1 "${replay_tests[@]}" | tee drift-artifacts/replay-metal.log
+          grep -F "test result: ok. ${#replay_tests[@]} passed; 0 failed" drift-artifacts/replay-metal.log
           python3 .github/scripts/check_drift_metal_archive.py \
             cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          export NXRT_ML_DRIFT_TEST_PLUGIN
+          NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           for test in strict_rms_admission strict_half_filter_keeps_fp32_activation_bits strict_high_rank_constant_pad strict_packed_spatial_convolutions strict_residual_group_swish; do
             cargo test --locked --release -p nxrt-ep-drift --test strict_session -- \
               "$test" --exact --ignored --nocapture | tee "drift-artifacts/$test.log"

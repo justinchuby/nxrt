@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.NxrtException
 import ai.nxrt.Session
 import ai.nxrt.Tensor
@@ -44,7 +44,7 @@ class PressureTest {
         val ready = CompletableDeferred<Unit>()
         var published: Map<String, Tensor>? = null
         var closed = false
-        HostAdmission(1).use { host ->
+        ConcurrencyLimiter(1).use { host ->
             // Keep the complete synchronous session lifetime on its owner thread.
             val job = launch(Dispatchers.IO) {
                 val session = Session.open(file.absolutePath, diagnostics = true, admission = host)
@@ -68,7 +68,7 @@ class PressureTest {
             }
             host.setLimit(0)
             if (cancel) job.cancel()
-            check(host.snapshot() == HostAdmission.Snapshot(0, 1)) { "Pressure must overlap the admitted run" }
+            check(host.snapshot() == ConcurrencyLimiter.Snapshot(0, 1)) { "Pressure must overlap the admitted run" }
             job.join()
             check(host.snapshot().active == 0)
             check(closed && job.isCancelled == cancel)

@@ -75,9 +75,9 @@ const CASES: [(&str, &str, &[usize]); 2] = [
 ];
 
 /// CPU provider-scoped optimization collapses each LayerNorm
-/// decomposition into a single schema-conformant `com.microsoft::LayerNormalization`
+/// decomposition into a single schema-conformant `LayerNormalization`
 /// (inputs `[X, Scale, B]` + `axis`/`epsilon` attributes) and every `MatMul +
-/// Add(bias)` into `com.microsoft::FusedMatMulBias`, both of which have CPU
+/// Add(bias)` into `pkg.nxrt._private::FusedMatMulBias`, both of which have CPU
 /// kernels. The fused path therefore executes end-to-end and must match the
 /// reference to the same tolerance as the conformance checks.
 ///
@@ -203,7 +203,7 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     let passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = vec![
         Box::new(ConstantFolding),
         Box::new(DeadNodeElimination),
-        Box::new(OpFusion::new()),
+        Box::new(OpFusion::new("pkg.nxrt._private")),
     ];
     run_passes(&mut graph, &passes, &PassContext::new()).expect("run optimizer passes");
 
@@ -232,7 +232,7 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     );
 
     // Each of the 5 self-attention blocks' SDPA core (QKᵀ·scale + mask →
-    // Softmax → ·V) fuses into one com.microsoft::FusedAttention, leaving no
+    // Softmax → ·V) fuses into one pkg.nxrt._private::FusedAttention, leaving no
     // standalone Softmax behind.
     assert_eq!(
         attn_after, 5,
@@ -245,7 +245,7 @@ fn full_optimization_actually_fuses_layernorm_and_matmul_bias() {
     );
 
     // Each feed-forward block's exact-GELU `Erf` decomposition
-    // (0.5·x·(1 + Erf(x / √2))) fuses into one com.microsoft::Gelu, leaving no
+    // (0.5·x·(1 + Erf(x / √2))) fuses into one Gelu, leaving no
     // standalone Erf behind. bert_toy has 6 GELUs (one per FFN block).
     let gelu_after = count(&graph, "Gelu");
     eprintln!("bert_toy fusion counts: Gelu={gelu_after}");

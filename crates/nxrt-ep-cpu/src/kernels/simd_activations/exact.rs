@@ -13,6 +13,7 @@ pub(super) enum Op {
     Softsign,
     LeakyRelu(f32),
     HardSigmoid(f32, f32),
+    HardSwish,
     ThresholdedRelu(f32),
 }
 
@@ -28,6 +29,14 @@ impl Op {
             let one = vdupq_n_f32(1.);
             for (src, dst) in input.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
                 let x = vld1q_f32(src.as_ptr());
+                let clamp_affine = |a, b| {
+                    let y = vaddq_f32(vmulq_n_f32(x, a), vdupq_n_f32(b));
+                    vbslq_f32(
+                        vcltq_f32(y, zero),
+                        zero,
+                        vbslq_f32(vcgtq_f32(y, one), one, y),
+                    )
+                };
                 let y = match self {
                     Self::Sqrt => vsqrtq_f32(x),
                     Self::Neg => vnegq_f32(x),
@@ -47,14 +56,8 @@ impl Op {
                     Self::Softsign => vdivq_f32(x, vaddq_f32(one, vabsq_f32(x))),
                     Self::LeakyRelu(a) => vbslq_f32(vcltq_f32(x, zero), vmulq_n_f32(x, a), x),
                     Self::ThresholdedRelu(a) => vbslq_f32(vcgtq_f32(x, vdupq_n_f32(a)), x, zero),
-                    Self::HardSigmoid(a, b) => {
-                        let y = vaddq_f32(vmulq_n_f32(x, a), vdupq_n_f32(b));
-                        vbslq_f32(
-                            vcltq_f32(y, zero),
-                            zero,
-                            vbslq_f32(vcgtq_f32(y, one), one, y),
-                        )
-                    }
+                    Self::HardSigmoid(a, b) => clamp_affine(a, b),
+                    Self::HardSwish => vmulq_f32(x, clamp_affine(1. / 6., 0.5)),
                 };
                 vst1q_f32(dst.as_mut_ptr(), y);
             }
@@ -75,6 +78,10 @@ impl Op {
             let select = |mask, a, b| _mm_or_ps(_mm_and_ps(mask, a), _mm_andnot_ps(mask, b));
             for (src, dst) in input.chunks_exact(4).zip(output.chunks_exact_mut(4)) {
                 let x = _mm_loadu_ps(src.as_ptr());
+                let clamp_affine = |a, b| {
+                    let y = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(a), x), _mm_set1_ps(b));
+                    _mm_max_ps(zero, _mm_min_ps(one, y))
+                };
                 let y = match self {
                     Self::Sqrt => _mm_sqrt_ps(x),
                     Self::Neg => _mm_xor_ps(x, sign),
@@ -124,10 +131,8 @@ impl Op {
                         select(_mm_cmplt_ps(x, zero), _mm_mul_ps(_mm_set1_ps(a), x), x)
                     }
                     Self::ThresholdedRelu(a) => _mm_and_ps(_mm_cmpgt_ps(x, _mm_set1_ps(a)), x),
-                    Self::HardSigmoid(a, b) => {
-                        let y = _mm_add_ps(_mm_mul_ps(_mm_set1_ps(a), x), _mm_set1_ps(b));
-                        _mm_max_ps(zero, _mm_min_ps(one, y))
-                    }
+                    Self::HardSigmoid(a, b) => clamp_affine(a, b),
+                    Self::HardSwish => _mm_mul_ps(x, clamp_affine(1. / 6., 0.5)),
                 };
                 _mm_storeu_ps(dst.as_mut_ptr(), y);
             }
@@ -170,6 +175,7 @@ fn baseline_exact_vectors_match_scalar_at_boundaries() {
         Sign,
         Softsign,
         LeakyRelu(0.2),
+        HardSwish,
         HardSigmoid(0.2, 0.5),
         ThresholdedRelu(-0.5),
     ] {
@@ -187,6 +193,7 @@ fn baseline_exact_vectors_match_scalar_at_boundaries() {
                 Softsign => softsign_scalar(x),
                 LeakyRelu(a) => leaky_relu_scalar(x, a),
                 HardSigmoid(a, b) => hard_sigmoid_scalar(x, a, b),
+                HardSwish => hard_swish_scalar(x),
                 ThresholdedRelu(a) => thresholded_relu_scalar(x, a),
             };
             assert!(

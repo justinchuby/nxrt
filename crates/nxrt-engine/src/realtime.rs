@@ -889,7 +889,7 @@ mod tests {
     fn native_realtime_unlimited_contextual_empty_tokens_use_funded_history_and_resource_retry()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         use std::num::NonZeroUsize;
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
@@ -909,11 +909,10 @@ mod tests {
             {"type":"Replace","pattern":{"Regex":"never"},"content":""}
         ]});
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
-        let oracle =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let oracle = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             oracle
-                .decode(&[4, 4, 4], true)
+                .decode(&[4, 4, 4], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             ""
         );
@@ -933,7 +932,7 @@ mod tests {
         )?;
         let mut engine = Engine::from_dir(package.path(), crate::fixture_engine_config())?;
         let memory = engine.governor.memory().clone();
-        let manager = engine.governor.process_memory_manager();
+        let manager = engine.governor.allocation_registry();
         let tokenizer = engine
             .workflow_runtime()
             .package_tokenizer()
@@ -1079,7 +1078,7 @@ mod tests {
     fn native_realtime_text_resources_refuse_frontier_without_replacing_old_grammar_and_larger_session_retries()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         use std::num::NonZeroUsize;
         let source = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
@@ -1103,11 +1102,10 @@ mod tests {
             {"type":"Replace","pattern":{"String":"ab"},"content":"7"}
         ]});
         std::fs::write(&path, serde_json::to_vec(&value)?)?;
-        let independent =
-            upstream_tokenizers::Tokenizer::from_file(&path).map_err(anyhow::Error::from_boxed)?;
+        let independent = tokenizers::from_file(&path).map_err(anyhow::Error::from_boxed)?;
         assert_eq!(
             independent
-                .decode(&[4, 5], true)
+                .decode(&[4, 5], &tokenizers::DecodeOptions::default())
                 .map_err(anyhow::Error::from_boxed)?,
             "7"
         );
@@ -1284,7 +1282,7 @@ mod tests {
     fn native_duplex_unlimited_constraint_history_grows_past_default_and_pre_quantum_denial_retries()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
         let package = tempfile::tempdir()?;
@@ -1539,7 +1537,7 @@ mod tests {
     fn native_realtime_completion_consumes_prepared_owners_under_exhausted_host_quota()
     -> anyhow::Result<()> {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let root = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
             .join("../../tests/fixtures/onnx_genai_workflows/realtime-constrained");
         let package = tempfile::tempdir()?;

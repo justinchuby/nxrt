@@ -502,7 +502,9 @@ pub(super) fn attention_kv_cache_slots(node: &Node) -> Option<KvCacheSlots> {
         });
     }
     let (past_inputs, length) = match (node.domain(), node.op_type.as_str()) {
-        ("com.microsoft", "GroupQueryAttention") => (&[3, 4], ValidPastLength::ExplicitLength),
+        ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "GroupQueryAttention") => {
+            (&[3, 4], ValidPastLength::ExplicitLength)
+        }
         (nxrt_ir::RUNTIME_DOMAIN, "IndexShare") => (&[3, 4], ValidPastLength::IndexShareBias(6)),
         ("com.microsoft" | nxrt_ir::RUNTIME_DOMAIN, "CompressedSparseAttention") => {
             return Some(KvCacheSlots {

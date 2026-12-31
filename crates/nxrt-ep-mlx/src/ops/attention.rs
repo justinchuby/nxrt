@@ -5448,8 +5448,10 @@ mod tests {
                     reason: "test",
                 },
                 qdq: None,
-                lut4: None,
+                #[cfg(feature = "fusion-ablation")]
+                lookup_rewrite: false,
                 packed_weight: None,
+                binding: None,
                 gdn_updates_cols: None,
             };
             paged_attention_op(&mut ctx, &node).unwrap();
@@ -5533,8 +5535,10 @@ mod tests {
             subgraphs: Vec::new(),
             compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
+            binding: None,
             gdn_updates_cols: None,
         };
         let mut plan = Plan::new(vec![reshape_node]);
@@ -5604,8 +5608,10 @@ mod tests {
             subgraphs: Vec::new(),
             compile_shape_safety: crate::registry::CompileShapeSafety::Shapeless,
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
+            binding: None,
             gdn_updates_cols: None,
         };
         validate_rotary_positions(&mut ctx, &rope_node).unwrap();

@@ -22,6 +22,14 @@ impl Reduction {
         Self::CountEqual,
     ];
 
+    /// Required v1 slots in wire order, shared by lowering and registration.
+    pub const fn input_names(self) -> &'static [&'static str] {
+        match self {
+            Self::Sum | Self::SumRows | Self::Mean | Self::CumSum | Self::ArgMax => &["X"],
+            Self::CountEqual => &["A", "B"],
+        }
+    }
+
     pub const fn name(self) -> &'static str {
         match self {
             Self::Sum => "Sum",
@@ -80,10 +88,8 @@ impl Reduction {
 }
 
 pub(super) fn lower(graph: &Graph, node: &Node, op: Reduction) -> Result<Node, String> {
-    let (arity, inputs) = (
-        if op == Reduction::CountEqual { 2 } else { 1 },
-        &node.inputs,
-    );
+    let arity = op.input_names().len();
+    let inputs = &node.inputs;
     let [Some(out)] = node.outputs.as_slice() else {
         return Err(format!("declare one {} output", op.name()));
     };

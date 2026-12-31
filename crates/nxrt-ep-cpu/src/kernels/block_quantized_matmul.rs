@@ -3388,174 +3388,6 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
     }
 }
 
-/// Quantize a finite `f32` activation row into 15-bit split-byte `(scale, q_hi, q_lo)`
-/// blocks such that `q15 = 256 * q_hi + q_lo` (`q_hi in [-127, 127]`, `q_lo in [-128, 127]`).
-/// Returns `false` if any element is non-finite so the caller falls back to exact FP32 NEON.
-#[cfg(target_arch = "aarch64")]
-#[cfg(target_arch = "aarch64")]
-#[target_feature(enable = "neon")]
-unsafe fn quantize_activation_split15_neon(
-    x: &[f32],
-    blocks: usize,
-    x_scales: &mut [f32],
-    x_hi: &mut [i8],
-    x_lo: &mut [i8],
-) -> bool {
-    use std::arch::aarch64::*;
-    const MAX_Q15: f32 = 32512.0; // 127 * 256
-    let v_exp_mask = vdupq_n_u32(0x7f80_0000);
-    let v_clamp_hi = vdupq_n_f32(MAX_Q15);
-    let v_clamp_lo = vdupq_n_f32(-MAX_Q15);
-    let v_128 = vdupq_n_s32(128);
-    let xp = x.as_ptr();
-    let hp = x_hi.as_mut_ptr();
-    let lp = x_lo.as_mut_ptr();
-    unsafe {
-        for b in 0..blocks {
-            let base = xp.add(b * 32);
-            let v0 = vld1q_f32(base);
-            let v1 = vld1q_f32(base.add(4));
-            let v2 = vld1q_f32(base.add(8));
-            let v3 = vld1q_f32(base.add(12));
-            let v4 = vld1q_f32(base.add(16));
-            let v5 = vld1q_f32(base.add(20));
-            let v6 = vld1q_f32(base.add(24));
-            let v7 = vld1q_f32(base.add(28));
-            // Check finiteness: any NaN or Inf has exponent bits == 0x7f80_0000.
-            let nf0 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v0), v_exp_mask), v_exp_mask);
-            let nf1 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v1), v_exp_mask), v_exp_mask);
-            let nf2 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v2), v_exp_mask), v_exp_mask);
-            let nf3 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v3), v_exp_mask), v_exp_mask);
-            let nf4 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v4), v_exp_mask), v_exp_mask);
-            let nf5 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v5), v_exp_mask), v_exp_mask);
-            let nf6 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v6), v_exp_mask), v_exp_mask);
-            let nf7 = vceqq_u32(vandq_u32(vreinterpretq_u32_f32(v7), v_exp_mask), v_exp_mask);
-            let any_nf = vorrq_u32(
-                vorrq_u32(vorrq_u32(nf0, nf1), vorrq_u32(nf2, nf3)),
-                vorrq_u32(vorrq_u32(nf4, nf5), vorrq_u32(nf6, nf7)),
-            );
-            if vmaxvq_u32(any_nf) != 0 {
-                return false;
-            }
-            let m01 = vmaxq_f32(vabsq_f32(v0), vabsq_f32(v1));
-            let m23 = vmaxq_f32(vabsq_f32(v2), vabsq_f32(v3));
-            let m45 = vmaxq_f32(vabsq_f32(v4), vabsq_f32(v5));
-            let m67 = vmaxq_f32(vabsq_f32(v6), vabsq_f32(v7));
-            let amax = vmaxvq_f32(vmaxq_f32(vmaxq_f32(m01, m23), vmaxq_f32(m45, m67)));
-            let h_dst = hp.add(b * 32);
-            let l_dst = lp.add(b * 32);
-            if amax == 0.0 {
-                *x_scales.get_unchecked_mut(b) = 0.0;
-                let z = vdupq_n_s8(0);
-                vst1q_s8(h_dst, z);
-                vst1q_s8(h_dst.add(16), z);
-                vst1q_s8(l_dst, z);
-                vst1q_s8(l_dst.add(16), z);
-            } else {
-                *x_scales.get_unchecked_mut(b) = amax / MAX_Q15;
-                let inv_scale = vdupq_n_f32(MAX_Q15 / amax);
-                macro_rules! q4 {
-                    ($v:expr) => {{
-                        let clamped =
-                            vmaxq_f32(vminq_f32(vmulq_f32($v, inv_scale), v_clamp_hi), v_clamp_lo);
-                        let q15 = vcvtnq_s32_f32(clamped);
-                        let qh = vshrq_n_s32::<8>(vaddq_s32(q15, v_128));
-                        let ql = vsubq_s32(q15, vshlq_n_s32::<8>(qh));
-                        (vmovn_s32(qh), vmovn_s32(ql))
-                    }};
-                }
-                let (h0, l0) = q4!(v0);
-                let (h1, l1) = q4!(v1);
-                let (h2, l2) = q4!(v2);
-                let (h3, l3) = q4!(v3);
-                let (h4, l4) = q4!(v4);
-                let (h5, l5) = q4!(v5);
-                let (h6, l6) = q4!(v6);
-                let (h7, l7) = q4!(v7);
-                vst1q_s8(
-                    h_dst,
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(h0, h1)),
-                        vmovn_s16(vcombine_s16(h2, h3)),
-                    ),
-                );
-                vst1q_s8(
-                    h_dst.add(16),
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(h4, h5)),
-                        vmovn_s16(vcombine_s16(h6, h7)),
-                    ),
-                );
-                vst1q_s8(
-                    l_dst,
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(l0, l1)),
-                        vmovn_s16(vcombine_s16(l2, l3)),
-                    ),
-                );
-                vst1q_s8(
-                    l_dst.add(16),
-                    vcombine_s8(
-                        vmovn_s16(vcombine_s16(l4, l5)),
-                        vmovn_s16(vcombine_s16(l6, l7)),
-                    ),
-                );
-            }
-        }
-    }
-    true
-}
-
-#[cfg(target_arch = "aarch64")]
-fn quantize_activation_split15_into(
-    x: &[f32],
-    blocks: usize,
-    x_scales: &mut [f32],
-    x_hi: &mut [i8],
-    x_lo: &mut [i8],
-) -> bool {
-    #[cfg(target_arch = "aarch64")]
-    if std::arch::is_aarch64_feature_detected!("neon") {
-        // SAFETY: NEON feature detected; slices have length >= blocks * 32 / blocks.
-        return unsafe { quantize_activation_split15_neon(x, blocks, x_scales, x_hi, x_lo) };
-    }
-    const MAX_Q15: f32 = 32512.0; // 127 * 256
-    for b in 0..blocks {
-        let slice = &x[b * 32..(b + 1) * 32];
-        let mut amax = 0.0f32;
-        for &v in slice {
-            if !v.is_finite() {
-                return false;
-            }
-            let a = v.abs();
-            if a > amax {
-                amax = a;
-            }
-        }
-        if amax == 0.0 {
-            x_scales[b] = 0.0;
-            x_hi[b * 32..(b + 1) * 32].fill(0);
-            x_lo[b * 32..(b + 1) * 32].fill(0);
-        } else {
-            let scale = amax / MAX_Q15;
-            let inv_scale = MAX_Q15 / amax;
-            x_scales[b] = scale;
-            let hi_out = &mut x_hi[b * 32..(b + 1) * 32];
-            let lo_out = &mut x_lo[b * 32..(b + 1) * 32];
-            for i in 0..32 {
-                let q15 = (slice[i] * inv_scale)
-                    .round_ties_even()
-                    .clamp(-MAX_Q15, MAX_Q15) as i32;
-                let qh = (q15 + 128) >> 8;
-                let ql = q15 - (qh << 8);
-                hi_out[i] = qh as i8;
-                lo_out[i] = ql as i8;
-            }
-        }
-    }
-    true
-}
-
 #[cfg(target_arch = "aarch64")]
 pub(super) fn uses_q8_0_f32_neon(format: BlockFormat, k: usize) -> bool {
     matches!(
@@ -3587,27 +3419,27 @@ pub(super) unsafe fn project_q8_0_f32_neon(
         && crate::task_runtime::caller_has_standard_fp_mode()
         && !crate::task_runtime::in_task();
     if rows >= 2 && has_dotprod && n >= 16 {
-        // Multi-token prefill: quantize all activation rows once, then run a
+        // Multi-token prefill: losslessly pack all activation rows once, then run a
         // single parallel pass over 32-column (128-byte cache-line-aligned) tiles
         // keeping 8 Q8_0 weight rows (~17–70 KiB) L1D-hot across every token.
         let mut xs_all = vec![0.0f32; rows * blocks];
         let mut xh_all = vec![0i8; rows * blocks * Q8_0_QK];
         let mut xl_all = vec![0i8; rows * blocks * Q8_0_QK];
-        let mut all_finite = true;
+        let mut exact_rows = 0;
         for r in 0..rows {
             let x = &activations[r * k..(r + 1) * k];
-            if !quantize_activation_split15_into(
+            if super::exact_split::pack(
                 x,
-                blocks,
                 &mut xs_all[r * blocks..(r + 1) * blocks],
                 &mut xh_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
                 &mut xl_all[r * blocks * Q8_0_QK..(r + 1) * blocks * Q8_0_QK],
             ) {
-                all_finite = false;
-                break;
+                exact_rows += 1;
             }
         }
-        if all_finite {
+        // Keep a single dispatch for full-precision prefill too. A mixed
+        // batch uses the per-row selector below to match individual calls.
+        if exact_rows == 0 || exact_rows == rows {
             #[derive(Clone, Copy)]
             struct SyncMutPtr(*mut f32);
             // SAFETY: workers write strictly disjoint column tiles `col_start..col_end`
@@ -3640,66 +3472,88 @@ pub(super) unsafe fn project_q8_0_f32_neon(
                         }
                     }
                 };
-                if tiled_rows != 0 {
+                if exact_rows == 0 {
+                    // Share the same four weight rows across all tokens, with
+                    // the same FP32 accumulation order as single-row decode.
                     for local in (0..full4).step_by(4) {
                         let col = col_start + local;
-                        let weights = &packed[col * row_stride..(col + 4) * row_stride];
-                        for r in (0..tiled_rows).step_by(q8_0_neon_prefill::ROWS) {
-                            let end = r + q8_0_neon_prefill::ROWS;
-                            // SAFETY: fp16+dotprod was detected and these are complete tiles.
-                            let tile = unsafe {
-                                q8_0_neon_prefill::project_tile(
-                                    weights,
+                        for r in 0..rows {
+                            // SAFETY: dotprod admission includes FP16. Each tile
+                            // has four complete weight rows and a full input row.
+                            unsafe {
+                                dot_q8_0_4rows_neon_fp16(
+                                    packed.as_ptr().add(col * row_stride),
                                     row_stride,
-                                    &xs_all[r * blocks..end * blocks],
-                                    &xh_all[r * k..end * k],
-                                    &xl_all[r * k..end * k],
+                                    activations.as_ptr().add(r * k),
                                     blocks,
-                                )
-                            };
-                            for (offset, row) in tile.iter().enumerate() {
-                                write4(r + offset, col, row);
+                                    &mut tmp_a,
+                                );
+                            }
+                            write4(r, col, &tmp_a);
+                        }
+                    }
+                } else {
+                    if tiled_rows != 0 {
+                        for local in (0..full4).step_by(4) {
+                            let col = col_start + local;
+                            let weights = &packed[col * row_stride..(col + 4) * row_stride];
+                            for r in (0..tiled_rows).step_by(q8_0_neon_prefill::ROWS) {
+                                let end = r + q8_0_neon_prefill::ROWS;
+                                // SAFETY: fp16+dotprod was detected and these are complete tiles.
+                                let tile = unsafe {
+                                    q8_0_neon_prefill::project_tile(
+                                        weights,
+                                        row_stride,
+                                        &xs_all[r * blocks..end * blocks],
+                                        &xh_all[r * k..end * k],
+                                        &xl_all[r * k..end * k],
+                                        blocks,
+                                    )
+                                };
+                                for (offset, row) in tile.iter().enumerate() {
+                                    write4(r + offset, col, row);
+                                }
                             }
                         }
                     }
-                }
-                for local in (0..full8).step_by(8) {
-                    let col = col_start + local;
-                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
-                    for r in tiled_rows..rows {
-                        unsafe {
-                            dot_q8_0_8rows_neon_sdot_fp16(
-                                w_ptr,
-                                row_stride,
-                                xs_all.as_ptr().add(r * blocks),
-                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
-                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
-                                blocks,
-                                false,
-                                &mut tmp_a,
-                                &mut tmp_b,
-                            );
+                    for local in (0..full8).step_by(8) {
+                        let col = col_start + local;
+                        let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                        for r in tiled_rows..rows {
+                            unsafe {
+                                dot_q8_0_8rows_neon_sdot_fp16(
+                                    w_ptr,
+                                    row_stride,
+                                    xs_all.as_ptr().add(r * blocks),
+                                    xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                    xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                    blocks,
+                                    false,
+                                    &mut tmp_a,
+                                    &mut tmp_b,
+                                );
+                            }
+                            write4(r, col, &tmp_a);
+                            write4(r, col + 4, &tmp_b);
                         }
-                        write4(r, col, &tmp_a);
-                        write4(r, col + 4, &tmp_b);
                     }
-                }
-                if full4 > full8 {
-                    let col = col_start + full8;
-                    let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
-                    for r in tiled_rows..rows {
-                        unsafe {
-                            dot_q8_0_4rows_neon_sdot_fp16(
-                                w_ptr,
-                                row_stride,
-                                xs_all.as_ptr().add(r * blocks),
-                                xh_all.as_ptr().add(r * blocks * Q8_0_QK),
-                                xl_all.as_ptr().add(r * blocks * Q8_0_QK),
-                                blocks,
-                                &mut tmp_a,
-                            );
+                    if full4 > full8 {
+                        let col = col_start + full8;
+                        let w_ptr = unsafe { packed.as_ptr().add(col * row_stride) };
+                        for r in tiled_rows..rows {
+                            unsafe {
+                                dot_q8_0_4rows_neon_sdot_fp16(
+                                    w_ptr,
+                                    row_stride,
+                                    xs_all.as_ptr().add(r * blocks),
+                                    xh_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                    xl_all.as_ptr().add(r * blocks * Q8_0_QK),
+                                    blocks,
+                                    &mut tmp_a,
+                                );
+                            }
+                            write4(r, col, &tmp_a);
                         }
-                        write4(r, col, &tmp_a);
                     }
                 }
                 for offset in full4..take {
@@ -3757,12 +3611,9 @@ pub(super) unsafe fn project_q8_0_f32_neon(
         } else {
             (&mut heap_scales, &mut heap_hi, &mut heap_lo)
         };
-        // Use 15-bit split-byte SDOT on non-trivial projections (n >= 16) when
-        // all activations are finite; amortizes quantization across >= 16 rows
-        // and runs 4.7x fewer NEON instructions per block at ~1.5e-5 precision.
-        let use_sdot = has_dotprod
-            && n >= 16
-            && quantize_activation_split15_into(x, blocks, xs_buf, xh_buf, xl_buf);
+        // Never round FP32 activations to make them eligible for SDOT.
+        let use_sdot =
+            has_dotprod && n >= 16 && super::exact_split::pack(x, xs_buf, xh_buf, xl_buf);
         let xs_slice: &[f32] = xs_buf;
         let xh_slice: &[i8] = xh_buf;
         let xl_slice: &[i8] = xl_buf;
@@ -5331,7 +5182,7 @@ mod tests {
     fn streamed_workspace_is_required_and_warm_loans_make_no_issuer_calls() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::{DevicePtrMut, ExecutionProvider};
-        use nxrt_memory_governor::{HolderId, HostWorkspacePool, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool};
         for (arithmetic, format, budget) in [
             (ActivationArithmetic::Float32, BlockFormat::Mxfp4, 0),
             (ActivationArithmetic::Float32, BlockFormat::Q8_0, 1 << 20),
@@ -5352,7 +5203,7 @@ mod tests {
             let mut y = Owned::zeros_f32(&[m, n]);
             let books = RecordingGovernor::new_host(1 << 20);
             let memory = books.weight_memory(HolderId::new(13));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
             let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
                 .unwrap()
@@ -5555,7 +5406,7 @@ mod tests {
     #[test]
     fn governed_projection_refusal_matches_streaming_for_all_formats_storage_and_layouts() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         for name in [
             "mxfp4", "iq4_nl", "iq4_xs", "iq3_s", "iq3_xxs", "iq2_s", "iq2_xs", "iq2_xxs", "iq1_s",
             "iq1_m", "q2_k", "q3_k", "q5_k", "q6_k", "q8_0",
@@ -5582,8 +5433,7 @@ mod tests {
                 for constant in [false, true] {
                     for strided in [false, true] {
                         for budget in [0, bytes - 1] {
-                            let governor =
-                                LedgerGovernor::new(LeaseLedger::new(0, budget as u64, 0));
+                            let governor = MemoryLedger::new(LeaseLedger::new(0, budget as u64, 0));
                             let memory =
                                 crate::DerivedWeightMemory::governed(&governor, HolderId::new(13))
                                     .unwrap();
@@ -5666,10 +5516,10 @@ mod tests {
     #[test]
     fn provider_factories_share_derived_grants_with_host_kv_and_recover_after_release() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (k, n) = (32, 2);
         let bytes = (k * n * 4) as u64;
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes + 16, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, bytes + 16, 0));
         let kv = governor
             .reserve(Tier::Host, 16, MemoryRole::KvCache, HolderId::new(1))
             .unwrap();
@@ -6458,10 +6308,10 @@ mod tests {
     #[test]
     fn derived_block_weight_state_shares_funding_without_a_semantic_codec() {
         use nxrt_memory_api::{DeviceKey, Tier};
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (k, n) = (32, 2);
         let bytes = (k * n * 4) as u64;
-        let books = LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0));
+        let books = MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, bytes, 0));
         let resources = crate::CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(41)).unwrap(),
             crate::CpuWeightCacheLimits {

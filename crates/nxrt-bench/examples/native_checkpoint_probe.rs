@@ -260,6 +260,7 @@ fn run_probe() -> anyhow::Result<()> {
     let mut rollback_check = false;
     let mut fixed_attention = false;
     let mut kv_storage = None;
+    let mut packed_arithmetic = None;
     let mut benchmark = None;
     let mut last_logits = false;
     let mut greedy_feedback = false;
@@ -389,6 +390,17 @@ fn run_probe() -> anyhow::Result<()> {
             Some("--fixed-attention") => {
                 fixed_attention = true;
                 args.remove(0);
+            }
+            Some("--packed-activation-arithmetic") => {
+                ensure!(
+                    args.len() >= 2 && packed_arithmetic.is_none(),
+                    "--packed-activation-arithmetic requires one ordered preference"
+                );
+                packed_arithmetic = Some(
+                    nxrt_ir::packed_arithmetic::ArithmeticPreference::parse(&args[1])
+                        .map_err(anyhow::Error::msg)?,
+                );
+                args.drain(..2);
             }
             Some("--kv-storage") => {
                 ensure!(
@@ -568,7 +580,7 @@ fn run_probe() -> anyhow::Result<()> {
     }
     ensure!(
         args.len() >= 4 && (prompt_text.is_some() != (args.len() > 4)),
-        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-linear] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--kv-storage float32|float16|bfloat16] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
+        "usage: native_checkpoint_probe [--qnn htp|gpu|htp-gpu QAIRT_LIBRARY_DIRECTORY [--qnn-htp-power MODE] [--qnn-allow-fp16] | --host-reference | (--ane-prefill-fp16 | --ane-fp16) [--drift-projection LIBRARY] [--ane-linear] [--ane-blockwise] [--ane-tile-rows ROWS] [--ane-timing] [--ane-stage-input]] [--dimension PORT AXIS EXTENT ...] [--fixed-attention] [--packed-activation-arithmetic float32|q8_k|q8_0|q8_k,q8_0] [--kv-storage float32|float16|bfloat16|float8e4m3fn|q4_1] [--last-logits] [--greedy-feedback] [--prompt-text TEXT | --prompt-len COUNT | --prompt-lens COUNTS] [--plan-only | --rollback-check | --benchmark WARMUPS RUNS DECODE_STEPS] [--plugin-option KEY VALUE ...] [--plugin LIBRARY PROVIDER (none | mapped | WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES) | --hybrid-graph --hybrid-experts LIBRARY PROVIDER DEVICE CACHE_BYTES CPU_MISS_SHARE MAX_BATCH_ROWS WEIGHTS_ARENA_BYTES SESSION_ARENA_BYTES STEP_ARENA_BYTES] MODEL OUTPUT_PREFIX HOST_ALLOWANCE_BYTES CONTEXT [TOKEN_ID ...]; cache bytes apply per exporting operation; Host allowance is conservative backing admission, not physical RAM or RSS"
     );
     ensure!(
         !plan_only || benchmark.is_none(),
@@ -738,6 +750,12 @@ fn run_probe() -> anyhow::Result<()> {
     if let Some(storage) = kv_storage {
         config.gguf_import.kv_storage = storage;
     }
+    if let Some(preference) = packed_arithmetic {
+        config.gguf_import.packed_activation_arithmetic = preference;
+    }
+    // This is a preference. The selected arithmetic depends on each provider
+    // and weight format. Preserve the compiled attributes in the plan below.
+    let packed_preference = config.gguf_import.packed_activation_arithmetic.to_string();
     let gguf_kv_storage = match config.gguf_import.kv_storage {
         ImportedKvStorage::Float32 => "float32",
         ImportedKvStorage::Float16 => "float16",
@@ -895,6 +913,7 @@ fn run_probe() -> anyhow::Result<()> {
                 | "DequantizePackedGather"
                 | "PackedGroupedMatMul"
                 | "BlockQuantizedMatMul"
+                | "BlockQuantizedMultiMatMul"
                 | "BlockQuantizedSwiGLU"
                 | "BlockQuantizedMatMulResidual"
                 | "BlockQuantizedSwiGLUResidual"
@@ -988,7 +1007,7 @@ fn run_probe() -> anyhow::Result<()> {
     } else {
         &prompt[..]
     };
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":placement,"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":placement,"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"gguf_packed_activation_preference":packed_preference,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -1003,7 +1022,7 @@ fn run_probe() -> anyhow::Result<()> {
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
-            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
+            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage,"gguf_packed_activation_preference":packed_preference, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
         );
         let sweep = !lengths.is_empty();
         if !sweep {
@@ -1115,9 +1134,26 @@ fn run_probe() -> anyhow::Result<()> {
         // implementations consume identical IDs even if their argmax differs.
         next = vec![teacher];
     }
+    // A plugin request can still leave part or all of the graph on CPU.
+    // Report actual partition count separately from the requested placement.
+    let (scope, requested_plugin) = match &device {
+        _ if ane_mode.is_some() => ("native_ane_actual_checkpoint_forward", None),
+        _ if qnn_target.is_some() => ("native_qnn_actual_checkpoint_forward", None),
+        NativeDecodeDevice::Cpu => ("native_cpu_actual_checkpoint_forward", None),
+        NativeDecodeDevice::Plugin { provider_name, .. } => (
+            "native_plugin_actual_checkpoint_forward",
+            Some(provider_name.as_str()),
+        ),
+        NativeDecodeDevice::HybridExperts { .. } => {
+            ("native_hybrid_expert_actual_checkpoint_forward", None)
+        }
+        _ => anyhow::bail!("unsupported checkpoint probe placement {placement}"),
+    };
     println!(
         "{}",
-        serde_json::json!({"scope":if ane_mode.is_some() {"native_ane_actual_checkpoint_forward"} else if qnn_target.is_some() {"native_qnn_actual_checkpoint_forward"} else if device == NativeDecodeDevice::Cpu {"native_cpu_actual_checkpoint_forward"} else {"native_hybrid_expert_actual_checkpoint_forward"},"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
+        serde_json::json!({"scope":scope,"requested_plugin":requested_plugin,
+            "compiled_plugin_partitions":partitions.len(),
+            "gguf_kv_storage":gguf_kv_storage,"gguf_packed_activation_preference":packed_preference,"placement":placement,"prompt_ids":prompt,"consumed_ids":consumed,"context_lengths":context_lengths,"queried_logit_positions":queried_positions,"teacher_forced_id":teacher,"greedy_ids":predicted,"logits_widths":widths,"dtype":"little_endian_f32","context_ceiling":context.get(),"provider":provider})
     );
     Ok(())
 }

@@ -40,6 +40,26 @@ class ComparisonAcceptance(unittest.TestCase):
     def test_equal_complete_rows(self):
         self.assertTrue(self.run_comparison()['status'].startswith('passed'))
 
+    def test_plugin_claims_and_ambiguous_receipts(self):
+        self.native.update(requested_plugin="sample", compiled_plugin_partitions=2)
+        with self.assertRaisesRegex(ValueError, "placement"):
+            self.run_comparison()
+        self.native["scope"] = "native_plugin_actual_checkpoint_forward"
+        self.native.update(gguf_kv_storage="float16", gguf_packed_activation_preference="float32")
+        result = self.run_comparison()
+        self.assertEqual(result["gguf_kv_storage"], "float16")
+        self.assertEqual(result["gguf_packed_activation_preference"], "float32")
+        self.assertEqual(result["requested_plugin"], "sample")
+        self.assertEqual(result["compiled_plugin_partitions"], 2)
+        with self.stdout.open("a") as output:
+            output.write(json.dumps({"scope": "native_hybrid_expert_actual_checkpoint_forward"}))
+        with self.assertRaisesRegex(ValueError, "exactly one"):
+            compare.native_receipt(self.stdout)
+        for name, count in [("", 2), ("sample", 0), ("sample", True), ("sample", -1)]:
+            self.native.update(requested_plugin=name, compiled_plugin_partitions=count)
+            with self.assertRaises(ValueError):
+                self.run_comparison()
+
     def test_discrepancy_counts_actual_failed_value(self):
         self.row(0).write_bytes(struct.pack('<3f', 0.1, 1., -2.))
         result = self.run_comparison()

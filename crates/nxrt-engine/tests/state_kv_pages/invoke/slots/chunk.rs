@@ -319,6 +319,20 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     assert!(format!("{error:#}").contains("synchronized"), "{error:#}");
     let rejected = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert!(rejected.publish(5.try_into()?).is_err());
+    for valid in [0, 2, 3] {
+        let chunk = p
+            .stage_append_chunk("populate", &state, &base, &feeds)?
+            .limit_valid_rows(valid)?;
+        assert_eq!(chunk.rows().get(), 4);
+        assert_eq!(chunk.valid_rows(), valid);
+        assert!(chunk.publish((valid + 1).try_into()?).is_err());
+        let chunk = p
+            .stage_append_chunk("populate", &state, &base, &feeds)?
+            .limit_valid_rows(valid)?;
+        assert!(chunk.limit_valid_rows(valid + 1).is_err());
+        assert_eq!(state.version()?, base);
+        assert_eq!(store.live_page_counts()?, live);
+    }
     let cancelled = p.stage_append_chunk("populate", &state, &base, &feeds)?;
     assert_eq!(cancelled.cancellation().cancel(), WriteOutcome::Aborted);
     assert!(cancelled.inspect().is_err());
@@ -345,6 +359,7 @@ fn managed_cut_uses_per_slot_starts_and_one_ticket() -> anyhow::Result<()> {
     let initial = branch.version()?;
     let trial = p
         .stage_append_chunk("populate", &branch, &initial, &feeds)?
+        .limit_valid_rows(2)?
         .select_prefix(2, two)?;
     let replacement = batch(&[8.])?;
     let trial = p.advance(

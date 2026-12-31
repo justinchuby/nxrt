@@ -451,7 +451,7 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let (k, f) = fixture_with([true, true], [Format::Q4_0, Format::Q8_0], 7);
     let inputs = views(&f, [true, true]);
@@ -459,7 +459,7 @@ fn retained_tile_lane_has_no_warm_issuer_callbacks_and_trims_exactly() {
     let minimum = requirement(&k, &inputs, &y.view_mut());
     let capacity = minimum.capacity.minimum() as usize + 1024;
     let books = Arc::new(RecordingGovernor::new_host(capacity as u64));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -607,7 +607,7 @@ fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+        AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
     };
     for packed in [[true, true], [true, false], [false, true]] {
         let (k, f) = fixture_with(packed, [Format::Q4_0, Format::Q8_0], 7);
@@ -619,13 +619,13 @@ fn declared_preference_runs_cold_tiles_and_preserves_minimum_only_execution() {
         assert!(request.capacity.preferred() > request.capacity.minimum());
         assert!(request.capacity.preferred() <= request.capacity.minimum() + 256 * 1024);
         for budget in [request.capacity.minimum(), request.capacity.preferred()] {
-            let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 budget,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let weights = crate::DerivedWeightMemory::governed(
                 books.as_ref(),

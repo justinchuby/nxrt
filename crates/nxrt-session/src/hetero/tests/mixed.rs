@@ -505,7 +505,7 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
     use nxrt_ep_api::resources::ExecutionResources;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let mut graph = build_chain(&["Neg", "Relu", "Neg"]);
     let values: Vec<_> = graph.values().keys().collect();
@@ -548,8 +548,8 @@ fn ordered_implicit_cpu_nomination_does_not_hide_device_host_coverage() {
         );
         let (fixture, ledger, stats) = deferred_region_provider(path, "negating");
         let memory = scoped.then(|| {
-            let manager = ProcessMemoryManager::new().unwrap();
-            let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let manager = AllocationRegistry::new().unwrap();
+            let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 1 << 20,

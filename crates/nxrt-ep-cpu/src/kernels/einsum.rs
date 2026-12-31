@@ -3548,11 +3548,11 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(16));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let providers = [true, false].map(|admitted| {
             let resources = crate::CpuMemoryResources::new(
@@ -3659,7 +3659,7 @@ mod tests {
     fn lowered_matmul_shares_funded_weights_across_variants_and_reclaims_under_pressure() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         const CAPACITY: u64 = 1 << 20;
         let books = RecordingGovernor::new_host(CAPACITY);
         let resources =
@@ -3745,7 +3745,7 @@ mod tests {
     fn lowered_matmul_rejects_actual_quota_refusal_and_foreign_constant_state() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new_host(0);
         let resources =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -3809,7 +3809,7 @@ mod tests {
     fn lowered_matmul_reuses_funded_original_view_materializations() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new_host(1 << 20);
         let resources =
             CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())

@@ -12,8 +12,8 @@ use nxrt_memory_api::{
     MemoryRole, ProviderContextIdentity, ReleaseAccounting, Tier,
 };
 use nxrt_memory_governor::{
-    AllocationPublication, AllocationRequest, AllocationStepError, ManagedAllocation,
-    ProcessMemoryManager, RegisteredMemoryHolder, ScopedMemoryBinding,
+    AllocationPublication, AllocationRegistry, AllocationRequest, AllocationStepError,
+    ManagedAllocation, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
 
 use crate::hip::{CopyFailure, CopyKind, HipDevice};
@@ -144,7 +144,7 @@ impl GovernedMemory {
         governor: ForeignDeviceGovernor,
     ) -> Result<Self> {
         let key = DeviceKey::device(governor.ordinal());
-        let manager = ProcessMemoryManager::new().map_err(memory_error)?;
+        let manager = AllocationRegistry::new().map_err(memory_error)?;
         let allocator = Arc::new(HipAllocator { hip, key });
         let context = manager
             .register_provider_context(key, "AMD HIP stream", allocator.clone())

@@ -101,7 +101,7 @@ When `stateful_io` is non-empty (or `ImportOptions::metadata_policy == MetadataP
 - **State cells (`workflow.state`):** Each `StatePortPair` becomes a `WorkflowStateCell` with:
   - `class: Semantic`, `scope: Session`, `management: Runtime`, `release_boundary: Some(Session)`
   - `session: Some(SessionLeaseContract { policy: Exclusive, .. })`
-  - `recurrence`: `ShapeRecurrence::Invariant` by default (or `Bounded`/`Growing` via `ImportOptions::state_hints`; all synthesized documents stamp unified schema `"v1"` via `nxrt_metadata::SCHEMA_VERSION`, normalized by readers to `v1.0`).
+  - `recurrence`: `ShapeRecurrence::Invariant` by default (or `Bounded`/`Growing` via `ImportOptions::state_hints`). Generated inference metadata uses [schema v2](../genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document). The PyTorch archive has its own version.
 - **Serving state service (`workflow.serving.state_service.groups`):** Rank `>= 1` state cells bind a `TensorStateGroup` through its `binding` (default group `"model_state"`, `StateKind::Recurrent`, `StateAliasing::Forbidden`, `StateUpdate::Replace`) with `StatePortAlias { input: state_in_*, output: Some(state_out_*), access: ReadWrite }`. Callers can override group, kind, aliasing, layout, sequence axis, recurrence, role, and layer index via `ImportOptions::state_hints`.
 
 ## 5. ATen Lowering Coverage

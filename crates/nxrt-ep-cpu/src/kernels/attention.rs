@@ -4,7 +4,7 @@
 //! (`past_key`/`past_value` → `present_key`/`present_value`).
 //!
 //! This is the *standard* ONNX operator, distinct from the private
-//! `com.microsoft::FusedAttention` fusion node (see [`super::fused_attention`]),
+//! `pkg.nxrt._private::FusedAttention` fusion node (see [`super::fused_attention`]),
 //! which only reproduces the plain `MatMul → scale → [+mask] → Softmax →
 //! MatMul` core the optimizer fuses. Standard `Attention` is a richer op: it
 //! reshapes 3D `(batch, seq, hidden)` inputs into heads, supports GQA/MQA head
@@ -323,6 +323,7 @@ impl<'a> AttentionKv<'a> {
         past: Option<(&'a TensorView<'_>, &'a TensorView<'_>)>,
         heads: Option<usize>,
         metadata: Option<StorageMetadata>,
+        present: Option<[&'a mut [std::mem::MaybeUninit<f32>]; 2]>,
     ) -> Result<(Self, usize)> {
         if let Some(metadata) = metadata {
             let key = storage::Cache::new(key, past.map(|pair| pair.0), "K", heads)?;
@@ -351,10 +352,11 @@ impl<'a> AttentionKv<'a> {
             .map(|pair| to_bhsd(pair.1, "past_value", heads))
             .transpose()?;
         let past_seq = past_key.as_ref().map_or(0, |past| past.seq);
+        let mut destinations = present.into_iter().flatten();
         Ok((
             Self::Dense {
-                key: concat_cache(past_key.as_ref(), key, "key")?,
-                value: concat_cache(past_value.as_ref(), value, "value")?,
+                key: concat_cache(past_key.as_ref(), key, "key", destinations.next())?,
+                value: concat_cache(past_value.as_ref(), value, "value", destinations.next())?,
             },
             past_seq,
         ))
@@ -544,10 +546,32 @@ fn to_bhsd<'a>(view: &'a TensorView, name: &str, num_heads: Option<usize>) -> Re
     }
 }
 
+// Only lend unpublished output buffers to the dense computation when no
+// live input (including mask and history) or other output can alias them.
+fn direct_present(inputs: &[TensorView], outputs: &[TensorMut]) -> bool {
+    let [y, k, v] = outputs else { return false };
+    !super::outputs_may_overlap(k, v)
+        && [k, v].into_iter().all(|out| {
+            out.shape.len() == 4
+                && out
+                    .validate()
+                    .is_ok_and(|len| crate::dtype::output_direct_write_eligible(out, len, &[]))
+                && !super::outputs_may_overlap(out, y)
+                && inputs
+                    .iter()
+                    .all(|i| i.is_absent() || !super::view_may_overlap_output(i, out))
+        })
+}
+
 /// Concatenate an optional past cache `[batch, heads, past_seq, dim]` in front
 /// of `cur` `[batch, heads, cur_seq, dim]` along the sequence axis, returning
 /// the present cache `[batch, heads, past_seq+cur_seq, dim]`.
-fn concat_cache<'a>(past: Option<&Bhsd<'_>>, cur: Bhsd<'a>, name: &str) -> Result<Bhsd<'a>> {
+fn concat_cache<'a>(
+    past: Option<&Bhsd<'_>>,
+    cur: Bhsd<'a>,
+    name: &str,
+    destination: Option<&'a mut [std::mem::MaybeUninit<f32>]>,
+) -> Result<Bhsd<'a>> {
     let Some(past) = past else {
         return Ok(cur);
     };
@@ -559,35 +583,48 @@ fn concat_cache<'a>(past: Option<&Bhsd<'_>>, cur: Bhsd<'a>, name: &str) -> Resul
         )));
     }
     let (batch, heads, dim) = (cur.batch, cur.heads, cur.dim);
-    let total = past.seq + cur.seq;
-    let mut data = vec![0.0f32; batch * heads * total * dim];
-    let plane = total * dim;
-    if plane == 0 || batch == 0 || heads == 0 {
-        return Ok(Bhsd {
-            data: Cow::Owned(data),
-            batch,
-            heads,
-            seq: total,
-            dim,
-        });
-    }
-
-    // `at()` is `((b * heads + h) * seq + s) * dim + d`, so for a fixed
-    // `bh = b * heads + h` the past and current sources are each one contiguous
-    // run, and they land back to back in the destination plane. The concat is
-    // therefore two memcpys per plane, not the element-at-a-time scatter this
-    // used to do -- that walked `d` outermost and wrote with stride `dim`,
-    // touching a fresh cache line per store on decode shapes.
-    let past_plane = past.seq * dim;
-    let cur_plane = cur.seq * dim;
-    for (bh, out) in data.chunks_mut(plane).enumerate() {
-        let (head, tail) = out.split_at_mut(past_plane);
-        head.copy_from_slice(&past.data[bh * past_plane..bh * past_plane + past_plane]);
-        tail.copy_from_slice(&cur.data[bh * cur_plane..bh * cur_plane + cur_plane]);
-    }
-
+    let overflow = || {
+        EpError::KernelFailed(format!(
+            "Attention: present_{name} size overflows, reduce the cache extent"
+        ))
+    };
+    let total = past.seq.checked_add(cur.seq).ok_or_else(overflow)?;
+    let plane = total.checked_mul(dim).ok_or_else(overflow)?;
+    let len = batch
+        .checked_mul(heads)
+        .and_then(|n| n.checked_mul(plane))
+        .ok_or_else(overflow)?;
+    let fill = |dst: &mut [std::mem::MaybeUninit<f32>]| {
+        if len != 0 {
+            let past_plane = past.seq * dim;
+            let cur_plane = cur.seq * dim;
+            for (bh, out) in dst.chunks_exact_mut(plane).enumerate() {
+                let (head, tail) = out.split_at_mut(past_plane);
+                head.write_copy_of_slice(&past.data[bh * past_plane..bh * past_plane + past_plane]);
+                tail.write_copy_of_slice(&cur.data[bh * cur_plane..bh * cur_plane + cur_plane]);
+            }
+        }
+    };
+    let data = if let Some(dst) = destination {
+        if dst.len() != len {
+            return Err(EpError::KernelFailed(format!(
+                "Attention: present_{name} has {} elements, bind {len} for shape {:?}",
+                dst.len(),
+                [batch, heads, total, dim]
+            )));
+        }
+        fill(dst);
+        // SAFETY: each plane is fully written, including when one side is empty.
+        Cow::Borrowed(unsafe { dst.assume_init_ref() })
+    } else {
+        let mut scratch = Vec::with_capacity(len);
+        fill(&mut scratch.spare_capacity_mut()[..len]);
+        // SAFETY: the same complete write initialized exactly len elements.
+        unsafe { scratch.set_len(len) };
+        Cow::Owned(scratch)
+    };
     Ok(Bhsd {
-        data: Cow::Owned(data),
+        data,
         batch,
         heads,
         seq: total,
@@ -1134,36 +1171,6 @@ impl AttentionKernel {
                 && out.strides[3] == 1
                 && out.strides[2] == out.shape[3] as i64
         };
-        let host_byte_span =
-            |shape: &[usize], strides: &[i64], ptr: *const u8| -> Option<(usize, usize)> {
-                if shape.contains(&0) {
-                    return Some((ptr as usize, ptr as usize));
-                }
-                if shape.len() != strides.len() {
-                    return None;
-                }
-                let mut last_elem = 0usize;
-                for (&dim, &stride) in shape.iter().zip(strides) {
-                    let s = usize::try_from(stride).ok()?;
-                    last_elem = last_elem.checked_add((dim - 1).checked_mul(s)?)?;
-                }
-                let bytes = last_elem.checked_add(1)?.checked_mul(size_of::<f32>())?;
-                let start = ptr as usize;
-                Some((start, start.checked_add(bytes)?))
-            };
-        let disjoint_from_cur = |out: &mut TensorMut<'_>, cur: &TensorView<'_>| {
-            let (Some((os, oe)), Some((cs, ce))) = (
-                host_byte_span(
-                    out.shape,
-                    out.strides,
-                    out.data_ptr_mut::<u8>().cast_const(),
-                ),
-                host_byte_span(cur.shape, cur.strides, cur.data_ptr::<u8>()),
-            ) else {
-                return false;
-            };
-            oe <= cs || ce <= os
-        };
         let in_place_f32_kv = self.storage.is_none()
             && has_past_key
             && inputs[0].dtype == DataType::Float32
@@ -1177,10 +1184,10 @@ impl AttentionKernel {
             && inputs[5].device.is_host_accessible()
             && is_bhsd_kv_out(&outputs[1])
             && is_bhsd_kv_out(&outputs[2])
-            && disjoint_from_cur(&mut outputs[1], &inputs[1])
-            && disjoint_from_cur(&mut outputs[1], &inputs[2])
-            && disjoint_from_cur(&mut outputs[2], &inputs[1])
-            && disjoint_from_cur(&mut outputs[2], &inputs[2])
+            && !super::view_may_overlap_output(&inputs[1], &outputs[1])
+            && !super::view_may_overlap_output(&inputs[2], &outputs[1])
+            && !super::view_may_overlap_output(&inputs[1], &outputs[2])
+            && !super::view_may_overlap_output(&inputs[2], &outputs[2])
             && (!inputs[4].is_contiguous()
                 || !outputs[1].is_contiguous()
                 || std::ptr::eq(outputs[1].data_ptr_mut::<u8>(), inputs[4].data_ptr::<u8>()));
@@ -1190,12 +1197,33 @@ impl AttentionKernel {
                 compute: nxrt_ir::storage_attention::KvComputePrecision::Storage,
             })
         });
+        let direct = effective_storage.is_none() && has_past_key && direct_present(inputs, outputs);
+        let all_outputs = outputs;
+        let (outputs, present) = if direct {
+            let (y, pair) = all_outputs.split_at_mut(1);
+            let [k, v] = pair else {
+                unreachable!("checked output arity")
+            };
+            // SAFETY: direct_present proved both contiguous Host FP32 regions
+            // aligned and disjoint from one another, Y and all inputs. Keep
+            // them uninitialized until concat_cache fills every plane.
+            let buffers = [k, v].map(|out| unsafe {
+                std::slice::from_raw_parts_mut(
+                    out.data_ptr_mut::<std::mem::MaybeUninit<f32>>(),
+                    out.numel(),
+                )
+            });
+            (y, Some(buffers))
+        } else {
+            (&mut *all_outputs, None)
+        };
         let (operands, past_seq) = AttentionKv::new(
             &inputs[1],
             &inputs[2],
             has_past_key.then(|| (&inputs[4], &inputs[5])),
             self.kv_num_heads,
             effective_storage,
+            present,
         )?;
         let (
             [key_batch, kv_heads, total_seq, key_dim],
@@ -1235,28 +1263,30 @@ impl AttentionKernel {
         } else {
             KeyExtent::Full { past: past_seq }
         };
-        crate::trace::record_kernel_metrics(inputs, outputs, || {
-            // Dominant SDPA work: QKᵀ and probability·V MACs (two FLOPs each),
-            // plus the standalone softmax estimate over every score.
-            let score_elements = (batch as u64)
-                .saturating_mul(q_heads as u64)
-                .saturating_mul(q_seq as u64)
-                .saturating_mul(total_seq as u64);
-            let qk_flops = score_elements
-                .saturating_mul(head_size as u64)
-                .saturating_mul(2);
-            let pv_flops = score_elements
-                .saturating_mul(v_head_size as u64)
-                .saturating_mul(2);
-            let softmax_flops = score_elements.saturating_mul(4).saturating_add(
-                (batch as u64)
+        let record = |outputs: &[TensorMut]| {
+            crate::trace::record_kernel_metrics(inputs, outputs, || {
+                // Dominant SDPA work: QKᵀ and probability·V MACs (two FLOPs each),
+                // plus the standalone softmax estimate over every score.
+                let score_elements = (batch as u64)
                     .saturating_mul(q_heads as u64)
-                    .saturating_mul(q_seq as u64),
-            );
-            qk_flops
-                .saturating_add(pv_flops)
-                .saturating_add(softmax_flops)
-        });
+                    .saturating_mul(q_seq as u64)
+                    .saturating_mul(total_seq as u64);
+                let qk_flops = score_elements
+                    .saturating_mul(head_size as u64)
+                    .saturating_mul(2);
+                let pv_flops = score_elements
+                    .saturating_mul(v_head_size as u64)
+                    .saturating_mul(2);
+                let softmax_flops = score_elements.saturating_mul(4).saturating_add(
+                    (batch as u64)
+                        .saturating_mul(q_heads as u64)
+                        .saturating_mul(q_seq as u64),
+                );
+                qk_flops
+                    .saturating_add(pv_flops)
+                    .saturating_add(softmax_flops)
+            })
+        };
 
         let scale = self
             .scale
@@ -1447,7 +1477,9 @@ impl AttentionKernel {
                 )
             };
             if super::sdpa::try_sdpa_bshd(&tensors, &cfg, &bias, dst) {
-                return operands.write_present(outputs);
+                operands.write_present(outputs)?;
+                record(all_outputs);
+                return Ok(());
             }
         }
         let direct_out = writable && contiguous && direct_layout_ok;
@@ -1651,6 +1683,7 @@ impl AttentionKernel {
                 &qk_out,
             )?;
         }
+        record(all_outputs);
         Ok(())
     }
 }
@@ -1714,7 +1747,7 @@ mod tests {
                 DeviceId::cpu(),
             )
             .with_byte_offset(size_of::<f32>());
-            let (kv, past) = AttentionKv::new(&view, &view, None, heads, None).unwrap();
+            let (kv, past) = AttentionKv::new(&view, &view, None, heads, None, None).unwrap();
             let AttentionKv::Dense { key, value } = kv else {
                 panic!("expected dense KV")
             };
@@ -1735,6 +1768,29 @@ mod tests {
         let key = to_bhsd(&view, "K", Some(2)).unwrap();
         assert!(matches!(key.data, Cow::Owned(_)));
         assert_eq!(&*key.data, &[1., 2., 5., 6., 3., 4., 7., 8.]);
+    }
+
+    #[test]
+    fn dense_present_requires_disjoint_contiguous_destinations() {
+        let mut y = Owned::zeros_f32(&[1, 1, 1, 2]);
+        let mut k = Owned::zeros_f32(&[1, 1, 3, 2]);
+        let mut v = Owned::zeros_f32(&[1, 1, 3, 2]);
+        let q = Owned::zeros_f32(&[1, 1, 1, 2]);
+        let mut outputs = [y.view_mut(), k.view_mut(), v.view_mut()];
+        assert!(direct_present(&[q.view(), absent()], &outputs));
+        let mut mask = q.view();
+        mask.data = nxrt_ep_api::DevicePtr(outputs[2].data.0.cast_const());
+        mask.byte_offset = 4;
+        assert!(!direct_present(
+            &[q.view(), q.view(), q.view(), mask],
+            &outputs
+        ));
+        assert!(!direct_present(&[q.view()], &outputs[..2]));
+        outputs[2].strides = &[12, 12, 4, 1];
+        assert!(!direct_present(&[q.view()], &outputs));
+        outputs[2].strides = &[6, 6, 2, 1];
+        outputs[2].data = outputs[1].data;
+        assert!(!direct_present(&[q.view()], &outputs));
     }
 
     #[test]
@@ -1763,7 +1819,7 @@ mod tests {
         };
         let mut y = [0.0f32; 2];
         let (key, value) = (input(kp), input(vp));
-        let (kv, _) = AttentionKv::new(&key, &value, None, None, None).unwrap();
+        let (kv, _) = AttentionKv::new(&key, &value, None, None, None, None).unwrap();
         kv.write_present(&mut [output(y.as_mut_ptr()), output(vp), output(kp)])
             .unwrap();
         assert_eq!(v, [1., 2.]);
@@ -2185,7 +2241,7 @@ mod tests {
     fn concat_cache_handles_the_absent_past_and_degenerate_shapes() {
         let cur = ramp(2, 3, 4, 5, 1000.0);
         let original = cur.data.as_ptr();
-        let got = concat_cache(None, cur, "key").expect("no past is always valid");
+        let got = concat_cache(None, cur, "key", None).expect("no past is always valid");
         assert_eq!(
             got.data.as_ptr(),
             original,
@@ -2201,7 +2257,8 @@ mod tests {
         ] {
             let past = ramp(batch, heads, past_seq, dim, 1.0);
             let cur = ramp(batch, heads, cur_seq, dim, 1000.0);
-            let got = concat_cache(Some(&past), cur, "key").expect("degenerate shapes are valid");
+            let got =
+                concat_cache(Some(&past), cur, "key", None).expect("degenerate shapes are valid");
             assert_eq!(
                 got.seq,
                 past_seq + cur_seq,
@@ -2226,7 +2283,18 @@ mod tests {
             let past = ramp(batch, heads, past_seq, dim, 1.0);
             let cur = ramp(batch, heads, cur_seq, dim, 1000.0);
             let expected = concat_cache_scalar_reference(&past, &cur);
-            let got = concat_cache(Some(&past), cur, "key").expect("shapes are compatible");
+            let mut dst = vec![std::mem::MaybeUninit::uninit(); expected.len()];
+            let ptr = dst.as_ptr().cast::<f32>();
+            let direct = concat_cache(
+                Some(&past),
+                ramp(batch, heads, cur_seq, dim, 1000.),
+                "key",
+                Some(&mut dst),
+            )
+            .unwrap();
+            assert_eq!(direct.data.as_ptr(), ptr);
+            assert_eq!(direct.data, expected);
+            let got = concat_cache(Some(&past), cur, "key", None).expect("shapes are compatible");
 
             assert_eq!(got.seq, past_seq + cur_seq);
             assert_eq!(got.batch, batch);

@@ -5,11 +5,29 @@ nxrt_optimizer::fusion_rules! {
         ParallelPacked, PackedGroupedSwiGlu, RankHistogramLookup, ChannelBias,
         LinearAttentionReadout, StreamAttention,
     ];
+    DriftSplitGluFusion,"DriftSplitGluFusion","private",("shared","Gate");
+    DriftRotaryFusion,"DriftRotaryFusion","private";
+    DriftRoundedProjectionFusion,"DriftRoundedProjectionFusion","private",("shared","Projection");
+    DriftScatterElementsFusion,"DriftScatterElementsFusion","private";
+    DriftTensorScatterFusion,"DriftTensorScatterFusion","private";
+    DriftDenseSwiGluFusion,"DriftDenseSwiGluFusion","private";
+    DriftNgramIndexFusion,"DriftNgramIndexFusion","private";
+    DriftNgramGateFusion,"DriftNgramGateFusion","private";
+    DriftStreamRmsFusion,"DriftStreamRmsFusion","private";
     DriftComputePrefix, "DriftComputePrefix", "private";
     ShareIndexExpressions, "ShareIndexExpressions", "cleanup";
     StreamWriteback, "StreamWriteback", "private";
     StreamMix, "StreamMix", "private";
     StreamProjectionSlices, "StreamProjectionSlices", "private";
+    DriftPackedSwiGluFusion, "DriftPackedSwiGluFusion", "private";
+    DriftSwiGluRouterFusion, "DriftSwiGluRouterFusion", "private";
+    DriftQ8SplitFusion, "DriftQ8SplitFusion", "private";
+    DriftQ8QkvFusion, "DriftQ8QkvFusion", "private";
+    DriftQ8HalfFusion, "DriftQ8HalfFusion", "private";
+    DriftQ8PairFusion, "DriftQ8PairFusion", "private";
+    DriftQ8GateFusion, "DriftQ8GateFusion", "private";
+    DriftGatedRmsFusion, "DriftGatedRmsFusion", "private";
+    DriftProjectionPair, "DriftProjectionPair", "private";
     TransposeMatMulFusion, "TransposeMatMulFusion", "private";
     IndexVisibility, "IndexVisibility", "private";
     DriftIndexedAttention, "DriftIndexedAttention", "private", ("shared", "Attention");
@@ -73,4 +91,18 @@ nxrt_optimizer::fusion_rules! {
     DriftConvChannelParts, "DriftConvChannelParts", "compiler";
     DriftResizeConv, "DriftResizeConv", "compiler";
     DriftGroupSwish, "DriftGroupSwish", "compiler";
+}
+
+pub(crate) static DIAGNOSTICS: nxrt_optimizer::ablation::Diagnostics =
+    nxrt_optimizer::ablation::Diagnostics::new(Rules::catalog, Rules::RULES);
+
+/// # Safety
+/// A non-null output must be writable for capacity bytes.
+pub(crate) unsafe extern "C" fn query(id: u64, out: *mut u8, capacity: usize) -> usize {
+    // SAFETY: forward the V1 caller's output contract.
+    unsafe {
+        nxrt_ep_api::abi::extensions::respond_fusion_diagnostics(out, capacity, || {
+            DIAGNOSTICS.payload(id)
+        })
+    }
 }

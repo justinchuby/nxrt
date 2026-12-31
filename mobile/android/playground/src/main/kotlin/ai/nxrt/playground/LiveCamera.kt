@@ -1,11 +1,9 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import android.content.Context
 import android.graphics.Bitmap
-import android.graphics.Canvas
 import android.graphics.Matrix
-import android.graphics.Paint
 import android.util.Size
 import androidx.camera.core.CameraSelector
 import androidx.camera.core.CameraState
@@ -23,26 +21,16 @@ import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
 
-private fun ImageProxy.cropFrame(): Bitmap {
+private fun ImageProxy.orientedFrame(): Bitmap {
     val frame = toBitmap()
-    try {
-        val scale = edge.toFloat() / minOf(frame.width, frame.height)
-        val transform = Matrix().apply {
-            setTranslate(-frame.width / 2f, -frame.height / 2f)
-            postRotate(imageInfo.rotationDegrees.toFloat())
-            postScale(scale, scale)
-            postTranslate(edge / 2f, edge / 2f)
-        }
-        return Bitmap.createBitmap(edge, edge, Bitmap.Config.ARGB_8888).also {
-            Canvas(it).drawBitmap(frame, transform, Paint(Paint.FILTER_BITMAP_FLAG))
-        }
-    } finally {
-        frame.recycle()
-    }
+    val transform = Matrix().apply { postRotate(imageInfo.rotationDegrees.toFloat()) }
+    val result = Bitmap.createBitmap(frame, 0, 0, frame.width, frame.height, transform, false)
+    if (frame !== result) frame.recycle()
+    return result
 }
 
-/** Keep both thread-confined sessions alive for one foreground capture. */
-internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host: HostAdmission,
+/** Keep one prepared classification workflow alive for the capture. */
+internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host: ConcurrencyLimiter,
                                         show: (Bitmap, Prediction) -> Unit) {
     val provider = withContext(Dispatchers.IO) {
         ProcessCameraProvider.getInstance(this@liveCamera).get(10, TimeUnit.SECONDS)
@@ -68,22 +56,16 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host
         camera.cameraInfo.cameraState.observe(owner, errors)
         Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
             withContext(worker) {
-                val labels = assets.open("synset.txt").bufferedReader().use { it.readLines() }
-                withNormalizer(host) { normalizer ->
-                    Stage.open("mobilenet", model.absolutePath, maxLoadBytes = 16_000_000, admission = host).use { classifier ->
-                        while (true) {
-                            val bitmap = withTimeoutOrNull(10000) {
-                                val frame = frames.receive()
-                                try { frame.cropFrame() } finally { frame.close() }
-                            } ?: error("Camera timed out. Try again or choose a photo.")
-                            ensureActive()
-                            val input = normalizer.run(mapOf("rgb" to bitmap.input()), listOf("input"))
-                            ensureActive()
-                            val scores = classifier.run(input, listOf("output")).getValue("output").toFloatArray()
-                            val prediction = predictScores(scores, labels)
-                            withContext(Dispatchers.Main.immediate) { show(bitmap, prediction) }
-                            delay(250)
-                        }
+                withClassifier(model, host) { classifier ->
+                    while (true) {
+                        val bitmap = withTimeoutOrNull(10000) {
+                            val frame = frames.receive()
+                            try { frame.orientedFrame() } finally { frame.close() }
+                        } ?: error("Camera timed out. Try again or choose a photo.")
+                        ensureActive()
+                        val (preview, prediction) = try { classifier.predict(bitmap) } finally { bitmap.recycle() }
+                        withContext(Dispatchers.Main.immediate) { show(preview, prediction) }
+                        delay(250)
                     }
                 }
             }

@@ -38,7 +38,7 @@
 use cudarc::driver::CudaContext;
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, VirtualBacking};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 use std::sync::Arc;
 
 const HOLDER: HolderId = HolderId::new(783);
@@ -63,7 +63,7 @@ fn require_cuda() -> Arc<CudaContext> {
 
 /// A pool-backed arena over a fresh authority, so its committed bytes are its
 /// own. The pool retained-byte bound must cover the peak this test maps.
-fn pooled_arena(capacity: usize, governor: &LedgerGovernor) -> CudaVmmAllocator {
+fn pooled_arena(capacity: usize, governor: &MemoryLedger) -> CudaVmmAllocator {
     CudaVmmAllocator::new(
         require_cuda(),
         DeviceKey::device(0),
@@ -100,7 +100,7 @@ fn token_major_reservation_commits_one_granule_per_sequence() {
     // space only (free); nothing is committed until a prefix is touched.
     const CONTEXT_TOKENS: usize = 4096;
     let reservation = round_up(CONTEXT_TOKENS * BYTES_PER_TOKEN, GRANULE);
-    let governor = LedgerGovernor::new(LeaseLedger::new(1 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1 << 30, 0, 0));
     let arena = pooled_arena(reservation, &governor);
 
     // One allocation spanning the whole contiguous reservation; commit only the
@@ -190,7 +190,7 @@ fn head_major_fixed_stride_commits_one_granule_per_object() {
     // not the full 1.5 GiB; then assert the closed form for all 768 objects.
     const PROBE_OBJECTS: usize = 16;
     let capacity = PROBE_OBJECTS * per_object_stride;
-    let governor = LedgerGovernor::new(LeaseLedger::new(1 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1 << 30, 0, 0));
     let arena = pooled_arena(capacity, &governor);
 
     // Each object is its own full-context-stride span; commit just the live

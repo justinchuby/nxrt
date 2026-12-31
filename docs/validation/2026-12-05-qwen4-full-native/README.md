@@ -18,13 +18,19 @@ This is Native CPU/macOS aarch64 evidence. It is not GPU, all-checkpoint, model-
 Run from the repository root, with a fresh output prefix and your explicit coarse Host backing allowance in bytes:
 
 ```sh
-cargo run -p nxrt-engine --example native_checkpoint_probe --features native-backend -- \
+tq run cargo run --release --locked -p nxrt-bench --example native_checkpoint_probe --features checkpoint -- \
+  --packed-activation-arithmetic float32 --kv-storage float32 \
   MODEL_DIR OUT_PREFIX HOST_ALLOWANCE_BYTES 16 100 200 300 > native.stdout
 python3 scripts/compare_checkpoint_logits.py \
   --reference-dir docs/validation/2026-12-05-qwen4-full-native/reference \
   --native-prefix OUT_PREFIX --native-stdout native.stdout \
   --atol 0.0002 --rtol 0.0002 --out comparison.json
 ```
+
+The reference uses FP32 activations and cache. Select both explicitly because
+the engine defaults to a Q8 activation preference and FP16 storage. Inspect
+the compiled projection attributes in `OUT_PREFIX.plan.json` for actual
+per-format choices.
 
 The example loads original GGUF via the public Engine path and explicitly selects Native CPU. Host allowance is conservative backing admission, **not a process RSS ceiling**. It teacher-forces the last supplied ID for its second forward; predicted argmax IDs never become reference inputs. Do not change tolerances after reading output. A fresh comparison creates its output exclusively and refuses nonfinite/truncated rows or inconsistent histories/positions/argmax declarations. The comparator checks mathematical rows and histories; bind checkpoint hashes, compiled source, binary, placement and successful process completion in a separate execution receipt.
 

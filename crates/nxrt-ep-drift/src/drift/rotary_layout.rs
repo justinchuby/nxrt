@@ -14,7 +14,7 @@ use super::{
     rewrite::{closed_options, compile_pattern, no_artifacts_or_overload},
 };
 
-const MAX_RMS_WIDTH: i32 = 512;
+pub(super) const MAX_RMS_WIDTH: i32 = 512;
 
 static PARTIAL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
@@ -66,7 +66,6 @@ pub(super) struct RotaryLayout {
     pub(super) output: ValueId,
     pub(super) rms: Option<FusedRms>,
     pub(super) rotary: usize,
-    pub(super) removed: Vec<NodeId>,
 }
 
 pub(super) fn recognize(
@@ -74,7 +73,7 @@ pub(super) fn recognize(
     root: &Node,
     matcher: &MatchSession<'_>,
     allow_rms: bool,
-) -> Option<RotaryLayout> {
+) -> Option<(RotaryLayout, Vec<NodeId>)> {
     if !root.is_default_domain() {
         return None;
     }
@@ -99,7 +98,7 @@ fn validate_rope_match(
     matched: &Match<'_>,
     has_tail: bool,
     allow_rms: bool,
-) -> Option<RotaryLayout> {
+) -> Option<(RotaryLayout, Vec<NodeId>)> {
     if !no_artifacts_or_overload(graph, matched) {
         return None;
     }
@@ -315,15 +314,17 @@ fn validate_rope_match(
             });
         }
     }
-    Some(RotaryLayout {
-        input: final_input,
-        cos,
-        sin,
-        output,
-        rms: fused_rms,
-        rotary,
+    Some((
+        RotaryLayout {
+            input: final_input,
+            cos,
+            sin,
+            output,
+            rms: fused_rms,
+            rotary,
+        },
         removed,
-    })
+    ))
 }
 
 // Each lane keeps up to four float4 values across the reduction. Only the

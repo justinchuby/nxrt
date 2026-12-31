@@ -1,5 +1,12 @@
 {
   "schema_version": "v2",
+  "extensions": {
+    "pkg.nxrt.classification": {
+      "version": "1",
+      "requirement": "ignorable",
+      "config": {"input": "image", "logits": "scores"}
+    }
+  },
   "pipeline": {
     "workflow": {
       "publication_mode": "commit_only",

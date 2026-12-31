@@ -92,7 +92,7 @@ private class Feeds(values: Map<String, Tensor>) {
 
 /** CPU invocation of a native opaque graph. Open, run and release on one worker thread. */
 class InvocationSession private constructor(path: String, owners: Map<String, StateOwner>, limit: Long,
-                                            admission: HostAdmission?) : Closeable {
+                                            admission: ConcurrencyLimiter?) : Closeable {
     private val handle: Handle
     init {
         val bindings = owners.toList()
@@ -105,7 +105,7 @@ class InvocationSession private constructor(path: String, owners: Map<String, St
 
     companion object {
         fun open(path: String, owners: Map<String, StateOwner>, maxLoadBytes: Long? = null,
-                 admission: HostAdmission? = null): InvocationSession {
+                 admission: ConcurrencyLimiter? = null): InvocationSession {
             require(maxLoadBytes == null || maxLoadBytes > 0) { "Use a positive optional byte limit" }
             return InvocationSession(path, owners, maxLoadBytes ?: 0, admission)
         }

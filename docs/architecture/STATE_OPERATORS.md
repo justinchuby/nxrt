@@ -1221,7 +1221,7 @@ logical dimensions. Inspect `constraints.empty_history()` on `StateRequirements:
 | `Ok(history)` | The graph proves all logical dimensions. Request `empty` explicitly. |
 | `Err(KvEmptyError::NeedsDimensions)` | Supply the concrete geometry via `empty_with` or import an FP32 pair with `initial`. |
 | `Err(KvEmptyError::NeedsRows)` | An operation reads the original input. Supply a nonempty history, even when some dimensions are unknown. |
-| `Err(KvEmptyError::NeedsFullBank(n))` | An indexed write addresses the original bank. [Initialize or restore all n rows](../STATEFUL_INFERENCE.md#initialize-or-restore-a-fixed-kv-bank). |
+| `Err(KvEmptyError::NeedsFullBank(n))` | An indexed write addresses the original bank. [Initialize or restore all n rows](../state/STATEFUL_INFERENCE.md#initialize-or-restore-a-fixed-kv-bank). |
 
 For shared inputs, call `shared_state_input` on each session and combine
 them with `intersect`. Inspect the resulting `kv_requirements()?` before importing
@@ -1534,7 +1534,7 @@ Both paths validate concrete lengths, masks, symbols and capacity before a
 write. Recognition carries scale, softcap, Boolean masks, additive bias and
 optional score outputs. Causal and windowed reads require a proven alignment.
 
-For [forwarded history and present outputs](../STATEFUL_INFERENCE.md#bind-a-model-that-renames-its-present-outputs),
+For [forwarded history and present outputs](../state/STATEFUL_INFERENCE.md#bind-a-model-that-renames-its-present-outputs),
 distinguish the producer of a version from the ports that expose it.
 Follow each history field through standard unary, attribute-free
 `Identity` nodes with matching FP32 shapes and symbols. Prove the writer
@@ -1626,7 +1626,7 @@ grid. A vector index such as `Gather(shape, [-2])` gives a vector directly.
 For a scalar range limit, `Squeeze(Shape(K, 2:3), [0])` also works.
 Keep indices and axes as inline constants outside graph inputs.
 Exposing a shape result prevents the whole row program from dropping it.
-See the [CPU walkthrough](../STATEFUL_INFERENCE.md#read-a-paged-history-from-onnx-attention).
+See the [CPU walkthrough](../state/STATEFUL_INFERENCE.md#read-a-paged-history-from-onnx-attention).
 
 For a prefix N and U queries, query i aligns to N − U + i, which can
 be negative. Intersect its window with [0, N) and any explicit mask. Keep
@@ -1840,6 +1840,22 @@ on the provider and model.
 
 ## Managed slots in memory
 
+**Binding a decoder.** The graph names opaque values. The caller chooses the slots. A successor becomes current only at publication.
+
+```mermaid
+flowchart TD
+  A["Request state group"] --> B["Pin slot 0"]
+  A --> C["Pin slot N"]
+  B -->|cache 0| D["Decoder invocation"]
+  C -->|cache N| D
+  T["Token IDs"] --> D
+  D --> L["Requested logits"]
+  D --> V["Candidate cache 0 and cache N"]
+  V --> P{"Expected heads and completion valid?"}
+  P -->|commit| H["Advance the selected slots together"]
+  P -->|abort| R["Retain the committed heads"]
+```
+
 A caller can also give a session the right to advance a specific slot.
 The slot name survives changes to graph port names. Both sessions must
 agree on the owner and accept the concrete history. The binding names
@@ -1898,7 +1914,7 @@ cross-session forks and explicit branch selection with a one-page budget.
 A sampling cursor and a graph RNG port can both describe randomness.
 The owner of the update determines where the value belongs. A graph
 operator advances its state port. An application that chooses draws or
-tracks input offsets can [attach its checkpoint](../STATEFUL_INFERENCE.md#commit-application-data-with-slots)
+tracks input offsets can [attach its checkpoint](../state/STATEFUL_INFERENCE.md#commit-application-data-with-slots)
 to the same committed version.
 
 ```text
@@ -2015,7 +2031,7 @@ workflow owners.
 
 ### Selecting a descendant in one commit
 
-Use [`promote_path`](../STATEFUL_INFERENCE.md#publish-a-descendant) to
+Use [`promote_path`](../state/STATEFUL_INFERENCE.md#publish-a-descendant) to
 install a complete descendant snapshot on the root. Repeated calls to
 `promote` are useful only when you want to change each intermediate
 independently. With separate commits, a stale root can reject the final
@@ -2134,7 +2150,7 @@ and discard the current boundary. Previously retained choices survive.
 For example, replacing the tip on the third and fourth calls above leaves
 `{a1,b0}` and `{a4,b4}` available. `steps()` reports four calls and
 `retained_steps()` lists 1 and 4. See the
-[streaming example](../STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
+[streaming example](../state/STATEFUL_INFERENCE.md#keep-selected-calls-private-until-a-decision).
 
 `latest_retained_at_or_before(n)` finds the latest retained invocation
 across the bundle up to and including `n`, or `None` if there is no such
@@ -2161,7 +2177,7 @@ component then writes both A and B. To select the invocation before the
 append, fork 3 rows from the retained 4-row version of A and take the
 retained B. The new tensor values cannot prove that the old rows survived.
 
-For a [private rewind](../STATEFUL_INFERENCE.md#rewind-a-private-trajectory),
+For a [private rewind](../state/STATEFUL_INFERENCE.md#rewind-a-private-trajectory),
 resolve every affected slot from the original history before changing the
 tip. Retained snapshots share storage. Exact prefix forks can fail or
 produce a readable child that cannot itself supply earlier prefixes. If
@@ -2177,7 +2193,7 @@ invocation counter only increases. A replacement receives a new ID even
 when it occupies the same logical position. No rewind publishes a version
 or releases the writer.
 
-The [original committed bundle](../STATEFUL_INFERENCE.md#replace-all-private-calls)
+The [original committed bundle](../state/STATEFUL_INFERENCE.md#replace-all-private-calls)
 is always pinned by the ticket. It has no invocation ID or output. To
 reject every call, release all outcomes, displaced pins and the private
 tip. Restore the ticket's complete slot map, including slots changed only
@@ -2195,7 +2211,7 @@ Release unrelated intermediate versions. This count excludes
 the base, current bundle, per-step outputs and temporary execution memory.
 The invocation limit still applies. Exceeding either limit aborts the attempt.
 
-When [releasing earlier choices](../STATEFUL_INFERENCE.md#release-earlier-choices-under-memory-pressure),
+When [releasing earlier choices](../state/STATEFUL_INFERENCE.md#release-earlier-choices-under-memory-pressure),
 each change describes the slot version visible after the preceding
 change through the recorded step. Keep a version if a surviving step
 sees it. For each surviving prefix also keep its first subsequent full
@@ -2206,7 +2222,7 @@ the 3-row result remains selectable. Dropping both returns the snapshot
 credit. `slot_retention()` measures actual pinned backing beyond the base
 and tip, excluding output tensors and recovery records.
 
-To [preview a budget](../STATEFUL_INFERENCE.md#preview-which-steps-fit),
+To [preview a budget](../state/STATEFUL_INFERENCE.md#preview-which-steps-fit),
 `earliest_retained_within` considers saved versions in reverse order of
 their last use. Each surviving pin serves the last available step at or
 before its displacement, either directly or as the anchor of a prefix.
@@ -2330,7 +2346,7 @@ The [prefix tests](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/ch
 show why publication returns **state only**. An unmasked query for the first
 row can read all four values. Slicing its output would expose rejected data.
 Use a proven causal reader or compute the required read from the chosen state.
-To [correct a suffix privately](../STATEFUL_INFERENCE.md#select-a-row-prefix),
+To [correct a suffix privately](../state/STATEFUL_INFERENCE.md#select-a-row-prefix),
 `select_prefix` returns the same state under the existing writer and
 discards every tensor output. Selecting zero restores the original slot
 pins and releases the proposal under the same reservation. Use this to
@@ -2793,7 +2809,7 @@ plan.with_host_peak_limit(headroom_bytes)?.install()?;
 Use `max_copy_bytes` to limit the logical transfer. The optional
 `with_host_peak_limit` step checks additional destination storage plus
 scratch. This works for `plan_resume` and `plan_checkpoint_fork` too.
-See the [two-slot retry example](../STATEFUL_INFERENCE.md#move-state-with-a-host-memory-limit).
+See the [two-slot retry example](../state/STATEFUL_INFERENCE.md#move-state-with-a-host-memory-limit).
 For a physical forecast, inspect the plan before installation.
 
 ```rust,ignore
@@ -3229,7 +3245,7 @@ engine.forget_workflow_session("turns")?;
 ```
 
 Here `"turns"` is an application name in the interpreter. For an Engine
-handle use [the session ID and its matching cleanup operation](../STATEFUL_INFERENCE.md#choose-a-session-name).
+handle use [the session ID and its matching cleanup operation](../state/STATEFUL_INFERENCE.md#choose-a-session-name).
 
 This entrypoint currently takes one sequence per turn on Native CPU,
 empty initial slots and commit-only publication. An unnamed request owns
@@ -3263,7 +3279,7 @@ a managed generation session.
 
 Slot capacity limits storage even if the graph selects its own tokens.
 Only an explicit deployment context ceiling requires the runtime to
-measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#serving-the-root-workflow)
+measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#inspecting-running-and-serving-the-root-workflow)
 moves the inspected package to the ordinary owner thread.
 
 The [generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
@@ -3271,6 +3287,19 @@ uses a three-token prefill and one-token feedback. Changing logit bias
 changes the selected token and the actual rows in history.
 
 ## Version semantics
+
+**Ownership across calls.** An explicit value edge identifies a version. A slot holds a reference across invocations. Only a successful transaction advances the selected heads.
+
+```mermaid
+flowchart TD
+  G["Group of slots"] --> A["Pin committed KV and recurrent state"]
+  A --> K["KV update"]
+  A --> H["Recurrent update"]
+  K --> T["Resolve required completions and expected versions"]
+  H --> T
+  T -->|all valid| P["Atomically publish both successors"]
+  T -->|failure or conflict| F["Discard staged changes and retain published heads"]
+```
 
 A stateful computation describes a transition. For instance, two decoders can
 extend one prefix differently while a third request reads the original. Choosing
@@ -3460,7 +3489,7 @@ with a matching digest and a fresh state handle. Reconcile the checkpoint
 and journal before issuing new work. If the bound is unavailable or
 exhausted, close the old scope. Use `new` only for a fresh scope.
 
-For a portable Engine session, [commit the reply with its exact checkpoint](../NATIVE_SESSION_STATE.md#save-a-reply-and-its-exact-session-together).
+For a portable Engine session, [commit the reply with its exact checkpoint](../state/NATIVE_SESSION_STATE.md#save-a-reply-and-its-exact-session-together).
 The application owns the operation journal. The engine checks the local
 version before export or replacement. Restoring the file creates a fresh
 local version without reopening old operation numbers.
@@ -5284,6 +5313,17 @@ a provider permission to mutate or publish any of these results.
 
 ## Two graph entry points
 
+**Reading and updating the same history.** Both reads use the candidate version. The existing branch keeps its original prefix. Publication is a separate decision.
+
+```mermaid
+flowchart LR
+  A["s0 · retained prefix"] --> W["Append once"]
+  W --> B["s1 · candidate"]
+  B --> R1["Read for layer 1"]
+  B --> R2["Read for layer 2"]
+  A --> F["Another branch still sees s0"]
+```
+
 - For native state, load the graph once. Supply a positive logical capacity
   per KV input via `NativeKvInput`. Call `inspect_native` to validate all
   state families together. `inspect_kv` accepts only KV graphs. `KvPlan::bind_with_states` checks the actual
@@ -5367,9 +5407,9 @@ logical history seen by other readers. A provider can fuse a read or expose
 views. The portable tensor fallback can export the full paged input, costing
 `4 × B × H × P × (D + Dv)` bytes before intermediate allocations. All readers
 of one version share its projected fields. A private flat projection can
-[omit an unused K or V feed](../STATEFUL_INFERENCE.md#read-only-keys-or-only-values).
+[omit an unused K or V feed](../state/STATEFUL_INFERENCE.md#read-only-keys-or-only-values).
 The original graph still validates the entire history. If the only consumers
-of one input field query its [shape or size](../STATEFUL_INFERENCE.md#query-history-length-without-reading-the-rows),
+of one input field query its [shape or size](../state/STATEFUL_INFERENCE.md#query-history-length-without-reading-the-rows),
 the private session can bind those INT64 results from the current pin.
 Equal Shape slices share one input per field. Normalization uses ONNX
 axis bounds and checked logical element counts. The private plan never
@@ -6095,7 +6135,7 @@ accepts packed `[B,T,H*D]` with an explicit head count or head-major
 `[B,T,R/2]` or matching tables `[N,R/2]` indexed by Int64 `[B,T]`.
 The tensor kernel validates lookup bounds before the affected append.
 
-For a [partial acceptance](../STATEFUL_INFERENCE.md#select-a-row-prefix)
+For a [partial acceptance](../state/STATEFUL_INFERENCE.md#select-a-row-prefix)
 the position path must also preserve rows. The planner checks both phases
 in either layout. Every public feed listed by `KvPrefixInputs::feeds()`
 must have the proposed width on its specified axis.
@@ -7389,7 +7429,7 @@ Queries and keys contract over width `Dk`, so the default scale is
 query heads with `Dk = 2` read four query elements. With `Dv = 3`, each
 such reader must return six elements for one query position. A sibling
 with four query heads must return twelve. A size mismatch discards the
-private append. See the [shared history example](../STATEFUL_INFERENCE.md#share-one-history-across-query-head-counts).
+private append. See the [shared history example](../state/STATEFUL_INFERENCE.md#share-one-history-across-query-head-counts).
 K and V share the KV head count and token positions. Use
 `LayerTensorConfig::with_widths(kv_heads, Dk, Dv)` for each exported pair.
 Page admission and storage use both row strides and count any quantization

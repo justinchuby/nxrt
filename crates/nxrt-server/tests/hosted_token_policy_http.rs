@@ -780,9 +780,19 @@ mod live_control {
             .unwrap()
             .push(json!({"type":"Replace","pattern":{"Regex":r"(hello)\1"},"content":"X"}));
         std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-        let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
-        assert_eq!(oracle.decode(&[4], true).unwrap(), "hello");
-        assert_eq!(oracle.decode(&[4, 4], true).unwrap(), "X");
+        let oracle = tokenizers::from_file(&path).unwrap();
+        assert_eq!(
+            oracle
+                .decode(&[4], &tokenizers::DecodeOptions::default())
+                .unwrap(),
+            "hello"
+        );
+        assert_eq!(
+            oracle
+                .decode(&[4, 4], &tokenizers::DecodeOptions::default())
+                .unwrap(),
+            "X"
+        );
         // The first selection has retained an unresolved canonical match. Pause
         // after the second real forward, before its provisional selection.
         let (shared, gate) = gate(1);
@@ -904,9 +914,19 @@ async fn computed_audio_contextual_regex_tool_lark_masks_actual_hosted_selection
         .unwrap()
         .push(json!({"type":"Replace","pattern":{"Regex":r"\A(?:hello)+\z"},"content":envelope}));
     std::fs::write(&path, serde_json::to_vec(&tokenizer).unwrap()).unwrap();
-    let oracle = upstream_tokenizers::Tokenizer::from_file(&path).unwrap();
-    assert_eq!(oracle.decode(&[4], true).unwrap(), envelope);
-    assert_eq!(oracle.decode(&[5], true).unwrap(), "world");
+    let oracle = tokenizers::from_file(&path).unwrap();
+    assert_eq!(
+        oracle
+            .decode(&[4], &tokenizers::DecodeOptions::default())
+            .unwrap(),
+        envelope
+    );
+    assert_eq!(
+        oracle
+            .decode(&[5], &tokenizers::DecodeOptions::default())
+            .unwrap(),
+        "world"
+    );
     std::fs::write(
         package.path().join("tokenizer_config.json"),
         json!({"chat_template":"hello"}).to_string(),

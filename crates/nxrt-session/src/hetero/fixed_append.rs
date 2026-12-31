@@ -307,7 +307,7 @@ mod tests {
     use nxrt_ir::static_shape;
 
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     const SECOND: [(&str, &str); 2] = [("pk2", "k2"), ("pv2", "v2")];
     const PAIRS: [(&str, &str); 2] = [("pk", "k"), ("pv", "v")];
 
@@ -334,7 +334,7 @@ mod tests {
                 PluginDeviceFactory::Governed(
                     nxrt_ep_api::abi::GovernedDeviceMemory::new(
                         7,
-                        Arc::new(LedgerGovernor::new(ledger)),
+                        Arc::new(MemoryLedger::new(ledger)),
                     )
                     .unwrap(),
                 ),

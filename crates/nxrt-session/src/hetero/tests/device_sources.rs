@@ -139,7 +139,7 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
     use nxrt_ep_api::resources::ExecutionResources;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     for (profile, ordinal, suffix, hetero_enabled, ordered_selection, scoped) in [
         ("ordered", 7, None, false, false, false),
@@ -190,11 +190,11 @@ fn ordinary_provider_owned_factory_only_probes_for_uncovered_nodes() {
         }
         .unwrap();
         let memory = if scoped {
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let ledger = LeaseLedger::new_for_device(DeviceKey::HOST, 0, 1 << 20, 0);
             CpuMemoryResources::default()
                 .with_buffer_memory(
-                    CpuBufferMemory::governed(&manager, Arc::new(LedgerGovernor::new(ledger)))
+                    CpuBufferMemory::governed(&manager, Arc::new(MemoryLedger::new(ledger)))
                         .unwrap(),
                 )
                 .unwrap()

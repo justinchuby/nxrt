@@ -1,27 +1,27 @@
-use std::{
-    collections::HashSet,
-    ffi::c_void,
-    sync::{Arc, LazyLock},
-};
-
+use crate::closed::DOMAIN;
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use nxrt_ep_api::{EpError, Result, TensorMetadata};
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    Kernel, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
 use nxrt_ir::graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext};
-use nxrt_ir::pattern::{
-    BoundaryPolicy, Match, MatchBudgetScope, MatchOptions, MatchSession, Pattern,
-};
-use nxrt_ir::{Attribute, DataType, DeviceId, Dim, Graph, Node, Value, ValueId, WeightRef};
+use nxrt_ir::pattern::{Match, Pattern};
+use nxrt_ir::{Attribute, DataType, Dim, Graph, Node, Value, WeightRef};
+use std::sync::LazyLock;
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
-
-const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
 const OP: &str = "RotaryPhase";
 const VERSION: u64 = 1;
 const THREADS: u32 = 128;
 const FLOAT: DataType = DataType::Float32;
 const POSITIONS: DataType = DataType::Int64;
+#[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(include_str!("rotary_phase.hip"), "\0");
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -41,9 +41,28 @@ static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 
 pub(crate) struct Fuse;
 
-struct PhaseProof {
-    inputs: [ValueId; 2],
-    outputs: [ValueId; 2],
+nxrt_ir::define_operator!(pub(crate) PhaseCall, DOMAIN, OP,1,
+    inputs [positions,frequency],optional [],outputs [cosine,sine],optional [],attributes []);
+
+struct DensePhase;
+impl nxrt_ep_api::registry::KernelSpec for DensePhase {
+    type Op<'g> = PhaseCall;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, op: &PhaseCall, graph: &Graph) -> bool {
+        let Some(expected) = phase_shape(graph.value(op.positions), graph.value(op.frequency))
+        else {
+            return false;
+        };
+        op.cosine != op.sine
+            && [op.cosine, op.sine].into_iter().all(|id| {
+                let value = graph.value(id);
+                value.dtype() == FLOAT
+                    && value.tensor_shape().map(Vec::as_slice) == Some(&expected)
+                    && dense(value)
+            })
+    }
 }
 
 impl OptimizationPass for Fuse {
@@ -58,32 +77,7 @@ impl OptimizationPass for Fuse {
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        if graph.opset_import("") != Some(crate::ONNX_OPSET) {
-            return Ok(Vec::new());
-        }
-        let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
-        let mut replacements = Vec::new();
-        for matched in session.find_matches(
-            &PATTERN,
-            MatchOptions {
-                boundary: BoundaryPolicy::OrtBoundary,
-                budget_scope: MatchBudgetScope::Root,
-                ..Default::default()
-            },
-        )? {
-            if matched.nodes().iter().any(|id| claimed.contains(id)) {
-                continue;
-            }
-            if let Some(replacement) = prove(graph, &matched)? {
-                claimed.extend(matched.nodes().iter().copied());
-                replacements.push(ClosedReplacement {
-                    source_nodes: matched.nodes().to_vec(),
-                    replacement,
-                });
-            }
-        }
-        Ok(replacements)
+        crate::closed::select(graph, &PATTERN, |matched| prove(graph, matched))
     }
 }
 
@@ -162,28 +156,24 @@ fn prove(graph: &Graph, matched: &Match<'_>) -> graph_rewrite::Result<Option<Nod
             return Ok(None);
         }
     }
-    let mut node = Node::new(
+    let mut node = PhaseCall {
+        positions,
+        frequency,
+        cosine,
+        sine,
+    }
+    .into_node();
+    node.set_id(
         graph
             .value(cosine)
             .producer()
             .expect("defined pattern output"),
-        OP,
-        vec![Some(positions), Some(frequency)],
-        vec![cosine, sine],
     );
-    node.set_domain(DOMAIN);
-    node.version = Some(VERSION as i64);
-    node.set_required_runtime_artifact(Arc::new(PhaseProof {
-        inputs: [positions, frequency],
-        outputs: [cosine, sine],
-    }));
     Ok(Some(node))
 }
 
 fn dense(value: &Value) -> bool {
-    value.layout.strides.is_none()
-        || nxrt_ir::as_static_shape(value.shape())
-            .is_some_and(|shape| value.layout.is_contiguous(&shape))
+    nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
 }
 
 fn phase_shape(positions: &Value, frequency: &Value) -> Option<[Dim; 3]> {
@@ -206,38 +196,16 @@ pub(crate) fn matches(node: &Node) -> bool {
 }
 
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<()> {
-    let ([Some(positions), Some(frequency)], [Some(cosine), Some(sine)]) =
-        (node.inputs(), node.outputs())
-    else {
-        return Err(unavailable("bind positions, frequency, cosine and sine"));
-    };
     if !matches(node)
         || opset != VERSION
-        || !node.overload.is_empty()
-        || !node.attributes.is_empty()
-    {
-        return Err(unavailable("use the version-1 AMD rotary-phase rewrite"));
-    }
-    if !graph.owns_required_runtime_artifact(node)
-        || node.runtime_artifact::<PhaseProof>().is_none_or(|proof| {
-            proof.inputs != [*positions, *frequency] || proof.outputs != [*cosine, *sine]
-        })
+        || graph.opset_import(DOMAIN) != Some(VERSION)
+        || !graph
+            .try_node(node.id())
+            .is_some_and(|live| std::ptr::eq(live, node))
+        || nxrt_ep_api::registry::select_typed_node(&[DensePhase], graph, node, graph).is_none()
     {
         return Err(unavailable(
-            "missing graph-owned proof for these ordered operands and results; compile the closed standard ONNX rotary region instead of authoring or transplanting a private node",
-        ));
-    }
-    let expected = phase_shape(graph.value(*positions), graph.value(*frequency)).ok_or_else(|| {
-        unavailable("bind dense INT64 [batch, sequence] positions and a known nonempty FP32 frequency vector")
-    })?;
-    if [cosine, sine].iter().any(|&&id| {
-        let result = graph.value(id);
-        result.dtype() != FLOAT
-            || result.tensor_shape().map(Vec::as_slice) != Some(&expected)
-            || !dense(result)
-    }) {
-        return Err(unavailable(
-            "bind both dense FP32 results with shape [batch, sequence, frequency width]",
+            "bind a live revision 1 RotaryPhase with dense INT64 positions, a nonempty FP32 frequency vector and ordered FP32 cosine and sine tensors",
         ));
     }
     Ok(())
@@ -247,6 +215,7 @@ fn unavailable(reason: impl std::fmt::Display) -> EpError {
     EpError::KernelFailed(format!("AMD GPU rotary phase: {reason}"))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) fn replay_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize> {
     check_node(graph, node, opset)?;
     let ([Some(positions), Some(frequency)], [Some(cosine), Some(sine)]) =
@@ -323,12 +292,14 @@ fn geometry(inputs: &[TensorMetadata<'_>]) -> Result<([usize; 3], usize, u32)> {
     Ok((output, count.0, count.1))
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct RotaryPhase {
     pub(crate) kernel: Arc<HipKernel>,
     pub(crate) device: DeviceId,
     pub(crate) retained: Option<(GraphApi, usize)>,
 }
 
+#[cfg(target_os = "linux")]
 impl RotaryPhase {
     pub(crate) fn replay_width(&self) -> Option<usize> {
         self.retained
@@ -348,6 +319,7 @@ impl RotaryPhase {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for RotaryPhase {
     fn supports_metadata_output_shapes(&self) -> bool {
         true
@@ -376,6 +348,7 @@ impl Kernel for RotaryPhase {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for RotaryPhase {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let (api, _) = self
@@ -400,6 +373,7 @@ impl DeviceRecordingKernel for RotaryPhase {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl RotaryPhase {
     fn execute_bound(
         &self,

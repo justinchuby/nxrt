@@ -19,6 +19,8 @@ def library(path, folder):
         if folder == "jni":
             jar = archive.read("classes.jar")
             with zipfile.ZipFile(io.BytesIO(jar)) as classes:
+                if ("ai/nxrt/ModelNative.class" in classes.namelist()) != (variant in ("workflow", "genai")):
+                    sys.exit(f"{path}: unexpected workflow binding inventory")
                 has_generation = "ai/nxrt/GenerationNative.class" in classes.namelist()
                 if has_generation != (variant == "genai"):
                     sys.exit(f"{path}: unexpected generation binding inventory")
@@ -46,7 +48,7 @@ size = Path(apk).stat().st_size
 base = Path(baseline).stat().st_size
 delta = size - base
 print(f"{variant} AAR={Path(aar).stat().st_size} APK={size} empty={base} delta={delta} bytes")
-limit = 84 if variant == "genai" else 38
+limit = 84 if variant in ("workflow", "genai") else 38
 if delta > limit * 1024 * 1024:
     sys.exit(
         f"{variant}: APK delta exceeds {limit} MiB. Check JNI size, dependencies "

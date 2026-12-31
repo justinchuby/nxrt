@@ -9,7 +9,7 @@ use nxrt_ep_api::{
     executor_artifacts::ExecutorRouteResidencyConfig,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 
 use super::*;
 
@@ -7957,7 +7957,7 @@ impl ExecutionProvider for WeightDeliveryEp {
                 Ok(Vec::new())
             };
         }
-        if node.op_type == "QMoE" && node.domain() == "com.microsoft" {
+        if nxrt_ep_api::LazyWeightBoundary::QMoe.matches(node.domain(), &node.op_type) {
             Ok(nxrt_ep_api::expert_banks::qmoe_metadata(graph, node))
         } else {
             Ok(Vec::new())

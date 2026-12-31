@@ -43,6 +43,8 @@ impl Shutdown {
             transfer_stop,
         } = self;
         let load_done = load_registry.finish_shutdown_loads().await;
+        let residents = load_registry.residents.clone();
+        let drained = tokio::task::spawn_blocking(move || residents.drain()).await;
         let retired_done = load_registry.finish_shutdown_retired().await;
         let transfer_done = match manager {
             Some(manager) => manager.finish_shutdown().await,
@@ -61,6 +63,7 @@ impl Shutdown {
             Err(error) => Err(error),
         };
         joined?;
+        drained?;
         retired_done?;
         load_done?;
         transfer_stop?;

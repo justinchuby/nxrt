@@ -697,31 +697,61 @@ fn build_graph(
                 .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
         })
         .collect();
-    #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(crate::fusion::Rules::MlxQdq) {
-        crate::ops::qdq::recognize(&mut nodes, &dtypes);
-    }
-    #[cfg(not(feature = "fusion-ablation"))]
-    crate::ops::qdq::recognize(&mut nodes, &dtypes);
+    crate::ops::qdq::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &dtypes,
+    );
     let graph_outputs = snapshot
         .graph_output_slots
         .iter()
         .flatten()
         .map(|value| snapshot.values[value].name.clone())
         .collect();
-    #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(crate::fusion::Rules::MlxLut4) {
-        crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
-    }
-    #[cfg(not(feature = "fusion-ablation"))]
-    crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
+    crate::ops::lut4::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &graph_outputs,
+    );
     crate::ops::packed::recognize(
         #[cfg(feature = "fusion-ablation")]
         ablation,
         &mut nodes,
         &graph_outputs,
     )?;
+    for node in &mut nodes {
+        let weight = crate::ops::weight_call::prepare(node)?;
+        node.binding = Some(crate::registry::Binding::resolve(node, weight)?);
+    }
     Ok(nodes)
+}
+
+/// Rebuild a standalone operator with ordinary initializer ownership.
+/// No source matcher, compiled partition or dynamic library survives this call.
+#[cfg(all(test, feature = "fusion-ablation"))]
+pub(crate) fn replay_fixture(graph: &nxrt_ir::Graph, input: &str, output: &str) -> Vec<NodeDesc> {
+    nxrt_ep_api::abi::with_ort_graph(graph, |api, raw| {
+        // SAFETY: both captures use the same live projection. build_graph
+        // copies initializer bytes before leaving the callback.
+        let snapshot = unsafe { OrtGraphSnapshot::from_ort(api, raw) }?;
+        let sidecars = unsafe { GraphSidecars::capture(api, raw, &snapshot, &HashMap::new()) }?;
+        build_graph(
+            &Default::default(),
+            api,
+            &snapshot,
+            &sidecars,
+            &HashMap::from([(input.into(), 0)]),
+            &HashMap::from([(output.into(), 0)]),
+            &HashSet::new(),
+            &HashMap::new(),
+            true,
+            false,
+        )
+    })
+    .expect("project reloaded graph")
+    .expect("build reloaded call")
 }
 
 fn tensor_ref(name: String, source: Src, ctx_index: usize, init: Option<InitData>) -> TensorRef {

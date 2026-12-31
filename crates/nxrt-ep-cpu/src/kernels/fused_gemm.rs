@@ -1,4 +1,4 @@
-//! `com.microsoft::FusedGemm`: the optimizer's fusion of `MatMul(A, B)`
+//! `pkg.nxrt._private::FusedGemm`: the optimizer's fusion of `MatMul(A, B)`
 //! followed by a broadcasting `Add(_, bias)` and an elementwise `Relu` into a
 //! single node.
 //!

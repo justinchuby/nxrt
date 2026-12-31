@@ -26,7 +26,7 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
         artifact.download(directory) { context.ensureActive() }
     }
 
-    fun classify(pixels: FloatArray, host: ai.nxrt.HostAdmission? = null): Int {
+    fun classify(pixels: FloatArray, host: ai.nxrt.ConcurrencyLimiter? = null): Int {
         checkLocal()
         return Stage.open("mnist", file.absolutePath, admission = host).use { session ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)

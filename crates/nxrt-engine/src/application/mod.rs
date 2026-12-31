@@ -1,7 +1,31 @@
 //! Bind logical inputs to a package and execute its admitted workflow.
 //! Package-owned transforms can reuse their request-local staging buffers
 //! between invocations. The workflow retains its own Loop and Carry semantics.
+mod canvas;
+pub mod classification;
+pub mod completion;
+mod discovery;
+mod execution;
+pub use execution::Execution;
+pub mod entailment;
+pub mod foreground;
+pub use discovery::{
+    Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
+    PublicationModel, Selection, SpeechInterface, TensorModel,
+};
 mod grid;
+mod preview;
+pub use preview::{NoInput, Preview, PreviewOutcome, Revision};
+mod registry;
+mod runner;
+mod tensor_map;
+pub use registry::{TensorContract, TensorExecutor, TensorRegistry};
+pub use runner::{StreamRequest, StreamRun, StreamRunner};
+pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
+pub mod synthesis;
+pub mod transport;
+mod upload;
+mod upload_run;
 use crate::{
     Engine, EngineConfig, GeneratePrompt, GenerateRequest, PipelineGenerateRequest,
     managed::PreparedWorkflowPackage, pipeline::PipelineTensors,
@@ -13,6 +37,8 @@ use nxrt_metadata::application::{ApplicationProgram, Transform, Usage};
 use nxrt_model_io::Value;
 use nxrt_session::Tensor;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
+pub use upload::TensorUpload;
+pub use upload_run::{TensorChunk, UploadRequest, UploadResult};
 
 pub type Fields = BTreeMap<String, Tensor>;
 pub enum Argument {
@@ -24,13 +50,15 @@ pub enum Argument {
 }
 pub type Inputs = BTreeMap<String, Argument>;
 
-pub struct ApplicationSession {
+/// A prepared engine with package-defined input bindings. Each call to [Self::run]
+/// starts a fresh workflow invocation.
+pub struct ApplicationModel {
     engine: Engine,
     io: ApplicationIo,
     program: Option<ApplicationProgram>,
 }
 
-impl ApplicationSession {
+impl ApplicationModel {
     /// Open the root workflow. For an initially empty KV history, set
     /// `EngineConfig::context_limit` if the package does not bound the history.
     /// Each `run` starts a fresh invocation, including its private state.
@@ -39,22 +67,29 @@ impl ApplicationSession {
             Some(package) => package.into_application_engine()?,
             None => Engine::from_dir(path, config)?,
         };
+        if let Some((name, output)) = engine.package_workflow().and_then(|w| {
+            w.outputs.iter().find(|(_, o)| {
+                !matches!(o.family, nxrt_metadata::WorkflowOutputFamily::Materialized)
+            })
+        }) {
+            bail!(
+                "outputs.{name}.family is {:?}, select nxrt.publications to preserve ordered records instead of requesting one result",
+                output.family
+            );
+        }
         let program = engine
             .metadata()
             .preprocessing
             .as_ref()
             .and_then(|p| p.application.clone());
+        Self::bind(engine, program)
+    }
+
+    fn bind(engine: Engine, program: Option<ApplicationProgram>) -> Result<Self> {
         let workflow = engine
             .package_workflow()
             .context("expected a package with a workflow")?;
-        let io = match &program {
-            Some(p) => {
-                p.validate_workflow(workflow).map_err(anyhow::Error::msg)?;
-                p.io()
-            }
-            None => ApplicationIo::workflow(workflow),
-        }
-        .map_err(anyhow::Error::msg)?;
+        let io = interface(workflow, program.as_ref())?;
         Ok(Self {
             engine,
             io,
@@ -77,11 +112,11 @@ impl ApplicationSession {
             transform: self.program.as_ref().map(|p| &p.transform),
         })?)
     }
-    pub fn run(&mut self, args: Inputs) -> Result<Fields> {
+    fn validate_args(&self, args: &Inputs) -> Result<()> {
         for name in args.keys() {
             ensure!(
                 self.io.inputs.contains_key(name),
-                "unknown application input {name:?}, inspect session.inputs"
+                "unknown application input {name:?}, inspect ApplicationModel::io()"
             );
         }
         for group in &self.io.exactly_one {
@@ -96,6 +131,11 @@ impl ApplicationSession {
                 "supply at most one input from {group:?}"
             );
         }
+        Ok(())
+    }
+
+    pub fn run(&mut self, args: Inputs) -> Result<Fields> {
+        self.validate_args(&args)?;
         match &self.program {
             None => run_tensors(&mut self.engine, &self.io, args),
             Some(program) => {
@@ -112,11 +152,37 @@ impl ApplicationSession {
     }
 }
 
+fn interface(
+    workflow: &nxrt_metadata::WorkflowSpec,
+    program: Option<&ApplicationProgram>,
+) -> Result<ApplicationIo> {
+    match program {
+        Some(p) => {
+            p.validate_workflow(workflow).map_err(anyhow::Error::msg)?;
+            p.io()
+        }
+        None => ApplicationIo::workflow(workflow),
+    }
+    .map_err(anyhow::Error::msg)
+}
+
 fn request() -> PipelineGenerateRequest {
     PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(Vec::new())))
 }
 
-fn run_tensors(engine: &mut Engine, io: &ApplicationIo, mut args: Inputs) -> Result<Fields> {
+fn validate_minimum(name: &str, t: &Tensor, minimum: Option<i64>) -> Result<()> {
+    if let Some(min) = minimum {
+        ensure!(
+            t.dtype == DataType::Int64
+                && t.shape.is_empty()
+                && t.to_vec_i64().first().is_some_and(|v| v >= &min),
+            "{name:?} requires an int64 scalar >= {min}"
+        );
+    }
+    Ok(())
+}
+
+fn tensor_request(io: &ApplicationIo, mut args: Inputs) -> Result<PipelineGenerateRequest> {
     let mut q = request();
     for (name, input) in &io.inputs {
         let Input::Tensor {
@@ -132,21 +198,18 @@ fn run_tensors(engine: &mut Engine, io: &ApplicationIo, mut args: Inputs) -> Res
         let Argument::Tensor(t) = arg else {
             bail!("expected tensor for {name:?}")
         };
-        if let Some(min) = minimum {
-            ensure!(
-                t.dtype == DataType::Int64
-                    && t.shape.is_empty()
-                    && t.to_vec_i64().first().is_some_and(|v| v >= min),
-                "{name:?} requires an int64 scalar >= {min}"
-            );
-        }
+        validate_minimum(name, &t, *minimum)?;
         q = q.with_input(
             name,
             crate::pipeline::native_tensor_to_value("application", name, t)?,
         );
     }
+    Ok(q)
+}
+
+fn run_tensors(engine: &mut Engine, io: &ApplicationIo, args: Inputs) -> Result<Fields> {
     engine
-        .run_pipeline(q)?
+        .run_pipeline(tensor_request(io, args)?)?
         .into_iter()
         .map(|(name, value)| {
             let shape = value
@@ -184,7 +247,7 @@ impl<'a> BoundInputs<'a> {
             };
             ensure!(
                 valid,
-                "wrong type for {name:?} ({:?}), inspect session.inputs",
+                "wrong type for {name:?} ({:?}), inspect ApplicationModel::io()",
                 b.usage()
             );
             bound.insert(b.usage(), (name.as_str(), b, arg));

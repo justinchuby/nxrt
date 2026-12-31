@@ -1,5 +1,9 @@
 # Independently placed expert bodies
 
+For the broader design and the limits of current implementations, see
+[expert residency, prediction and parallel execution](decisions/moe.md).
+This guide covers the provider paths and their qualification evidence.
+
 The CPU EP can retain one operator's routing and final reduction while placing
 explicit expert IDs on a tensor-body provider. The SelectedLogits MoE pattern
 exports a complete interleaved first/activation/down body with FLOAT activations

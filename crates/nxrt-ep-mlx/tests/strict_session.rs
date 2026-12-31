@@ -26,11 +26,22 @@ fn session(graph: Graph) -> anyhow::Result<InferenceSession> {
         .model_graph(graph, Arc::new(Default::default()))
         .execution_provider(Arc::new(provider))
         .build()?;
-    let nodes = session.graph().nodes();
-    ensure!(
-        !nodes.is_empty() && nodes.values().all(nxrt_ep_api::abi::is_plugin_fused_node),
-        "expected only MLX partitions"
-    );
+    // Routed plans retain source nodes. Inspect the prepared executor for
+    // every region, including sessions without a separate placement report.
+    let count = session
+        .heterogeneous_plan()
+        .map_or(1, |plan| plan.partitions.len());
+    ensure!(count > 0, "expected a nonempty MLX plan");
+    for i in 0..count {
+        let region = session
+            .execution_region(i)
+            .context("missing execution region")?;
+        ensure!(
+            region.provider == "mlx" && region.source_nodes != Some(0),
+            "expected only MLX partitions, region {i} ran on {}",
+            region.provider
+        );
+    }
     Ok(session)
 }
 
@@ -169,4 +180,194 @@ fn private_conversion_and_fusion_keep_weight_and_output_slots() -> anyhow::Resul
         }
     }
     Ok(())
+}
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn lookup4_reloads_without_decoder_or_source_graph() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, TensorData, WeightRef};
+    use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+    const DOMAIN: &str = "pkg.nxrt._private.mlx";
+    let book = std::array::from_fn::<_, 16, _>(|i| (i as f32 - 7.) * 0.12345);
+    // Non-square and padded, with the high and low nibbles deliberately different.
+    let packed = [0x12, 0xa4, 0x56, 0xf8, 0x90, 0xbc, 0xde, 0x37];
+    let scales = [0.531f32, -0.875];
+    for transpose in [false, true] {
+        for round in [0, 10, 16] {
+            let (k, n) = if transpose { (5, 3) } else { (3, 5) };
+            let bytes = {
+                let mut g = Graph::new();
+                g.set_opset_import("", 29);
+                g.set_opset_import(DOMAIN, 1);
+                let x = g.create_named_value("x", DataType::Float32, static_shape([k, k]));
+                let y = g.create_named_value("y", DataType::Float32, static_shape([k, n]));
+                g.add_input(x);
+                g.add_output(y);
+                let mut init = |name: &str, dtype, count, data| {
+                    let id = g.create_named_value(name, dtype, static_shape([count]));
+                    g.set_initializer(
+                        id,
+                        WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, vec![count], data))),
+                    );
+                    id
+                };
+                let p = init("bytes", DataType::Uint8, 8, packed.to_vec());
+                let s = init(
+                    "scale",
+                    DataType::Float32,
+                    2,
+                    scales.into_iter().flat_map(f32::to_le_bytes).collect(),
+                );
+                let mut op = Node::new(
+                    NodeId(0),
+                    "Lookup4MatMul",
+                    vec![Some(x), Some(p), Some(s)],
+                    vec![y],
+                )
+                .with_domain(DOMAIN);
+                for (name, value) in [
+                    ("rows", 3),
+                    ("cols", 5),
+                    ("block_size", 8),
+                    ("transB", i64::from(transpose)),
+                    ("round_to", round),
+                ] {
+                    op.attributes.insert(name.into(), Attribute::Int(value));
+                }
+                op.attributes.insert(
+                    "codebook_bits".into(),
+                    Attribute::Ints(book.map(|v| i64::from(v.to_bits())).to_vec()),
+                );
+                g.insert_node(op);
+                encode_model(&Model::new(&g))?
+            };
+            let graph = load_model_ir_bytes(&bytes, &Default::default())?;
+            drop(bytes);
+            ensure!(graph.num_nodes() == 1, "unexpected decoder in lookup graph");
+            let mut run = session(graph)?;
+            let values: Vec<_> = (0..k * k).map(|i| f32::from(i / k == i % k)).collect();
+            let x = Tensor::from_f32(&[k, k], &values)?;
+            let y = run.run(&[("x", &x)])?;
+            assert_eq!(y[0].shape, [k, n]);
+            let actual = y[0].to_vec_f32();
+            for (i, &v) in actual.iter().enumerate() {
+                let flat = if transpose { (i % n) * k + i / n } else { i };
+                let code = if flat % 2 == 0 {
+                    packed[flat / 2] >> 4
+                } else {
+                    packed[flat / 2] & 15
+                };
+                let value = book[code as usize] * scales[flat / 8];
+                let expected = match round {
+                    10 => half::f16::from_f32(value).to_f32(),
+                    16 => half::bf16::from_f32(value).to_f32(),
+                    _ => value,
+                };
+                assert_eq!(
+                    v, expected,
+                    "element {i}, transB={transpose}, round_to={round}"
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[path = "weight_cases/blocks.rs"]
+mod blocks;
+mod weight_cases;
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
+    use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+    for (op, bank) in weight_cases::cases() {
+        let side = bank.side();
+        let bytes = encode_model(&Model::new(&weight_cases::graph(op, true, bank)))?;
+        let graph = load_model_ir_bytes(&bytes, &Default::default())?;
+        drop(bytes);
+        assert_eq!(graph.num_nodes(), 1);
+        let mut run = session(graph).with_context(|| format!("reload {op} {bank:?}"))?;
+        let input = if let Some((dtype, bytes, _)) = bank.activation() {
+            Tensor::from_raw(dtype, vec![1, side], &bytes)?
+        } else if op == "PackedGather" {
+            Tensor::from_i64(&[1], &[-1])?
+        } else {
+            let mut data = vec![0f32; side];
+            data[0] = 1.;
+            let shape: &[usize] = if op == "PackedConv" {
+                &[1, side, 1, 1]
+            } else {
+                &[1, side]
+            };
+            Tensor::from_f32(shape, &data)?
+        };
+        let y = run
+            .run(&[("x", &input)])
+            .with_context(|| format!("execute {op} {bank:?}"))?;
+        let expected = weight_cases::expected(op, bank)?;
+        assert_eq!(y[0].to_vec_f32(), expected, "{op} {bank:?}");
+        // Give nxrt-bench the matching unfused graph, never the private call.
+        if let Some(dir) = std::env::var_os("NXRT_MLX_ABLATION_FIXTURES") {
+            use std::io::Write;
+            let tag = match bank {
+                weight_cases::Bank::Gguf(f) => f.name().trim_start_matches("gguf:").to_owned(),
+                weight_cases::Bank::Qdq(t) => format!("{t:?}"),
+                weight_cases::Bank::Dual(x, w) => format!("{x:?}+{w:?}"),
+            };
+            let path = std::path::PathBuf::from(dir).join(format!("{op}--{tag}"));
+            let source = encode_model(&Model::new(&weight_cases::graph(op, false, bank)))?;
+            std::fs::File::create_new(path.with_extension("onnx"))?.write_all(&source)?;
+            std::fs::File::create_new(path.with_extension("bin"))?.write_all(input.as_bytes())?;
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn encoded_consumers_decline_invalid_private_contracts() {
+    use nxrt_ir::Attribute::{Int, Ints};
+    // These are source semantics. Selecting the Metal reader and silently
+    // computing FP32 would change an explicitly requested integer dot product.
+    for (arithmetic, version) in [("float32", 1), ("q8_0", 2), ("q8_k", 3), ("float32", 2)] {
+        let mut g = weight_cases::graph(
+            "PackedGemm",
+            false,
+            weight_cases::Bank::Gguf(nxrt_ir::dequantize_packed::Format::Q8_0),
+        );
+        let mut dq = g.node_mut(NodeId(0));
+        dq.attributes_mut().insert(
+            "activation_arithmetic".into(),
+            nxrt_ir::Attribute::String(arithmetic.into()),
+        );
+        dq.attributes_mut()
+            .insert("block_layout_version".into(), Int(version));
+        assert_eq!(session(g).is_ok(), version == 1, "{arithmetic} v{version}");
+    }
+    for (op, key, value) in [
+        ("PackedMatMul", "weight_views", Ints(vec![2, 32, 32, 0, 0])),
+        ("PackedGemm", "weight_shape", Ints(vec![31, 32])),
+        ("PackedGroupedMatMul", "device_routes", Int(1)),
+        ("PackedGather", "axis", Int(1)),
+        ("PackedConv", "group", Int(2)),
+        ("QdqMatMul", "weight_transposed", Int(3)),
+        ("QdqGemm", "w_axis", Ints(vec![1])),
+        ("QdqGroupedMatMul", "weight_transposed", Int(1)),
+    ] {
+        let bank = if op.starts_with("Packed") {
+            weight_cases::Bank::Gguf(nxrt_ir::dequantize_packed::Format::Q8_0)
+        } else {
+            weight_cases::Bank::Qdq(DataType::Int8)
+        };
+        let mut graph = weight_cases::graph(op, true, bank);
+        graph
+            .node_mut(NodeId(0))
+            .attributes_mut()
+            .insert(key.into(), value);
+        assert!(
+            session(graph).is_err(),
+            "unexpected admission for {op}.{key}"
+        );
+    }
 }

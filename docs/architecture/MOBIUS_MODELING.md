@@ -329,6 +329,29 @@ Portable exports use ONNX feedback ports. See [state operators](STATE_OPERATORS.
 
 ## Final model assembly
 
+**Assembly boundary.** Follow the graph and its keyed weights separately until validation joins them. The diagram shows roles and optional target paths.
+
+```mermaid
+flowchart TB
+    S["GGUF, PT2, Transformers, MLX, TFLite"] --> F["Importer: resolve source facts"]
+    F --> M["Mobius or graph frontend"]
+    F --> L["Loader: admitted weights and aliases"]
+    F --> A["Model I/O: assets and configuration"]
+    M --> G["ComponentArtifact: graph + bindings + local contract"]
+    O["Existing ONNX + declared metadata"] --> V["Validate existing graph and declarations"]
+    V --> G
+    G --> B["ModelAssembly: components, workflow, assets"]
+    L --> B
+    A --> B
+    B --> C["nxrt-metadata: typed schema and validation"]
+    C --> P["ModelArtifact: validated in-memory product"]
+    P --> R["Runtime planner and EP compiler"]
+    P --> W["Package writer"]
+    R --> K["Target-specific compiled cache"]
+    K -->|optional AOT export| W
+    W --> D["Distribution package"]
+```
+
 Hybrid QSA tasks bind two separate typed replacement edges: the pooled
 table is the indexer's fixed scatter or growing masked overwrite, and the
 compression tail is the unfinished raw key/rotary group selected by the
@@ -472,6 +495,19 @@ scoped results. Historical test counts do not transfer to later code.
 The shared dense decoder now has four explicit optional typed normalization slots, so OLMo2 can declare absent pre-norms and real branch post-norms without a second decoder loop. Full-projection Q/K RMS and StableLM per-head centered LayerNorm are separate typed semantics. Original NeoX, StableLM, Qwen2MoE and OLMo2 source frontends have scoped Native/NumPy/HF evidence; [Engine acceptance](../validation/2026-12-06-dense-engine/) additionally executes their original sources through preparation, canonical metadata validation and Native lifecycle with explicit test tokenizers. These authored F32 cases do not establish full checkpoints, production tokenizers, quantized-family or GPU parity.
 
 ## Authoring native KV
+
+**State declarations survive export.** The native graph carries logical values. A tensor export requires a proven representation.
+
+```mermaid
+flowchart TD
+  A["Model definition or source frontend"] --> B["Mobius typed operations"]
+  B --> S["Typed state input → operation → successor"]
+  S --> D["One logical declaration and validated value references"]
+  D --> N["Native ONNX with opaque state ports · pkg.nxrt.state"]
+  N --> M["Resolve slot bindings and group membership in ModelAssembly"]
+  M --> V["In-memory model or package"]
+  N -.-> P["Compiler fallback or explicit tensor export"]
+```
 
 A model that appends rows and reads a full history can name its dependency
 directly. In this [example](../../crates/nxrt-mobius/examples/state_kv.rs),

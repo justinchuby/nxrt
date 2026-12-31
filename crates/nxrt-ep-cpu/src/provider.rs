@@ -416,11 +416,7 @@ impl CpuExecutionProvider {
         let Some(opset) = graph.effective_opset(node) else {
             return Ok(None);
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&node.op_type, node.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(node, opset) else {
             return Ok(None);
         };
         let builder = factory.expert_program(graph, node).map_err(|source| {
@@ -886,6 +882,26 @@ impl ExecutionProvider for CpuExecutionProvider {
         if self.skip_optional_passes || self.expert_target.is_some() {
             return Ok(());
         }
+        // Select on the full lowered graph before folding constant heads,
+        // pruning unused attention results or simplifying expert routing.
+        // Retry on the ordinary compute path for patterns exposed by folding.
+        if !ctx.required_only()
+            && !ctx.folding_only()
+            && !ctx.preserves_opsets()
+            && graph.nodes().values().any(|n| {
+                n.is_default_domain() && matches!(n.op_type.as_str(), "TensorScatter" | "TopK")
+            })
+            && graph.validate().is_ok()
+        {
+            let passes = crate::optimizer::cpu_recovery_passes();
+            #[cfg(feature = "fusion-ablation")]
+            let passes = {
+                let mut passes = passes;
+                self.ablation.register(&mut passes);
+                passes
+            };
+            nxrt_optimizer::run_passes(graph, &passes, ctx)?;
+        }
         // MatMul+Add can be part of a larger activation fusion or an
         // observable packed base. Keep it for the CPU projection passes.
         nxrt_ep_ops::optimize::standard_with_rules(graph, ctx, self, |rules| {
@@ -1056,7 +1072,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         }
         let specialized = specialized_gguf_node(node);
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
-        let factory = self.context.registry.lookup(&node.op_type, node.domain(), opset)
+        let factory = self.context.registry.lookup_node(node, opset)
             .ok_or_else(|| EpError::KernelFailed(format!(
                 "CPU semantic-state inventory has no factory for node '{}' ({} opset{}); use a supported registered operator",
                 node.name, node.op_type, opset
@@ -1069,7 +1085,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(nxrt_ep_api::NodeWeightDelivery::Resident, |factory| {
                 factory.weight_delivery(node)
             })
@@ -1086,7 +1102,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let (node, opset) = specialized.as_ref().map_or((node, opset), |(s, o)| (s, *o));
         self.context
             .registry
-            .lookup(&node.op_type, node.domain(), opset)
+            .lookup_node(node, opset)
             .map_or(Ok(None), |factory| {
                 factory.prepare_static_constants(node, constant_inputs, constants)
             })
@@ -1200,21 +1216,17 @@ impl ExecutionProvider for CpuExecutionProvider {
         if let Some(reason) = self.direct_revision_error(op, opset) {
             return KernelMatch::unsupported(reason);
         }
-        // Keyed on (op_type, domain, opset) via the registry — the single source
-        // of truth for "is this operator version supported". This
-        // accepts standard default-domain (`""`/`ai.onnx`) ops and any contrib
-        // ops (e.g. fused `com.microsoft` ops) the registry knows, without a
-        // hardcoded op/domain whitelist.
+        // Use the registry for both standard and private operators. Legacy
+        // source names must have been expanded before provider selection.
         let domain = if op.domain().is_empty() {
             "ai.onnx"
         } else {
             op.domain()
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&op.op_type, op.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(op, opset) else {
+            if let Some(reason) = self.context.registry.call_mismatch(op, opset) {
+                return KernelMatch::unsupported(reason);
+            }
             if let Some(since) = self
                 .context
                 .registry
@@ -1478,11 +1490,7 @@ impl ExecutionProvider for CpuExecutionProvider {
                 (node, opset)
             }
         };
-        let Some(factory) = self
-            .context
-            .registry
-            .lookup(&node.op_type, node.domain(), opset)
-        else {
+        let Some(factory) = self.context.registry.lookup_node(node, opset) else {
             return Ok(Vec::new());
         };
         factory.expert_bank_metadata(graph, node)
@@ -1511,7 +1519,7 @@ impl ExecutionProvider for CpuExecutionProvider {
         let factory = self
             .context
             .registry
-            .lookup(&op.op_type, op.domain(), opset)
+            .lookup_node(op, opset)
             .ok_or_else(|| EpError::NoEpForOp {
                 domain: if op.domain().is_empty() {
                     "ai.onnx".to_string()
@@ -2517,16 +2525,16 @@ mod tests {
     fn execution_workspace_keeps_one_managed_peak_and_yields_idle_backing_to_kv() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2575,16 +2583,16 @@ mod tests {
     fn optional_host_workspace_upgrade_preserves_mandatory_owner_and_weights() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             80,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2686,16 +2694,16 @@ mod tests {
     fn cold_host_workspace_replacement_retires_active_peak_before_exact_admission() {
         use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+            MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -2810,9 +2818,9 @@ mod tests {
     fn governed_workspace_requires_the_same_host_authority_as_weights() {
         use nxrt_memory_api::DeviceKey;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger,
         };
-        let books = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
@@ -2834,14 +2842,13 @@ mod tests {
             .to_string()
             .contains("no Host workspace resource domain")
         );
-        let other = std::sync::Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let other = std::sync::Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             64,
             0,
         )));
-        let pool =
-            HostWorkspacePool::governed(&ProcessMemoryManager::new().unwrap(), other).unwrap();
+        let pool = HostWorkspacePool::governed(&AllocationRegistry::new().unwrap(), other).unwrap();
         assert!(
             resources
                 .with_workspace_pool(pool)
@@ -3235,29 +3242,29 @@ mod tests {
         );
         let cases: &[FactoryRejection] = &[
             (
-                "MoE",
-                "com.microsoft",
+                "SelectedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("use_sparse_mixer", Attribute::Int(1)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("block_size", Attribute::Int(0)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("expert_weight_bits", Attribute::Int(3)),
                 &[("block_size", Attribute::Int(32))],
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("smooth_softmax", Attribute::Int(1)),
                 &[
@@ -3267,7 +3274,7 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("qk_output", Attribute::Int(1)),
                 &[
@@ -3277,27 +3284,13 @@ mod tests {
             ),
             (
                 "GroupQueryAttention",
-                "com.microsoft",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("kv_cache_bit_width", Attribute::Int(8)),
                 &[
                     ("num_heads", Attribute::Int(4)),
                     ("kv_num_heads", Attribute::Int(2)),
                 ],
-            ),
-            (
-                "Attention",
-                "com.microsoft",
-                1,
-                ("do_rotary", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
-            ),
-            (
-                "Attention",
-                "com.microsoft",
-                1,
-                ("past_present_share_buffer", Attribute::Int(1)),
-                &[("num_heads", Attribute::Int(4))],
             ),
             (
                 "Attention",
@@ -3318,13 +3311,6 @@ mod tests {
                 "ai.onnx",
                 25,
                 ("right_window_size", Attribute::Int(-2)),
-                &[],
-            ),
-            (
-                "MultiHeadAttention",
-                "com.microsoft",
-                1,
-                ("num_heads", Attribute::Int(0)),
                 &[],
             ),
         ];
@@ -3352,61 +3338,6 @@ mod tests {
                  `supports_op`."
             );
         }
-
-        // `PackedMultiHeadAttention` needs a fully-formed node rather than a
-        // table row. Its claim-time check inspects inputs, shapes and dtypes
-        // before it reaches the attribute mirror, so an attribute-only node
-        // declines for the *wrong* reason and the assertion would pass even
-        // with the mirror deleted — which is exactly what review demonstrated.
-        // Hence the explicit reason match.
-        let mut graph = Graph::new();
-        let value = |graph: &mut Graph, name: &str, dtype| {
-            Some(graph.create_named_value(name.to_string(), dtype, static_shape([])))
-        };
-        let inputs = vec![
-            value(&mut graph, "query", DataType::Float32),
-            value(&mut graph, "key", DataType::Float32),
-            value(&mut graph, "value", DataType::Float32),
-            None,
-            value(&mut graph, "token_offset", DataType::Int32),
-            value(&mut graph, "cumulative_sequence_length", DataType::Int32),
-        ];
-        let output =
-            graph.create_named_value("output".to_string(), DataType::Float32, static_shape([]));
-        let mut node = Node::new(NodeId(0), "PackedMultiHeadAttention", inputs, vec![output]);
-        node.set_domain("com.microsoft");
-        node.attributes
-            .insert("num_heads".into(), Attribute::Int(2));
-        node.attributes
-            .insert("scale".into(), Attribute::Float(f32::INFINITY));
-        let shapes = [
-            static_shape([4, 8]),
-            static_shape([4, 8]),
-            static_shape([4, 8]),
-            static_shape([]),
-            static_shape([1, 4]),
-            static_shape([2]),
-        ];
-        let dtypes = [
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Float32,
-            DataType::Int32,
-            DataType::Int32,
-        ];
-        assert!(
-            ep.get_kernel(&node, &[], 1).is_err(),
-            "PackedMultiHeadAttention with a non-finite scale is expected to be a factory \
-             rejection"
-        );
-        let claim = ep.supports_op(&node, 1, &shapes, &dtypes, &[]);
-        let reason = claim.reason().unwrap_or_default().to_string();
-        assert!(
-            reason.contains("scale must be finite"),
-            "PackedMultiHeadAttention's attribute mirror was not reached; the node declined \
-             for `{reason}` instead, so this case would not catch the mirror being removed"
-        );
     }
 
     #[test]
@@ -4106,34 +4037,53 @@ mod tests {
     }
 
     #[test]
-    fn supports_fused_contrib_domain_layernorm() {
+    fn ingress_only_nodes_have_no_cpu_kernel() {
         let ep = CpuExecutionProvider::new().unwrap();
-        // The optimizer emits fused LayerNormalization in `com.microsoft`; the
-        // EP must accept it (bound to the same kernel as the standard op).
-        let mut fused = Node::new(nxrt_ir::NodeId(0), "LayerNormalization", vec![], vec![]);
-        fused.set_domain("com.microsoft");
-        assert!(ep.supports_op(&fused, 1, &[], &[], &[]).is_supported());
-        assert!(ep.get_kernel(&fused, &[], 1).is_ok());
+        for op in [
+            "RotaryEmbedding",
+            "CDist",
+            "Inverse",
+            "LayerNormalization",
+            "FusedGemm",
+            "FusedMatMulBias",
+            "FusedAttention",
+            "Gelu",
+            "BiasGelu",
+            "FastGelu",
+            "QuickGelu",
+            "Silu",
+        ] {
+            let mut node = crate::kernels::test_call(
+                nxrt_ir::NodeId(0),
+                op,
+                if op == "MatMul" { 2 } else { 3 },
+            );
+            node.set_domain("com.microsoft");
+            assert!(
+                !ep.supports_op(&node, 1, &[], &[], &[]).is_supported(),
+                "{op}"
+            );
+            assert!(ep.get_kernel(&node, &[], 1).is_err(), "{op}");
+        }
 
-        // The fused `FusedMatMulBias` (MatMul+Add) now has a contrib-domain
+        // The fused `FusedMatMulBias` (MatMul+Add) now has a CPU-private
         // kernel, so it is supported and instantiable.
-        let mut fmb = Node::new(nxrt_ir::NodeId(1), "FusedMatMulBias", vec![], vec![]);
-        fmb.set_domain("com.microsoft");
+        let mut fmb = crate::kernels::test_call(nxrt_ir::NodeId(1), "FusedMatMulBias", 3);
+        fmb.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fmb, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fmb, &[], 1).is_ok());
 
-        // The fused `FusedGemm` (MatMul+Add+Relu) now has a contrib-domain
+        // The fused `FusedGemm` (MatMul+Add+Relu) now has a CPU-private
         // kernel too, so it is supported and instantiable.
-        let mut fg = Node::new(nxrt_ir::NodeId(2), "FusedGemm", vec![], vec![]);
-        fg.set_domain("com.microsoft");
+        let mut fg = crate::kernels::test_call(nxrt_ir::NodeId(2), "FusedGemm", 3);
+        fg.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fg, 1, &[], &[], &[]).is_supported());
         assert!(ep.get_kernel(&fg, &[], 1).is_ok());
 
-        // The fused `FusedAttention` (SDPA core) is supported in the contrib
-        // domain; its factory needs the synthesized `scale` attribute to
+        // The fused `FusedAttention` (SDPA core) is supported in the CPU domain; its factory needs the synthesized `scale` attribute to
         // instantiate.
-        let mut fa = Node::new(nxrt_ir::NodeId(4), "FusedAttention", vec![], vec![]);
-        fa.set_domain("com.microsoft");
+        let mut fa = crate::kernels::test_call(nxrt_ir::NodeId(4), "FusedAttention", 3);
+        fa.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         assert!(ep.supports_op(&fa, 1, &[], &[], &[]).is_supported());
         fa.attributes
             .insert("scale".to_string(), nxrt_ir::Attribute::Float(0.5));

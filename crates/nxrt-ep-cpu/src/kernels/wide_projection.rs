@@ -765,11 +765,11 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(16));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -841,7 +841,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_ir::{Attribute, Node, NodeId};
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new_host(0);
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -895,17 +895,22 @@ mod tests {
     #[test]
     fn f64_projection_records_actual_provider_metrics_on_all_four_entries() {
         use nxrt_ep_api::ExecutionProvider;
-        use nxrt_ir::{Node, NodeId};
+        use nxrt_ir::NodeId;
         use nxrt_tracer::TraceContext;
         let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let (context, collector) = TraceContext::in_memory();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
-                node.set_domain("com.microsoft");
+                node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 2], vec![2, 1], vec![1]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             let a = Owned::f64(&[1, 2], &[1e-200, 2e-200]);
             let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
@@ -964,10 +969,14 @@ mod tests {
             .unwrap();
         relu.execute(&[biased.view()], &mut [unfused.view_mut()])
             .unwrap();
-        let mut node = Node::new(NodeId(3), "FusedGemm", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        let mut node = crate::kernels::test_call(NodeId(3), "FusedGemm", 3);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         let fused = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 29)
+            .get_kernel(
+                &node,
+                &[vec![1, 1], vec![1, 4], vec![4]],
+                if node.is_default_domain() { 29 } else { 1 },
+            )
             .unwrap();
         let mut output = Owned::zeros(DataType::Float64, &[1, 4]);
         fused

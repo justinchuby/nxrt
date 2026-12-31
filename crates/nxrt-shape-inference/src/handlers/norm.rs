@@ -63,6 +63,13 @@ fn layer_norm_shapes(
 /// full input shape (`X + skip + bias`). Only the outputs the node requests are
 /// emitted.
 pub fn skip_layer_norm(ctx: &mut InferenceContext) -> Result<(), ShapeInferError> {
+    if ctx.node.domain() == nxrt_ir::RUNTIME_DOMAIN && ctx.num_outputs() == 2 {
+        if let Some(x) = ctx.input_type(0).cloned() {
+            ctx.set_output_type(0, x.clone());
+            ctx.set_output_type(1, x);
+        }
+        return Ok(());
+    }
     let Some(x) = ctx.input_type(0).cloned() else {
         return Ok(());
     };
@@ -334,6 +341,18 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         activation_stats_layer_norm,
     );
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "ResidualLayerNormalization",
+        1,
+        skip_layer_norm,
+    );
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "ResidualRmsNormalization",
+        1,
+        skip_simplified_layer_norm,
+    );
     reg.register("", "Softmax", 1, softmax);
     reg.register("", "LogSoftmax", 1, softmax);
     reg.register("", "BatchNormalization", 7, batch_norm);
@@ -354,6 +373,12 @@ pub fn register(reg: &mut InferenceRegistry) {
     // shape-preserving (output == input X).
     reg.register("", "RMSNormalization", 23, rms_norm);
     reg.register("", "RotaryEmbedding", 23, rotary_embedding);
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "GroupQueryAttention",
+        1,
+        group_query_attention,
+    );
     reg.register(
         "com.microsoft",
         "GroupQueryAttention",

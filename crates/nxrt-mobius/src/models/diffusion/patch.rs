@@ -578,7 +578,8 @@ pub(super) fn table<const N: usize>(
     d: usize,
     video: bool,
 ) -> Result<[Value; N]> {
-    let p = read_parameter(op, param, F)?;
+    let dtype = op.type_info(rows)?.map_or(F, |info| info.dtype);
+    let p = read_parameter(op, param, dtype)?;
     let y = op.add(rows, &p)?;
     let width = (N * d) as i64;
     let y = if video {

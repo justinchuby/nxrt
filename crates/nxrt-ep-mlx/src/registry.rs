@@ -170,7 +170,7 @@ pub struct OpRegistration {
 
 /// The opset-aware (domain, op) -> entry table (process-wide singleton).
 pub struct OpRegistry {
-    table: Vec<RegisteredOp>,
+    table: nxrt_ep_api::registry::KernelTable<RegisteredOp>,
 }
 
 enum CompileShapeRule {
@@ -185,12 +185,14 @@ struct RegisteredOp {
 
 impl OpRegistry {
     fn new() -> Self {
-        OpRegistry { table: Vec::new() }
+        OpRegistry {
+            table: Default::default(),
+        }
     }
 
     /// Register a lowering that deliberately opts in to shapeless compilation.
     pub fn register_shapeless(&mut self, entry: OpRegistration) {
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::Shapeless),
         });
@@ -204,7 +206,7 @@ impl OpRegistry {
             entry.domain,
             entry.op_type
         );
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::ShapeKeyedOnly {
                 reason,
@@ -220,7 +222,7 @@ impl OpRegistry {
             entry.domain,
             entry.op_type
         );
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Always(CompileShapeSafety::EagerOnly { reason }),
         });
@@ -232,7 +234,7 @@ impl OpRegistry {
         entry: OpRegistration,
         classifier: CompileShapeClassifier,
     ) {
-        self.table.push(RegisteredOp {
+        self.table.register(RegisteredOp {
             entry,
             compile_shape_rule: CompileShapeRule::Classified(classifier),
         });
@@ -240,15 +242,17 @@ impl OpRegistry {
 
     fn find_entry_index(&self, domain: &str, op_type: &str, since_version: i32) -> Option<usize> {
         let domain = nxrt_ir::normalize_domain(domain);
-        self.table.iter().position(|registered| {
-            let e = &registered.entry;
-            e.domain.matches(domain, since_version)
-                && (e.op_type == op_type
-                    || (domain == "pkg.onnax"
-                        && e.op_type == "AttentionVJP"
-                        && (op_type.starts_with("AttentionVJP_")
-                            || op_type.starts_with("AttentionVJPRecompute_"))))
-        })
+        self.table
+            .select(|registered| {
+                let e = &registered.entry;
+                e.domain.matches(domain, since_version)
+                    && (e.op_type == op_type
+                        || (domain == "pkg.onnax"
+                            && e.op_type == "AttentionVJP"
+                            && (op_type.starts_with("AttentionVJP_")
+                                || op_type.starts_with("AttentionVJPRecompute_"))))
+            })
+            .map(|choice| choice.index)
     }
 
     /// The matching entry for (domain, op_type, since_version), or None.
@@ -259,7 +263,7 @@ impl OpRegistry {
         since_version: i32,
     ) -> Option<&OpRegistration> {
         self.find_entry_index(domain, op_type, since_version)
-            .map(|index| &self.table[index].entry)
+            .map(|index| &self.table.entries()[index].entry)
     }
 
     fn compile_shape_safety(&self, node: &NodeView) -> CompileShapeSafety {
@@ -271,7 +275,7 @@ impl OpRegistry {
                 reason: "no matching registered lowering; shapeless compile denied conservatively",
             };
         };
-        let safety = match self.table[index].compile_shape_rule {
+        let safety = match self.table.entries()[index].compile_shape_rule {
             CompileShapeRule::Always(safety) => safety,
             CompileShapeRule::Classified(classifier) => classifier(node),
         };
@@ -320,14 +324,7 @@ pub fn compile_shape_safety(node: &NodeView) -> CompileShapeSafety {
 /// The actual versioned lowering's semantic declaration; absent/custom entries
 /// never inherit a provider-wide guarantee.
 pub(crate) fn semantic_state(node: &NodeDesc) -> SemanticState {
-    let domain = if node.domain == "ai.onnx" {
-        ""
-    } else {
-        &node.domain
-    };
-    registry()
-        .find_entry(domain, &node.op_type, node.since_version)
-        .map_or(SemanticState::Unknown, |entry| entry.semantic_state)
+    source_entry(node).map_or(SemanticState::Unknown, |entry| entry.semantic_state)
 }
 
 /// Modern live Tile and every containing control-flow parent require eager translation.
@@ -408,6 +405,8 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::reduction::register(registry);
     crate::ops::shape::register(registry);
     crate::ops::matmul::register(registry);
+    crate::ops::lut4::register(registry);
+    crate::ops::weight_call::register(registry);
     // signal/random/recurrent/ssm/misc/controlflow
     crate::ops::signal::register(registry);
     crate::ops::random::register(registry);
@@ -432,22 +431,99 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::stragglers::register(registry); // stragglers
 }
 
-/// Run-time dispatch: find the handler for a node and translate it.
-pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    let handler = registry()
-        .find_entry(&n.domain, &n.op_type, n.since_version)
-        .map(|e| e.handler)
+fn registered(domain: &str, op: &str, version: i32) -> Result<&'static OpRegistration, MlxError> {
+    registry()
+        .find_entry(domain, op, version)
         .ok_or_else(|| {
+            let display = if domain.is_empty() { "ai.onnx" } else { domain };
             format!(
-                "MLX: no translation for op {}::{} at opset {}. Convert standard ONNX to opset 29 before lowering",
-                if n.domain.is_empty() {
-                    "ai.onnx"
-                } else {
-                    &n.domain
-                },
-                n.op_type,n.since_version
+                "MLX: no translation for op {display}::{op} at opset {version}. Convert standard ONNX to opset 29 before lowering"
             )
-        })?;
+        })
+}
+
+use crate::ops::weight_call::{self, Signature};
+
+/// Immutable registry entries only. Never retain values, routes or device
+/// resources here. Source and private calls share the same implementation,
+/// but only source plans have a separate logical fallback.
+#[derive(Clone, Copy)]
+pub(crate) struct Binding {
+    source: &'static OpRegistration,
+    implementation: &'static OpRegistration,
+    weight: Option<&'static Signature>,
+    revision: i32,
+}
+
+impl Binding {
+    pub(crate) fn resolve(
+        node: &NodeDesc,
+        weight: Option<&'static Signature>,
+    ) -> Result<Self, MlxError> {
+        let source = registered(&node.domain, &node.op_type, node.since_version)?;
+        let implementation = match weight {
+            Some(spec) if !spec.matches(node) => {
+                return Err(format!(
+                    "MLX: {} does not match {}::{}. Rebuild the encoded weight plan",
+                    spec.name, node.domain, node.op_type
+                ));
+            }
+            Some(spec) if node.domain.is_empty() => registered(weight_call::DOMAIN, spec.name, 1)?,
+            _ => source,
+        };
+        Ok(Self {
+            source,
+            implementation,
+            weight,
+            revision: node.since_version,
+        })
+    }
+
+    // Descriptors may be cloned and retargeted by a translator. Never use
+    // the old handler after a schema, revision or encoded family change.
+    pub(crate) fn current(self, node: &NodeDesc) -> bool {
+        self.revision == node.since_version
+            && self.source.op_type == node.op_type
+            && self
+                .source
+                .domain
+                .matches(nxrt_ir::normalize_domain(&node.domain), node.since_version)
+            && match self.weight {
+                Some(spec) => spec.matches(node),
+                None => node.qdq.is_none() && node.packed_weight.is_none(),
+            }
+    }
+
+    pub(crate) fn weight(self, node: &NodeDesc) -> Option<&'static Signature> {
+        self.weight.filter(|_| self.current(node))
+    }
+}
+
+fn source_entry(node: &NodeDesc) -> Result<&'static OpRegistration, MlxError> {
+    if let Some(binding) = node.binding.filter(|b| b.current(node)) {
+        return Ok(binding.source);
+    }
+    registered(&node.domain, &node.op_type, node.since_version)
+}
+
+pub(crate) fn source_handler(node: &NodeDesc) -> Result<OpHandler, MlxError> {
+    Ok(source_entry(node)?.handler)
+}
+
+fn handler(node: &NodeDesc) -> Result<OpHandler, MlxError> {
+    if let Some(binding) = node.binding.filter(|b| b.current(node)) {
+        return Ok(binding.implementation.handler);
+    }
+    // Ad hoc descriptors constructed outside build_graph have no binding.
+    if let Some(op) = weight_call::selected_name(node) {
+        return Ok(registered(weight_call::DOMAIN, op, 1)?.handler);
+    }
+    source_handler(node)
+}
+
+/// Run the plan's lowering with live shapes and device admission.
+pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+    let handler = handler(n)?;
     // Bracket the handler so it can declare (via ctx.mark_fast/mark_composed) which path it took;
     // the tracer then surfaces composed (fallback) paths prominently. Near-zero cost when tracing
     // is off: `op_timer_start`/`record_op_path` early-return on the atomic enable flag.
@@ -1941,6 +2017,41 @@ mod tests {
     use super::*;
 
     #[test]
+    fn all_registered_handlers_bind_in_priority_order_and_reject_stale_keys() {
+        for row in registry().table.entries() {
+            let (domain, version) = match row.entry.domain {
+                OpDomain::Onnx => ("", nxrt_ir::TARGET_ONNX_OPSET as i32),
+                OpDomain::Other(domain) => (domain, 1),
+                OpDomain::Since(domain, version) | OpDomain::Exact(domain, version) => {
+                    (domain, version)
+                }
+            };
+            let mut node = NodeDesc::new(
+                row.entry.op_type.into(),
+                domain.into(),
+                version,
+                CompileShapeSafety::Shapeless,
+            );
+            let expected = registry()
+                .find_entry(domain, &node.op_type, version)
+                .unwrap();
+            let binding = Binding::resolve(&node, None).unwrap();
+            node.binding = Some(binding);
+            assert!(binding.current(&node));
+            assert!(std::ptr::eq(binding.implementation, expected));
+            assert!(std::ptr::eq(source_entry(&node).unwrap(), expected));
+            node.since_version = version.wrapping_add(1);
+            assert!(!binding.current(&node));
+            node.since_version = version;
+            node.domain = "invalid.domain".into();
+            assert!(handler(&node).is_err());
+            node.domain = domain.into();
+            node.op_type = "InvalidatedOp".into();
+            assert!(handler(&node).is_err());
+        }
+    }
+
+    #[test]
     fn grouped_matmul_schema29_registration() {
         assert!(registry().find_entry("", "GroupedMatMul", 28).is_none());
         assert!(registry().find_entry("", "GroupedMatMul", 29).is_some());
@@ -2010,12 +2121,12 @@ mod tests {
         let index = registry()
             .find_entry_index(domain, op_type, since_version)
             .unwrap_or_else(|| panic!("missing registration for {domain}::{op_type}"));
-        &registry().table[index].compile_shape_rule
+        &registry().table.entries()[index].compile_shape_rule
     }
 
     #[test]
     fn every_shape_keyed_registration_carries_a_reason() {
-        for registered in &registry().table {
+        for registered in registry().table.entries() {
             if let CompileShapeRule::Always(CompileShapeSafety::ShapeKeyedOnly { reason }) =
                 registered.compile_shape_rule
             {

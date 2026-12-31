@@ -14,7 +14,7 @@ impl Engine {
             format!("encoded media '{endpoint}' exceeds tensor dimensions; reduce the media size")
         })?;
         let holder = crate::engine::memory_plan::Holder::Activations;
-        let lease = nxrt_memory_governor::MemoryGovernor::reserve(
+        let lease = nxrt_memory_governor::MemoryAuthority::reserve(
             self.governor.memory(), nxrt_memory_api::Tier::Host,
             u64::try_from(bytes.len())?, holder.role(), holder.id(),
         ).with_context(|| format!("reserve encoded media '{endpoint}' input staging; reduce media bytes or increase the host memory budget"))?;
@@ -36,7 +36,7 @@ mod tests {
         let engine = Engine::from_dir(&root, crate::fixture_engine_config()).unwrap();
         let bytes = std::fs::read(root.join("white.png")).unwrap();
         let tier = nxrt_memory_api::Tier::Host;
-        let before = engine.governor().leased_bytes_on(tier);
+        let before = engine.resources().leased_bytes_on(tier);
         let value = engine
             .encoded_media_value("request.picture", &bytes)
             .unwrap();
@@ -45,16 +45,16 @@ mod tests {
             .expect("owned image must retain its lease through aliases")
             .unwrap();
         assert_eq!(
-            engine.governor().leased_bytes_on(tier),
+            engine.resources().leased_bytes_on(tier),
             before + bytes.len() as u64
         );
         drop(value);
         assert_eq!(
-            engine.governor().leased_bytes_on(tier),
+            engine.resources().leased_bytes_on(tier),
             before + bytes.len() as u64
         );
         assert_eq!(alias.as_raw_bytes().unwrap(), bytes.as_slice());
         drop(alias);
-        assert_eq!(engine.governor().leased_bytes_on(tier), before);
+        assert_eq!(engine.resources().leased_bytes_on(tier), before);
     }
 }

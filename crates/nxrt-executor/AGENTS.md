@@ -20,3 +20,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - Production depends downward on the IR, loader, shape inference, canonical tensor storage, memory, and EP contracts. Session and concrete providers are test-only.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+Reuse guarded decisions in the existing NodePlan and bounded kernel cache. Bind fresh views and output leases each call. Check guards before effects, retain owners through completion and never retry submitted state transitions. Compare warmed dispatch against the same production kernels.
