@@ -8,12 +8,43 @@
 extern "C" {
 #endif
 
+typedef struct NxrtCaption NxrtCaption;
+
 /*
  One owner-thread handle. Preparation consumes the inspection in place.
  */
 typedef struct NxrtModel NxrtModel;
 
+typedef struct NxrtSpeechRun NxrtSpeechRun;
+
+typedef struct NxrtSpeechWait NxrtSpeechWait;
+
 typedef struct NxrtWorkflow NxrtWorkflow;
+
+typedef struct NxrtSpeechOptions {
+  uint64_t origin;
+  uint32_t sample_rate;
+  const char *language;
+  const char *mode;
+  int32_t timing;
+  size_t max_window_samples;
+  size_t input_items;
+  size_t input_bytes;
+  size_t output_items;
+  size_t output_bytes;
+} NxrtSpeechOptions;
+
+typedef struct NxrtCaptionInfo {
+  uint64_t context_start;
+  uint64_t coverage_start;
+  uint64_t end;
+  uint32_t sample_rate;
+  int32_t stop;
+  const uint8_t *text;
+  size_t text_len;
+  int32_t has_timing;
+  size_t units;
+} NxrtCaptionInfo;
 
 /*
  Open a CPU workflow directory or package. Null entry selects the root.
@@ -120,6 +151,130 @@ struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
  Release a live model once on the owner thread after all calls finish, or pass null.
  */
 void nxrt_release_workflow_model(struct NxrtModel *model);
+
+/*
+ Consume the inspection and load a reusable paired speech owner.
+ # Safety
+ Exclusively borrow a live inspected model on its owner thread.
+ */
+struct NxrtStatus *nxrt_prepare_speech(struct NxrtModel *model);
+
+/*
+ Start one exclusive windowed run before opening capture. Null language
+ selects automatic detection and null mode selects the package default.
+ # Safety
+ Exclusively borrow a prepared model on its owner thread. Borrow options
+ and optional UTF-8 strings through return. Provide an independent out slot.
+ */
+struct NxrtStatus *nxrt_start_speech(struct NxrtModel *model,
+                                     const struct NxrtSpeechOptions *options,
+                                     struct NxrtSpeechRun **out);
+
+/*
+ Nonblocking mono f32 send. Status 1 accepts a copy, 0 would block,
+ 2 means closed. Retry the same packet after credit on 0.
+ # Safety
+ Borrow a live run, count readable aligned samples and a writable status.
+ Use one ordered producer, which may run concurrently with the reader.
+ */
+struct NxrtStatus *nxrt_speech_send(const struct NxrtSpeechRun *run,
+                                    uint64_t offset,
+                                    const float *samples,
+                                    size_t count,
+                                    int32_t *status);
+
+/*
+ Finish input once all accepted PCM has been sent. Repeated finish is safe.
+ # Safety
+ Borrow a live run and serialize with sends.
+ */
+struct NxrtStatus *nxrt_speech_finish(const struct NxrtSpeechRun *run);
+
+/*
+ Status 0 would block, 1 returns an owned caption, 2 completed,
+ 3 cancelled, 4 end after terminal. Failure returns an error after draining.
+ # Safety
+ Borrow one live run and disjoint writable slots. Use one reader.
+ Release each returned caption independently even after run release.
+ */
+struct NxrtStatus *nxrt_speech_next(const struct NxrtSpeechRun *run,
+                                    struct NxrtCaption **out,
+                                    int32_t *status);
+
+/*
+ Read a caption's half-open source sample intervals and UTF-8 context
+ transcript. Stop 1 means end token, 2 no speech, 3 length limit.
+ # Safety
+ Borrow a live caption and writable output. Text expires with the caption.
+ */
+struct NxrtStatus *nxrt_caption_info(const struct NxrtCaption *caption,
+                                     struct NxrtCaptionInfo *out);
+
+/*
+ Read one aligned unit's text and absolute half-open sample interval.
+ # Safety
+ Borrow a live caption and disjoint writable outputs. Text expires with the caption.
+ */
+struct NxrtStatus *nxrt_caption_unit(const struct NxrtCaption *caption,
+                                     size_t index,
+                                     uint64_t *start,
+                                     uint64_t *end,
+                                     const uint8_t **data,
+                                     size_t *size);
+
+/*
+ Create one independent wait and cancellation handle per task. It retains
+ the control state after run release. Create before the first attempt.
+ # Safety
+ Borrow a live run and writable output slot.
+ */
+struct NxrtStatus *nxrt_speech_waiter(const struct NxrtSpeechRun *run, struct NxrtSpeechWait **out);
+
+/*
+ Wait after would-block. Retry the operation on wake. Never hold the model
+ owner or a UI thread while waiting. Use a separate waiter per direction.
+ # Safety
+ Keep the waiter alive through return. Do not wait twice concurrently.
+ */
+struct NxrtStatus *nxrt_speech_wait(const struct NxrtSpeechWait *wait);
+
+/*
+ Request cancellation from any thread, including during a wait.
+ # Safety
+ Retain the waiter through return.
+ */
+struct NxrtStatus *nxrt_speech_cancel(const struct NxrtSpeechWait *wait);
+
+/*
+ # Safety
+ Release one owned caption exactly once after reading its borrowed data.
+ */
+void nxrt_release_caption(struct NxrtCaption *caption);
+
+/*
+ # Safety
+ Release once after all in-flight calls on this waiter return.
+ */
+void nxrt_release_speech_waiter(struct NxrtSpeechWait *wait);
+
+/*
+ Abandon delivery and wait for the owner to settle. Held captions remain valid.
+ # Safety
+ Release once after all calls on this run return. Independent waiters remain valid.
+ */
+void nxrt_release_speech_run(struct NxrtSpeechRun *run);
+
+/*
+ Read a summary without draining events. Status 0 pending, 2 completed,
+ 3 cancelled or 5 failed. On failure the error includes the worker cause.
+ A published end is an exclusive sample offset, never a resume checkpoint.
+ # Safety
+ Borrow a retained waiter and three writable, disjoint scalar slots.
+ */
+struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
+                                       int32_t *status,
+                                       int32_t *has_end,
+                                       uint64_t *end);
 
 #ifdef __cplusplus
 }

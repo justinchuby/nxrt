@@ -171,7 +171,7 @@ fn application_runs_opaque_loop_from_directory_and_archive() -> anyhow::Result<(
         let mut inspected =
             nxrt_engine::application::InspectedModel::inspect(path, Default::default())?
                 .resolve(None, None)?
-                .prepare()?;
+                .prepare_application()?;
         assert_eq!(run(&mut inspected)?, [5.75, 8., 5.75, 8.]);
         // Zero query averages the two biased rows [5,7] and [6.5,9].
         for _ in 0..2 {
@@ -2067,7 +2067,7 @@ fn specialized_handoff_refuses_stale_stages_and_preserves_both_slots() -> anyhow
 
 #[test]
 fn sdk_inspection_prepares_one_pinned_program_and_rejects_stale_metadata() -> anyhow::Result<()> {
-    use nxrt_engine::application::{Availability, InspectedModel};
+    use nxrt_engine::application::{Availability, InspectedModel, Interface};
     let tmp = tempfile::tempdir()?;
     let root = tmp.path().join("loop");
     let mut doc = with_consumer(&root)?;
@@ -2084,7 +2084,7 @@ fn sdk_inspection_prepares_one_pinned_program_and_rejects_stale_metadata() -> an
     );
     assert_eq!(pinned.descriptors().len(), 2);
     assert!(
-        matches!(&pinned.descriptors()[0].availability, Availability::NeedsPreparation{io} if io.inputs.contains_key("increment"))
+        matches!(&pinned.descriptors()[0].availability, Availability::NeedsPreparation{io:Interface::Application(io)} if io.inputs.contains_key("increment"))
     );
     let err = inspect(&root)?.resolve(Some("next"), None).err().unwrap();
     assert!(err.to_string().contains("requires supplied state"));
@@ -2097,14 +2097,24 @@ fn sdk_inspection_prepares_one_pinned_program_and_rejects_stale_metadata() -> an
     assert_eq!(selection.descriptor().entry, None);
     fs::rename(&archive, tmp.path().join("old.nxrtpackage"))?;
     fs::write(&archive, b"replacement")?;
-    assert!(selection.prepare()?.io().outputs.contains_key("average"));
+    assert!(
+        selection
+            .prepare_application()?
+            .io()
+            .outputs
+            .contains_key("average")
+    );
     doc["model"]["max_sequence_length"] = json!(3);
     save(&root, &doc)?;
-    let err = directory.resolve(None, None)?.prepare().err().unwrap();
+    let err = directory
+        .resolve(None, None)?
+        .prepare_application()
+        .err()
+        .unwrap();
     assert!(format!("{err:#}").contains("changed after inspection"));
     fs::remove_file(root.join("sum.onnx"))?;
     let selection = inspect(&root)?.resolve(None, None)?;
-    let err = selection.prepare().err().unwrap();
+    let err = selection.prepare_application().err().unwrap();
     assert!(format!("{err:#}").contains("sum.onnx"));
     Ok(())
 }
@@ -2124,7 +2134,13 @@ fn sdk_inspection_requires_an_unambiguous_compatible_program() -> anyhow::Result
     assert_eq!(inspect()?.resolve(None, None)?.descriptor().entry, None);
     let selected = inspect()?.resolve(Some("second"), None)?;
     assert_eq!(selected.descriptor().entry.as_deref(), Some("second"));
-    assert!(selected.prepare()?.io().outputs.contains_key("average"));
+    assert!(
+        selected
+            .prepare_application()?
+            .io()
+            .outputs
+            .contains_key("average")
+    );
     for name in ["left", "right"] {
         doc["pipeline"]["workflow"]["slot_groups"]["history"]["binding"]["slots"][name]["initializer"] =
             json!("required");

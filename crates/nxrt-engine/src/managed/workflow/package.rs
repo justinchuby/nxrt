@@ -789,6 +789,18 @@ impl ManagedWorkflow {
         Self::bind_packages(programs.into_iter().zip(entrypoints), source, options, None)
     }
 
+    pub(crate) fn bind_inspected_group(
+        inspected: nxrt_model_io::InspectedPackage,
+        entries: &[ManagedEntrypoint<'_>],
+        options: ManagedLoadOptions,
+    ) -> Result<Vec<Self>> {
+        let names = entries.iter().map(|e| e.name).collect::<Vec<_>>();
+        let (programs, source) = inspected
+            .select_group(&names)
+            .with_context(|| format!("prepare inspected programs {names:?}"))?;
+        Self::bind_packages(programs.into_iter().zip(entries), source, options, None)
+    }
+
     fn prepare_package(
         assets: &PipelineAssets,
         driver: Driver,

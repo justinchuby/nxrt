@@ -1,0 +1,44 @@
+#if targetEnvironment(simulator)
+import Foundation
+import NXRT
+import NXRTGenAI
+import Testing
+
+@Test(.enabled(if: ProcessInfo.processInfo.environment["NXRT_SPEECH_FIXTURES"] != nil))
+func speechWindows() async throws {
+  let path = try #require(ProcessInfo.processInfo.environment["NXRT_SPEECH_FIXTURES"])
+  let root = URL(fileURLWithPath: path)
+  let model = try await Model.inspect(root.appendingPathComponent("speech.nxrtpackage"))
+  let speech = try await model.prepareSpeech()
+  var options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: 560000)
+  options.origin = 12345
+  options.timing = true
+  options.queueItems = 1
+  let idle = AsyncStream<[Float]> { _ in }
+  try await speech.withCaptions(idle, options: options) { _ in }
+  for (locale, phrase, first) in [
+    ("en", "yellow lamps", UInt64(18585)), ("zh", "研究", 17465), ("ja", "看板", 41785)
+  ] {
+    let data = try Data(contentsOf: root.appendingPathComponent(locale + ".pcm"))
+    let pcm = data.withUnsafeBytes { Array($0.bindMemory(to: Float.self)) }
+    let source = AsyncStream<[Float]> { sink in
+      for i in stride(from: 0, to: pcm.count, by: 272) {
+        sink.yield(Array(pcm[i..<min(i + 272, pcm.count)]))
+      }
+      sink.finish()
+    }
+    let windows = try await speech.withCaptions(source, options: options) { captions in
+      var result = [CaptionWindow]()
+      for try await window in captions { result.append(window) }
+      return result
+    }
+    #expect(windows.count == 1)
+    let window = try #require(windows.first)
+    #expect(window.transcript.contains(phrase))
+    #expect(window.stop == .end)
+    #expect(window.coverage == options.origin..<(options.origin + UInt64(pcm.count)))
+    #expect(window.units?.first?.samples.lowerBound == first)
+  }
+  await model.close()
+}
+#endif

@@ -1,5 +1,7 @@
 //! Clip-conditioned speech inference. Audio snapshots can serve multiple
 //! independent prompts. A text cursor cannot swap its mask or acoustic memory.
+mod owner;
+pub use owner::{SpeechControl, SpeechOwner, SpeechRequest, SpeechRun};
 mod pump;
 mod timing;
 pub use pump::{PcmPacket, SpeechEndpoints, SpeechOutcome, SpeechStatus};
@@ -59,35 +61,23 @@ impl SpeechCursor<'_> {
         &self.tokens
     }
 }
-impl SpeechModel {
-    /// Open an extracted portable workflow directory. Load both entrypoints
-    /// together so their read-only acoustic slots share owner identities.
-    pub fn open(root: &Path, options: ManagedLoadOptions) -> Result<Self> {
-        let capacity = options.capacity.get();
-        let [encoder, decoder]: [_; 2] = ManagedWorkflow::open_package_group(
-            root,
-            &[
-                ManagedEntrypoint::new(None),
-                ManagedEntrypoint::new(Some("decode")),
-            ],
-            options,
-        )?
-        .try_into()
-        .ok()
-        .context("expected two speech workflows")?;
-        let assets = encoder.assets();
-        let metadata = assets
-            .directory
-            .metadata
-            .as_ref()
-            .context("missing speech metadata")?;
+pub(crate) struct SpeechContract {
+    pub(crate) profile: Profile,
+    classes: usize,
+    eos: u32,
+}
+
+impl SpeechContract {
+    pub(crate) fn read(metadata: &nxrt_metadata::InferenceMetadata) -> Result<Self> {
         let ext = metadata
             .extensions
             .get(paired::ID)
             .context("missing paired speech contract")?;
         ensure!(
             ext.version == paired::VERSION,
-            "unsupported speech contract version"
+            "unsupported paired speech version {:?}, select version {}",
+            ext.version,
+            paired::VERSION
         );
         let p: Profile = serde_json::from_value(serde_json::to_value(&ext.config)?)?;
         let facts = metadata
@@ -109,17 +99,51 @@ impl SpeechModel {
         };
         let eos = *eos;
         p.validate(classes, eos).map_err(anyhow::Error::msg)?;
-        p.validate_programs(
-            &assets.directory.spec.workflow,
-            &decoder.assets().directory.spec.workflow,
+        let pipeline = metadata
+            .pipeline
+            .as_ref()
+            .context("paired speech requires pipeline.workflow and a decoder program")?;
+        let decoder = pipeline
+            .selected_workflow(Some(&p.decode_program))
+            .map_err(anyhow::Error::msg)?
+            .resolved_program();
+        p.validate_programs(&pipeline.workflow, &decoder, classes)
+            .map_err(anyhow::Error::msg)?;
+        Ok(Self {
+            profile: p,
             classes,
-        )
-        .map_err(anyhow::Error::msg)?;
+            eos,
+        })
+    }
+
+    pub(crate) fn bind(
+        self,
+        source: nxrt_model_io::InspectedPackage,
+        options: ManagedLoadOptions,
+    ) -> Result<SpeechModel> {
+        let Self {
+            profile: p,
+            classes,
+            eos,
+        } = self;
+        let capacity = options.capacity.get();
         ensure!(
             capacity >= p.required_capacity(),
             "speech owner capacity must cover at least {} rows",
             p.required_capacity()
         );
+        let [encoder, decoder]: [_; 2] = ManagedWorkflow::bind_inspected_group(
+            source,
+            &[
+                ManagedEntrypoint::new(None),
+                ManagedEntrypoint::new(Some(&p.decode_program)),
+            ],
+            options,
+        )?
+        .try_into()
+        .ok()
+        .context("expected two speech workflows")?;
+        let assets = encoder.assets();
         let tokenizer = assets
             .shared_tokenizer
             .clone()
@@ -139,7 +163,7 @@ impl SpeechModel {
             alignment.token_id("▁") == Some(a.blank),
             "alignment blank does not match tokenizer"
         );
-        Ok(Self {
+        Ok(SpeechModel {
             encoder,
             decoder,
             frontend: nxrt_preprocess::audio::SpeechFrontend::new(&p.frontend)?,
@@ -150,6 +174,16 @@ impl SpeechModel {
             classes,
         })
     }
+}
+
+impl SpeechModel {
+    /// Validate both program contracts before admitting graph or tokenizer assets.
+    pub fn open(root: &Path, options: ManagedLoadOptions) -> Result<Self> {
+        let source = nxrt_model_io::InspectedPackage::open(root, &options.limits)
+            .with_context(|| format!("inspect speech package '{}'", root.display()))?;
+        SpeechContract::read(source.metadata())?.bind(source, options)
+    }
+
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
