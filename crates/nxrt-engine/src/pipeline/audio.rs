@@ -6,6 +6,9 @@ use nxrt_metadata::{
 
 use super::{PipelineOutputs, WorkflowRuntime};
 
+mod program;
+pub use program::ProgramAudio;
+
 const RESAMPLE_RADIUS: isize = 16;
 
 /// Whether a single workflow output declares a compatible buffered PCM16 WAV

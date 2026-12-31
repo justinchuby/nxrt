@@ -81,6 +81,33 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                         "traversal",
                     );
                 }
+                "29-ace-music-package.yaml" => {
+                    use nxrt_metadata::program::audio::Audio;
+                    let doc = checked.document();
+                    let mut bound = std::collections::BTreeSet::new();
+                    for (id, view) in &doc.interfaces {
+                        let audio = Audio::from_interface(view, &doc.programs).unwrap();
+                        let name = view.program.as_deref().unwrap();
+                        assert_eq!(id, &format!("listen_{name}"));
+                        assert!(bound.insert(name));
+                        assert_eq!(audio.channels.get(), 2);
+                        assert_eq!(audio.sample_rate_hz.get(), 48000);
+                        assert_eq!(audio.output, "audio");
+                    }
+                    assert_eq!(bound.len(), 4);
+                    rejects(
+                        &source.replacen("channels: 2", "channels: 1", 1),
+                        "parameters.channels",
+                    );
+                    rejects(
+                        &source.replacen("delivery: streaming", "delivery: buffered", 1),
+                        "parameters.delivery",
+                    );
+                    rejects(
+                        &source.replacen("sample_rate_hz: 48000", "sample_rate_hz: 0", 1),
+                        "parameters",
+                    );
+                }
                 "10-lora-adapter-selection.yaml" => {
                     assert_eq!(checked.assets().len(), 6);
                     assert!(

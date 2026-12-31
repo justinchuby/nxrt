@@ -8,6 +8,7 @@ pub type Names<T> = BTreeMap<String, T>;
 pub type Parameters = Names<serde_json::Value>;
 
 mod assets;
+pub mod audio;
 pub mod builder;
 mod check;
 mod endpoints;
