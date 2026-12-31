@@ -51,7 +51,8 @@ jobs:
           run_test_step "nxrt-ep-drift fusion" cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
           run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
           run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
-          run_test_step "nxrt-ep-cuda fusion" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay::
+          run_test_step "nxrt-ep-cuda fusion" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay:: normalization_cast_fold
+          run_test_step "CUDA source ablation matrix" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- --exact optimizer::tests::source_ablation::cuda_graph_passes_respect_policy_and_reload
           run_test_step "nxrt-ep-plugin fusion" cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
           run_test_step "nxrt-ep-amdgpu fusion" cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
           run_test_step "nxrt-ep-qnn fusion" cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib

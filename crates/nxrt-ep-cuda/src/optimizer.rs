@@ -1452,8 +1452,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 /// ## The rewrite
 ///
 /// For a matching norm this pass rewires each activation input to the narrow
-/// value feeding its `Cast`, retypes the consumed norm outputs to that same
-/// narrow dtype, and bypasses/deletes the surrounding `Cast` nodes. The CUDA
+/// value feeding its `Cast` and binds each consumed result to an existing
+/// narrow output before deleting its surrounding `Cast` nodes. The CUDA
 /// norm kernels already accept fp16/bf16 activations with fp32 accumulation (and
 /// either a narrow or fp32 `gamma`/`scale`), so the fp32 scale weight is left
 /// untouched — the arithmetic is the same fp32-accumulate / narrow-rounded
@@ -1471,7 +1471,8 @@ impl OptimizationPass for CudaLinearAttentionGatingFusion {
 ///   producer-less initializers or non-activation inputs, so they never match
 ///   and are left alone;
 /// * every consumed norm output feeds only `Cast(→ narrow)` nodes (matching the
-///   activation dtype) and is not a graph output;
+///   activation dtype). No FP32 result is public or captured and at most
+///   one narrowed result per slot is public or captured;
 /// * an optional norm bias is required absent (kept conservative).
 ///
 /// When any condition fails the norm is left exactly as exported. Input `Cast`
@@ -1483,19 +1484,12 @@ pub(crate) struct CudaDropNormalizationCasts;
 /// A planned rewrite of one cast-wrapped normalization node.
 struct NormCastFoldPlan {
     node_id: NodeId,
-    /// The narrow activation storage dtype (fp16 or bf16) the norm is rewired to
-    /// run on directly. Every un-cast activation input and every retyped output
-    /// share this dtype.
-    narrow_dtype: DataType,
-    /// Full input vector with each cast activation input rewired to the pre-cast
-    /// narrow (fp16/bf16) source value.
     new_inputs: Vec<Option<ValueId>>,
-    /// Norm outputs to retype from fp32 to the narrow activation dtype (the
-    /// consumed float results).
-    retyped_outputs: Vec<ValueId>,
-    /// `(cast_output, norm_output, cast_node)` triples: downstream uses of
-    /// `cast_output` are moved onto `norm_output` and the `Cast` is deleted.
-    output_cast_bypass: Vec<(ValueId, ValueId, NodeId)>,
+    /// Keep the actual narrow SSA ports, including externally named results.
+    new_outputs: Vec<Option<ValueId>>,
+    output_casts: Vec<NodeId>,
+    /// Only unobservable duplicates may be redirected to a retained port.
+    aliases: Vec<(ValueId, ValueId)>,
     /// Input `Cast` nodes to delete once they are left with no consumers.
     dead_input_casts: Vec<NodeId>,
 }
@@ -1511,6 +1505,8 @@ impl OptimizationPass for CudaDropNormalizationCasts {
         // its neighbour's plan referenced; re-planning after every rewrite keeps
         // every source value current. Each fold deletes at least one `Cast`, so
         // the loop strictly shrinks the graph and always terminates.
+        // Neither public ports nor captured value IDs change during a fold.
+        let exposed = nxrt_optimizer::selection::exposed_values(graph);
         let mut changed = false;
         loop {
             let session = MatchSession::new(graph)?;
@@ -1522,7 +1518,7 @@ impl OptimizationPass for CudaDropNormalizationCasts {
                 .collect();
             let Some(plan) = candidates
                 .into_iter()
-                .find_map(|id| self.plan_fold(graph, id, &casts))
+                .find_map(|id| self.plan_fold(graph, id, &casts, &exposed))
             else {
                 break;
             };
@@ -1539,15 +1535,15 @@ impl OptimizationPass for CudaDropNormalizationCasts {
 
 impl CudaDropNormalizationCasts {
     fn apply_fold(&self, graph: &mut Graph, plan: NormCastFoldPlan) {
-        // 1. Rewire the norm onto its pre-cast fp16 activation inputs.
+        // Rewire the norm onto its pre-cast FP16 or BF16 activation inputs.
         let mut node = graph.node(plan.node_id).clone();
         node.set_inputs(plan.new_inputs);
         // `RMSNormalization` (ai.onnx opset 23) is the one supported norm whose
-        // output element type follows the *scale* (`V`), not the activation `X`
+        // output element type follows the *scale* (`V`) independently of activation `X`
         // (`T`) — see the ONNX schema and `rms_norm` in the shape-inference
         // crate. Muse-Glimmer keeps an f32 scale (`Add(Cast(weight_bf16→f32), 1)`)
         // even for its bf16 activations, so re-running shape inference after this
-        // pass would clobber the narrow output we just retyped back to f32 (the
+        // pass would widen the retained narrow output back to f32 (the
         // scale dtype), leaving a bf16-in / f32-out norm the kernel rejects.
         // `SimplifiedLayerNormalization` is the identical operation (RMS scaling,
         // no mean subtraction) whose output follows `X`; both ops map to the same
@@ -1559,21 +1555,17 @@ impl CudaDropNormalizationCasts {
         if node.op_type == "RMSNormalization" && matches!(node.domain(), "" | "ai.onnx") {
             node.op_type = "SimplifiedLayerNormalization".into();
         }
-        graph.replace_node(plan.node_id, node);
-
-        // 2. Retype the consumed float outputs to the narrow activation dtype to
-        //    match the inputs.
-        for output in plan.retyped_outputs {
-            graph.value_mut(output).set_dtype(plan.narrow_dtype);
+        // A graph output or captured branch input cannot be renamed to the
+        // former FP32 result. Transfer its producer in one group replacement.
+        node.set_outputs(plan.new_outputs);
+        for (old, retained) in plan.aliases {
+            graph.replace_all_uses(old, retained);
         }
+        let mut removed = plan.output_casts;
+        removed.push(plan.node_id);
+        let outputs = graph.outputs().iter().copied().collect();
+        graph.replace_node_groups(vec![(removed, node)], &outputs);
 
-        // 3. Bypass and delete the output `Cast` nodes.
-        for (cast_output, norm_output, cast_id) in plan.output_cast_bypass {
-            graph.replace_all_uses(cast_output, norm_output);
-            graph.remove_node(cast_id);
-        }
-
-        // 4. Delete the input `Cast` nodes that are now orphaned.
         for cast_id in plan.dead_input_casts {
             if let Some(cast) = graph.try_node(cast_id) {
                 let cast_output = cast
@@ -1644,6 +1636,7 @@ impl CudaDropNormalizationCasts {
         graph: &Graph,
         node_id: NodeId,
         casts: &CastIndex,
+        exposed: &std::collections::HashSet<ValueId>,
     ) -> Option<NormCastFoldPlan> {
         let node = graph.try_node(node_id)?;
         let activation_indices = Self::activation_input_indices(node)?;
@@ -1679,49 +1672,60 @@ impl CudaDropNormalizationCasts {
                 return None;
             }
             new_inputs[index] = Some(source);
-            dead_input_casts.push(cast_id);
+            if !exposed.contains(&value) {
+                dead_input_casts.push(cast_id);
+            }
         }
         let narrow_dtype = narrow_dtype?;
 
         // Every consumed float output must feed only `Cast(→ narrow)` nodes,
         // where `narrow` matches the activation dtype.
-        let mut retyped_outputs = Vec::new();
-        let mut output_cast_bypass = Vec::new();
-        for output in node.output_values() {
-            if graph.value(output).is_graph_output() {
+        let mut new_outputs = node.outputs().to_vec();
+        let mut output_casts = Vec::new();
+        let mut aliases = Vec::new();
+        for port in &mut new_outputs {
+            let Some(output) = *port else { continue };
+            if exposed.contains(&output) {
                 return None;
             }
-            let consumers = graph.consumers(output);
-            if consumers.is_empty() {
-                continue;
-            }
-            for consumer in &consumers {
-                let cast = graph.try_node(*consumer)?;
-                let &(source, cast_output) = casts.get(consumer)?;
+            let mut narrow = Vec::new();
+            let mut public = None;
+            for consumer in graph.consumers(output) {
+                let cast = graph.try_node(consumer)?;
+                let &(source, result) = casts.get(&consumer)?;
                 debug_assert_eq!(source, output);
                 if cast_target(cast)? != narrow_dtype
-                    || StandaloneCudaRewrite::protects_uses_of(graph, cast_output)
+                    || graph.value(result).dtype() != narrow_dtype
+                    || StandaloneCudaRewrite::protects_uses_of(graph, result)
                 {
                     return None;
                 }
-                output_cast_bypass.push((cast_output, output, *consumer));
+                // One norm slot cannot define two different externally visible names.
+                if exposed.contains(&result) && public.replace(result).is_some() {
+                    return None;
+                }
+                narrow.push(result);
+                output_casts.push(consumer);
             }
-            retyped_outputs.push(output);
+            if let Some(retained) = public.or_else(|| narrow.first().copied()) {
+                *port = Some(retained);
+                aliases.extend(
+                    narrow
+                        .into_iter()
+                        .filter(|&v| v != retained)
+                        .map(|v| (v, retained)),
+                );
+            }
         }
-
-        // The primary (normalized) output must actually be one we retyped; the
-        // kernel requires the output dtype to match the narrow input dtype.
-        let primary = node.outputs().first().copied().flatten()?;
-        if !retyped_outputs.contains(&primary) {
+        if new_outputs.first()?.is_none() || new_outputs[0] == node.outputs()[0] {
             return None;
         }
-
         Some(NormCastFoldPlan {
             node_id,
-            narrow_dtype,
             new_inputs,
-            retyped_outputs,
-            output_cast_bypass,
+            new_outputs,
+            output_casts,
+            aliases,
             dead_input_casts,
         })
     }
@@ -7260,58 +7264,7 @@ mod tests {
     }
 
     #[cfg(feature = "fusion-ablation")]
-    #[test]
-    fn native_swiglu_and_rounding_chains_report_only_committed_rewrites() {
-        use nxrt_optimizer::ablation::Ablation;
-        for (name, rule) in [
-            ("CudaRsqrtFusion", crate::fusion::Rules::CudaRsqrtFusion),
-            (
-                "CudaL2NormalizeFusion",
-                crate::fusion::Rules::CudaL2NormalizeFusion,
-            ),
-            ("CudaSwiGluFusion", crate::fusion::Rules::CudaSwiGluFusion),
-            (
-                "CudaGateUpSwiGluFusion",
-                crate::fusion::Rules::CudaGateUpSwiGluFusion,
-            ),
-        ] {
-            for enabled in [true, false] {
-                let mut graph = if name == "CudaRsqrtFusion" {
-                    rsqrt_glue_graph(DataType::Float16).0
-                } else if name == "CudaL2NormalizeFusion" {
-                    l2_square_glue_graph(128, None).0
-                } else if name == "CudaSwiGluFusion" {
-                    swish_swiglu_graph(None)
-                } else {
-                    standard_gate_up(64, 16, DataType::Float16)
-                };
-                let mut policy = Ablation::default()
-                    .observed()
-                    .with_registry(crate::fusion::Rules::RULES);
-                if !enabled {
-                    policy = policy.without_exact([rule.clone()]);
-                }
-                let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
-                policy.register(&mut passes);
-                for pass in passes.into_iter().filter(|p| p.name() == name) {
-                    pass.run(&mut graph, &PassContext::new()).unwrap();
-                }
-                let counts = &policy.snapshot()[&rule];
-                assert_eq!(
-                    (counts.changed, counts.skipped),
-                    (usize::from(enabled), usize::from(!enabled))
-                );
-                let graph = reload(graph);
-                assert_eq!(
-                    graph
-                        .nodes()
-                        .values()
-                        .any(|n| StandaloneCudaRewrite::selected(&graph, n)),
-                    enabled
-                );
-            }
-        }
-    }
+    mod source_ablation;
 
     #[test]
     fn gate_up_pass_chains_after_swiglu_fusion() {
@@ -8266,6 +8219,90 @@ mod tests {
     }
 
     #[test]
+    fn normalization_cast_fold_preserves_visible_ports_and_captures() {
+        for (name, dtype, remaining) in [
+            ("in0", DataType::Float32, 1),
+            ("norm_out", DataType::Float32, 4),
+            ("normalized", DataType::Float16, 0),
+        ] {
+            let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
+            let captured = value_id_by_name(&graph, name);
+            let cond = graph.create_named_value("cond", DataType::Bool, vec![]);
+            graph.add_input(cond);
+            let mut branch = Graph::new();
+            branch.set_opset_import("", 17);
+            let cap = value(&mut branch, name, dtype, 128);
+            let result = value(&mut branch, "result", dtype, 128);
+            branch.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(cap)],
+                vec![result],
+            ));
+            branch.add_output(result);
+            let out = value(&mut graph, "branch", dtype, 128);
+            let id = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(cond)], vec![out]));
+            graph.set_subgraph(id, "then_branch", branch.clone());
+            graph.set_subgraph(id, "else_branch", branch);
+            graph.add_output(out);
+            let outputs = graph.outputs().to_vec();
+            CudaDropNormalizationCasts
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.outputs(), outputs);
+            assert_eq!(
+                graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "Cast")
+                    .count(),
+                remaining,
+                "{name}"
+            );
+            assert!(graph.captured_inputs_by_node()[&id].contains(&captured));
+            assert!(graph.value(captured).producer().is_some());
+            let fresh = reload(graph);
+            for (port, expected) in
+                fresh
+                    .outputs()
+                    .iter()
+                    .zip(["normalized", "residual_out", "branch"])
+            {
+                assert_eq!(fresh.value(*port).name.as_deref(), Some(expected));
+            }
+            assert_eq!(fresh.value(value_id_by_name(&fresh, name)).dtype(), dtype);
+        }
+    }
+
+    #[test]
+    fn normalization_cast_fold_coalesces_only_unexposed_duplicate_casts() {
+        for visible in [false, true] {
+            let (mut graph, ..) = cast_wrapped_skip_norm_graph(128);
+            let norm = value_id_by_name(&graph, "norm_out");
+            let extra = cast_node(&mut graph, "extra", norm, DataType::Float16, 128);
+            let last = if visible {
+                extra
+            } else {
+                let out = value(&mut graph, "last", DataType::Float16, 128);
+                graph.insert_node(Node::new(NodeId(0), "Relu", vec![Some(extra)], vec![out]));
+                out
+            };
+            graph.add_output(last);
+            let outputs = graph.outputs().to_vec();
+            CudaDropNormalizationCasts
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.outputs(), outputs);
+            if visible {
+                assert_eq!(node_producing(&graph, extra).op_type, "Cast");
+            } else {
+                assert_eq!(node_producing(&graph, last).inputs(), [Some(outputs[0])]);
+            }
+            graph.validate().unwrap();
+        }
+    }
+
+    #[test]
     fn drops_casts_around_fp32_wrapped_skip_norm() {
         let hidden = 128;
         let (mut graph, residual, mm, gamma) = cast_wrapped_skip_norm_graph(hidden);
@@ -8548,8 +8585,14 @@ mod tests {
                 "both norms read the shared pre-cast fp16 source"
             );
         }
-        assert_eq!(graph.value(norm_a).dtype(), DataType::Float16);
-        assert_eq!(graph.value(norm_b).dtype(), DataType::Float16);
+        assert_eq!(graph.outputs(), [out_a, out_b]);
+        for id in [out_a, out_b] {
+            assert_eq!(graph.value(id).dtype(), DataType::Float16);
+            assert_eq!(
+                node_producing(&graph, id).op_type,
+                "SkipSimplifiedLayerNormalization"
+            );
+        }
         assert!(graph.validate().is_ok());
     }
 
@@ -9389,13 +9432,7 @@ mod tests {
         assert_eq!(fused, 1, "opt-in flag enables the fusion");
     }
 
-    /// `x -> Cast(f32->f32) -> y -> Relu -> out`: the identity cast is removed
-    /// and `Relu` is rewired directly onto `x`, leaving a byte-identical graph.
-    #[test]
-    fn drops_identity_cast_and_rewires_consumer() {
-        // Default-reader of the identity-cast disable flag; serialise against the
-        // opt-out test that sets it.
-        let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
+    fn identity_cast_graph() -> Graph {
         let mut g = Graph::new();
         g.set_opset_import(String::new(), 17);
         let x = value(&mut g, "x", DataType::Float32, 4);
@@ -9405,6 +9442,18 @@ mod tests {
         g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(y)], vec![out]));
         g.add_output(out);
 
+        g
+    }
+
+    /// `x -> Cast(f32->f32) -> y -> Relu -> out`: the identity cast is removed
+    /// and `Relu` is rewired directly onto `x`, leaving a byte-identical graph.
+    #[test]
+    fn drops_identity_cast_and_rewires_consumer() {
+        // Default-reader of the identity-cast disable flag; serialise against the
+        // opt-out test that sets it.
+        let _env = EnvVarGuard::without_var(IDENTITY_CAST_FOLD_DISABLE_ENV);
+        let mut g = identity_cast_graph();
+        let x = g.inputs()[0];
         assert_eq!(
             g.nodes().values().filter(|n| n.op_type == "Cast").count(),
             1
@@ -10115,8 +10164,7 @@ mod tests {
         );
     }
 
-    #[test]
-    fn cuda_epilogues_recover_standard_subgraphs_in_both_execution_surfaces() {
+    fn epilogue_graph() -> Graph {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 20);
         let a = graph.create_named_value("a", DataType::Float32, static_shape([2, 3]));
@@ -10132,7 +10180,7 @@ mod tests {
         // MatMul + Add + Relu -> FusedGemm
         let mm1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
         let s1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
-        let r1 = graph.create_value(DataType::Float32, static_shape([2, 4]));
+        let r1 = graph.create_named_value("r1", DataType::Float32, static_shape([2, 4]));
         graph.insert_node(Node::new(
             NodeId(0),
             "MatMul",
@@ -10149,7 +10197,7 @@ mod tests {
 
         // MatMul + Add -> FusedMatMulBias
         let mm2 = graph.create_value(DataType::Float32, static_shape([2, 4]));
-        let s2 = graph.create_value(DataType::Float32, static_shape([2, 4]));
+        let s2 = graph.create_named_value("s2", DataType::Float32, static_shape([2, 4]));
         graph.insert_node(Node::new(
             NodeId(0),
             "MatMul",
@@ -10163,7 +10211,6 @@ mod tests {
             vec![s2],
         ));
 
-        let mut gelu_outputs = Vec::new();
         for approximation in ["none", "tanh"] {
             let sum = graph.create_value(DataType::Float32, static_shape([2, 4]));
             let y = graph.create_value(DataType::Float32, static_shape([2, 4]));
@@ -10180,9 +10227,18 @@ mod tests {
             );
             graph.insert_node(gelu);
             graph.add_output(y);
-            gelu_outputs.push(y);
         }
 
+        graph
+    }
+
+    #[test]
+    fn cuda_epilogues_recover_standard_subgraphs_in_both_execution_surfaces() {
+        let mut graph = epilogue_graph();
+        let [a, b1, bias1, b2, bias2, bias3, r1, s2] =
+            ["a", "b1", "bias1", "b2", "bias2", "bias3", "r1", "s2"]
+                .map(|name| value_id_by_name(&graph, name));
+        let gelu_outputs = graph.outputs().to_vec();
         // Off by default so capturable 2-D MatMul chains keep CUDA graph capture.
         // Hold the process-global env lock while checking the default-off path so
         // concurrent tests enabling `FUSED_GEMM_FUSION_ENABLE_ENV` cannot race.
@@ -10538,7 +10594,7 @@ mod gguf_packed_arithmetic_tests {
     use nxrt_ir::packed_arithmetic::{ActivationArithmetic, ArithmeticPreference};
 
     /// `x[1, 256]` times a verified packed `pkg.gguf::MulMat` over `format`.
-    fn packed_mul_mat(format: Format) -> (Graph, NodeId) {
+    pub(super) fn packed_mul_mat(format: Format) -> (Graph, NodeId) {
         let (width, bytes) = format.block();
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 29);
@@ -10681,7 +10737,7 @@ mod half_weight_matmul_tests {
     use crate::kernels::half_weight_matmul::OP;
 
     /// `x[2, 4] (f32)` times a `[3, 4]` weight initializer of `dtype`.
-    fn graph_with(
+    pub(super) fn graph_with(
         dtype: DataType,
         build: impl FnOnce(&mut Graph, ValueId, ValueId, ValueId),
     ) -> Graph {
@@ -10712,7 +10768,7 @@ mod half_weight_matmul_tests {
         wide
     }
 
-    fn matmul_of_transposed_cast(
+    pub(super) fn matmul_of_transposed_cast(
         perm: Option<Vec<i64>>,
     ) -> impl FnOnce(&mut Graph, ValueId, ValueId, ValueId) {
         move |graph, x, weight, y| {

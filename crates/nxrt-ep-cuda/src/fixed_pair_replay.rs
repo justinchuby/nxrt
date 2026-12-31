@@ -1279,7 +1279,28 @@ fn fixed_route_from_compiled(
 #[cfg(test)]
 fn reload(mut graph: Graph, profile: Profile) -> Graph {
     let bytes = {
+        #[cfg(not(feature = "fusion-ablation"))]
         let mut proposals = Fuse(profile).closed_replacements(&graph).unwrap();
+        #[cfg(feature = "fusion-ablation")]
+        let mut proposals = {
+            use crate::fusion::Rules;
+            let rule = Rules::CudaFixedPairRecordedAttention;
+            let policy = nxrt_optimizer::ablation::Ablation::default()
+                .observed()
+                .with_registry(Rules::RULES)
+                .without_exact([rule.clone()]);
+            let mut passes: Vec<Box<dyn OptimizationPass>> = vec![Box::new(Fuse(profile))];
+            policy.register(&mut passes);
+            assert_eq!(passes.len(), 1);
+            let candidates = passes[0].closed_replacements(&graph).unwrap();
+            let counts = &policy.snapshot()[&rule];
+            // A closed proposal is not evidence of a committed device launch.
+            assert_eq!(
+                (counts.proposals, counts.changed, counts.skipped),
+                (1, 0, 0)
+            );
+            candidates
+        };
         assert_eq!(proposals.len(), 1);
         let proposal = proposals.pop().unwrap();
         let node = proposal.replacement;

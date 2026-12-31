@@ -32,6 +32,11 @@ Use optimizer selection's visibility snapshot when rewriting only ordinary
 edges. Recheck live uses before pruning producers. Rebuild the snapshot if
 a pass changes graph outputs or nested captures.
 
+Extend the source ablation matrix for every new graph pass. Assert that
+exact disable changes only the requested optional registration. Required
+and cleanup passes stay present. Check original boundary names and slots
+after reload. Preserve lexical captures when transferring output producers.
+
 ## Typed lowering
 
 Use optimizer selection for private intermediates. Keep revision lookup
