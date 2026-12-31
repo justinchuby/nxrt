@@ -1,12 +1,9 @@
 //! One-shot, synchronous delivery for language bindings with an owner thread.
 use super::{OgeEngine, build_request, clear_last_error, guard, set_last_error};
-use nxrt_engine::pipeline::StreamingGenerationControl;
 use nxrt_engine::{
-    FinishReason, GenerateToken, GenerationCancelled, GenerationControl, ToolCallPolicy,
+    FinishReason, GenerateToken, GenerationControl, application::decoder::DecoderControl,
 };
-use std::ffi::c_void;
-use std::ptr;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::{ffi::c_void, ops::ControlFlow, ptr};
 
 /// The sole terminal outcome. Error details are available via oge_last_error.
 #[repr(C)]
@@ -52,30 +49,7 @@ pub type OgeTokenFn = Option<
 >;
 
 /// A single-use cancellation handle independent of engine lifetime.
-pub struct OgeGeneration {
-    used: AtomicBool,
-    stopped: AtomicBool,
-    control: Control,
-}
-
-enum Control {
-    Native(StreamingGenerationControl),
-    Workflow(GenerationControl),
-}
-
-impl OgeGeneration {
-    fn stop(&self) {
-        self.stopped.store(true, Ordering::Release);
-        match &self.control {
-            Control::Native(control) => {
-                control.cancel();
-            }
-            Control::Workflow(control) => {
-                control.cancel();
-            }
-        }
-    }
-}
+pub struct OgeGeneration(DecoderControl);
 
 /// Allocate a fresh request for oge_engine_stream. Free with oge_generation_free.
 /// # Safety
@@ -88,16 +62,13 @@ pub unsafe extern "C" fn oge_generation_new(engine: *const OgeEngine) -> *mut Og
             set_last_error("oge_generation_new: supply a loaded engine");
             return ptr::null_mut();
         };
-        let control = if engine.0.has_native_decode_session() {
-            Control::Native(StreamingGenerationControl::new())
-        } else {
-            Control::Workflow(GenerationControl::new())
-        };
-        Box::into_raw(Box::new(OgeGeneration {
-            used: AtomicBool::new(false),
-            stopped: AtomicBool::new(false),
-            control,
-        }))
+        match DecoderControl::new(&engine.0, GenerationControl::new()) {
+            Ok(control) => Box::into_raw(Box::new(OgeGeneration(control))),
+            Err(error) => {
+                set_last_error(format!("oge_generation_new: {error:#}"));
+                ptr::null_mut()
+            }
+        }
     })
 }
 
@@ -109,7 +80,7 @@ pub unsafe extern "C" fn oge_generation_new(engine: *const OgeEngine) -> *mut Og
 pub unsafe extern "C" fn oge_generation_cancel(request: *const OgeGeneration) {
     guard("oge_generation_cancel", (), || {
         if let Some(request) = unsafe { request.as_ref() } {
-            request.stop();
+            request.0.cancel();
         }
     });
 }
@@ -124,23 +95,6 @@ pub unsafe extern "C" fn oge_generation_free(request: *mut OgeGeneration) {
             drop(unsafe { Box::from_raw(request) });
         }
     });
-}
-
-// A workflow can wrap a callback failure after the turn has committed.
-// Mark just this transport signal. A concurrent model failure stays an error.
-#[derive(Debug)]
-struct StopDelivery;
-
-impl std::fmt::Display for StopDelivery {
-    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("consumer stopped token delivery")
-    }
-}
-
-impl std::error::Error for StopDelivery {}
-
-fn cancelled(error: &anyhow::Error) -> bool {
-    error.is::<GenerationCancelled>() || error.chain().any(|cause| cause.is::<StopDelivery>())
 }
 
 struct Sink {
@@ -262,62 +216,34 @@ unsafe fn stream(
                     return OgeFinish::Error;
                 }
             };
-        if matches!(request.control, Control::Native(_)) != engine.0.has_native_decode_session()
-            || request.used.swap(true, Ordering::AcqRel)
-        {
-            set_last_error(
-                "oge_engine_stream: create a fresh request for this engine with oge_generation_new",
-            );
-            return OgeFinish::Error;
-        }
-        if request.stopped.load(Ordering::Acquire) {
-            return OgeFinish::Cancelled;
-        }
         let mut sink = Sink {
             data: user_data,
             callback,
         };
-        let mut deliver = |token| {
-            if request.stopped.load(Ordering::Acquire) || !sink.deliver(token) {
-                request.stop();
-                return Err(StopDelivery.into());
-            }
-            Ok(())
-        };
-        let input = if chat {
-            match engine.0.text_chat_prompt(prompt) {
-                Ok(ids) => build_request(ids, max_new_tokens),
-                Err(error) => {
-                    set_last_error(format!("oge_engine_stream_chat: {error:#}"));
-                    return OgeFinish::Error;
+        let result = request.0.deliver(
+            &mut engine.0,
+            |model| {
+                if chat {
+                    Ok(build_request(
+                        model.text_chat_prompt(prompt)?,
+                        max_new_tokens,
+                    ))
+                } else {
+                    Ok(build_request(prompt, max_new_tokens))
                 }
-            }
-        } else {
-            build_request(prompt, max_new_tokens)
-        };
-        let result = match &request.control {
-            Control::Native(control) => engine
-                .0
-                .generate_committed_stream_with_tool_policy_callbacks(
-                    None,
-                    input,
-                    ToolCallPolicy::Disabled,
-                    control.clone(),
-                    None,
-                    Some(&mut deliver),
-                ),
-            Control::Workflow(control) => engine.0.generate_with_control_callbacks(
-                input,
-                control.clone(),
-                None,
-                Some(&mut deliver),
-            ),
-        };
+            },
+            |token| {
+                Ok(if sink.deliver(token) {
+                    ControlFlow::Continue(())
+                } else {
+                    ControlFlow::Break(())
+                })
+            },
+        );
         clear_last_error();
         match result {
-            Ok(_) if request.stopped.load(Ordering::Acquire) => OgeFinish::Cancelled,
-            Ok(output) => output.finish_reason.into(),
-            Err(error) if cancelled(&error) => OgeFinish::Cancelled,
+            Ok(ControlFlow::Continue(reason)) => reason.into(),
+            Ok(ControlFlow::Break(())) => OgeFinish::Cancelled,
             Err(error) => {
                 set_last_error(format!("oge_engine_stream: {error:#}"));
                 OgeFinish::Error
@@ -335,7 +261,11 @@ mod tests {
         use crate::{oge_engine_free, oge_engine_load};
         use nxrt_engine::GenerationBoundary;
         use std::ffi::CString;
-        use std::sync::{Arc, Mutex, atomic::AtomicUsize, mpsc};
+        use std::sync::{
+            Arc, Mutex,
+            atomic::{AtomicUsize, Ordering},
+            mpsc,
+        };
         use std::time::Duration;
 
         unsafe extern "C" fn receive(data: *mut c_void, id: u32, _: *const u8, _: usize) -> u8 {
@@ -396,8 +326,8 @@ mod tests {
                 });
                 let request = oge_generation_new(engine);
                 assert!(!request.is_null());
-                assert!(matches!((*request).control, Control::Native(_)));
-                (*request).control = Control::Native(control.into_streaming().unwrap());
+                assert!((*engine).0.has_native_decode_session());
+                (*request).0 = DecoderControl::new(&(*engine).0, control).unwrap();
                 let shared = &*request;
                 let (finish, ids) = std::thread::scope(|scope| {
                     scope.spawn(move || {
@@ -480,27 +410,5 @@ mod tests {
                 oge_engine_free(engine);
             }
         }
-    }
-
-    #[test]
-    fn delivery_stop_survives_a_workflow_error_boundary() {
-        #[derive(Debug)]
-        struct DeliveryError(anyhow::Error);
-        impl std::fmt::Display for DeliveryError {
-            fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-                f.write_str("delivery failed after commit")
-            }
-        }
-        impl std::error::Error for DeliveryError {
-            fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
-                Some(self.0.as_ref())
-            }
-        }
-        let wrap =
-            |cause: anyhow::Error| anyhow::Error::new(DeliveryError(cause.context("token 0")));
-        assert!(cancelled(&wrap(StopDelivery.into())));
-        assert!(!cancelled(&wrap(anyhow::anyhow!(
-            "consumer stopped token delivery"
-        ))));
     }
 }
