@@ -113,8 +113,25 @@ pub(super) struct RegionNode {
     geometry: [i32; 8],
 }
 
-pub(super) fn is_region(node: &Node) -> bool {
-    node.domain() == DOMAIN && node.op_type == OP && node.version == Some(1)
+// ONNX carries the revision on the domain import after serialization.
+pub(super) fn is_region(node: &Node, opset: u64) -> bool {
+    node.domain() == DOMAIN
+        && node.op_type == OP
+        && opset == 1
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && node.attributes.keys().all(|key| {
+            matches!(
+                key.as_str(),
+                "instructions" | "output_slots" | "cast_imports"
+            )
+        })
+        && ["instructions", "output_slots"]
+            .iter()
+            .all(|key| node.attr(key).and_then(Attribute::as_ints).is_some())
+        && node
+            .attr("cast_imports")
+            .is_none_or(|a| a.as_ints().is_some())
 }
 
 struct Instruction {
@@ -4613,6 +4630,28 @@ impl Deconvolution {
 mod reduction_tests {
     use super::*;
     use nxrt_ir::{TensorData, WeightRef, static_shape};
+
+    #[test]
+    fn region_header_uses_imported_revision_and_closed_attribute_set() {
+        let mut n = Node::new(NodeId(0), OP, vec![], vec![]);
+        n.set_domain(DOMAIN);
+        for key in ["instructions", "output_slots"] {
+            assert!(!is_region(&n, 1));
+            n.attributes.insert(key.into(), Attribute::Ints(vec![0]));
+        }
+        assert!(is_region(&n, 1));
+        assert!(!is_region(&n, 2));
+        n.overload = "other".into();
+        assert!(!is_region(&n, 1));
+        n.overload = "".into();
+        n.attributes
+            .insert("cast_imports".into(), Attribute::Int(1));
+        assert!(!is_region(&n, 1));
+        n.attributes.remove("cast_imports");
+        n.attributes
+            .insert("unknown".into(), Attribute::Ints(vec![1]));
+        assert!(!is_region(&n, 1));
+    }
 
     #[test]
     fn channel_mean_consumes_only_proven_constant_axes() {

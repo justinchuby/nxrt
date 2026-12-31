@@ -10,7 +10,9 @@ fn math_node(n: &Node) -> bool {
         && (n.op_type.starts_with("Reduce")
             || matches!(
                 n.op_type.as_str(),
-                "GlobalAveragePool"
+                "MatMul"
+                    | "Gemm"
+                    | "GlobalAveragePool"
                     | "CumSum"
                     | "CumProd"
                     | "Softmax"
@@ -44,6 +46,9 @@ pub(super) fn accepts(g: &Graph, n: &Node, version: u64, out: ValueId) -> bool {
     let dtype = g.value(*data).dtype();
     if g.value(out).dtype() != dtype {
         return false;
+    }
+    if matches!(n.op_type.as_str(), "MatMul" | "Gemm") {
+        return product(g, n, version, out).is_some();
     }
     if let Some(spec) = graph_reduction(g, n) {
         return reduction(g, n, *data, out, &spec).is_some();
@@ -138,4 +143,36 @@ fn reduction(
     let (_, expected, collapsed) = spec.graph_axes_collapsed(&shape, axes.as_deref()).ok()?;
     crate::bhwc(&collapsed)?;
     (expected == logical_shape(g, out).ok()?).then_some(())
+}
+
+// A computed bank may be a transpose, packed reader or paired projection.
+// Leave those edges and projection normalization to source planning. For a
+// ready bank, use the same concrete geometry as the executable primitive.
+fn product(g: &Graph, n: &Node, version: u64, out: ValueId) -> Option<()> {
+    if n.input_values()
+        .skip(1)
+        .any(|id| g.value(id).producer().is_some())
+    {
+        return None;
+    }
+    let dims = |id| {
+        if g.try_value(id)?.tensor_dtype()? != DataType::Float32 {
+            return None;
+        }
+        let shape = logical_shape(g, id).ok()?;
+        crate::checked_dims(&shape)?;
+        tensor(g, id).ok()?;
+        Some(shape)
+    };
+    let inputs = n.input_values().map(dims).collect::<Option<Vec<_>>>()?;
+    let expected = match n.op_type.as_str() {
+        "MatMul" if version >= 1 && graph_float_matmul_fits_primitive(g, n) => {
+            crate::matmul_shape(&inputs)?.output
+        }
+        "Gemm" if !direct_gemm(g, n) && !nxrt_ir::packed_matmul::is_transposed_gemm(g, n) => {
+            crate::region::Gemm::new(n, version, &inputs)?.output
+        }
+        _ => return None,
+    };
+    (expected == dims(out)?).then_some(())
 }

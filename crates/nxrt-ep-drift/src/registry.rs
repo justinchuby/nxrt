@@ -95,7 +95,7 @@ impl<'a> GraphOp<'a> {
         if let Some(plan) = multi_head_attention::MultiHeadAttention::scores(graph, node, opset) {
             return Some(Self::VisibleScores(Box::new(plan)));
         }
-        if region::is_region(node) {
+        if region::is_region(node, opset) {
             return Some(Self::Region);
         }
         if region::is_cast_view(node) {

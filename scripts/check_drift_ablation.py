@@ -56,6 +56,7 @@ class Case:
         self.rng = random.Random(6859)
         self.source, self.physical = RULES[op]
         self.tail = []
+        self.wire_ops = {}
 
     def feed(self, name, shape, dtype, values=None):
         self.inputs.append(h.make_tensor_value_info(name, dtype, shape))
@@ -204,6 +205,15 @@ def terminal_math(chained=False):
         elif op.endswith("Normalization"):
             inputs = [y, scale, bias] if op == "LayerNormalization" else [y, scale]
         c.emit(op, inputs, "out_" + op, dims, T.FLOAT, result=True)
+    # Native wraps this singleton product in a serialized region before partitioning.
+    c.wire_ops["::MatMul"] = "pkg.nxrt._private.drift::Region"
+    weight = np.stack((np.arange(5), np.ones(5)), axis=1)
+    c.emit("MatMul", [y, c.feed("w", [5, 2], T.FLOAT, weight)],
+           "product", [1, 2, 3, 2], T.FLOAT, result=True)
+    bank = c.feed("bank", [2, 5], T.FLOAT, weight.T)
+    offset = c.feed("offset", [2], T.FLOAT, [0.25, -0.5])
+    c.emit("Gemm", [y, bank, offset], "affine", [1, 2, 3, 2], T.FLOAT,
+           transB=1, alpha=0.5, beta=2., result=True)
     return c
 
 
@@ -638,6 +648,7 @@ def measure(args, case, path, route):
         # No source rewrite is possible. Every independently authored call
         # must survive along with all public results in both physical plans.
         expected = [f"{n.domain}::{n.op_type}" for n in case.nodes]
+        expected = [case.wire_ops.get(op, op) for op in expected]
         valid = valid and sorted(graphs[0]) == sorted(expected) and control["max_abs"] == 0
     if not valid:
         raise RuntimeError(f"unexpected plan: {run.stdout}")
@@ -764,7 +775,7 @@ if __name__ == "__main__":
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")
     family.add_argument("--terminal-math", action="store_true",
-                        help="check a pre-lowered Snake and 13 terminal math results")
+                        help="check a pre-lowered Snake and 15 terminal math results")
     parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")
     parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")
     parser.add_argument("--library", help="Drift plugin built with fusion-ablation")
