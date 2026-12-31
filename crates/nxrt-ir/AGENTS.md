@@ -41,3 +41,7 @@ Use `operator::Ports` for positional input and output groups. Preserve
 holes in a counted prefix, read required groups atomically and finish
 the list explicitly. Keep the meaning of counts and tensor roles local
 to each schema.
+
+Keep layout predicates on declared tensor metadata. Check the ports of
+the supplied candidate, including outputs and present optional inputs.
+Neither an alternative layout nor a physical allocation is implicit.

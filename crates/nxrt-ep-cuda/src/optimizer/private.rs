@@ -369,12 +369,7 @@ impl KernelSpec for NativeKernel {
         {
             return false;
         }
-        n.input_values().chain(n.output_values()).all(|id| {
-            let v = g.value(id);
-            v.layout.strides.is_none()
-                || nxrt_ir::as_static_shape(v.shape())
-                    .is_some_and(|shape| v.layout.is_contiguous(&shape))
-        })
+        nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
     }
 }
 

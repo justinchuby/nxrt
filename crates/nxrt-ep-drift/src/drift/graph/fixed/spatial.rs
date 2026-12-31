@@ -2,7 +2,7 @@
 //! Filter axes and nearest-neighbor doubling are explicit in the call.
 use super::sequence::{base, parent};
 use super::*;
-use nxrt_ep_api::registry::KernelSpec;
+use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 
 pub(in crate::drift::graph) enum Spatial {
@@ -129,17 +129,11 @@ impl Operator<'_> for Spatial {
         })
     }
 }
-struct SpatialKernel;
-impl KernelSpec for SpatialKernel {
-    type Op<'g> = Spatial;
-    type Context = ();
-    fn admits(&self, _: &Spatial, _: &()) -> bool {
-        true
-    }
-}
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
     if !matches!(n.op_type.as_str(), "GroupSwish" | "ResizeConv" | "Filter") {
         return None;
     }
-    select_typed_node(&[SpatialKernel], g, n, &()).map(|k| Kernel::Spatial(Box::new(k.op)))
+    select_contiguous_node::<Spatial>(g, n)
+        .map(Box::new)
+        .map(Kernel::Spatial)
 }

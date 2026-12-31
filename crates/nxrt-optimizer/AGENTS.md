@@ -99,3 +99,7 @@ Keep the operator schema, literal interpretation and device decisions
 in the provider. Check all published ports, including observable anchor
 outputs, before reserving ownership. A preparation error must leave the
 source graph and imports untouched.
+
+Reject malformed stride ranks even if selection requests no additional
+constraints. Keep offered alternatives local to the borrowed revision.
+Do not use an offered view as evidence of an existing physical binding.

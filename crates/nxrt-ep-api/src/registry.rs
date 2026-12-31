@@ -159,6 +159,25 @@ pub fn select_typed_node<'k, 'g, T: KernelSpec>(
     })
 }
 
+/// Single implementation for an owned schema that already validates its
+/// types and geometry. Require row-major logical ports on the actual call.
+/// Physical binding and device constraints remain the provider's responsibility.
+pub fn select_contiguous_node<O: for<'g> nxrt_ir::operator::Operator<'g>>(
+    graph: &nxrt_ir::Graph,
+    node: &nxrt_ir::Node,
+) -> Option<O> {
+    struct Contiguous<'n, O>(&'n nxrt_ir::Node, std::marker::PhantomData<O>);
+    impl<O: for<'g> nxrt_ir::operator::Operator<'g>> KernelSpec for Contiguous<'_, O> {
+        type Op<'g> = O;
+        type Context = nxrt_ir::Graph;
+        fn admits(&self, _: &O, graph: &Self::Context) -> bool {
+            nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, self.0)
+        }
+    }
+    let entries = [Contiguous(node, std::marker::PhantomData::<O>)];
+    select_typed_node(&entries, graph, node, graph).map(|choice| choice.op)
+}
+
 impl<T: KernelSpec> KernelTable<T> {
     pub fn resolve<'k, 'g>(
         &'k self,
@@ -534,6 +553,29 @@ mod tests {
         let accepts =
             |call: Pair| select_typed_node(&[Backend], &g, &call.into_node(), &()).is_some();
         assert!(accepts(candidate));
+        let mut candidate_with_hole = candidate.into_node();
+        assert_eq!(
+            select_contiguous_node::<Pair>(&g, &candidate_with_hole),
+            Some(candidate)
+        );
+        let mut views = g.clone();
+        views
+            .value_mut(x)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![1]));
+        assert!(select_contiguous_node::<Pair>(&views, &candidate_with_hole).is_some());
+        views
+            .value_mut(y)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![2]));
+        assert!(select_contiguous_node::<Pair>(&views, &candidate_with_hole).is_none());
+        views
+            .value_mut(y)
+            .set_layout(nxrt_ir::TensorLayout::contiguous());
+        let bias = views.create_value(DataType::Float32, nxrt_ir::static_shape([2]));
+        views
+            .value_mut(bias)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![0]));
+        candidate_with_hole.set_inputs(vec![Some(x), Some(bias)]);
+        assert!(select_contiguous_node::<Pair>(&views, &candidate_with_hole).is_none());
         let missing = ValueId(u32::MAX);
         assert!(!accepts(Pair {
             x: missing,

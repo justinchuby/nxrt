@@ -75,6 +75,26 @@ fn replay_checks_the_wire_contract() -> anyhow::Result<()> {
     let g = reload()?;
     assert!(plan::lowered(&g, true)?.is_some());
     assert!(admits_source(&g));
+    for n in g
+        .nodes()
+        .values()
+        .filter(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
+    {
+        assert!(select(&g, n).is_some());
+        for v in n.input_values().chain(n.output_values()) {
+            let mut bad = g.clone();
+            bad.value_mut(v)
+                .set_layout(nxrt_ir::TensorLayout::strided(vec![
+                    0;
+                    g.value(v).shape().len()
+                ]));
+            assert!(
+                select(&bad, bad.node(n.id())).is_none(),
+                "{} {v:?}",
+                n.op_type
+            );
+        }
+    }
     for (op, key, value) in [
         ("StreamProjectionSlices", "divisor_bits", 0),
         ("StreamProjectionSlices", "swish", 2),

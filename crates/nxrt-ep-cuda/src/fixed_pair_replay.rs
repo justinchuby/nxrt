@@ -121,7 +121,8 @@ impl Geometry {
 nxrt_ir::define_operator!(Pair, crate::CUDA_DOMAIN, OP,1,
     inputs [pk,pv,uk,uv,q,pos,zero],optional [],outputs [nk,nv,y],optional [],attributes []);
 
-pub(crate) struct CheckedPair {
+pub(crate) struct CheckedPair<'g> {
+    node: &'g Node,
     geometry: Geometry,
     query_dim: Dim,
 }
@@ -134,7 +135,6 @@ fn exact(graph: &Graph, id: ValueId, dtype: DataType, shape: &[usize]) -> bool {
             .and_then(|s| nxrt_ir::as_static_shape(s))
             .as_deref()
             == Some(shape)
-        && value.layout.is_contiguous(shape)
 }
 fn query_shape(
     graph: &Graph,
@@ -149,7 +149,6 @@ fn query_shape(
     }
     let value = graph.value(id);
     value.dtype() == dtype
-        && value.layout.strides.is_none()
         && value.tensor_shape().is_some_and(|actual| {
             actual
                 .iter()
@@ -164,7 +163,7 @@ fn query_shape(
         })
 }
 
-impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair {
+impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair<'g> {
     fn decode(graph: &'g Graph, node: &'g Node) -> Option<Self> {
         let Pair {
             pk,
@@ -285,6 +284,7 @@ impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair {
         }
 
         Some(Self {
+            node,
             geometry,
             query_dim,
         })
@@ -292,9 +292,12 @@ impl<'g> nxrt_ir::operator::Operator<'g> for CheckedPair {
 }
 
 impl KernelSpec for Profile {
-    type Op<'g> = CheckedPair;
-    type Context = ();
-    fn admits(&self, pair: &CheckedPair, _: &()) -> bool {
+    type Op<'g> = CheckedPair<'g>;
+    type Context = Graph;
+    fn admits(&self, pair: &CheckedPair<'_>, graph: &Graph) -> bool {
+        if !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, pair.node) {
+            return false;
+        }
         let Geometry {
             query_heads,
             query_rows,
@@ -328,7 +331,11 @@ fn selected(graph: &Graph, node: &Node, profile: Profile) -> Option<Geometry> {
     {
         return None;
     }
-    Some(select_typed(&[profile], graph, node.id(), &())?.op.geometry)
+    Some(
+        select_typed(&[profile], graph, node.id(), graph)?
+            .op
+            .geometry,
+    )
 }
 
 pub(crate) struct Fuse(pub(crate) Profile);
@@ -394,13 +401,14 @@ impl OptimizationPass for Fuse {
             }
             .into_node();
             let Some(selected) =
-                select_typed_node(&[self.0], graph, &replacement, &()).map(|k| k.op)
+                select_typed_node(&[self.0], graph, &replacement, graph).map(|k| k.op)
             else {
                 continue;
             };
             let CheckedPair {
                 geometry,
                 query_dim,
+                ..
             } = selected;
             let Geometry {
                 capacity,
@@ -422,7 +430,12 @@ impl OptimizationPass for Fuse {
             let cols = val("cols")?;
             let rows = val("rows")?;
             let mask = val("mask")?;
-            if !exact(graph, start, DataType::Int64, &[1])
+            // These intermediates disappear from the wire call, so check
+            // their layouts here in addition to the retained profile ports.
+            if [start, cols, rows, mask, k, v]
+                .into_iter()
+                .any(|id| !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(graph.value(id)))
+                || !exact(graph, start, DataType::Int64, &[1])
                 || !exact(graph, cols, DataType::Int64, &[capacity])
                 || !query_shape(
                     graph,
@@ -1373,6 +1386,11 @@ mod tests {
                 .insert("profile".into(), Attribute::Int(0));
             rejected(&bad);
             for id in n.input_values().chain(n.output_values()) {
+                let mut bad = g.clone();
+                let rank = g.value(id).shape().len();
+                bad.value_mut(id)
+                    .set_layout(nxrt_ir::TensorLayout::strided(vec![0; rank.max(1)]));
+                rejected(&bad);
                 let mut bad = g.clone();
                 bad.value_mut(id).set_dtype(DataType::Int32);
                 rejected(&bad);

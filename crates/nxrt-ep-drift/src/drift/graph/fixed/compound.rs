@@ -2,7 +2,7 @@
 //! Only the port contract changes. Decode the attributes with the same
 //! validators as the parent operation to keep arithmetic policies aligned.
 use super::*;
-use nxrt_ep_api::registry::KernelSpec;
+use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 pub(in crate::drift::graph) fn private(n: &Node, name: &str) -> Node {
     let mut call = n.clone().with_domain(crate::drift::DRIFT_DOMAIN);
@@ -69,14 +69,6 @@ impl Operator<'_> for Sparse {
                 indices,
                 width,
             })
-    }
-}
-struct Indexed;
-impl KernelSpec for Indexed {
-    type Op<'g> = Sparse;
-    type Context = ();
-    fn admits(&self, _: &Sparse, _: &()) -> bool {
-        true
     }
 }
 
@@ -224,20 +216,12 @@ impl Operator<'_> for Expert {
         })
     }
 }
-struct Mixture;
-impl KernelSpec for Mixture {
-    type Op<'g> = Expert;
-    type Context = ();
-    fn admits(&self, _: &Expert, _: &()) -> bool {
-        true
-    }
-}
 pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
-        "SparseAttention" => select_typed_node(&[Indexed], g, n, &()).map(|k| Kernel::Sparse(k.op)),
-        "RoutedExpert" | "SharedDown" => {
-            select_typed_node(&[Mixture], g, n, &()).map(|k| Kernel::Expert(Box::new(k.op)))
-        }
+        "SparseAttention" => select_contiguous_node::<Sparse>(g, n).map(Kernel::Sparse),
+        "RoutedExpert" | "SharedDown" => select_contiguous_node::<Expert>(g, n)
+            .map(Box::new)
+            .map(Kernel::Expert),
         _ => None,
     }
 }

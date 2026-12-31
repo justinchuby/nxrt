@@ -50,3 +50,7 @@ host's authority to place or retain initializer storage.
 At typed selection, check all present value IDs before invoking decoders.
 Provisional node IDs may name a source node. Decode the proposed node
 itself and keep arena ownership checks for graph-owned attributes.
+
+Use `select_contiguous_node` for a single dense implementation when
+the owned schema already checks dtype and geometry. Keep competing
+variants and device-specific probes in the provider's KernelSpec.

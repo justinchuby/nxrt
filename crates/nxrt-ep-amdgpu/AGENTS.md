@@ -57,3 +57,6 @@ local to proposal generation and recheck owned bytes before recording.
 Consume shape operands in first-use order with `operator::Ports`.
 Repeated roles must reuse the original slot with the same expected
 literal. Reject extra ports even if they contain no value.
+
+Use the shared Contiguous layout constraint for row-major tensor checks.
+Keep stricter packed storage and immutable ownership requirements local.
