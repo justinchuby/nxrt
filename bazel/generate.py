@@ -302,6 +302,11 @@ def feature_config(name, enabled):
         "{p}",
     )
     deps, crates, stack = {}, {}, []
+    dev_external = {
+        dep["name"] for dep in by_name[name]["dependencies"]
+        if dep["kind"] == "dev" and dep["target"] is None and not dep.get("rename")
+    }
+    also_dev = set()
     for line in tree.splitlines():
         match = re.match(r"(\d+)(\S+) v(\S+)", line)
         if not match:
@@ -318,6 +323,8 @@ def feature_config(name, enabled):
             else:
                 label = f"@crates//{crate}-{version}"
                 crates.setdefault(parent, {}).setdefault(platform, set()).add(label)
+                if parent == name and crate in dev_external:
+                    also_dev.add(label)
     extra = test_features(name, enabled)
     added = {
         parent: {d for values in platforms.values() for d in values}
@@ -339,6 +346,8 @@ def feature_config(name, enabled):
         config["deps"] = nested(deps)
     if crates:
         config["crates"] = nested(crates)
+    if also_dev:
+        config["also_dev"] = sorted(also_dev)
     config["features"] = [f"{name}/{f}" for f in enabled]
     return config
 
@@ -386,11 +395,14 @@ for package in sorted(packages, key=lambda p: p["name"]):
     }
     for platform, values in dev.items():
         values -= set(entry["deps"].get("common", []) + entry["deps"].get(platform, []))
-        if platform == "common" and any(values & set(v) for v in entry["deps"].values()):
-            raise ValueError(
-                f"{name} has a platform-specific normal dependency that is also a dev-dependency. "
-                "Teach bazel/generate.py to split it by platform."
-            )
+    # An unconditional test dependency may already be supplied by a
+    # platform-specific production edge. Add it only on the remaining hosts.
+    common = dev.get("common", set())
+    for dep in sorted(common):
+        excluded = [key for key, values in entry["deps"].items() if dep in values]
+        if excluded:
+            common.remove(dep)
+            dev.setdefault("except_" + "_".join(excluded), set()).add(dep)
     dev = {platform: values for platform, values in dev.items() if values}
     tests = {}
     test_configs_of = {}
