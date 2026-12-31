@@ -592,6 +592,54 @@ hole. The integration test `ggml_normalization_cpu` executes weighted RMS
 through the session. Run `cargo test -p nxrt-ep-drift --test ggml_projection`
 alongside the CPU and IR library suites.
 
+### Qwen4 checkpoint comparison (P5, open)
+
+Use the [independent reference](../validation/2026-12-05-qwen4-full-native/README.md)
+and verify the three original Q4_K_M shards against its receipt. Build
+the plugins as above, then run the following with the first shard in
+`MODEL`, a fresh output directory `OUT` and the release directory `B`.
+Use `ml_drift mapped` for Drift and `mlx none` for MLX. Set `LIB` to the
+corresponding absolute plugin path. The mapped-only MLX attempt failed
+on an unprepared StepWorkspace. No result is attributed to that route.
+
+```sh
+cargo build --locked --release -p nxrt-bench --features checkpoint,ablate-drift \
+    --example native_checkpoint_probe
+export RAYON_NUM_THREADS=4 ONNX_GENAI_CPU_DECODE_THREADS=4
+export OMP_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4 RUST_MIN_STACK=16777216
+tq run "$B/examples/native_checkpoint_probe" --plugin "$LIB" "$EP" "$RESOURCES" \
+    "$MODEL" "$OUT/run" 51539607552 16 100 200 300 >"$OUT/stdout"
+python3 scripts/compare_checkpoint_logits.py \
+    --reference-dir docs/validation/2026-12-05-qwen4-full-native/reference \
+    --native-prefix "$OUT/run" --native-stdout "$OUT/stdout" --out "$OUT/comparison.json"
+```
+
+The probe records the requested plugin and counts compiled partitions.
+Inspect `run.plan.json` for actual boundaries. Neither field establishes
+that every operation ran on the device. The comparator checks all 248,320
+values at each position, including the continuation forced with token 300.
+Keep both tolerances at 0.0002. A failed comparison writes its report and
+returns a nonzero exit code. The independent greedy IDs are 74 and 220.
+
+With the same probe and runtime, compare the saved 0246b3321 plugins
+with the f1be96b95 tree using the default FP16 KV. Compare both
+`run.step{0,1}.f32` files with `cmp` and the ordered `plugin_partitions`
+arrays in the plans. Both rows and boundaries matched exactly within
+each EP. Both builds failed the independent numerical comparison.
+
+| Plugin | Partitions / claimed nodes | Greedy IDs | Maximum absolute errors | Values outside tolerance |
+| --- | --- | --- | --- | --- |
+| Drift | 1 / 5206 | 74, 220 | 0.000864, 0.001529 | 5017, 37369 |
+| MLX | 324 / 4669 | 126, 220 | 1.604725, 2.531476 | 247894, 248102 |
+
+In separate diagnostic runs put `--kv-storage float32` before `--plugin`.
+MLX produced 74 and 86 with maximum errors 2.771761 and 2.491521.
+Both Drift builds rejected overlapping dispatch buffers before completing
+prefill with FP32 KV. With default storage and `--fixed-attention` instead,
+both MLX rows matched the original MLX bytes, including the first token
+disagreement. The causes remain open. Do not infer model throughput or
+reference parity from the within-provider comparison.
+
 ### Drift terminal math and Native admission (P2–P5)
 
 The [single-node registry](../../crates/nxrt-ep-drift/src/drift/graph.rs)
