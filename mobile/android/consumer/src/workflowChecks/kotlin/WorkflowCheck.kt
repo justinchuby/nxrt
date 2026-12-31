@@ -17,6 +17,40 @@ import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withTimeout
 
+private fun checkProjection(context: Context) {
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "projection").toFile()
+    try {
+        for ((asset, name) in listOf("projection.yaml" to "inference_metadata.yaml",
+            "relu.onnx.textproto" to "model.onnx.textproto")) {
+            context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
+        }
+        val input = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 2f, 0f, 3f))
+        for ((contract, arg, result) in listOf(Triple("nxrt.tensor", "features", "scores"),
+            Triple("nxrt.projection", "sample", "confidence"))) {
+            Model.inspect(root.path).use { model ->
+                val descriptor = model.descriptors.single { it.contract == contract }
+                check(descriptor.entry == "evaluate" && descriptor.execution.workflowIOBytes == 32L)
+                val ports = checkNotNull(descriptor.tensors)
+                val key = ports.inputs.keys.single()
+                val output = ports.outputs.keys.single()
+                check(key == arg && ports.inputs.getValue(key).required == true)
+                check(ports.inputs.getValue(key).shape == listOf(Model.Dimension.Fixed(1), Model.Dimension.Fixed(4)))
+                check(output == result && ports.outputs.getValue(output).dtype == "float32")
+                val prepared = model.prepareTensors(if (contract == "nxrt.tensor") null else descriptor.entry,
+                    contract, descriptor.version)
+                try {
+                    prepared.run(mapOf("X" to input), listOf(output))
+                    error("Private graph input accepted")
+                } catch (_: NxrtException) {}
+                val values = prepared.run(mapOf(key to input), listOf(output)).getValue(output)
+                check(values.toFloatArray().contentEquals(floatArrayOf(0f, 2f, 0f, 3f)))
+            }
+        }
+    } finally {
+        root.deleteRecursively()
+    }
+}
+
 private fun checkSampling(context: Context) {
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "completion").toFile()
     try {
@@ -53,6 +87,7 @@ private fun checkSampling(context: Context) {
 }
 
 internal fun checkInspectedTensors(context: Context) {
+    checkProjection(context)
     checkSampling(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()
     try {

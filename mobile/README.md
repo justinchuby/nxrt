@@ -63,6 +63,14 @@ For example, select the renamed ports in the [classification example](../specs/i
 with `prepareTensors(entry: "classify", contract: "nxrt.projection")` in Swift or
 `prepareTensors("classify", "nxrt.projection")` in Kotlin. Supply `sample` and
 request `confidence`. Inspection describes these ports before graph loading.
+Swift and Kotlin expose these declarations through `descriptor.tensors` on
+available tensor programs and projections. Its `inputs` and `outputs` maps
+use public names. Each port carries its dtype and shape with fixed, symbolic
+or unconstrained dimensions. The input's `required` flag distinguishes a
+mandatory value from an optional override. Other contracts have no tensor
+projection in this field. The full JSON descriptor retains defaults and
+constraints.
+
 Preparation checks the required components and host steps. A driver contract
 cannot be selected as a direct projection.
 

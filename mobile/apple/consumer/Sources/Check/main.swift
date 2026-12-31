@@ -528,6 +528,40 @@ func checkInspectedTensors(_ catalog: URL) async throws {
 try await checkInspectedTensors(URL(fileURLWithPath: arguments[3]).deletingLastPathComponent())
 print("NXRT inspected tensors passed")
 
+func checkProjection(_ native: URL) async throws {
+  let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: native.appendingPathComponent("tests/projection.yaml"),
+                  to: root.appendingPathComponent("inference_metadata.yaml"))
+  try fm.copyItem(at: native.appendingPathComponent("relu.onnx.textproto"),
+                  to: root.appendingPathComponent("model.onnx.textproto"))
+  let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
+  for (contract, arg, result) in [("nxrt.tensor", "features", "scores"),
+                                  ("nxrt.projection", "sample", "confidence")] {
+    let model = try await Model.inspect(root)
+    guard let descriptor = model.descriptors.first(where: { $0.contract == contract }),
+          let ports = descriptor.tensors, let key = ports.inputs.keys.first,
+          let output = ports.outputs.keys.first else { fatalError("Missing declared tensor ports") }
+    precondition(descriptor.entry == "evaluate" && descriptor.execution.workflowIOBytes == 32)
+    precondition(ports.inputs.count == 1 && key == arg && ports.inputs[key]?.required == true)
+    precondition(ports.inputs[key]?.shape == [.fixed(1), .fixed(4)])
+    precondition(ports.outputs.count == 1 && output == result && ports.outputs[output]?.dtype == "float32")
+    let prepared = try await model.prepareTensors(
+      entry: contract == "nxrt.tensor" ? nil : descriptor.entry, contract: contract, version: descriptor.version)
+    do {
+      _ = try await prepared.run(["X": input], outputs: [output])
+      preconditionFailure("Private graph input accepted")
+    } catch is NXRTError {}
+    let values = try await prepared.run([key: input], outputs: [output])[output]?.floats()
+    precondition(values == [0, 2, 0, 3])
+    await model.close()
+  }
+}
+try await checkProjection(file.deletingLastPathComponent())
+print("NXRT v3 program and projection passed")
+
 func checkSampling(_ root: URL) async throws {
   let model = try await Model.inspect(root)
   let decoder = try await model.prepareCompletion()
