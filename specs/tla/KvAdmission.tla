@@ -14,9 +14,8 @@
 \* stated over `Need` and `Free` alone, so it is independent of how many tokens
 \* the batch actually grants and of the order in which requests are visited.
 \*
-\* This is a safety model. Fairness between eligible requests, batch shaping,
-\* and arrival timing are scheduler obligations covered by deterministic
-\* conformance campaigns, not by this module.
+\* Finite work drains under weak fairness of Next. Fairness across new
+\* arrivals and the latency of individual requests remain out of scope.
 
 EXTENDS Naturals, FiniteSets
 
@@ -72,10 +71,6 @@ SumHeld(n) == IF n = 0 THEN 0 ELSE HeldOf(n) + SumHeld(n - 1)
 Used == SumHeld(NumRequests)
 Free == Capacity - Used
 
-Resident(request) ==
-    /\ request \notin finished
-    /\ HeldOf(request) > 0
-
 \* The admission rule under test.
 Admissible(request) ==
     (~EnforceAdmissionGuard) \/ (NeedOf(request) <= Free)
@@ -128,7 +123,8 @@ Next ==
     \E request \in Requests, tokens \in 1..Capacity:
         Prefill(request, tokens) \/ Decode(request, tokens)
 
-Spec == Init /\ [][Next]_vars
+Spec == Init /\ [][Next]_vars /\ WF_vars(Next)
+Drains == <>(finished = Requests)
 
 \* ---------------------------------------------------------------------------
 \* Invariants
@@ -160,11 +156,6 @@ ProgressPossible ==
             /\ request \notin finished
             /\ NeedOf(request) <= Free
 
-\* A resident request is never permanently unable to reach completion: its
-\* outstanding need always fits in the free pool plus what it already holds
-\* together with the extents its peers will release.
-ResidentCanDrain ==
-    \A request \in Requests:
-        Resident(request) => NeedOf(request) <= Capacity - HeldOf(request)
+GrantEnabled == (finished = Requests) \/ ENABLED Next
 
 =============================================================================
