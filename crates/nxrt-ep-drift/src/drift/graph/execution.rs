@@ -894,6 +894,77 @@ pub(super) fn prune_empty_branches(
         pruned.replace_node(node_id, updated);
     }
 
+    // Empty token batches have no recurrent updates. Once empty boundary
+    // outputs are retired, the only live result can be the unchanged state.
+    // Check the concrete contract before pruning its Q/K/V producers.
+    let mut carries = Vec::new();
+    for (id, node) in pruned.nodes().iter() {
+        let version = pruned.effective_opset(node).unwrap_or(0);
+        if !node.is_default_domain() || !crate::linear_attention::matches(node, version) {
+            continue;
+        }
+        let Some(past) = node.inputs().get(3).copied().flatten() else {
+            continue;
+        };
+        let Some(state) = node.outputs().get(1).copied().flatten() else {
+            continue;
+        };
+        if node.outputs().iter().enumerate().any(|(slot, value)| {
+            slot != 1
+                && value.is_some_and(|v| {
+                    !is_empty_value(v)
+                        || !pruned.uses(v).is_empty()
+                        || pruned.outputs().contains(&v)
+                })
+        }) || pruned.value(state).dtype() != pruned.value(past).dtype()
+            || pruned.value(state).tensor_shape() != pruned.value(past).tensor_shape()
+        {
+            continue;
+        }
+        let Some(query) = node.inputs().first().copied().flatten() else {
+            continue;
+        };
+        if pruned
+            .value(query)
+            .shape()
+            .get(1)
+            .and_then(|d| d.as_static())
+            != Some(0)
+        {
+            continue;
+        }
+        let Ok(spec) = crate::linear_attention::Spec::parse(node, version) else {
+            continue;
+        };
+        if node.inputs().iter().flatten().any(|&v| {
+            pruned
+                .value(v)
+                .tensor_shape()
+                .and_then(|s| nxrt_ir::as_static_shape(s))
+                .is_none()
+        }) {
+            continue;
+        }
+        let mut shapes = Vec::new();
+        let mut dtypes = Vec::new();
+        for slot in node.inputs() {
+            if let Some(v) = slot {
+                let value = pruned.value(*v);
+                shapes.push(value.shape().to_vec());
+                dtypes.push(value.dtype());
+            } else {
+                shapes.push(Vec::new());
+                dtypes.push(DataType::Undefined);
+            }
+        }
+        if spec.validate(&shapes, &dtypes).is_ok() {
+            carries.push((id, Node::new(id, "Identity", vec![Some(past)], vec![state])));
+        }
+    }
+    for (id, carry) in carries {
+        pruned.replace_node(id, carry);
+    }
+
     // Backward reachability DCE from `pruned.outputs()`.
     let mut producer: HashMap<ValueId, NodeId> = HashMap::new();
     for (node_id, node) in pruned.nodes().iter() {

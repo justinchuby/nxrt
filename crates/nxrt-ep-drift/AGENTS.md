@@ -229,3 +229,9 @@ Keep post-binding timing opt-in and test-only. Update the exact Metal
 replay list and the replay log inventory together. Time synchronous
 execution separately from input preparation and validate every sample.
 Report the timing scope and slower variants alongside summaries.
+
+Check strict placement against the compiled partition. The exported graph
+can retain the original ONNX nodes. For packed rows keep table, scales
+and zero points as separate ports. Test a runtime table and changing
+indices as well as initializer residency. Reject a private rewrite if a
+row escapes, scalar counts disagree or replay cannot validate the layout.

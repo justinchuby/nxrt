@@ -32,6 +32,7 @@ nxrt_optimizer::fusion_rules! {
     IndexVisibility, "IndexVisibility", "private";
     DriftIndexedAttention, "DriftIndexedAttention", "private", ("shared", "Attention");
     MLDriftFuseSigmoidMul, "MLDriftFuseSigmoidMul", "private", ("shared", "Activation");
+    DriftPackedRows, "DriftPackedRows", "private";
     DriftGroupNormSwish, "DriftGroupNormSwish", "private", ("shared", "Activation");
     MLDriftFuseCastViews, "MLDriftFuseCastViews", "private";
     MLDriftFuseCompareSelect, "MLDriftFuseCompareSelect", "private";

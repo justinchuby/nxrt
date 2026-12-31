@@ -1839,6 +1839,15 @@ fn lower_causal_conv(
             }
         }
     }
+    // Microsoft permits a missing carry. Standard opsets 27 and 29 require
+    // both results. Leave the private carry unobserved and let inference
+    // derive its history extent from W, independently of the chunk length.
+    if outputs.get(1).copied().flatten().is_none() {
+        let state = g.create_value(if wide { DataType::Float32 } else { dtype }, Shape::new());
+        g.mark_value_shape_unknown(state);
+        outputs.truncate(1);
+        outputs.push(Some(state));
+    }
     let conv = make_default_node("CausalConvWithState", inputs, outputs, attrs, name);
     emitted.insert(g.replace_node(id, conv));
     for cast in casts {
@@ -1981,26 +1990,29 @@ fn lower_linear_attention(
     if q_shape.len() != 3 || k_shape.len() != 3 || v_shape.len() != 3 {
         return false;
     }
-    match (&q_shape[2], &k_shape[2]) {
+    let packed = match (&q_shape[2], &k_shape[2]) {
         (Dim::Static(q_h), Dim::Static(k_h)) => {
             if *q_h == 0 || !q_h.is_multiple_of(source.query) {
                 return false;
             }
-            let d_k = *q_h / source.query;
-            if q_h
-                .checked_mul(repeat)
+            let depth = *q_h / source.query;
+            let Ok(packed) = source.packed_key_heads(*k_h, depth, false) else {
+                return false;
+            };
+            if depth
+                .checked_mul(heads.state.max(source.query))
                 .and_then(|width| i64::try_from(width).ok())
                 .is_none()
             {
                 return false;
             }
-            if heads.packed_key_heads(*k_h, d_k, true).is_err() {
-                return false;
-            }
+            packed
         }
-        (Dim::Symbolic(qs), Dim::Symbolic(ks)) if qs == ks && source.query == heads.key => {}
+        (Dim::Symbolic(qs), Dim::Symbolic(ks)) if qs == ks && source.query == heads.key => {
+            heads.key
+        }
         _ => return false,
-    }
+    };
     if let Dim::Static(v_h) = v_shape[2]
         && (v_h == 0 || !v_h.is_multiple_of(heads.state))
     {
@@ -2010,14 +2022,26 @@ fn lower_linear_attention(
     let mut inputs = node.inputs().to_vec();
     let outputs = node.outputs().to_vec();
     let name = node.name.clone();
-    if repeat > 1 {
-        // Each query serves a contiguous group of state heads. Tile only
-        // the inserted singleton axis, never the whole packed query.
-        let mut shape = q_shape.clone();
-        let Some(width) = shape[2].as_static() else {
-            return false;
-        };
-        let depth = width / source.query;
+    // The contrib form counts recurrent states in kv_num_heads. Standard
+    // opset 29 can describe fewer packed keys directly when Q and K have
+    // equal head counts. Otherwise expand each head into its contiguous
+    // group, preserving the source mapping state_index / group_size.
+    let native_groups = packed == source.query && packed < source.state;
+    if native_groups {
+        cleaned_attrs.insert("q_num_heads".into(), Attribute::Int(source.query as i64));
+        cleaned_attrs.insert("kv_num_heads".into(), Attribute::Int(packed as i64));
+        cleaned_attrs.insert("v_num_heads".into(), Attribute::Int(source.state as i64));
+    }
+    for (slot, count) in [(0, source.query), (1, packed)] {
+        if native_groups || count >= source.state {
+            continue;
+        }
+        let repeat = source.state / count;
+        let input = inputs[slot].unwrap();
+        let mut shape = graph.value(input).shape().to_vec();
+        // Each required expansion has a static width checked above.
+        let width = shape[2].as_static().expect("validated packed width");
+        let depth = width / count;
         shape.truncate(2);
         let mut stage = |op: &str, x: ValueId, dims: &[usize], spec: &[i64]| {
             let attr = graph.create_value(DataType::Int64, vec![Dim::Static(spec.len())]);
@@ -2046,17 +2070,17 @@ fn lower_linear_attention(
         };
         let split = stage(
             "Reshape",
-            q,
-            &[source.query, 1, depth],
-            &[0, 0, source.query as i64, 1, depth as i64],
+            input,
+            &[count, 1, depth],
+            &[0, 0, count as i64, 1, depth as i64],
         );
         let grouped = stage(
             "Tile",
             split,
-            &[source.query, repeat, depth],
+            &[count, repeat, depth],
             &[1, 1, 1, repeat as i64, 1],
         );
-        inputs[0] = Some(stage(
+        inputs[slot] = Some(stage(
             "Reshape",
             grouped,
             &[width * repeat],

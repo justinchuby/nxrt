@@ -139,6 +139,8 @@ mod packed_codecs;
 mod packed_grouped;
 #[path = "operators/packed_matmul.rs"]
 mod packed_matmul;
+#[path = "operators/packed_rows.rs"]
+mod packed_rows;
 mod packed_shader;
 #[path = "operators/packed_ssm.rs"]
 mod packed_ssm;
@@ -1387,6 +1389,7 @@ impl ProjectionPasses {
             nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
         ));
         if is_metal {
+            passes.push(Box::new(packed_rows::PackedRows));
             passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
             // Keep sibling projections eligible for one parallel kernel.
             passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(

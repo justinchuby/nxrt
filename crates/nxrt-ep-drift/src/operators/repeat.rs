@@ -23,7 +23,7 @@ fn supports_data(tile: bool, dtype: DataType) -> bool {
         || (!tile
             && matches!(
                 dtype,
-                DataType::Bool | DataType::Float16 | DataType::BFloat16
+                DataType::Bool | DataType::Uint8 | DataType::Float16 | DataType::BFloat16
             ))
 }
 
@@ -183,7 +183,7 @@ impl Kernel for RepeatKernel {
         // same host copy as small index broadcasts, avoiding word staging.
         if matches!(
             input.dtype,
-            DataType::Bool | DataType::Float16 | DataType::BFloat16
+            DataType::Bool | DataType::Uint8 | DataType::Float16 | DataType::BFloat16
         ) || output
             .checked_byte_size()
             .is_some_and(|bytes| bytes <= MAX_HOST_LAYOUT_BYTES)

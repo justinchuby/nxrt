@@ -2427,6 +2427,45 @@ fn symbol_conflict_across_inputs_is_rejected() {
 }
 
 #[test]
+fn contrib_causal_conv_keeps_required_standard_carry_internal() {
+    for empty_slot in [false, true] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 18);
+        g.set_opset_import("com.microsoft", 1);
+        let x = input(&mut g, "x", DataType::Float32, &[1, 1, 3]);
+        let w = input(&mut g, "w", DataType::Float32, &[1, 1, 2]);
+        let y = g.create_named_value("y", DataType::Float32, static_shape([1, 1, 3]));
+        let mut slots = vec![Some(y)];
+        if empty_slot {
+            slots.push(None);
+        }
+        let mut conv = Node::new_with_output_slots(
+            NodeId(0),
+            "CausalConvWithState",
+            vec![Some(x), Some(w)],
+            slots,
+        );
+        conv.set_domain("com.microsoft");
+        g.insert_node(conv);
+        g.add_output(y);
+        let mut session = InferenceSession::from_graph(g).unwrap();
+        let conv = session
+            .graph()
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "CausalConvWithState")
+            .unwrap();
+        assert!(conv.is_default_domain());
+        assert!(matches!(conv.outputs(), [Some(_), Some(_)]));
+        let x = Tensor::from_f32(&[1, 1, 3], &[1., 2., 3.]).unwrap();
+        let w = Tensor::from_f32(&[1, 1, 2], &[2., 1.]).unwrap();
+        let out = session.run(&[("x", &x), ("w", &w)]).unwrap();
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].to_vec_f32(), [1., 4., 7.]);
+    }
+}
+
+#[test]
 fn contrib_causal_conv_uses_runtime_bound_history() {
     let mut g = Graph::new();
     g.set_opset_import("", 18);

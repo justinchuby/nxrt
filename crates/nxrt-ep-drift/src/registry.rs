@@ -9,6 +9,7 @@ use nxrt_ir::Graph;
 /// A successful graph lookup carries the validated arguments into preparation.
 /// Both callbacks resolve against their current graph, including after rewrites.
 pub(super) enum GraphOp<'a> {
+    PackedRows(Box<gather_block_quantized::Gather>),
     Indexed(Box<attention::indexed::Plan>),
     Prefix(Box<std::borrow::Cow<'a, Graph>>),
     Standalone,
@@ -39,6 +40,14 @@ impl<'a> GraphOp<'a> {
         // same capability checks at claim and construction, before lowering.
         if node.domain() == drift::DRIFT_DOMAIN {
             match node.op_type.as_str() {
+                packed_rows::OP => {
+                    if device().name != "metal" {
+                        return None;
+                    }
+                    return Some(Self::PackedRows(Box::new(packed_rows::decode(
+                        graph, node, opset,
+                    )?)));
+                }
                 attention::indexed::OP => {
                     if opset != 1 {
                         return None;
@@ -171,6 +180,7 @@ impl<'a> GraphOp<'a> {
         let backend = &provider.backend;
         let (graph, node) = (request.graph, request.node);
         match self {
+            Self::PackedRows(spec) => spec.compile(backend),
             Self::Indexed(plan) => plan.prepare(Arc::clone(backend)),
             Self::Prefix(body) => {
                 provider.prepare_graph(&body, request.execution_resources, request.scope)
