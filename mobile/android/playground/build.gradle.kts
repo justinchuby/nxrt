@@ -21,7 +21,7 @@ android {
     }
     defaultConfig {
         applicationId = "ai.nxrt.playground"
-        missingDimensionStrategy("capabilities", "genai")
+        missingDimensionStrategy("capabilities", "hubTextWorkflow")
         minSdk = 26
         ndk { abiFilters += "arm64-v8a" }
         targetSdk = 35
@@ -84,7 +84,7 @@ dependencies {
     testImplementation("junit:junit:4.13.2")
     testImplementation("org.json:json:20250517")
     if (project == rootProject) {
-        implementation("ai.nxrt:nxrt-genai:${providers.gradleProperty("nxrtVersion").get()}")
+        implementation("ai.nxrt:nxrt-hub-text-workflow:${providers.gradleProperty("nxrtVersion").get()}")
     } else {
         implementation(project(":"))
     }

@@ -36,10 +36,4 @@ if [[ ${1:-} == --workflow ]]; then
     gradle -p mobile/android :assembleWorkflowRelease "$@"
     exit
 fi
-cargo rustc --locked --target aarch64-linux-android --target-dir target \
-    --release -p nxrt-mobile-capi --features genai --lib --crate-type staticlib
-cp "$release/libnxrt_mobile_capi.a" "$release/libnxrt_mobile_genai_capi.a"
-cp crates/nxrt-genai-capi/include/onnx_genai.h "$headers/"
-python3 scripts/verify_mobile_archive.py "$release/libnxrt_mobile_genai_capi.a" \
-    "$headers" --features genai --nm "$tools/llvm-nm"
 gradle -p mobile/android :assembleRelease "$@"

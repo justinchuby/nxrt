@@ -19,7 +19,7 @@ VARIANTS = {
     "text": ["core", "text"],
     "hub-text": ["core", "hub", "text"],
     "workflow": ["core", "workflow"],
-    "genai": ["core", "hub", "text", "workflow", "genai"],
+    "hub-text-workflow": ["core", "hub", "text", "workflow"],
 }
 
 
@@ -107,7 +107,7 @@ def android(root, version):
                     wrappers.add("HubSelection")
                 if "workflow" in features:
                     wrappers.update(
-                        {"Workflow", "Model", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer", "PublicationModel"}
+                        {"Workflow", "Model", "GenerationEvent", "Utterances", "ClassificationModel", "ForegroundModel", "Synthesizer", "PublicationModel"}
                     )
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
@@ -133,7 +133,6 @@ def android(root, version):
             for feature, binding in (
                 ("hub", "HubNative"),
                 ("text", "TextNative"),
-                ("genai", "GenerationNative"),
                 ("workflow", "WorkflowNative"),
                 ("workflow", "ModelNative"),
                 ("workflow", "StreamNative"),
@@ -167,7 +166,7 @@ def symbol_pairs(packages, version, symbols, tools=None):
     for variant in VARIANTS:
         coordinate = f"ai.nxrt:nxrt-{variant}:{version}"
         package = packages[coordinate]
-        flavor = "hubText" if variant == "hub-text" else variant
+        flavor = variant.replace("hub-text", "hubText").replace("-workflow", "Workflow")
         path = f"{version}/{flavor}/{package['abi']}/libnxrt_jni.so"
         source = symbols / path
         pair = {"path": path, "jniSha256": package["jniSha256"], **file_info(source)}

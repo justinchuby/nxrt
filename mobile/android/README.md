@@ -85,7 +85,7 @@ error details, thread ownership, double close and a refused run after close.
 
 ## Playground
 
-Playground selects the GenAI variant for [named tensor workflows](../README.md#run-a-workflow) and packaged text generation. Apps that
+Playground selects the Hub + Text + Workflow variant for [named tensor workflows](../README.md#run-a-workflow) and packaged text generation. Apps that
 only need tensor inference can still use the core AAR.
 
 With the same prerequisites, attach an ARM64 Android device and run
@@ -240,7 +240,7 @@ See [snapshot setup](../README.md#open-playground-from-a-development-snapshot)
 to open the bundled Compose project. From a checkout matching the snapshot,
 set `NXRT_MAVEN_REPOSITORY` to the absolute Maven root before invoking
 `./check-maven.sh` to check the download in a temporary consumer project.
-It also unpacks and builds the standalone demo using only the GenAI coordinate,
+It also unpacks and builds the standalone demo using only the Hub + Text + Workflow coordinate,
 checks the APK and all bundled ELF files for 16 KiB alignment and matches the
 packaged JNI library against the Maven inventory.
 With dependencies already cached, pass `--offline` to Gradle through the script.
@@ -250,7 +250,7 @@ From this directory, maintainers with the build prerequisites above and Python
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
 directory and builds six SDK variants, an empty baseline and a deliberately
-incomplete APK for loader tests. All seven APKs
+incomplete APK for loader tests. All eight APKs
 use R8 minification and the same debug signing key. It checks
 the AAR and APK library inventory, ELF segments and ZIP alignment.
 For each variant it generates temporary JNI declarations from the compiled
@@ -272,12 +272,12 @@ Play Store downloads and installed storage can differ from both columns.
 
 | Maven suffix | AAR (bytes) | APK delta (bytes) | CI ceiling on delta |
 | --- | ---: | ---: | ---: |
-| core | 12,106,945 | 30,008,447 | 38 MiB |
-| hub | 12,307,081 | 30,384,015 | 38 MiB |
-| text | 12,773,331 | 31,584,010 | 38 MiB |
-| hub-text | 12,968,037 | 31,942,231 | 38 MiB |
-| workflow | 27,587,046 | 68,642,064 | 84 MiB |
-| genai | 28,963,527 | 71,646,680 | 84 MiB |
+| core | 12,140,352 | 30,052,287 | 38 MiB |
+| hub | 12,339,901 | 30,427,775 | 38 MiB |
+| text | 12,805,414 | 31,627,818 | 38 MiB |
+| hub-text | 12,998,584 | 31,985,991 | 38 MiB |
+| workflow | 29,496,418 | 73,076,750 | 84 MiB |
+| hub-text-workflow | 29,697,419 | 73,424,911 | 84 MiB |
 
 The ceilings leave room for toolchain variance while catching an accidental
 generation dependency in a smaller variant. Run `./check-maven.sh` to refresh
@@ -307,7 +307,7 @@ implementation("ai.nxrt:nxrt-core:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-text:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-hub-text:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-workflow:0.1.0-dev.9")
-// implementation("ai.nxrt:nxrt-genai:0.1.0-dev.9")
+// implementation("ai.nxrt:nxrt-hub-text-workflow:0.1.0-dev.9")
 ```
 
 All variants include the same core classes and JNI library name. Upgrade the whole
@@ -337,27 +337,26 @@ This check covers library loading only. Keep the Kotlin wrapper and JNI binary
 from the same release to avoid missing methods.
 
 With `ANDROID_SERIAL` set, `check-maven.sh` exercises all six binding groups
-twice in a minified GenAI app with the JNI library omitted, then runs each
+twice in a minified Hub + Text + Workflow app with the JNI library omitted, then runs each
 normal SDK variant. Without a device it verifies the omission in the APK.
 
 ## Optional streaming text generation
 
-Use `nxrt-workflow` for Session, inspection, typed tasks and stream execution.
-Build only that AAR with `./build-aar.sh --workflow`. It omits the Hub, Text
-and Generation Kotlin bindings and does not link the generation C API.
-Use the `nxrt-genai` coordinate for Session, Hub, Text, workflows and generation in one
-AAR. Only this variant adds Kotlin coroutines and the generation engine.
+Use `nxrt-workflow` for Session, inspection, typed tasks, streams and generation.
+Build only that AAR with `./build-aar.sh --workflow`. It omits the standalone
+Hub and Text bindings. Choose `nxrt-hub-text-workflow` to include them too.
+Both variants use the same Workflow native archive and coroutine-based API.
 The AAR owns the native thread. Load a local decoder directory or a managed
 `.nxrtpackage` with a default text generation workflow, tokenizer artifacts
 and a declared context capacity. Use `Session` for tensor-only archives.
 
 ```kotlin
 import ai.nxrt.GenerationEvent
-import ai.nxrt.GenerationModel
+import ai.nxrt.Model
 import java.io.File
 
 suspend fun run(file: File, prompt: String) {
-    GenerationModel.withModel(file) { model ->
+    Model.withDecoder(file) { model ->
         model.generate(prompt, maxNewTokens = 64).collect { event ->
             when (event) {
                 is GenerationEvent.Token -> print(event.text)
@@ -375,15 +374,17 @@ The engine applies the package template and tokenizes once. Each request
 accepts 1–4096 messages within 1 MiB of encoded JSON. A missing template
 fails when the stream starts. There is no implicit raw prompt fallback.
 
-Keep the file available for the whole `withModel` call. Collect one or more
+Keep the file available for the whole `withDecoder` call. Collect one or more
 turns inside the block. The scope waits for native teardown on success,
 failure and cancellation, so a surrounding file lease can end when the call
 returns or throws. Returning an uncollected flow would leave it bound to a
-closed model. For a longer lifetime use `GenerationModel.load(file)` and
+closed model. For a longer lifetime use `Model.openDecoder(file)` and
 manage closure explicitly.
 
 Use `generate` for a formatted prompt. Each collection is a fresh request. A model accepts
-one active collection. The native callback waits for downstream demand.
+one active collection. The reader waits for downstream demand before polling
+again. The native output queue defaults to one item and 1 MiB. Use
+`queueItems`, `outputBytes` and `onMetrics` to configure and observe it.
 UTF-8 deltas can be empty. The flow emits one successful finish reason or
 throws. A managed workflow may commit its entire turn before delivering its
 first token. Ending collection early, cancelling its coroutine or throwing

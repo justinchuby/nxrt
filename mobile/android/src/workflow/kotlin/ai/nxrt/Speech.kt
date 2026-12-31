@@ -109,7 +109,7 @@ class TensorStreamModel internal constructor(private val live: () -> Long) {
     }
 }
 
-private suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
+internal suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
     run: Long, onMetrics: ((StreamMetrics) -> Unit)?, produce: suspend (Long) -> Unit, read: (Long) -> T?
 ) {
     try {
@@ -176,6 +176,7 @@ internal object StreamNative {
         renderedBytes: Int, operations: Long, tools: ByteArray?, renderText: Boolean, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
+    external fun startDecoder(model: Long, prompt: ByteArray, chat: Boolean, limit: Int, items: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
     external fun prepare(model: Long)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
@@ -238,10 +239,12 @@ class TransducerModel internal constructor(private val live: () -> Long) {
     }
 }
 
-private inline fun <T> readStep(handle: Long, operation: Long, read: (String, LongArray) -> T): T? {
-    val info = LongArray(9)
+internal inline fun <T> readStep(handle: Long, operation: Long, terminal: (Long) -> T? = { null },
+                                  read: (String, LongArray) -> T): T? {
+    val info = LongArray(10)
     val bytes = StreamNative.nextStep(handle, info)
     if (info[0] == 3L) throw CancellationException("Text stream cancelled")
+    if (info[0] == 2L) return terminal(info[9])
     if (bytes == null) return null
     check(info[3] == operation) { "Unexpected text operation. Check the native SDK version." }
     return read(bytes.decodeToString(throwOnInvalidSequence = true), info)

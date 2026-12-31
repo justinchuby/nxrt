@@ -2,6 +2,8 @@ package ai.nxrt
 
 import java.io.Closeable
 import java.io.File
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,7 +22,8 @@ class PackagePreview private constructor(
 }
 
 /** Inspect, prepare, run and close on one worker. Each call starts with fresh state. */
-class Model private constructor(private var handle: Long, val descriptorJson: String) : Closeable {
+class Model private constructor(private var handle: Long, val descriptorJson: String,
+                                private val decoder: DecoderOwner? = null) : Closeable {
     private val owner = Thread.currentThread()
 
     data class Execution(val provider: String, val device: String, val fallback: String?, val exclusion: String?,
@@ -131,8 +134,38 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     placement.target?.encodeToByteArray(), placement is PlacementPolicy.Prefer,
                     disabledDrivers.map { it.utf8("Driver contract") }.toTypedArray())
             }
+            return describe(ptr)
+        }
+
+        /** Open a local decoder directory or managed package on a private worker. */
+        suspend fun openDecoder(file: File): Model {
+            val path = file.absolutePath.utf8("Model path")
+            val owner = DecoderOwner()
+            var opened: Model? = null
             try {
-                return Model(ptr, ModelNative.descriptors(ptr).decodeToString(throwOnInvalidSequence = true))
+                return withContext(owner.dispatcher) {
+                    describe(nativeBinding(ModelNative).openDecoder(path), owner).also { opened = it }
+                }
+            } catch (error: Throwable) {
+                owner.close { opened?.releaseHandle() }
+                withContext(NonCancellable) { owner.awaitClosed() }
+                throw error
+            }
+        }
+
+        suspend fun <T> withDecoder(file: File, block: suspend (Model) -> T): T {
+            val model = openDecoder(file)
+            try {
+                return block(model)
+            } finally {
+                model.close()
+                withContext(NonCancellable) { model.awaitClosed() }
+            }
+        }
+
+        private fun describe(ptr: Long, decoder: DecoderOwner? = null): Model {
+            try {
+                return Model(ptr, ModelNative.descriptors(ptr).decodeToString(throwOnInvalidSequence = true), decoder)
             } catch (error: Throwable) {
                 ModelNative.close(ptr)
                 throw error
@@ -196,7 +229,26 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return TensorModel(::live)
     }
 
+    /** Each collection starts an independent turn on the same decoder. */
+    fun generate(prompt: String, maxNewTokens: Int = 128, queueItems: Int = 1, outputBytes: Int = 1 shl 20,
+                 onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<GenerationEvent> =
+        checkNotNull(decoder) { "Open a decoder first" }.events(::live, prompt, false, maxNewTokens, queueItems, outputBytes, onMetrics)
+
+    /** Snapshot the complete message history for the package template. */
+    fun chat(messages: List<ChatMessage>, maxNewTokens: Int = 128, queueItems: Int = 1, outputBytes: Int = 1 shl 20,
+             onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<GenerationEvent> =
+        checkNotNull(decoder) { "Open a decoder first" }.events(::live, messages.messagesJson(), true, maxNewTokens, queueItems, outputBytes, onMetrics)
+
     override fun close() {
+        if (decoder == null) releaseHandle() else decoder.close(::releaseHandle)
+    }
+
+    suspend fun awaitClosed() {
+        if (decoder == null) check(handle == 0L) { "Close the inspected model first" }
+        else decoder.awaitClosed()
+    }
+
+    private fun releaseHandle() {
         if (handle != 0L) {
             ModelNative.close(live())
             handle = 0
@@ -251,6 +303,7 @@ class TensorModel internal constructor(private val live: () -> Long) {
 }
 
 private object ModelNative {
+    external fun openDecoder(path: ByteArray): Long
     external fun previewPackage(tail: ByteArray, totalBytes: Long): LongArray
     external fun checkTextGeneration(path: ByteArray)
     external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean, disabledDrivers: Array<ByteArray>): Long

@@ -29,11 +29,11 @@ cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$wor
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
 cp ../native/external.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
-mkdir -p "$work/src/genai/assets/tiny-llm" "$work/src/genai/assets/workflow"
-cp ../native/tests/workflow/inference_metadata.json "$work/src/genai/assets/workflow/"
-cp ../native/relu.onnx.textproto "$work/src/genai/assets/workflow/model.onnx.textproto"
-cp ../native/chat.nxrtpackage "$work/src/genai/assets/"
-cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
+mkdir -p "$work/src/workflowChecks/assets/tiny-llm" "$work/src/workflowChecks/assets/workflow"
+cp ../native/tests/workflow/inference_metadata.json "$work/src/workflowChecks/assets/workflow/"
+cp ../native/relu.onnx.textproto "$work/src/workflowChecks/assets/workflow/model.onnx.textproto"
+cp ../native/chat.nxrtpackage "$work/src/workflowChecks/assets/"
+cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/workflowChecks/assets/tiny-llm/"
 mkdir -p "$work/src/workflowChecks/assets"
 cp ../native/generation.nxrtpackage "$work/src/workflowChecks/assets/"
 mkdir -p "$work/src/workflowChecks/assets/completion"
@@ -42,10 +42,10 @@ cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.
 cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/workflowChecks/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
-# This app must compile outside the development project using just the GenAI AAR.
+# This app must compile outside the development project using just the Hub + Text + Workflow AAR.
 demo="$work/demo"
 mkdir -p "$demo/ai/nxrt"
-cp -R "$repo/ai/nxrt/nxrt-genai" "$demo/ai/nxrt/"
+cp -R "$repo/ai/nxrt/nxrt-hub-text-workflow" "$demo/ai/nxrt/"
 python3 -m zipfile -e "$repo/nxrt-playground-$version.zip" "$demo"
 gradle -p "$demo/sample/android/playground" assembleDebug assembleDebugAndroidTest \
     testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest "$@"
@@ -62,7 +62,7 @@ from android_elf import check_elf
 
 apk, manifest, version = sys.argv[1:]
 inventory = json.loads(Path(manifest).read_bytes())
-expected = inventory["packages"][f"ai.nxrt:nxrt-genai:{version}"]["jniSha256"]
+expected = inventory["packages"][f"ai.nxrt:nxrt-hub-text-workflow:{version}"]["jniSha256"]
 with zipfile.ZipFile(apk) as archive:
     libs = [name for name in archive.namelist() if name.endswith(".so")]
     bridge = "lib/arm64-v8a/libnxrt_jni.so"
@@ -72,8 +72,8 @@ with zipfile.ZipFile(apk) as archive:
         data = archive.read(name)
         check_elf(name, data)
         if name == bridge and hashlib.sha256(data).hexdigest() != expected:
-            sys.exit(f"{apk}: Playground JNI differs from the selected GenAI AAR. Refresh Gradle dependencies.")
-    print(f"Standalone Playground verified {len(libs)} ARM64 libraries including the GenAI JNI bridge")
+            sys.exit(f"{apk}: Playground JNI differs from the selected Hub + Text + Workflow AAR. Refresh Gradle dependencies.")
+    print(f"Standalone Playground verified {len(libs)} ARM64 libraries including the Hub + Text + Workflow JNI bridge")
 PYTHON
 baseline=build/consumer/empty.apk
 cp "$work/build/outputs/apk/empty/release/consumer-empty-release.apk" "$baseline"
@@ -93,8 +93,9 @@ if [[ -n "${ANDROID_SERIAL:-}" ]]; then
     echo "$result"
     grep -q 'nxrt=missing-library-handled' <<<"$result"
 fi
-for variant in core hub text hubText workflow genai; do
+for variant in core hub text hubText workflow hubTextWorkflow; do
     artifact=${variant/hubText/hub-text}
+    artifact=${artifact/Workflow/-workflow}
     apk="build/consumer/$variant.apk"
     cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"
     python3 check-artifact.py "$variant" "$repo/ai/nxrt/nxrt-$artifact/$version/nxrt-$artifact-$version.aar" "$apk" "$baseline"

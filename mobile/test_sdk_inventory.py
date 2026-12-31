@@ -18,7 +18,7 @@ class AndroidSymbolTests(unittest.TestCase):
         self.root = Path(tmp.name)
         self.packages = {}
         for kind in VARIANTS:
-            name = "hubText" if kind == "hub-text" else kind
+            name = kind.replace("hub-text", "hubText").replace("-workflow", "Workflow")
             file = self.root / "1" / name / "arm64-v8a/libnxrt_jni.so"
             file.parent.mkdir(parents=True)
             file.write_bytes(kind.encode() + b"-unstripped")
