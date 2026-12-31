@@ -123,7 +123,7 @@ extension Model {
   public func prepareTensorStream(entry: String? = nil) async throws -> TensorStreamModel {
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
     try await worker.perform {
-      try check(nxrt_prepare_tensor_stream($0, entry), "Preparing tensor stream")
+      try check(nxrt_prepare_tensor_stream($0, entry, 1), "Preparing tensor stream")
     }
     return TensorStreamModel(model: self)
   }
@@ -462,5 +462,106 @@ private extension StreamRun {
       outcome = .aborted(reason, cursors, diagnostic: diagnostic)
     }
     return PreviewDecision(transaction: decision.transaction, baseline: decision.baseline, outcome: outcome)
+  }
+}
+
+/// Offset counts elements of the flattened input, starting at zero.
+public struct TensorChunk: Sendable {
+  public let offset: Int
+  public let values: Tensor
+  public init(offset: Int, values: Tensor) { self.offset = offset; self.values = values }
+}
+
+extension Model {
+  public func prepareUpload(entry: String? = nil) async throws -> UploadModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform {
+      try check(nxrt_prepare_tensor_stream($0, entry, 2), "Preparing tensor upload")
+    }
+    return UploadModel(model: self)
+  }
+}
+
+public struct UploadModel: Sendable {
+  fileprivate let model: Model
+
+  /// Execute once after all chunks arrive and the source finishes.
+  public func upload<Source: AsyncSequence & Sendable>(
+    _ source: Source, input: String, fixed: [String: Tensor] = [:], outputs: [String],
+    stagingBytes: Int, inputBytes: Int, outputBytes: Int, queueItems: Int = 2,
+    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil
+  ) async throws -> [String: Tensor] where Source.Element == TensorChunk {
+    guard min(stagingBytes, inputBytes, outputBytes, queueItems) > 0, !input.utf8.contains(0),
+          !outputs.isEmpty, outputs.allSatisfy({ !$0.utf8.contains(0) }) else {
+      throw NXRTError("Supply positive upload limits and input and output names without NUL.")
+    }
+    let run = try await model.worker.perform { model in
+      var handle: OpaquePointer?
+      var limits = NxrtStreamLimits(input_items: queueItems, input_bytes: inputBytes,
+                                    output_items: 1, output_bytes: outputBytes)
+      var bytes: [CChar] = []
+      let offsets = outputs.map { name in
+        let position = bytes.count
+        bytes.append(contentsOf: name.utf8CString)
+        return position
+      }
+      try bytes.withUnsafeBufferPointer { buffer in
+        let names = offsets.map { buffer.baseAddress?.advanced(by: $0) }
+        try withTensors(fixed) { feeds in
+          try check(nxrt_start_upload(model, input, feeds, feeds.count, names, names.count,
+                                      stagingBytes, &limits, &handle), "Starting tensor upload")
+        }
+      }
+      return try StreamRun(handle: handle)
+    }
+    return try await run.scope(onMetrics, produce: {
+      for try await chunk in source {
+        try Task.checkCancellation()
+        let accepted = try await blocking { try run.send(chunk) }
+        if !accepted { return }
+      }
+    }, read: { try run.uploadResult(outputs) }) { bundles in
+      var iterator = bundles.makeAsyncIterator()
+      guard let bundle = try await iterator.next() else {
+        throw NXRTError("Upload ended without outputs. Reopen the model.")
+      }
+      return bundle
+    }
+  }
+
+  public func close() async { await model.close() }
+}
+
+private extension StreamRun {
+  func send(_ chunk: TensorChunk) throws -> Bool {
+    guard chunk.offset >= 0 else { throw NXRTError("Use a nonnegative upload offset.") }
+    let value = try chunk.values.makeValue("upload chunk")
+    defer { nxrt_release_value(value) }
+    while true {
+      var status: Int32 = 0
+      try check(nxrt_upload_send(run, chunk.offset, value, &status), "Sending upload chunk")
+      if status != 0 { return status == 1 }
+      try check(nxrt_stream_wait(producer), "Waiting for upload credit")
+    }
+  }
+
+  func uploadResult(_ names: [String]) throws -> [String: Tensor]? {
+    var outputs = [OpaquePointer?](repeating: nil, count: names.count)
+    defer { for value in outputs { nxrt_release_value(value) } }
+    while true {
+      var status: Int32 = 0
+      try check(nxrt_upload_next(run, &outputs, names.count, &status), "Reading upload outputs")
+      if status == 1 {
+        var result: [String: Tensor] = [:]
+        for (name, value) in zip(names, outputs) {
+          guard let value else { throw NXRTError("Missing upload result for \(name).") }
+          result[name] = try Tensor(copying: value, name: name)
+        }
+        return result
+      }
+      if status == 3 { throw CancellationError() }
+      if status != 0 { return nil }
+      try check(nxrt_stream_wait(consumer), "Waiting for upload outputs")
+    }
   }
 }

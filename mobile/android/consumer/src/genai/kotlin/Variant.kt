@@ -7,6 +7,7 @@ import ai.nxrt.Publication.Kind
 import ai.nxrt.Publication.Operation
 import ai.nxrt.ModelStore
 import ai.nxrt.Tensor
+import ai.nxrt.TensorChunk
 import ai.nxrt.Workflow
 import ai.nxrt.GenerationEvent
 import ai.nxrt.GenerationModel
@@ -58,6 +59,27 @@ private fun checkInspectedTensors(context: Context) {
                     check(all.size == 3 && all.all {
                         it.toFloatArray().contentEquals(floatArrayOf(0f, 2f, 0f, 3f))
                     })
+                }
+            }
+        }
+        Model.inspect(root.path).use { model ->
+            val upload = model.prepareUpload()
+            runBlocking {
+                withTimeout(15_000) {
+                    for (offset in listOf(1L, 2L)) {
+                        val chunks = kotlinx.coroutines.flow.flowOf(
+                            TensorChunk(0, Tensor.floats(longArrayOf(2), floatArrayOf(-1f, 2f))),
+                            TensorChunk(offset, Tensor.floats(longArrayOf(2), floatArrayOf(0f, 3f)))
+                        )
+                        try {
+                            val result = upload.upload(chunks, "pixels", listOf("scores"), 16, 8, 16,
+                                queueItems = 1)
+                            check(offset == 2L && result.getValue("scores").toFloatArray()
+                                .contentEquals(floatArrayOf(0f, 2f, 0f, 3f)))
+                        } catch (e: NxrtException) {
+                            check(offset == 1L && e.message.orEmpty().contains("resume at 2"))
+                        }
+                    }
                 }
             }
         }

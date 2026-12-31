@@ -59,8 +59,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return PreviewModel(::live)
     }
 
+    fun prepareUpload(entry: String? = null): UploadModel {
+        StreamNative.prepareTensor(live(), entry?.utf8("Entry"), 2)
+        return UploadModel(::live)
+    }
+
     fun prepareTensorStream(entry: String? = null): TensorStreamModel {
-        StreamNative.prepareMap(live(), entry?.utf8("Entry"))
+        StreamNative.prepareTensor(live(), entry?.utf8("Entry"), 1)
         return TensorStreamModel(::live)
     }
 

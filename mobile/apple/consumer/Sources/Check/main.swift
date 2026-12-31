@@ -517,6 +517,23 @@ func checkClassifier(_ native: URL) async throws {
     precondition(received == count)
   }
   await stream.close()
+  let upload = try await Model.inspect(root).prepareUpload()
+  for offset in [1, 2] {
+    let source = AsyncStream<TensorChunk> { sink in
+      sink.yield(TensorChunk(offset: 0, values: Tensor([-1, 2], shape: [2])))
+      sink.yield(TensorChunk(offset: offset, values: Tensor([0, 3], shape: [2])))
+      sink.finish()
+    }
+    do {
+      let result = try await upload.upload(source, input: "pixels", outputs: ["scores"],
+                                           stagingBytes: 16, inputBytes: 8, outputBytes: 16, queueItems: 1)
+      let values = try result["scores"]?.floats()
+      precondition(offset == 2 && values == expected)
+    } catch let error as NXRTError where offset == 1 {
+      precondition(error.message.contains("resume at 2"))
+    }
+  }
+  await upload.close()
   let classifier = try await inspected.prepareClassifier()
   let ranking = try await classifier.classify(input)
   await inspected.close()

@@ -463,12 +463,14 @@ struct NxrtStatus *nxrt_stream_metrics(const struct NxrtStreamWait *wait,
                                        struct NxrtStreamMetrics *out);
 
 /*
- Prepare independent complete tensor calls on a reusable stream session.
+ Prepare a reusable tensor session. Mode 1 maps complete calls and mode 2 uploads chunks.
  # Safety
  Exclusively borrow the inspection on its owner thread. Entry is null
  or a borrowed UTF-8 key through return.
  */
-struct NxrtStatus *nxrt_prepare_tensor_stream(struct NxrtModel *model, const char *entry);
+struct NxrtStatus *nxrt_prepare_tensor_stream(struct NxrtModel *model,
+                                              const char *entry,
+                                              int32_t mode);
 
 /*
  Map each complete input tensor to one selected output in FIFO order.
@@ -500,6 +502,45 @@ struct NxrtStatus *nxrt_stream_send_tensor(const struct NxrtStreamRun *run,
 struct NxrtStatus *nxrt_stream_next_tensor(const struct NxrtStreamRun *run,
                                            struct NxrtValue **out,
                                            int32_t *status);
+
+/*
+ Upload one fixed-size data port and return one bundle after EOF.
+ Use positive staging and queue limits. Output items must equal one.
+ # Safety
+ Exclusively borrow a mode 2 model. Provide counted live fixed tensors,
+ UTF-8 input and output names, limits and an independent writable slot.
+ */
+struct NxrtStatus *nxrt_start_upload(struct NxrtModel *model,
+                                     const char *input,
+                                     const struct NxrtTensorInput *fixed,
+                                     size_t count,
+                                     const char *const *names,
+                                     size_t outputs,
+                                     size_t staging_bytes,
+                                     const struct NxrtStreamLimits *limits,
+                                     struct NxrtStreamRun **out);
+
+/*
+ Send a contiguous rank-one chunk at a zero-based element offset.
+ Status 1 accepted, 0 retry after credit, 2 closed. Read the outcome for validation errors.
+ # Safety
+ Borrow live handles and a writable status through return. Serialize with finish.
+ */
+struct NxrtStatus *nxrt_upload_send(const struct NxrtStreamRun *run,
+                                    size_t offset,
+                                    const struct NxrtValue *value,
+                                    int32_t *status);
+
+/*
+ Status 0 pending, 1 complete bundle in requested order, 2 completed,
+ 3 cancelled, 4 end. Release each returned value separately.
+ # Safety
+ One reader borrows the run, a writable array of count slots and a distinct status.
+ */
+struct NxrtStatus *nxrt_upload_next(const struct NxrtStreamRun *run,
+                                    struct NxrtValue **out,
+                                    size_t count,
+                                    int32_t *status);
 
 /*
  Open a mono PCM segmenter from a UTF-8 JSON policy. Limit bounds the

@@ -231,6 +231,7 @@ enum ModelState {
     Prepared(Box<FiniteModel>),
     Publications(Box<nxrt_engine::application::PublicationModel>),
     Preview(Box<nxrt_engine::application::Session<nxrt_engine::application::Preview>>),
+    Upload(Box<nxrt_engine::application::Session<nxrt_engine::application::UploadRequest>>),
     TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,

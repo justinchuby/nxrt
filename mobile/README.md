@@ -211,6 +211,31 @@ This is sentence-level generation. Keep the returned samples for exact replay
 when the graph samples randomly. The private-node executor needs a directory.
 Use the ordinary package executor for graphs without private node state.
 
+## Upload a single tensor in chunks
+
+For a fixed non-scalar input, prepare an upload and provide rank-one chunks
+in row-major order. `TensorChunk.offset` is a zero-based element count.
+Provide the other arguments in `fixed`. The selected outputs arrive together
+after the source finishes. For the [activation fixture](native/tests/classifier.json)
+send two float32 elements at offset 0 and another two at offset 2.
+
+```swift
+let upload = try await model.prepareUpload()
+let result = try await upload.upload(chunks, input: "pixels", outputs: ["scores"],
+                                     stagingBytes: 16, inputBytes: 8, outputBytes: 16)
+await upload.close()
+```
+
+```kotlin
+val upload = model.prepareUpload()
+val result = upload.upload(chunks, "pixels", listOf("scores"),
+                           stagingBytes = 16, inputBytes = 8, outputBytes = 16)
+```
+
+The staging limit covers one complete input. The input queue and output
+bundle have separate byte bounds. Gaps, overlaps and incomplete input fail
+the run. Start a fresh upload from offset zero to retry.
+
 ## Stream independent tensor calls
 
 Choose a single-input tensor workflow and one declared output. Every packet
