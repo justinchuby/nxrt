@@ -759,3 +759,17 @@ Metal backend and fusion-ablation feature, run
 The latter checks one proposed gate, zero emitted gate kernels and one
 gated RMS change. This checks ownership of a dispatch. The larger RMS
 operator still requires a separate migration.
+
+### Compound dispatch accounting
+
+An enabled proposal may lose its dispatch to a larger kernel. In the
+fusion-ablation build, run the ignored Metal tests
+`metal_v5_whole_graph_q8_half_pair_and_la_gated_rms` and
+`metal_v5_whole_graph_swiglu_router_and_rotary_pair`. Both passed locally.
+The first checks that linear attention absorbs gated RMS without counting
+a standalone RMS dispatch. The second checks the combined router and
+then separates the input edges while binding identical bytes. A standalone
+SwiGLU appears after the first split. The ordered projection pair appears
+only while the router and scalar gate still share an activation. Counts
+for these compiler rules refer to emitted operations. Graph pass changes
+are measured separately.

@@ -275,7 +275,7 @@ impl Discovery<'_> {
             .collect();
         self.projection.paired_matmuls = pair_ordered_matmuls(
             &mut self.layout.selection,
-            |_| dispatch!(DriftOrderedMatMuls, api),
+            |_| enabled!(DriftOrderedMatMuls, api),
             graph,
             &self.order,
             &mut self.projection.direct_matmuls,

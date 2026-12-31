@@ -27,7 +27,7 @@ impl Emitter<'_, '_> {
         let api = self.api;
         if !self.plan.subgroup
             || !crate::drift::builder::supports_x(self.device_info, 32)
-            || !(selected || dispatch!(DriftOrderedMatMuls, api))
+            || !(selected || enabled!(DriftOrderedMatMuls, api))
         {
             let right = self.builder.reshape(&right, wide.layout.shape())?;
             let transposed = self.builder.transpose(&right, [0, 1, 3, 2])?;
@@ -40,6 +40,7 @@ impl Emitter<'_, '_> {
             self.inputs.values.insert(op.gate, probability);
             return Ok(());
         }
+        committed!(DriftOrderedMatMuls, api);
         let flat = self.plan.ordered_weight_layouts.contains_key(&wide.weights);
         let right = if flat {
             right.storage_view()?

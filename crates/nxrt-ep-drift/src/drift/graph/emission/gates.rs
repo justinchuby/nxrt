@@ -1,6 +1,9 @@
 use super::*;
 impl Emitter<'_, '_> {
     pub(super) fn packed_swi_glu(&mut self, pair: PackedSwiGluPair) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        committed!(DriftPackedSwiGlu, api);
         let graph = self.plan.graph;
         let input_shape = logical_shape(graph, pair.activation)?;
         let output_shape = logical_shape(graph, pair.output)?;
@@ -115,6 +118,9 @@ impl Emitter<'_, '_> {
     }
 
     pub(super) fn gated_norm(&mut self, id: NodeId, fusion: GatedRms) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        committed!(DriftGatedRms, api);
         let graph = self.plan.graph;
         let node = graph.node(id);
         let norm = graph.node(fusion.norm);

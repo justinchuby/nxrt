@@ -5815,6 +5815,13 @@ fn linear_attention_fuses_gated_rms() -> anyhow::Result<()> {
     check_la_gated_rms(None)
 }
 
+#[cfg(feature = "fusion-ablation")]
+fn observe_fusions(device: &Device) -> anyhow::Result<Device> {
+    let mut api = device.api().clone();
+    api.ablation = nxrt_optimizer::ablation::Ablation::default().observed();
+    Ok(Device::open_device(api, 0)?)
+}
+
 fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
@@ -5924,7 +5931,17 @@ fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     let Some(device) = device else {
         return super::assert_single_shader(&g);
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let exec = crate::drift::graph::compile(&device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        let rms = &counts[&Rules::DriftGatedRms];
+        assert_eq!((rms.proposals, rms.changed), (1, 0));
+        assert_eq!(counts[&Rules::DriftLaGatedRms].changed, 1);
+    }
     let qv: Vec<f32> = (0..qh * dk)
         .map(|i| ((i * 3 % 11) as f32 - 5.0) * 0.1)
         .collect();
@@ -6685,6 +6702,8 @@ fn check_swiglu_router(
         assert_eq!(ports, [(3, 1), (3, 2)]);
         return Ok(());
     };
+    #[cfg(feature = "fusion-ablation")]
+    let device = observe_fusions(&device)?;
     let bx = shared(&device, &x_in)?;
     let mut bwg = device.allocate(p_gate.len(), true)?;
     bwg.host_bytes()?.copy_from_slice(&p_gate);
@@ -6720,11 +6739,28 @@ fn check_swiglu_router(
         Ok((sw, rt, sc))
     };
     let (mut o_sw, mut o_rt, mut o_sc) = run(&g)?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let counts = device.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftSwiGluRouter].changed, 1);
+        for rule in [Rules::DriftOrderedMatMuls, Rules::DriftPackedSwiGlu] {
+            let member = &counts[&rule];
+            assert_eq!((member.proposals, member.changed), (1, 0));
+        }
+    }
     // First isolate SwiGLU, leaving the two projections paired. Then
     // isolate the scalar gate as well to exercise all three schedules.
     for outputs in [&[rt_out, sc_raw][..], &[sc_raw][..]] {
         separate(&mut g, outputs);
         let (mut ref_sw, mut ref_rt, mut ref_sc) = run(&g)?;
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use crate::fusion::Rules;
+            let counts = device.api().ablation.snapshot();
+            assert_eq!(counts[&Rules::DriftOrderedMatMuls].changed, 1);
+            assert_eq!(counts[&Rules::DriftPackedSwiGlu].changed, 3 - outputs.len());
+        }
         assert_eq!(o_sw.host_bytes()?, ref_sw.host_bytes()?, "SwiGLU");
         if !transpose {
             assert_eq!(o_rt.host_bytes()?, ref_rt.host_bytes()?, "router");
@@ -7500,11 +7536,7 @@ fn check_sliced_permuted_gated_rms(flatten: bool, device: Option<Device>) -> any
         return super::assert_single_shader(&graph);
     };
     #[cfg(feature = "fusion-ablation")]
-    let device = {
-        let mut api = device.api().clone();
-        api.ablation = nxrt_optimizer::ablation::Ablation::default().observed();
-        Device::open_device(api, 0)?
-    };
+    let device = observe_fusions(&device)?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
     #[cfg(feature = "fusion-ablation")]
     {

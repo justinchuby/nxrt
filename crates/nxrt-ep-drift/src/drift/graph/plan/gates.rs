@@ -254,13 +254,13 @@ impl Discovery<'_> {
                     }
                     // The smaller permuted gate remains valid until all shape
                     // checks and policy admission of its replacement succeed.
-                    if !upgrade!(
-                        DriftGatedRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        node.id(),
-                        slices.into_iter().chain([fusion.norm, fusion.sigmoid])
+                    if !self.layout.selection.upgrade(
+                        selection::Candidate::new(
+                            node.id(),
+                            slices.into_iter().chain([fusion.norm, fusion.sigmoid]),
+                        ),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftGatedRms, api),
                     ) {
                         continue;
                     }
