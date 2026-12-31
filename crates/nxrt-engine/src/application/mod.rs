@@ -19,6 +19,7 @@ pub use finite::TensorEntry;
 pub use generation::{
     GeneratedTokens, GenerationView, TextGenerator, TokenEvent, TokenPrompt, TokenStream,
 };
+pub use nxrt_model_io::{ChatMessage, TemplateLimits};
 mod forecast;
 mod grid;
 pub use forecast::{ForecastLimits, GridForecast};

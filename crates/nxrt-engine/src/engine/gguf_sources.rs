@@ -69,6 +69,42 @@ pub(super) fn tokenizer(
     Ok((asset, prepared))
 }
 
+/// Resolve the same embedded sources and exact token spellings for direct
+/// execution and portable decoder publication.
+pub(super) fn chat(
+    group: &nxrt_loader::AdmittedGgufGroup<'_>,
+    prepared: &nxrt_model_io::PreparedGgufTokenizer,
+) -> anyhow::Result<Option<nxrt_mobius::assembly::program::DecoderChat>> {
+    let metadata = &group.index().index.metadata;
+    let source = |key: &str| -> anyhow::Result<Option<String>> {
+        match metadata.get(key) {
+            None => Ok(None),
+            Some(nxrt_loader::GgufMetadataValue::String(text)) => Ok(Some((*text).to_owned())),
+            Some(value) => anyhow::bail!(
+                "GGUF {key} must be STRING, got {value:?}; provide an authored executable Jinja template"
+            ),
+        }
+    };
+    let template = source("tokenizer.chat_template")?;
+    let tool_template = source("tokenizer.chat_template.tool_use")?;
+    let Some(template) = template.or_else(|| tool_template.clone()) else {
+        return Ok(None);
+    };
+    let eos = prepared.primary_eos_token_id.context(
+        "GGUF tokenizer.chat_template requires an actual resolved primary EOS id; declare tokenizer.ggml.eos_token_id for embedded JSON instead of guessing among EOG spellings"
+    )?;
+    let tokenizer = prepared.tokenizer.inner();
+    Ok(Some(nxrt_mobius::assembly::program::DecoderChat {
+        template,
+        tool_template,
+        bos_token: prepared
+            .facts
+            .bos_token_id
+            .and_then(|id| tokenizer.id_to_token(id)),
+        eos_token: tokenizer.id_to_token(eos),
+    }))
+}
+
 pub(super) fn validate_vocabulary(
     tokenizer: &nxrt_model_io::Tokenizer,
     product: &nxrt_mobius::models::decoder::BuiltModel,
@@ -168,6 +204,7 @@ pub fn import_gguf_decoder(
             "tokenizer exceeds the metadata byte budget"
         );
         Some(nxrt_mobius::assembly::program::DecoderAssets {
+            chat: chat(&group, &t)?,
             tokenizer: serde_json::to_vec(t.tokenizer.inner())?.into(),
             stop_ids: t.facts.eos_token_id,
             add_special: false,

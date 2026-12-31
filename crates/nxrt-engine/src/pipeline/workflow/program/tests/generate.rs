@@ -99,7 +99,7 @@ fn product(requirement: Requirement) -> Result<program::Product> {
         }
         g.insert_node(node);
     }
-    let tokenizer = json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"end":3},"unk_token":"a"}});
+    let tokenizer = json!({"version":"1.0","pre_tokenizer":{"type":"Whitespace"},"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"end":3},"unk_token":"a"}});
     let mut doc = parse(DECL, Limits::default())?.document().clone();
     doc.interfaces.get_mut("generate").unwrap().requirement = requirement;
     let mut sample = doc.interfaces["generate"].clone();
@@ -108,14 +108,32 @@ fn product(requirement: Requirement) -> Result<program::Product> {
         json!({"select":"categorical","seed":42,"stages":[{"top_k":2},{"temperature":4}]}),
     );
     doc.interfaces.insert("sample".into(), sample);
+    doc.interfaces.get_mut("generate").unwrap().parameters.as_mut().unwrap().insert(
+        "chat".into(),
+        json!({"template":"prompts/dialog.jinja","tool_template":"prompts/tool.jinja","bos_token":"b","add_special":false,"parse_special":false}),
+    );
     ModelAssembly::new(
         "decoder",
         ComponentArtifact::from_graph(g),
         Arc::new(nxrt_loader::WeightStore::new()),
     )
+    .asset("prompts/tool.jinja", b"{{ tools[0].name }}".to_vec().into())?
     .asset("text.json", tokenizer.to_string().into_bytes().into())?
+    .asset(
+        "prompts/dialog.jinja",
+        b"{{ bos_token }} {% if add_generation_prompt %}{{ messages[0].content }}{% endif %}"
+            .to_vec()
+            .into(),
+    )?
     .finish_program_in(doc.check(Limits::default())?, &NativeDrivers)
     .map_err(Into::into)
+}
+
+fn chat_limits() -> nxrt_model_io::TemplateLimits {
+    nxrt_model_io::TemplateLimits {
+        max_output_bytes: 128.try_into().unwrap(),
+        max_operations: 4096.try_into().unwrap(),
+    }
 }
 
 fn exercise(mut model: ApplicationModel) -> Result<Vec<GeneratedTokens>> {
@@ -124,6 +142,30 @@ fn exercise(mut model: ApplicationModel) -> Result<Vec<GeneratedTokens>> {
     for key in ["generate", "sample"] {
         let mut generator = model.generator(key)?;
         assert_eq!(generator.encode("a")?, [0]);
+        let messages = [nxrt_model_io::ChatMessage::user("a")];
+        let chat = generator.encode_chat(&messages, None, chat_limits());
+        if key == "generate" {
+            assert_eq!(chat?, [1, 0]);
+            let media = nxrt_model_io::ChatMessage::user("")
+                .with_content_parts(vec![nxrt_model_io::TemplateContentPart::Image]);
+            assert!(
+                generator
+                    .encode_chat(&[media], None, chat_limits())
+                    .is_err()
+            );
+            assert_eq!(
+                generator.encode_chat(&messages, Some(r#"[{"name":"c"}]"#), chat_limits())?,
+                [2]
+            );
+            let mut tiny = chat_limits();
+            tiny.max_output_bytes = std::num::NonZeroUsize::MIN;
+            assert!(generator.encode_chat(&messages, None, tiny).is_err());
+            tiny = chat_limits();
+            tiny.max_operations = std::num::NonZeroU64::MIN;
+            assert!(generator.encode_chat(&messages, None, tiny).is_err());
+        } else {
+            assert!(chat.unwrap_err().to_string().contains("parameters.chat"));
+        }
         let mut run = |ids: &[u32], limit, request, cancel: &dyn Fn() -> bool| {
             generator.generate(ids, limit, request, BUDGET, cancel)
         };
@@ -206,6 +248,30 @@ fn generation_reopens_moved_archive_with_both_selection_policies() -> Result<()>
         stdout.contains(&format!("generated={expected:?}")),
         "{stdout}"
     );
+    Ok(())
+}
+
+#[test]
+fn chat_assets_are_confined_and_checked_before_publication() -> Result<()> {
+    let doc = DECL.replace("tokenizer: text.json", "tokenizer: text.json\n      chat: {template: ../dialog.jinja, add_special: false, parse_special: false}");
+    let error = parse(&doc, Limits::default()).err().unwrap();
+    assert!(format!("{error:#}").contains("chat.template"));
+    let binding = nxrt_metadata::program::generation::Chat {
+        template: "dialog.jinja".into(),
+        tool_template: None,
+        add_special: false,
+        parse_special: false,
+        bos_token: None,
+        eos_token: None,
+    };
+    for source in [b"{{".as_slice(), b" ", &[0xff]] {
+        let error = program::generation_template(
+            &binding,
+            &[(binding.template.clone(), source.to_vec().into())].into(),
+        )
+        .unwrap_err();
+        assert!(format!("{error:#}").contains("dialog.jinja"));
+    }
     Ok(())
 }
 
@@ -404,6 +470,15 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     let mut invalid = request("generate");
     invalid.selection.sampling = Some(json!({"select":"unknown"}));
     assert!(runner.start(invalid).is_err());
+    let chat = |max_tokens: usize| crate::application::TokenPrompt::Chat {
+        messages: vec![nxrt_model_io::ChatMessage::user("a")],
+        tools_json: None,
+        limits: chat_limits(),
+        max_tokens: max_tokens.try_into().unwrap(),
+    };
+    let mut too_long = request("generate");
+    too_long.prompt = chat(1);
+    assert!(runner.start(too_long).is_err());
     let mut small = request("generate");
     small.render_text = true;
     let mut rejected = runner.start(small)?;
@@ -411,6 +486,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
         if matches!(&*outcome, StreamOutcome::Failed(e) if e.to_string().contains("token event"))));
     let mut rendered = request("generate");
     rendered.render_text = true;
+    rendered.prompt = chat(2);
     let peak = std::mem::size_of::<TokenEvent>() + 3;
     rendered.output.bytes = peak.try_into()?;
     let mut run = runner.start(rendered)?;
@@ -496,6 +572,8 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
         descriptors[0]["generation"]["sample"]["sampling"]["seed"],
         42
     );
+    assert_eq!(descriptors[0]["generation"]["generate"]["chat"], true);
+    assert_eq!(descriptors[0]["generation"]["sample"]["chat"], false);
     assert!(descriptors[1].get("generation").is_none());
     let selected = inspection.resolve(None, None)?;
     assert!(matches!(

@@ -29,6 +29,15 @@ impl nxrt_memory_api::source_mapping::ExternalMappingAdmission for BudgetOwner {
 }
 fn run(mut app: ApplicationModel) -> Result<String> {
     let mut model = app.generator("generate")?;
+    let prompt = model.encode_chat(
+        &[nxrt_model_io::ChatMessage::user("a c")],
+        None,
+        nxrt_model_io::TemplateLimits {
+            max_output_bytes: 128.try_into()?,
+            max_operations: 4096.try_into()?,
+        },
+    )?;
+    assert_eq!(prompt, [1, 3]);
     let mut result = vec![];
     for sampling in [
         None,
@@ -38,7 +47,7 @@ fn run(mut app: ApplicationModel) -> Result<String> {
         ),
     ] {
         let tokens = model.generate(
-            &[1, 3],
+            &prompt,
             3,
             SelectionRequest {
                 sampling,

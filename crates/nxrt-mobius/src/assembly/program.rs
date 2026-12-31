@@ -6,7 +6,7 @@ use nxrt_metadata::program::{resolve::*, *};
 use std::collections::BTreeSet;
 
 mod decoder;
-pub use decoder::{DecoderAssets, decoder_product};
+pub use decoder::{DecoderAssets, DecoderChat, decoder_product};
 
 struct Facts<'a>(Names<Signature>, &'a dyn Environment);
 impl Environment for Facts<'_> {

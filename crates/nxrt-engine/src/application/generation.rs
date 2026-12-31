@@ -25,6 +25,7 @@ struct Binding {
 #[serde(tag = "status", rename_all = "snake_case")]
 pub enum GenerationView {
     NeedsPreparation {
+        chat: bool,
         max_rows: usize,
         vocab_size: usize,
         input_rows: usize,
@@ -55,6 +56,7 @@ pub(super) fn inspect(
                 Ok(binding) => {
                     let p = binding.ports;
                     GenerationView::NeedsPreparation {
+                        chat: p.chat.is_some(),
                         max_rows: p.max_rows,
                         vocab_size: p.vocab_size,
                         input_rows: p.input_rows(),
@@ -204,6 +206,7 @@ pub struct TextGenerator<'a> {
     runtime: &'a mut ProgramRuntime,
     scope: crate::ProcessorAllocationScope,
     tokenizer: Tokenizer,
+    sources: &'a Names<TensorBytes>,
     key: String,
 }
 #[derive(Debug, PartialEq, Eq)]
@@ -215,7 +218,7 @@ pub struct GeneratedTokens {
     pub consumed: usize,
 }
 
-/// Retain only immutable tokenizer storage for views of the selected program.
+/// Retain immutable tokenizer and template storage for views of the selected program.
 /// Tensor-only callers never parse a tokenizer.
 #[derive(Default)]
 pub(super) struct GenerationAssets {
@@ -228,10 +231,19 @@ impl GenerationAssets {
         for view in doc.interfaces.values().filter(|v| {
             v.program.as_deref() == Some(entry) && v.contract.as_deref() == Some(CONTRACT)
         }) {
-            if let Ok(b) = Generation::decode(view)
-                && let Some(source) = product.assets().get(&b.tokenizer)
-            {
-                assets.sources.insert(b.tokenizer, source.clone());
+            if let Ok(b) = Generation::decode(view) {
+                for path in [
+                    Some(b.tokenizer),
+                    b.chat.as_ref().map(|c| c.template.clone()),
+                    b.chat.and_then(|c| c.tool_template),
+                ]
+                .into_iter()
+                .flatten()
+                {
+                    if let Some(source) = product.assets().get(&path) {
+                        assets.sources.insert(path, source.clone());
+                    }
+                }
             }
         }
         assets
@@ -292,6 +304,7 @@ impl super::ApplicationModel {
         }
         let tokenizer = owner.generation.tokenizer(&binding.ports)?;
         Ok(TextGenerator {
+            sources: &owner.generation.sources,
             scope: owner.scope.clone(),
             runtime,
             tokenizer,
@@ -309,6 +322,55 @@ impl TextGenerator<'_> {
             TokenizationOptions {
                 add_special: p.add_special,
                 parse_special: p.parse_special,
+            },
+        )?)
+    }
+
+    /// Render a bounded conversation with the selected package's template.
+    pub fn encode_chat(
+        &self,
+        messages: &[nxrt_model_io::ChatMessage],
+        tools_json: Option<&str>,
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> Result<Vec<u32>> {
+        let chat = self.binding.ports.chat.as_ref().with_context(|| {
+            format!(
+                "interfaces.{}: declare parameters.chat or supply an already formatted text prompt",
+                self.key
+            )
+        })?;
+        ensure!(!messages.is_empty(), "supply at least one chat message");
+        for (i, message) in messages.iter().enumerate() {
+            use nxrt_model_io::{TemplateContent, TemplateContentPart};
+            if let TemplateContent::Parts(parts) = &message.content {
+                ensure!(
+                    !parts.iter().any(|part| matches!(
+                        part,
+                        TemplateContentPart::Image
+                            | TemplateContentPart::Audio {}
+                            | TemplateContentPart::Video {}
+                            | TemplateContentPart::MediaMarker { .. }
+                    )),
+                    "messages[{i}]: select a media-capable program for structural media inputs"
+                );
+            }
+        }
+        let template = nxrt_model_io::program::generation_template(chat, self.sources)?;
+        let rendered = template
+            .render_with_limited_kwargs(
+                messages,
+                tools_json,
+                true,
+                None,
+                &Default::default(),
+                limits,
+            )
+            .with_context(|| format!("render interfaces.{} using {}", self.key, chat.template))?;
+        Ok(self.tokenizer.encode_with_options(
+            &rendered,
+            TokenizationOptions {
+                add_special: chat.add_special,
+                parse_special: chat.parse_special,
             },
         )?)
     }
@@ -497,6 +559,13 @@ impl Payload for TokenEvent {
 /// Text is encoded by the selected view's tokenizer on the model owner.
 pub enum TokenPrompt {
     Ids(Vec<u32>),
+    /// Render the entire request once before admission to the selector loop.
+    Chat {
+        messages: Vec<nxrt_model_io::ChatMessage>,
+        tools_json: Option<String>,
+        limits: nxrt_model_io::TemplateLimits,
+        max_tokens: std::num::NonZeroUsize,
+    },
     Text {
         prompt: String,
         max_tokens: std::num::NonZeroUsize,
@@ -538,6 +607,19 @@ impl StreamRequest for TokenStream {
         let mut generator = model.generator(&self.interface)?;
         let prompt: std::borrow::Cow<'_, [u32]> = match &self.prompt {
             TokenPrompt::Ids(ids) => std::borrow::Cow::Borrowed(ids),
+            TokenPrompt::Chat {
+                messages,
+                tools_json,
+                limits,
+                max_tokens,
+            } => {
+                let ids = generator.encode_chat(messages, tools_json.as_deref(), *limits)?;
+                ensure!(
+                    ids.len() <= max_tokens.get(),
+                    "encoded chat exceeds the limit of {max_tokens} tokens"
+                );
+                std::borrow::Cow::Owned(ids)
+            }
             TokenPrompt::Text { prompt, max_tokens } => {
                 let ids = generator.encode(prompt)?;
                 ensure!(

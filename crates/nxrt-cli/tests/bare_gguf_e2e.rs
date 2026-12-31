@@ -234,7 +234,12 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
         ],
     ));
     let variant = root.join("keys/portable");
-    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 3);
+    assert_eq!(std::fs::read_dir(&variant).unwrap().count(), 4);
+    assert_eq!(
+        std::fs::read_to_string(variant.join("chat/default.jinja")).unwrap(),
+        "{% for message in messages %}{{ message.content }}{% endfor %}"
+    );
+    assert!(variant.join("tokenizer.json").is_file());
     let keyed = variant.join("graph-0.onnx.json");
     assert!(InferenceSession::load(&keyed).is_err());
     check(

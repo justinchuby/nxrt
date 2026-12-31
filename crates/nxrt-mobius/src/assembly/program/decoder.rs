@@ -3,7 +3,16 @@ use super::*;
 use crate::{component::ComponentArtifact, models::decoder::BuiltModel};
 use std::sync::Arc;
 
+/// Authored sources and resolved boundary spellings from the admitted checkpoint.
+pub struct DecoderChat {
+    pub template: String,
+    pub tool_template: Option<String>,
+    pub bos_token: Option<String>,
+    pub eos_token: Option<String>,
+}
+
 pub struct DecoderAssets {
+    pub chat: Option<DecoderChat>,
     pub tokenizer: nxrt_ir::TensorBytes,
     pub stop_ids: Vec<u32>,
     pub add_special: bool,
@@ -99,7 +108,29 @@ pub fn decoder_product<W: InitializerResolver>(
             }
         }
         feedback::validate_successors(p, inputs.iter().map(|k| (k, k))).map_err(invalid)?;
+        let chat = if let Some(chat) = assets.chat {
+            let template = "chat/default.jinja";
+            assembly = assembly.asset(template, chat.template.into_bytes().into())?;
+            let tool_template = if let Some(tool) = chat.tool_template {
+                let path = "chat/tool_use.jinja";
+                assembly = assembly.asset(path, tool.into_bytes().into())?;
+                Some(path.into())
+            } else {
+                None
+            };
+            Some(generation::Chat {
+                template: template.into(),
+                tool_template,
+                bos_token: chat.bos_token,
+                eos_token: chat.eos_token,
+                add_special: false,
+                parse_special: true,
+            })
+        } else {
+            None
+        };
         let config = generation::Generation {
+            chat,
             tokenizer: "tokenizer.json".into(),
             add_special: assets.add_special,
             parse_special: assets.parse_special,
