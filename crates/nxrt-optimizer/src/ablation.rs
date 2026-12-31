@@ -139,6 +139,7 @@ portable_rules! {
     Gate, "Gate", "standard";
     Projection, "Projection", "standard";
     BlockProjection, "BlockProjectionFusion", "packed";
+    SelectedExperts, "SelectedExpertsFusion", "packed";
     AffineMatMul, "AffineMatMulFusion", "packed";
     PackedGather, "DequantizePackedGatherFusion", "packed";
     PackedGrouped, "QuantizedGroupedFusion", "packed";

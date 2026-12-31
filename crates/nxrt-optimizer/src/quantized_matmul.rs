@@ -1,6 +1,8 @@
 //! Provider-selected lowering of immutable standard affine RHS operands.
 
 mod block_projection;
+mod region;
+mod selected_experts;
 pub use block_projection::BlockProjectionFusion;
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 use nxrt_ir::packed_matmul::PackedMatMul;
@@ -8,6 +10,7 @@ use nxrt_ir::quantized_matmul::{AffineMatMul, Codes};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
+pub use selected_experts::SelectedExpertsFusion;
 
 use crate::{OptimizationPass, PassContext, Result};
 

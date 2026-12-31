@@ -5950,6 +5950,9 @@ fn legacy_files_use_native_ingress() {
         "fastgelu_assignment_f32",
         "mha_assignment_f32",
         "packed_mha_assignment_f32",
+        "moe_assignment_f32",
+        "moe_assignment_f16",
+        "qmoe_assignment_f32",
         "msft_attention_assignment_f32",
         "rotary_assignment_f32",
         "skip_layer_norm_output_sum",
@@ -5969,6 +5972,27 @@ fn legacy_files_use_native_ingress() {
                 .all(|n| n.domain() != "com.microsoft"),
             "{fixture}"
         );
+        if fixture.contains("moe_assignment") {
+            let graph = session.graph();
+            let inputs: Vec<_> = graph
+                .inputs()
+                .iter()
+                .map(|&id| {
+                    let v = graph.value(id);
+                    (
+                        v.name.clone().unwrap(),
+                        Tensor::zeros(v.dtype(), nxrt_ir::as_static_shape(v.shape()).unwrap())
+                            .unwrap(),
+                    )
+                })
+                .collect();
+            let feeds: Vec<_> = inputs.iter().map(|(name, t)| (name.as_str(), t)).collect();
+            let outputs = session
+                .run(&feeds)
+                .unwrap_or_else(|e| panic!("{fixture}: {e}"));
+            assert!(outputs[0].as_bytes().iter().all(|&b| b == 0));
+            continue;
+        }
         if !fixture.ends_with("assignment_f16") {
             continue;
         }
@@ -6279,12 +6303,6 @@ const ASSIGNMENT_FIXTURES: &[(&str, &str)] = &[
     // positions to ORT even after the `seqlens_k` / `total_sequence_length`
     // slots were fixed, so it gets its own row rather than being assumed.
     ("gqa_rotary_pos_assignment_f32", "GroupQueryAttention"),
-    ("moe_assignment_f32", "MoE"),
-    // f32 alone was not coverage: production mixtures are exported in half
-    // precision, and `MoE` advertised f32 only while its kernel widens f16 and
-    // bf16 to f32 and narrows on the way out. This row is the falsifier.
-    ("moe_assignment_f16", "MoE"),
-    ("qmoe_assignment_f32", "QMoE"),
     ("trilu_assignment_f32", "Trilu"),
     ("scatter_elements_assignment_f32", "ScatterElements"),
 ];

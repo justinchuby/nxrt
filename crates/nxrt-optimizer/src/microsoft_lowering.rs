@@ -31,6 +31,7 @@ use crate::standard_fusion::{
 mod builder;
 use builder::Builder;
 mod attention;
+pub(crate) mod experts;
 mod packed;
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 /// Opset 13 covers FP32/FP16/BF16/FP64 `Add`, `Mul`, `MatMul`, `Relu`,
@@ -152,6 +153,15 @@ impl OptimizationPass for MicrosoftDomainLowering {
                 })?;
             }
             let lowered_opset = match op_type.as_str() {
+                "MoE" | "QMoE" => self.try_lower(
+                    graph,
+                    id,
+                    initial_default_opset,
+                    29,
+                    &captured,
+                    &mut emitted,
+                    experts::lower,
+                ),
                 "Attention" | "MultiHeadAttention" => self.try_lower(
                     graph,
                     id,

@@ -4196,7 +4196,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let inputs = inputs
             .iter()
             .enumerate()
@@ -4217,8 +4217,17 @@ mod tests {
             DataType::Float32,
             static_shape(output_shape.iter().copied()),
         );
-        let mut node = Node::new(NodeId(0), op, inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        let mut node = Node::new(
+            NodeId(0),
+            if op == "MoE" {
+                "SelectedExperts"
+            } else {
+                "SelectedQuantizedExperts"
+            },
+            inputs,
+            vec![output],
+        );
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }

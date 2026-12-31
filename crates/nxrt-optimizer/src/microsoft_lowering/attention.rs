@@ -188,7 +188,7 @@ impl Builder<'_> {
             HashMap::new(),
         )
     }
-    fn batch_axes(&mut self, x: ValueId, axes: &[usize]) -> ValueId {
+    pub(super) fn batch_axes(&mut self, x: ValueId, axes: &[usize]) -> ValueId {
         let mut shape = self.g.value(x).shape().to_vec();
         for &axis in axes {
             shape.insert(axis, D(1))

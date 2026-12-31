@@ -1601,3 +1601,109 @@ fn dense_attention_keeps_bias_padding_and_present_planes() {
         );
     }
 }
+
+#[test]
+fn routed_banks_select_before_unpack_and_preserve_ties() {
+    use DataType::{Float32, Uint8};
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    for bits in [0usize, 4, 8, 2, 1] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 21);
+        g.set_opset_import(MICROSOFT_DOMAIN, 1);
+        let mut args = Vec::new();
+        let mut inputs = Vec::new();
+        let mut add = |name, t: Tensor| {
+            let id = g.create_named_value(name, t.dtype, static_shape(t.shape.iter().copied()));
+            g.add_input(id);
+            inputs.push((name, t));
+            args.push(Some(id));
+        };
+        add("x", Tensor::from_f32(&[2, 16], &[1.; 32]).unwrap());
+        add(
+            "r",
+            Tensor::from_f32(&[2, 3], &[1., 1., 1., 0., 1., 1.]).unwrap(),
+        );
+        for (w, s) in [("a", "sa"), ("b", "sb")] {
+            if bits == 0 {
+                let data: Vec<_> = (0..768).map(|i| -((1 + i / 256) as f32) / 16.).collect();
+                add(w, Tensor::from_f32(&[3, 16, 16], &data).unwrap());
+            } else {
+                add(
+                    w,
+                    Tensor::from_raw(Uint8, vec![3, 16, 2 * bits], &vec![0; 96 * bits]).unwrap(),
+                );
+                let data: Vec<_> = (0..48)
+                    .map(|i| (1 + i / 16) as f32 / (16 * (1 << (bits - 1))) as f32)
+                    .collect();
+                add(s, Tensor::from_f32(&[3, 16, 1], &data).unwrap());
+            }
+        }
+        args.insert(if bits == 0 { 3 } else { 4 }, None);
+        let mut attrs = HashMap::from([
+            (
+                "activation_type".into(),
+                Attribute::String(b"identity".to_vec()),
+            ),
+            ("k".into(), Attribute::Int(2)),
+            ("normalize_routing_weights".into(), Attribute::Int(1)),
+        ]);
+        if bits != 0 {
+            attrs.insert("block_size".into(), Attribute::Int(16));
+            attrs.insert("expert_weight_bits".into(), Attribute::Int(bits as i64));
+        }
+        let y = g.create_named_value("y", Float32, static_shape([2, 16]));
+        g.add_output(y);
+        g.insert_node(contrib_node(
+            if bits == 0 { "MoE" } else { "QMoE" },
+            args,
+            vec![Some(y)],
+            attrs,
+        ));
+        let mut standard = g.clone();
+        nxrt_optimizer::MicrosoftDomainLowering::new()
+            .run(&mut standard, &PassContext::new())
+            .unwrap();
+        assert!(standard.nodes().values().all(Node::is_default_domain));
+        for unpack in standard
+            .nodes()
+            .values()
+            .filter(|p| p.op_type == "Unpack")
+        {
+            let producer = standard
+                .value(unpack.inputs()[0].unwrap())
+                .producer()
+                .unwrap();
+            assert_eq!(standard.node(producer).op_type, "Gather");
+        }
+        let ids = standard
+            .nodes()
+            .values()
+            .find(|p| p.op_type == "TopK")
+            .unwrap()
+            .outputs()[1]
+            .unwrap();
+        standard.add_output(ids);
+        let feeds: Vec<_> = inputs.iter().map(|(name, t)| (*name, t)).collect();
+        for (graph, fused) in [(standard, false), (g, true)] {
+            let mut session = InferenceSession::from_graph(graph).unwrap();
+            let ops: Vec<_> = session
+                .graph()
+                .nodes()
+                .values()
+                .map(|p| p.op_type.as_str())
+                .collect();
+            assert_eq!(
+                ops.contains(&if bits == 0 {
+                    "SelectedExperts"
+                } else {
+                    "SelectedQuantizedExperts"
+                }),
+                fused,
+                "{bits} {ops:?}"
+            );
+            let outputs = session.run(&feeds).unwrap();
+            let want = Tensor::from_f32(&[2, 16], &[[2.5; 16], [6.5; 16]].concat()).unwrap();
+            assert_close("routed experts", &outputs[..1], &[want], 0.);
+        }
+    }
+}

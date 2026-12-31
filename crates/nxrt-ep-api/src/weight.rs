@@ -125,6 +125,12 @@ impl LazyWeightBoundary {
     }
 
     pub fn matches(self, domain: &str, op_type: &str) -> bool {
+        if self == Self::QMoe
+            && domain == nxrt_ir::RUNTIME_DOMAIN
+            && op_type == "SelectedQuantizedExperts"
+        {
+            return true;
+        }
         let (want_domain, want_op) = self.identity();
         op_type == want_op
             && (domain == want_domain

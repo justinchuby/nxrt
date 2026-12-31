@@ -464,6 +464,11 @@ pub(crate) fn cuda_optimization_passes(
     target: CudaRewriteTarget,
 ) -> Vec<Box<dyn OptimizationPass>> {
     let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+        Box::new(nxrt_optimizer::quantized_matmul::SelectedExpertsFusion {
+            domain: "com.microsoft",
+            floating: None,
+            packed: "QMoE",
+        }),
         Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
             domain: "com.microsoft",
         }),

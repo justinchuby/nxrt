@@ -365,7 +365,7 @@ pub fn input_dtype_constraints_for_op(
         ("QLinearMatMul", "") => QLINEAR_MATMUL_SLOTS,
         ("RotaryEmbedding", "") => ONNX_ROTARY_SLOTS,
         ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
-        ("QMoE", "com.microsoft") => QMOE_SLOTS,
+        ("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN) => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
         ("STFT", "") => STFT_SLOTS,
@@ -742,8 +742,8 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         // production mixtures are exported in half precision. `QMoE` is f32 in
         // and out with the experts carried as packed uint8, whose slots are
         // listed in `input_dtype_constraints_for_op`.
-        ("MoE", "com.microsoft") => FLOAT_COMPUTE_DTYPES,
-        ("QMoE", "com.microsoft") => F32_ONLY,
+        ("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_COMPUTE_DTYPES,
+        ("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
 
         ("DsaIndexSelect", nxrt_ir::RUNTIME_DOMAIN) => DSA_INDEX_SELECT_DTYPES,
         (nxrt_ir::storage_attention::WITH_LOG_NORMALIZER, nxrt_ir::RUNTIME_DOMAIN) => &[
@@ -1799,13 +1799,13 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(skip_simplified_layernorm::SkipSimplifiedLayerNormFactory),
     );
-    rec.register(
-        OpKey::new("MoE", "com.microsoft", 1),
+    rec.register_native_only(
+        OpKey::new("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(moe::MoEFactory),
     );
-    rec.register(
-        OpKey::new("QMoE", "com.microsoft", 1),
+    rec.register_native_only(
+        OpKey::new("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(qmoe::QMoEFactory::new(host_cache)),
     );
@@ -4231,7 +4231,10 @@ mod tests {
             reg.lookup("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
-        assert!(reg.lookup("QMoE", "com.microsoft", 1).is_some());
+        assert!(
+            reg.lookup("SelectedQuantizedExperts", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert_eq!(nxrt_ir::RUNTIME_DOMAIN, "pkg.nxrt._private");
         for key in reg
             .keys()
@@ -4245,7 +4248,10 @@ mod tests {
                 key.since_version
             );
         }
-        assert!(reg.lookup("MoE", "com.microsoft", 1).is_some());
+        assert!(
+            reg.lookup("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1)
+                .is_some()
+        );
         assert!(reg.lookup("GroupedMatMul", "", 29).is_some());
         assert!(
             reg.lookup("BlockQuantizedMatMul", nxrt_ir::RUNTIME_DOMAIN, 1)
@@ -4333,7 +4339,7 @@ mod tests {
             reg.lookup("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
-        assert!(reg.supports("MoE", "com.microsoft", 1));
+        assert!(reg.supports("SelectedExperts", nxrt_ir::RUNTIME_DOMAIN, 1));
         for op in [
             "SkipLayerNormalization",
             "SkipSimplifiedLayerNormalization",

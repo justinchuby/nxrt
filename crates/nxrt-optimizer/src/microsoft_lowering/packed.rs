@@ -3,7 +3,7 @@
 use super::*;
 
 impl Builder<'_> {
-    fn rows(&mut self, x: ValueId, i: ValueId) -> ValueId {
+    pub(super) fn rows(&mut self, x: ValueId, i: ValueId) -> ValueId {
         let shape = self
             .g
             .value(i)
@@ -20,7 +20,7 @@ impl Builder<'_> {
             HashMap::new(),
         )
     }
-    fn unpack(&mut self, x: ValueId, bits: i64, count: usize) -> ValueId {
+    pub(super) fn unpack(&mut self, x: ValueId, bits: i64, count: usize) -> ValueId {
         let mut shape = self.g.value(x).shape().to_vec();
         *shape.last_mut().unwrap() = Dim::Static(count);
         let len = self.scalar(DataType::Int64, (count as i64).to_le_bytes().to_vec());
@@ -32,7 +32,7 @@ impl Builder<'_> {
             HashMap::from([("bits".into(), Attribute::Int(bits))]),
         )
     }
-    fn midpoint(&mut self, scale: ValueId, bits: i64) -> ValueId {
+    pub(super) fn midpoint(&mut self, scale: ValueId, bits: i64) -> ValueId {
         let v = self.scalar(DataType::Uint8, vec![1 << (bits - 1)]);
         let shape = self.g.value(scale).shape().to_vec();
         let dims = self.op(

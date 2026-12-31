@@ -3235,22 +3235,22 @@ mod tests {
         );
         let cases: &[FactoryRejection] = &[
             (
-                "MoE",
-                "com.microsoft",
+                "SelectedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("use_sparse_mixer", Attribute::Int(1)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("block_size", Attribute::Int(0)),
                 &[],
             ),
             (
-                "QMoE",
-                "com.microsoft",
+                "SelectedQuantizedExperts",
+                nxrt_ir::RUNTIME_DOMAIN,
                 1,
                 ("expert_weight_bits", Attribute::Int(3)),
                 &[("block_size", Attribute::Int(32))],
