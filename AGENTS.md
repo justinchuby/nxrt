@@ -6,6 +6,8 @@
 
 Read [`RULES.md`](RULES.md). It binds every human contributor and every AI agent working on this repository.
 
+See [`USER.md`](USER.md) for Justin’s collaboration preferences and handoff expectations.
+
 When working inside a crate under `crates/<name>/`, also read that crate's `AGENTS.md` for its ownership, non-goals, and dependency boundary (Rule 7).
 
 Follow Conventional Commits when creating a PR.
