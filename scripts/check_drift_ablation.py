@@ -1,0 +1,667 @@
+"""Exercise Drift source rewrites and Metal compiler controls independently."""
+
+import argparse
+import json
+import math
+import os
+import random
+import statistics
+import struct
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from onnx import TensorProto as T, helper as h, save
+
+# Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
+RULES = {
+    "SumSquares": (None, "DriftL2Square"),
+    "PermutedGate": (None, "DriftPermutedGate"),
+    "Snake": (None, "DriftSnake"),
+    "PackedSwiGLU": ("DriftPackedSwiGluFusion", "DriftPackedSwiGlu"),
+    "Q8SwiGLURouter": ("DriftSwiGluRouterFusion", "DriftSwiGluRouter"),
+    "Q8GatedProjection": ("DriftQ8GateFusion", "DriftQ8ScalarGate"),
+    "Q8ProjectionPair": ("DriftQ8PairFusion", "DriftParallelPacked"),
+    "Q8HalfPair": ("DriftQ8HalfFusion", "DriftQ8HalfPair"),
+    "Q8SplitGate": ("DriftQ8SplitFusion", "DriftQ8SplitGate"),
+    "Q8QKVGatedProjection": ("DriftQ8QkvFusion", "DriftQkv"),
+    "ProjectionPair": ("DriftProjectionPair", "DriftOrderedMatMuls"),
+    "GatedRMS": ("DriftGatedRmsFusion", "DriftGatedRms"),
+    "RotaryLayout": ("DriftRotaryFusion", "DriftRotaryLayout"),
+    "RotaryRmsPair": ("DriftRotaryFusion", "DriftRotaryRms"),
+    "FlatStreamRMS": ("DriftStreamRmsFusion", "DriftFlatStreamRms"),
+    "ResidualAddRMS": ("DriftStreamRmsFusion", "DriftResidualAddRms"),
+    "ConditionedNgramGate": ("DriftNgramGateFusion", "DriftConditionedNgramGate"),
+    "NgramIndex": ("DriftNgramIndexFusion", "DriftNgramHash"),
+    "RoundedProjection": ("DriftRoundedProjectionFusion", "DriftHalfBias"),
+    "SplitGLU": ("DriftSplitGluFusion", "DriftSplitGate"),
+    "ProjectedGLU": ("DriftSplitGluFusion", "DriftSplitGate"),
+    "DenseSwiGLU": ("DriftDenseSwiGluFusion", "DriftFlatPair"),
+    "ScatterElementsPair": ("DriftScatterElementsFusion", "DriftScatterPair"),
+    "TensorScatterPair": ("DriftTensorScatterFusion", "DriftTensorScatterPair"),
+}
+
+
+class Case:
+    def __init__(self, op, variant):
+        self.op = op
+        self.name = f"{op}-{variant}"
+        self.inputs, self.outputs, self.info, self.constants, self.nodes = [], [], [], [], []
+        self.data = {}
+        self.rng = random.Random(6859)
+        self.source, self.physical = RULES[op]
+        self.tail = []
+
+    def feed(self, name, shape, dtype, values=None):
+        self.inputs.append(h.make_tensor_value_info(name, dtype, shape))
+        if values is None:
+            values = ((np.arange(math.prod(shape)) * 37 % 151).astype("<f4") - 75) / 83
+        if dtype == T.BFLOAT16:
+            # Round each FP32 value to nearest even before writing its high word.
+            bits = values.astype("<f4").view("<u4")
+            data = ((bits + 32767 + ((bits >> 16) & 1)) >> 16).astype("<u2")
+        else:
+            data = np.asarray(values, dtype={T.FLOAT: "<f4", T.FLOAT16: "<f2", T.INT64: "<i8", T.UINT8: "u1"}[dtype])
+        self.data[name] = data.reshape(shape)
+        return name
+
+    def constant(self, values):
+        name = f"const{len(self.constants)}"
+        scalar = isinstance(values, int)
+        self.constants.append(h.make_tensor(name, T.INT64, [] if scalar else [len(values)],
+                                            [values] if scalar else values))
+        return name
+
+    def emit(self, op, args, name, dims, dtype, *, result=False, **attrs):
+        self.nodes.append(h.make_node(op, args, [name], **attrs))
+        (self.outputs if result else self.info).append(h.make_tensor_value_info(name, dtype, dims))
+        return name
+
+    def fp(self, name, shape, bound=0.125):
+        return self.feed(name, shape, T.FLOAT, [self.rng.uniform(-bound, bound)
+                                               for _ in range(math.prod(shape))])
+
+    def linear(self, key, k, n, *, bits=8, prefix=(1, 1), result=False):
+        # GGUF Q4_0 / Q8_0. Retain the scale word and signed payload bytes.
+        blocks = b"".join(struct.pack("<e", 1 / 256) + self.rng.randbytes(bits * 4)
+                          for _ in range(n * (k // 32)))
+        w = self.feed("w" + key, [len(blocks)], T.UINT8, np.frombuffer(blocks, dtype="u1"))
+        d = self.emit("DequantizePacked", [w], "d" + key, [n, k], T.FLOAT,
+                      format=f"gguf:q{bits}_0", shape=[n, k])
+        t = self.emit("Transpose", [d], "t" + key, [k, n], T.FLOAT)
+        self.emit("MatMul", ["x", t], key, [*prefix, n], T.FLOAT, result=result)
+
+    def bias(self, key, shape, first=False):
+        bias = self.fp("b" + key, [shape[-1]])
+        self.emit("Add", [bias, key] if first else [key, bias], "y" + key, shape, T.FLOAT, result=True)
+
+    def reshape(self, arg, name, shape, result=False):
+        return self.emit("Reshape", [arg, self.constant(shape)], name, shape, T.FLOAT, result=result)
+
+    def slice(self, arg, name, start, end, shape, result=False):
+        args = [arg, self.constant([start]), self.constant([end]), self.constant([-1])]
+        return self.emit("Slice", args, name, shape, T.FLOAT, result=result)
+
+    def write(self, path):
+        graph = h.make_graph(self.nodes, self.name, self.inputs, self.outputs,
+                             initializer=self.constants, value_info=self.info)
+        imports = [h.make_opsetid("", 29)]
+        if self.source is None:
+            imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
+        # export-precision: Synthetic ablations require the exact typed ports of each kernel.
+        save(h.make_model(graph, opset_imports=imports, ir_version=12), path)
+
+
+def immutable_calls():
+    domain = "pkg.nxrt._private.drift"
+    for axis in (-1, 3):
+        c = Case("SumSquares", f"axis{axis}")
+        # Dyadic values make the ablation exact even with different reduction trees.
+        x = c.feed("x", [1, 1, 3, 128], T.FLOAT, (np.arange(384) % 13 - 6) / 8)
+        c.emit(c.op, [x, c.constant([axis])], "sum", [1, 1, 3, 1], T.FLOAT,
+               result=True, domain=domain)
+        yield c
+    for variant in ("direct", "empty", "flat"):
+        c = Case("PermutedGate", variant)
+        shape = [1, 1, 6, 8]
+        gate = c.fp("gate", [1, 1, 2, 3, 8])
+        data = c.fp("data", shape)
+        ports = [gate, data, c.constant(shape)]
+        if variant == "flat":
+            ports.append(c.constant([1, 1, -1]))
+        elif variant == "empty":
+            ports.append("")
+        c.emit(c.op, ports, "out", shape, T.FLOAT, result=True, domain=domain)
+        yield c
+
+
+def terminal_math(chained=False):
+    # A serialized private input has no source rewrite to disable.
+    # Keep each standard result public so none can be removed as dead.
+    c = Case("Snake", "chain" if chained else "terminal")
+    shape = [1, 2, 3, 5]
+    x = c.feed("x", shape, T.FLOAT, np.arange(1, 31, dtype="<f4") % 7 / 4 + 0.25)
+    zero = c.feed("phase", [1, 1, 1, 5], T.FLOAT, np.zeros(5))
+    gain = c.feed("gain", [1, 1, 1, 5], T.FLOAT, np.ones(5))
+    y = c.emit("Snake", [x, zero, gain], "y", shape, T.FLOAT, domain="pkg.nxrt._private.drift")
+    scale = c.feed("scale", [5], T.FLOAT, np.full(5, 1.5))
+    bias = c.feed("bias", [5], T.FLOAT, np.full(5, 0.25))
+    axes, axis = c.constant([-1]), c.constant(-1)
+    if chained:
+        probabilities = c.emit("Softmax", [y], "probabilities", shape, T.FLOAT)
+        y = c.emit("CumSum", [probabilities, axis], "prefix", shape, T.FLOAT)
+    for op in ("ReduceSum", "ReduceProd", "ReduceMean", "ReduceMin", "ReduceMax",
+               "ReduceSumSquare", "ReduceL2", "GlobalAveragePool", "CumSum", "CumProd",
+               "Softmax", "LayerNormalization", "RMSNormalization"):
+        inputs, dims = [y], shape
+        if op.startswith("Reduce"):
+            inputs, dims = [y, axes], [1, 2, 3, 1]
+        elif op.startswith("Cum"):
+            inputs.append(axis)
+        elif op == "GlobalAveragePool":
+            dims = [1, 2, 1, 1]
+        elif op.endswith("Normalization"):
+            inputs = [y, scale, bias] if op == "LayerNormalization" else [y, scale]
+        c.emit(op, inputs, "out_" + op, dims, T.FLOAT, result=True)
+    return c
+
+
+def projections():
+    for dtype, tag in [(T.FLOAT16, "fp16"), (T.BFLOAT16, "bf16")]:
+        for residual in (False, True):
+            c = Case("RoundedProjection", f"{tag}-{'residual' if residual else 'bias'}")
+            out = [1, 129, 136]
+            x = c.feed("x", [1, 129, 128], dtype)
+            w = c.feed("w", [136, 128], dtype)
+            z = c.emit("Gemm", [x, w], "z", out, dtype, transB=1)
+            y = c.emit("Add", [z, c.feed("b", [136], dtype)], "biased", out, dtype,
+                       result=not residual)
+            if residual:
+                c.emit("Add", [c.feed("s", out, dtype), y], "y", out, dtype, result=True)
+            yield c
+        for projected in (False, True):
+            for gate in ("GeGLU", "SwiGLU"):
+                c = Case("ProjectedGLU" if projected else "SplitGLU", f"{tag}-{gate}")
+                full, part = [1, 128, 128], [1, 128, 64]
+                x = c.feed("x", full, dtype)
+                if projected:
+                    w = c.feed("w", [128, 128], dtype)
+                    x = c.emit("Gemm", [x, w], "z", full, dtype, transB=1)
+                if gate == "GeGLU":
+                    x = c.emit("Add", [x, c.feed("b", [128], dtype)], "biased", full, dtype)
+                halves = []
+                for start in (0, 64):
+                    args = [x] + [c.constant([i]) for i in (start, start + 64, -1)]
+                    halves.append(c.emit("Slice", args, f"part{start}", part, dtype))
+                c.emit(gate, halves[::-1] if gate == "GeGLU" else halves, "y", part, dtype, result=True)
+                yield c
+    for k, n, native in [(320, 384, True), (2112, 128, False)]:
+        c = Case("DenseSwiGLU", "native" if native else "reverse")
+        for name, shape, mod in [("x", [1, k], 11), ("gw", [k, n], 17), ("uw", [k, n], 13)]:
+            c.feed(name, shape, T.FLOAT, (np.arange(math.prod(shape)) % mod - mod // 2) / 16)
+        for branch in ("g", "u"):
+            c.emit("MatMul", ["x", branch + "w"], branch, [1, n], T.FLOAT)
+        if native:
+            c.emit("SwiGLU", ["g", "u"], "y", [1, n], T.FLOAT, result=True)
+        else:
+            c.emit("Swish", ["g"], "sw", [1, n], T.FLOAT)
+            c.emit("Mul", ["u", "sw"], "y", [1, n], T.FLOAT, result=True)
+        yield c
+
+
+def scatters():
+    for op, variants in [("ScatterElements", ("shared", "separate", "half")),
+                         ("TensorScatter", ("zero", "linear", "circular", "half"))]:
+        elements = op == "ScatterElements"
+        cache = [2, 2, 128, 64]
+        update = [2, 2, 1 if elements else 3, 64]
+        for variant in variants:
+            c = Case(op + "Pair", variant)
+            dtype = T.FLOAT16 if variant == "half" else T.FLOAT
+            for i in range(2):
+                past = c.feed(f"p{i}", cache, dtype, np.full(cache, -1 - i))
+                u = c.feed(f"u{i}", update, T.FLOAT, np.arange(math.prod(update)) % 79 / 16 + 100 * i)
+                if dtype == T.FLOAT16:
+                    u = c.emit("Cast", [u], f"half{i}", update, dtype, to=dtype)
+                if elements:
+                    if not i or variant == "separate":
+                        idx = c.emit("Expand", ["idx", c.constant(update)], f"index{i}", update, T.INT64)
+                    c.emit(op, [past, idx, u], f"y{i}", cache, dtype, result=True, axis=-2)
+                else:
+                    args = [past, u] + ([] if variant == "zero" else ["idx"])
+                    c.emit(op, args, f"y{i}", cache, dtype, result=True, axis=-2,
+                           mode="circular" if variant == "circular" else "linear")
+            if elements:
+                c.feed("idx", [1, 1, 1, 1], T.INT64, [-1])
+            elif variant != "zero":
+                c.feed("idx", [2], T.INT64, [126, 2**35 + 1] if variant == "circular" else [2, 125])
+            yield c
+
+
+def packed_projections():
+    for bits, router in [(4, False), (8, False), (8, True)]:
+        c = Case("Q8SwiGLURouter" if router else "PackedSwiGLU", f"q{bits}")
+        c.fp("x", [1, 1, 1024])
+        for key in ("g", "u"):
+            c.linear(key, 1024, 512, bits=bits)
+        c.emit("SwiGLU", ["g", "u"], "y", [1, 1, 512], T.FLOAT, result=True)
+        if router:
+            c.fp("wr", [64, 1024])
+            c.fp("ws", [1024, 1])
+            c.emit("Transpose", ["wr"], "rt", [1024, 64], T.FLOAT)
+            c.emit("MatMul", ["x", "rt"], "scores", [1, 1, 64], T.FLOAT, result=True)
+            c.emit("MatMul", ["x", "ws"], "s", [1, 1, 1], T.FLOAT)
+            c.emit("Sigmoid", ["s"], "gate", [1, 1, 1], T.FLOAT, result=True)
+        yield c
+
+    for style, rows in [("single", 1), ("multi", 8), ("heads", 1)]:
+        c = Case("Q8GatedProjection", style)
+        flat = [1, rows, 1024]
+        if style == "heads":
+            c.physical = "DriftQ8VectorGate"
+            c.fp("tokens", [1, 8, 1, 128])
+            c.fp("g", flat)
+            c.emit("Transpose", ["tokens"], "tr", [1, 1, 8, 128], T.FLOAT, perm=[0, 2, 1, 3])
+            c.reshape("tr", "flat", flat)
+            c.emit("Mul", ["flat", "g"], "x", flat, T.FLOAT)
+            c.linear("y", 1024, 512, result=True)
+        else:
+            c.fp("x", flat)
+            c.fp("g", [1, rows, 1])
+            c.linear("mm", 1024, 512, prefix=flat[:-1])
+            c.emit("Mul", ["mm", "g"], "y", [1, rows, 512], T.FLOAT, result=True)
+        yield c
+
+    for style in ("plain", "biased", "visible"):
+        c = Case("Q8ProjectionPair", style)
+        if style == "visible":
+            # The raw K is also public. Only the V bias can move inside the pair.
+            c.tail = ["::Add"]
+        c.fp("x", [1, 1024])
+        for key in ("k", "v"):
+            visible = key == "k" and style == "visible"
+            c.linear(key, 1024, 512, prefix=[1], result=visible or style == "plain")
+            if style != "plain":
+                c.bias(key, [1, 512], first=key == "v")
+        c.outputs.reverse()
+        yield c
+
+    for style, dtype in [("fp16", T.FLOAT16), ("bf16-bias", T.BFLOAT16), ("both", T.FLOAT16)]:
+        c = Case("Q8HalfPair", style)
+        c.fp("x", [1, 1, 512])
+        c.linear("q", 512, 2048, result=style != "both")
+        c.feed("wh", [16, 512], dtype, np.array([c.rng.randint(-9, 9) / 16 for _ in range(8192)]))
+        c.emit("Cast", ["wh"], "dh", [16, 512], T.FLOAT, to=T.FLOAT)
+        c.emit("Transpose", ["dh"], "th", [512, 16], T.FLOAT)
+        c.emit("MatMul", ["x", "th"], "h", [1, 1, 16], T.FLOAT, result=style == "fp16")
+        if style == "both":
+            c.bias("q", [1, 1, 2048], first=True)
+        if style != "fp16":
+            c.bias("h", [1, 1, 16], first=True)
+        c.outputs.reverse()
+        yield c
+
+    for style in ("split", "four", "biased"):
+        split = style == "split"
+        c = Case("Q8SplitGate" if split else "Q8QKVGatedProjection", style)
+        c.fp("x", [1, 1, 1024])
+        c.linear("proj", 1024, 2048)
+        c.reshape("proj", "groups", [1, 1, 8, 256])
+        for key, start in [("q", 0), ("gate", 128)]:
+            c.slice("groups", key, start, start + 128, [1, 1, 8, 128], result=split or key == "q")
+        if not split:
+            c.reshape("gate", "g", [1, 1, 1024])
+            c.emit("Sigmoid", ["g"], "sig", [1, 1, 1024], T.FLOAT, result=True)
+            for key in ("k", "v"):
+                c.linear(key, 1024, 256, result=style == "four")
+                if style == "biased":
+                    c.bias(key, [1, 1, 256])
+        c.outputs.reverse()
+        yield c
+
+
+def gates():
+    for rows in (1, 8):
+        c = Case("ProjectionPair", str(rows))
+        c.fp("x", [rows, 2048])
+        for name, width in [("scores", 128), ("gate", 1)]:
+            w = c.fp("w" + name, [width, 2048])
+            t = c.emit("Transpose", [w], "t" + name, [2048, width], T.FLOAT)
+            c.emit("MatMul", ["x", t], name, [rows, width], T.FLOAT, result=width != 1)
+        c.emit("Sigmoid", ["gate"], "sig", [rows, 1], T.FLOAT, result=True)
+        c.outputs.reverse()
+        yield c
+
+    for style in ("direct", "grouped", "sliced"):
+        c = Case("GatedRMS", style)
+        dims = [1, 1, 32, 128]
+        grouped = [1, 1, 4, 8, 128]
+        c.fp("x", dims, 3)
+        c.fp("scale", [128], 3)
+        if style == "sliced":
+            c.fp("g", [1, 1, 8192], 3)
+            c.slice("g", "part", 4096, 8192, [1, 1, 4096])
+            g = c.reshape("part", "group", grouped)
+        else:
+            g = c.fp("g", dims if style == "direct" else grouped, 3)
+        if style != "direct":
+            c.emit("Transpose", [g], "t", [1, 1, 8, 4, 128], T.FLOAT, perm=[0, 1, 3, 2, 4])
+            g = c.reshape("t", "heads", dims)
+        c.emit("Sigmoid", [g], "sig", dims, T.FLOAT)
+        c.emit("RMSNormalization", ["x", "scale"], "rms", dims, T.FLOAT, axis=-1, epsilon=1e-5)
+        c.emit("Mul", ["rms", "sig"], "y", dims, T.FLOAT, result=True)
+        yield c
+
+
+def rotations():
+    for style in ("partial", "full", "pair"):
+        pair = style == "pair"
+        c = Case("RotaryRmsPair" if pair else "RotaryLayout", style)
+        width = 128
+        r = width if style == "full" else 64
+        for coeff in ("cos", "sin"):
+            c.fp(coeff, [1, 1, r], 1)
+        for tag, heads in ([("q", 4), ("k", 2)] if pair else [("q", 4)]):
+            shape = [1, 1, heads, width]
+            front = [1, 1, heads, r]
+            half = [1, 1, heads, r // 2]
+            x = c.fp(tag, shape, 1)
+            if pair:
+                scale = c.fp(tag + "scale", [1, width], 1)
+                x = c.emit("RMSNormalization", [x, scale], tag + "rms", shape, T.FLOAT,
+                           axis=-1, epsilon=1e-5)
+            f = c.slice(x, tag + "prefix", 0, r, front)
+            a = c.slice(f, tag + "a", 0, r // 2, half)
+            b = c.slice(f, tag + "b", r // 2, r, half)
+            neg = c.emit("Neg", [b], tag + "neg", half, T.FLOAT)
+            swap = c.emit("Concat", [neg, a], tag + "swap", front, T.FLOAT, axis=-1)
+            products = []
+            for operand, coeff in [(f, "cos"), (swap, "sin")]:
+                u = c.emit("Unsqueeze", [coeff, c.constant([2])], tag + coeff, [1, 1, 1, r], T.FLOAT)
+                products.append(c.emit("Mul", [operand, u], tag + coeff + "mul", front, T.FLOAT))
+            rot = c.emit("Add", products, tag + "rot", front, T.FLOAT, result=r == width)
+            if r != width:
+                tail = c.slice(x, tag + "tail", r, width, [1, 1, heads, width - r])
+                c.emit("Concat", [rot, tail], tag + "out", shape, T.FLOAT, axis=-1, result=True)
+        yield c
+
+
+def stream_norm(c, x, scale, out, rows=1, result=False):
+    shape = [1, rows, 4, 512]
+    view = c.reshape(x, x + "view", shape)
+    rms = c.emit("RMSNormalization", [view, scale], x + "rms", shape, T.FLOAT,
+                 axis=-1, epsilon=1e-6)
+    c.reshape(rms, out, [1, rows, 2048], result=result)
+
+
+def streams():
+    for style in ("flat", "dual", "hidden"):
+        flat = style == "flat"
+        c = Case("FlatStreamRMS" if flat else "ResidualAddRMS", style)
+        rows = 16 if flat else 1
+        shape = [1, rows, 2048]
+        x = c.fp("x", shape, 1)
+        if not flat:
+            c.emit("Add", [x, c.fp("b", shape, 1)], "ab", shape, T.FLOAT)
+            x = c.emit("Add", [c.fp("c", shape, 1), "ab"], "sum", shape, T.FLOAT,
+                       result=style == "dual")
+        stream_norm(c, x, c.fp("scale", [4, 512], 1), "out", rows, result=True)
+        yield c
+    for style in ("pre", "local", "hidden"):
+        c = Case("ConditionedNgramGate", style)
+        flat, group, scalar = [1, 1, 2048], [1, 1, 4, 512], [1, 1, 4, 1]
+        for key in ("k", "q", "v", "sk", "sc"):
+            c.fp(key, [4, 512] if key.startswith("s") else [1, 1, 512] if key == "v" else flat, 1)
+        for key, value in [("div", math.sqrt(512)), ("floor", 1e-6)]:
+            c.constants.append(h.make_tensor(key, T.FLOAT, [1], [value]))
+        stream_norm(c, "k", "sk", "nk")
+        if style == "local":
+            stream_norm(c, "q", c.fp("sq", [4, 512], 1), "nq")
+        c.reshape("nk", "kg", group)
+        c.reshape("nq" if style == "local" else "q", "qg", group)
+        c.emit("Mul", ["kg", "qg"], "p", group, T.FLOAT)
+        c.emit("ReduceSum", ["p", c.constant([-1])], "sum", scalar, T.FLOAT, keepdims=1)
+        for op, inputs, name in [
+            ("Div", ["sum", "div"], "a"), ("Sign", ["a"], "sign"), ("Abs", ["a"], "abs"),
+            ("Max", ["abs", "floor"], "limit"), ("Sqrt", ["limit"], "mag"),
+            ("Mul", ["mag", "sign"], "z"), ("Sigmoid", ["z"], "gate"),
+        ]:
+            c.emit(op, inputs, name, scalar, T.FLOAT)
+        c.emit("Unsqueeze", ["v", c.constant([-2])], "vv", [1, 1, 1, 512], T.FLOAT)
+        c.emit("Mul", ["gate", "vv"], "g", group, T.FLOAT)
+        c.reshape("g", "raw", flat, result=style != "hidden")
+        stream_norm(c, "raw", "sc", "out", result=True)
+        yield c
+
+
+def indices():
+    c = Case("NgramIndex", "eos")
+    one = [1, 1]
+    c.feed("past", [1, 2], T.INT64, [7, 151645])
+    c.feed("tok", one, T.INT64, [-5])
+    c.emit("Concat", ["past", "tok"], "hist", [1, 3], T.INT64, axis=1)
+    c.emit("Shape", ["tok"], "q", [2], T.INT64)
+    c.emit("Shape", ["past"], "p", [2], T.INT64)
+    axis = c.constant([1])
+    c.emit("Slice", ["hist", c.constant([-2]), c.constant([2**63 - 1]), axis],
+           "last", [1, 2], T.INT64)
+    c.emit("Reshape", ["last", "p"], "present", [1, 2], T.INT64, result=True)
+    eos = c.constant(151645)
+    mix = c.emit("Mul", ["tok", c.constant(1000003)], "mix0", one, T.INT64)
+    valid, blocks = None, []
+    for i, multiplier in enumerate([2000003, 3000017], start=1):
+        j = str(i)
+        c.emit("Slice", ["hist", c.constant([2 - i]), c.constant([-i]), axis], "s" + j, one, T.INT64)
+        a = c.emit("Reshape", ["s" + j, "q"], "r" + j, one, T.INT64)
+        eq = c.emit("Equal", [a, eos], "eq" + j, one, T.BOOL)
+        ok = c.emit("Not", [eq], "ok" + j, one, T.BOOL)
+        valid = ok if valid is None else c.emit("And", [valid, ok], "and" + j, one, T.BOOL)
+        prev = c.emit("Where", [valid, a, eos], "prev" + j, one, T.INT64)
+        prod = c.emit("Mul", [prev, c.constant(multiplier)], "prod" + j, one, T.INT64)
+        mix = c.emit("BitwiseXor", [mix, prod], "mix" + j, one, T.INT64)
+        u = c.emit("Unsqueeze", [mix, c.constant([-1])], "u" + j, [1, 1, 1], T.INT64)
+        sizes = [97, 101, 103, 107] if i == 1 else [109, 113, 127, 131]
+        offsets = [0, 97, 198, 301] if i == 1 else [408, 517, 630, 757]
+        mod = c.emit("Mod", [u, c.constant(sizes)], "mod" + j, [1, 1, 4], T.INT64, fmod=0)
+        blocks.append(c.emit("Add", [mod, c.constant(offsets)], "block" + j, [1, 1, 4], T.INT64))
+    c.emit("Concat", blocks, "idx", [1, 1, 8], T.INT64, axis=-1, result=True)
+    yield c
+
+
+def measure(args, case, path, route):
+    source, physical = case.source, case.physical
+    key = "drift/" + (source if route == "rewrite" else physical)
+    cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
+           "--atol", "0" if case.op in {"RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
+    verify = route == "rewrite" or case.source is None
+    if verify:
+        cmd.append("--verify-reload")
+    if route == "plugin":
+        cmd.extend(["--plugin", "--ep", "ml_drift", "--library", args.library])
+    else:
+        cmd.extend(["--ep", "drift", "--library", os.environ["NXRT_ML_DRIFT_BACKEND_LIBRARY"]])
+    if args.runs:
+        cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
+    else:
+        cmd.append("--verify-only")
+    for name, values in case.data.items():
+        data = path.parent / name
+        values.tofile(data)
+        cmd.extend(["--input", f"{name}={data}"])
+    env = os.environ.copy()
+    env.pop("NXRT_DRIFT_COMPILE_PARTITION", None)
+    run = subprocess.run(cmd, env=env, text=True, capture_output=True)
+    if run.returncode:
+        raise RuntimeError(f"{run.stderr} {run.stdout}")
+    active, control, *reloads = map(json.loads, run.stdout.splitlines())
+    if verify:
+        if (len(reloads) != 1 or reloads[0]["status"] != "reloaded"
+                or reloads[0]["plan"] != active["plan"] or reloads[0]["outputs"] != len(case.outputs)):
+            raise RuntimeError(f"unexpected replay: {run.stdout}")
+    elif reloads:
+        raise RuntimeError(f"unexpected extra evidence: {run.stdout}")
+    rows = active, control
+    wire = "pkg.nxrt._private.drift::" + case.op
+    graphs = [[p for p in r["plan"] if not p.startswith("partition ")] for r in rows]
+    partitions = [[p for p in r["plan"] if p.startswith("partition ")] for r in rows]
+    counts = [r["stats"][key] for r in rows]
+    # The plugin sees the source. After declining Gemm + bias + residual it
+    # also proposes the shorter Gemm + bias. The in-process compiler receives
+    # one already lowered call, so only one proposal is possible there.
+    skips = 2 if route == "plugin" and case.name.endswith("-residual") else 1
+    if (control["status"] != ("ok" if args.runs else "verified")
+            or control["rules"] != [key] or control["observed_rules"] != [key]
+            or not math.isfinite(control["max_abs"])
+            or [(s["changed"], s["skipped"]) for s in counts] != [(1, 0), (0, skips)]
+            or not partitions[0]):
+        raise RuntimeError(f"missing evidence: {run.stdout}")
+    if route == "rewrite":
+        # A disabled source pass can legitimately fall back to individual operators.
+        valid = graphs[0] == [wire, *case.tail] and wire not in graphs[1] and bool(graphs[1])
+    else:
+        valid = (graphs[0] == graphs[1] and bool(partitions[1]) and partitions[0] != partitions[1]
+                 and [s["proposals"] for s in counts] == [1, skips]
+                 and (wire in graphs[0]) == (route == "compiler"))
+    if case.source is None:
+        # No source rewrite is possible. Every independently authored call
+        # must survive along with all public results in both physical plans.
+        expected = [f"{n.domain}::{n.op_type}" for n in case.nodes]
+        valid = valid and sorted(graphs[0]) == sorted(expected) and control["max_abs"] == 0
+    if not valid:
+        raise RuntimeError(f"unexpected plan: {run.stdout}")
+    result = {"model": case.name, "route": route, "rule": key,
+              **({"reloaded_outputs": reloads[0]["outputs"]} if reloads else {}),
+              **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
+                                         "default_startup", "disabled_startup") if k in control}}
+    if args.runs and not all(math.isfinite(result[k]) and result[k] > 0
+                             for k in ("default_ms", "disabled_ms")):
+        raise RuntimeError(f"invalid measured durations: {result}")
+    return result, ([r["plan"] for r in rows], counts)
+
+
+def check(args, case, path, route):
+    if not getattr(args, "baseline_bench", None):
+        result, _ = measure(args, case, path, route)
+    else:
+        # Pair within a case to balance order without waiting for a full
+        # sweep between builds. Keep enabled and disabled times separate.
+        baseline = argparse.Namespace(**vars(args))
+        baseline.bench, baseline.library = args.baseline_bench, args.baseline_library
+        sequence = "ABBABAAB"
+        trials = [measure(baseline if arm == "A" else args, case, path, route)
+                  for arm in sequence]
+        reference, evidence = trials[0]
+        for index, (row, trace) in enumerate(trials[1:], 1):
+            if trace != evidence or row["max_abs"] != reference["max_abs"]:
+                raise RuntimeError(f"trial {index} ({sequence[index]}) changed the plan, "
+                                   "rule counts or maximum absolute error")
+        result = {k: v for k, v in reference.items() if k in
+                  ("model", "route", "rule", "max_abs", "reloaded_outputs")}
+        result["order"] = sequence
+        for key in ("default_ms", "disabled_ms"):
+            samples = [row[key] for row, _ in trials]
+            a, b = (statistics.median(x for x, label in zip(samples, sequence) if arm == label)
+                    for arm in "AB")
+            result[key] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+    print(json.dumps(result), flush=True)
+
+
+def run_suite(args, root):
+    if args.terminal_math:
+        cases = [terminal_math(), terminal_math(chained=True)]
+    elif args.immutable_calls:
+        cases = list(immutable_calls())
+    else:
+        cases = [*projections(), *scatters(), *packed_projections(), *gates(), *rotations(), *streams(), *indices()]
+        if len({c.name for c in cases}) != 51 or len(cases) != 51:
+            raise RuntimeError("Expected 51 distinct Drift fixtures")
+    failures = []
+    for case in cases:
+        path = root / (case.name + ".onnx")
+        case.write(path)
+        if args.fixtures:
+            continue
+        routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")
+        for route in routes:
+            try:
+                check(args, case, path, route)
+            except (RuntimeError, KeyError, ValueError) as error:
+                failures.append(f"{case.name} {route}: {error}")
+    if failures:
+        raise SystemExit("\n".join(failures))
+
+
+def replay_summary(path):
+    """Summarize a serial Rust replay run. Reuse each reload only within its fixture."""
+    text = path.read_text()
+    if "test result: ok. 29 passed; 0 failed" not in text:
+        raise ValueError("expected the complete 29-test replay list")
+    rows, pending, calls, counts = {}, {}, set(), set()
+    fixtures = 0
+    for line in text.splitlines():
+        if "drift-replay-ns " not in line:
+            continue
+        call, rule, arm, runs, compile_ns, first, median, p95 = line.split("drift-replay-ns ")[1].split()
+        counts.add(int(runs))
+        sample = tuple(int(v) / 1000 for v in (compile_ns, first, median, p95))
+        if min(sample) <= 0 or sample[2] > sample[3] or int(runs) < 1:
+            raise ValueError(f"invalid timing for {call}/{rule}")
+        if arm != "reload":
+            if arm not in ("enabled", "disabled") or arm in pending.get((call, rule), {}):
+                raise ValueError(f"invalid or repeated arm for {call}/{rule}")
+            pending.setdefault((call, rule), {})[arm] = sample
+            continue
+        if rule != "reload" or not pending:
+            raise ValueError(f"unpaired reload for {call}")
+        for (source, key), pair in pending.items():
+            if source != call or set(pair) != {"enabled", "disabled"}:
+                raise ValueError(f"incomplete pair for {source}/{key}")
+            rows.setdefault(key, []).append((pair["enabled"], pair["disabled"], sample))
+        pending.clear()
+        calls.add(call)
+        fixtures += 1
+    if pending or len(counts) != 1 or (len(calls), fixtures, len(rows), sum(map(len, rows.values()))) != (15, 32, 19, 40):
+        raise ValueError("expected one complete serial replay matrix with a uniform run count")
+    for rule, cases in sorted(rows.items()):
+        def triple(col):
+            return " / ".join(f"{statistics.median(c[i][col] for c in cases):.1f}" for i in range(3))
+
+        ratios = [active[2] / off[2] for active, off, _ in cases]
+        print(f"| {rule} | {len(cases)} | {triple(0)} | {triple(1)} | {triple(2)} | "
+              f"{min(ratios):.2f}–{max(ratios):.2f} |")
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    family = parser.add_mutually_exclusive_group()
+    family.add_argument("--replay-log", type=Path, help="summarize a complete serial Metal replay timing log")
+    family.add_argument("--immutable-calls", action="store_true",
+                        help="check private reductions and gates with fixed parameter inputs")
+    family.add_argument("--terminal-math", action="store_true",
+                        help="check a pre-lowered Snake and 13 terminal math results")
+    parser.add_argument("--fixtures", type=Path, help="only write the CI host test models")
+    parser.add_argument("--bench", help="nxrt-bench built with ablate-drift")
+    parser.add_argument("--library", help="Drift plugin built with fusion-ablation")
+    parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--baseline-bench", help="paired comparison baseline nxrt-bench (A)")
+    parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
+    options = parser.parse_args()
+    if options.replay_log:
+        if any((options.fixtures, options.bench, options.library, options.runs,
+                options.baseline_bench, options.baseline_library)):
+            parser.error("--replay-log reads a saved test log and takes no benchmark options")
+        replay_summary(options.replay_log)
+        raise SystemExit(0)
+    if options.baseline_bench or options.baseline_library:
+        if not (options.baseline_bench and options.baseline_library and
+                options.runs > 0 and not options.fixtures):
+            parser.error("paired comparison requires both baseline paths and --runs > 0 without --fixtures")
+    if options.fixtures:
+        options.fixtures.mkdir(parents=True, exist_ok=True)
+        run_suite(options, options.fixtures)
+    elif not options.bench or not options.library or options.runs < 0:
+        parser.error("supply --bench and --library with a nonnegative run count")
+    else:
+        with tempfile.TemporaryDirectory() as tmp:
+            run_suite(options, Path(tmp))

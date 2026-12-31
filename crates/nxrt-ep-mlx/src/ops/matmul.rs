@@ -308,21 +308,6 @@ fn cdist_op(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErro
 }
 
 fn matmul_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    if super::lut4::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::Rules::MlxLut4);
-        return Ok(());
-    }
-    if super::packed::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::packed_rule(n));
-        return Ok(());
-    }
-    if super::qdq::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
-        return Ok(());
-    }
     let a = ctx.resolve(&n.inputs[0])?;
     let b = ctx.resolve(&n.inputs[1])?;
     let y = ctx.binary(mlx::mlx_matmul, a, b)?;
@@ -427,16 +412,6 @@ pub(super) fn grouped_matmul_op(
     n: &NodeDesc,
 ) -> Result<(), MlxError> {
     let trans_b = n.ints.get("transB").copied().unwrap_or(0) != 0;
-    if super::packed::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::packed_rule(n));
-        return Ok(());
-    }
-    if super::qdq::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
-        return Ok(());
-    }
     let x = ctx.resolve(&n.inputs[0])?;
     let xs = ctx.shape_of(x);
     let mut w = ctx.resolve(&n.inputs[1])?;
@@ -609,16 +584,6 @@ fn fused_matmul_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), Mlx
 fn gemm_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
     if integer_gemm_dtype(n.outputs[0].otype) {
         return integer_gemm_op(ctx, n);
-    }
-    if super::packed::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::packed_rule(n));
-        return Ok(());
-    }
-    if super::qdq::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::Rules::MlxQdq);
-        return Ok(());
     }
     let mut a = ctx.resolve(&n.inputs[0])?;
     let mut b = ctx.resolve(&n.inputs[1])?;

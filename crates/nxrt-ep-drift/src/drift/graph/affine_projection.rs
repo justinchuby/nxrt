@@ -63,23 +63,29 @@ impl Plan {
     }
 
     pub fn accepts_words(&self, g: &Graph, id: ValueId) -> bool {
-        self.words.contains(&id)
+        g.value(id).dtype() == DataType::Uint32
+            && !g.uses(id).is_empty()
             && !g.outputs().contains(&id)
-            && g.uses(id)
-                .iter()
-                .all(|&(node, slot)| slot == 0 && self.skip.contains(&node))
+            && g.uses(id).iter().all(|&(node, slot)| {
+                (slot == 0 && self.words.contains(&id) && self.skip.contains(&node))
+                    || (slot == 1
+                        && matches!(
+                            fixed::select(g, g.node(node)),
+                            Some(fixed::Kernel::Embedding(_) | fixed::Kernel::Affine(_))
+                        ))
+            })
     }
 }
 
 pub(super) fn emit(
     g: &Graph,
     node: &Node,
-    p: AffineProjection,
+    p: fixed::banks::Table,
     builder: &mut Builder,
     values: &mut HashMap<ValueId, Value>,
     subgroup: bool,
 ) -> Result<Value> {
-    let a = logical_shape(g, p.activation)?;
+    let a = logical_shape(g, p.input)?;
     let b = [p.rows, p.group_width * p.groups];
     let out = logical_shape(g, p.output)?;
     let geo = GemmGeometry::new(&a, &b, false, true, true).map_err(|e| unsupported(node, e))?;
@@ -103,7 +109,7 @@ pub(super) fn emit(
             "affine projection needs nonempty matrices within signed indexing limits",
         ));
     }
-    let ids = [p.activation, p.words, p.scales, p.offsets];
+    let ids = [p.input, p.words, p.scales, p.offsets];
     let inputs = ids
         .into_iter()
         .map(|id| bind_value(g, builder, values, id))
@@ -250,7 +256,7 @@ fn matrix_eligible(rows: usize, cols: usize, depth: usize, group: usize) -> bool
 
 // Unpack a K tile once for 32 activation rows. The two 16-bit operand
 // tiles and the final FP32 accumulator store reuse the same 4 KiB slab.
-fn matrix_shader(geo: GemmGeometry, p: AffineProjection, elem: &str) -> String {
+fn matrix_shader(geo: GemmGeometry, p: fixed::banks::Table, elem: &str) -> String {
     let GemmGeometry {
         rows,
         n,
@@ -341,11 +347,11 @@ fn rounded_product(elem: &str) -> &'static str {
 pub(super) fn emit_embedding(
     g: &Graph,
     node: &Node,
-    p: AffineEmbedding,
+    p: fixed::banks::Table,
     builder: &mut Builder,
     values: &mut HashMap<ValueId, Value>,
 ) -> Result<(Value, Value)> {
-    let shape = logical_shape(g, p.indices)?;
+    let shape = logical_shape(g, p.input)?;
     let count = nxrt_ir::checked_numel(&shape)
         .ok_or_else(|| unsupported(node, "overflow in embedding index count"))?;
     let width = p.group_width * p.groups;
@@ -360,7 +366,7 @@ pub(super) fn emit_embedding(
             "affine lookup requires nonempty input within signed indexing limits",
         ));
     }
-    let ids = [p.words, p.scales, p.offsets, p.indices];
+    let ids = [p.words, p.scales, p.offsets, p.input];
     let mut inputs = ids
         .into_iter()
         .map(|id| bind_value(g, builder, values, id))
@@ -575,7 +581,7 @@ mod tests {
         for dt in [DataType::Float16, DataType::BFloat16] {
             for bits in [2, 4, 8] {
                 let g = graph(dt, 1, bits);
-                assert!(admits_source(&g) && admits_default_whole_partition(&g));
+                assert!(admits_source(&g) && admits_default_whole_partition(&g, true));
                 let plan = Plan::find(&g);
                 assert_eq!(plan.skip.len(), 5);
                 let p = plan.products[&NodeId(5)];
@@ -678,6 +684,8 @@ mod tests {
                 }
             };
             let g = embedding(dt, 4);
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let g = crate::drift::graph::replay::bound(g, "AffineEmbedding")?;
             let mut kernel = prepare_graph_kernel(
                 Device::open_device(backend.primitive_api.clone(), 0)?,
                 &g,
@@ -790,6 +798,8 @@ mod tests {
                     (9, 17, 61.),
                 ] {
                     let g = projection(dtype, m, n, bits);
+                    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+                    let g = crate::drift::graph::replay::bound(g, "AffineProjection")?;
                     let mut kernel = prepare_graph_kernel(
                         Device::open_device(backend.primitive_api.clone(), 0)?,
                         &g,

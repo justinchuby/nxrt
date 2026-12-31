@@ -5,6 +5,7 @@ pub(in crate::drift) struct FlatStreamRms {
     pub(in crate::drift) scale: ValueId,
     pub(in crate::drift) output: ValueId,
     pub(in crate::drift) norm: NodeId,
+    pub(in crate::drift) epsilon: f32,
     pub(in crate::drift) private_input_view: Option<NodeId>,
     pub(in crate::drift) tokens: i32,
     pub(in crate::drift) streams: i32,
@@ -25,22 +26,12 @@ pub(super) fn match_flat_stream_rms(
     let reshape = graph.node(capture_node(&matched, "expanded").ok()?);
     let norm = graph.node(capture_node(&matched, "normalized").ok()?);
     let input = capture_value(&matched, "input").ok()?;
-    let expand_shape = capture_value(&matched, "expand_shape").ok()?;
     let expanded = capture_value(&matched, "expanded").ok()?;
     let scale = capture_value(&matched, "scale").ok()?;
     let normalized = capture_value(&matched, "normalized").ok()?;
-    let target = capture_value(&matched, "target_shape").ok()?;
     let output = capture_value(&matched, "out").ok()?;
-    if !flatten.attributes.is_empty()
-        || !reshape.attributes.is_empty()
-        || !graph.is_constant_initializer(target)
-        || !graph.is_constant_initializer(expand_shape)
-        || graph.outputs().contains(&normalized)
+    if graph.outputs().contains(&normalized)
         || graph.uses(normalized).as_slice() != [(flatten.id(), 0)]
-        || norm.attr("axis").and_then(|v| v.as_int()) != Some(-1)
-        || norm
-            .attr("stash_type")
-            .is_some_and(|v| v.as_int() != Some(1))
         || !norm
             .attributes
             .keys()
@@ -66,8 +57,15 @@ pub(super) fn match_flat_stream_rms(
         return None;
     }
     let rank = logical_shape(graph, expanded).ok()?.len();
-    crate::layer_normalization::Spec::rms(norm, graph.effective_opset(norm)?, rank)?;
-    Some(FlatStreamRms {
+    plan::replay_standard(graph, reshape)?;
+    plan::replay_standard(graph, flatten)?;
+    let epsilon = crate::layer_normalization::Spec::last_axis_rms_epsilon(
+        norm,
+        graph.effective_opset(norm)?,
+        rank,
+    )?;
+    let m = FlatStreamRms {
+        epsilon,
         input,
         scale,
         output,
@@ -78,7 +76,9 @@ pub(super) fn match_flat_stream_rms(
         private_input_view: (!graph.outputs().contains(&expanded)
             && graph.uses(expanded).as_slice() == [(norm.id(), 0)])
         .then_some(reshape.id()),
-    })
+    };
+    fixed::Flat::from_match(graph, &m)?;
+    Some(m)
 }
 
 pub(super) struct GatedRms {
@@ -123,14 +123,28 @@ pub(super) fn unwrap_private_channel_slice(
             let [Some(inner), Some(shape_val)] = node.inputs() else {
                 return None;
             };
-            if !graph.is_constant_initializer(*shape_val) {
+            let dims = constant_i64(graph, node, 1).ok()?;
+            if !graph.is_constant_initializer(*shape_val)
+                || graph.value(*inner).dtype() != DataType::Float32
+                || nxrt_ir::shape_transform::reshape(
+                    &logical_shape(graph, *inner).ok()?,
+                    &dims,
+                    false,
+                )
+                .ok()?
+                    != logical_shape(graph, val).ok()?
+            {
                 return None;
             }
             to_skip.push(node.id());
             val = *inner;
             continue;
         }
-        if node.op_type != "Slice" {
+        if node.op_type != "Slice"
+            || !node.attributes.is_empty()
+            || !(4..=5).contains(&node.inputs().len())
+            || graph.effective_opset(node)? < 10
+        {
             return None;
         }
         let src = node.inputs().first().copied().flatten()?;
@@ -157,6 +171,11 @@ pub(super) fn unwrap_private_channel_slice(
             || (*end - *start) as usize != expected_len
             || (*end as usize) > src_shape[rank - 1]
         {
+            return None;
+        }
+        let mut expected = src_shape;
+        expected[rank - 1] = expected_len;
+        if logical_shape(graph, val).ok()? != expected {
             return None;
         }
         to_skip.push(node.id());
@@ -232,6 +251,21 @@ pub(super) fn match_gated_rms(
     })
 }
 
+pub(super) fn fp32_bank(graph: &Graph, n: &Node) -> Option<nxrt_ir::dequantize_packed::Metadata> {
+    use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
+    if !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || graph.effective_opset(n) != Some(1)
+        || n.attributes.keys().any(|name| {
+            !matches!(name.as_str(), "format" | "shape" | "output_dtype") && !is_attribute(name)
+        })
+        || ActivationArithmetic::from_node(n).ok()? != ActivationArithmetic::Float32
+    {
+        return None;
+    }
+    nxrt_ir::dequantize_packed::Metadata::from_node(n).ok()
+}
+
 /// Private gate and up projections sharing an activation and packed layout.
 pub(super) struct PackedSwiGluPair {
     pub(super) format: nxrt_ir::dequantize_packed::Format,
@@ -260,10 +294,10 @@ pub(super) fn match_packed_swiglu_pair(
     };
     use nxrt_ir::dequantize_packed::Format;
     let projection = |n: &Node| -> Option<(usize, usize, Format)> {
-        if skipped.contains(&n.id()) || n.version != Some(1) {
+        if skipped.contains(&n.id()) {
             return None;
         }
-        let meta = nxrt_ir::dequantize_packed::Metadata::from_node(n).ok()?;
+        let meta = fp32_bank(graph, n)?;
         let &[columns, depth] = meta.shape() else {
             return None;
         };
@@ -624,51 +658,18 @@ pub(super) fn match_recurrent_gates(
     })
 }
 
-pub(super) struct Q8SplitGate {
-    pub(super) activation: ValueId,
-    pub(super) weights: ValueId,
-    pub(super) groups: usize,
-    pub(super) half_width: usize,
-    pub(super) out0: ValueId,
-    pub(super) out1: ValueId,
-    pub(super) out1_flat: bool,
-    pub(super) apply_sigmoid: bool,
-    pub(super) skipped: Vec<NodeId>,
-}
-
-pub(super) struct Q8KvPair {
-    pub(super) activation: ValueId,
-    pub(super) proj_a: NodeId,
-    pub(super) proj_b: NodeId,
-    pub(super) weights_a: ValueId,
-    pub(super) weights_b: ValueId,
-    pub(super) out_a: ValueId,
-    pub(super) out_b: ValueId,
-}
-
-pub(super) struct Q8HalfPair {
-    pub(super) activation: ValueId,
-    pub(super) q8_proj: NodeId,
-    pub(super) half_proj: NodeId,
-    pub(super) q8_weights: ValueId,
-    pub(super) half_weights: ValueId,
-    pub(super) out_q8: ValueId,
-    pub(super) out_half: ValueId,
-}
-
 pub(super) fn match_q8_split_gate(
     graph: &Graph,
     proj: &Node,
     skipped: &std::collections::HashSet<NodeId>,
-) -> Option<Q8SplitGate> {
+) -> Option<(fixed::Split, Vec<NodeId>)> {
     if skipped.contains(&proj.id())
         || proj.domain() != nxrt_ir::RUNTIME_DOMAIN
         || proj.op_type != nxrt_ir::packed_matmul::OP
-        || proj.version != Some(1)
     {
         return None;
     }
-    let meta = nxrt_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+    let meta = fp32_bank(graph, proj)?;
     let &[n, k] = meta.shape() else {
         return None;
     };
@@ -687,7 +688,11 @@ pub(super) fn match_q8_split_gate(
     }
     let in_shape = logical_shape(graph, *x).ok()?;
     let (&depth, in_prefix) = in_shape.split_last()?;
-    if depth != k || nxrt_ir::checked_numel(in_prefix) != Some(1) {
+    if graph.value(*proj_out).dtype() != DataType::Float32
+        || logical_shape(graph, *proj_out).ok()?.strip_suffix(&[n]) != Some(in_prefix)
+        || depth != k
+        || nxrt_ir::checked_numel(in_prefix) != Some(1)
+    {
         return None;
     }
     let uses = graph.uses(*proj_out);
@@ -709,7 +714,10 @@ pub(super) fn match_q8_split_gate(
     let [Some(grouped)] = reshape.outputs() else {
         return None;
     };
-    if !graph.is_constant_initializer(*shape_init) || graph.outputs().contains(grouped) {
+    if plan::replay_standard(graph, reshape).is_none()
+        || !graph.is_constant_initializer(*shape_init)
+        || graph.outputs().contains(grouped)
+    {
         return None;
     }
     let grouped_shape = logical_shape(graph, *grouped).ok()?;
@@ -739,6 +747,18 @@ pub(super) fn match_q8_split_gate(
             || sl.op_type != "Slice"
             || !sl.overload.is_empty()
             || sl.has_runtime_artifact()
+            || !sl.attributes.is_empty()
+            || !(4..=5).contains(&sl.inputs().len())
+            || graph.effective_opset(sl)? < 10
+            || sl.inputs()[1..].iter().flatten().any(|&v| {
+                !(graph.is_constant_initializer(v)
+                    || graph
+                        .value(v)
+                        .producer()
+                        .is_some_and(|id| plan::constant_parameter(graph, graph.node(id))))
+                    || graph.value(v).dtype() != DataType::Int64
+                    || graph.value(v).shape() != [nxrt_ir::Dim::Static(1)]
+            })
         {
             return None;
         }
@@ -759,6 +779,13 @@ pub(super) fn match_q8_split_gate(
         let [Some(sl_out)] = sl.outputs() else {
             return None;
         };
+        let mut sliced = grouped_shape.clone();
+        *sliced.last_mut()? = half_w;
+        if graph.value(*sl_out).dtype() != DataType::Float32
+            || logical_shape(graph, *sl_out).ok()? != sliced
+        {
+            return None;
+        }
         if *start == 0 && *end == half_w as i64 {
             part0 = Some((sl.id(), *sl_out));
         } else if *start == half_w as i64 && *end == *per_group as i64 {
@@ -787,6 +814,7 @@ pub(super) fn match_q8_split_gate(
                 && !r.has_runtime_artifact()
                 && let [Some(_), Some(sh)] = r.inputs()
                 && graph.is_constant_initializer(*sh)
+                && plan::replay_standard(graph, r).is_some()
                 && let [Some(next)] = r.outputs()
             {
                 skip.push(r.id());
@@ -809,31 +837,36 @@ pub(super) fn match_q8_split_gate(
             && sig.overload.is_empty()
             && !sig.has_runtime_artifact()
             && sig.attributes.is_empty()
+            && sig.inputs() == [Some(out1)]
             && let [Some(sig_out)] = sig.outputs()
+            && graph.value(*sig_out).shape() == graph.value(out1).shape()
         {
             to_skip.push(sig.id());
             out1 = *sig_out;
             apply_sigmoid = true;
         }
     }
-    let out1_flat = tensor(graph, out1).ok()?.shape() == [1, 1, 1, (*groups * half_w) as i32];
-    Some(Q8SplitGate {
+    if [out0, out1]
+        .into_iter()
+        .any(|v| !graph.outputs().contains(&v) && graph.consumers(v).is_empty())
+    {
+        return None;
+    }
+    let op = fixed::Split {
         activation: *x,
         weights: *w,
-        groups: *groups,
-        half_width: half_w,
+        groups: i64::try_from(*groups).ok()?,
         out0,
         out1,
-        out1_flat,
-        apply_sigmoid,
-        skipped: to_skip,
-    })
+        sigmoid: i64::from(apply_sigmoid),
+    };
+    op.geometry(graph)?;
+    Some((op, to_skip))
 }
 
 pub(super) struct Q8VectorInputGate {
     pub(super) activation: ValueId,
     pub(super) gate: ValueId,
-    pub(super) mul_output: ValueId,
     pub(super) weights: ValueId,
     pub(super) output: ValueId,
     pub(super) skipped: Vec<NodeId>,
@@ -851,11 +884,10 @@ pub(super) fn match_q8_vector_input_gate(
     if skipped.contains(&proj.id())
         || proj.domain() != nxrt_ir::RUNTIME_DOMAIN
         || proj.op_type != nxrt_ir::packed_matmul::OP
-        || proj.version != Some(1)
     {
         return None;
     }
-    let meta = nxrt_ir::dequantize_packed::Metadata::from_node(proj).ok()?;
+    let meta = fp32_bank(graph, proj)?;
     let &[n, k] = meta.shape() else {
         return None;
     };
@@ -930,7 +962,9 @@ pub(super) fn match_q8_vector_input_gate(
             let [Some(src), Some(shape_init)] = n.inputs() else {
                 return None;
             };
-            if !graph.is_constant_initializer(*shape_init) {
+            if !graph.is_constant_initializer(*shape_init)
+                || plan::replay_standard(graph, n).is_none()
+            {
                 return None;
             }
             let mut extra = vec![nid];
@@ -947,10 +981,12 @@ pub(super) fn match_q8_vector_input_gate(
                     && tn.op_type == "Transpose"
                     && tn.overload.is_empty()
                     && !tn.has_runtime_artifact()
+                    && tn.attributes.len() == 1
                     && tn.attr("perm").and_then(|v| v.as_ints()) == Some(&[0, 2, 1, 3])
                     && let [Some(tsrc)] = tn.inputs()
                     && let Ok(ts) = logical_shape(graph, *tsrc)
                     && matches!(ts.as_slice(), [1, _, 1, _] | [1, 1, _, _])
+                    && logical_shape(graph, cur).is_ok_and(|v| v == [1, ts[2], ts[1], ts[3]])
                 {
                     extra.push(tid);
                     cur = *tsrc;
@@ -968,14 +1004,15 @@ pub(super) fn match_q8_vector_input_gate(
     } else {
         (*a, *b)
     };
-    Some(Q8VectorInputGate {
+    let m = Q8VectorInputGate {
         activation,
         gate,
-        mul_output: *mul_out,
         weights: *weights,
         output: *output,
         skipped: to_skip,
-    })
+    };
+    fixed::GatedProjection::vector(&m).geometry(graph)?;
+    Some(m)
 }
 
 pub(super) struct Q8ScalarGate {
@@ -1017,10 +1054,7 @@ pub(super) fn match_q8_scalar_gate(
             }
             let proj_id = capture_node(&matched, "proj")?;
             let proj = graph.node(proj_id);
-            if proj.version != Some(1) {
-                return Ok(true);
-            }
-            let Ok(meta) = nxrt_ir::dequantize_packed::Metadata::from_node(proj) else {
+            let Some(meta) = fp32_bank(graph, proj) else {
                 return Ok(true);
             };
             let &[n, k] = meta.shape() else {
@@ -1054,13 +1088,17 @@ pub(super) fn match_q8_scalar_gate(
             if depth != k || in_prefix != out_prefix || gate_prefix != out_prefix {
                 return Ok(true);
             }
-            found = Some(Q8ScalarGate {
+            let m = Q8ScalarGate {
                 activation: x,
                 weights: w,
                 gate_scalar: gate_val,
                 output: *output,
                 proj: proj_id,
-            });
+            };
+            if fixed::GatedProjection::scalar(&m).geometry(graph).is_none() {
+                return Ok(true);
+            }
+            found = Some(m);
             Ok(false)
         },
     );
@@ -1072,7 +1110,7 @@ pub(super) fn permuted_sigmoid_gate(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
-) -> Option<(ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>)> {
+) -> Option<(fixed::PermutedGate, Vec<NodeId>)> {
     if !mul.is_default_domain() || mul.op_type != "Mul" || !mul.attributes.is_empty() {
         return None;
     }
@@ -1099,9 +1137,7 @@ pub(super) fn permuted_sigmoid_gate(
                 HeadView::Flat => capture_value(&matched, "flat")?,
                 HeadView::Grouped => view,
             };
-            let Some((source, geometry @ [groups, channels, width])) =
-                head_view(graph, input, layout)
-            else {
+            let Some((source, [groups, channels, width])) = head_view(graph, input, layout) else {
                 return Ok(true);
             };
             let Some(elements) = groups
@@ -1130,7 +1166,20 @@ pub(super) fn permuted_sigmoid_gate(
             if matches!(layout, HeadView::Flat) {
                 skipped.push(capture_node(&matched, "flat")?);
             }
-            found = Some((source, data, output, geometry, skipped));
+            let op = fixed::PermutedGate {
+                source,
+                data,
+                output,
+                target: r2_shape,
+                flat: match layout {
+                    HeadView::Flat => Some(capture_value(&matched, "r1_shape")?),
+                    HeadView::Grouped => None,
+                },
+            };
+            if op.geometry(graph).is_none() {
+                return Ok(true);
+            }
+            found = Some((op, skipped));
             Ok(false)
         });
         if found.is_some() {

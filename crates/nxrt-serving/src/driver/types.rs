@@ -4,8 +4,8 @@ use std::{sync::Arc, time::Duration};
 
 use anyhow::Context;
 use nxrt_engine::{
-    BatchingCapability, EmbeddingOptions, EncodedAudio, EngineGovernorError, FimConfig,
-    GenerationControl, GovernorSnapshot, ResourceLimit, SchedulerAdmissionError, ToolCallPolicy,
+    BatchingCapability, EmbeddingOptions, EncodedAudio, EngineResourceError, FimConfig,
+    GenerationControl, ResourceLimit, ResourceSnapshot, SchedulerAdmissionError, ToolCallPolicy,
 };
 use nxrt_engine::{
     Engine, GenerateOptions, GenerateRequest, GenerateResult, GenerateToken, SessionId, TokenId,
@@ -409,7 +409,7 @@ pub enum DriverCommand {
         permit: WorkerPermit,
     },
     #[cfg(any(test, feature = "test-support"))]
-    ResourceSnapshot(tokio::sync::oneshot::Sender<anyhow::Result<GovernorSnapshot>>),
+    ResourceSnapshot(tokio::sync::oneshot::Sender<anyhow::Result<ResourceSnapshot>>),
     #[cfg(any(test, feature = "test-support"))]
     MemoryPlanHoldings(
         tokio::sync::oneshot::Sender<Vec<(&'static str, nxrt_memory_api::Tier, u64)>>,
@@ -417,7 +417,7 @@ pub enum DriverCommand {
     SetVramLimit {
         limit: ResourceLimit,
         reply: tokio::sync::oneshot::Sender<
-            anyhow::Result<Result<GovernorSnapshot, EngineGovernorError>>,
+            anyhow::Result<Result<ResourceSnapshot, EngineResourceError>>,
         >,
     },
     #[cfg(any(test, feature = "test-support"))]

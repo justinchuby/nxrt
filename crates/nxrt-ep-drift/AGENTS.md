@@ -30,7 +30,11 @@ larger packed, attention and recurrent matches.
 Finish private graph mutation in `drift/graph/prepare.rs` before indexing.
 Use `selection::Candidate` and `admit!` for closed regions. Include every
 non-anchor result the dispatch publishes. Discover paired state writers in
-`scatter_pairs.rs`. Upgrade competing plans atomically with `selection::combine`.
+`scatter_pairs.rs`. Use typed signatures for paired scatters. Preserve
+shared index expansions and verify the logical broadcast axis before
+donating storage. Replay with fresh outputs must work even for calls
+discovered with aliases. Test graph and kernel controls independently.
+Upgrade competing plans atomically with `selection::combine`.
 Recheck contracted dependencies with `upgrade!`. Reserve `dispatch!` for
 terminal emission or the final callback of a validated candidate. Stage
 observations until compilation succeeds. A declined kernel cannot contribute
@@ -48,3 +52,180 @@ Resolve competing candidates in discovery. Freeze ordered typed steps before
 binding. Keep operation-specific emission beside its rule family and reserve
 late contractions through optimizer Selection. Preserve fallbacks when a
 larger proposal is disabled. Check plan parity and actual emitted dispatches.
+
+## Typed lowering
+
+Represent semantic contractions as versioned ONNX operators with explicit
+ports and checked attributes. Keep discovery records out of the executable
+schedule. Use the same typed decoder for reload and first compilation.
+Binding-dependent upgrades must recheck the original selection and publish
+the replacement signature. Never serialize a storage view or source arena ID.
+Drop the producing graph before exercising the serialized revision.
+
+Use `drift::rewrite::install` for independent graph replacements. Keep
+shared projection retirement atomic across every affected reader. Preserve
+only logical port roles and operator attributes on indexed attention and
+activated normalization. Derive physical dimensions from the current graph
+and recheck the target device at lookup. Bind a ComputePrefix graph body
+by formal port order. Its values use a separate namespace after loading.
+Run the three source controls and the six registry replay fixtures together.
+Never store the Rust decoder, a shader descriptor or an arena ID on the node.
+
+Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
+signatures with `Schedule::fixed`. Recheck typed admission at dispatch.
+Ablating a serialized call must execute its semantics without running source
+discovery again. Test the actual serialized winner under both policies.
+Keep logical projection operands in the signature, including the result of
+any external view. Derive physical bank bindings from the executing graph.
+Test both outputs even when the gate precedes the router in the source.
+
+Check intermediate private calls before any larger region consumes them.
+For streams and visibility, validate logical row lengths before packing.
+Keep BOOL masks internal and test their values through an explicit Cast.
+
+For proposals that a larger kernel can absorb, check policy during selection
+and record a change only when emitting the surviving kernel. Test the
+combined schedule and an input split that restores the smaller kernels.
+
+Express slice positions in logical elements in private schemas. Check the
+complete interval before converting to shader units. Share candidate
+validation between provider passes and the whole-graph compiler. Preserve
+larger attention readouts when selecting gated normalization.
+
+For packed projection compounds, preserve the GGUF format separately from
+activation arithmetic. Check both bank lengths against the logical shape and
+validate inherited opsets at placement and kernel creation. Probe the full
+provider pass order as well as the compiler. Keep unrelated projections
+available to the parallel pass and ablate the graph and kernel separately.
+
+Keep input and output gates distinct when lowering packed projections.
+Validate the actual shape tensor before absorbing a view. Preserve live
+products and leave stream writeback inputs eligible for shared-down fusion.
+Count a gate kernel only when its own dispatch survives the final schedule.
+
+For multi-output packed projections, keep each bias with its own weight
+bank and output identity. Let Selection check computed bias availability
+before scheduling the pair. Test raw and biased readers together, reversed
+result order and counters when a larger QKV program wins.
+
+For grouped Q/gate splits, prove the Slice ranges and final axis from
+immutable parameters. Derive widths from the typed outputs on replay.
+Exercise both raw and activated gates. A joint QKV dispatch owns its
+kernel counter exclusively, even if both component proposals matched.
+
+For mixed Q8 and half pairs, preserve full parallel groups and dependent
+stages. Use dense standalone inputs. If one bias requires reordering,
+move the weight and its result with it, then select shader order by dtype.
+Exercise the runtime binding path as well as compiler replay. The latter
+alone cannot detect an absent input passed through the standalone ABI.
+
+For stream RMS, validate both actual Reshape targets and the last
+normalization axis. Preserve Add association and expose the residual
+only when another reader needs it. Keep internal streams available to
+writeback and n-gram programs. Count a flat kernel only if emitted.
+
+For conditioned n-gram gates, distinguish raw and normalized queries by
+the optional scale operand. Keep the gated value available to subsequent
+residual readers. Check scale, divisor, floor and axis ownership before
+specialization. Verify that only fallback normalization dispatches count.
+
+Keep NgramIndex table validation shared between compact host row lookup
+and Metal dispatch. Reject overridable constants during specialization.
+Count a combined history/index kernel only when history is requested.
+Test EOS boundaries and wrapping integer arithmetic after reload.
+
+For DenseSwiGLU, store logical K × N operands. Reconstruct flat bindings
+for private inputs in mixed and fully lowered partitions. Probe subgroup
+and lane limits before consulting the tile policy. Keep graph selection
+and physical dispatch independently measurable.
+
+For paired cache writes, prove independence even when an update Cast is
+absorbed. Validate the original and converted writer's ports, normalized
+axis and mode before standalone dispatch. Keep alias permission local to
+current bindings. Test both cache results, a rejected second batch and
+retry, plus the separate-writer control.
+
+For private operators, check the effective domain opset after ONNX reload.
+Exercise the final revision after binding upgrades. Require the expected
+call, zero new source discoveries and numerical execution after reload.
+Keep export pruning and serialization out of normal compilation.
+
+Keep V1 diagnostics behind fusion-ablation. Create fresh policy state for
+each diagnostic plugin instance and retain its registration until drop.
+Test compiler choices with the dynamic plugin and actual partition plans.
+Use the same placement criteria in both arms, including subgroup support,
+aligned group geometry and exclusive ownership for spatial Swish.
+
+Keep rewrite and physical controls separate in the
+[Drift matrix](../../scripts/check_drift_ablation.py). Use the in-process
+provider to verify graph changes. Require stable graph operators and a
+changed executable plan for compiler ablation on both routes. Update the
+host replay cases alongside the generated Metal fixtures. Run prerequisite
+passes from the provider pipeline on both arms before checking the target.
+Require the exact remaining operators when a public intermediate prevents
+an epilogue from moving into a private call.
+
+Decode variable expert and state operand groups with `operator::Ports`.
+Keep the original optional slots in the parent signature. Consume each
+enabled group in schema order and reject leftover ports before dispatch.
+
+Use `--verify-reload` on the in-process rewrite arm to qualify the
+private graph and its compiled partition together. Keep source-only
+plugin checks separate. They cannot attest to a private graph export.
+
+Declare shared row-major requirements in `KernelSpec::PORT_LAYOUT`.
+Preserve layout checks on source proposals that precede the private
+opset import. Check terminal standard operands during direct replay.
+Qualify each present port of a reloaded dense call. Perturb one layout
+at a time, require rejection, restore the original layout and execute
+the restored graph. Keep physical filter packing in the binding stage.
+
+Install disjoint calls and their opset with the checked graph transaction
+when editing the caller's graph. Keep multi-stage binding edits on the
+isolated compiler revision until final validation.
+
+Use the same terminal primitive decoder for ordinary emission and private
+graph replay. Verify residual operand and result shapes on the decoded graph.
+Preserve source opportunities when only part of a graph has been lowered.
+Validate static views with the emission geometry checks. Only omit a
+literal after checking every use is a compile-time parameter slot and
+the value is unobservable. Extend the pointwise or view host matrix,
+the Metal numerical reference and the exact replay list in drift-ep.yml
+together.
+
+Resolve private standalone calls and compute anchors with `fixed::select`.
+Keep ABI restrictions after selection. Preserve runtime binding of weights.
+For immutable trailing INT64 recipes, prove the parameter from the typed
+call, retain its value during isolation and validate every binding before
+dispatch. Preserve explicit optional holes. Never bake overridable inputs.
+Cover both the direct kernel and an independently authored Native session
+in the immutable-call matrix, including changed bindings and retry.
+
+For terminal reductions, scans and normalization, share geometry and
+attribute decoders with emission. Preserve ordinary producers for possible
+source fusion. Add new terminal families to the host port tests, independent
+Metal reference and `check_drift_ablation.py --terminal-math` together.
+
+Keep FP32 cache alias admission and flat wire selection on the same
+Attention port proof. Check every use of the cache, including repeated
+ports on one node. Exercise the exact same scratch addresses for prefill
+and decode with optional masks and external KV lengths.
+
+Validate terminal math chains one edge at a time. Only a data input
+may consume an intermediate. Keep both the direct fan-out and shared
+prefix in the Metal and ablation matrices. Retain a negative test for
+arithmetic producers that could still fuse with a reduction.
+
+When adding a post-binding fixture, declare each expected source control
+and count in graph/replay/controls.rs. Keep required decoders invariant.
+Use the provider registry for source passes and compare committed plans.
+Include the exact fixture in the Metal CI replay list. Compare every
+optional call across enabled, individually disabled and reloaded plans.
+Pass mixed inputs via bound_with_inputs in logical port order. Rebuild
+physical spans for each plan and validate any private status output
+before comparing public ports. Keep independent numerical references.
+
+Keep post-binding timing opt-in and test-only. Update the exact Metal
+replay list and the replay log inventory together. Time synchronous
+execution separately from input preparation and validate every sample.
+Report the timing scope and slower variants alongside summaries.

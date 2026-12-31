@@ -16,6 +16,8 @@ pub struct JointClip {
     pub model: JointVideoModel,
     pub batch: usize,
     pub frames: usize,
+    /// Latent [height, width]. Defaults to the checkpoint training extent.
+    pub latent_size: Option<[usize; 2]>,
     pub text_tokens: usize,
 }
 #[derive(Deserialize)]
@@ -56,6 +58,7 @@ struct Cog {
     spatial_interpolation_scale: f32,
     temporal_interpolation_scale: f32,
     use_rotary_positional_embeddings: bool,
+    #[serde(default)]
     use_learned_positional_embeddings: bool,
     patch_bias: Option<bool>,
 }
@@ -105,10 +108,18 @@ impl JointClip {
             .context("invalid joint video width")?;
         let p = c.patch_size;
         let time = c.time_embed_dim;
-        let extent = [c.sample_height, c.sample_width];
+        let training = [c.sample_height, c.sample_width];
+        let extent = self.latent_size.unwrap_or(training);
+        ensure!(
+            p > 0
+                && training
+                    .iter()
+                    .chain(&extent)
+                    .all(|n| *n > 0 && n.is_multiple_of(p)),
+            "expected positive latent and training sizes divisible by patch size {p}, got {extent:?} and {training:?}"
+        );
         ensure!(
             ![
-                p,
                 c.in_channels,
                 c.out_channels,
                 c.text_embed_dim,
@@ -118,7 +129,6 @@ impl JointClip {
                 self.text_tokens
             ]
             .contains(&0)
-                && extent.iter().all(|n| *n > 0 && n.is_multiple_of(p))
                 && (1..=256).contains(&c.num_layers)
                 && c.activation_fn == "gelu-approximate"
                 && c.timestep_activation_fn == "silu"
@@ -176,8 +186,19 @@ impl JointClip {
                 "unsupported CogVideoX patch or offset configuration"
             );
             let positions = if v.use_rotary_positional_embeddings {
+                // Temporal patches slice the upper-left of the frequency grid.
+                // Spatial patches use a centered crop of the training grid.
+                let base = if v.patch_size_t.is_some() {
+                    ensure!(
+                        extent.iter().zip(training).all(|(&n, limit)| n <= limit),
+                        "rotary slice {extent:?} exceeds training grid {training:?}; reduce the latent size"
+                    );
+                    extent
+                } else {
+                    training
+                };
                 Positions::Rotary {
-                    base: extent.map(|n| n / p),
+                    base: base.map(|n| n / p),
                 }
             } else {
                 ensure!(

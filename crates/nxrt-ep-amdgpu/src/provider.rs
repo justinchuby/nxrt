@@ -521,36 +521,16 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        let passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> =
-            if self.governed.is_some() {
-                Vec::new()
-            } else if self.masked_flash_aggregate {
-                vec![
-                    Box::new(rotary_phase::Fuse),
-                    Box::new(cache_attention::MaskedFuse),
-                    Box::new(residual_rms::Fuse),
-                    Box::new(swiglu::Fuse),
-                    Box::new(crate::recurrent_region::paired_q8::Fuse),
-                    Box::new(crate::recurrent_region::Fuse),
-                ]
-            } else if self.masked_flash_graph {
-                vec![Box::new(cache_attention::MaskedFuse)]
-            } else if self.hiprtc.is_ok() {
-                vec![
-                    Box::new(rotary_phase::Fuse),
-                    Box::new(swiglu::Fuse),
-                    Box::new(residual_rms::Fuse),
-                    Box::new(cache_attention::Fuse),
-                ]
-            } else {
-                Vec::new()
-            };
+        let profile = crate::closed::Profile::select(
+            self.governed.is_some(),
+            self.masked_flash_aggregate,
+            self.masked_flash_graph,
+            self.hiprtc.is_ok(),
+        );
         #[cfg(feature = "fusion-ablation")]
-        let passes = {
-            let mut list = passes;
-            self.ablation.register(&mut list);
-            list
-        };
+        let passes = profile.controlled(&self.ablation);
+        #[cfg(not(feature = "fusion-ablation"))]
+        let passes = profile.passes();
         passes
     }
 
@@ -866,7 +846,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         {
             let width = if self.masked_flash_aggregate {
                 Some(
-                    swiglu::replay_width(request.graph, request.node, opset)
+                    swiglu::bind_replay(request.graph, request.node, opset, request.inputs)
                         .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?,
                 )
             } else {
@@ -1186,8 +1166,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 ));
             }
             if let ([shape], [layout]) = (shapes, layouts)
-                && layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+                && !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
             {
                 return KernelMatch::unsupported(
                     "AMD GPU TreeEnsemble requires dense row-major inputs; materialize noncontiguous input before binding",

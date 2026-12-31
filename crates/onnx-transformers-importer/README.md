@@ -47,7 +47,7 @@ against full-prefix evaluation.
 The last argument selects the ports. By default the graph returns all logits
 and KV successors. Set `output_hidden_state: true` for the full hidden segment.
 Use `logits_rows: LogitsRows::Shared("rows")` or `LogitsRows::PerLane("rows")`
-to [select segment rows before projection](../../docs/STATEFUL_INFERENCE.md#select-logits-before-projection).
+to [select segment rows before projection](../../docs/state/STATEFUL_INFERENCE.md#select-logits-before-projection).
 
 The optional INT64 [batch,total_tokens] key mask defaults to absent.
 With `attention_mask_input: Some("attention_mask")`
@@ -2459,7 +2459,10 @@ and emits logits only for the new tokens. Cross-attention reads the encoder
 outputs without retaining a separate cross-attention cache.
 
 `import_t5_encoder_checkpoint` and `import_t5_encoder_batch` accept
-standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. Both take
+standalone `T5EncoderModel` and `UMT5EncoderModel` checkpoints. When both
+default weight files are absent, a declared float16 or bfloat16 dtype also
+accepts the corresponding Diffusers variant (for example,
+`model.fp16.safetensors` or `model.safetensors.index.fp16.json`). Both take
 Int64 token IDs and attention masks. UMT5 defaults to gated GELU and
 requires a separate relative position bias table in each block. T5 uses
 the first block's table throughout the encoder.

@@ -40,20 +40,13 @@ enum Epilogue {
 
 // Four SIMD groups can reuse each input across twice as many outputs on
 // large products. The FP32 epilogue needs one workgroup tile of scratch.
-fn projection_tile(rows: usize, k: usize, n: usize, bytes: usize) -> Option<usize> {
+pub(super) fn projection_tile(rows: usize, k: usize, n: usize, bytes: usize) -> Option<usize> {
     if rows < 4 || !k.is_multiple_of(8) || !n.is_multiple_of(8) {
         return None;
     }
     [64_usize, 32].into_iter().find(|&tile| {
         (tile == 32 || rows.min(k).min(n) >= 128) && tile * tile * size_of::<f32>() <= bytes
     })
-}
-
-pub(super) struct Biased {
-    product: NodeId,
-    bias: ValueId,
-    skip: Option<ValueId>,
-    pub output: ValueId,
 }
 
 static BIAS: LazyLock<Pattern> = LazyLock::new(|| {
@@ -84,8 +77,8 @@ pub(super) fn biased_projections(
     affine: &affine_projection::Plan,
     scratch: usize,
     selection: &mut selection::Selection<'_>,
-    admit: impl Fn() -> bool,
-) -> HashMap<NodeId, Biased> {
+    admit: impl Fn(&fixed::Rounded) -> bool,
+) -> HashMap<NodeId, fixed::Rounded> {
     let mut found = HashMap::new();
     // Reserve longer chains first. A shared or exported bias result can
     // still consume its private product in the shorter pattern.
@@ -138,23 +131,25 @@ pub(super) fn biased_projections(
                 {
                     return Ok(true);
                 }
+                let op = fixed::Rounded {
+                    x: capture_value(&matched, "x")?,
+                    weights: capture_value(&matched, "w")?,
+                    bias,
+                    residual: skip,
+                    output,
+                };
+                if op.geometry(g).is_none() {
+                    return Ok(true);
+                }
                 let members = [product].into_iter().chain(residual.then_some(shifted));
                 if !selection.commit(
                     selection::Candidate::new(add.id(), members),
                     skipped,
-                    &admit,
+                    || admit(&op),
                 ) {
                     return Ok(true);
                 }
-                found.insert(
-                    add.id(),
-                    Biased {
-                        product,
-                        bias,
-                        skip,
-                        output,
-                    },
-                );
+                found.insert(add.id(), op);
                 Ok(false)
             });
         }
@@ -162,27 +157,79 @@ pub(super) fn biased_projections(
     found
 }
 
-impl Biased {
+pub(super) fn projection_scratch(info: &ffi::NxrtDriftDeviceInfo) -> usize {
+    if info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
+        && crate::drift::builder::supports_x(info, 128)
+    {
+        info.max_workgroup_bytes as usize
+    } else {
+        0
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum RoundedKernel {
+    Tiled,
+    SeparateAdds,
+}
+impl RoundedKernel {
+    pub(super) fn select(geo: GemmGeometry, scratch: usize, enabled: impl Fn() -> bool) -> Self {
+        *nxrt_ep_api::registry::select_kernel(&[Self::Tiled, Self::SeparateAdds], |kind| match kind
+        {
+            Self::Tiled => projection_tile(geo.rows, geo.k, geo.n, scratch).is_some() && enabled(),
+            Self::SeparateAdds => true,
+        })
+        .expect("separate narrow Adds are always registered")
+        .implementation
+    }
+}
+
+impl fixed::Rounded {
     pub(super) fn emit(
         &self,
         g: &Graph,
+        node: &Node,
         builder: &mut Builder,
         values: &mut HashMap<ValueId, Value>,
+        subgroup: bool,
+        kernel: RoundedKernel,
     ) -> Result<Value> {
-        let node = g.node(self.product);
-        let mut projection = Projection::parse(g, node).expect("matched projection");
-        projection.epilogue = if self.skip.is_some() {
-            Epilogue::RoundedBiasResidual
-        } else {
-            Epilogue::RoundedBias
+        let fused = kernel == RoundedKernel::Tiled;
+        let projection = Projection {
+            dtype: g.value(self.x).dtype(),
+            trans_b: true,
+            epilogue: if !fused {
+                Epilogue::None
+            } else if self.residual.is_some() {
+                Epilogue::RoundedBiasResidual
+            } else {
+                Epilogue::RoundedBias
+            },
         };
         let inputs = node
             .input_values()
-            .chain([self.bias])
-            .chain(self.skip)
             .map(|id| bind_value(g, builder, values, id))
             .collect::<Result<Vec<_>>>()?;
-        projection.emit(g, node, builder, &inputs, self.output, true)
+        if fused {
+            return projection.emit(g, node, builder, &inputs, self.output, subgroup);
+        }
+        let mut result = projection.emit(g, node, builder, &inputs[..2], self.output, subgroup)?;
+        for (v, rhs) in [self.bias]
+            .into_iter()
+            .chain(self.residual)
+            .zip(&inputs[2..])
+        {
+            result = operators::packed_binary(
+                g,
+                builder,
+                node,
+                [(self.output, &result), (v, rhs)],
+                self.output,
+                subgroup,
+                crate::ADD_CODE,
+            )?;
+        }
+        Ok(result)
     }
 }
 
@@ -306,6 +353,31 @@ impl Projection {
         output: ValueId,
         subgroup: bool,
     ) -> Result<Value> {
+        self.emit_dense(
+            node,
+            builder,
+            inputs,
+            self.geometry(g, node, output)?,
+            tensor(g, output)?,
+            subgroup,
+        )
+    }
+    pub(super) fn transposed(dtype: DataType) -> Self {
+        Self {
+            dtype,
+            trans_b: true,
+            epilogue: Epilogue::None,
+        }
+    }
+    pub(super) fn emit_dense(
+        &self,
+        node: &Node,
+        builder: &mut Builder,
+        inputs: &[Value],
+        geo: GemmGeometry,
+        target: Tensor,
+        subgroup: bool,
+    ) -> Result<Value> {
         let arity = match self.epilogue {
             Epilogue::None => 2,
             Epilogue::GemmBias | Epilogue::RoundedBias => 3,
@@ -317,7 +389,7 @@ impl Projection {
                 "expected the declared projection operands",
             ));
         }
-        let geo = self.geometry(g, node, output)?;
+
         let GemmGeometry { rows, k, n, .. } = geo;
         let mut ports = Vec::new();
         for ((name, value), count) in [c"x", c"weights", c"bias", c"residual"]
@@ -353,15 +425,8 @@ impl Projection {
         let (source, grid, group) = self.shader(geo, tile, reduce);
         // SAFETY: all handles span ceil(numel/2) words. Each result element
         // has one writer. Only the final lane initializes an odd padding half.
-        let result = unsafe {
-            builder.shader(
-                &source,
-                &ports,
-                &[(c"output", tensor(g, output)?)],
-                Some(grid),
-                group,
-            )
-        }?;
+        let result =
+            unsafe { builder.shader(&source, &ports, &[(c"output", target)], Some(grid), group) }?;
         Ok(result[0].clone())
     }
 
@@ -621,7 +686,7 @@ mod tests {
                 &Default::default(),
                 16384,
                 &mut selection::Selection::new(g, &g.topological_order().unwrap()),
-                || true,
+                |_| true,
             );
             (found.len(), skipped.len())
         };
@@ -642,6 +707,62 @@ mod tests {
                 assert_eq!(plan(&biased_graph(dtype, 3, reverse, true)), (0, 0));
             }
         }
+    }
+
+    #[test]
+    fn rounded_dispatch_checks_scratch_before_observing_policy() {
+        let geo = GemmGeometry::new(&[1, 31, 128], &[136, 128], false, true, true).unwrap();
+        let min = 32 * 32 * size_of::<f32>();
+        assert_eq!(
+            RoundedKernel::select(geo, min - 1, || panic!(
+                "ineligible device must not report a skip"
+            )),
+            RoundedKernel::SeparateAdds
+        );
+        assert_eq!(
+            RoundedKernel::select(geo, min, || false),
+            RoundedKernel::SeparateAdds
+        );
+        assert_eq!(
+            RoundedKernel::select(geo, min, || true),
+            RoundedKernel::Tiled
+        );
+    }
+
+    #[test]
+    fn rounded_projection_rechecks_wire_ports_and_add_order() -> anyhow::Result<()> {
+        for residual in [false, true] {
+            let mut g = biased_graph(DataType::Float16, 31, true, residual);
+            FuseRounded.run(&mut g, &PassContext::new())?;
+            assert_eq!(g.nodes().len(), 1);
+            let n = g.nodes().values().next().unwrap();
+            assert_eq!(n.op_type, "RoundedProjection");
+            assert!(standalone_graph_op(&g, n));
+            assert_eq!(n.input_values().collect::<Vec<_>>(), g.inputs());
+            let ids = g.inputs().to_vec();
+            let mut malformed = g.clone();
+            malformed
+                .value_mut(ids[2])
+                .set_tensor_facts(DataType::Float16, static_shape([136, 1]));
+            assert!(!admits_source(&malformed));
+            let mut mixed = g.clone();
+            mixed
+                .value_mut(ids[0])
+                .set_tensor_facts(DataType::BFloat16, static_shape([1, 31, 128]));
+            assert!(!admits_source(&mixed));
+            if residual {
+                g.value_mut(ids[3])
+                    .set_tensor_facts(DataType::Float16, static_shape([1, 136, 31]));
+                assert!(!admits_source(&g));
+            }
+        }
+        let mut g = biased_graph(DataType::Float16, 31, false, false);
+        g.node_mut(NodeId(0))
+            .attributes_mut()
+            .insert("alpha".into(), Attribute::Float(0.5));
+        FuseRounded.run(&mut g, &PassContext::new())?;
+        assert_eq!(g.nodes().len(), 2);
+        Ok(())
     }
 
     #[test]
@@ -688,6 +809,38 @@ mod tests {
                         dtype,
                         0xdead,
                     )?;
+                    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+                    for (residual, expected) in [(false, &biased), (true, &actual)] {
+                        use crate::drift::tests::decoder_block::host_run;
+                        check_replay(
+                            biased_graph(dtype, rows, reverse, residual),
+                            crate::fusion::Rules::DriftHalfBias,
+                            "RoundedProjection",
+                            |exe| {
+                                let pack = |v: &[u16]| {
+                                    v.chunks_exact(2)
+                                        .map(|pair| {
+                                            f32::from_bits(
+                                                u32::from(pair[0]) | (u32::from(pair[1]) << 16),
+                                            )
+                                        })
+                                        .collect::<Vec<_>>()
+                                };
+                                let mut buffers = data.iter().map(|d| pack(d)).collect::<Vec<_>>();
+                                buffers.push(vec![f32::NAN; expected.len() / 2]);
+                                let slots = if residual { 4 } else { 3 };
+                                host_run(exe, &mut buffers, &[0, 1, 2, 3][..slots], &[4])?;
+                                assert!(
+                                    buffers[4]
+                                        .iter()
+                                        .zip(pack(expected))
+                                        .all(|(a, b)| a.to_bits() == b.to_bits()),
+                                    "replay changed {dtype:?} rows={rows} reversed={reverse} residual={residual}"
+                                );
+                                Ok(())
+                            },
+                        )?;
+                    }
                     for (i, &value) in actual.iter().enumerate() {
                         let shifted = encode(decode(product[i]) + decode(data[2][i % 136]));
                         assert_eq!(biased[i], shifted, "bias {dtype:?} element {i}");
@@ -804,7 +957,7 @@ mod tests {
     fn half_projection_checks_attributes_and_geometry() {
         let mut g = graph(DataType::Float16, 3, 8, 16, true, true);
         assert!(admits_source(&g));
-        assert!(admits_default_whole_partition(&g));
+        assert!(admits_default_whole_partition(&g, true));
         g.node_mut(NodeId(0))
             .attributes_mut()
             .insert("alpha".into(), Attribute::Float(0.5));

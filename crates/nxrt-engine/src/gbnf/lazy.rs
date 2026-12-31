@@ -846,8 +846,8 @@ mod tests {
      {
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor as _, ProcessMemoryLimits,
-            ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority as _, MemoryLedger,
+            ProcessMemoryLimits,
         };
         use std::sync::Arc;
         let tokenizer = tokenizer_pieces(&[(22, "<0xC3>"), (23, "<0xA9>")]);
@@ -859,12 +859,12 @@ mod tests {
         .unwrap()
         .pieces;
         let length = utf8_workspace_length(&pieces).unwrap();
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 1024,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,

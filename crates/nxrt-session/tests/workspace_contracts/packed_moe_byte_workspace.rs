@@ -2,7 +2,7 @@
 use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, RUNTIME_DOMAIN, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 use std::sync::Arc;
@@ -71,13 +71,13 @@ fn native_packed_moe_defers_metadata_and_admits_exact_layout_then_reuses_one_own
                 + selected;
             let exact = (existing.next_multiple_of(std::mem::align_of::<usize>()) + routing) as u64;
             for budget in [exact - 1, exact] {
-                let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                     DeviceKey::HOST,
                     0,
                     budget,
                     0,
                 )));
-                let manager = ProcessMemoryManager::new().unwrap();
+                let manager = AllocationRegistry::new().unwrap();
                 let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
                 let resources = nxrt_ep_cpu::CpuMemoryResources::new(
                     nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13))

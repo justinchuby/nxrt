@@ -1,6 +1,6 @@
 use super::*;
 use crate::{Engine, EngineConfig, EngineDecodeBackend, NativePluginHostArenaCapacities};
-use nxrt_memory_governor::ProcessMemoryManager;
+use nxrt_memory_governor::AllocationRegistry;
 use std::collections::BTreeSet;
 
 fn capacities(bytes: u64) -> NativePluginHostArenaCapacities {
@@ -128,7 +128,7 @@ fn package_with_external_layout(
 }
 
 // These are retained native arena grants, not a count of all transient loans or RSS.
-fn arena_grants(manager: &ProcessMemoryManager, minimum: u64) -> BTreeSet<u64> {
+fn arena_grants(manager: &AllocationRegistry, minimum: u64) -> BTreeSet<u64> {
     manager
         .snapshot()
         .unwrap()
@@ -139,8 +139,8 @@ fn arena_grants(manager: &ProcessMemoryManager, minimum: u64) -> BTreeSet<u64> {
         .collect()
 }
 
-fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResourceGovernor> {
-    crate::EngineResourceGovernor::new(
+fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResources> {
+    crate::EngineResources::new(
         crate::ResourceLimits {
             host_ram_limit: crate::ResourceLimit::Bytes(host_bytes),
             vram_limit: crate::ResourceLimit::Bytes(1 << 20),
@@ -155,7 +155,7 @@ fn governor(host_bytes: u64) -> anyhow::Result<crate::EngineResourceGovernor> {
 
 fn decoder(
     path: &Path,
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     host_arenas: NativePluginHostArenaCapacities,
 ) -> anyhow::Result<NativeDecodeSession> {
     decoder_on(path, governor, plugin(Some(host_arenas)))
@@ -163,7 +163,7 @@ fn decoder(
 
 fn decoder_on(
     path: &Path,
-    governor: &crate::EngineResourceGovernor,
+    governor: &crate::EngineResources,
     device: NativeDecodeDevice,
 ) -> anyhow::Result<NativeDecodeSession> {
     let io = tiny_decoder_io();
@@ -174,7 +174,7 @@ fn decoder_on(
             onnx_load_limits: &nxrt_loader::OnnxLoadLimits::default(),
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
             parameter_overlay_sources: &[],
             external_mapping_admission: Some(governor.mapping_admission()),
@@ -185,7 +185,7 @@ fn decoder_on(
             #[cfg(feature = "native-cuda")]
             cuda_memory_governor: Arc::new(governor.memory().clone()),
             #[cfg(feature = "native-cuda")]
-            process_memory_manager: governor.process_memory_manager(),
+            process_memory_manager: governor.allocation_registry(),
             io: Some(&io),
             metadata_max_len: Some(16),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,
@@ -234,7 +234,7 @@ fn engine_mode(scoped: bool) -> anyhow::Result<()> {
         engine.native_session.is_some(),
         "use the actual decoder loader"
     );
-    let manager = engine.governor.process_memory_manager();
+    let manager = engine.governor.allocation_registry();
     let ids = arena_grants(&manager, 8 << 20);
     assert_eq!(ids.len(), if scoped { 3 } else { 0 });
     for _ in 0..2 {
@@ -287,7 +287,7 @@ fn plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas() -> a
     preferred.step_workspace = nxrt_ep_api::CapacityRange::new(4 << 20, 8 << 20)?;
     let mut recovered = decoder(&path, &small, preferred)?;
     assert_eq!(
-        arena_grants(&small.process_memory_manager(), 4 << 20).len(),
+        arena_grants(&small.allocation_registry(), 4 << 20).len(),
         3,
         "oversized group preferences must leave three live minimum-fit arenas"
     );
@@ -295,7 +295,7 @@ fn plugin_scope_shortage_recovers_and_new_sessions_own_independent_arenas() -> a
     drop(recovered);
 
     let shared = governor(96 << 20)?;
-    let manager = shared.process_memory_manager();
+    let manager = shared.allocation_registry();
     let config = capacities(8 << 20);
     let mut first = decoder(&path, &shared, config)?;
     let first_ids = arena_grants(&manager, 8 << 20);

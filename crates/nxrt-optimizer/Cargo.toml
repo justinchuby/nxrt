@@ -9,9 +9,10 @@ keywords = ["onnx", "optimizer", "fusion", "inference", "runtime"]
 categories = ["science", "compilers"]
 
 [features]
-fusion-ablation = []
+fusion-ablation = ["dep:serde_json"]
 
 [dependencies]
+serde_json = { workspace = true, optional = true }
 nxrt-ir = { workspace = true }
 nxrt-tracer = { workspace = true }
 thiserror = { workspace = true }

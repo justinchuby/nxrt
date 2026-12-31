@@ -64,7 +64,7 @@ pub(crate) struct NativeAdapterRuntime {
 impl NativeAdapterRuntime {
     pub(crate) fn new(
         catalogue: NativeAdapterCatalogue,
-        authority: Rc<dyn MemoryGovernor>,
+        authority: Rc<dyn MemoryAuthority>,
     ) -> Self {
         let catalogue = Rc::new(catalogue);
         let mut cache = AdapterCache::new(authority);
@@ -313,7 +313,7 @@ impl NativeAdapterPlan {
     pub(crate) fn inspect(
         root: &Path,
         service: Arc<AdapterServiceContract>,
-        authority: &dyn MemoryGovernor,
+        authority: &dyn MemoryAuthority,
         startup: Option<super::startup::StartupSources>,
     ) -> anyhow::Result<Self> {
         let service = startup.unwrap_or_else(|| super::startup::StartupSources::authored(service));
@@ -465,7 +465,7 @@ impl NativeAdapterPlan {
     pub(crate) fn resolve(
         self,
         native: &crate::native_decode::NativeDecodeSession,
-        authority: &dyn MemoryGovernor,
+        authority: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeAdapterCatalogue> {
         let AdapterTargetRequest::Discover {
             source_storage,
@@ -529,7 +529,7 @@ impl NativeAdapterPlan {
     }
 }
 
-fn reserve(authority: &dyn MemoryGovernor, bytes: usize) -> anyhow::Result<MemoryLease> {
+fn reserve(authority: &dyn MemoryAuthority, bytes: usize) -> anyhow::Result<MemoryLease> {
     authority.reserve(nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, Holder::CpuDerivedWeights.role(), Holder::CpuDerivedWeights.id())
         .context("admit Native automatic adapter catalogue metadata before allocating derived source/target descriptors; release Host owners or increase the Host budget")
 }

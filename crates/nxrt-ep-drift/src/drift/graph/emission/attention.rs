@@ -6,9 +6,13 @@ impl Emitter<'_, '_> {
         attention: crate::attention::AttentionSpec,
         sparse: Option<(ValueId, usize)>,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        let graph = if sparse.is_some() {
+            self.revision.graph()
+        } else {
+            self.plan.graph
+        };
         let node = graph.node(id);
-        let shapes = node
+        let mut shapes = node
             .inputs()
             .iter()
             .map(|slot| {
@@ -17,7 +21,16 @@ impl Emitter<'_, '_> {
                     .map(|shape| shape.unwrap_or_default())
             })
             .collect::<Result<Vec<_>>>()?;
-        if half_attention::is_half(graph, node) {
+        if let Some((_, width)) = sparse {
+            if !self.plan.subgroup || !crate::drift::builder::supports_x(self.device_info, 128) {
+                return Err(unsupported(
+                    node,
+                    "sparse attention requires a 128-thread subgroup kernel",
+                ));
+            }
+            shapes[3] = vec![1, 1, shapes[3][1], width];
+        }
+        if sparse.is_none() && half_attention::is_half(graph, node) {
             let inputs = node
                 .inputs()
                 .iter()
@@ -37,6 +50,9 @@ impl Emitter<'_, '_> {
             self.inputs.values.extend(node.output_values().zip(result));
             return Ok(());
         }
+        let mut attention = attention;
+        let fixed_lengths = uniform_attention_length(graph, node)
+            .is_some_and(|length| attention.fold_full_lengths(&shapes, length));
         let sparse_source = sparse;
         let inputs = node
             .inputs()
@@ -44,7 +60,7 @@ impl Emitter<'_, '_> {
             .zip(&shapes)
             .enumerate()
             .map(|(idx, (slot, shape))| {
-                if idx == 3 && sparse_source.is_some() {
+                if (idx == 3 && sparse_source.is_some()) || (idx == 6 && fixed_lengths) {
                     return Ok(None);
                 }
                 let empty_cache = shape.contains(&0);
@@ -65,7 +81,7 @@ impl Emitter<'_, '_> {
         if node.inputs().iter().enumerate().any(|(slot, id)| {
             id.is_some_and(|id| {
                 graph.value(id).dtype() != DataType::Float32
-                    && !(slot == 3 && bool_mask)
+                    && !(slot == 3 && (bool_mask || sparse.is_some()))
                     && !(slot == 6 && graph.value(id).dtype() == DataType::Int64)
             })
         }) || node
@@ -181,17 +197,18 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn visibility(&mut self, id: NodeId) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
+    pub(super) fn visibility(&mut self, op: fixed::streams::Visibility) -> Result<()> {
+        let graph = self.revision.graph();
+        let output = &op.mask;
+        let source = bind_value(
+            graph,
+            &mut self.builder,
+            &mut self.inputs.values,
+            op.indices,
+        )?;
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;
         if self.plan.fused_visibility_bound
-            && !self.plan.skipped_views.contains(&id)
-            && is_drift_op(node, crate::drift::visibility::OP)
-            && let ([Some(source)], [Some(output)]) = (node.inputs(), node.outputs())
-            && graph.value(*source).dtype() == DataType::Int64
-            && graph.value(*output).dtype() == DataType::Bool
             && let [1, 1, width] = logical_shape(graph, *output)?.as_slice()
             && (1025..=1_048_576).contains(width)
             && width.is_multiple_of(4)
@@ -212,7 +229,6 @@ impl Emitter<'_, '_> {
             })
             && dispatch!(DriftVisibilityBound, api)
         {
-            let source = bind_value(graph, &mut self.builder, &mut self.inputs.values, *source)?;
             let (mask, limit) = crate::drift::visibility::emit_mask(
                 &mut self.builder,
                 &source,
@@ -225,6 +241,9 @@ impl Emitter<'_, '_> {
                 .insert(*output, limit.expect("visibility emits one limit"));
             return Ok(());
         }
-        self.operator(id)
+        let mask =
+            crate::drift::visibility::emit(&mut self.builder, &source, tensor(graph, *output)?)?;
+        self.inputs.values.insert(*output, mask);
+        Ok(())
     }
 }

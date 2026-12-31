@@ -4,7 +4,6 @@
 use super::*;
 use std::collections::HashSet;
 pub(super) struct FusedConvLa {
-    pub(super) conv_id: NodeId,
     pub(super) conv_x: ValueId,
     pub(super) conv_w: ValueId,
     pub(super) conv_past: ValueId,
@@ -19,15 +18,16 @@ pub(super) struct TokenMajorConv {
     pub(super) out: ValueId,
     pub(super) valid_present: Option<(ValueId, ValueId)>,
 }
-pub(super) type PermutedGate = (ValueId, ValueId, ValueId, [i32; 3], Vec<NodeId>);
 
 mod combine_projections;
 mod gates;
+pub(crate) use gates::FuseGatedRms;
 mod linear_attention;
 mod pair_quantized;
 mod projections;
 mod routed_experts;
 mod state_updates;
+mod terminal_math;
 mod terminal_regions;
 pub(super) struct Writeback {
     pub(super) gate: Option<(ValueId, i32, u32, u32)>,
@@ -49,74 +49,20 @@ pub(super) struct Step {
 }
 pub(super) enum Operation {
     Reserved,
-    Kernel(Box<Kernel>),
-    Visibility,
+
+    Fixed(NodeId),
+    SampleLogits,
     ConvPrefix((NodeId, NodeId, ValueId, i32)),
-    CausalConv(Option<Box<TokenMajorConv>>),
-    Recurrence(Box<Recurrence>),
-    Attention(
-        Box<crate::attention::AttentionSpec>,
-        Option<(ValueId, usize)>,
-    ),
+    CausalConv,
+    Recurrence,
+    Attention(Box<crate::attention::AttentionSpec>),
     View,
     Layout,
     Standard,
 }
-impl Operation {
-    fn kernel(k: Kernel) -> Self {
-        Self::Kernel(Box::new(k))
-    }
-}
-pub(super) enum Kernel {
-    Embedding(nxrt_ir::affine_projection::AffineEmbedding),
-    Affine(nxrt_ir::affine_projection::AffineProjection),
-    Writeback(Writeback),
-    StreamTail(crate::drift::stream_writeback::ProjectionTail),
-    RotaryRms(
-        (
-            crate::drift::rotary_layout::RotaryLayout,
-            crate::drift::rotary_layout::RotaryLayout,
-        ),
-    ),
-    QkvGate((Q8SplitGate, Q8KvPair, NodeId)),
-    SwiGluRouter((PackedSwiGluPair, [ProjectionPort; 2])),
-    Rotary(crate::drift::rotary_layout::RotaryLayout),
-    Router(RouterProjection),
-    RoutedExpert(RouterProjection, Option<(Q8ScalarGate, usize)>),
-    SharedDown((Q8ScalarGate, usize)),
-    Filter(ValueId),
-    PermutedGate(PermutedGate),
-    PairedProjection([ProjectionPort; 2]),
-    PackedRhs(
-        (
-            crate::drift::packed_rhs_matmul::Match,
-            Option<ValueId>,
-            Option<crate::drift::packed_rhs_matmul::MaskedScores>,
-        ),
-    ),
-    DirectMatMul(ValueId),
-    BiasedProjection(half_projection::Biased),
-    SplitGate(math29::split::Gate),
-    FlatPair(flat_swiglu::Pair),
-    SampleLogits,
-    ProjectionSlices,
-    NgramGate(crate::drift::prologue_fusion::FusedConditionedNgramGate),
-    ResidualRms(crate::drift::prologue_fusion::FusedResidualAddRms),
-    NgramHash(crate::drift::prologue_fusion::FusedNgramHash),
-    FlatNorm(FlatStreamRms),
-    SplitProjection(Q8SplitGate),
-    KvPair(Q8KvPair),
-    HalfPair(Q8HalfPair),
-    ScatterPair((NodeId, NodeId)),
-    TensorScatterPair((NodeId, NodeId)),
-    PackedSwiGlu(PackedSwiGluPair),
-    GatedProjection(Q8ScalarGate),
-    InputGate(Q8VectorInputGate),
-    GatedNorm(GatedRms),
-    Snake(snake::Snake),
-    L2Norm(ValueId),
-}
+
 pub(super) struct LoweringPlan<'g> {
+    pub(super) program: super::emission::private::Revision<'g>,
     pub(super) steps: Vec<Step>,
     pub(super) layout: Layout<'g>,
 }
@@ -155,6 +101,305 @@ struct Discovery<'g> {
     state: state_updates::Candidates,
     terminal: terminal_regions::Candidates,
 }
+impl<'g> Layout<'g> {
+    fn new(graph: &'g Graph, order: &[NodeId], subgroup: bool) -> Result<Self> {
+        let selection = selection::Selection::new(graph, order);
+        let matcher = MatchSession::new(graph)
+            .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
+        // A mixed partition can contain a lowered pair alongside ordinary
+        // nodes. Reconstruct direct bank bindings on both compiler entries.
+        let mut ordered_weight_layouts = HashMap::new();
+        for node in graph
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "DenseSwiGLU")
+        {
+            let Some(fixed::Kernel::Dense(op)) = fixed::select(graph, node) else {
+                continue;
+            };
+            if let Some(bank) = op.bank(graph) {
+                for w in [op.gate, op.up] {
+                    if graph.inputs().contains(&w)
+                        && graph.num_uses(w) == 1
+                        && !selection::observable(graph, w)
+                    {
+                        ordered_weight_layouts.insert(w, bank);
+                    }
+                }
+            }
+        }
+        Ok(Self {
+            l2_sources: Default::default(),
+            fused_visibility_bound: Default::default(),
+            matcher,
+            recurrent_layouts: Default::default(),
+            flat_cache_layouts: Default::default(),
+            tail_layouts: Default::default(),
+            packed_cache_casts: Default::default(),
+            packed_update_casts: Default::default(),
+            half_conv_casts: Default::default(),
+            in_place_scatter_outputs: Default::default(),
+            gate_views: Default::default(),
+            skipped_views: Default::default(),
+            selection,
+            conv_norm_pairs: Default::default(),
+            ordered_weight_layouts,
+            bounded_decode_keys: Default::default(),
+            parallel_mask_bounds: Default::default(),
+            aliased_inputs: Default::default(),
+            graph,
+            subgroup,
+        })
+    }
+}
+
+// A decoded graph can contain malformed standard nodes even if every
+// private call is valid. Verify the remaining views and arithmetic before planning.
+pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+    if !n.is_default_domain()
+        || !n.overload.is_empty()
+        || n.has_runtime_artifact()
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, n)
+    {
+        return None;
+    }
+    let version = graph.effective_opset(n)?;
+    let [Some(out)] = n.outputs() else {
+        return None;
+    };
+    let shape = |id| {
+        (graph.try_value(id)?.dtype() == DataType::Float32)
+            .then(|| logical_shape(graph, id).ok())?
+    };
+    if (math29::parse(graph, n, version).is_some() || packed_swish(graph, n, version).is_some())
+        && n.input_values()
+            .chain(n.output_values())
+            .all(|id| logical_shape(graph, id).is_ok())
+    {
+        return Some(());
+    }
+    if let Some(primitive) = pointwise(n, version) {
+        let expected = match (primitive, n.inputs()) {
+            (Pointwise::Unary(_) | Pointwise::Shader(_), [Some(x)]) => shape(*x)?,
+            (Pointwise::Binary(_), [Some(x), Some(y)]) => {
+                let (lhs, rhs) = (shape(*x)?, shape(*y)?);
+                let dims = nxrt_ir::broadcast_shapes(&lhs, &rhs).ok()?;
+                if dims.len() > 4 {
+                    crate::folded_broadcast(&[&lhs, &rhs])?;
+                }
+                dims
+            }
+            _ => return None,
+        };
+        return (expected == shape(*out)?).then_some(());
+    }
+    if let [Some(x)] = n.inputs() {
+        let supported = match n.op_type.as_str() {
+            "Swish" => crate::elementwise::swish_alpha(n, version).is_some(),
+            "Gelu" if version >= 20 => {
+                n.attributes.is_empty()
+                    || (n.attributes.len() == 1
+                        && matches!(n.attr("approximate")?.as_str()?, "none" | "tanh"))
+            }
+            _ => false,
+        };
+        if supported {
+            return (shape(*x)? == shape(*out)?).then_some(());
+        }
+    }
+    if let [Some(gate), Some(up)] = n.inputs()
+        && nxrt_ir::standard_math::gated(n, version).is_some()
+        && math29::standalone(graph, n)
+    {
+        let dims = shape(*gate)?;
+        return (dims == shape(*up)? && dims == shape(*out)?).then_some(());
+    }
+    if terminal_math::accepts(graph, n, version, *out) {
+        return Some(());
+    }
+    if version < 14 {
+        return None;
+    }
+    if is_static_view(n) || matches!(n.op_type.as_str(), "Concat" | "Transpose") {
+        return replay_view(graph, n, version, *out);
+    }
+    if !n.attributes.is_empty()
+        && !(n.op_type == "Cast" && n.attributes.len() == 1 && n.attr("to").is_some())
+    {
+        return None;
+    }
+    let expected = match (n.op_type.as_str(), n.inputs()) {
+        ("Greater", [Some(x), Some(y)])
+            if graph.value(*x).dtype() == DataType::Int64
+                && graph.value(*y).dtype() == DataType::Int64
+                && graph.value(*out).dtype() == DataType::Bool =>
+        {
+            let dims = nxrt_ir::broadcast_shapes(
+                &logical_shape(graph, *x).ok()?,
+                &logical_shape(graph, *y).ok()?,
+            )
+            .ok()?;
+            return (dims == logical_shape(graph, *out).ok()?).then_some(());
+        }
+        ("Cast", [Some(x)])
+            if graph.value(*x).dtype() == DataType::Bool
+                && crate::cast::cast_target(n, graph.effective_opset(n)?)
+                    == Some(DataType::Float32) =>
+        {
+            logical_shape(graph, *x).ok()?
+        }
+        _ => return None,
+    };
+    (expected == shape(*out)?).then_some(())
+}
+
+// INT64 axes, shape targets and gate scalars may be Constant nodes. The typed
+// consumer validates their payload. Omit a dispatch only for parameters
+// with no observable result and no other readers.
+pub(super) fn constant_parameter(g: &Graph, n: &Node) -> bool {
+    let [Some(id)] = n.outputs() else {
+        return false;
+    };
+    n.is_default_domain()
+        && n.op_type == "Constant"
+        && n.inputs().is_empty()
+        && n.overload.is_empty()
+        && !n.has_runtime_artifact()
+        && g.effective_opset(n).is_some_and(|v| v >= 13)
+        && n.attributes.len() == 1
+        && g.try_value(*id).is_some_and(|v| {
+            v.dtype() == DataType::Int64
+                || (v.dtype() == DataType::Float32 && g.consumers(*id).is_empty())
+        })
+        && !g.inputs().contains(id)
+}
+
+// Specialization may encode the final use as an attribute, leaving a dead literal.
+fn fixed_parameter(g: &Graph, n: &Node) -> bool {
+    let [Some(id)] = n.outputs() else {
+        return false;
+    };
+    constant_parameter(g, n)
+        && !selection::observable(g, *id)
+        && g.uses(*id).iter().all(|&(user, slot)| {
+            let reader = g.node(user);
+            // replay_standard validates every view's payload and shape.
+            // Only parameter slots can be omitted from the executable.
+            if slot > 0 && is_static_view(reader) && reader.op_type != "Gather" {
+                return true;
+            }
+            // Standard reductions read their axes at compile time. The
+            // complete call is checked independently in replay_standard.
+            if slot == 1 && graph_reduction(g, reader).is_some() {
+                return true;
+            }
+            match fixed::select(g, reader) {
+                Some(fixed::Kernel::SumSquares(op)) => op.axes == *id,
+                Some(fixed::Kernel::Permuted(op)) => op.target == *id || op.flat == Some(*id),
+                _ => false,
+            }
+        })
+}
+
+/// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
+/// nodes still need layout planning and source discovery. Never bypass
+/// discovery for a plain standard graph.
+pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
+    if !graph
+        .nodes()
+        .values()
+        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN)
+    {
+        return Ok(None);
+    }
+    if graph
+        .outputs()
+        .iter()
+        .any(|&id| graph.value(id).dtype() == DataType::Bool)
+    {
+        return Ok(None);
+    }
+    // A single private call does not prove that neighbouring source
+    // expressions have been prepared. Preserve Swish and Snake opportunities
+    // without running the pattern matcher on terminal arithmetic.
+    if nxrt_optimizer::standard_fusion::LocalSwish::applicable(graph)
+        || graph.nodes().values().any(|n| {
+            n.is_default_domain()
+                && n.op_type == "Sin"
+                && n.output_values().any(|wave| {
+                    graph.consumers(wave).iter().any(|&id| {
+                        let square = graph.node(id);
+                        square.is_default_domain()
+                            && square.op_type == "Mul"
+                            && square.inputs() == [Some(wave), Some(wave)]
+                    })
+                })
+        })
+    {
+        return Ok(None);
+    }
+    let packed = packed_attention_casts(graph);
+    let mut convs = HashSet::new();
+    let mut pairs = Vec::new();
+    let mut parameters = HashSet::new();
+    for n in graph.nodes().values() {
+        if fixed_parameter(graph, n) || matches!(n.outputs(), [Some(id)] if packed.contains_key(id))
+        {
+            parameters.insert(n.id());
+        } else if n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && crate::causal_conv::admits_standard(n, graph)
+        {
+            // A state result may feed the next chunk directly.
+            convs.insert(n.id());
+        } else if n.is_default_domain() {
+            if replay_standard(graph, n).is_none() {
+                return Ok(None);
+            }
+        } else {
+            match fixed::select(graph, n) {
+                Some(fixed::Kernel::Pair(op)) => pairs.push(op),
+                Some(fixed::Kernel::Routed(op)) => pairs.push(op.projection()),
+                Some(_) => {}
+                None => return Ok(None),
+            }
+        }
+    }
+    let order = graph
+        .topological_order()
+        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    layout.packed_cache_casts = packed;
+    for op in pairs {
+        layout.pair_layout(op.ports(graph)?)?;
+    }
+    let steps = order
+        .into_iter()
+        .filter(|id| !parameters.contains(id))
+        .map(|anchor| Step {
+            anchor,
+            op: if convs.contains(&anchor) {
+                Operation::CausalConv
+            } else if graph.node(anchor).is_default_domain() {
+                Operation::Standard
+            } else {
+                Operation::Fixed(anchor)
+            },
+        })
+        .collect();
+    let program = super::emission::private::Revision::borrowed(&layout.selection)?;
+    Ok(Some(LoweringPlan {
+        layout,
+        steps,
+        program,
+    }))
+}
+
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+thread_local! {
+    pub(super) static DISCOVERIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
 pub(super) fn discover<'g>(
     graph: &'g Graph,
     device_info: &ffi::NxrtDriftDeviceInfo,
@@ -162,6 +407,8 @@ pub(super) fn discover<'g>(
     aliased_outputs: &[bool],
     #[cfg(feature = "fusion-ablation")] api: &Api,
 ) -> Result<LoweringPlan<'g>> {
+    #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
     if graph
         .outputs()
         .iter()
@@ -174,8 +421,22 @@ pub(super) fn discover<'g>(
     let order = graph
         .topological_order()
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
-    let matcher = MatchSession::new(graph)
-        .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
+    // Fusion upgrades can consume an entire stream call. Reject malformed
+    // wire contracts before the upgrade can hide the original ports.
+    for n in graph.nodes().values() {
+        if n.domain() == crate::drift::DRIFT_DOMAIN
+            && matches!(
+                n.op_type.as_str(),
+                "StreamProjectionSlices" | "StreamMix" | "StreamWriteback" | "IndexVisibility"
+            )
+            && fixed::select(graph, n).is_none()
+        {
+            return Err(unsupported(
+                n,
+                "invalid stream revision, attributes or tensor geometry. Rebuild the region from its source graph",
+            ));
+        }
+    }
     let recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let tail_layouts = crate::drift::tail_state::TailLayouts::recognize(graph)?;
@@ -284,7 +545,9 @@ pub(super) fn discover<'g>(
             let Ok(idx_shape) = logical_shape(graph, idx_src) else {
                 continue;
             };
-            upd_rows >= 1 && nxrt_ir::checked_numel(&idx_shape) == Some(upd_rows)
+            upd_rows >= 1
+                && logical_shape(graph, indices).ok().as_ref() == Some(&upd_shape)
+                && shared_scatter_rows(&idx_shape, &upd_shape, axis)
         };
         let direct_metal_unified = cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && device_info.capabilities
@@ -313,32 +576,19 @@ pub(super) fn discover<'g>(
         }
     }
     let gate_views = recurrent_gate_transposes(graph)?;
-    let skipped_views = std::collections::HashSet::new();
-    let selection = selection::Selection::new(graph, &order);
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    layout.recurrent_layouts = recurrent_layouts;
+    layout.flat_cache_layouts = flat_cache_layouts;
+    layout.tail_layouts = tail_layouts;
+    layout.packed_cache_casts = packed_cache_casts;
+    layout.packed_update_casts = packed_update_casts;
+    layout.half_conv_casts = half_conv_casts;
+    layout.in_place_scatter_outputs = in_place_scatter_outputs;
+    layout.gate_views = gate_views;
+    layout.aliased_inputs = aliased_inputs;
     let mut plan = Discovery {
         order,
-        layout: Layout {
-            l2_sources: Default::default(),
-            fused_visibility_bound: Default::default(),
-            matcher,
-            recurrent_layouts,
-            flat_cache_layouts,
-            tail_layouts,
-            packed_cache_casts,
-            packed_update_casts,
-            half_conv_casts,
-            in_place_scatter_outputs,
-            gate_views,
-            skipped_views,
-            selection,
-            conv_norm_pairs: Default::default(),
-            ordered_weight_layouts: Default::default(),
-            bounded_decode_keys: Default::default(),
-            parallel_mask_bounds: Default::default(),
-            aliased_inputs,
-            graph,
-            subgroup,
-        },
+        layout,
         projection: Default::default(),
         gate: Default::default(),
         quantized: Default::default(),
@@ -372,6 +622,24 @@ pub(super) fn discover<'g>(
             #[cfg(feature = "fusion-ablation")]
             api,
         )?;
+        // QKV upgrades take priority. Only surviving pairs own their bias
+        // operands. Store them on the wire before freezing the revision.
+        for &id in &plan.order {
+            if let Some(op) = plan
+                .quantized
+                .q8_kv_pairs
+                .get_mut(&id)
+                .or_else(|| plan.quantized.q8_qkv_gates.get_mut(&id).map(|(_, kv)| kv))
+            {
+                op.absorb_bias(
+                    graph,
+                    id,
+                    &mut plan.layout.selection,
+                    &mut plan.layout.skipped_views,
+                    || enabled!(DriftPackedBias, api),
+                );
+            }
+        }
         plan.routed_experts(
             device_info,
             #[cfg(feature = "fusion-ablation")]
@@ -388,33 +656,59 @@ pub(super) fn discover<'g>(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
-    Ok(plan.freeze())
+    plan.freeze()
 }
 impl<'g> Discovery<'g> {
-    fn freeze(mut self) -> LoweringPlan<'g> {
+    fn freeze(mut self) -> Result<LoweringPlan<'g>> {
         self.layout.l2_sources = self
             .projection
             .l2_normalizations
             .values()
-            .copied()
+            .map(|op| op.x)
             .collect();
         let positions = self.layout.selection.schedule();
-        let mut steps: Vec<_> = std::mem::take(&mut self.order)
-            .into_iter()
-            .map(|anchor| Step {
-                anchor,
-                op: Operation::Standard,
-            })
-            .collect();
+        let order = std::mem::take(&mut self.order);
+        let mut proposals: Vec<_> = order.iter().map(|_| None).collect();
         // Place winners directly by topological position. Never scan every
         // rule table for every node. Family order preserves the existing
         // preference among alternatives at one anchor.
         let mut schedule = Schedule {
             positions: &positions,
-            steps: &mut steps,
+            proposals: &mut proposals,
         };
-        schedule.place(&mut self.projection.affine.embeddings, Kernel::Embedding);
-        schedule.place(&mut self.projection.affine.products, Kernel::Affine);
+        let mut signatures = HashMap::new();
+        for (id, p) in self.projection.affine.embeddings.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::banks::Embedding {
+                    indices: p.indices,
+                    words: p.words,
+                    scales: p.scales,
+                    offsets: p.offsets,
+                    output: p.output,
+                    bits: p.bits as i64,
+                    group_width: p.group_width as i64,
+                }
+                .into_node(),
+            );
+        }
+        for (id, p) in self.projection.affine.products.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::banks::Product {
+                    activation: p.activation,
+                    words: p.words,
+                    scales: p.scales,
+                    offsets: p.offsets,
+                    output: p.output,
+                    bits: p.bits as i64,
+                    group_width: p.group_width as i64,
+                }
+                .into_node(),
+            );
+        }
         for id in self
             .state
             .fused_writeback_gates
@@ -427,95 +721,291 @@ impl<'g> Discovery<'g> {
             let wb_gate_fusion = self.state.fused_writeback_gates.remove(&id);
             let wb_rms_fusion = self.state.fused_wb_rms.remove(&id);
             let wb_combined = self.state.wb_combined_block.remove(&id);
-            schedule.install(
-                id,
-                Kernel::Writeback(Writeback {
+            let n = self.layout.graph.node(id);
+            let expose = n
+                .output_values()
+                .any(|v| self.layout.selection.region(id).outputs.contains(&v));
+            let call = fixed::streams::Write::encode(
+                n,
+                Writeback {
                     gate: wb_gate_fusion,
                     rms: wb_rms_fusion,
                     combined: wb_combined,
-                }),
+                },
+                expose,
+            )
+            .ok_or_else(|| invalid("invalid stream writeback ports"))?;
+            schedule.fixed(&mut signatures, id, call);
+        }
+        for (id, p) in self.state.stream_tails.drain() {
+            schedule.fixed(&mut signatures, id, fixed::streams::Tail::encode(p));
+        }
+
+        for (id, op) in self.gate.rotary_rms_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, (q, kv)) in self.quantized.q8_qkv_gates.drain() {
+            schedule.fixed(&mut signatures, id, fixed::Qkv::compose(q, kv).call());
+        }
+        for (id, (sw, ports)) in self.quantized.q8_swiglu_routers.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Routed::new(&sw, ports).into_node(),
             );
         }
-        schedule.place(&mut self.state.stream_tails, Kernel::StreamTail);
-        schedule.place(&mut self.gate.rotary_rms_pairs, Kernel::RotaryRms);
-        schedule.place(&mut self.quantized.q8_qkv_gates, Kernel::QkvGate);
-        schedule.place(&mut self.quantized.q8_swiglu_routers, Kernel::SwiGluRouter);
-        schedule.place(&mut self.gate.rotary_layouts, Kernel::Rotary);
-        schedule.place(&mut self.expert.routers, Kernel::Router);
+        for (id, op) in self.gate.rotary_layouts.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
+        for (id, p) in self.expert.routers.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::banks::Router {
+                    scores: p.scores,
+                    weights: p.weights,
+                    indices: p.indices,
+                    floor: p.floor,
+                }
+                .into_node(),
+            );
+        }
         for (id, router) in self.expert.fused_router_grouped.drain() {
             let down = self.expert.fused_grouped_shared_downs.remove(&id);
-            schedule.install(id, Kernel::RoutedExpert(router, down));
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::compound::Expert::call(self.layout.graph.node(id), Some(router), down),
+            );
         }
-        schedule.place(
-            &mut self.expert.fused_grouped_shared_downs,
-            Kernel::SharedDown,
-        );
-        schedule.place(&mut self.projection.direct_filters, Kernel::Filter);
-        schedule.place(&mut self.gate.permuted_gates, Kernel::PermutedGate);
-        schedule.place(
-            &mut self.projection.paired_matmuls,
-            Kernel::PairedProjection,
-        );
-        schedule.place(&mut self.projection.packed_rhs_matmuls, Kernel::PackedRhs);
-        schedule.place(&mut self.projection.direct_matmuls, Kernel::DirectMatMul);
-        schedule.place(
-            &mut self.terminal.biased_projections,
-            Kernel::BiasedProjection,
-        );
-        schedule.place(&mut self.terminal.split_gates, Kernel::SplitGate);
-        schedule.place(&mut self.terminal.flat_pairs, Kernel::FlatPair);
-        schedule.place(&mut self.terminal.fused_ngram_gates, Kernel::NgramGate);
-        schedule.place(
-            &mut self.terminal.fused_residual_add_rms,
-            Kernel::ResidualRms,
-        );
-        schedule.place(&mut self.terminal.fused_ngram_hashes, Kernel::NgramHash);
-        schedule.place(&mut self.terminal.flat_norms, Kernel::FlatNorm);
-        schedule.place(&mut self.quantized.q8_split_gates, Kernel::SplitProjection);
-        schedule.place(&mut self.quantized.q8_kv_pairs, Kernel::KvPair);
-        schedule.place(&mut self.quantized.q8_half_pairs, Kernel::HalfPair);
-        schedule.place(&mut self.terminal.scatter_pairs, Kernel::ScatterPair);
-        schedule.place(
-            &mut self.terminal.tensor_scatter_pairs,
-            Kernel::TensorScatterPair,
-        );
-        schedule.place(&mut self.gate.packed_swiglu_pairs, Kernel::PackedSwiGlu);
-        schedule.place(&mut self.quantized.q8_gated_projs, Kernel::GatedProjection);
-        schedule.place(&mut self.quantized.q8_input_gated_projs, Kernel::InputGate);
-        schedule.place(&mut self.gate.gated_norms, Kernel::GatedNorm);
-        schedule.place(&mut self.projection.snakes, Kernel::Snake);
-        schedule.place(&mut self.projection.l2_normalizations, Kernel::L2Norm);
+        for (id, down) in self.expert.fused_grouped_shared_downs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::compound::Expert::call(self.layout.graph.node(id), None, Some(down)),
+            );
+        }
+        for (id, (indices, width)) in self.terminal.sparse_attention_indices.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::compound::Sparse::call(self.layout.graph.node(id), indices, width),
+            );
+        }
+        for (id, source) in self.projection.direct_filters.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::spatial::Spatial::conv(
+                    self.layout.graph,
+                    self.layout.graph.node(id),
+                    Some(source),
+                    None,
+                ),
+            );
+        }
 
-        for step in &mut steps {
-            let id = step.anchor;
-            if self.projection.affine.skip.contains(&id) || self.layout.skipped_views.contains(&id)
-            {
-                step.op = Operation::Reserved;
-            } else if matches!(step.op, Operation::Standard) {
-                step.op = self.classify(id);
-            }
+        for (&id, &op) in &self.gate.permuted_gates {
+            schedule.fixed(&mut signatures, id, op.into_node());
         }
-        LoweringPlan {
+        for (&id, &ports) in &self.projection.paired_matmuls {
+            let x = self.layout.graph.node(id).inputs()[0].expect("validated projection input");
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::ProjectionPair::from_ports(x, ports).into_node(),
+            );
+        }
+        for (id, (p, sum, masked)) in self.projection.packed_rhs_matmuls.drain() {
+            let output = masked
+                .as_ref()
+                .map(|m| m.output)
+                .or(sum)
+                .or(p.relu.map(|(_, v)| v))
+                .or_else(|| self.layout.graph.node(id).output_values().next())
+                .ok_or_else(|| {
+                    invalid("PackedRhsScores needs a visible product, activation or score output")
+                })?;
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::banks::Scores {
+                    left: p.left,
+                    right: p.right,
+                    output,
+                    mask: masked.as_ref().map(|m| m.mask),
+                    scale: masked.map_or(1., |m| m.scale),
+                    relu: i64::from(p.relu.is_some()),
+                    sum_heads: i64::from(sum.is_some()),
+                }
+                .call(),
+            );
+        }
+        for (&id, &right) in &self.projection.direct_matmuls {
+            let n = self.layout.graph.node(id);
+            schedule.fixed(
+                &mut signatures,
+                id,
+                crate::fused_matmul::TransposedProduct {
+                    left: n.inputs()[0].expect("admitted projection input"),
+                    right,
+                    output: n.outputs()[0].expect("admitted projection output"),
+                    trans_b: 1,
+                }
+                .into_node(),
+            );
+        }
+        for (id, op) in self.terminal.biased_projections.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
+        for (id, op) in self.terminal.split_gates.drain() {
+            schedule.fixed(&mut signatures, id, op.spec().call());
+        }
+        for (id, op) in self.terminal.flat_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, spec) in self.terminal.fused_ngram_gates.drain() {
+            let expose = spec
+                .raw_out
+                .is_some_and(|v| self.layout.selection.region(id).outputs.contains(&v));
+            schedule.fixed(&mut signatures, id, spec.call(expose));
+        }
+        for (id, spec) in self.terminal.fused_residual_add_rms.drain() {
+            let expose = self
+                .layout
+                .selection
+                .region(id)
+                .outputs
+                .contains(&spec.sum_out);
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Residual::from_match(&spec).call(expose),
+            );
+        }
+        for (id, op) in self.terminal.fused_ngram_hashes.drain() {
+            schedule.fixed(&mut signatures, id, op.call(&self.layout.selection, id));
+        }
+        for (id, spec) in self.terminal.flat_norms.drain() {
+            let op = fixed::Flat::from_match(self.layout.graph, &spec)
+                .ok_or_else(|| invalid("lost grouped RMS geometry"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, sg) in self.quantized.q8_split_gates.drain() {
+            schedule.fixed(&mut signatures, id, sg.into_node());
+        }
+        for (id, kv) in self.quantized.q8_kv_pairs.drain() {
+            schedule.fixed(&mut signatures, id, kv.call());
+        }
+        for (id, op) in self.quantized.q8_half_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
+        for (id, op) in self.terminal.scatter_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.terminal.tensor_scatter_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.call());
+        }
+        for (id, sw) in self.gate.packed_swiglu_pairs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Packed::from_match(&sw).into_node(),
+            );
+        }
+        for (id, m) in self.quantized.q8_gated_projs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::GatedProjection::scalar(&m).into_node(),
+            );
+        }
+        for (id, m) in self.quantized.q8_input_gated_projs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::GatedProjection::vector(&m).into_node(),
+            );
+        }
+        for (&id, m) in &self.gate.gated_norms {
+            let op = fixed::GatedNorm::from_match(self.layout.graph, m)
+                .ok_or_else(|| invalid("gated RMS lost its admitted layout"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.projection.snakes.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.projection.l2_normalizations.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+
+        for (id, t) in self.sequence.token_major_convs.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::sequence::Conv::token(self.layout.graph, self.layout.graph.node(id), t),
+            );
+        }
+        let seq = &mut self.sequence;
+        let active = seq
+            .fused_conv_la
+            .keys()
+            .chain(seq.paired_recurrent_l2.keys())
+            .chain(seq.fused_recurrent_gates.keys())
+            .chain(seq.la_valid_tokens.keys())
+            .chain(seq.fused_la_gated_rms.keys())
+            .copied()
+            .collect::<HashSet<_>>();
+        for id in active {
+            let r = Recurrence {
+                fused_conv_la: seq.fused_conv_la.remove(&id),
+                paired_recurrent_l2: seq.paired_recurrent_l2.remove(&id),
+                fused_recurrent_gates: seq.fused_recurrent_gates.remove(&id),
+                la_valid_tokens: seq.la_valid_tokens.remove(&id),
+                fused_la_gated_rms: seq.fused_la_gated_rms.remove(&id),
+            };
+            let op =
+                fixed::sequence::State::encode(self.layout.graph, self.layout.graph.node(id), r)
+                    .ok_or_else(|| invalid("invalid recurrent fusion ports"))?;
+            schedule.fixed(&mut signatures, id, op);
+        }
+        let mut steps: Vec<_> = order
+            .into_iter()
+            .zip(proposals)
+            .map(|(anchor, proposal)| {
+                let op = if self.projection.affine.skip.contains(&anchor)
+                    || self.layout.skipped_views.contains(&anchor)
+                {
+                    Operation::Reserved
+                } else if let Some(op) = proposal {
+                    op
+                } else {
+                    self.classify(anchor)
+                };
+                Step { anchor, op }
+            })
+            .collect();
+        let program =
+            super::emission::private::materialize(&self.layout.selection, &mut steps, signatures)?;
+        Ok(LoweringPlan {
+            program,
             steps,
             layout: self.layout,
-        }
+        })
     }
 
     fn classify(&mut self, id: NodeId) -> Operation {
         let graph = self.layout.graph;
         let node = graph.node(id);
-        if self.layout.fused_visibility_bound && is_drift_op(node, crate::drift::visibility::OP) {
-            return Operation::Visibility;
+        if fixed::select(graph, node).is_some() {
+            return Operation::Fixed(id);
         }
         if matches!(node.outputs(), [Some(output)] if self.layout.packed_cache_casts.contains_key(output) || self.layout.packed_update_casts.contains_key(output) || self.layout.half_conv_casts.contains_key(output))
         {
             return Operation::Reserved;
         }
         if crate::sample_logits::matches(node) {
-            return Operation::kernel(Kernel::SampleLogits);
-        }
-        if is_drift_op(node, crate::drift::stream_writeback::PROJECTION_SLICES_OP) {
-            return Operation::kernel(Kernel::ProjectionSlices);
+            return Operation::SampleLogits;
         }
         if let Some(prefix) = conv_input_prefix(graph, node) {
             return Operation::ConvPrefix(prefix);
@@ -523,25 +1013,14 @@ impl<'g> Discovery<'g> {
         let opset = graph.effective_opset(node).unwrap_or(0);
         if node.overload.is_empty() && !node.has_runtime_artifact() {
             if crate::causal_conv::matches(node, opset) {
-                return Operation::CausalConv(
-                    self.sequence.token_major_convs.remove(&id).map(Box::new),
-                );
+                return Operation::CausalConv;
             }
             if crate::linear_attention::matches(node, opset) {
-                return Operation::Recurrence(Box::new(Recurrence {
-                    fused_conv_la: self.sequence.fused_conv_la.remove(&id),
-                    paired_recurrent_l2: self.sequence.paired_recurrent_l2.remove(&id),
-                    fused_recurrent_gates: self.sequence.fused_recurrent_gates.remove(&id),
-                    la_valid_tokens: self.sequence.la_valid_tokens.remove(&id),
-                    fused_la_gated_rms: self.sequence.fused_la_gated_rms.remove(&id),
-                }));
+                return Operation::Recurrence;
             }
         }
         if let Some(spec) = crate::attention::AttentionSpec::parse(node, opset) {
-            return Operation::Attention(
-                Box::new(spec),
-                self.terminal.sparse_attention_indices.remove(&id),
-            );
+            return Operation::Attention(Box::new(spec));
         }
         if (node.is_default_domain() && matches!(node.op_type.as_str(), "Transpose" | "Expand"))
             || node
@@ -566,19 +1045,14 @@ impl<'g> Discovery<'g> {
 
 struct Schedule<'a> {
     positions: &'a HashMap<NodeId, usize>,
-    steps: &'a mut [Step],
+    proposals: &'a mut [Option<Operation>],
 }
 impl Schedule<'_> {
-    fn install(&mut self, id: NodeId, kernel: Kernel) {
-        let step = &mut self.steps[self.positions[&id]];
-        if matches!(step.op, Operation::Standard) {
-            step.op = Operation::kernel(kernel);
-        }
-    }
-    fn place<T>(&mut self, table: &mut HashMap<NodeId, T>, to_kernel: fn(T) -> Kernel) {
-        for (id, choice) in table.drain() {
-            self.install(id, to_kernel(choice));
-        }
+    fn fixed(&mut self, calls: &mut HashMap<NodeId, Node>, id: NodeId, node: Node) {
+        self.proposals[self.positions[&id]].get_or_insert_with(|| {
+            calls.insert(id, node);
+            Operation::Fixed(id)
+        });
     }
 }
 
@@ -591,22 +1065,18 @@ mod tests {
         // Sparse node numbers and reverse discovery order must not change dispatch order.
         let ids = [NodeId(91), NodeId(2), NodeId(34)];
         let positions = HashMap::from([(ids[0], 0), (ids[1], 1), (ids[2], 2)]);
-        let mut steps = ids.map(|anchor| Step {
-            anchor,
-            op: Operation::Standard,
-        });
+        let mut proposals = ids.map(|_| None);
         let mut schedule = Schedule {
             positions: &positions,
-            steps: &mut steps,
+            proposals: &mut proposals,
         };
-        schedule.install(ids[2], Kernel::SampleLogits);
-        let mut candidates = HashMap::from([(ids[0], ValueId(9)), (ids[2], ValueId(7))]);
-        schedule.place(&mut candidates, Kernel::DirectMatMul);
-        assert!(candidates.is_empty());
-        assert!(
-            matches!(&steps[0].op,Operation::Kernel(k) if matches!(**k, Kernel::DirectMatMul(ValueId(9))))
-        );
-        assert!(matches!(steps[1].op, Operation::Standard));
-        assert!(matches!(&steps[2].op,Operation::Kernel(k) if matches!(**k, Kernel::SampleLogits)));
+        let mut calls = HashMap::new();
+        for (id, name) in [(ids[2], "first"), (ids[0], "start"), (ids[2], "loser")] {
+            schedule.fixed(&mut calls, id, Node::new(id, name, vec![], vec![]));
+        }
+        assert!(matches!(proposals[0],Some(Operation::Fixed(id)) if id==ids[0]));
+        assert!(proposals[1].is_none());
+        assert!(matches!(proposals[2],Some(Operation::Fixed(id)) if id==ids[2]));
+        assert_eq!(calls[&ids[2]].op_type, "first");
     }
 }

@@ -25,7 +25,12 @@ during transfer and again during verified publication, checks the old
 install and resumes with a reduced space budget. No network is needed.
 The script detaches and removes the image on exit.
 
-Playground uses the optional NXRTGenAI product for [named tensor workflows](../README.md#run-a-workflow) and packaged text generation.
+Playground uses `NXRTWorkflow` for [named tensor workflows](../README.md#run-a-workflow)
+and `NXRTGenAI` for packaged text generation. The GenAI product includes both
+modules so applications using both can link one product. Use `./stage-swift.sh --workflow`
+to distribute inspection, streaming and typed tasks without linking the
+generation C API. The archive in `Artifacts/release-workflow` includes
+the base SDK and exposes `NXRTWorkflow`. Use `--genai` to include both products.
 Omit `--genai` when building the base SDK alone. The script assembles three slices in `Artifacts/CNXRT.xcframework`.
 Build them before opening the local package. Rebuild after Rust or header changes.
 For a physical device, select your signing team and a unique bundle identifier in Xcode.
@@ -285,7 +290,7 @@ is promised. For non-KV models use `StateOwner(.tensorBundle)` and
 ## Share a host limit
 
 ```swift
-let host = try HostAdmission(limit: 2)
+let host = try ConcurrencyLimiter(limit: 2)
 let session = try await Session.load(modelURL, admission: host)
 try host.setLimit(0)
 let activeCalls = try host.snapshot().active

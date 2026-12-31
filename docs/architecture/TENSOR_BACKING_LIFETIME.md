@@ -80,6 +80,19 @@ access in the binding/invocation that holds the exclusive access authority.
 
 ## Unproven completion permanently revokes the original owner
 
+**One backing, several handles.** A failed completion proof revokes access through every retained handle to this owner. Quarantined storage stays charged.
+
+```mermaid
+flowchart TD
+  A["Retained handle A"] --> O["Shared backing owner"]
+  B["Retained handle B"] --> O
+  O --> C{"Completion proven?"}
+  C -->|yes| L["Retire the completed use"]
+  L -->|last use and owner gone| R["Eligible for reuse or release"]
+  C -->|no| X["Permanently invalidate owner"]
+  X --> Q["Quarantine allocation and funding"]
+```
+
 `RetainedInputBacking::invalidate_completion()` invalidates the same original
 owner shared by every retained handle. The state is permanent: retaining again,
 changing logical shape, replacing a native cache entry, or a later successful

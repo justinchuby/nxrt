@@ -10,6 +10,12 @@ if [[ ( "$window" != 0 || -n "${NXRT_REPLAY_REPORT:-}" ) && -z "${ANDROID_SERIAL
     echo "Select a target for Lab replay." >&2
     exit 2
 fi
+if [[ "${NXRT_CHECK_SPEECH:-}" == 1 ]]; then
+    if [[ "${ANDROID_SERIAL:-}" != emulator-* || "$(adb -s "$ANDROID_SERIAL" shell getprop ro.kernel.qemu)" != 1 ]]; then
+        echo "Select a running Android emulator for the optional speech fixture." >&2
+        exit 2
+    fi
+fi
 work=$(mktemp -d "${TMPDIR:-/tmp}/nxrt-consumer.XXXXXXXX")
 trap 'rm -rf "$work"' EXIT
 cp -R consumer/src consumer/*.kts gradle.properties "$work/"
@@ -28,6 +34,9 @@ cp ../native/tests/workflow/inference_metadata.json "$work/src/genai/assets/work
 cp ../native/relu.onnx.textproto "$work/src/genai/assets/workflow/model.onnx.textproto"
 cp ../native/{generation,chat}.nxrtpackage "$work/src/genai/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/genai/assets/tiny-llm/"
+mkdir -p "$work/src/workflowChecks/assets"
+cp ../native/tests/{classifier,publications,revisions}.json "$work/src/workflowChecks/assets/"
+cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/workflowChecks/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
 gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
 # This app must compile outside the development project using just the GenAI AAR.
@@ -81,7 +90,7 @@ if [[ -n "${ANDROID_SERIAL:-}" ]]; then
     echo "$result"
     grep -q 'nxrt=missing-library-handled' <<<"$result"
 fi
-for variant in core hub text hubText genai; do
+for variant in core hub text hubText workflow genai; do
     artifact=${variant/hubText/hub-text}
     apk="build/consumer/$variant.apk"
     cp "$work/build/outputs/apk/$variant/release/consumer-$variant-release.apk" "$apk"
@@ -90,6 +99,9 @@ for variant in core hub text hubText genai; do
     # CI also verifies runner registration when no emulator is attached.
     manifest=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
     grep -Fq '.Check"' <<<"$manifest" || { echo "Missing Check runner in $variant" >&2; exit 1; }
+    if [[ "$variant" == workflow ]]; then
+        grep -Fq '.SpeechCheck"' <<<"$manifest" || { echo "Missing SpeechCheck runner" >&2; exit 1; }
+    fi
     if [[ "$variant" == hub ]]; then
         grep -Fq '.PackageCheck"' <<<"$manifest" || { echo "Missing PackageCheck runner" >&2; exit 1; }
     fi
@@ -99,6 +111,11 @@ for variant in core hub text hubText genai; do
         echo "$result"
         grep -q 'nxrt=passed' <<<"$result"
         python3 ../check-startup.py "android/$variant" <<<"$result"
+        if [[ "$variant" == workflow && "${NXRT_CHECK_SPEECH:-}" == 1 ]]; then
+            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w ai.nxrt.consumer/.SpeechCheck)
+            echo "$result"
+            grep -q 'speech=passed' <<<"$result"
+        fi
         if [[ "$variant" == core ]]; then
             # Size and startup checks above must stay independent of optional model weights.
             if [[ -f "$work/replay.onnx" ]]; then

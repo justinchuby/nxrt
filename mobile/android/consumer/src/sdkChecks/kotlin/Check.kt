@@ -2,7 +2,7 @@ package ai.nxrt.consumer
 
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.NxrtException
 import ai.nxrt.Session
 import ai.nxrt.LocalFileSource
@@ -149,7 +149,7 @@ class Check : Instrumentation() {
         }
         val cpu = PlacementPolicy.Require(ExecutionDevice.CPU)
         val candidate = if (policy == "auto") PlacementPolicy.Automatic else cpu
-        HostAdmission(calls.toInt()).use { host ->
+        ConcurrencyLimiter(calls.toInt()).use { host ->
             val runs = mutableListOf("candidate" to candidate, "reference" to cpu)
             if (seconds > 0) runs.add("sustained" to candidate)
             for ((role, placement) in runs) {
@@ -226,7 +226,7 @@ class Check : Instrumentation() {
     }
 }
 
-private fun diagnosticsComparison(path: String, host: HostAdmission): JSONObject {
+private fun diagnosticsComparison(path: String, host: ConcurrencyLimiter): JSONObject {
     val feeds = mapOf("X" to Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 0f, 2f, 3f)))
     val fetches = listOf("Y")
     val expected = floatArrayOf(0f, 0f, 2f, 3f)
@@ -269,7 +269,7 @@ private fun diagnosticsComparison(path: String, host: HostAdmission): JSONObject
 private fun startup(path: String): String {
     val start = System.nanoTime()
     check(Session.runtimeVersion == BuildConfig.SDK_VERSION)
-    return HostAdmission(1).use { host ->
+    return ConcurrencyLimiter(1).use { host ->
         val initialized = System.nanoTime()
         val session = Session.open(path, diagnostics = true, admission = host)
         val loaded = System.nanoTime()

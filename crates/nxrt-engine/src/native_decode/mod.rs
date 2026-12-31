@@ -3382,7 +3382,7 @@ impl NativeDecodeSession {
     /// pool, which is the common case and not a failure.
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> anyhow::Result<u64> {
@@ -4041,6 +4041,11 @@ impl NativeDecodeSession {
     pub(crate) fn shareable_bound_model_source(
         &self,
     ) -> Option<crate::native_model_source::NativeModelSource> {
+        // An adapted graph already has extra inputs and provider-private
+        // consumers. Each sibling must bind overlays on the original graph.
+        if !self.parameter_inputs.is_empty() {
+            return None;
+        }
         let weights = self.session.initializer_store();
         if weights
             .retained_external_mappings()

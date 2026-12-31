@@ -2688,6 +2688,7 @@ dependencies = [
  "nxrt-ep-ops",
  "nxrt-ep-plugin",
  "nxrt-ir",
+ "nxrt-loader",
  "nxrt-memory-api",
  "nxrt-memory-governor",
  "nxrt-optimizer",
@@ -2756,6 +2757,7 @@ dependencies = [
  "nxrt-operator-selection",
  "nxrt-optimizer",
  "nxrt-quantization",
+ "nxrt-session",
  "nxrt-tracer",
  "rayon",
  "regex",
@@ -2864,6 +2866,7 @@ dependencies = [
  "nxrt-ep-cpu",
  "nxrt-ep-ops",
  "nxrt-ir",
+ "nxrt-loader",
  "nxrt-mlx-sys",
  "nxrt-optimizer",
  "nxrt-session",
@@ -2914,6 +2917,7 @@ version = "0.1.0-dev.9"
 dependencies = [
  "half",
  "libloading 0.9.1",
+ "libm",
  "memmap2",
  "nxrt-cost-model",
  "nxrt-ep-api",
@@ -3112,6 +3116,8 @@ version = "0.1.0-dev.9"
 dependencies = [
  "criterion 0.8.2",
  "nxrt-memory-api",
+ "nxrt-protocol-trace",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -3266,6 +3272,7 @@ dependencies = [
  "nxrt-ir",
  "nxrt-loader",
  "nxrt-tracer",
+ "serde_json",
  "thiserror 2.0.24",
 ]
 
@@ -3434,9 +3441,6 @@ version = "0.1.0-dev.9"
 dependencies = [
  "nxrt-kv",
  "nxrt-memory-api",
- "nxrt-memory-governor",
- "nxrt-protocol-trace",
- "serde_json",
  "thiserror 2.0.24",
  "tracing",
 ]
@@ -3511,6 +3515,7 @@ dependencies = [
  "nxrt-ort",
  "nxrt-preprocess",
  "nxrt-scheduler",
+ "nxrt-session",
  "nxrt-tracer",
  "onnx-model-package",
  "prost",
@@ -3754,6 +3759,7 @@ name = "onnx-diffusers-importer"
 version = "0.1.0-dev.9"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
  "nxrt-engine",
  "nxrt-ep-cpu",
  "nxrt-ir",
@@ -3765,6 +3771,7 @@ dependencies = [
  "nxrt-optimizer",
  "nxrt-session",
  "onnx-transformers-importer",
+ "prost",
  "serde",
  "serde_json",
  "tempfile",

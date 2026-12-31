@@ -1,4 +1,4 @@
-//! `com.microsoft::CausalConvWithState` — causal depthwise 1-D convolution with
+//! `ai.onnx::CausalConvWithState` — causal depthwise 1-D convolution with
 //! a rolling state cache (Mamba / linear-attention "short conv").
 //!
 //! Faithful CPU port of ONNX Runtime's contrib kernel
@@ -56,7 +56,6 @@ enum ConvActivation {
 
 pub struct CausalConvWithStateKernel {
     activation: ConvActivation,
-    standard: bool,
     dilation: Dilation,
 }
 
@@ -94,7 +93,6 @@ impl KernelFactory for CausalConvWithStateFactory {
         };
         Ok(Box::new(CausalConvWithStateKernel {
             activation,
-            standard: node.is_default_domain(),
             dilation: Dilation::parse(node, node.local_opset().unwrap_or(1)).map_err(|detail| {
                 EpError::KernelFailed(format!("CausalConvWithState: {detail}"))
             })?,
@@ -279,7 +277,7 @@ impl Kernel for CausalConvWithStateKernel {
         // opset-27 decode form `(input, weight, "", past_state)`.
         let has_bias = inputs.len() >= 3 && !inputs[2].is_absent();
         let has_state = inputs.len() >= 4 && !inputs[3].is_absent();
-        if self.standard {
+        {
             for (slot, name, present) in [
                 (1, "weight", true),
                 (2, "bias", has_bias),
@@ -299,7 +297,7 @@ impl Kernel for CausalConvWithStateKernel {
             ("present_state", outputs.get(1), present_shape.as_slice()),
         ] {
             if let Some(output) = output
-                && (output.shape != shape || (self.standard && output.dtype != inputs[0].dtype))
+                && (output.shape != shape || output.dtype != inputs[0].dtype)
             {
                 return Err(EpError::KernelFailed(format!(
                     "CausalConvWithState: {name} must match shape {shape:?} and, for ai.onnx, input dtype {:?}; got shape {:?}, dtype {:?}",
@@ -456,7 +454,7 @@ impl Kernel for CausalConvWithStateKernel {
             && length == 1
             && dilation == 1
             && channels >= 256
-            && (!self.standard || inputs[0].dtype == DataType::Float32)
+            && inputs[0].dtype == DataType::Float32
             && !crate::kernels::decoded_projection::in_explicit_rayon_pool()
             && crate::task_runtime::can_parallelize()
             && crate::task_runtime::caller_has_standard_fp_mode()
@@ -578,8 +576,7 @@ impl Kernel for CausalConvWithStateKernel {
             && crate::task_runtime::caller_has_standard_fp_mode();
         let apply_silu_fused = self.activation == ConvActivation::Silu
             && !out.is_empty()
-            && !(self.standard
-                && matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16));
+            && !matches!(inputs[0].dtype, DataType::Float16 | DataType::BFloat16);
         if use_parallel_rows {
             use rayon::prelude::*;
             // When SiLU is fused directly into the parallel row loop, write into
@@ -746,7 +743,7 @@ impl Kernel for CausalConvWithStateKernel {
             let out_init = unsafe {
                 std::slice::from_raw_parts_mut(out.as_mut_ptr().cast::<f32>(), out.len())
             };
-            if self.standard {
+            {
                 match inputs[0].dtype {
                     DataType::Float16 => out_init
                         .iter_mut()
@@ -826,7 +823,7 @@ mod tests {
 
     fn kernel(silu: bool) -> Box<dyn Kernel> {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes
             .insert("ndim".to_string(), Attribute::Int(1));
         node.attributes.insert(
@@ -856,7 +853,7 @@ mod tests {
     fn optional_bias_and_state_default_to_zero() {
         // Without bias/state: a single-channel K=2 conv over [0, x] = pure taps.
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes
             .insert("ndim".to_string(), Attribute::Int(1));
         node.attributes.insert(
@@ -884,7 +881,7 @@ mod tests {
         // with `direct_out = true` and `apply_silu_fused = true`. Pre-fill `y`
         // with NaN to catch any regression that skips writing `primary_output[0]`.
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes.insert(
             "activation".to_string(),
             Attribute::String(b"silu".to_vec()),
@@ -943,7 +940,7 @@ mod tests {
     #[test]
     fn rejects_unknown_activation() {
         let mut node = Node::new(NodeId(0), "CausalConvWithState", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes.insert(
             "activation".to_string(),
             Attribute::String(b"gelu".to_vec()),

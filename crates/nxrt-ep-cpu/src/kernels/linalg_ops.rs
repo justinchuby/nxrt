@@ -620,12 +620,7 @@ pub(super) fn exec_inv(op: &str, inputs: &[TensorView], outputs: &mut [TensorMut
     }
     let n = *n;
     match input.dtype {
-        DataType::Float64 => {
-            let mut source = to_dense::<f64>(input)?;
-            let mut result = try_zeros::<f64>(op, count)?;
-            invert_batches(op, &mut source, &mut result, n)?;
-            write_dense(output, &result)
-        }
+        DataType::Float64 => super::matrix_ops::inverse(input, output),
         DataType::Float32 | DataType::Float16 | DataType::BFloat16 => {
             let mut source = read_f32(op, input)?;
             let mut result = try_zeros::<f32>(op, count)?;

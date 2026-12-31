@@ -28,5 +28,15 @@
         {"kind": "emit", "value": "r.logits", "output": "logits", "mode": "replace"}
       ]
     }
+  },
+  "extensions": {
+    "pkg.nxrt.text.entailment": {
+      "version": "1", "requirement": "ignorable",
+      "config": {
+        "tokenizer": "pair.json", "max_tokens": 128, "max_utf8_bytes": 1024,
+        "ids": "input_ids", "mask": "attention_mask", "segments": "token_type_ids",
+        "logits": "logits", "labels": ["entailment", "neutral", "contradiction"]
+      }
+    }
   }
 }

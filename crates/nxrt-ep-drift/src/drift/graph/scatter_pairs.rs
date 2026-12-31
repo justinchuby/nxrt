@@ -3,7 +3,7 @@
 use super::*;
 use std::collections::HashSet;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Kind {
     Elements,
     Tensor,
@@ -164,7 +164,7 @@ pub(super) fn discover(
         let in_place = in_place_scatter_outputs.contains(output);
         let upd_rows = upd_shape.get(axis).copied().unwrap_or(0);
         if upd_rows == 0
-            || nxrt_ir::checked_numel(&idx_shape) != Some(upd_rows)
+            || !shared_scatter_rows(&idx_shape, &upd_shape, axis)
             || (!in_place && upd_rows != 1)
             || shape != logical_shape(graph, *output).unwrap_or_default()
         {

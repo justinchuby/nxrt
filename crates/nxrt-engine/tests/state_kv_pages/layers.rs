@@ -13,13 +13,13 @@ use nxrt_session::{
 
 fn store(pages: usize, scratch_pages: usize) -> anyhow::Result<PagedKvStore> {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let layers = vec![
         LayerTensorConfig::new(1, 2),
         LayerTensorConfig::with_widths(1, 2, 3),
     ];
     let bytes = ((pages + scratch_pages) * 2 * (4 + 5) * size_of::<f32>()) as u64;
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes, 0));
     PagedKvStore::new(PagedKvCache::new_leased(
         2,
         nxrt_kv::KvQuantConfig::homogeneous(KvDType::F32, layers.len()),

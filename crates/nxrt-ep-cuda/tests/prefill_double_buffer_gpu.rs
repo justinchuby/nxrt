@@ -44,7 +44,7 @@ use nxrt_ep_cuda::weight_paging::{
 };
 use nxrt_ir::DataType;
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryError, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
 fn require_cuda() -> CudaExecutionProvider {
     match std::panic::catch_unwind(CudaExecutionProvider::new_default) {
@@ -1257,7 +1257,7 @@ fn native_prefill_provider(
         0,
         nxrt_ep_cuda::CudaProviderConfig {
             memory: Some(allocator.clone()),
-            governor: Some(Arc::new(LedgerGovernor::new(LeaseLedger::new(
+            governor: Some(Arc::new(MemoryLedger::new(LeaseLedger::new(
                 16 * 1024 * 1024,
                 0,
                 0,
@@ -1322,7 +1322,7 @@ fn second_native_slot_failure_publishes_neither_slot_and_settles_the_first() {
     assert_eq!(allocator.inner.cumemalloc_calls(), 1);
     assert_eq!(allocator.inner.frees(), 1);
     assert!(
-        ep.process_memory_manager()
+        ep.allocation_registry()
             .snapshot()
             .unwrap()
             .allocations
@@ -1359,7 +1359,7 @@ fn direct_transfer_drop_without_teardown_orders_live_native_slots() {
     assert_eq!(after.frees, before.frees + 2);
     assert_eq!(allocator.inner.frees(), 2);
     assert!(
-        ep.process_memory_manager()
+        ep.allocation_registry()
             .snapshot()
             .unwrap()
             .allocations
@@ -1387,7 +1387,7 @@ fn quarantining_one_native_slot_keeps_its_charge_while_the_other_settles() {
         1,
         "quarantined native storage must not be freed"
     );
-    let retained = ep.process_memory_manager().snapshot().unwrap().allocations;
+    let retained = ep.allocation_registry().snapshot().unwrap().allocations;
     assert_eq!(retained.len(), 1);
     assert_eq!(
         retained[0].charged_bytes, 4096,

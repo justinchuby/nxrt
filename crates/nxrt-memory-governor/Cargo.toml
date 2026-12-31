@@ -8,11 +8,17 @@ repository.workspace = true
 keywords = ["onnx", "memory", "governor", "runtime", "inference"]
 categories = ["memory-management", "science"]
 
+[features]
+pressure = ["dep:nxrt-protocol-trace"]
+
 [dependencies]
+nxrt-protocol-trace = { workspace = true, optional = true }
 nxrt-memory-api = { workspace = true }
 thiserror = { workspace = true }
 
 [dev-dependencies]
+serde_json = { workspace = true }
+nxrt-protocol-trace = { workspace = true, features = ["conformance"] }
 criterion = "0.8"
 
 [[bench]]

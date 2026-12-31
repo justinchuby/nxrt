@@ -1,0 +1,804 @@
+//! Model-independent discovery. A finite tensor interface does not prove
+//! incremental input, even for recurrent graphs or symbolic time axes.
+use super::classification::{self, ClassificationInterface, Classifier};
+use super::completion::{self, CompletionInterface, CompletionModel};
+use super::entailment::{self, EntailmentInterface, EntailmentModel};
+use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::synthesis::{self, SynthesisInterface, Synthesizer};
+use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPackage, interface};
+use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
+use crate::transcription::paired::{SpeechContract, SpeechModel};
+use crate::transcription::transducer::{self, Profile, Transducer};
+use anyhow::{Context, Result, bail, ensure};
+use nxrt_metadata::transcription::paired;
+use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
+use nxrt_model_io::InspectedPackage;
+use serde::Serialize;
+
+#[derive(Debug, Serialize)]
+#[serde(untagged)]
+pub enum Interface {
+    Application(ApplicationIo),
+    Registered(serde_json::Value),
+    Publications {
+        #[serde(flatten)]
+        ports: ApplicationIo,
+        preview: bool,
+        families: std::collections::BTreeMap<String, WorkflowOutputFamily>,
+        delivery: &'static str,
+    },
+    Speech(SpeechInterface),
+    Completion(CompletionInterface),
+    Entailment(EntailmentInterface),
+    Acoustic(AcousticInterface),
+    Transducer(Box<Profile>),
+    Classification(ClassificationInterface),
+    Foreground(ForegroundInterface),
+    Synthesis(SynthesisInterface),
+}
+
+#[derive(Debug, Serialize)]
+pub struct SpeechInterface {
+    pub decoder: String,
+    pub languages: Vec<String>,
+    pub modes: Vec<String>,
+    pub default_mode: String,
+    pub sample_rate: u32,
+    pub window_samples: usize,
+    pub overlap_samples: usize,
+    pub required_capacity: usize,
+    pub delivery: &'static str,
+    pub timing: &'static str,
+}
+
+use std::path::Path;
+
+#[derive(Debug, Serialize)]
+#[serde(tag = "status", rename_all = "snake_case")]
+pub enum Availability {
+    /// The workflow contract fits. Graphs, placement and memory remain unchecked.
+    NeedsPreparation {
+        io: Interface,
+    },
+    Unavailable {
+        field: String,
+        reason: String,
+    },
+}
+
+#[derive(Debug, Serialize)]
+pub struct Descriptor {
+    pub execution: super::Execution,
+    /// None denotes the root program. Every named key is in a separate namespace.
+    pub entry: Option<String>,
+    pub contract: &'static str,
+    pub version: u32,
+    pub availability: Availability,
+}
+
+pub struct InspectedModel {
+    package: InspectedPackage,
+    config: EngineConfig,
+    descriptors: Vec<Descriptor>,
+    adapters: std::collections::BTreeMap<usize, super::registry::Prepare>,
+}
+
+/// A selection owns its inspected source and cannot be applied to another model.
+pub struct Selection {
+    model: InspectedModel,
+    index: usize,
+}
+
+impl InspectedModel {
+    pub fn inspect(path: &Path, config: EngineConfig) -> Result<Self> {
+        Self::inspect_with(path, config, &super::TensorRegistry::default())
+    }
+
+    pub fn inspect_with(
+        path: &Path,
+        config: EngineConfig,
+        registry: &super::TensorRegistry,
+    ) -> Result<Self> {
+        Self::inspect_for(
+            path,
+            config,
+            registry,
+            nxrt_session::DeviceRequest::Automatic,
+        )
+    }
+
+    /// Resolve a placement request against this managed workflow owner.
+    /// An unavailable device never triggers a second preparation attempt.
+    pub fn inspect_for(
+        path: &Path,
+        config: EngineConfig,
+        registry: &super::TensorRegistry,
+        request: nxrt_session::DeviceRequest,
+    ) -> Result<Self> {
+        let package = InspectedPackage::open(path, &config.onnx_load_limits)
+            .with_context(|| format!("inspect workflow package '{}'", path.display()))?;
+        let metadata = package.metadata();
+        let pipeline = metadata.pipeline.as_ref().context(
+            "package has no pipeline.workflow, use a graph session or declare a workflow",
+        )?;
+        let mut descriptors = Vec::new();
+        for entry in std::iter::once(None).chain(pipeline.additional_workflows.keys().map(Some)) {
+            let workflow = pipeline
+                .selected_workflow(entry.map(String::as_str))
+                .map_err(anyhow::Error::msg)?
+                .program;
+            let program = metadata
+                .preprocessing
+                .as_ref()
+                .filter(|_| entry.is_none())
+                .and_then(|p| p.application.as_ref());
+            let publications = workflow
+                .outputs
+                .values()
+                .any(|o| !matches!(o.family, WorkflowOutputFamily::Materialized));
+            let availability = if publications && program.is_some() {
+                Availability::Unavailable {
+                    field: "preprocessing.application".into(),
+                    reason: "publication delivery requires direct tensor inputs, select an entry without an application transform".into(),
+                }
+            } else if let Some((group, slot)) =
+                workflow.slot_groups.iter().find_map(|(group, g)| {
+                    g.binding
+                        .slots
+                        .iter()
+                        .find(|(_, s)| s.initializer == SlotInitializer::Required)
+                        .map(|(name, _)| (group, name))
+                })
+            {
+                Availability::Unavailable {
+                    field: format!("slot_groups.{group}.binding.slots.{slot}.initializer"),
+                    reason: "this entry requires supplied state, use an explicit managed workflow"
+                        .into(),
+                }
+            } else {
+                match interface(workflow, program) {
+                    Ok(ports) if publications => Availability::NeedsPreparation {
+                        io: Interface::Publications {
+                            ports,
+                            families: workflow
+                                .outputs
+                                .iter()
+                                .map(|(name, o)| (name.clone(), o.family.clone()))
+                                .collect(),
+                            delivery: "committed_journal",
+                            preview: workflow.publication_mode
+                                == nxrt_metadata::WorkflowPublicationMode::ProvisionalRevisions,
+                        },
+                    },
+                    Ok(io) => Availability::NeedsPreparation {
+                        io: Interface::Application(io),
+                    },
+                    Err(e) => Availability::Unavailable {
+                        field: "application".into(),
+                        reason: format!("{e:#}"),
+                    },
+                }
+            };
+            descriptors.push(Descriptor {
+                execution: super::Execution::workflow(workflow, &config, request),
+                entry: entry.cloned(),
+                contract: if publications {
+                    "nxrt.publications"
+                } else if program.is_some() {
+                    "nxrt.application"
+                } else {
+                    "nxrt.tensor"
+                },
+                version: 1,
+                availability,
+            });
+        }
+        type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
+        let drivers: &[(&str, Project)] = &[
+            (transducer::ID, |m, _| {
+                Profile::read(m).map(Box::new).map(Interface::Transducer)
+            }),
+            (completion::ID, |m, io| {
+                CompletionInterface::read(m, io).map(Interface::Completion)
+            }),
+            (entailment::ID, |m, io| {
+                EntailmentInterface::read(m, io).map(Interface::Entailment)
+            }),
+            (acoustic::ID, |m, io| {
+                AcousticInterface::read(m, io).map(Interface::Acoustic)
+            }),
+            (classification::ID, |m, io| {
+                ClassificationInterface::read(m, io).map(Interface::Classification)
+            }),
+            (synthesis::ID, |m, io| {
+                SynthesisInterface::read(m, io).map(Interface::Synthesis)
+            }),
+            (foreground::ID, |m, io| {
+                ForegroundInterface::read(m, io).map(Interface::Foreground)
+            }),
+        ];
+        let mut adapters = std::collections::BTreeMap::new();
+        enum Driver {
+            BuiltIn(Project),
+            Registered(super::registry::Inspect),
+        }
+        let builtin = drivers
+            .iter()
+            .map(|&(id, bind)| (id, 1, Driver::BuiltIn(bind)));
+        let registered = registry
+            .entries
+            .iter()
+            .map(|(&(id, version), &inspect)| (id, version, Driver::Registered(inspect)));
+        for (id, version, driver) in builtin.chain(registered) {
+            if !metadata.extensions.contains_key(id) {
+                continue;
+            }
+            let root = &descriptors[0];
+            let result = match &root.availability {
+                Availability::NeedsPreparation {
+                    io: Interface::Application(io),
+                } if root.contract == "nxrt.tensor" => match driver {
+                    Driver::BuiltIn(bind) => bind(metadata, io),
+                    Driver::Registered(inspect) => {
+                        inspect(&metadata.extensions[id], io).map(|(facts, prepare)| {
+                            adapters.insert(descriptors.len(), prepare);
+                            Interface::Registered(facts)
+                        })
+                    }
+                },
+                Availability::Unavailable { reason, .. } => {
+                    Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
+                }
+                _ => Err(anyhow::anyhow!(
+                    "{id} v{version} requires a root tensor workflow"
+                )),
+            };
+            descriptors.push(Descriptor {
+                entry: None,
+                execution: descriptors[0].execution.clone(),
+                contract: id,
+                version,
+                availability: match result {
+                    Ok(io) => Availability::NeedsPreparation { io },
+                    Err(error) => Availability::Unavailable {
+                        field: format!("extensions.{id}"),
+                        reason: format!("{error:#}"),
+                    },
+                },
+            });
+        }
+        if metadata.extensions.contains_key(paired::ID) {
+            let availability = match SpeechContract::read(metadata) {
+                Ok(contract) => {
+                    let p = contract.profile;
+                    let rate = p.frontend.sampling_rate as usize;
+                    Availability::NeedsPreparation {
+                        io: Interface::Speech(SpeechInterface {
+                            required_capacity: p.required_capacity(),
+                            decoder: p.decode_program,
+                            languages: p.languages.into_keys().collect(),
+                            modes: p.modes.into_keys().collect(),
+                            default_mode: p.default_mode,
+                            sample_rate: p.frontend.sampling_rate,
+                            window_samples: p.frontend.max_audio_clip_s * rate,
+                            overlap_samples: p.frontend.overlap_chunk_second * rate,
+                            delivery: "windowed",
+                            timing: "aligned_units_in_source_samples",
+                        }),
+                    }
+                }
+                Err(e) => Availability::Unavailable {
+                    field: format!("extensions.{}", paired::ID),
+                    reason: format!("{e:#}"),
+                },
+            };
+            descriptors.push(Descriptor {
+                entry: None,
+                execution: descriptors[0].execution.clone(),
+                contract: paired::ID,
+                version: 1,
+                availability,
+            });
+        }
+        for d in &mut descriptors {
+            if let (Availability::NeedsPreparation { .. }, Some(reason)) =
+                (&d.availability, &d.execution.exclusion)
+            {
+                d.availability = Availability::Unavailable {
+                    field: "execution.device".into(),
+                    reason: reason.clone(),
+                };
+            }
+        }
+        Ok(Self {
+            package,
+            config,
+            descriptors,
+            adapters,
+        })
+    }
+
+    pub fn descriptors(&self) -> &[Descriptor] {
+        &self.descriptors
+    }
+
+    /// Explicit entry keys are exact. Otherwise prefer a compatible root,
+    /// then require a unique alternative. A contract includes its revision.
+    pub fn resolve(self, entry: Option<&str>, contract: Option<(&str, u32)>) -> Result<Selection> {
+        let candidates = self
+            .descriptors
+            .iter()
+            .enumerate()
+            .filter(|(_, d)| {
+                entry.is_none_or(|e| d.entry.as_deref() == Some(e))
+                    && contract.is_none_or(|c| c == (d.contract, d.version))
+            })
+            .collect::<Vec<_>>();
+        ensure!(
+            !candidates.is_empty(),
+            "no workflow for entry {entry:?} and contract {contract:?}, inspect available entries and versions: {:?}",
+            self.descriptors
+                .iter()
+                .map(|d| (&d.entry, d.contract, d.version))
+                .collect::<Vec<_>>()
+        );
+        let compatible = candidates
+            .iter()
+            .copied()
+            .filter(|(_, d)| matches!(d.availability, Availability::NeedsPreparation { .. }))
+            .collect::<Vec<_>>();
+        let defaults = compatible
+            .iter()
+            .copied()
+            .filter(|(_, d)| d.entry.is_none())
+            .collect::<Vec<_>>();
+        let index = match (compatible.as_slice(), defaults.as_slice()) {
+            ([], _) => bail!(
+                "no compatible workflow: {:?}",
+                candidates
+                    .iter()
+                    .map(|(_, d)| (&d.entry, d.contract, &d.availability))
+                    .collect::<Vec<_>>()
+            ),
+            ([(i, _)], _) | (_, [(i, _)]) => *i,
+            _ => bail!(
+                "ambiguous workflow, select an explicit entry and contract from {:?}",
+                compatible
+                    .iter()
+                    .map(|(_, d)| (&d.entry, d.contract, d.version))
+                    .collect::<Vec<_>>()
+            ),
+        };
+        Ok(Selection { model: self, index })
+    }
+}
+
+/// A dynamically selected finite tensor interface. It uses the same
+/// prepared drivers as the corresponding typed APIs.
+pub enum FiniteModel {
+    Tensors(TensorModel),
+    Registered(Box<dyn super::TensorExecutor>),
+    Entailment(Box<EntailmentModel>),
+    Acoustic(AcousticModel),
+    Classification(Classifier),
+    Foreground(ForegroundModel),
+    Synthesis(Synthesizer),
+}
+impl FiniteModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        match self {
+            Self::Registered(model) => model.run(inputs, outputs),
+            Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Entailment(model) => model.run(inputs, outputs),
+            Self::Acoustic(model) => model.run(inputs, outputs),
+            Self::Classification(model) => model.run(inputs, outputs),
+            Self::Foreground(model) => model.run(inputs, outputs),
+            Self::Synthesis(model) => model.run(inputs, outputs),
+        }
+    }
+}
+
+impl Selection {
+    pub fn prepare_finite(mut self) -> Result<FiniteModel> {
+        if let Some(prepare) = self.model.adapters.remove(&self.index) {
+            let id = self.descriptor().contract;
+            return prepare(self.model.prepare_tensors(None)?)
+                .with_context(|| format!("prepare tensor adapter {id}"))
+                .map(FiniteModel::Registered);
+        }
+        match self.descriptor().contract {
+            "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            entailment::ID => self
+                .prepare_entailment()
+                .map(Box::new)
+                .map(FiniteModel::Entailment),
+            acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
+            classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
+            foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
+            id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
+        }
+    }
+
+    pub fn prepare_completion(mut self) -> Result<CompletionModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Completion(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select a greedy completion interface before preparing the decoder")
+        };
+        let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
+            &self.model.config,
+            std::num::NonZeroUsize::MIN,
+        )?;
+        io.bind(self.model.package, options)
+    }
+
+    pub fn prepare_transducer(mut self) -> Result<Transducer> {
+        let Availability::NeedsPreparation {
+            io: Interface::Transducer(profile),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select a streaming transducer contract before preparation")
+        };
+        let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
+            &self.model.config,
+            std::num::NonZeroUsize::MIN,
+        )?;
+        profile.bind(self.model.package, options)
+    }
+
+    pub fn prepare_entailment(mut self) -> Result<EntailmentModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Entailment(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select an entailment interface before preparing text pairs")
+        };
+        let text = self
+            .model
+            .package
+            .text_artifact(&io.tokenizer, "pair tokenizer")?;
+        io.bind(&text, || self.model.prepare_tensors(None))
+    }
+
+    pub fn prepare_acoustic(mut self) -> Result<AcousticModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Acoustic(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the PCM transcription interface before preparing an acoustic model")
+        };
+        let text = self
+            .model
+            .package
+            .text_artifact(&io.tokens, "acoustic vocabulary")?;
+        io.bind(&text, || self.model.prepare_tensors(None))
+    }
+
+    pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
+        let Availability::NeedsPreparation {
+            io: Interface::Synthesis(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select character synthesis before preparing speech output")
+        };
+        let package = &self.model.package;
+        let text = package.text_artifact(&io.vocabulary, "synthesis vocabulary")?;
+        let table: std::collections::BTreeMap<char, i64> = serde_json::from_str(&text)
+            .context("expected a JSON map of characters to token IDs")?;
+        ensure!(
+            io.alphabet
+                .chars()
+                .chain((!io.separators.is_empty()).then_some(' '))
+                .all(|c| table.get(&c).is_some_and(|&id| id >= 0)),
+            "incomplete synthesis vocabulary, supply nonnegative IDs for the alphabet and separator space"
+        );
+        let model = if io.private_nodes {
+            // The directory interpreter owns node-local state such as random operators.
+            // Recheck the installed document before graph loading and the admitted
+            // metadata before exposing this prepared executor.
+            let root = package.checked_directory()?;
+            let engine = crate::Engine::from_dir(root, self.model.config)?;
+            ensure!(
+                serde_json::to_value(engine.metadata())?
+                    == serde_json::to_value(package.metadata())?,
+                "synthesis metadata changed during preparation, inspect the installation again"
+            );
+            TensorModel(ApplicationModel::bind(engine, None)?)
+        } else {
+            self.model.prepare_tensors(None)?
+        };
+        Ok(Synthesizer { model, io, table })
+    }
+
+    pub fn prepare_foreground(mut self) -> Result<ForegroundModel> {
+        let Availability::NeedsPreparation {
+            io: Interface::Foreground(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the foreground interface before preparing a segmentation model")
+        };
+        Ok(ForegroundModel {
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
+    pub fn descriptor(&self) -> &Descriptor {
+        &self.model.descriptors[self.index]
+    }
+
+    pub fn prepare_speech(self) -> Result<SpeechModel> {
+        ensure!(
+            self.descriptor().contract == paired::ID,
+            "select the paired speech interface before preparing speech"
+        );
+        let contract = SpeechContract::read(self.model.package.metadata())?;
+        let capacity = contract
+            .profile
+            .required_capacity()
+            .try_into()
+            .context("speech history needs positive capacity")?;
+        let (options, _governor) =
+            crate::managed::ManagedLoadOptions::for_host(&self.model.config, capacity)?;
+        contract.bind(self.model.package, options)
+    }
+
+    pub fn prepare_tensors(self) -> Result<TensorModel> {
+        ensure!(
+            self.descriptor().contract == "nxrt.tensor",
+            "select the finite tensor interface"
+        );
+        Ok(TensorModel(self.prepare_application()?))
+    }
+
+    pub fn prepare_classifier(mut self) -> Result<Classifier> {
+        let Availability::NeedsPreparation {
+            io: Interface::Classification(io),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select the classification interface before preparing a classifier")
+        };
+        let labels = io
+            .labels()
+            .map(|l| {
+                let text = self
+                    .model
+                    .package
+                    .text_artifact(&l.path, "classification labels")?;
+                l.parse(&text, io.classes)
+            })
+            .transpose()?;
+        Ok(Classifier {
+            labels,
+            model: self.model.prepare_tensors(None)?,
+            io,
+        })
+    }
+
+    pub fn prepare_application(self) -> Result<ApplicationModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Application(_)
+                }
+            ),
+            "select a finite application or use prepare_speech for paired audio"
+        );
+        self.bind_application()
+    }
+
+    /// Only authored provisional revision workflows support live preview.
+    pub fn prepare_preview(self) -> Result<PreviewModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Publications { preview: true, .. }
+                }
+            ),
+            "live preview requires provisional_revisions, use committed journal delivery for commit_only"
+        );
+        Ok(PreviewModel(TensorModel(self.bind_application()?)))
+    }
+
+    pub fn prepare_publications(self) -> Result<PublicationModel> {
+        ensure!(
+            matches!(
+                self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Publications { .. }
+                }
+            ),
+            "select an nxrt.publications entry with direct tensor inputs"
+        );
+        Ok(PublicationModel(TensorModel(self.bind_application()?)))
+    }
+
+    fn bind_application(self) -> Result<ApplicationModel> {
+        let journal = matches!(
+            self.descriptor().availability,
+            Availability::NeedsPreparation {
+                io: Interface::Publications { .. }
+            }
+        );
+        let entry = self.descriptor().entry.clone();
+        let program = self
+            .model
+            .package
+            .metadata()
+            .preprocessing
+            .as_ref()
+            .filter(|_| entry.is_none())
+            .and_then(|p| p.application.clone());
+        let package = PreparedWorkflowPackage::from_inspection(
+            self.model.package,
+            entry.as_deref(),
+            self.model.config,
+        )
+        .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
+        ApplicationModel::bind(
+            if journal {
+                package.into_journal_engine()?
+            } else {
+                package.into_application_engine()?
+            },
+            program,
+        )
+    }
+}
+
+impl InspectedModel {
+    /// Serialize the same bounded descriptors for bindings. Payloads remain
+    /// in their native tensors and never pass through the descriptor document.
+    pub fn describe_json(&self) -> Result<String> {
+        serde_json::to_string(self.descriptors())
+            .context("serialize inspected application interfaces")
+    }
+
+    pub fn prepare_speech(self) -> Result<SpeechModel> {
+        self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
+    pub fn prepare_completion(self) -> Result<CompletionModel> {
+        self.resolve(None, Some((completion::ID, 1)))?
+            .prepare_completion()
+    }
+
+    pub fn prepare_transducer(self) -> Result<Transducer> {
+        self.resolve(None, Some((transducer::ID, 1)))?
+            .prepare_transducer()
+    }
+
+    pub fn prepare_entailment(self) -> Result<EntailmentModel> {
+        self.resolve(None, Some((entailment::ID, 1)))?
+            .prepare_entailment()
+    }
+
+    pub fn prepare_acoustic(self) -> Result<AcousticModel> {
+        self.resolve(None, Some((acoustic::ID, 1)))?
+            .prepare_acoustic()
+    }
+
+    pub fn prepare_synthesis(self) -> Result<Synthesizer> {
+        self.resolve(None, Some((synthesis::ID, 1)))?
+            .prepare_synthesis()
+    }
+
+    pub fn prepare_foreground(self) -> Result<ForegroundModel> {
+        self.resolve(None, Some((foreground::ID, 1)))?
+            .prepare_foreground()
+    }
+
+    pub fn prepare_classifier(self) -> Result<Classifier> {
+        self.resolve(None, Some((classification::ID, 1)))?
+            .prepare_classifier()
+    }
+
+    /// Resolve only the finite tensor contract. Transform-specific fields and
+    /// streaming inputs require their own driver.
+    pub fn prepare_tensors(self, entry: Option<&str>) -> Result<TensorModel> {
+        self.resolve(entry, Some(("nxrt.tensor", 1)))?
+            .prepare_tensors()
+    }
+}
+
+/// Proven finite tensor interface. Independent calls have fresh private state.
+pub struct TensorModel(pub(super) ApplicationModel);
+impl TensorModel {
+    fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
+        let mut args = super::Inputs::new();
+        for &(key, tensor) in inputs {
+            ensure!(
+                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
+                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
+                self.0.io().inputs.keys()
+            );
+            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
+        }
+        Ok(args)
+    }
+
+    /// Execute once and deliver the ordered journal with the finite results.
+    /// Limits cover all emitted records (including automatic finalization)
+    /// and their cumulative logical host tensor bytes, separately from the
+    /// reduced view. Exceeding either bound aborts before transaction commit.
+    pub fn run_published(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        limits: super::transport::Limits,
+    ) -> Result<(
+        crate::pipeline::PipelineOutputs,
+        crate::pipeline::PublicationReceiver,
+    )> {
+        self.publication_plan(inputs)?.execute_published(limits)
+    }
+
+    pub(super) fn publication_plan(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+    ) -> Result<crate::pipeline::WorkflowExecutionPlan<'_>> {
+        let args = self.arguments(inputs)?;
+        self.0.validate_args(&args)?;
+        let request = super::tensor_request(&self.0.io, args)?;
+        let plan = self.0.engine.prepare_pipeline(request)?;
+        crate::execution_metrics::uncovered_operation();
+        Ok(plan)
+    }
+
+    pub(super) fn validate_outputs(&self, outputs: &[&str]) -> Result<()> {
+        ensure!(
+            !outputs.is_empty(),
+            "select at least one declared tensor output"
+        );
+        for (i, name) in outputs.iter().enumerate() {
+            ensure!(
+                self.0.io().outputs.contains_key(*name) && !outputs[..i].contains(name),
+                "unknown or duplicate output {name:?}, select distinct names from {:?}",
+                self.0.io().outputs.keys()
+            );
+        }
+        Ok(())
+    }
+
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        self.validate_outputs(outputs)?;
+        let args = self.arguments(inputs)?;
+        let mut results = self.0.run(args)?;
+        outputs
+            .iter()
+            .map(|&key| {
+                results.remove(key).with_context(|| {
+                    format!("workflow omitted requested tensor {key:?}, check its emit conditions")
+                })
+            })
+            .collect()
+    }
+}
+
+/// One independent transaction per call. Only expose the journal after commit.
+/// Event occurrences and revisions have no implicit finite tensor fold.
+pub struct PublicationModel(TensorModel);
+/// A live revision workflow with an authoritative terminal decision.
+pub struct PreviewModel(pub(super) TensorModel);
+impl PublicationModel {
+    pub fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        limits: super::transport::Limits,
+    ) -> Result<crate::pipeline::PipelineOutputs> {
+        self.0
+            .run_published(inputs, limits)
+            .map(|(outputs, _)| outputs)
+    }
+}

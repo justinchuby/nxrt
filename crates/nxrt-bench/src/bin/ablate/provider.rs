@@ -32,16 +32,41 @@ impl Args {
                 .map(Fusion::key)
                 .collect();
             let request = json!({"id":id,"disabled":disabled}).to_string();
-            let options =
-                PluginSessionOptions::default().with_entry(FUSION_OPTIONS_V1, &request)?;
-            let spec = NativePluginSpec::host(
-                library()?.to_owned(),
-                None,
-                self.ep.clone(),
-                self.ep.clone(),
-                options,
-                PluginPlacement::Exclusive,
-            )?;
+            let spec = if self.ep == "amdgpu" {
+                use nxrt_ep_api::abi::{
+                    PluginDeviceEnumeration, PluginDeviceFactory, PluginDeviceGeometry,
+                    StrictDevicePluginSpec,
+                };
+                use nxrt_session::plugin_interop::amdgpu::AMDGPU_PROVIDER_NAME;
+                let options = amd_options(self.device, self.amdgpu_profile.as_deref(), &request)?;
+                // SAFETY: --plugin --ep amdgpu explicitly selects the trusted
+                // first-party HIP image. Native strict Device owns invocation
+                // storage and quarantines it on unconfirmed completion. Never
+                // route the configured recording profile through Host execution.
+                let strict = unsafe {
+                    StrictDevicePluginSpec::new(
+                        library()?.to_owned(),
+                        None,
+                        AMDGPU_PROVIDER_NAME,
+                        nxrt_ir::DeviceType::Rocm,
+                        options,
+                        PluginDeviceFactory::Standard(PluginDeviceEnumeration::Plugin),
+                        PluginDeviceGeometry::Static,
+                    )?
+                };
+                NativePluginSpec::from(strict)
+            } else {
+                let options =
+                    PluginSessionOptions::default().with_entry(FUSION_OPTIONS_V1, &request)?;
+                NativePluginSpec::host(
+                    library()?.to_owned(),
+                    None,
+                    self.ep.clone(),
+                    self.ep.clone(),
+                    options,
+                    PluginPlacement::Exclusive,
+                )?
+            };
             return Ok(Arc::new(nxrt_session::PluginExecutionProvider::new(
                 spec,
                 cpu(Ablation::default())?,
@@ -94,5 +119,50 @@ impl Args {
                 bail!("EP {ep} unavailable, check its build feature or supply --plugin --library")
             }
         }
+    }
+}
+
+fn amd_options(
+    device: u32,
+    profile: Option<&str>,
+    request: &str,
+) -> Result<nxrt_ep_api::abi::PluginSessionOptions> {
+    use nxrt_ep_api::abi::{PluginSessionOptions, extensions::FUSION_OPTIONS_V1};
+    use nxrt_session::plugin_interop::amdgpu::AMDGPU_ORDINAL_OPTION;
+    let mut entries = vec![(
+        format!("nxrt.pre_factory.{AMDGPU_ORDINAL_OPTION}"),
+        device.to_string(),
+    )];
+    if let Some(profile) = profile {
+        let mode = match profile {
+            "masked" => "1",
+            "aggregate" => "aggregate",
+            _ => bail!("unknown AMDGPU profile"),
+        };
+        entries.push((
+            "nxrt.pre_factory.amdgpu.masked_flash_graph".into(),
+            mode.into(),
+        ));
+    }
+    Ok(PluginSessionOptions::new(entries)?.with_entry(FUSION_OPTIONS_V1, request)?)
+}
+
+#[test]
+fn amd_session_controls_do_not_enter_the_shared_factory() {
+    for (profile, mode) in [
+        (None, None),
+        (Some("masked"), Some("1")),
+        (Some("aggregate"), Some("aggregate")),
+    ] {
+        let options = amd_options(3, profile, "session").unwrap();
+        assert_eq!(
+            options.iter().collect::<Vec<_>>(),
+            [(nxrt_ep_api::abi::extensions::FUSION_OPTIONS_V1, "session")]
+        );
+        let mut factory = vec![("amdgpu.device_ordinal", "3")];
+        if let Some(mode) = mode {
+            factory.push(("amdgpu.masked_flash_graph", mode));
+        }
+        assert_eq!(options.pre_factory_iter().collect::<Vec<_>>(), factory);
     }
 }

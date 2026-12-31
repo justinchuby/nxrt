@@ -180,7 +180,14 @@ fn run_case() {
             .filter(|o| o.family == KernelFamily::MatMulF32)
             .collect();
         assert_eq!(gemm.len(), 1, "{seen:?}");
-        assert_eq!(gemm[0].isa, if funded { Isa::Avx2Fma } else { Isa::Scalar });
+        assert_eq!(
+            gemm[0].isa,
+            if preferred > minimum {
+                Isa::Avx2Fma
+            } else {
+                Isa::Scalar
+            }
+        );
     }
     // The owned result must also preserve input/output aliasing through the
     // transpose and epilogue phases; publish only after all input reads finish.

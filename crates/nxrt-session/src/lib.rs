@@ -1671,7 +1671,11 @@ impl SessionBuilder {
                           dtypes: &[nxrt_ir::DataType],
                           function: &nxrt_ir::onnx::FunctionProto,
                           has_local_calls: bool| {
-            provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
+            // Keep ingress calls until graph-level lowering can inspect the actual
+            // operands. Unresolved calls still have their model-local fallback
+            // in the IR function catalog for provider legalization.
+            nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(node, Some(opset))
+                || provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
         let (graph, weights, model_dir, model_path, metadata) = match self.model_source.take() {
             Some(ModelSource::Bound(mut model)) => {
@@ -2457,12 +2461,12 @@ fn amdgpu_plugin_provider(
 ///
 /// Forwards registered wheel search roots (`set_cuda_plugin_search_paths`),
 /// the target GPU `ordinal`, an optional [`nxrt_ep_api::offload::DeviceOffloadPolicy`],
-/// and an optional host [`nxrt_memory_governor::MemoryGovernor`] via
+/// and an optional host [`nxrt_memory_governor::MemoryAuthority`] via
 /// `nxrt_ep_query_extensions_v1` (`configure` + `create_governed_factory`).
 pub fn load_cuda_plugin_provider(
     ordinal: u32,
     offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
-    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>>,
+    governor: Option<std::sync::Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>>,
     cpu: std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>,
 ) -> Result<std::sync::Arc<dyn nxrt_ep_api::ExecutionProvider>> {
     use crate::plugin_interop::cuda;
@@ -2514,7 +2518,7 @@ fn cuda_execution_provider(
     use crate::plugin_interop::cuda;
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceGeometry};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use std::sync::Arc;
 
     if nxrt_ep_api::offload::DeviceOffloadPolicy::from_env().enabled {
@@ -2537,7 +2541,7 @@ fn cuda_execution_provider(
     }
     let ledger =
         LeaseLedger::new_for_device(DeviceKey::device(index), info.free_bytes as u64, 0, 0);
-    let memory = GovernedDeviceMemory::new(index, Arc::new(LedgerGovernor::new(ledger)))
+    let memory = GovernedDeviceMemory::new(index, Arc::new(MemoryLedger::new(ledger)))
         .map_err(|error| unavailable(&error))?;
     // SAFETY: discovery selects the trusted first-party CUDA plugin image.
     let spec =
@@ -2616,25 +2620,58 @@ fn lower_ingress(
     weights: &std::sync::Arc<nxrt_loader::WeightStore>,
     allow_opset_bump: bool,
 ) -> Result<()> {
-    if !graph
+    use nxrt_ir::Attribute;
+    // Lower the parent first so any opset bump pins the original operators
+    // in nested scopes before those scopes introduce newer operators.
+    let imported = graph.opset_import("com.microsoft");
+    if graph
         .nodes()
         .values()
-        .any(|n| n.domain() == "com.microsoft" && n.op_type != "EPContext")
-        || graph.validate().is_err()
+        .any(|n| nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(n, imported))
+        && graph.validate().is_ok()
     {
-        return Ok(());
+        let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
+            nxrt_optimizer::MicrosoftDomainLoweringConfig {
+                allow_opset_bump,
+                ..Default::default()
+            },
+        );
+        let ctx = nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(
+            std::sync::Arc::new(nxrt_executor::WeightStoreInitializerResolver(
+                weights.clone(),
+            )),
+        );
+        nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
     }
-    let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(
-        nxrt_optimizer::MicrosoftDomainLoweringConfig {
-            allow_opset_bump,
-            ..Default::default()
-        },
-    );
-    let ctx =
-        nxrt_ir::graph_rewrite::PassContext::new().with_initializer_resolver(std::sync::Arc::new(
-            nxrt_executor::WeightStoreInitializerResolver(weights.clone()),
-        ));
-    nxrt_optimizer::run_passes(graph, &[Box::new(pass)], &ctx)?;
+    // A model with only standard control flow at its root can still have
+    // legacy operators in its branches. Both forms of graph storage occur
+    // before provider preparation. Avoid taking mutable handles on leaf nodes.
+    for child in graph.subgraph_values_mut() {
+        lower_ingress(child, weights, allow_opset_bump)?;
+    }
+    let owners: Vec<_> = graph
+        .nodes()
+        .iter()
+        .filter_map(|(id, n)| {
+            n.attributes
+                .values()
+                .any(|a| matches!(a, Attribute::Graph(_) | Attribute::Graphs(_)))
+                .then_some(id)
+        })
+        .collect();
+    for id in owners {
+        for attr in graph.node_mut(id).attributes_mut().values_mut() {
+            match attr {
+                Attribute::Graph(child) => lower_ingress(child, weights, allow_opset_bump)?,
+                Attribute::Graphs(children) => {
+                    for child in children {
+                        lower_ingress(child, weights, allow_opset_bump)?;
+                    }
+                }
+                _ => {}
+            }
+        }
+    }
     Ok(())
 }
 
@@ -3916,7 +3953,7 @@ impl InferenceSession {
 
     pub fn adopt_memory_governor(
         &self,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<u64> {

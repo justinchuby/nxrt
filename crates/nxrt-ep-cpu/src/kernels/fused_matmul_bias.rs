@@ -1,4 +1,4 @@
-//! `com.microsoft::FusedMatMulBias`: the optimizer's fusion of `MatMul(A, B)`
+//! `pkg.nxrt._private::FusedMatMulBias`: the optimizer's fusion of `MatMul(A, B)`
 //! followed by a broadcasting `Add(_, bias)` into a single node.
 //!
 //! `Y = MatMul(A, B) + bias`, where the matmul follows full numpy semantics
@@ -644,7 +644,7 @@ mod route_tests {
         let retained = kernel.prepack.retained_transpose_bytes();
 
         // The prediction, for the graph this node would appear in -- built with
-        // the contrib domain the optimizer actually emits, since that is where
+        // the private domain the optimizer actually emits, since that is where
         // the predictor was silently returning 0 (#1702).
         let mut graph = Graph::new();
         let av = graph.create_named_value("A", DataType::Float16, static_shape([1, k]));
@@ -658,7 +658,7 @@ mod route_tests {
             vec![Some(av), Some(bv), Some(cv)],
             vec![yv],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         graph.insert_node(node);
         graph.add_output(yv);
         for (value, dims) in [(bv, vec![k, n]), (cv, vec![n])] {

@@ -24,8 +24,7 @@ struct Pattern {
 pub(super) fn private(g: &Graph, id: ValueId, op: &str) -> Option<NodeId> {
     let producer = g.value(id).producer()?;
     let n = g.node(producer);
-    (g.num_uses(id) == 1
-        && !g.outputs().contains(&id)
+    (nxrt_optimizer::selection::private_use(g, id).is_some()
         && g.value(id).dtype() == DataType::Float32
         && n.is_default_domain()
         && n.op_type == op
@@ -148,12 +147,38 @@ pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile, allow_attention:
     let mut fused = n.clone();
     if let Some(gate) = &gate {
         fused.attributes.insert(GATE.into(), Attribute::Int(1));
-        fused.extend_inputs([Some(gate.value)]);
+        // A post-projection scale, if present, stays in the final slot.
+        let mut inputs = fused.inputs().to_vec();
+        inputs.insert(3, Some(gate.value));
+        fused.set_inputs(inputs);
     }
     fused
         .attributes
         .insert(HEADS.into(), Attribute::Int(p.heads));
     if !profile.can_accelerate_group(g, &fused) {
+        return;
+    }
+    let attention = (allow_attention && gate.is_none())
+        .then(|| context::match_input(g, p.source, &mut fused))
+        .flatten();
+    // Reserve the complete view chain before allocating its new shape.
+    let mut members = vec![id, p.reshape, p.transpose];
+    if let Some(gate) = &gate {
+        members.extend(gate.chain);
+    }
+    if let Some((reader, _)) = attention {
+        members.push(reader);
+    }
+    let mut inputs = fused.inputs().to_vec();
+    inputs[0] = Some(attention.map_or(p.source, |(_, q)| q));
+    if !residual::dense_inputs(g, &inputs)
+        || !nxrt_optimizer::selection::can_materialize(
+            g,
+            members,
+            &inputs,
+            &fused.output_values().collect::<Vec<_>>(),
+        )
+    {
         return;
     }
     // Preserve the logical [B,S,K] shape with a view of the original [B,H,S,D]
@@ -170,9 +195,6 @@ pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile, allow_attention:
                 .collect(),
         ))),
     );
-    let attention = (allow_attention && gate.is_none())
-        .then(|| context::match_input(g, p.source, &mut fused))
-        .flatten();
     g.replace_input(p.reshape, 0, Some(attention.map_or(p.source, |(_, q)| q)));
     g.replace_input(p.reshape, 1, Some(target));
     g.remove_node(p.transpose);
@@ -547,6 +569,26 @@ mod tests {
             n.attributes
                 .insert("format".into(), Attribute::String(b"gguf:q4_0".to_vec()));
             let id = g.insert_node(n);
+            let post = (case == GateFirst).then(|| {
+                let scale = g.create_value(DataType::Float32, static_shape([32]));
+                g.set_initializer(
+                    scale,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Float32,
+                        vec![32],
+                        vec![0; 128],
+                    ))),
+                );
+                let result = g.create_value(DataType::Float32, static_shape([2, 4, 32]));
+                g.insert_node(Node::new(
+                    NodeId(0),
+                    "RMSNormalization",
+                    vec![Some(y), Some(scale)],
+                    vec![result],
+                ));
+                (scale, result)
+            });
+            let y = post.map_or(y, |(_, result)| result);
             g.insert_node(Node::new(
                 NodeId(0),
                 "Add",
@@ -570,6 +612,13 @@ mod tests {
             let gated = matches!(case, Gated | GateFirst);
             let fused = matches!(case, Private | Masked | VisibleContext | Scaled) || gated;
             assert_eq!(g.node(id).attr(GATE).is_some(), gated);
+            if let Some((scale, _)) = post {
+                assert_eq!(g.node(id).inputs()[4], Some(scale));
+                assert_eq!(
+                    g.value(g.node(id).inputs()[3].unwrap()).shape(),
+                    static_shape([2, 4, 4, 1])
+                );
+            }
             assert_eq!(
                 g.nodes().iter().any(|(_, n)| n.op_type == "Mul"),
                 has_gate && !gated
@@ -581,7 +630,7 @@ mod tests {
                 if case == Masked {
                     6
                 } else if gated {
-                    4
+                    4 + usize::from(post.is_some())
                 } else {
                     3
                 }

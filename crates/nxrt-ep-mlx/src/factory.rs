@@ -324,7 +324,7 @@ unsafe fn create_ep_impl(
         let diagnostic = {
             let key = c"nxrt.fusion.v1";
             match crate::config::value(&*f.ort_api, session_options, key) {
-                Ok(Some(opts)) => match crate::fusion::Registration::new(&opts) {
+                Ok(Some(opts)) => match crate::fusion::DIAGNOSTICS.register(&opts) {
                     Ok(reg) => Some(reg),
                     Err(msg) => return crate::config::invalid(&*f.ort_api, key, msg),
                 },

@@ -59,16 +59,6 @@ pub(super) static PACKED_SWIGLU_PAIR_PATTERN: LazyLock<Pattern> = LazyLock::new(
     )
 });
 
-pub(super) static PACKED_BIAS_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
-    compile_pattern(
-        "(x, w, bias) => {
-            proj = pkg.nxrt._private::PackedMatMul(x, w) | pkg.nxrt._private::TransposedHalfMatMul(x, w)
-            out = Add(proj, bias) | Add(bias, proj)
-            return out
-        }",
-    )
-});
-
 pub(super) static Q8_SCALAR_GATE_PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(x, w, gate_scalar) => {
@@ -334,8 +324,11 @@ pub(super) fn graph_channel_norm(graph: &Graph, node: &Node, version: u64) -> Op
     let spec = crate::layer_normalization::Spec::channel(node, graph, version)?;
     let x = graph.value(node.inputs()[0]?);
     let shape = x.tensor_shape()?;
-    if x.dtype() != DataType::Float32 || !(3..=4).contains(&shape.len()) {
+    if x.dtype() != DataType::Float32 || !(3..=5).contains(&shape.len()) {
         return None;
+    }
+    if shape.len() == 5 {
+        group::spatial_shape(&logical_shape(graph, node.inputs()[0]?).ok()?)?;
     }
     Some(spec.epsilon_value())
 }
@@ -531,6 +524,52 @@ pub(super) fn private_matrix_rhs(graph: &Graph, id: ValueId) -> bool {
         && graph.value(id).tensor_shape().is_some_and(|s| s.len() == 2)
         && !graph.outputs().contains(&id)
         && graph_float_matmul_fits_primitive(graph, node)
+}
+
+pub(super) fn matrix_swap(node: &Node) -> bool {
+    node.is_default_domain()
+        && node.op_type == "Transpose"
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && (node.attributes.is_empty()
+            || (node.attributes.len() == 1
+                && node.attr("perm").and_then(|a| a.as_ints()) == Some(&[1, 0])))
+}
+
+// Gemm transB may have been normalized to Transpose -> MatMul. Fused
+// projections that skip this view have their own physical weight layouts.
+pub(super) fn transposed_weight_port(
+    graph: &Graph,
+    id: ValueId,
+    skipped: &std::collections::HashSet<NodeId>,
+) -> Option<Tensor> {
+    let [(consumer, slot)] = graph.uses(id)[..] else {
+        return None;
+    };
+    if graph.value(id).dtype() != DataType::Float32
+        || skipped.contains(&consumer)
+        || graph.outputs().contains(&id)
+    {
+        return None;
+    }
+    let node = graph.node(consumer);
+    let direct = slot == 1 && nxrt_ir::gemm::linear_trans_b(graph, node) == Some(true);
+    let normalized = slot == 0
+        && matrix_swap(node)
+        && matches!(node.outputs(), [Some(view)] if private_matrix_rhs(graph, *view));
+    if !direct && !normalized {
+        return None;
+    }
+    let [n, k] = logical_shape(graph, id).ok()?[..] else {
+        return None;
+    };
+    if n == 0 || !n.is_multiple_of(4) || k < 4 {
+        return None;
+    }
+    // Original safetensors offsets can be word aligned without being
+    // float4 aligned. Read scalar words as part of the existing transpose.
+    let words = i32::try_from(n.checked_mul(k)?).ok()?;
+    Tensor::new([1, 1, 1, words], Scalar::I32).ok()
 }
 
 // A Gemm-29 projection stored as [K,N] already has the primitive's RHS layout.
@@ -745,6 +784,9 @@ pub(super) fn admits_source_node<'g>(
         return false;
     }
     if !effective.is_default_domain() {
+        if fixed::select(graph, effective).is_some() {
+            return supports_whole_graph();
+        }
         return crate::packed_codecs::is_dequantize_gather(effective, version)
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective);
@@ -758,7 +800,7 @@ pub(super) fn admits_source_node<'g>(
     if effective.op_type == "Pad" {
         return matches!(effective.outputs(), [Some(output)] if constant_pad_schema(graph,effective,*output,version) || indexed_pad_plan(graph,effective,*output,version).is_some());
     }
-    if half_layout::indexed_rotary(graph, effective) {
+    if half_layout::packed_rotary(graph, effective) {
         return true;
     }
     if half_causal::matches(graph, effective) {
@@ -1074,7 +1116,7 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
         vec![y],
     ));
     assert!(admits_source(&g));
-    assert!(!admits_default_whole_partition(&g));
+    assert!(!admits_default_whole_partition(&g, true));
     let product = g.value(y).producer().unwrap();
     let mut gemm = g.node(product).clone();
     gemm.op_type = "Gemm".into();
@@ -1084,17 +1126,25 @@ fn packed_bank_admission_respects_transport_and_partition_boundaries() {
     g.remove_node(g.value(rhs).producer().unwrap());
     g.validate().unwrap();
     assert!(admits_source(&g));
-    assert!(!admits_default_whole_partition(&g));
+    assert!(!admits_default_whole_partition(&g, true));
     let z = g.create_value(DataType::Float32, static_shape([1, 2]));
     g.insert_node(Node::new(NodeId(3), "Neg", vec![Some(y)], vec![z]));
     g.set_outputs(vec![z]);
-    assert!(admits_source(&g) && admits_default_whole_partition(&g));
+    assert!(admits_source(&g) && admits_default_whole_partition(&g, true));
     let tail = g.create_value(DataType::Uint8, static_shape([34]));
     assert!(!admits_source_port(&g, tail));
 }
 
-pub(crate) fn admits_default_whole_partition(graph: &Graph) -> bool {
-    has_gpu_compute(graph) && allows_graph_grouping(graph)
+pub(crate) fn admits_default_whole_partition(graph: &Graph, subgroup: bool) -> bool {
+    // Keep policy independent of the disabled rule so both ablation arms
+    // reach the same compiler and differ only in the selected dispatch.
+    (has_gpu_compute(graph)
+        || subgroup
+            && graph
+                .nodes()
+                .values()
+                .any(|node| group::spatial_candidate(graph, node).is_some()))
+        && allows_graph_grouping(graph)
 }
 
 // Explicitly selected subregions have already established the compute anchor.
@@ -1140,6 +1190,14 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
         };
         let specialized = specialize_gguf_for_graph(node);
         let effective = specialized.as_ref().unwrap_or(node);
+        // A fully lowered graph may contain no standard compute anchor.
+        // Validate the private call before using it to justify a partition.
+        if effective.domain() == crate::drift::DRIFT_DOMAIN {
+            return !matches!(
+                fixed::select(graph, effective),
+                None | Some(fixed::Kernel::Product(_))
+            );
+        }
         crate::attention::AttentionSpec::parse(effective, version).is_some()
             || crate::packed_matmul::accepts_graph(effective)
             || crate::packed_grouped::accepts_graph(effective)
@@ -1149,7 +1207,7 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
             || crate::linear_attention::matches(effective, version)
             || math29::parse(graph, effective, version).is_some()
             || nxrt_ir::standard_math::gated(effective, version).is_some()
-            || half_layout::indexed_rotary(graph, effective)
+            || half_layout::packed_rotary(graph, effective)
             || half_projection::Projection::parse(graph, effective).is_some()
             || (effective.op_type == "Gemm" && admits_float_operator(graph, effective, version))
             || is_graph_conv_or_transpose(graph, effective)

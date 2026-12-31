@@ -684,10 +684,30 @@ impl ManagedWorkflowState {
     }
 }
 
+/// An inspected program may have no opaque participant. Keep its worker
+/// private without fabricating slots or exposing unsupported state APIs.
+pub(crate) struct ProgramState(ProgramStorage);
+enum ProgramStorage {
+    Slots(ManagedWorkflowState),
+    Tensors {
+        policy: Arc<BundlePolicy>,
+        runtime: WorkflowRuntime,
+    },
+}
+
 #[derive(Clone, Copy)]
-enum Driver {
+enum Delivery {
+    Direct,
+    CommittedJournal,
+}
+
+#[derive(Clone, Copy)]
+enum Driver<T = crate::NativeStateFilePolicy> {
     Explicit,
-    Engine(crate::NativeStateFilePolicy),
+    /// A validated driver supplies the entire logical interface, including
+    /// any tensor carries. It cannot install generation policy bindings.
+    Inspected,
+    Engine(T, Delivery),
 }
 
 // Resolve file permission before opening any component. Only the opt-in
@@ -758,7 +778,7 @@ impl ManagedWorkflow {
                     "component {id} requires an unsupported binding, supply a graph or a registered token policy"
                 );
                 ensure!(
-                    matches!(driver, Driver::Engine(_)),
+                    matches!(driver, Driver::Engine(..)),
                     "component {id} delegates token selection, use Engine::from_workflow_package and generate"
                 );
             }
@@ -782,8 +802,10 @@ impl ManagedWorkflow {
             );
         }
         ensure!(
-            w.effects.is_empty() && w.publication_mode == WorkflowPublicationMode::CommitOnly,
-            "in-memory managed workflows require commit_only and no external effects"
+            w.effects.is_empty()
+                && (w.publication_mode == WorkflowPublicationMode::CommitOnly
+                    || matches!(driver, Driver::Engine(_, Delivery::CommittedJournal))),
+            "managed workflows require no external effects and commit_only unless a committed journal is requested"
         );
         for (id, input) in &w.inputs {
             ensure!(
@@ -816,14 +838,16 @@ impl ManagedWorkflow {
                 .get_or_insert_with(|| format!("state cell {id}"));
         }
         let portable = match driver {
-            Driver::Engine(crate::NativeStateFilePolicy::Disabled) => false,
-            Driver::Engine(crate::NativeStateFilePolicy::Required) => {
+            Driver::Engine(crate::NativeStateFilePolicy::Disabled, _) => false,
+            Driver::Engine(crate::NativeStateFilePolicy::Required, _) => {
                 policy
                     .require_portable()
                     .context("managed state files required by deployment")?;
                 true
             }
-            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported) | Driver::Explicit => {
+            Driver::Engine(crate::NativeStateFilePolicy::WhenSupported, _)
+            | Driver::Explicit
+            | Driver::Inspected => {
                 policy.private_group.is_none() && policy.blocked_branch.is_none()
             }
         };
@@ -1042,16 +1066,66 @@ impl ManagedWorkflow {
         Ok(shared)
     }
 
+    pub(crate) fn initial_feedback(&self) -> Result<pipeline::PipelineTensors> {
+        host::initial_feedback(&self.assets().directory.spec.workflow, &self.allocator)
+    }
+
+    pub(crate) fn start_program(&self) -> Result<ProgramState> {
+        Ok(ProgramState(if self.graphs.slots.is_empty() {
+            ProgramStorage::Tensors {
+                policy: self.graphs.policy.clone(),
+                runtime: self.plan.worker(),
+            }
+        } else {
+            ProgramStorage::Slots(self.start(&[])?)
+        }))
+    }
+
+    pub(crate) fn check_program(&self, state: &ProgramState) -> Result<()> {
+        let policy = match &state.0 {
+            ProgramStorage::Slots(state) => &state.policy,
+            ProgramStorage::Tensors { policy, .. } => policy,
+        };
+        ensure!(
+            Arc::ptr_eq(&self.graphs.policy, policy),
+            "foreign program state, start with this managed workflow"
+        );
+        Ok(())
+    }
+
+    pub(crate) fn run_program(
+        &mut self,
+        state: &mut ProgramState,
+        inputs: pipeline::PipelineTensors,
+    ) -> Result<PipelineOutputs> {
+        self.check_program(state)?;
+        match &mut state.0 {
+            ProgramStorage::Slots(state) => self.run_tensors(state, inputs),
+            ProgramStorage::Tensors { runtime, .. } => {
+                let mut host = Host {
+                    frame: TurnFrame::TensorOnly,
+                    tensors: &mut self.tensors,
+                    allocator: &self.allocator,
+                    committed: Publication::Session(None),
+                };
+                runtime.execute_managed(tensor_request(inputs), &mut host)
+            }
+        }
+    }
+
     pub(crate) fn assets(&self) -> &nxrt_model_io::PipelineAssets {
         self.plan.assets()
     }
     /// Bind committed snapshots only to required read-only ports. Mutable
     /// continuations still require the normal handoff or fork authorization.
-    pub(crate) fn start_with_readers(
+    pub(crate) fn start_program_with_readers(
         &self,
-        source: &ManagedWorkflowState,
+        source: &ProgramState,
         group: &str,
-    ) -> Result<ManagedWorkflowState> {
+    ) -> Result<ProgramState> {
+        let ProgramState(ProgramStorage::Slots(source)) = source else {
+            anyhow::bail!("shared readers need opaque state, bind tensor inputs explicitly")
+        };
         let groups = &self.assets().directory.spec.workflow.slot_groups;
         let group = groups.get(group).context("missing shared reader group")?;
         let mut values = Vec::new();
@@ -1062,7 +1136,7 @@ impl ManagedWorkflow {
             );
             values.push((name.as_str(), source.slots.get(name)?.clone()));
         }
-        self.start(&values)
+        Ok(ProgramState(ProgramStorage::Slots(self.start(&values)?)))
     }
 
     pub fn start(&self, initial: &[(&str, StateValue)]) -> Result<ManagedWorkflowState> {

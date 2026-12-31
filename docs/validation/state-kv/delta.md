@@ -102,7 +102,7 @@ Their median prompt times were 0.097 and 0.093 ms. The larger difference
 appeared outside the forward pass. Constructing the request alone took
 about 0.002 and 0.001 ms respectively. These clocks cannot apportion
 the remaining time among history checks, workflow setup and publication.
-Use [versioned appends](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+Use [versioned appends](../../state/NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
 when the rendered token history is known to be an exact extension.
 
 |Route|First return, ms|Warm p50, ms|Warm p95, ms|Warm p99, ms|API TTFT p50, ms|100 returns, responses/s|
@@ -135,7 +135,7 @@ tool ready → journal → prepare → API entry → token visible → version c
   eight token IDs, updates caller history, resets Fresh if needed and
   builds the request. There is one local caller, no scheduler queue,
   transport, persistent journal, disk reload or external tool service.
-- `after_tool` ends at the first [committed callback](../../NATIVE_SESSION_STATE.md#stream-a-tool-result)
+- `after_tool` ends at the first [committed callback](../../state/NATIVE_SESSION_STATE.md#stream-a-tool-result)
   for Stream and at API return for the buffered routes. Both delta paths
   check the version. `ttft` starts at API entry. `prompt` and `generation`
   are the engine's own intervals through first logits and token selection.
@@ -192,7 +192,7 @@ bazelisk test //:nxrt-engine-test \
   --test_arg=engine::runtime::tests::native_delta --test_arg=--nocapture
 ```
 
-Use [versioned Append](../../NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
+Use [versioned Append](../../state/NATIVE_SESSION_STATE.md#returning-to-a-session-after-other-work)
 only after proving the token boundary. A changed template or an ambiguous
 token merge requires the complete prompt in versioned Full mode.
 

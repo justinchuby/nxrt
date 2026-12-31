@@ -23,7 +23,7 @@ use nxrt_ir::{
     WeightRef, static_shape,
 };
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 use nxrt_session::{
     EpCandidate, EpContextDiskCache, EpContextProfileEntry, ExecutionProviderOrder,
     KvPlacementPreference, PhasePlacementOverride, PlacementControl, PlacementPlanner,
@@ -547,7 +547,7 @@ fn placement_planner_handles_sparse_gather_kv_policy_phase_overrides_and_governo
     // Phase override for Prefill: HostDynamic KV + 1 MiB device budget ->
     // 4 MiB sparse embedding table MUST stay/spill on host CPU, 64 KiB dense
     // projection stays on accelerator, and Attention follows HostDynamic policy!
-    let gov = LedgerGovernor::new(LeaseLedger::new(1024 * 1024, 64 * 1024 * 1024, 0));
+    let gov = MemoryLedger::new(LeaseLedger::new(1024 * 1024, 64 * 1024 * 1024, 0));
     let prefill_ov = PhasePlacementOverride {
         kv_placement: Some(KvPlacementPreference::HostDynamic),
         pinned_regions: vec![(

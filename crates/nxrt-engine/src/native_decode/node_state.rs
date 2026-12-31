@@ -459,7 +459,7 @@ mod tests {
     use super::*;
     use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, static_shape};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     #[test]
     fn semantic_capsule_clone_retains_its_real_host_process_scope_after_session_drop()
@@ -481,8 +481,8 @@ mod tests {
         graph.insert_node(random);
         graph.add_output(output);
         let mut session = InferenceSession::from_graph(graph)?;
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             4096,

@@ -9,7 +9,7 @@ engine manages steps, attention state, and token selection.
 
 Build the CLI with `native-cuda` and select a CUDA device. The CLI uses the
 native backend by default, so `--backend native` is not needed unless
-overriding another backend selection. See the [build feature guide](../build-features.md)
+overriding another backend selection. See the [build feature guide](../architecture/build-features.md)
 for the optional ONNX Runtime CUDA reference backend.
 
 ```sh

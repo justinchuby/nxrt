@@ -64,7 +64,9 @@ TEST_ATTRIBUTE = re.compile(
     rf'#\[\s*(?:test\s*\]|cfg\(\s*(?:test\s*\)|all\(\s*test\b|'
     rf'(?:any\(\s*test\s*,\s*)?feature\s*=\s*"{TEST_FEATURE}"\s*\))[^\]]*\])'
 )
-MODULE_DECLARATION = re.compile(r"\s*mod\s+(\w+)\s*;")
+MODULE_DECLARATION = re.compile(
+    r"\s*(?:pub(?:\s*\([^()]+\))?\s+)?mod\s+(\w+)\s*;"
+)
 DELIMITER = re.compile(r"[()\[\]{};,]")
 
 Read = tuple[str, str, str]  # (name, owner, scope)

@@ -247,8 +247,8 @@ mod tests {
     use nxrt_ir::{DataType, DeviceId, DeviceType, Node, Shape, TensorLayout};
     use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, LedgerGovernor,
-        MemoryAuthorityId, MemoryGovernor, MemoryLease, ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger,
+        MemoryAuthority, MemoryAuthorityId, MemoryLease, MemoryLedger,
     };
     use std::collections::HashMap;
     use std::sync::{
@@ -258,7 +258,7 @@ mod tests {
 
     #[derive(Debug)]
     struct Books {
-        inner: LedgerGovernor,
+        inner: MemoryLedger,
         claims: AtomicUsize,
         refunds: AtomicUsize,
     }
@@ -289,7 +289,7 @@ mod tests {
         }
     }
     struct Governor(Arc<Books>);
-    impl MemoryGovernor for Governor {
+    impl MemoryAuthority for Governor {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.0.inner.authority_id(tier)
         }
@@ -519,15 +519,15 @@ mod tests {
         Arc<Probe>,
         Arc<Books>,
         HostWorkspacePool,
-        ProcessMemoryManager,
+        AllocationRegistry,
     ) {
         let books = Arc::new(Books {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 4096, 0)),
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 4096, 0)),
             claims: AtomicUsize::new(0),
             refunds: AtomicUsize::new(0),
         });
         let governor = Arc::new(Governor(books.clone()));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, governor.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(governor.as_ref(), HolderId::new(17)).unwrap(),
@@ -1035,13 +1035,13 @@ mod host_admission_tests {
     use nxrt_ep_cpu::{CpuMemoryResources, DerivedWeightMemory};
     use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, MemoryLease,
-        ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLease,
+        MemoryLedger,
     };
     use std::cell::Cell;
 
     struct HostProbe {
-        books: Arc<LedgerGovernor>,
+        books: Arc<MemoryLedger>,
         pending: Cell<Option<MemoryLease>>,
         offers: Arc<std::sync::Mutex<Vec<usize>>>,
         panic_before_consume: bool,
@@ -1136,13 +1136,13 @@ mod host_admission_tests {
     #[test]
     fn eager_optional_upgrade_preserves_funded_minimum_or_uses_full_candidate() {
         for budget in [64, 128] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 budget,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = CpuMemoryResources::new(
                 DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1181,13 +1181,13 @@ mod host_admission_tests {
     #[test]
     fn real_host_eager_admission_observes_peak_rehomes_once_and_cleans_on_unwind() {
         for panic_before_consume in [false, true] {
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 64,
                 0,
             )));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = CpuMemoryResources::new(
                 DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

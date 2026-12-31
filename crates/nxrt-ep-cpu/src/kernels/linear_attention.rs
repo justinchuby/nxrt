@@ -1,4 +1,4 @@
-//! `com.microsoft::LinearAttention` — gated delta-rule linear attention
+//! `ai.onnx::LinearAttention` — gated delta-rule linear attention
 //! (Gated DeltaNet, as used by Qwen3-Next / Qwen3.5) with a per-head recurrent
 //! state matrix.
 //!
@@ -91,7 +91,6 @@ impl UpdateRule {
 }
 
 pub struct LinearAttentionKernel {
-    standard: bool,
     trajectory: bool,
     heads: Heads,
     update_rule: UpdateRule,
@@ -103,9 +102,8 @@ pub struct LinearAttentionFactory;
 
 impl KernelFactory for LinearAttentionFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        let opset =
-            matches!(node.domain(), "" | "ai.onnx").then(|| node.local_opset().unwrap_or(27));
-        let heads = Heads::from_node(node, opset)
+        let opset = node.local_opset().unwrap_or(29);
+        let heads = Heads::from_node(node, Some(opset))
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;
 
         let update_rule = match node.attr("update_rule").and_then(|a| a.as_str()) {
@@ -128,8 +126,7 @@ impl KernelFactory for LinearAttentionFactory {
         };
 
         Ok(Box::new(LinearAttentionKernel {
-            standard: opset.is_some(),
-            trajectory: opset.is_some_and(has_trajectory),
+            trajectory: has_trajectory(opset),
             heads,
             update_rule,
             scale,
@@ -149,7 +146,7 @@ impl Kernel for LinearAttentionKernel {
         let past_state = optional(3);
         let decay = optional(4);
         let beta = optional(5);
-        if self.standard {
+        {
             let dtype = inputs[0].dtype;
             let state_dtype = past_state.map_or(dtype, |state| state.dtype);
             let supported = |d| {
@@ -212,7 +209,7 @@ impl Kernel for LinearAttentionKernel {
         let d_k = q_hidden / q_num_heads;
         let n_k_heads = self
             .heads
-            .packed_key_heads(k_shape[2], d_k, self.standard)
+            .packed_key_heads(k_shape[2], d_k, true)
             .map_err(|detail| EpError::KernelFailed(format!("LinearAttention: {detail}")))?;
         if !v_shape[2].is_multiple_of(state_heads) || (self.trajectory && v_shape[2] == 0) {
             return Err(EpError::KernelFailed(format!(
@@ -229,7 +226,7 @@ impl Kernel for LinearAttentionKernel {
         let needs_decay = self.update_rule.needs_decay();
         let needs_delta = self.update_rule.needs_delta();
 
-        if self.standard {
+        {
             if let Some(detail) = nxrt_ir::linear_attention::gate_error(
                 self.update_rule.name(),
                 decay.is_some(),
@@ -237,15 +234,6 @@ impl Kernel for LinearAttentionKernel {
             ) {
                 return Err(EpError::KernelFailed(format!("LinearAttention: {detail}")));
             }
-        } else if needs_decay && decay.is_none() {
-            return Err(EpError::KernelFailed(
-                "LinearAttention: decay input is required for update_rule=gated/gated_delta".into(),
-            ));
-        }
-        if !self.standard && needs_delta && beta.is_none() {
-            return Err(EpError::KernelFailed(
-                "LinearAttention: beta input is required for update_rule=delta/gated_delta".into(),
-            ));
         }
 
         // decay layout: per-head (last dim H_kv) or per-key-dim (H_kv · d_k).
@@ -318,7 +306,7 @@ impl Kernel for LinearAttentionKernel {
 
         let output_hidden = self.heads.output * d_v;
         let mut trajectory = None;
-        if self.standard {
+        {
             let output_shape = [batch, seq, output_hidden];
             for (name, actual, expected) in [
                 ("output", outputs[0].shape, output_shape.as_slice()),
@@ -1412,7 +1400,7 @@ mod tests {
 
     fn kernel(h: i64, scale: f32) -> Box<dyn Kernel> {
         let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes
             .insert("q_num_heads".to_string(), Attribute::Int(h));
         node.attributes
@@ -1493,7 +1481,7 @@ mod tests {
     fn scale_zero_resolves_to_inv_sqrt_dk() {
         // scale attribute 0.0 -> 1/sqrt(d_k). Verify by comparing to explicit.
         let mut node = Node::new(NodeId(0), "LinearAttention", vec![], vec![]);
-        node.set_domain("com.microsoft");
+        node.version = Some(29);
         node.attributes
             .insert("q_num_heads".to_string(), Attribute::Int(1));
         node.attributes

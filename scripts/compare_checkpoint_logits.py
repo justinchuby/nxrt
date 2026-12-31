@@ -70,11 +70,21 @@ def native_receipt(path):
             value = json.loads(line)
         except json.JSONDecodeError:
             continue
-        if isinstance(value, dict) and value.get("scope") == "native_cpu_actual_checkpoint_forward":
+        if isinstance(value, dict) and str(value.get("scope", "")).endswith("_actual_checkpoint_forward"):
             records.append(value)
     if len(records) != 1:
         raise ValueError(f"{path}: require exactly one completed actual Native probe receipt; found {len(records)}")
-    return records[0], digest
+    record = records[0]
+    plugin = record.get("requested_plugin")
+    count = record.get("compiled_plugin_partitions", 0)
+    if type(count) is not int or count < 0:
+        raise ValueError("invalid compiled plugin partition count")
+    if record["scope"] == "native_plugin_actual_checkpoint_forward":
+        if not isinstance(plugin, str) or not plugin.strip() or not count:
+            raise ValueError("plugin comparison requires a requested provider and compiled partitions")
+    elif record["scope"] != "native_cpu_actual_checkpoint_forward" or plugin is not None or count:
+        raise ValueError("unsupported or inconsistent Native checkpoint placement")
+    return record, digest
 
 
 def run(reference_dir, native_prefix, native_stdout, atol, rtol):
@@ -113,7 +123,11 @@ def run(reference_dir, native_prefix, native_stdout, atol, rtol):
             raise ValueError("declared greedy IDs disagree with complete row bytes")
         result.update(row=row, native_file=str(path), native_sha256=candidate_digest)
         results.append(result)
-    return {"status": "passed complete same-history F32 row comparison" if all(row["failed_values"] == 0 for row in results) else "failed complete F32 row comparison", "scope": "Numerical/history checks only; model/source/build identity must be established separately", "atol": atol, "rtol": rtol, "reference_receipt_sha256": receipt_digest, "reference_raw_sha256": reference_digest, "native_stdout_sha256": stdout_digest, "consumed_ids": histories, "context_lengths": lengths, "rows": results}
+    return {"native_scope": native["scope"], "requested_plugin": native.get("requested_plugin"),
+            "compiled_plugin_partitions": native.get("compiled_plugin_partitions"),
+            "gguf_kv_storage": native.get("gguf_kv_storage"),
+            "gguf_packed_activation_preference": native.get("gguf_packed_activation_preference"),
+            "status": "passed complete same-history F32 row comparison" if all(row["failed_values"] == 0 for row in results) else "failed complete F32 row comparison", "scope": "Numerical/history checks only; model/source/build identity must be established separately", "atol": atol, "rtol": rtol, "reference_receipt_sha256": receipt_digest, "reference_raw_sha256": reference_digest, "native_stdout_sha256": stdout_digest, "consumed_ids": histories, "context_lengths": lengths, "rows": results}
 
 
 def main():

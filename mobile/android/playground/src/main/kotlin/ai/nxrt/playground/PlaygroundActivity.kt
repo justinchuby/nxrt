@@ -123,7 +123,7 @@ class PlaygroundActivity : ComponentActivity() {
     }
 }
 
-private suspend fun infer(context: Context, values: FloatArray, host: ai.nxrt.HostAdmission): FloatArray =
+private suspend fun infer(context: Context, values: FloatArray, host: ai.nxrt.ConcurrencyLimiter): FloatArray =
     withContext(Dispatchers.IO) {
         val file = File.createTempFile("relu", ".onnx.textproto", context.cacheDir)
         try {

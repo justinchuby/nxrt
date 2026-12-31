@@ -152,9 +152,7 @@ fn run_unary(ep: &CudaExecutionProvider, op: &str, dtype: DataType, x: &[f32]) -
     decode(&out, dtype)
 }
 
-/// Run the fused `rsqrt` path: a standard-domain `Reciprocal` node carrying the
-/// `_cuda_rsqrt` marker (as `CudaRsqrtFusion` produces), which the CUDA
-/// unary-math factory dispatches to the single-kernel `rsqrt_{dtype}`.
+/// Exercise the native revision 1 rounded square-root reciprocal.
 fn run_rsqrt(ep: &CudaExecutionProvider, dtype: DataType, x: &[f32]) -> Vec<f32> {
     let rt = ep.runtime();
     let bytes = encode(x, dtype);
@@ -178,10 +176,15 @@ fn run_rsqrt(ep: &CudaExecutionProvider, dtype: DataType, x: &[f32]) -> Vec<f32>
         &strides,
         ep.device_id(),
     );
-    let mut node = Node::new(NodeId(0), "Reciprocal", vec![], vec![]);
-    node.attributes
-        .insert("_cuda_rsqrt".into(), Attribute::Int(1));
-    let kernel = ep.get_kernel(&node, &[], 17).unwrap();
+    let mut node = Node::new(
+        NodeId(0),
+        "RoundedRsqrt",
+        vec![Some(nxrt_ir::ValueId(0))],
+        vec![nxrt_ir::ValueId(1)],
+    );
+    node.set_domain("pkg.nxrt._private.cuda");
+    node.version = Some(1);
+    let kernel = ep.get_kernel(&node, &[shape.to_vec()], 1).unwrap();
     kernel.execute(&[input], &mut [output]).unwrap();
     let mut out = vec![0u8; bytes.len()];
     unsafe { rt.dtoh(&mut out, cuptr(y_buf.as_ptr())).unwrap() };

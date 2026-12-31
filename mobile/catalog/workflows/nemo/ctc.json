@@ -1,0 +1,103 @@
+{
+  "schema_version": "v2",
+  "pipeline": {
+    "workflow": {
+      "publication_mode": "commit_only",
+      "inputs": {
+        "pcm": {
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              "samples"
+            ]
+          },
+          "role": {
+            "kind": "opaque"
+          },
+          "source": {
+            "kind": "application",
+            "name": "pcm"
+          }
+        }
+      },
+      "outputs": {
+        "logprobs": {
+          "family": {
+            "kind": "materialized"
+          },
+          "contract": {
+            "dtype": "float32",
+            "shape": [
+              1,
+              "frames_out",
+              1025
+            ]
+          },
+          "role": "tensor",
+          "stage": "pre_adapter"
+        }
+      },
+      "components": {
+        "nemoFeatures": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "features.onnx.textproto"
+          }
+        },
+        "nemo": {
+          "implementation": {
+            "kind": "onnx",
+            "artifact": "model.onnx"
+          }
+        }
+      },
+      "steps": [
+        {
+          "kind": "invoke",
+          "component": "nemoFeatures",
+          "inputs": {
+            "pcm": "pcm"
+          },
+          "outputs": {
+            "audio_signal": "r.audio_signal",
+            "length": "r.length"
+          }
+        },
+        {
+          "kind": "invoke",
+          "component": "nemo",
+          "inputs": {
+            "audio_signal": "r.audio_signal",
+            "length": "r.length"
+          },
+          "outputs": {
+            "logprobs": "r.logprobs"
+          }
+        },
+        {
+          "kind": "emit",
+          "value": "r.logprobs",
+          "output": "logprobs",
+          "mode": "replace"
+        }
+      ]
+    }
+  },
+  "extensions": {
+    "pkg.nxrt.speech.ctc": {
+      "version": "1",
+      "requirement": "ignorable",
+      "config": {
+        "pcm": "pcm",
+        "sample_rate": 16000,
+        "logits": "logprobs",
+        "tokens": "tokens.txt",
+        "blank_id": 1024,
+        "classes": 1025,
+        "max_samples": 160000,
+        "word_marker": "▁"
+      }
+    }
+  }
+}

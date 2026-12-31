@@ -115,10 +115,11 @@ impl Spec {
                 "bind FP32 X and matching cosine/sine {expected:?}; got {dtypes:?} with cosine {cos:?} and sine {sin:?}"
             )));
         }
-        if layouts[..3].iter().zip(shapes).any(|(layout, shape)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
-        }) {
+        if layouts[..3]
+            .iter()
+            .zip(shapes)
+            .any(|(layout, shape)| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
+        {
             return Err(unavailable("materialize noncontiguous X, cosine or sine"));
         }
         Ok(())
@@ -178,8 +179,7 @@ pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<(Spe
     };
     if y.dtype() != FLOAT
         || y.tensor_shape() != x.tensor_shape()
-        || !(y.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(y.shape()).is_some_and(|s| y.layout.is_contiguous(&s)))
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(y)
     {
         return Err(unavailable(
             "retained RotaryEmbedding Y must preserve the dense FP32 activation shape",

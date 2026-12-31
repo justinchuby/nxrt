@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Require the provider to supply the target domain for nonstandard fusion outputs. Preserve standard operator identities where possible. Ingress must preserve accumulation, optional output slots and version constraints independently of optional fusion.
 - Supply composable rule sets and typed match results. Keep diagnostics optional and preserve mandatory preparation under every selection.
 - Verify broadcast targets from exact dataflow or static extents. Keep state writers and their index tensors explicit. Preserve private attention scales, rotary signs and normalization constants unless their values and use boundaries prove the standard replacement.
 - Own read-only expression recognition shared with the Mobius authoring audit. Keep rewrite decisions, scope and scheduling separate from matching. Run compound fusions before sharing expressions that would change reader counts.
@@ -10,6 +11,15 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Run caller-selected folding passes, preserve pinned versions and bound shape-driven repeats by node count. Callers supply shape inference so the optimizer stays independent of ONNX tooling.
 - Expose reusable passes and their configuration. Keep the choice of portable fusions with the provider and the authorization of required ingress lowering with the caller.
 - Device-independent graph-to-graph optimization passes over `nxrt-ir` (DCE, bounded constant folding, `com.microsoft` lowering for ingress and private candidates, structural rewrites).
+
+For cooperating replacements, check producer and consumer ownership together.
+An internalized edge must have exactly one reader and no external visibility.
+Keep the arithmetic equivalence proof in the caller. Late extensions must
+preserve the original selection identity and every live port.
+
+For provider-owned schedules, keep liveness generic. Callers identify
+required entries and enumerate the selected implementation's dependencies,
+including hidden reads. Keep provider descriptors and capture policy local.
 
 ## Does not own
 - EP-specific hardware fusions (those live inside each EP's claim/compile pass per Rule 2), execution, or source-format branching.
@@ -43,3 +53,66 @@ alongside the target architecture.
 Own graph selection legality, private edge proofs and atomic upgrades in
 `selection`. Keep schedules caller-supplied. Never register provider rules,
 score kernels, or allocate backend objects here.
+
+## Typed lowering
+
+Use `private_use` for a single slot and `private_reader` for a whole reader.
+Freeze region ports on the selected revision. Drop selections and layout
+alternatives before changing a graph and recompute them on the new revision.
+For a bypassed producer, check its inputs as part of the replacement
+boundary. Allow an omitted immutable parameter only when the caller
+attests every relevant use, including uses in retained producers.
+
+Generate body calls with `Selection::rewrite_calls`. Keep the returned batch
+tied to the originating selection, including binding-time extensions. Consume
+it with `finish` before publishing the rewritten graph. Reject duplicate,
+consumed and unknown anchors before touching the destination arena.
+
+Keep source-domain expansion independent of provider registration. Test the
+portable graph without recovery. Provider-selected recovery must prove the
+actual standard operators, attributes, constant values and exposed results
+even when a graph was authored without the source operator.
+
+For fixed multi-output signatures, preserve every visible ValueId exactly once
+in schema order. Keep graph output order independent of private port order.
+Test reordered producers and reject missing, duplicated or foreign outputs.
+
+Keep `rewrite_mixed` strict. Use `rewrite_specialized` only to encode
+validated immutable operands in the fixed operator semantics. Check every
+omitted use within the region. Never specialize an overridable default.
+
+Use a registered diagnostics role for each shared rule. Keep the rule's
+subject in its name. An unknown role prevents discovery of the entire
+provider catalog. Exercise the shared catalog through nxrt-bench validation.
+
+Keep the optional diagnostic report store safe Rust. Each provider supplies
+its catalog and owns the store and registration lifetimes. Do not add a
+global provider list or put ABI pointer handling in the optimizer.
+
+Use Selection::commit_group for cooperating new dispatches. Check each
+member against earlier reservations and restore the original owners and
+skipped set on rejection. Keep upgrades of existing regions separate.
+
+Use `selection::rewrite_batch` for provider-prepared replacements of
+closed groups with one call each. Prepare on the borrowed source graph.
+Keep the operator schema, literal interpretation and device decisions
+in the provider. Check all published ports, including observable anchor
+outputs, before reserving ownership. Use the IR transaction
+to publish a batch and its import together.
+Preparation and final validation errors must leave the source intact.
+Keep candidate discovery on a single borrowed revision.
+
+Reject malformed stride ranks even if selection requests no additional
+constraints. Keep offered alternatives local to the borrowed revision.
+Do not use an offered view as evidence of an existing physical binding.
+
+Infer transpose candidates through `TensorLayout::transpose_declared`.
+Check constraints in destination axis order. Leave symbols unresolved.
+
+Use `Replacements::offer_at` only for an existing member whose placement
+the provider proves remains valid. Preserve closure checks and rerun
+analysis after committing even when a node ID stays the same.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+Keep direct binding proofs tied to an immutable source revision, ordered boundaries, effects and complete coverage. Reject stale IDs after mutation. Leave kernel, storage and replay policy to consumers.

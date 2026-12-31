@@ -1,194 +1,129 @@
-# TLA+ Formal Specifications
+# Executable protocol contracts
 
-Executable, bounded models for the concurrency contracts in the memory and
-distributed-runtime designs. They are safety models first: each claim below
-corresponds to an invariant checked by TLC.
+What happens if the scheduler picks the slower GPU, an execution is cancelled
+while DMA is still writing, or an isolated rank returns after a retry?
+The optimizer chooses among legal plans. A protocol defines which transitions
+must stay legal regardless of the optimizer. TLC explores interleavings in
+finite models. Rust tests separately check implementation behavior.
 
-TLC proves the model, not the implementation. Implementations must also satisfy
-the normative [refinement contract](./REFINEMENT.md), emit lossless protocol
-traces in conformance tests, and pass an independent replay checker.
-
-## Specifications
-
-### `PressureProtocol.tla`
-
-Models multiple variable-sized `PressureTicket`s per device, atomic grant
-charging, claim, cancellation and timeout races, configuration-generation
-invalidation, reclaim, and capacity already consumed by fixed non-reclaimable
-allocations.
-
-Checked invariants:
-
-- `CapacityConserved`: free, reclaimable, reserved, and claimed byte extents sum
-  with fixed charges to the configured capacity.
-- `GrantedIsChargedExactly`: every grant owns its exact requested extent.
-- `ClaimedIsOwnedExactly` and `ClaimedAtMostOnce`: claim transfers the exact
-  reservation once.
-- `TerminalHasNoAllocation`: cancellation, timeout, and completion cannot leak
-  an allocation.
-- `PendingUsesCurrentGeneration`: reconfiguration leaves no stale pending
-  request.
-
-The model does not assert unconditional eventual satisfaction. Priority/FIFO
-arbitration and bounded aging are implementation scheduler obligations tested
-by deterministic conformance campaigns.
-
-### `CollectiveOrdering.tla`
-
-Models overlapping executions across overlapping communicator groups. Runtime
-slots are lexicographic `(ExecutionId, CommSequenceId)` pairs. Ranks and groups
-advance independently while coordinator admission/skip decisions and each
-group's submit sequencer prevent transport-order divergence.
-
-Checked invariants:
-
-- `GroupMembershipValid`: every frozen group is a non-empty world-rank subset.
-- `DecisionPrefixIsFrozen`: coordinator decisions are monotonic.
-- `SubmittedOnlyAdmitted`: skipped or undecided executions never reach the
-  transport.
-- `NoDuplicateOrReorder`: every rank-group log is strictly increasing.
-- `GroupRankLogsCompatible`: members of one group remain compatible prefixes;
-  different groups have no artificial global enqueue order.
-- `LocalCompletionBounded`: rank-local completion cannot pass local submission.
-- `NonMembersRemainUntouched`: non-members never consume a group slot.
-- `AbortFreezesSubmission`: abort stops new transport work while submitted
-  operations may still quiesce.
-
-The production plan validator must supply identical ordered membership and
-sequence metadata on every rank; the refinement checker verifies its hash.
-
-### `BufferOwnership.tla`
-
-Models read and write allocation leases retained by the backend registry across
-handle detach, successful completion, abort request, abort quiescence, and
-physical free.
-
-Checked invariants:
-
-- `NoConflictingActiveLeases`: readers may alias, but a writer excludes every
-  other reader and writer of its allocation.
-- `ActiveIsRegistryOwned`: every submitted or aborting operation remains rooted
-  in the backend registry.
-- `DetachedActiveIsStillOwned`: dropping a handle cannot release leases.
-- `FreedHasNoLease`: physical free requires all read and write leases to end.
-- `TerminalReleased`: registry release occurs only at terminal transport
-  outcome.
-- `ActiveGenerationsMatch`: allocator reuse cannot occur under an active read or
-  write lease.
-
-### `KvAdmission.tla`
-
-Models continuous-batching admission against one shared, fixed-size KV cache
-pool. Each resident request grows its KV extent monotonically through chunked
-prefill and committed decode steps, and releases the whole extent only at
-completion, so requests acquire incrementally and free once.
-
-The modeled rule is: grant KV to a request only when its outstanding need still
-fits in the currently free pool. The rule is stated over need and free extent
-alone, so it does not depend on grant size or on the order in which the
-scheduler visits requests.
-
-Checked invariants:
-
-- `CapacityRespected`: charged extents never exceed the configured pool.
-- `ExtentsConserved`: held plus outstanding need reconstructs each request's
-  peak footprint.
-- `NoOverCharge`: no request is charged beyond the KV it will ever need.
-- `TerminalReleasesAll`: completion returns every extent; a finished workload
-  leaves an empty pool.
-- `ResidentCanDrain`: a resident request's outstanding need always fits the
-  pool once its own held extent is counted.
-- `ProgressPossible`: in every reachable non-terminal state some unfinished
-  request can still be driven to completion out of the free pool. This is the
-  deadlock-freedom obligation; resident requests can never strand KV against
-  each other.
-
-`KvAdmissionUnguarded.cfg` is a negative model that disables the guard and must
-violate `ProgressPossible`. `check.sh` asserts that violation, so a model that
-stops catching its own counterexample fails the run.
-
-The module does not assert fairness between eligible requests. Batch shaping,
-priority ordering, and arrival timing are scheduler obligations covered by
-deterministic conformance campaigns.
-
-### `NodeFailure.tla`
-
-Models quiescence after a node fault. A fault is not a global time cut: work
-already enqueued on a surviving node keeps draining, while the failed node
-stops accepting and stops executing at the fault instant.
-
-Checked invariants:
-
-- `FailedNodeStopsAtFault`: no operation spanning the failed node executes
-  after the fault, however early it was submitted. Filtering purely on
-  submission time violates this and lets a dead node run queued work.
-- `NoCompletionAfterFailure`: an operation spanning the failed node never
-  reports a completion later than the fault instant.
-- `SurvivorWorkIsNotDiscarded`: work confined to surviving nodes is never
-  discarded merely because it starts after the fault.
-- `QuiescenceBoundedByDeadline` and `QuiescenceAfterFault`: quiescence is
-  whichever comes first, surviving work draining or the coordinator closing the
-  epoch at `FaultAt + QuiesceTimeout`, and never precedes the fault.
-- `SettledExactlyOnce`: every operation reaches one terminal classification.
-
-`NodeFailureUnguarded.cfg` is a negative model that lets the failed node keep
-executing queued work and must violate `FailedNodeStopsAtFault`.
-
-The module does not assert failure-detection latency or replanning. Heartbeat
-policy and epoch handoff are covered by deterministic conformance campaigns.
-
-### `CoResidency.tla`
-
-Models several models served from one device. Each model occupies its weights
-plus a preallocated KV arena while resident, so making room for one means
-evicting others, and the question is not whether a single request fits but
-whether every model can still be made resident at all.
-
-Checked invariants:
-
-- `CapacityRespected`: the device never holds more than it has.
-- `ProgressPossible`: every model that still has work can be made resident,
-  either already, or because it fits, or because evicting unpinned models
-  would free enough room. Admission is closed against configurations where
-  that fails, which is the residency analogue of `KvAdmission`.
-- `NoWastedResidency`: a model is only evicted once it has retired a request
-  since it was loaded. An eviction discards the KV arena, so evicting earlier
-  throws the work away and the device can load and evict a model forever
-  without ever finishing it. Gating on merely having run a batch is not
-  enough; the guard has to be a retired request.
-- `PinnedStaysResident` and `ServedOnlyWhenResident`: pinned models are never
-  evicted, and the device only computes for a model it is holding.
-
-`CoResidencyUnguarded.cfg` is a negative model that allows eviction before a
-model has retired anything and must violate `NoWastedResidency`.
-
-The module does not assert which model the device serves next, or how
-transfers overlap compute. Those are scheduler obligations covered by
-deterministic conformance campaigns.
-
-## Running
-
-Install [TLA+ tools](https://github.com/tlaplus/tlaplus/releases), then run from
-this directory. CI must pin the jar artifact and verify its checksum rather than
-downloading an unversioned latest release.
-
-```bash
-TLA2TOOLS_JAR=/path/to/tla2tools.jar ./check.sh
+```mermaid
+flowchart TD
+  D["Observable contract and assumptions"] --> M["Bounded state machine"]
+  M --> T["TLC checks all reachable choices"]
+  M --> N["Remove one protection"]
+  N --> C["Require the named counterexample"]
+  D --> R["Implementation and fault tests"]
+  R --> E["Lossless events where instrumented"]
+  E --> I["Independent replay against the action map"]
+  T --> G["Review evidence and remaining assumptions"]
+  C --> G
+  I --> G
 ```
 
-`JAVA_BIN` and `TLC_WORKERS` may override the Java executable and worker count.
-The script gives every model a distinct temporary metadata directory and fails
-on the first parse, invariant, or model-checking error.
+## What the models cover
 
-The checked configurations are deliberately finite and exhaustive. Increasing
-constants is useful, but does not replace implementation trace conformance.
+The first three protocols have [revision 2 trace mappings](REFINEMENT.md).
+Their [event vocabulary](../../crates/nxrt-protocol-trace/src/event.rs) and
+independent replay checks exercise concrete code. Other models specify
+bounded design obligations. A test of a related implementation is useful
+evidence but does not establish trace conformance for a new model.
 
-## Design Context
+| Model | What must survive every choice | Boundary |
+| --- | --- | --- |
+| [PressureProtocol](PressureProtocol.tla) | Charge before grant, claim once, preserve capacity across cancellation, reclaim and reconfiguration | Host ledger with fixed charges and variable tickets. No scheduling latency guarantee. |
+| [BufferOwnership](BufferOwnership.tla) | Detaching a handle or requesting abort retains all active leases until transport completion | Finite read/write assignments and allocation generations. Completion evidence comes from the backend. |
+| [CollectiveOrdering](CollectiveOrdering.tla) | Within each group, ranks submit compatible prefixes, honor skips and freeze submission on abort | Two overlapping groups and a frozen epoch. Completion is local. |
+| [StateTransaction](StateTransaction.tla) | A successful turn publishes a complete group and output against its original generation. Abort clears its previews. A fork observes a stable snapshot. | Two optimistic writers, three coupled members, one child and one rewind. No byte-level COW or external irreversible effects. |
+| [ResourceAdmission](ResourceAdmission.tla) | A partial grant leaves a path to completion across **both** devices | Two finite clients. Each may preempt once after an external checkpoint. |
+| [KvAdmission](KvAdmission.tla) | Some remaining request can drain and a real grant stays enabled | Fixed pool, known peaks, monotone prefill and decode, release on completion. |
+| [CoResidency](CoResidency.tla) | A pinned model stays loaded, service requires residency, an eviction follows retirement | Whole models with private arenas and finite queues. This policy would be too restrictive for separately retained state. |
+| [HeterogeneousDispatch](HeterogeneousDispatch.tla) | Each contribution has one owner, executes on an eligible replica within lane capacity and is combined once | Three contributions and three devices within one epoch. Queue costs and numerical reduction order are outside the model. |
+| [PlacementMigration](PlacementMigration.tla) | Joining a speculative copy protects it from cancellation. Publish only ready weights. Keep old readers alive. | One immutable contribution, two users, one optional transfer and one table change. |
+| [DistributedEpoch](DistributedEpoch.tla) | After fencing, ignore old results. Require actual completion or physical isolation before reuse. | Two ranks, one failover and disjoint retry storage. No failure detector or time bound. |
 
-- `docs/memory/MEMORY_ARCHITECTURE.md` section 5.3.1 (pressure protocol)
-- `docs/distributed/DISTRIBUTED_RUNTIME.md` sections 3.1 and 3.2.1 (completion and ordering)
-- `docs/distributed/DISTRIBUTED_RUNTIME.md` section 8.1 (rank-local DAG scheduling)
-- `docs/memory/MEMORY_ARCHITECTURE.md` KV cache pool sizing and admission
-- `docs/distributed/DISTRIBUTED_RUNTIME.md` node failure, abort, and quiescence
-- `docs/memory/MEMORY_ARCHITECTURE.md` model residency and eviction
-- `REFINEMENT.md` (implementation linearization and verification gates)
+### Read a counterexample
+
+Two clients can each fit alone. Device A has two units and B has three.
+One client takes all of A and needs one unit of B. The other takes all
+of B and needs one unit of A. Both grants respect local capacity. Neither
+client can finish. Removing the joint check in `ResourceAdmission` must
+expose this state. With more clients, search for a complete feasible drain
+order before generalizing this two-client rule.
+
+The same distinction applies to safety and progress. `ProgressPossible`
+checks the next opportunity. `Drains` checks eventual completion under
+weak fairness for finite work. Weak fairness requires a continuously
+enabled action to eventually run. It gives no wall-clock deadline or
+fairness between tenants in an open workload. Terminal stuttering is
+legal, so configurations disable TLC's generic deadlock test and specify
+progress explicitly where claimed.
+
+### State and recovery
+
+```text
+begin at generation 0 ── stage cache, RNG, recurrence ── publish together at 1
+       │                                                        │
+       └── another writer still holds generation 0              │
+                                      rewind to initial data at 2
+                                                  │
+                   old writer tries to commit ────┘  reject stale base
+```
+
+Restoring equal data cannot revive stale write authority. A rewind leaves
+previously committed output history intact. A provisional stream belongs
+to its turn until commit or abort. The model assumes an enabled writer
+eventually commits or aborts. Compare [session semantics](../INFERENCE_METADATA.md#125-sessions)
+and [the turn implementation](../../crates/nxrt-engine/src/pipeline/turn_transaction.rs).
+
+### Placement and failure
+
+A load balancer can choose **any** compatible replica. Benchmark the cost
+of that choice separately. The [placement design](../../docs/architecture/decisions/moe.md)
+explains the optimization problem. A transfer must finish or fail under
+the model's fairness assumption. A joined demand takes the old path on
+failure. Cancellation keeps the source and destination charged until the
+copy settles. Submitted readers must eventually return.
+
+```text
+old rank      submit ────── partition ─────────────── late completion
+coordinator                  fence → retry elsewhere      │
+publication                  old authority revoked ◄──────┘ reject
+old storage   held ──────────────────────────────────────► retire
+                       completion or physical isolation required
+```
+
+The previous fixed-time failure model assumed a dead device stopped
+immediately. Here a fence revokes publication authority without assuming
+the remote device has stopped. After a fence, eventual retirement assumes
+survivor completion and completion or isolation of the partitioned rank.
+Restart, retry publication and retirement also require weak fairness.
+A timeout alone never supplies isolation evidence. The models check
+different slices of the protocol. Their composition still requires tests.
+
+## Run and extend
+
+Use Python 3, Java 21 and the [TLA+ 1.8.0 release](https://github.com/tlaplus/tlaplus/releases/tag/v1.8.0).
+The [CI workflow](../../.github/workflows/protocol-models.yml) pins the jar digest.
+Run from the repository root.
+
+```sh
+export TLA2TOOLS_JAR=/path/to/tla2tools.jar
+specs/tla/check.sh StateTransaction DistributedEpoch
+TLC_WORKERS=2 specs/tla/check.sh
+cargo test --locked --lib --tests -p nxrt-comm -p nxrt-memory-governor -p nxrt-protocol-trace
+cargo test --locked -p nxrt-engine --lib -- pipeline::workflow::tests pipeline::turn_transaction::tests
+```
+
+Set `JAVA_BIN` to override Java. Each check runs in a temporary directory.
+The [runner](check.py) requires a positive configuration and a negative
+control for each module. The two unguarded configurations remove admission
+or eviction guards. Other controls mutate one exact source fragment in
+a private copy. A missing guard, a surviving mutant, a syntax error or an
+unexpected violation fails the check. Review the offending trace before
+changing a property. Preserve a concrete regression in the owning crate
+when the trace is reachable in the implementation.
+
+When adding a protocol, specify its bounds, atomic steps, environmental
+assumptions, safety and progress claims. Add a named negative control.
+Document the linearization points and independent evidence in the
+[refinement contract](REFINEMENT.md) before claiming implementation coverage.

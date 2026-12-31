@@ -3,16 +3,15 @@ use super::apple;
 use anyhow::{Context, Result, ensure};
 use nxrt_engine::engine::{FixedResidual, PipelineScope};
 use nxrt_engine::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, Engine, EngineConfig, EngineDecodeBackend,
-    HostMemoryAuthority, MemoryAuthorityProvider, NativeDecodeDevice, NativePluginHostResources,
+    Engine, EngineConfig, EngineDecodeBackend, NativeDecodeDevice, NativePluginHostResources,
 };
-use nxrt_memory_governor::{ProcessMemoryLimits, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, ProcessMemoryLimits};
 use serde::Deserialize;
 use serde_json::json;
 use std::{
     num::NonZeroUsize,
     path::{Path, PathBuf},
-    sync::{Arc, OnceLock, mpsc},
+    sync::{Arc, mpsc},
     time::Instant,
 };
 
@@ -522,53 +521,6 @@ fn whole(config: &Config) -> Result<Reference> {
 
 // Both owners share a process budget, immutable source and compiled programs.
 // Mutable KV and residual buffers remain private to each owner.
-struct PairBudget {
-    manager: ProcessMemoryManager,
-    host: OnceLock<HostMemoryAuthority>,
-    device: OnceLock<DeviceMemoryAuthority>,
-}
-
-impl MemoryAuthorityProvider for PairBudget {
-    fn process_memory_manager(&self) -> ProcessMemoryManager {
-        self.manager.clone()
-    }
-    fn host_authority(&self, host: u64, disk: u64) -> Result<HostMemoryAuthority> {
-        let shared = self
-            .host
-            .get_or_init(|| HostMemoryAuthority::new(host, disk));
-        ensure!(
-            (shared.host_limit(), shared.disk_limit()) == (host, disk),
-            "replicas requested different Host or disk limits. Use one shared budget for both workers"
-        );
-        Ok(shared.clone())
-    }
-    fn validate_limit(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        _: nxrt_engine::ResourceLimit,
-    ) -> Result<()> {
-        ensure!(
-            self.device.get().is_none_or(|v| v.domain() == domain),
-            "replicas requested different devices. Use the same mapped Drift plugin for both workers"
-        );
-        Ok(())
-    }
-    fn authority(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        bytes: u64,
-    ) -> Result<DeviceMemoryAuthority> {
-        let shared = self
-            .device
-            .get_or_init(|| DeviceMemoryAuthority::new(domain.clone(), bytes));
-        ensure!(
-            shared.domain() == domain && shared.limit_bytes() == bytes,
-            "replica device or budget changed. Use the same mapped Drift plugin and limits for both workers"
-        );
-        Ok(shared.clone())
-    }
-}
-
 fn expected_forwards(
     rounds: u64,
     total: u64,
@@ -623,14 +575,13 @@ fn replicas(
     target: EngineConfig,
     cut: usize,
 ) -> Result<Trial> {
-    let budget: Arc<dyn MemoryAuthorityProvider> = Arc::new(PairBudget {
-        manager: ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let budget = Arc::new(nxrt_engine::ResourceManager::with_registry(
+        target.limits.vram_limit,
+        AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: config.host_bytes,
             ..ProcessMemoryLimits::UNLIMITED
         })?,
-        host: OnceLock::new(),
-        device: OnceLock::new(),
-    });
+    ));
     let steps = config.decode_steps.get();
     let pipeline_scope = target.fixed_pipeline.as_ref().map(|p| p.scope);
     let total = config
@@ -661,11 +612,7 @@ fn replicas(
         source.import_identity() == reference.identity,
         "checkpoint identity changed during calibration. Restore the original source and tokenizer, then retry"
     );
-    let mut local = Engine::from_prepared_with_memory_authority_provider(
-        source,
-        target.clone(),
-        budget.clone(),
-    )?;
+    let mut local = Engine::from_prepared_with_resources(source, target.clone(), budget.clone())?;
     let factory = local.native_worker_factory(config.path.clone(), target, budget, true)?;
     let prompt = local.tokenize(&config.prompts[0])?;
     std::thread::scope(|scope| {

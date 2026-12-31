@@ -94,11 +94,7 @@ impl GemmWorkspacePlan {
         geometry: GemmGeometry,
         phase: WorkspaceView,
     ) -> Result<()> {
-        if let Some(plan) = self
-            .dense
-            .as_ref()
-            .filter(|plan| plan.region().size() <= phase.bytes())
-        {
+        if let Some(plan) = &self.dense {
             // SAFETY: the caller's complete operation bind proved this region
             // disjoint from transposes, matrices and output until compute joins.
             let [mut scratch] = unsafe {
@@ -109,7 +105,7 @@ impl GemmWorkspacePlan {
                     Some(phase),
                 )
             }?;
-            plan.run(a, b, out, &mut scratch)
+            plan.run_available(a, b, out, &mut scratch)
         } else {
             // Explicit low-capacity tier: never redispatch to owning SIMD NN.
             matmul::gemm_with_backend(
@@ -1634,11 +1630,11 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(104));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -1734,7 +1730,7 @@ mod tests {
     fn constant_transposed_a_preserves_its_widening_memo() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let books = RecordingGovernor::new(24);
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),
@@ -2708,11 +2704,11 @@ mod tests {
     #[test]
     fn predicted_transpose_bytes_equal_actual_after_gemm_execution() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (n, k) = (37usize, 91usize);
         let predicted = matmul::weight_transpose_cache_predicted_bytes(&trans_b_gemm_graph(n, k));
         assert_eq!(predicted, (n * k * 4) as u64);
-        let books = LedgerGovernor::new(LeaseLedger::new(0, predicted, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, predicted, 0));
         let resources = crate::CpuMemoryResources::new(
             crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
             Default::default(),
@@ -2762,13 +2758,13 @@ mod tests {
     #[test]
     fn declined_transpose_cache_retains_nothing_and_is_byte_identical() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
         let (n, k, m) = (29usize, 53usize, 3usize);
         let data: Vec<f32> = (0..n * k).map(|i| (i as f32 * 0.019).sin()).collect();
         let b = Owned::f32(&[n, k], &data);
         let a = Owned::f32(&[m, k], &vec![0.25; m * k]);
         let run = |retained| {
-            let books = LedgerGovernor::new(LeaseLedger::new(0, (n * k * 4) as u64, 0));
+            let books = MemoryLedger::new(LeaseLedger::new(0, (n * k * 4) as u64, 0));
             let resources = crate::CpuMemoryResources::new(
                 crate::DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap(),
                 Default::default(),

@@ -16,7 +16,7 @@ pub(crate) fn profile(
         && pads.is_none_or(|v| v.len() == 2 * (weight.len() - 2) && v.iter().all(|&p| p == 0))
 }
 
-pub(super) fn execute(
+pub(in crate::ops) fn execute(
     ctx: &mut TranslationContext,
     node: &NodeDesc,
 ) -> Result<Option<mlx::mlx_array>, MlxError> {
@@ -101,6 +101,9 @@ pub(super) fn execute(
     shape.push(n);
     let y = ctx.reshape(y, &shape)?;
     let y = from_channels_last(ctx, y, spatial as i32)?;
-    ctx.mark_fast("mlx_packed_pointwise_conv");
+    // matrix returns zeros without launching a weight kernel for empty geometry.
+    if m > 0 && n > 0 && k > 0 {
+        ctx.mark_fast("mlx_packed_pointwise_conv");
+    }
     Ok(Some(y))
 }

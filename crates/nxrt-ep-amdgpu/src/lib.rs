@@ -1,17 +1,37 @@
 //! Native AMD GPU execution through HIP and MIGraphX on Linux.
 
-#[cfg(all(feature = "fusion-ablation", target_os = "linux"))]
+#[cfg(all(
+    feature = "fusion-ablation",
+    any(
+        target_os = "linux",
+        all(test, target_os = "macos", target_arch = "aarch64")
+    )
+))]
 pub mod fusion;
 
 #[cfg(target_os = "linux")]
 mod argmax;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod attention;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod cache_attention;
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
+mod closed;
 #[cfg(target_os = "linux")]
 mod ffi;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod fp32_pair;
 #[cfg(target_os = "linux")]
 mod gather;
@@ -47,23 +67,38 @@ mod packed_projection;
 mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod recurrent_region;
 #[cfg(target_os = "linux")]
 mod registration;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod residual_rms;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod rms_norm;
 #[cfg(target_os = "linux")]
 mod rotary_embedding;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod rotary_phase;
 #[cfg(target_os = "linux")]
 mod semantic_state;
 #[cfg(target_os = "linux")]
 mod softmax;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod swiglu;
 #[cfg(target_os = "linux")]
 mod tree_ensemble;

@@ -5,7 +5,7 @@
 > [crate boundaries](../../architecture/CRATE_BOUNDARIES.md).
 
 > Dependency-ordered execution plan for the **Phase 1 Foundation** of the ORT
-> 2.0 runtime (`docs/architecture/ORT2.md` §54). This maps the design to buildable, fan-out
+> 2.0 runtime (`docs/archive/architecture/ORT2.md` §54). This maps the design to buildable, fan-out
 > tasks. The scaffold and the `nxrt-ir` public contract already exist on
 > branch `squad/ort2-foundation`; everything below builds against that stable
 > IR surface.

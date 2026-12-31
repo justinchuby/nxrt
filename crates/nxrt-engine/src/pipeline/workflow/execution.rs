@@ -6,6 +6,7 @@ use super::*;
 /// away from an existing node host. The generic transaction remains the sole
 /// owner of the commit/abort outcome.
 pub(super) struct ControlledWorkflowHost<'a, 'b> {
+    pub(super) buffered: bool,
     pub(super) inner: &'a mut Option<&'b mut dyn WorkflowNodeHost>,
     pub(super) control: &'a GenerationControl,
     pub(super) invocations: Option<&'a mut dyn WorkflowNodeHost>,
@@ -110,6 +111,10 @@ impl WorkflowNodeHost for ControlledWorkflowHost<'_, '_> {
         self.control.require_commit()
     }
 
+    fn buffers_journal_until_commit(&self) -> bool {
+        self.buffered
+    }
+
     fn supports_provisional_output_publications(&self) -> bool {
         self.inner
             .as_deref()
@@ -201,6 +206,11 @@ pub(super) fn publish_pending_provisional_publications(
     let Some(journal) = journal.as_mut() else {
         return Ok(());
     };
+    // The bounded receiver validates the complete trace before commit. There
+    // is no external preview sink in this mode, so avoid cloning each batch.
+    if host.buffers_journal_until_commit() {
+        return Ok(());
+    }
     let publications = journal.take_pending_provisionals()?;
     if publications.is_empty() {
         return Ok(());

@@ -16,5 +16,5 @@ cargo test --locked -p nxrt-ep-cpu --all-features
 cargo test --locked -p nxrt-ep-cpu-plugin --test artifacts_are_mlas_free
 ```
 
-The [pre-removal roadmap and measurements](2026-12-03-CPU_MLAS_MIGRATION.md) are historical. Their feature
+The [pre-removal roadmap and measurements](../archive/performance/2026-12-03-CPU_MLAS_MIGRATION.md) are historical. Their feature
 commands, route names, and source references describe the earlier tree.

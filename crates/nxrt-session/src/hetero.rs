@@ -106,7 +106,7 @@ pub use decisions::{
     PlacementDecision, classify_placement, guard_heterogeneous_fallback, placement_summary,
 };
 pub(crate) use decisions::{place_regions, standalone_shape_refusal};
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use device_cover::checked_device_proposal_members;
 use device_cover::{AutomaticDeviceCoverDecline, DeviceSelection, OrderedCuts};
 pub(crate) use device_cover::{
@@ -163,7 +163,7 @@ use partitions::{
 };
 pub use partitions::{HeterogeneousPlan, Partition, Transfer};
 pub(crate) use partitions::{HostCompilerFork, MixedHostWorkCache};
-#[cfg(test)]
+#[cfg(all(test, any(target_os = "linux", target_os = "macos")))]
 use ports::FixedSpan;
 use ports::{
     CompletedBatch, DeviceBindings, DeviceCall, DevicePorts, DeviceWorkspace, FixedPorts,

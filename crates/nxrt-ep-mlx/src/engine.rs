@@ -246,12 +246,53 @@ pub struct NodeDesc {
     pub outputs: Vec<OutRef>,
     /// Body subgraphs for a control-flow node (If/Scan/Loop). Empty for every ordinary op.
     pub subgraphs: Vec<SubgraphDesc>,
+    /// Process-local dispatch only. Rebind after rewriting a descriptor.
+    pub(crate) binding: Option<crate::registry::Binding>,
     /// Recognized DQ operands for a private quantized kernel, never a public ONNX op.
     pub(crate) qdq: Option<Box<crate::ops::qdq::QuantizedMatMul>>,
-    pub(crate) lut4: Option<Box<crate::ops::lut4::LookupMatMul>>,
+    /// Diagnostic provenance only. A pre-lowered call did not run discovery.
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) lookup_rewrite: bool,
     pub(crate) packed_weight: Option<Box<crate::ops::packed::FusedWeight>>,
     /// Static output column width for `GatedDeltaNet` output 2 (`[B, cols]`), if known.
     pub gdn_updates_cols: Option<i64>,
+}
+
+pub(crate) fn schedule_uses(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        node.visit_runtime_dependencies(&mut |input| {
+            names.insert(input.name.clone());
+        });
+    }
+    nested_captures(nodes, names);
+}
+
+/// Lexical captures are readers even if their only use is in a private
+/// descriptor. Local definitions shadow outer names throughout a body.
+pub(crate) fn nested_captures(nodes: &[NodeDesc], names: &mut HashSet<String>) {
+    for node in nodes {
+        for body in &node.subgraphs {
+            // Only lexical captures escape a body scope. Local formals,
+            // produced values and initializers can shadow outer names, even
+            // inside private descriptors or a deeper nested body.
+            let mut captures: HashSet<_> = body.output_names.iter().cloned().collect();
+            schedule_uses(&body.nodes, &mut captures);
+            for name in body.input_names.iter().chain(&body.local_initializer_names) {
+                captures.remove(name);
+            }
+            for inner in &body.nodes {
+                for output in &inner.outputs {
+                    captures.remove(&output.name);
+                }
+                inner.visit_runtime_dependencies(&mut |input| {
+                    if input.source == Src::Initializer {
+                        captures.remove(&input.name);
+                    }
+                });
+            }
+            names.extend(captures);
+        }
+    }
 }
 
 impl NodeDesc {
@@ -267,13 +308,14 @@ impl NodeDesc {
                 visit(input);
             }
         }
+        self.visit_private_dependencies(visit);
+    }
+
+    pub(crate) fn visit_private_dependencies<'a>(&'a self, visit: &mut dyn FnMut(&'a TensorRef)) {
         if let Some(pattern) = &self.packed_weight {
             pattern.visit_dependencies(visit);
         }
         if let Some(pattern) = &self.qdq {
-            pattern.visit_dependencies(visit);
-        }
-        if let Some(pattern) = &self.lut4 {
             pattern.visit_dependencies(visit);
         }
     }
@@ -294,9 +336,6 @@ impl NodeDesc {
             pattern.visit_dependencies_mut(visit);
         }
         if let Some(pattern) = &mut self.qdq {
-            pattern.visit_dependencies_mut(visit);
-        }
-        if let Some(pattern) = &mut self.lut4 {
             pattern.visit_dependencies_mut(visit);
         }
     }
@@ -325,8 +364,10 @@ impl NodeDesc {
             outputs: Vec::new(),
             subgraphs: Vec::new(),
             qdq: None,
-            lut4: None,
+            #[cfg(feature = "fusion-ablation")]
+            lookup_rewrite: false,
             packed_weight: None,
+            binding: None,
             gdn_updates_cols: None,
         }
     }
@@ -736,9 +777,6 @@ impl ScatterPlanStats {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 if let Some(pattern) = &node.qdq {
-                    pattern.visit_dependencies(&mut visit_dep);
-                }
-                if let Some(pattern) = &node.lut4 {
                     pattern.visit_dependencies(&mut visit_dep);
                 }
                 for output in &node.outputs {

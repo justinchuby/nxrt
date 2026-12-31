@@ -48,7 +48,7 @@ class AndroidSymbolTests(unittest.TestCase):
             actual = symbol_pairs(self.packages, "1", self.root)
         with contextlib.redirect_stdout(io.StringIO()) as output:
             verify_pairs(expected, actual)
-        self.assertEqual(output.getvalue().count("Build ID aabbccdd"), 5)
+        self.assertEqual(output.getvalue().count("Build ID aabbccdd"), len(VARIANTS))
         self.assertIn("1/hubText/arm64-v8a", output.getvalue())
 
     def test_wrong_build_or_variant(self):

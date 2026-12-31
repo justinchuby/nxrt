@@ -1,0 +1,266 @@
+"""Exercise MLX weight dispatch through nxrt-bench and a fusion-ablation dylib."""
+import argparse
+import json
+import math
+import statistics
+import os
+import subprocess
+import tempfile
+import sys
+from pathlib import Path
+
+import numpy as np
+import onnx
+from onnx import TensorProto as T, helper as h, numpy_helper
+
+
+def fixture(kind, root):
+    # Dyadic weights and small integral dot products make zero tolerance meaningful.
+    empty = kind.startswith("empty_")
+    kind = kind.removeprefix("empty_")
+    rng = np.random.default_rng(32)
+    nodes, inputs, constants, info = [], [], [], []
+    feeds = []
+
+    def put(name, a, feed=False):
+        if feed:
+            path = root / name
+            a.tofile(path)
+            feeds.extend(["--input", f"{name}={path}"])
+            inputs.append(h.make_tensor_value_info(name, h.np_dtype_to_tensor_dtype(a.dtype), a.shape))
+        else:
+            constants.append(numpy_helper.from_array(a, name))
+        return name
+
+    def ints(*v):
+        return put(f"c{len(constants)}", np.array(v, np.int64))
+
+    def emit(op, args, dims, dtype=T.FLOAT, **attrs):
+        name = f"v{len(nodes)}"
+        nodes.append(h.make_node(op, args, [name], **attrs))
+        info.append(h.make_tensor_value_info(name, dtype, dims))
+        return name
+
+    def values(shape):
+        return rng.integers(-8, 9, shape).astype(np.float32) / 32
+
+    if kind.startswith("lut4"):
+        packed = put("packed", rng.integers(256, size=8192, dtype=np.uint8))
+        data = emit("Cast", [packed], [8192], T.INT64, to=T.INT64)
+        halves = []
+        for op in ("Div", "Mod"):
+            codes = emit(op, [data, ints(16)], [8192], T.INT64)
+            halves.append(emit("Unsqueeze", [codes, ints(1)], [8192, 1], T.INT64))
+        both = emit("Concat", halves, [8192, 2], T.INT64, axis=1)
+        idx = emit("Reshape", [both, ints(-1, 64)], [256, 64], T.INT64)
+        book = put("book", np.arange(-8, 8, dtype=np.float32))
+        lookup = emit("Gather", [book, idx], [256, 64])
+        scale = emit("Unsqueeze", [put("scales", values(256)), ints(1)], [256, 1])
+        scaled = emit("Mul", [lookup, scale], [256, 64])
+        flat = emit("Reshape", [scaled, ints(-1)], [16384])
+        sliced = emit("Slice", [flat, ints(0), ints(16384), ints(0)], [16384])
+        w = emit("Reshape", [sliced, ints(128, 128)], [128, 128])
+        if kind.endswith(("_fp16", "_bf16")):
+            dtype = T.FLOAT16 if kind.endswith("_fp16") else T.BFLOAT16
+            w = emit("Cast", [w], [128, 128], dtype, to=dtype)
+            w = emit("Cast", [w], [128, 128], to=T.FLOAT)
+        if "_transposed" in kind:
+            w = emit("Transpose", [w], [128, 128], perm=[1, 0])
+        rows = 0 if empty else 1
+        emit("MatMul", [put("x", values((rows, 128)), True), w], [rows, 128])
+    else:
+        shape = [2, 256, 128] if kind in ("grouped", "qdq_grouped") else [128, 256]
+        if kind.startswith("qdq"):
+            codes = put("codes", rng.integers(-16, 16, shape, np.int8), True)
+            w = emit("DequantizeLinear", [codes, put("scale", np.array(1/32, np.float32))], shape)
+        else:
+            raw = rng.integers(256, size=(int(np.prod(shape)) // 32, 34), dtype=np.uint8)
+            raw[:, :2] = np.frombuffer(np.float16(1/32).tobytes(), np.uint8)
+            w = emit("DequantizePacked", [put("packed", raw.flatten(), True)], shape,
+                     format="gguf:q8_0", shape=shape)
+        if kind == "gather":
+            ids = np.array([] if empty else [-1, 0, 4], np.int64)
+            emit("Gather", [w, put("ids", ids, True)], [len(ids), 256])
+        elif kind in ("grouped", "qdq_grouped"):
+            x = put("x", values((2, 256)), True)
+            ids = put("ids", np.array([[0, 1], [1, 0]], np.int64), True)
+            emit("GroupedMatMul", [x, w, ids], [2, 2, 128])
+        elif kind == "conv":
+            w = emit("Reshape", [w, ints(128, 256, 1, 1)], [128, 256, 1, 1])
+            batch = 0 if empty else 1
+            x = put("x", values((batch, 256, 1, 4)), True)
+            emit("Conv", [x, w, put("bias", values(128))], [batch, 128, 1, 4])
+        elif kind == "qdq_both":
+            codes = put("x_codes", rng.integers(-8, 8, (2, 128), np.int8), True)
+            x = emit("DequantizeLinear", [codes, put("x_scale", np.array(1/16, np.float32)),
+                                           put("x_zero", np.array(2, np.int8))], [2, 128])
+            emit("MatMul", [x, w], [2, 256])
+        elif kind in ("matmul", "qdq_matmul"):
+            emit("MatMul", [put("x", values((2, 128)), True), w], [2, 256])
+        else:
+            x = put("x", values((1, 256)), True)
+            emit("Gemm", [x, w, put("bias", values(128))], [1, 128], transB=1)
+    graph = h.make_graph(nodes, kind, inputs, info[-1:], constants, value_info=info[:-1])
+    path = root / f"{kind}.onnx"
+    # export-precision: synthetic ablation fixtures require exact FP32 and encoded bank bytes
+    onnx.save(h.make_model(graph, ir_version=12, opset_imports=[h.make_opsetid("", 29)]), path)
+    return path, feeds
+
+
+CASES = {
+    "regional": ("MlxRegional", "capture/0..2"),
+    "gemm": ("MlxPackedMatMul", "mlx_packed_matvec"),
+    "matmul": ("MlxPackedMatMul", "mlx_packed_tiled_matmul"),
+    "conv": ("MlxPackedConv", "mlx_packed_pointwise_conv"),
+    "grouped": ("MlxPackedGrouped", "mlx_packed_tiled_matmul"),
+    "gather": ("MlxPackedGather", "mlx_packed_gather"),
+    "qdq": ("MlxQdq", "mlx_qdq_matvec"),
+    "qdq_grouped": ("MlxQdq", "mlx_qdq_tiled_matmul"),
+    "qdq_both": ("MlxQdq", "mlx_qdq_integer_matmul"),
+    "qdq_matmul": ("MlxQdq", "mlx_qdq_tiled_matmul"),
+    **{"lut4" + layout + rounding: ("MlxLut4", "lookup4 decode + MLX GEMM" if rounding else "mlx_lookup4_matmul")
+       for layout in ("", "_transposed") for rounding in ("", "_fp16", "_bf16")},
+}
+
+
+def source_cases(args, root):
+    # The strict test checks an independently authored private node against the
+    # CPU oracle before exporting its standard source graph and identical feed.
+    env = dict(os.environ, NXRT_MLX_PLUGIN_PATH=str(Path(args.library).resolve()),
+               NXRT_MLX_ABLATION_FIXTURES=str(root))
+    subprocess.run([args.strict_session, "--exact", "encoded_consumers_reload_without_weight_producers",
+                    "--ignored", "--test-threads=1"], check=True, env=env, stdout=sys.stderr)
+    kinds = {"PackedMatMul": "gemm", "PackedGemm": "gemm", "PackedConv": "conv",
+             "PackedGather": "gather", "PackedGroupedMatMul": "grouped",
+             "QdqGemm": "qdq", "QdqMatMul": "qdq", "QdqGroupedMatMul": "qdq_grouped"}
+    banks = {}
+    for op, kind in kinds.items():
+        paths = sorted(root.glob(op + "--*.onnx"))
+        tags = {path.stem.split("--")[1] for path in paths}
+        packed = op.startswith("Packed")
+        if not packed:
+            types = {tag for tag in tags if "+" not in tag}
+            if len(types) != 8 or tags != types | {f"{x}+{w}" for x in types for w in types}:
+                raise RuntimeError(f"Incomplete QDQ cross product for {op}: {tags}")
+        if (packed and len(tags) != 28) or tags != banks.setdefault(packed, tags):
+            raise RuntimeError(f"Incomplete format coverage for {op}: {tags}")
+        for path in paths:
+            rule, kernel = CASES[kind]
+            tag = path.stem.split("--")[1]
+            if "+" in tag:
+                if "Float8" in tag:
+                    kernel = "mlx_qdq_fp8_matmul"
+                elif any(t in ("Int4", "Uint4") for t in tag.split("+")):
+                    kernel = "mlx_qdq_packed4_integer_matmul"
+                else:
+                    kernel = "mlx_qdq_integer_matmul"
+            elif tag.startswith("Float8"):
+                kernel = "mlx_fp8_gemv_n" if kind == "qdq_grouped" else "mlx_fp8_gemv_k"
+            elif tag in ("Int4", "Uint4"):
+                kernel = "mlx_qdq_packed4_matmul"
+            yield kind, rule, kernel, path
+
+
+def measure(args, kind, rule, kernel, library, label, path, feeds):
+    key = "mlx/" + rule
+    cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
+           "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
+    cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
+    env = os.environ.copy()
+    # Opaque regions prove capture but cannot attest to individual kernel dispatches.
+    env["ONNXRUNTIME_EP_MLX_NO_COMPILE"] = "0" if kind == "regional" else "1"
+    env.pop("ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE", None)
+    run = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    try:
+        active, off = map(json.loads, run.stdout.splitlines())
+    except ValueError as exc:
+        raise RuntimeError(run.stdout + run.stderr) from exc
+    evidence = [(row.get("plan"), row.get("stats", {}).get(key)) for row in (active, off)]
+    if kind.startswith("empty_"):
+        stat = active["stats"][key]
+        if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
+                or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
+            raise RuntimeError(run.stdout + run.stderr)
+        return {"case": label, "rule": key, "dispatch": False}, evidence
+    marker = kernel if kind == "regional" else rule + "/" + kernel
+    if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
+        raise RuntimeError(run.stdout + run.stderr)
+    if kind == "grouped":
+        # Never expand the whole expert bank just to manufacture a timing control.
+        if (run.returncode != 1 or off["status"] != "unsupported" or off["rules"] != [key]
+                or "did not claim node #0" not in off["reason"]
+                or "(DequantizePacked)" not in off["reason"]):
+            raise RuntimeError(run.stdout + run.stderr)
+        return {"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported"}, evidence
+    if run.returncode:
+        raise RuntimeError(run.stdout + run.stderr)
+    if (off["status"] != ("ok" if args.runs else "verified")
+            or off["rules"] != [key] or off["observed_rules"] != [key]
+            or off["max_abs"] != 0
+            or ("capture/" if kind == "regional" else rule + "/") in str(off["plan"])
+            or [(s["proposals"], s["changed"], s["skipped"])
+                for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
+        raise RuntimeError(run.stdout)
+    row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"]}
+    if args.runs:
+        for metric in ("default_ms", "disabled_ms"):
+            value = off[metric]
+            if not math.isfinite(value) or value <= 0:
+                raise RuntimeError(f"{label}: invalid {metric} {value}")
+            row[metric] = value
+    return row, evidence
+
+
+def check(args, root, kind, rule, kernel, source=None):
+    label = source.stem if source else kind
+    if source:
+        path, feeds = source, ["--input", f"x={source.with_suffix('.bin')}"]
+    else:
+        path, feeds = fixture(kind, root)
+    if not args.baseline_library:
+        result, _ = measure(args, kind, rule, kernel, args.library, label, path, feeds)
+    else:
+        # Only the plugin changes. Keep the bench, model and input bytes fixed.
+        order = "ABBA"
+        trials = [measure(args, kind, rule, kernel, args.baseline_library if arm == "A" else args.library,
+                          label, path, feeds) for arm in order]
+        result, reference = trials[0]
+        if any(trace != reference for _, trace in trials[1:]):
+            raise RuntimeError(f"{result['case']}: plugin changed plans or rule counts")
+        # No timing for empty dispatch or a refused control.
+        if "default_ms" in result:
+            result = dict(result, order=order)
+            for metric in ("default_ms", "disabled_ms"):
+                samples = [row[metric] for row, _ in trials]
+                a = statistics.median((samples[0], samples[3]))
+                b = statistics.median(samples[1:3])
+                result[metric] = {"samples": samples, "baseline": a, "candidate": b, "ratio": b / a}
+    print(json.dumps(result), flush=True)
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", required=True)
+    parser.add_argument("--library", required=True)
+    parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--strict-session", help="MLX strict_session test executable for all weight banks")
+    parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
+    args = parser.parse_args()
+    if args.baseline_library and args.runs <= 0:
+        parser.error("paired plugin timings require positive --runs")
+    failures = []
+    with tempfile.TemporaryDirectory() as tmp:
+        cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv", "lut4")}}
+        for kind, (rule, kernel) in cases.items():
+            try:
+                check(args, Path(tmp), kind, rule, kernel)
+            except (RuntimeError, KeyError, ValueError) as exc:
+                failures.append(f"{kind}: {exc}")
+        if args.strict_session:
+            for kind, rule, kernel, source in source_cases(args, Path(tmp)):
+                try:
+                    check(args, Path(tmp), kind, rule, kernel, source)
+                except (RuntimeError, KeyError, ValueError) as exc:
+                    failures.append(f"{source.stem}: {exc}")
+    if failures:
+        raise SystemExit("\n".join(failures))

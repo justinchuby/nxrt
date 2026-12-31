@@ -4,7 +4,7 @@ import PlaygroundKit
 import SwiftUI
 
 struct Handwriting: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @Environment(\.scenePhase) private var phase
   @State private var model: DigitModel?
   @State private var ready = false

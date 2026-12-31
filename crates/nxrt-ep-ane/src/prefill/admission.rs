@@ -218,8 +218,10 @@ impl Profile {
 
 impl Region {
     pub(super) fn from_graph(g: &Graph, node: &Node, rows: usize) -> Option<Self> {
-        if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
-            return (rows == pair.region.rows).then(|| pair.region.clone());
+        if chain::matches(node) {
+            use nxrt_ir::operator::Operator;
+            let pair = chain::Pair::decode(g, node)?;
+            return (rows == pair.region.rows).then_some(pair.region);
         }
         let depth = if dense_projection(node).is_some() {
             *g.initializer(node.inputs().get(1).copied().flatten()?)?
@@ -1038,44 +1040,166 @@ mod tests {
         Ok(())
     }
 
-    #[test]
-    fn projection_pair_requires_private_static_activated_input() {
-        let profile = Profile {
+    fn pair_profile() -> Profile {
+        Profile {
             linear_prefill: true,
+            min_rows: std::num::NonZeroUsize::new(2).unwrap(),
             host_gflops: 50.,
             ..super::super::tests::profile()
-        };
+        }
+    }
+
+    fn pair_graph(visible: bool, activated: bool) -> (Graph, NodeId) {
+        let (mut g, up) = linear_graph();
+        bind_linear(&mut g, up);
+        g.add_input(g.node(up).inputs()[0].unwrap());
+        let mid = g.node(up).outputs()[0].unwrap();
+        if visible {
+            g.add_output(mid);
+        }
+        if activated {
+            g.node_mut(up)
+                .attributes_mut()
+                .insert("epilogue".into(), Attribute::String(b"gelu_erf".to_vec()));
+        }
+        let (other, down) = half_graph();
+        let mut node = other.node(down).clone();
+        let w = g.create_named_value(
+            "down",
+            DataType::Float16,
+            nxrt_ir::static_shape([512, 1024]),
+        );
+        let y = g.create_named_value("z", DataType::Float32, nxrt_ir::static_shape([128, 512]));
+        node.set_inputs(vec![Some(mid), Some(w)]);
+        node.set_outputs(vec![Some(y)]);
+        let down = g.insert_node(node);
+        bind_half(&mut g, down);
+        g.add_output(y);
+
+        (g, up)
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    #[ignore = "requires Apple Neural Engine"]
+    fn reloaded_pair_matches_unfused_ane() {
+        crate::engine_count().unwrap();
+        check_reloaded_pair(true);
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn pair_rule_changes_only_enabled_graph() {
+        check_reloaded_pair(false);
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    fn check_reloaded_pair(execute: bool) {
+        use nxrt_optimizer::ablation::Ablation;
+        use nxrt_session::{InferenceSession, Tensor};
+        let rule = crate::fusion::Rules::AneFuseActivatedProjectionPair;
+        let mut outputs = Vec::new();
+        for enabled in [false, true] {
+            let (mut g, up) = pair_graph(false, true);
+            // Q4_0 identity. An all-zero fixture would hide a missing epilogue
+            // or a wrong down-projection row.
+            let w = g.node(up).inputs()[1].unwrap();
+            let mut data = vec![0x88u8; 1024 * 32 * 18];
+            for (i, block) in data.chunks_exact_mut(18).enumerate() {
+                block[..2].copy_from_slice(&f16::ONE.to_le_bytes());
+                let col = i / 32;
+                if i % 32 == col / 32 {
+                    block[2 + col % 16] += if col % 32 < 16 { 1 } else { 16 };
+                }
+            }
+            g.set_initializer(
+                w,
+                nxrt_ir::WeightRef::Inline(Arc::new(nxrt_ir::TensorData {
+                    name: None,
+                    dtype: DataType::Uint8,
+                    dims: vec![1024, 32, 18],
+                    data: data.into(),
+                    strings: Default::default(),
+                })),
+            );
+            let mut policy = Ablation::default().observed();
+            if !enabled {
+                policy = policy.without_exact([rule.clone()]);
+            }
+            let profile = pair_profile();
+            let provider = super::super::replay::provider(profile, policy.clone());
+            for pass in provider
+                .custom_passes()
+                .into_iter()
+                .filter(|p| p.name() == "FuseActivatedProjectionPair")
+            {
+                pass.run(&mut g, &nxrt_ir::graph_rewrite::PassContext::new())
+                    .unwrap();
+            }
+            let counts = &policy.snapshot()[&rule];
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                if enabled { (1, 0) } else { (0, 1) }
+            );
+            let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+            drop(provider);
+            drop(policy);
+            let provider = super::super::replay::reopen(profile);
+            drop(g);
+            let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            assert_eq!(graph.num_nodes(), if enabled { 1 } else { 2 });
+            let ids = provider.claim_graph(&graph).unwrap();
+            assert_eq!(ids.len(), graph.num_nodes());
+            if enabled {
+                let n = graph.node(ids[0]);
+                let op = chain::select(&graph, n, pair_profile()).unwrap();
+                assert_eq!((op.region.rows, op.region.k, op.region.n), (128, 1024, 512));
+            }
+            if !execute {
+                continue;
+            }
+            let mut session = InferenceSession::builder()
+                .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+                .execution_provider(provider.clone())
+                .build()
+                .unwrap();
+            assert_eq!(session.graph().num_nodes(), if enabled { 1 } else { 2 });
+            let data: Vec<_> = (0..128 * 1024)
+                .map(|i| ((i % 13) as f32 - 6.) * 0.5)
+                .collect();
+            let input = Tensor::from_f32(&[128, 1024], &data).unwrap();
+            let out = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+            assert_eq!(out.len(), 128 * 512);
+            assert_eq!(
+                provider.counters().snapshot().1,
+                if enabled { 1 } else { 2 }
+            );
+            for (i, &v) in out.iter().enumerate() {
+                let x = data[i / 512 * 1024 + 1023 - i % 512];
+                if x == 1. {
+                    assert!((v - 0.841345).abs() < 0.003);
+                }
+            }
+            outputs.push(out);
+        }
+        if !execute {
+            return;
+        }
+        for (a, b) in outputs[0].iter().zip(&outputs[1]) {
+            assert!((a - b).abs() < 0.004, "{a} vs {b}");
+        }
+    }
+
+    #[test]
+    fn projection_pair_requires_private_static_activated_input() {
+        let profile = pair_profile();
         for (visible, activated, budget) in [
             (true, true, true),
             (false, false, true),
             (false, true, false),
             (false, true, true),
         ] {
-            let (mut g, up) = linear_graph();
-            bind_linear(&mut g, up);
-            g.add_input(g.node(up).inputs()[0].unwrap());
-            let mid = g.node(up).outputs()[0].unwrap();
-            if visible {
-                g.add_output(mid);
-            }
-            if activated {
-                g.node_mut(up)
-                    .attributes_mut()
-                    .insert("epilogue".into(), Attribute::String(b"gelu_erf".to_vec()));
-            }
-            let (other, down) = half_graph();
-            let mut node = other.node(down).clone();
-            let w = g.create_named_value(
-                "down",
-                DataType::Float16,
-                nxrt_ir::static_shape([512, 1024]),
-            );
-            let y = g.create_named_value("z", DataType::Float32, nxrt_ir::static_shape([128, 512]));
-            node.set_inputs(vec![Some(mid), Some(w)]);
-            node.set_outputs(vec![Some(y)]);
-            let down = g.insert_node(node);
-            bind_half(&mut g, down);
-            g.add_output(y);
+            let (mut g, up) = pair_graph(visible, activated);
             let mut p = profile;
             if !budget {
                 p.max_program_bytes = 2 * 1024 * 1024;
@@ -1087,7 +1211,35 @@ mod tests {
                 assert_eq!(g.num_nodes(), 2);
             } else {
                 assert_eq!(g.num_nodes(), 1);
-                assert!(g.owns_required_runtime_artifact(g.node(up)));
+                assert!(!g.node(up).has_runtime_artifact());
+                let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
+                drop(g);
+                let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+                let y = g.outputs()[0];
+                let up = g.value(y).producer().unwrap();
+                assert!(p.candidate(&g, g.node(up)));
+                let mut invalid = g.node(up).clone();
+                invalid
+                    .attributes
+                    .insert("epilogue".into(), Attribute::String(b"none".to_vec()));
+                assert!(!p.candidate(&g, &invalid));
+                let mut invalid = g.node(up).clone();
+                invalid.version = Some(2);
+                assert!(!p.candidate(&g, &invalid));
+                let mut invalid = g.clone();
+                invalid.add_input(g.node(up).inputs()[2].unwrap());
+                assert!(!p.candidate(&invalid, invalid.node(up)));
+                let pair = chain::select(&g, g.node(up), p).unwrap();
+                let shapes = pair
+                    .shapes
+                    .iter()
+                    .map(|s| nxrt_ir::static_shape(s.iter().copied()))
+                    .collect::<Vec<_>>();
+                let d = [DataType::Float32, DataType::Uint8, DataType::Float16];
+                let mut layouts = vec![TensorLayout::contiguous(); 3];
+                assert!(chain::supports(g.node(up), p, &shapes, &d, &layouts));
+                layouts[2] = TensorLayout::strided(vec![1, 512]);
+                assert!(!chain::supports(g.node(up), p, &shapes, &d, &layouts));
                 let region = Region::from_graph(&g, g.node(up), 128).unwrap();
                 assert_eq!(
                     (region.k, region.n, region.parameters()),

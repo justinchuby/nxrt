@@ -247,7 +247,7 @@ fn load_native_worker(
             onnx_load_limits: &limits,
             state_scope: crate::ProcessorAllocationScope::external_host(
                 Arc::new(governor.memory().clone()),
-                &governor.process_memory_manager(),
+                &governor.allocation_registry(),
             )?,
             parameter_overlay_sources: &[],
             external_mapping_admission: Some(governor.mapping_admission()),
@@ -258,7 +258,7 @@ fn load_native_worker(
             #[cfg(feature = "native-cuda")]
             cuda_memory_governor: Arc::new(governor.memory().clone()),
             #[cfg(feature = "native-cuda")]
-            process_memory_manager: governor.process_memory_manager(),
+            process_memory_manager: governor.allocation_registry(),
             io: Some(io),
             metadata_max_len: Some(32),
             key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy::Canonical,

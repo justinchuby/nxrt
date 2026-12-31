@@ -20,7 +20,7 @@ use crate::{
     driver::EngineDriver,
     image_generation::ImagePipelineSpec,
     models_config::ModelSpec,
-    state::{ServerConfig, ServerMemoryAuthorities, build_handle_with_authorities},
+    state::{ServerConfig, build_handle_with_authorities},
     tool_protocol::ToolProtocol,
 };
 
@@ -725,6 +725,7 @@ impl std::error::Error for WarmupError {
 /// held only for short synchronous map mutations and never across an `.await`.
 #[derive(Clone)]
 pub struct ModelRegistry {
+    pub(crate) residents: Arc<crate::host::Residents>,
     load_operations: Arc<std::sync::Mutex<Vec<LoadOperation>>>,
     stopping: tokio::sync::watch::Sender<bool>,
     inner: Arc<RwLock<RegistryInner>>,
@@ -738,7 +739,7 @@ pub struct ModelRegistry {
     /// Serializes `POST /v1/admin/reload` calls so concurrent reloads diff
     /// against a consistent registry snapshot.
     reload_lock: Arc<tokio::sync::Mutex<()>>,
-    authority_provider: Arc<ServerMemoryAuthorities>,
+    authority_provider: Arc<nxrt_engine::ResourceManager>,
     manager: Arc<std::sync::Mutex<Option<crate::model_management::WeakModelManager>>>,
 }
 
@@ -990,10 +991,10 @@ impl ModelRegistry {
     pub async fn set_vram_limit(
         &self,
         limit: nxrt_engine::ResourceLimit,
-    ) -> anyhow::Result<Option<nxrt_engine::GovernorSnapshot>> {
+    ) -> anyhow::Result<Option<nxrt_engine::ResourceSnapshot>> {
         let _policy = self.policy_lock.write().await;
         if !self.config.engine_config.allow_runtime_override {
-            return Err(nxrt_engine::EngineGovernorError::RuntimeOverrideDisabled.into());
+            return Err(nxrt_engine::EngineResourceError::RuntimeOverrideDisabled.into());
         }
         let old_limit = self.authority_provider.configured_limit()?;
         let handles = self.read()?.models.values().cloned().collect::<Vec<_>>();
@@ -1042,7 +1043,7 @@ impl ModelRegistry {
 
     pub async fn aggregate_resource_snapshot(
         &self,
-    ) -> anyhow::Result<Option<nxrt_engine::GovernorSnapshot>> {
+    ) -> anyhow::Result<Option<nxrt_engine::ResourceSnapshot>> {
         let handle = self.read()?.models.values().next().cloned();
         let Some(handle) = handle else {
             return Ok(None);
@@ -1088,7 +1089,6 @@ impl ModelRegistry {
     }
 
     pub(crate) fn health(&self) -> Result<crate::RuntimeHealthSnapshot, RegistryError> {
-        use nxrt_engine::MemoryAuthorityProvider as _;
         let (default_model, loading, workers) = {
             let inner = self.read()?;
             let loading = inner
@@ -1103,7 +1103,7 @@ impl ModelRegistry {
         };
         let memory = self
             .authority_provider
-            .process_memory_manager()
+            .allocation_registry()
             .release_health()
             .map_err(|_| RegistryError)?;
         let mut report = crate::RuntimeHealthSnapshot {
@@ -1163,7 +1163,10 @@ impl ModelRegistry {
         config: ServerConfig,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !specs.is_empty() || !cached.is_empty() || config.model_cache_dir.is_some(),
+            !specs.is_empty()
+                || !cached.is_empty()
+                || config.model_cache_dir.is_some()
+                || config.engine_config.resources.is_some(),
             "at least one model source is required; configure a model or enable a managed cache"
         );
         let mut available = HashMap::new();
@@ -1205,11 +1208,19 @@ impl ModelRegistry {
             in_flight_load_bytes: HashMap::new(),
             retired_bytes: Vec::new(),
         };
-        let authority_provider = Arc::new(ServerMemoryAuthorities::new(
-            config.engine_config.limits.vram_limit,
-        ));
+        let authority_provider = config
+            .engine_config
+            .resources
+            .as_ref()
+            .map(|r| r.manager())
+            .unwrap_or_else(|| {
+                Arc::new(nxrt_engine::ResourceManager::new(
+                    config.engine_config.limits.vram_limit,
+                ))
+            });
         let registry = Self {
             load_operations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            residents: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             inner: Arc::new(RwLock::new(inner)),
             config: Arc::new(config.clone()),
@@ -1571,6 +1582,9 @@ impl ModelRegistry {
         Ok(statuses)
     }
 
+    pub(crate) fn resources(&self) -> Arc<nxrt_engine::ResourceManager> {
+        self.authority_provider.clone()
+    }
     pub fn is_stopping(&self) -> bool {
         *self.stopping.borrow()
     }
@@ -1586,6 +1600,7 @@ impl ModelRegistry {
     pub fn begin_shutdown(&self) -> anyhow::Result<Vec<Arc<ModelHandle>>> {
         let inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         self.stopping.send_replace(true);
+        self.residents.stop();
         for operation in self
             .load_operations
             .lock()
@@ -2740,6 +2755,7 @@ impl ModelRegistry {
     pub fn new_for_test() -> Self {
         Self {
             load_operations: Arc::new(std::sync::Mutex::new(Vec::new())),
+            residents: Default::default(),
             stopping: tokio::sync::watch::channel(false).0,
             inner: Arc::new(RwLock::new(RegistryInner {
                 startup_defaults: None,
@@ -2759,7 +2775,7 @@ impl ModelRegistry {
             policy_lock: Arc::new(tokio::sync::RwLock::new(())),
             reload_lock: Arc::new(tokio::sync::Mutex::new(())),
             manager: Arc::new(std::sync::Mutex::new(None)),
-            authority_provider: Arc::new(ServerMemoryAuthorities::new(
+            authority_provider: Arc::new(nxrt_engine::ResourceManager::new(
                 ServerConfig::default().engine_config.limits.vram_limit,
             )),
         }
@@ -2857,7 +2873,7 @@ impl ModelRegistry {
     pub async fn load_guard_for_test(&self, id: &str) -> Arc<tokio::sync::Mutex<()>> {
         self.load_guard(id).await
     }
-    pub fn authorities_for_test(&self) -> &ServerMemoryAuthorities {
+    pub fn authorities_for_test(&self) -> &nxrt_engine::ResourceManager {
         &self.authority_provider
     }
 }
@@ -2904,7 +2920,6 @@ mod tests {
 
     #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
     async fn native_workers_and_models_share_preload_host_disk_books_but_servers_are_isolated() {
-        use nxrt_engine::MemoryAuthorityProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
         let package = crate::tests::external_weight_mtp_worker_fixture();
         let path = package.path().to_path_buf();
@@ -2937,14 +2952,14 @@ mod tests {
             .authority_provider
             .host_authority(32 * 1024 * 1024, 1024 * 1024)
             .unwrap();
-        let manager = registry.authority_provider.process_memory_manager();
+        let manager = registry.authority_provider.allocation_registry();
         let alpha = registry.load("alpha").await.unwrap();
         let a = alpha.engine.memory_accounting.as_ref().unwrap().clone();
         assert_eq!(alpha.engine.native_slots.len(), 2);
         assert!(alpha.engine.native_slots.iter().all(Option::is_some));
         assert_eq!(a.host_authority_id(), canonical.host_authority_id());
         assert_eq!(a.disk_authority_id(), canonical.disk_authority_id());
-        let weights = |manager: &nxrt_memory_governor::ProcessMemoryManager| {
+        let weights = |manager: &nxrt_memory_governor::AllocationRegistry| {
             manager
                 .snapshot()
                 .unwrap()

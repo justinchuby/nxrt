@@ -4,8 +4,8 @@ use super::*;
 use nxrt_ep_api::{BoundBufferOwnership, EpConfig, Fence};
 use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    AllocationPublication, AllocationRequest, LeaseLedger, LedgerGovernor, ManagedAllocation,
-    MemoryGovernor, ProcessMemoryManager, RegisteredMemoryHolder, ScopedMemoryBinding,
+    AllocationPublication, AllocationRegistry, AllocationRequest, LeaseLedger, ManagedAllocation,
+    MemoryAuthority, MemoryLedger, RegisteredMemoryHolder, ScopedMemoryBinding,
 };
 use std::sync::{
     Mutex,
@@ -16,8 +16,8 @@ struct ManagedCpu {
     cpu: CpuExecutionProvider,
     binding: ScopedMemoryBinding,
     holder: RegisteredMemoryHolder,
-    manager: ProcessMemoryManager,
-    books: Arc<LedgerGovernor>,
+    manager: AllocationRegistry,
+    books: Arc<MemoryLedger>,
     allocations: AtomicUsize,
     releases: AtomicUsize,
     fail_release_once: AtomicBool,
@@ -25,8 +25,8 @@ struct ManagedCpu {
 }
 impl ManagedCpu {
     fn new(limit: u64) -> Arc<Self> {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,

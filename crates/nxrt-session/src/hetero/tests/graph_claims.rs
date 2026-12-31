@@ -527,11 +527,11 @@ fn explicit_cpu_completion_preserves_the_prepared_host_scope() {
     use nxrt_ep_api::resources::ExecutionResources;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let memory = || {
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1 << 20,

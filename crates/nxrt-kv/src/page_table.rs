@@ -1906,7 +1906,7 @@ impl PageTable {
         num_gpu_pages: usize,
         quant_config: KvQuantConfig,
         layer_configs: Vec<LayerTensorConfig>,
-        governor: &dyn nxrt_memory_governor::MemoryGovernor,
+        governor: &dyn nxrt_memory_governor::MemoryAuthority,
         tier: nxrt_memory_api::Tier,
         holder: nxrt_memory_governor::HolderId,
     ) -> Result<Self, KvError> {
@@ -3541,7 +3541,7 @@ mod pool_accounting_tests {
 mod pool_lease_tests {
     use super::*;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
     const HOLDER: HolderId = HolderId::new(7);
@@ -3585,7 +3585,7 @@ mod pool_lease_tests {
     fn full_budget_refuses_migration_before_target_allocation() {
         let want = planned(1, 2);
         let ledger = LeaseLedger::new(0, want, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut table = PageTable::new_leased(
             16,
             1,
@@ -3623,7 +3623,7 @@ mod pool_lease_tests {
     fn transient_migration_lease_covers_success_and_failure_then_releases() {
         let page_bytes = planned(1, 2);
         let ledger = LeaseLedger::new(0, page_bytes * 2, 0);
-        let governor = LedgerGovernor::new(Arc::clone(&ledger));
+        let governor = MemoryLedger::new(Arc::clone(&ledger));
         let mut table = PageTable::new_leased(
             16,
             1,
@@ -3658,7 +3658,7 @@ mod pool_lease_tests {
     #[test]
     fn a_governed_pool_leases_exactly_what_it_allocates() {
         let want = planned(4, 2);
-        let governor = LedgerGovernor::new(LeaseLedger::new(want, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want, 0, 0));
         let table = PageTable::new_leased(
             16,
             4,
@@ -3678,7 +3678,7 @@ mod pool_lease_tests {
     #[test]
     fn private_page_check_observes_limits_without_claiming_or_reclaiming() {
         let bytes = planned(1, 1);
-        let governor = LedgerGovernor::new(LeaseLedger::new(bytes, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(bytes, 0, 0));
         let mut table = PageTable::new_leased(
             16,
             1,
@@ -3720,7 +3720,7 @@ mod pool_lease_tests {
     #[test]
     fn an_insufficient_budget_refuses_the_pool_instead_of_shrinking_it() {
         let want = planned(4, 2);
-        let governor = LedgerGovernor::new(LeaseLedger::new(want - 1, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want - 1, 0, 0));
         let error = PageTable::new_leased(
             16,
             4,
@@ -3747,7 +3747,7 @@ mod pool_lease_tests {
     #[test]
     fn dropping_a_governed_pool_returns_its_bytes() {
         let want = planned(4, 2);
-        let governor = LedgerGovernor::new(LeaseLedger::new(want, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want, 0, 0));
         {
             let _table = PageTable::new_leased(
                 16,
@@ -3786,7 +3786,7 @@ mod pool_lease_tests {
     #[test]
     fn a_tier_that_fits_one_pool_refuses_the_second() {
         let want = planned(4, 2);
-        let governor = LedgerGovernor::new(LeaseLedger::new(want, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want, 0, 0));
         let _first = PageTable::new_leased(
             16,
             4,
@@ -3818,7 +3818,7 @@ mod pool_lease_tests {
     #[test]
     fn a_cloned_pool_reports_no_lease() {
         let want = planned(4, 2);
-        let governor = LedgerGovernor::new(LeaseLedger::new(want, 0, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want, 0, 0));
         let table = PageTable::new_leased(
             16,
             4,
@@ -3856,7 +3856,7 @@ mod pool_lease_tests {
         let want = planned(4, 2);
         // Device has room, host does not. A pool that charged the device tier
         // would be granted here; one that charges host must be refused.
-        let governor = LedgerGovernor::new(LeaseLedger::new(want * 8, want - 1, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(want * 8, want - 1, 0));
         PageTable::new_leased(
             16,
             4,

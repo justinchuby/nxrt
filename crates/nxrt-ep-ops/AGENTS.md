@@ -31,3 +31,15 @@ candidate. Put shared mathematical patterns in `nxrt-optimizer`.
 First-party EPs use a common registration protocol for both graph passes
 and direct compiler selections. Each provider declares its private rules
 beside their implementation and chooses the order on its private graph.
+
+## Typed lowering
+
+Use IR layout constraints for shared logical admission. Leave device
+alignment checks and the order of competing implementations to the provider.
+
+Keep exact shared private port contracts on `PrivateOp`. Both registration
+helpers must bind the same revision and signature. Preserve the provider's
+choice of plugin visibility.
+
+Use the IR layout constraint for declared dense device inputs. Preserve
+separate index bounds, data type and feature width checks.

@@ -30,6 +30,7 @@ struct Probe {
     profile: Option<Profile>,
     fixture: Fixture,
     capacity: usize,
+    reload: bool,
     uploads: Arc<Mutex<Vec<usize>>>,
     copier: Arc<RefusingCopier>,
 }
@@ -115,12 +116,21 @@ impl ExecutionProvider for Probe {
         Some(self.copier.clone())
     }
     fn custom_passes(&self) -> Vec<Box<dyn OptimizationPass>> {
+        // A reloaded partition must compile with the source pass removed.
+        if self.reload {
+            return Vec::new();
+        }
         if let Some(profile) = self.profile {
             vec![Box::new(Fuse(profile))]
         } else {
             vec![]
         }
     }
+    fn accepts_owned_device_call(&self, graph: &Graph, node: &Node) -> bool {
+        self.profile
+            .is_some_and(|profile| crate::fixed_pair_replay::claims(graph, node, profile))
+    }
+
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
         Ok(graph
             .nodes()
@@ -139,19 +149,9 @@ impl ExecutionProvider for Probe {
         opset: u64,
     ) -> Result<Box<dyn Kernel>> {
         assert!(opset == 1 && request.inputs == request.node.inputs());
-        let proof = Proof::for_node(request.graph, request.node).unwrap();
-        assert_eq!(Some(proof.profile), self.profile);
-        for profile in [
-            Profile::ByQueryShape,
-            Profile::SingletonFlash,
-            Profile::TransitionFlash,
-        ] {
-            assert_eq!(
-                claims(request.graph, request.node, profile),
-                profile == proof.profile
-            );
-        }
-        Ok(Box::new(ProbeKernel::Fixed(proof.geometry, proof.profile)))
+        let profile = self.profile.unwrap();
+        let geometry = selected(request.graph, request.node, profile).unwrap();
+        Ok(Box::new(ProbeKernel::Fixed(geometry, profile)))
     }
     fn upload_sealed_constant_parts(
         &self,
@@ -160,7 +160,7 @@ impl ExecutionProvider for Probe {
         parts: &[(usize, &[u8])],
     ) -> Result<Arc<dyn SealedDeviceAllocation>> {
         assert_eq!(align, 64);
-        assert_eq!(parts.len(), 5);
+        assert_eq!(parts.len(), if self.reload { 1 } else { 5 });
         let mut allocation = ProbeAllocation {
             bytes: [0; 320],
             len: size,
@@ -171,16 +171,21 @@ impl ExecutionProvider for Probe {
             payloads.push(bytes);
         }
         payloads.sort_unstable();
-        assert_eq!(
-            payloads,
-            [
-                &0i64.to_le_bytes()[..],
-                &0i64.to_le_bytes(),
-                &1i64.to_le_bytes(),
-                &[1i64.to_le_bytes(), 3i64.to_le_bytes()].concat(),
-                &i64::try_from(self.capacity).unwrap().to_le_bytes(),
-            ]
-        );
+        if self.reload {
+            // Source-only Range and Unsqueeze metadata must not survive.
+            assert_eq!(payloads, [&0i64.to_le_bytes()[..]]);
+        } else {
+            assert_eq!(
+                payloads,
+                [
+                    &0i64.to_le_bytes()[..],
+                    &0i64.to_le_bytes(),
+                    &1i64.to_le_bytes(),
+                    &[1i64.to_le_bytes(), 3i64.to_le_bytes()].concat(),
+                    &i64::try_from(self.capacity).unwrap().to_le_bytes(),
+                ]
+            );
+        }
         self.uploads.lock().unwrap().push(size);
         Ok(Arc::new(allocation))
     }
@@ -306,6 +311,7 @@ fn check(operation: &str, status: ort::OrtStatusPtr) -> nxrt_ep_api::Result<()> 
 }
 
 struct Case {
+    reload: bool,
     fixture: Fixture,
     query_rows: usize,
     symbolic: bool,
@@ -372,6 +378,9 @@ fn run_case(case: Case) {
         ));
         graph.add_output(result);
     }
+    if case.reload {
+        graph = super::reload(graph, case.profile.unwrap());
+    }
     if case.wrong_q_dtype {
         let q = graph.inputs()[4];
         graph.value_mut(q).set_dtype(DataType::Float16);
@@ -393,6 +402,7 @@ fn run_case(case: Case) {
         profile: case.profile,
         fixture: case.fixture,
         capacity: cache[2],
+        reload: case.reload,
         uploads: uploads.clone(),
         copier: copier.clone(),
     }) as Box<dyn ExecutionProvider + Send>));
@@ -687,6 +697,7 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         );
     }
     let positive = || Case {
+        reload: false,
         fixture: Fixture::Fixed,
         query_rows: source::ROW[2],
         symbolic: false,
@@ -698,6 +709,43 @@ fn configured_fixed_pair_capability_and_compile_driverless() {
         escape: false,
         claimed: true,
     };
+    for (profile, symbolic, query_rows) in [
+        (Profile::ByQueryShape, false, 1),
+        (Profile::ByQueryShape, false, source::PREFILL_ROWS),
+        (Profile::SingletonFlash, false, 1),
+        (Profile::TransitionFlash, true, source::PREFILL_ROWS),
+    ] {
+        run_case(Case {
+            reload: true,
+            profile: Some(profile),
+            symbolic,
+            query_rows,
+            ..positive()
+        });
+    }
+    run_case(Case {
+        reload: true,
+        wrong_q_dtype: true,
+        claimed: false,
+        ..positive()
+    });
+    run_case(Case {
+        reload: true,
+        staged: true,
+        claimed: false,
+        ..positive()
+    });
+    run_case(Case {
+        reload: true,
+        entry: None,
+        claimed: false,
+        ..positive()
+    });
+    run_case(Case {
+        reload: true,
+        index: 1,
+        ..positive()
+    });
     run_case(positive());
     run_case(Case {
         symbolic: true,

@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Recover imported operators from standard ONNX in the provider pipeline. Keep shared shape contracts in the runtime domain and use the same target domains in production and ablation builds. Never register another Microsoft-domain CPU kernel.
 - Run expression sharing only after standalone compute fusions have inspected original reader counts. Preserve private projection and state contracts.
 - Compile the closed FP32 causal convolution profile over borrowed history spans. Share tensor convolution arithmetic and leave raw prefix retention to the caller.
 - Compile the closed FP32 KV row profile for standalone Native use. Read a committed input or staged successor through borrowed rows and leave publication to the caller.
@@ -33,3 +34,59 @@ and epilogues. Test both authored and decomposed activation paths.
 
 Use optimizer Selection for multi-output contractions such as Attention with
 a log normalizer. Prove graph visibility and scheduling before replacement.
+
+## Typed lowering
+
+Share private-reader proofs with optimizer selection. Preserve protected
+values and explicit graph outputs. Register alternative packed dot products
+in priority order with a portable scalar fallback.
+
+Keep the selected dense arithmetic invariant across workspace grants.
+When x86 FP32 NN panel storage falls short, preserve FMA order and KC
+boundaries. Check exact outputs and dispatch at both capacity tiers.
+
+Run block projection recovery before gate/up merging. Match the private
+packed dot on CPU. Keep a visible dequantized result available to its
+other users. Decode embedding rows after selection, including on fallback.
+
+Keep an imported MatMulNBits bias distinct from a subsequent Add. Lower
+the latter to `pkg.nxrt._private.cpu::MatMulNBitsBias` with the public
+result unchanged. Reproduce the intermediate output conversion before
+addition and include the packed bank in the NBits retention estimate.
+
+Keep every `com.microsoft` key out of the CPU registry and plugin descriptors.
+Exercise source files through Native ingress. Let CPU opt into standard
+pattern recovery and register its private results with `register_exact` and
+`Exposure::Native`. Keep existing plugin-visible calls explicitly visible.
+Use `lookup_node` for executable calls including preparation and metadata
+hooks. Pass the effective private revision and actual positional slots in
+direct provider tests and benchmarks. Use `common::test_call` for dense
+single-output fixtures in the benchmark harness. Spell out missing inputs
+and extra outputs explicitly. Use catalog lookup for name-only queries.
+Test observed intermediates as well as the fused case. Preserve cache alias
+checks and lazy weight delivery when replacing a kernel boundary.
+
+Offer closed CPU regions through `selection::rewrite_batch`. Preserve
+schema order for sibling projections, state and auxiliary outputs. Record
+cleanup only for accepted regions. When changing packed projection passes,
+update `scripts/check_cpu_ablation.py` and the reload tests together.
+Verify the actual one-call plan, disabled route, hit counts and all outputs.
+
+Keep every CPU private rule in the dynamic inventory comparison in
+`scripts/check_cpu_ablation.py`. Require the active graph to survive
+`--verify-reload` even for rules that materialize weights or lower to
+several standard operators.
+
+Derive fixed GGML normalization and reduction arity from the IR wire
+operands. Exercise the valid slots and missing operands in the registry
+test. A blank call alone cannot detect a missing required weight.
+
+Keep activation arithmetic independent of packed weight storage. For an
+FP32 projection, permit split-byte SDOT only after exact reconstruction of
+every activation. Otherwise retain the original input for the FP32 kernel.
+Test small lanes next to large outliers in both single-row and tiled paths.
+Keep explicit Q8 activation policies separate.
+
+## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
+
+For prepared dispatch comparisons hold the production kernel, precision, worker count and allocation policy fixed. Verify the winning rule and output bytes before timing. Measure worker coordination separately and exercise changed views and workspace grants.

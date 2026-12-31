@@ -422,7 +422,7 @@ fn contract(
                 p["word_boundary_min_duration_frames"].clone(),
             )?,
         },
-        epoch: paired::Epoch {
+        epoch: paired::Epoch::Slots {
             immutable_group: "audio".into(),
             append_group: "text".into(),
             mask: "output_attention_mask".into(),

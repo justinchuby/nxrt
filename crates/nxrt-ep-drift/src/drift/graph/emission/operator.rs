@@ -1,15 +1,6 @@
 use super::*;
 impl Emitter<'_, '_> {
     pub(super) fn operator(&mut self, id: NodeId) -> Result<()> {
-        self.emit_operator(id, None, None)
-    }
-
-    pub(super) fn emit_operator(
-        &mut self,
-        id: NodeId,
-        filter: Option<ValueId>,
-        down: Option<(Q8ScalarGate, usize)>,
-    ) -> Result<()> {
         let graph = self.plan.graph;
         let node = graph.node(id);
         #[cfg(feature = "fusion-ablation")]
@@ -75,7 +66,8 @@ impl Emitter<'_, '_> {
             if slot.is_none()
                 && node.is_default_domain()
                 && (node.op_type == "Clip"
-                    || (node.op_type == "Gemm" && index == 2)
+                    || (matches!(node.op_type.as_str(), "Gemm" | "LayerNormalization")
+                        && index == 2)
                     || (node.op_type == "RotaryEmbedding" && index == 3)
                     || (matches!(
                         node.op_type.as_str(),
@@ -98,7 +90,6 @@ impl Emitter<'_, '_> {
                 .then(|| self.scratch.broadcast_indices.get(&id))
                 .flatten();
             let id = index_source
-                .or_else(|| (index == 1).then_some(filter.as_ref()).flatten())
                 .or_else(|| self.plan.packed_update_casts.get(&id))
                 .or_else(|| {
                     (node.is_default_domain() && node.op_type == "Conv" && matches!(index, 1 | 2))
@@ -124,31 +115,7 @@ impl Emitter<'_, '_> {
             Some(wire) => *wire,
             None => tensor(graph, *output)?,
         };
-        let checked = if half_layout::indexed_rotary(graph, node) {
-            let ids = node.input_values().collect::<Vec<_>>();
-            let shapes = ids
-                .iter()
-                .map(|&id| logical_shape(graph, id))
-                .collect::<Result<Vec<_>>>()?;
-            if shapes[0] != logical_shape(graph, *output)? {
-                return Err(unsupported(
-                    node,
-                    "RotaryEmbedding output shape must match the activation",
-                ));
-            }
-            Some(
-                crate::rotary::emit_packed_indexed(
-                    &mut self.builder,
-                    node,
-                    version,
-                    &inputs,
-                    &shapes,
-                    graph.value(*output).dtype(),
-                    self.scratch.rotary_views.contains(&ids[0]),
-                )
-                .map_err(|e| unsupported(node, e))?,
-            )
-        } else if crate::packed_codecs::is_dequantize_gather(node, version) {
+        let checked = if crate::packed_codecs::is_dequantize_gather(node, version) {
             let [Some(bank), Some(indices)] = node.inputs() else {
                 return Err(unsupported(
                     node,
@@ -204,39 +171,6 @@ impl Emitter<'_, '_> {
                 .zip(&shapes)
                 .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype(), shape, true))
                 .collect::<Vec<_>>();
-            let shared_down_vals = down
-                .map(|(sh, sh_k)| {
-                    Ok::<_, nxrt_ep_api::EpError>((
-                        bind_value(
-                            graph,
-                            &mut self.builder,
-                            &mut self.inputs.values,
-                            sh.activation,
-                        )?,
-                        bind_value(
-                            graph,
-                            &mut self.builder,
-                            &mut self.inputs.values,
-                            sh.weights,
-                        )?,
-                        bind_value(
-                            graph,
-                            &mut self.builder,
-                            &mut self.inputs.values,
-                            sh.gate_scalar,
-                        )?,
-                        sh_k,
-                    ))
-                })
-                .transpose()?;
-            let shared_down = shared_down_vals.as_ref().map(|(sx, sw, sg, sh_k)| {
-                crate::packed_grouped::FusedSharedDown {
-                    x: sx,
-                    weights: sw,
-                    gate_scalar: sg,
-                    k: *sh_k,
-                }
-            });
             let (value, status) = crate::packed_grouped::emit_graph(
                 &mut self.builder,
                 node,
@@ -248,7 +182,7 @@ impl Emitter<'_, '_> {
                 ids.get(2)
                     .and_then(|id| self.scratch.topk_index_limits.get(id))
                     .copied(),
-                shared_down,
+                None,
                 None,
             )
             .map_err(|error| unsupported(node, error))?;
@@ -538,8 +472,37 @@ impl Emitter<'_, '_> {
                 Some((resize, &mut fused)),
             )?;
             if fused {
+                self.revision.upgrade(
+                    &self.plan.selection,
+                    id,
+                    fixed::spatial::Spatial::conv(graph, node, None, resize.inputs()[0]),
+                )?;
                 committed!(DriftResizeConv, api);
             }
+            value
+        } else if half_layout::packed_rotary(graph, node) {
+            let ids = node.input_values().collect::<Vec<_>>();
+            let shapes = ids
+                .iter()
+                .map(|&id| logical_shape(graph, id))
+                .collect::<Result<Vec<_>>>()?;
+            if shapes[0] != logical_shape(graph, *output)? {
+                return Err(unsupported(
+                    node,
+                    "RotaryEmbedding output shape must match the activation",
+                ));
+            }
+            let (value, status) = crate::rotary::emit_packed(
+                &mut self.builder,
+                node,
+                version,
+                &inputs,
+                &shapes,
+                graph.value(*output).dtype(),
+                self.scratch.rotary_views.contains(&ids[0]),
+            )
+            .map_err(|e| unsupported(node, e))?;
+            self.scratch.failed.extend(status);
             value
         } else if let Some((value, status)) = checked {
             self.scratch.failed.push(status);
@@ -553,7 +516,7 @@ impl Emitter<'_, '_> {
                 node,
                 &mut self.builder,
                 [x, scale, bias],
-                eps,
+                (eps, None),
                 self.plan.subgroup,
                 |activation| {
                     upgrade!(
@@ -568,6 +531,11 @@ impl Emitter<'_, '_> {
                 },
             )?;
             if let Some(activation) = fused {
+                self.revision.upgrade(
+                    &self.plan.selection,
+                    id,
+                    fixed::spatial::Spatial::group(graph, node, &activation),
+                )?;
                 destination = activation.output;
             }
             result
@@ -594,6 +562,86 @@ impl Emitter<'_, '_> {
         }
         self.inputs.values.insert(destination, result);
 
+        Ok(())
+    }
+}
+
+impl Emitter<'_, '_> {
+    pub(super) fn spatial(&mut self, op: fixed::spatial::Spatial) -> Result<()> {
+        use fixed::spatial::Spatial;
+        let graph = self.revision.graph();
+        let node = match &op {
+            Spatial::Group { node, .. } | Spatial::Conv { node, .. } => node,
+        };
+        let output = node.outputs()[0].unwrap();
+        let inputs = node
+            .input_values()
+            .map(|v| {
+                let v = self.plan.half_conv_casts.get(&v).copied().unwrap_or(v);
+                bind_value(graph, &mut self.builder, &mut self.inputs.values, v)
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let value = match &op {
+            Spatial::Group { alpha, epsilon, .. } => {
+                group::lower(
+                    graph,
+                    node,
+                    &mut self.builder,
+                    [&inputs[0], &inputs[1], &inputs[2]],
+                    (*epsilon, Some(*alpha)),
+                    self.plan.subgroup,
+                    |_| false,
+                )?
+                .0
+            }
+            Spatial::Conv { ohwi, doubled, .. } => {
+                if node.op_type == "ConvTranspose" {
+                    spatial::emit_transpose_patches(
+                        graph,
+                        &mut self.builder,
+                        node,
+                        &inputs,
+                        output,
+                        *ohwi,
+                        i32::MAX,
+                    )?
+                } else {
+                    let result = if graph.value(output).dtype() == DataType::Float32 {
+                        spatial::try_emit_float_conv(
+                            graph,
+                            &mut self.builder,
+                            node,
+                            &inputs,
+                            output,
+                            self.plan.subgroup,
+                            (*doubled, Some(*ohwi)),
+                        )?
+                    } else {
+                        let mut shapes = node
+                            .input_values()
+                            .map(|v| logical_shape(graph, v))
+                            .collect::<Result<Vec<_>>>()?;
+                        shapes[0][2] *= 2;
+                        shapes[0][3] *= 2;
+                        crate::region::spatial::try_emit_packed_conv(
+                            &mut self.builder,
+                            self.plan.subgroup,
+                            node,
+                            graph.effective_opset(node).unwrap_or(0),
+                            &inputs,
+                            &shapes,
+                            graph.value(output).dtype(),
+                            &logical_shape(graph, output)?,
+                            true,
+                        )?
+                    };
+                    result.ok_or_else(|| {
+                        unsupported(node, "no compatible spatial convolution implementation")
+                    })?
+                }
+            }
+        };
+        self.inputs.values.insert(output, value);
         Ok(())
     }
 }

@@ -24,7 +24,7 @@ struct PlaygroundApp: App {
 /// permanently so work from the old view tree cannot resume with the new one.
 private struct PlaygroundRoot: View {
   @Environment(\.scenePhase) private var phase
-  @State private var admission: HostAdmission?
+  @State private var admission: ConcurrencyLimiter?
   @State private var accepting = false
   @State private var warning: String?
   @State private var recovery: Task<Void, Never>?
@@ -67,7 +67,7 @@ private struct PlaygroundRoot: View {
 
   private func open() {
     do {
-      admission = try HostAdmission(limit: 0)
+      admission = try ConcurrencyLimiter(limit: 0)
       warning = nil
       refresh()
     } catch { warning = error.localizedDescription }
@@ -107,7 +107,7 @@ private struct PlaygroundRoot: View {
 }
 
 private struct TensorLab: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @Environment(\.scenePhase) private var phase
   @Environment(\.dynamicTypeSize) private var typeSize
   private var controls: AnyLayout {

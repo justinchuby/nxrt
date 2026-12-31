@@ -1,12 +1,23 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
+pub mod completion;
+pub mod preview;
+pub mod publications;
+pub mod speech;
+pub mod stream;
+pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
+use nxrt_engine::application::{
+    FiniteModel, InspectedModel, Preview, PublicationModel, StreamRunner, TensorMap, UploadRequest,
+    completion::Completion,
+};
 use nxrt_engine::managed::HostWorkflow;
+use nxrt_engine::transcription::{paired::SpeechRequest, transducer::Request as TransducerRequest};
 use std::{ffi::c_char, num::NonZeroUsize, path::Path, ptr};
 
 pub struct NxrtWorkflow {
     inner: HostWorkflow,
-    host: Option<nxrt_session::admission::Admission>,
+    host: Option<nxrt_session::admission::ConcurrencyLimiter>,
 }
 
 fn failed(e: impl std::fmt::Display) -> (OrtErrorCode, String) {
@@ -75,6 +86,48 @@ pub unsafe extern "C" fn nxrt_run_workflow(
     n_outputs: usize,
     out_values: *mut *mut OrtValue,
 ) -> *mut OrtStatus {
+    // SAFETY: arrays and handle are borrowed as required by run_named.
+    unsafe {
+        run_named(
+            workflow,
+            input_names,
+            input_values,
+            n_inputs,
+            output_names,
+            n_outputs,
+            out_values,
+        )
+    }
+}
+
+type Error = (OrtErrorCode, String);
+type Grant = nxrt_session::admission::ConcurrencyLimiter;
+type Tensor = nxrt_session::Tensor;
+
+trait NamedRun {
+    fn admission(&self) -> Option<&Grant>;
+    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error>;
+}
+
+impl NamedRun for NxrtWorkflow {
+    fn admission(&self) -> Option<&Grant> {
+        self.host.as_ref()
+    }
+    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
+        self.inner.run(feeds, names).map_err(failed)
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+unsafe fn run_named<T: NamedRun>(
+    workflow: *mut T,
+    input_names: *const *const c_char,
+    input_values: *const *const OrtValue,
+    n_inputs: usize,
+    output_names: *const *const c_char,
+    n_outputs: usize,
+    out_values: *mut *mut OrtValue,
+) -> *mut OrtStatus {
     guard(|| {
         if n_outputs == 0
             || n_outputs > isize::MAX as usize / size_of::<*mut OrtValue>()
@@ -86,8 +139,11 @@ pub unsafe extern "C" fn nxrt_run_workflow(
         unsafe {
             let out = std::slice::from_raw_parts_mut(out_values, n_outputs);
             out.fill(ptr::null_mut());
-            let w = workflow.as_mut().ok_or_else(|| invalid("null workflow"))?;
-            let _permit = admission::enter(w.host.as_ref())?;
+            let w = workflow
+                .as_mut()
+                .ok_or_else(|| invalid("missing workflow handle, open a model before running"))?;
+            let grant = w.admission().cloned();
+            let _permit = admission::enter(grant.as_ref())?;
             let feeds = inputs(input_names, n_inputs)?
                 .iter()
                 .zip(inputs(input_values, n_inputs)?)
@@ -105,7 +161,7 @@ pub unsafe extern "C" fn nxrt_run_workflow(
                 .iter()
                 .map(|&s| text(s))
                 .collect::<Result<Vec<_>, _>>()?;
-            let results = w.inner.run(&feeds, &names).map_err(failed)?;
+            let results = w.invoke(&feeds, &names)?;
             for (slot, inner) in out.iter_mut().zip(results) {
                 *slot = Box::into_raw(Box::new(OrtValue { inner }));
             }
@@ -166,5 +222,197 @@ pub unsafe extern "C" fn nxrt_release_workflow(workflow: *mut NxrtWorkflow) {
     if !workflow.is_null() {
         // SAFETY: unique ownership returned by nxrt_create_workflow.
         drop(unsafe { Box::from_raw(workflow) });
+    }
+}
+
+/// One owner-thread handle. Preparation consumes the inspection in place.
+pub struct NxrtModel {
+    host: Option<Grant>,
+    descriptors: String,
+    state: ModelState,
+}
+enum ModelState {
+    Inspected(Box<InspectedModel>),
+    Prepared(Box<FiniteModel>),
+    Publications(Box<PublicationModel>),
+    Preview(Box<StreamRunner<Preview>>),
+    Upload(Box<StreamRunner<UploadRequest>>),
+    TensorStream(Box<StreamRunner<TensorMap>>),
+    Completion(Box<StreamRunner<Completion>>),
+    Transducer(Box<StreamRunner<TransducerRequest>>),
+    Speech(Box<StreamRunner<SpeechRequest>>),
+    Failed,
+}
+impl NamedRun for NxrtModel {
+    fn admission(&self) -> Option<&Grant> {
+        self.host.as_ref()
+    }
+    fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
+        match &mut self.state {
+            ModelState::Prepared(model) => model.run(feeds, names).map_err(failed),
+            _ => Err(invalid(
+                "prepare a finite tensor contract before running, inspect again after failed preparation",
+            )),
+        }
+    }
+}
+
+/// Read bounded local workflow declarations without opening graphs or weights.
+/// Resolve the session device request against the managed owner. Descriptors
+/// expose strict exclusions, permitted fallback and workflow I/O estimates.
+/// # Safety
+/// Borrow a UTF-8 path and optional options and provide a writable out slot.
+/// Serialize all use and release on the creating thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_inspect_workflow_model(
+    path: *const c_char,
+    options: *const OrtSessionOptions,
+    out: *mut *mut NxrtModel,
+) -> *mut OrtStatus {
+    // SAFETY: borrowed options, path and output meet the contracts above.
+    unsafe {
+        create(out, || {
+            let options = options.as_ref();
+            let host = options.and_then(|o| o.admission.clone());
+            let _permit = admission::enter(host.as_ref())?;
+            let config = nxrt_engine::EngineConfig {
+                onnx_load_limits: options.map(|o| o.load_limits).unwrap_or_default(),
+                ..Default::default()
+            };
+            let inspected = InspectedModel::inspect_for(
+                Path::new(text(path)?),
+                config,
+                &Default::default(),
+                options.map(|o| o.device).unwrap_or_default(),
+            )
+            .map_err(failed)?;
+            let descriptors = inspected.describe_json().map_err(failed)?;
+            drop(_permit);
+            Ok(NxrtModel {
+                host,
+                descriptors,
+                state: ModelState::Inspected(Box::new(inspected)),
+            })
+        })
+    }
+}
+
+/// Borrow UTF-8 JSON descriptors through model release. The bytes are not NUL terminated.
+/// # Safety
+/// Provide a live model and disjoint writable data and size slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_workflow_model_descriptors(
+    model: *const NxrtModel,
+    data: *mut *const u8,
+    size: *mut usize,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: all slots are valid and disjoint by contract.
+        unsafe {
+            let m = model
+                .as_ref()
+                .ok_or_else(|| invalid("inspect a model before reading descriptors"))?;
+            let data = data
+                .as_mut()
+                .ok_or_else(|| invalid("provide a descriptor data slot"))?;
+            let size = size
+                .as_mut()
+                .ok_or_else(|| invalid("provide a descriptor size slot"))?;
+            *data = m.descriptors.as_ptr();
+            *size = m.descriptors.len();
+        }
+        Ok(())
+    })
+}
+
+/// Prepare a tensor input contract once. A null entry selects the compatible default.
+/// Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
+/// On failure release the model and inspect again.
+/// # Safety
+/// Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_prepare_tensor_model(
+    model: *mut NxrtModel,
+    entry: *const c_char,
+    contract: *const c_char,
+    version: u32,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: caller provides a UTF-8 contract ID through return.
+        let contract = unsafe { text(contract)? };
+        // SAFETY: caller provides exclusive access and a valid optional key.
+        let (m, key) = unsafe {
+            (
+                model
+                    .as_mut()
+                    .ok_or_else(|| invalid("inspect a model before preparation"))?,
+                if entry.is_null() {
+                    None
+                } else {
+                    Some(text(entry)?)
+                },
+            )
+        };
+        let _permit = admission::enter(m.host.as_ref())?;
+        if !matches!(m.state, ModelState::Inspected(_)) {
+            return Err(invalid(
+                "model inspection already consumed, inspect again to select a new entry",
+            ));
+        }
+        if let ModelState::Inspected(inspected) =
+            std::mem::replace(&mut m.state, ModelState::Failed)
+        {
+            let selection = inspected
+                .resolve(key, Some((contract, version)))
+                .map_err(failed)?;
+            m.state = if contract == "nxrt.publications" {
+                ModelState::Publications(Box::new(
+                    selection.prepare_publications().map_err(failed)?,
+                ))
+            } else {
+                ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?))
+            };
+        }
+        Ok(())
+    })
+}
+
+/// Execute an independent finite tensor call. Release each result with nxrt_release_value.
+/// # Safety
+/// Borrow an exclusive prepared model, counted arrays of UTF-8 names and
+/// live tensor handles, and n_outputs disjoint writable slots through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_run_tensor_model(
+    workflow: *mut NxrtModel,
+    input_names: *const *const c_char,
+    input_values: *const *const OrtValue,
+    n_inputs: usize,
+    output_names: *const *const c_char,
+    n_outputs: usize,
+    out_values: *mut *mut OrtValue,
+) -> *mut OrtStatus {
+    // SAFETY: arrays and handle are borrowed as required by run_named.
+    unsafe {
+        run_named(
+            workflow,
+            input_names,
+            input_values,
+            n_inputs,
+            output_names,
+            n_outputs,
+            out_values,
+        )
+    }
+}
+
+/// # Safety
+/// Release a live model once on the owner thread after all calls finish, or pass null.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_release_workflow_model(model: *mut NxrtModel) {
+    if !model.is_null() {
+        // SAFETY: ownership transfers back exactly once.
+        let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            drop(unsafe { Box::from_raw(model) })
+        }));
     }
 }

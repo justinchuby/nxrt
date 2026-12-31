@@ -1254,7 +1254,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     let registry = InferenceRegistry::default_registry();
     assert_eq!(
         registry.operator_count(),
-        357,
+        372,
         "shape-inference operator count moved: `left` is the live registry, `right` is this \
          pin. If you added or removed a handler, repin to `left` in the same commit and cover \
          the rule with a test (RULES.md §8); if you did not, a registration changed by \
@@ -1263,7 +1263,7 @@ fn expanded_registry_catalog_count_is_pinned() {
     );
     assert_eq!(
         registry.entry_count(),
-        423,
+        438,
         "shape-inference entry count moved: `left` is the live registry, `right` is this pin. \
          One operator can carry several opset-versioned entries, so this count does not always \
          move in step with the operator count -- read both numbers off the failure rather than \
@@ -9793,12 +9793,18 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "BlockQuantizedShortConv", 1),
     ("pkg.nxrt._private", "BlockQuantizedSwiGLU", 1),
     ("pkg.nxrt._private", "BlockQuantizedSwiGLUResidual", 1),
+    ("pkg.nxrt._private", "BlockwiseEmbedding", 1),
+    ("pkg.nxrt._private", "ChannelGelu", 1),
+    ("pkg.nxrt._private", "ChannelTanhGelu", 1),
     ("pkg.nxrt._private", "CompressedSparseAttention", 1),
     ("pkg.nxrt._private", "CountEqual", 1),
     ("pkg.nxrt._private", "CumSum", 1),
     ("pkg.nxrt._private", "DequantizePackedGather", 1),
     ("pkg.nxrt._private", "Elu", 1),
     ("pkg.nxrt._private", "Expm1", 1),
+    ("pkg.nxrt._private", "FusedAttention", 1),
+    ("pkg.nxrt._private", "FusedGemm", 1),
+    ("pkg.nxrt._private", "FusedMatMulBias", 1),
     ("pkg.nxrt._private", "GatedCausalConvWithState", 1),
     ("pkg.nxrt._private", "Gelu", 1),
     ("pkg.nxrt._private", "GeluErf", 1),
@@ -9807,6 +9813,8 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "GgmlPackedAdd", 1),
     ("pkg.nxrt._private", "GgmlPackedCpy", 1),
     ("pkg.nxrt._private", "GroupNorm", 1),
+    ("pkg.nxrt._private", "GroupQueryAttention", 1),
+    ("pkg.nxrt._private", "GuardedSwish", 1),
     ("pkg.nxrt._private", "HardSigmoid", 1),
     ("pkg.nxrt._private", "HardSwish", 1),
     ("pkg.nxrt._private", "Im2ColBack", 1),
@@ -9814,17 +9822,22 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ("pkg.nxrt._private", "KvCacheCapacityAppend", 1),
     ("pkg.nxrt._private", "L2Norm", 1),
     ("pkg.nxrt._private", "LinearAttentionReadout", 1),
+    ("pkg.nxrt._private", "MatMulNBits", 1),
     ("pkg.nxrt._private", "Mean", 1),
     ("pkg.nxrt._private", "Norm", 1),
     ("pkg.nxrt._private", "PackedExpertMlp", 1),
     ("pkg.nxrt._private", "PackedGroupedMatMul", 1),
     ("pkg.nxrt._private", "PackedGroupedSwiGLU", 1),
     ("pkg.nxrt._private", "PackedMatMul", 1),
+    ("pkg.nxrt._private", "PairwiseDistance", 1),
+    ("pkg.nxrt._private", "PairwiseSquaredDistance", 1),
     ("pkg.nxrt._private", "ParallelPackedMatMul", 1),
     ("pkg.nxrt._private", "Pool2dBack", 1),
     ("pkg.nxrt._private", "QuantizedRoutedMoE", 1),
     ("pkg.nxrt._private", "Relu", 1),
     ("pkg.nxrt._private", "RepeatBack", 1),
+    ("pkg.nxrt._private", "ResidualLayerNormalization", 1),
+    ("pkg.nxrt._private", "ResidualRmsNormalization", 1),
     ("pkg.nxrt._private", "RmsNorm", 1),
     ("pkg.nxrt._private", "RmsNormBack", 1),
     ("pkg.nxrt._private", "RmsNormMul", 1),
@@ -9842,6 +9855,8 @@ const PINNED_CATALOG: &[(&str, &str, u64)] = &[
     ),
     ("pkg.nxrt._private", "Round", 1),
     ("pkg.nxrt._private", "RoundedPackedMatMul", 1),
+    ("pkg.nxrt._private", "SelectedExperts", 1),
+    ("pkg.nxrt._private", "SelectedQuantizedExperts", 1),
     ("pkg.nxrt._private", "Sgn", 1),
     ("pkg.nxrt._private", "Sigmoid", 1),
     ("pkg.nxrt._private", "Silu", 1),

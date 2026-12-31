@@ -243,7 +243,7 @@ fn a_refusal_from_the_supplied_allocator_keeps_its_reason() {
 #[test]
 fn a_third_party_provider_can_put_its_standing_pool_on_the_governor() {
     use nxrt_memory_api::{MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     #[derive(Debug)]
     struct PoolingProvider {
@@ -273,7 +273,7 @@ fn a_third_party_provider_can_put_its_standing_pool_on_the_governor() {
         pool_bytes: 600,
         lease: std::sync::Mutex::new(None),
     };
-    let governor = LedgerGovernor::new(LeaseLedger::new(1000, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(1000, 0, 0));
 
     // What `adopt_memory_governor` does for a provider that has a pool.
     let lease = governor
@@ -303,10 +303,10 @@ fn a_third_party_provider_can_put_its_standing_pool_on_the_governor() {
 #[test]
 fn a_provider_without_a_standing_pool_adopts_nothing() {
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let ep = CpuExecutionProvider::new().unwrap();
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, 1000, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, 1000, 0));
     let governed = ep
         .adopt_memory_governor(&governor, Tier::Host, HolderId::new(4))
         .expect("holding no pool is not a failure");

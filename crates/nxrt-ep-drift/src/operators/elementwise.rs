@@ -1,6 +1,5 @@
 //! Shape-specialized Rust lowering for Drift elementwise operations.
 
-use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use nxrt_ep_api::{EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView};
@@ -315,14 +314,11 @@ impl OptimizationPass for FuseSigmoidMul {
                     .is_some_and(|opset| opset >= since)
         };
         let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
+
         let mut groups = Vec::new();
         for (_, matched) in SIGMOID_MUL_RULE.candidates(&session)? {
             let sig_id = capture_node(&matched, "sig")?;
             let mul_id = capture_node(&matched, "out")?;
-            if claimed.contains(&sig_id) || claimed.contains(&mul_id) {
-                continue;
-            }
             let sigmoid = graph.node(sig_id);
             let mul = graph.node(mul_id);
             if !standard(mul, "Mul", 7) || !standard(sigmoid, "Sigmoid", 6) {
@@ -368,15 +364,9 @@ impl OptimizationPass for FuseSigmoidMul {
             fused
                 .attributes
                 .insert("sigmoid_slot".into(), Attribute::Int(slot as i64));
-            claimed.insert(sig_id);
-            claimed.insert(mul_id);
             groups.push((vec![sig_id, mul_id], fused));
         }
-        if !groups.is_empty() {
-            graph.ensure_opset_import(DOMAIN, 1);
-        }
-        let outputs = graph.outputs().iter().copied().collect();
-        graph.replace_node_groups(groups, &outputs);
+        crate::drift::rewrite::install(graph, groups)?;
         Ok(())
     }
 }

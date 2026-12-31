@@ -1,4 +1,4 @@
-//! Floating-point reference kernel for ORT 1.27 `com.microsoft::MoE`.
+//! CPU floating-point projections over selected expert banks.
 //!
 //! The positional inputs are:
 //! `input`, `router_probs`, `fc1_experts_weights`, `fc1_experts_bias?`,
@@ -2109,7 +2109,7 @@ mod tests {
         attrs: &[(&str, Attribute)],
     ) -> (Graph, NodeId) {
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
         let inputs = input_shapes
             .iter()
             .enumerate()
@@ -2130,8 +2130,8 @@ mod tests {
             DataType::Float32,
             static_shape(output_shape.iter().copied()),
         );
-        let mut node = Node::new(NodeId(0), "MoE", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        let mut node = Node::new(NodeId(0), "SelectedExperts", inputs, vec![output]);
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in attrs {
             node.attributes.insert((*name).into(), value.clone());
         }
@@ -2362,7 +2362,7 @@ mod tests {
     fn conversion_budget_binds_before_any_floating_source_is_read() {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         const R: usize = 3;
         const H: usize = 4;
         const I: usize = 5;
@@ -2438,7 +2438,7 @@ mod tests {
             }
             let books = RecordingGovernor::new_host(req.capacity.minimum());
             let pool = HostWorkspacePool::governed(
-                &ProcessMemoryManager::new().unwrap(),
+                &AllocationRegistry::new().unwrap(),
                 std::sync::Arc::new(books.clone()),
             )
             .unwrap();
@@ -2493,7 +2493,7 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::DevicePtrMut;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         use std::sync::Arc;
         const ROWS: usize = 3;
         const H: usize = 4;
@@ -2519,7 +2519,7 @@ mod tests {
             let kernel = workspace_kernel(threshold);
             let bytes = ROWS * (H + H) * 4 * if threshold <= 96 { K } else { 1 } + ROWS * H * 4;
             let books = RecordingGovernor::new_host(bytes as u64);
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
             let cpu = CpuExecutionProvider::with_resources(
                 crate::CpuMemoryResources::default()
@@ -2742,7 +2742,7 @@ mod tests {
         use crate::kernels::testutil::RecordingGovernor;
         use nxrt_ep_api::DevicePtrMut;
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, MemoryAuthority};
         use std::sync::Arc;
         let pool = rayon::ThreadPoolBuilder::new()
             .num_threads(4)
@@ -2850,7 +2850,7 @@ mod tests {
                             ((bound * widths + rows * hidden) * 4) as u64
                         );
                         let books = RecordingGovernor::new_host(req.capacity.minimum());
-                        let manager = ProcessMemoryManager::new().unwrap();
+                        let manager = AllocationRegistry::new().unwrap();
                         let backing_pool =
                             HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
                         let cpu = CpuExecutionProvider::with_resources(

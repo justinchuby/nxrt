@@ -442,7 +442,9 @@ impl Config {
         let channels: usize = serde_json::from_value(take("in_channels"))?;
         let output_channels: usize = serde_json::from_value(take("out_channels"))?;
         ensure!(
-            channels > 0 && output_channels > 0 && (svd || output_channels == channels),
+            channels > 0
+                && output_channels > 0
+                && (svd || inventory.is_some_and(|i| i.inpaint) || output_channels == channels),
             "check latent and text widths"
         );
         let audio = if dual {
@@ -459,7 +461,7 @@ impl Config {
         } else if let Some(i) = inventory {
             let cross = usize::try_from(i.conditioning_width)?;
             ensure!(
-                channels == usize::try_from(i.latent_channels)?
+                output_channels == usize::try_from(i.latent_channels)?
                     && take("cross_attention_dim") == cross,
                 "check latent and text widths"
             );

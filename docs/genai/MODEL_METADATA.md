@@ -1,11 +1,12 @@
 # Inference metadata
 
-Inference metadata is a declarative package IR. Every package — including one that
-ships a single ONNX file — expresses its executable graph ABI in exactly one place:
-`pipeline.workflow`. Component ports and their roles, `invoke` bindings, state cells,
-and `state_service` groups are the sole serialized truth about which port carries
-what. `model:` holds package-wide baked facts (attention geometry, vocabulary and
-length limits, MoE structure, sharding), not port names.
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the v2 architecture.
+
+A bare graph can run directly without inference metadata. For a managed
+package, `pipeline.workflow` is the serialized source of component roles,
+bindings, control flow and state coordination. Graphs define the underlying
+computation. The runtime can prepare several implementations of one component
+and select a legal one at invocation time. See [scheduling responsibilities](../architecture/RUNTIME_ARCHITECTURE.md#three-meanings-of-scheduling).
 
 The flattened decode ABI a single-graph fast path wants is *derived* from that one
 representation by `InferenceMetadata::decoder_io()`, never serialized separately.
@@ -26,7 +27,7 @@ post-adapter.
 
 ## Components and graph
 
-All packages declare `schema_version: v2` in inference metadata. See the
+Inference metadata documents declare `schema_version: v2`. See the
 [v2 rebuild guide](AUTHORING_GUIDE.md#rebuilding-a-v1-document). `graph_weights`
 declares an explicit mapping from package-relative ONNX graph paths to immutable
 GGUF or SafeTensors containers:
@@ -65,7 +66,7 @@ decides whether the runtime may substitute an equivalent implementation on its o
 - `sequence` orders nodes;
 - `loop` declares setup, body, condition, maximum iterations, induction value, and
   carried state;
-- `branch` selects one case and exports only declared phi results/effect joins;
+- `branch` exports declared results from the selected case and lowering joins effects;
 - `emit` publishes streaming or final package outputs.
 
 `transfer` is internal lowered IR only: the planner introduces it when it assigns
@@ -73,11 +74,16 @@ placement, and metadata must not serialize one.
 
 There are no strategies or phases. Control-flow location defines lifecycle. Policy
 math—sampling, termination, scheduler/solver steps, masked updates, speculative
-acceptance, and state updates—is supplied as ONNX components.
+acceptance, and state updates—is supplied by components under their implementation contracts.
 
 ## Effects, state, and serving
 
-State cells have typed contracts, invocation/session scope, an initializer ValueRef,
+In v2, native opaque graph state binds through `workflow.slot_groups`.
+Each slot names its type, initializer and per-component bindings. Repeated
+calls may use the same binding. The backing layout stays private to the
+store. See [opaque slots](AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
+
+Tensor state cells have typed contracts, invocation/session scope, an initializer ValueRef,
 and explicit loop recurrence. A cell bound to a runtime state service group declares
 `management: runtime` and a `release_boundary`; ordinary tensors use SSA liveness.
 To eliminate per-layer KV boilerplate, a state group may declare `port_templates`
@@ -89,10 +95,12 @@ Reads, writes, RNG, and emits thread linear effect tokens through declared effec
 domains, each carrying an independent `retry` class and `speculation_safety` bound.
 Session state is lease-protected. Serving contracts declare generic admission,
 compaction, row activity, and accepted length without model-family logic and without
-any serialized row identity — state groups declare semantic kind, geometry, graph ABI
-`aliasing`, reuse, and rollback/snapshot/fork bounds, never a storage mode or
-runtime policy (cache eviction capacities, chunked-prefill schedules, and lease TTLs
-live on the runtime). A compressed group declares `compression.ratio` as a
+any serialized row identity. Groups declare reuse and recovery constraints.
+The runtime checks live store support for a requested cut across all coupled
+groups. Tensor bindings describe observable geometry and aliasing. Storage
+choice, chunk size and lease duration remain runtime decisions.
+Only explicit tensor bindings use `StateKind`. See the [binding decision](../architecture/INFERENCE_METADATA.md#does-cross-attention-need-its-own-state-kind).
+A compressed tensor group declares `compression.ratio` as a
 positive integer alongside `compression.record_format` and `compression.indexed`.
 Sliding groups can declare `retention` when the graph guarantees a bounded window.
 Recurrent groups expose their feedback tensors and update discipline. The graph
@@ -106,17 +114,19 @@ graph inputs, Phase-2 segment routing generalized to ordered composition, exact
 SHA-256 verification, and identity-free request-aligned selection that compacts with
 every other row-scoped value. The
 normative ABI and reuse/adapt/retire matrix are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
 
 ## Manifest and validation
 
-The required manifest pins IR, ONNX opset, adapter ABI, and capability
-versions. Capabilities are derived from used features and checked at load. Unknown,
-unsupported, unresolved, unordered, or ill-typed documents fail before execution.
+The workflow manifest can declare adapter ABIs, cache eligibility and
+relationships between programs. The core revision versions the workflow.
+Each ONNX artifact owns its opset imports. Readers derive requirements
+from used features and reject unsupported required contracts. Unknown
+ignorable extensions follow the extension admission rules.
 
 Policy artifact port contracts and minimal workflows are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md). The normative contract
-is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
+is the [inference metadata specification](../../specs/INFERENCE_METADATA.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
 ## Non-generative decision profiles
@@ -126,7 +136,7 @@ confidence formulas and score policy for a `kind: decision`, `version: '1'`
 profile. Unknown required profiles and
 unsupported versions fail before execution. The workflow supplies calibrated
 floating probabilities, independent of model architecture or execution provider.
-See [the SystemOne contract](../SYSTEMONE.md) and the executable
+See [the SystemOne contract](../server/SYSTEMONE.md) and the executable
 `tests/fixtures/onnx_genai_workflows/decision` package for precise input/output
 roles, shape/resource admission, and remaining multimodal/entry-point work.
 
@@ -173,7 +183,7 @@ An authored pair names both A and B saved encodings (`float32`, `float16`,
 The field is supported only for GGUF-only artifacts under the one canonical
 `onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
 encodings are checked before normalization; packed UINT8 byte shape is not a
-logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
+logical matrix shape. See [GGUF LoRA](adapters/GGUF_LORA.md) for block layout, mixed
 storage, scale rules, limits and the remaining quantized-format gaps.
 
 

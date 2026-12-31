@@ -70,7 +70,7 @@ enum Scenario: String, CaseIterable, Identifiable {
 }
 
 struct Explore: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @Environment(\.dynamicTypeSize) private var typeSize
   @Environment(\.colorScheme) private var scheme
 

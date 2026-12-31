@@ -1480,17 +1480,13 @@ fn crate_residency_for_stress(
     // A governed budget is required for `execute_resize` to actually grow/
     // shrink (an ungoverned cache has no lease to grow against -- see
     // `ungoverned_cache_refuses_grow_and_shrink_leaving_budget_untouched`
-    // in `weight_paging.rs`). Use the same `LedgerGovernor` pattern the
+    // in `weight_paging.rs`). Use the same `MemoryLedger` pattern the
     // existing `repeated_grow_shrink_oscillation_returns_to_the_starting_budget`
     // unit test uses, so this stress test proves a real resize actually
     // executing (grow+shrink bytes moved), not just a safe-point check.
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let residency = nxrt_ep_cuda::weight_paging::CudaWeightResidency::new(runtime, 1 << 20);
-    let governor = Box::leak(Box::new(LedgerGovernor::new(LeaseLedger::new(
-        1 << 30,
-        0,
-        0,
-    ))));
+    let governor = Box::leak(Box::new(MemoryLedger::new(LeaseLedger::new(1 << 30, 0, 0))));
     residency
         .adopt_governed_budget(governor, nxrt_memory_api::Tier::Device, HolderId::new(42))
         .expect("1 MiB of a 1 GiB ledger is affordable");

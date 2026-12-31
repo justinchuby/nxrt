@@ -203,18 +203,12 @@ impl std::ops::DerefMut for OwnedSibling {
 mod tests {
     use super::*;
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
 
-    fn policy(
-        limit: u64,
-    ) -> (
-        SiblingStoragePolicy,
-        ProcessMemoryManager,
-        Arc<LedgerGovernor>,
-    ) {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    fn policy(limit: u64) -> (SiblingStoragePolicy, AllocationRegistry, Arc<MemoryLedger>) {
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,
@@ -294,9 +288,9 @@ mod tests {
     }
     #[test]
     fn device_capacity_cannot_masquerade_as_host_header_funding() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let device = DeviceKey::device(0);
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             device, 1024, 0, 0,
         )));
         let authority = manager
@@ -324,7 +318,7 @@ mod managed_entry_tests {
     use super::*;
     use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -334,13 +328,13 @@ mod managed_entry_tests {
     struct HostFixture {
         cpu: Arc<CpuExecutionProvider>,
         domain: ResourceDomain,
-        manager: ProcessMemoryManager,
-        books: Arc<LedgerGovernor>,
+        manager: AllocationRegistry,
+        books: Arc<MemoryLedger>,
         memory: CpuBufferMemory,
     }
     fn host_fixture(limit: u64) -> HostFixture {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,
@@ -612,9 +606,9 @@ mod managed_entry_tests {
 
     #[test]
     fn direct_managed_entry_resolves_real_host_and_refuses_system_or_foreign_bypass() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let bytes = std::mem::size_of::<SessionPlan>() as u64;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             bytes,
@@ -656,8 +650,8 @@ mod managed_entry_tests {
         assert!(!bypass.verify_sibling_ready());
         assert_eq!(manager.process_used(Tier::Host), 0);
         drop(bypass);
-        let foreign_manager = ProcessMemoryManager::new().unwrap();
-        let foreign_books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let foreign_manager = AllocationRegistry::new().unwrap();
+        let foreign_books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             bytes,

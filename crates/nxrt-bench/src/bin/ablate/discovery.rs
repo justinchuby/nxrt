@@ -159,6 +159,11 @@ impl Catalog {
 }
 
 #[test]
+fn shared_rules_satisfy_the_same_catalog_contract_as_plugins() {
+    validate(Fusion::RULES).unwrap();
+}
+
+#[test]
 fn independent_plugin_rules_use_owned_descriptors() {
     let input = br#"[["vendor","custom","compiler","vendor","custom"]]"#;
     let mut rules = decode(input).unwrap();

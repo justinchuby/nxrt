@@ -261,6 +261,12 @@ impl LayerNormKernel {
         }
         let mut writes = [false; 4];
         for (i, output) in outputs.iter().enumerate() {
+            // A two-output residual call publishes Y and sum without statistics.
+            let i = if skip && outputs.len() == 2 && i == 1 {
+                3
+            } else {
+                i
+            };
             let (dtype, output_shape) = match output {
                 OutputMetadata::Absent if i > 0 => continue,
                 OutputMetadata::Absent => {
@@ -564,7 +570,8 @@ impl LayerNormKernel {
                         write_dense_f32_narrow(op, &mut outputs[2], invs)?;
                     }
                     if geometry.writes[3] {
-                        write_dense_f32_narrow(op, &mut outputs[3], sum)?;
+                        let slot = outputs.len() - 1;
+                        write_dense_f32_narrow(op, &mut outputs[slot], sum)?;
                     }
                     Ok(())
                 })
@@ -2195,11 +2202,11 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::Tier;
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         use std::sync::Arc;
         let books = Arc::new(RecordingGovernor::new_host(80));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(
             books.weight_memory(HolderId::new(13)),

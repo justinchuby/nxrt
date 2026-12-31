@@ -4,7 +4,7 @@ use nxrt_ep_api::{EpConfig, Fence, HostPayloadFunding, Kernel, KernelMatch};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+    AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger, ProcessMemoryLimits,
 };
 use std::sync::atomic::{AtomicUsize, Ordering};
 
@@ -228,16 +228,13 @@ fn graph() -> Graph {
     graph.add_output(output);
     graph
 }
-fn resources(
-    fault: Fault,
-    limit: u64,
-) -> (Arc<FaultCpu>, ProcessMemoryManager, Arc<LedgerGovernor>) {
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+fn resources(fault: Fault, limit: u64) -> (Arc<FaultCpu>, AllocationRegistry, Arc<MemoryLedger>) {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         host_bytes: limit,
         ..ProcessMemoryLimits::UNLIMITED
     })
     .unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         1024 * 1024,
@@ -318,7 +315,7 @@ fn build(ep: Arc<FaultCpu>) -> Result<Executor> {
         &Default::default(),
     )
 }
-fn zero(ep: &FaultCpu, manager: &ProcessMemoryManager, books: &LedgerGovernor) {
+fn zero(ep: &FaultCpu, manager: &AllocationRegistry, books: &MemoryLedger) {
     assert!(ep.allocations.load(Ordering::Relaxed) >= 2);
     assert_eq!(
         manager.process_used(Tier::Host),

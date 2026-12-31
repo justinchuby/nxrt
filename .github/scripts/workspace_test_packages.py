@@ -59,6 +59,7 @@ REQUIRED_JOB_NAMES = frozenset({"Fast (Linux x86_64)", "Rust quality"})
 # cost is that adding or renaming a job means editing this table, and the
 # failure message prints the exact replacement block to paste.
 WORKFLOW_JOB_INVENTORY: dict[str, tuple[str, ...]] = {
+    "fusion-registry.yml": ("ane-host", "registry"),
     "audit.yml": (
         "audit",
     ),
@@ -204,6 +205,7 @@ _NOT_PULL_REQUEST = "github.event_name != 'pull_request'"
 # Condition keys are job display names; None supplies a workflow-wide default.
 PR_TRIGGERED_WORKFLOWS: dict[str, dict[str | None, frozenset[str]]] = {
     "audit.yml": {},
+    "fusion-registry.yml": {},
     "bazel.yml": {"Bazel Rust targets (${{ matrix.os }})": frozenset({_HEAVY_GUARD})},
     "ci-full-label.yml": {"Start heavy CI": frozenset({_CI_FULL_LABEL_ADDED})},
     "ci.yml": {
@@ -259,6 +261,7 @@ DENYLIST: dict[str, str] = {
     # CUDA compile job; runtime GPU honesty is checked separately.
     "nxrt-ep-cuda": "runtime tests require a CUDA GPU",
     "nxrt-ep-mlx": "requires Apple Silicon, the patched MLX SDK and a Metal GPU",
+    "nxrt-mlx-sys": "built with nxrt-ep-mlx against the same patched MLX SDK",
     # PyO3 extension crates need wheel/extension-module packaging so the test
     # binary can find the generated module and runtime DLLs. Plain cargo test on
     # CI is not the right harness.
@@ -659,6 +662,35 @@ def violates_layer_boundary(package: str, section: str, dep: str) -> bool:
     )
 
 
+def isolated_tool_dependency(package: dict, dep: dict) -> bool:
+    """Only the opt-in benchmark or workflow feature may activate these edges."""
+    if dep.get("kind") is not None or not dep.get("optional") or dep.get("rename"):
+        return False
+    name = dep["name"]
+    owner = package["name"]
+    if owner == "nxrt-bench" and name in CONCRETE_EP_PACKAGES:
+        gate = "ablate-" + name.removeprefix("nxrt-ep-")
+        activation = name + "/fusion-ablation"
+    elif owner == "nxrt-capi" and name == "nxrt-engine":
+        gate = "workflow"
+        activation = "dep:nxrt-engine"
+    else:
+        return False
+    features = package.get("features", {})
+    if activation not in features.get(gate, ()):
+        return False
+    # A weak dep?/feature only forwards to a previously enabled provider.
+    # Require dep: syntax so Cargo cannot create a second implicit switch.
+    if "dep:" + name not in features[gate] or name in features:
+        return False
+    for feature, entries in features.items():
+        for entry in entries:
+            if feature != gate and (entry in {gate, name} or entry.startswith(name + "/")
+                                    or entry == "dep:" + name):
+                return False
+    return True
+
+
 def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, str]]:
     """Extract canonical `(package, section, dep)` edges that cross an ownership boundary.
 
@@ -682,7 +714,7 @@ def extract_disallowed_layer_dep_edges(metadata: dict) -> set[tuple[str, str, st
         for dep in package.get("dependencies", []):
             dep_name = dep.get("name", "")
             section = kind_to_section.get(dep.get("kind"), str(dep.get("kind")))
-            if violates_layer_boundary(name, section, dep_name):
+            if violates_layer_boundary(name, section, dep_name) and not isolated_tool_dependency(package, dep):
                 edges.add((name, section, dep_name))
             if name in {"nxrt-server", "nxrt-serving"} and section != "dev-dependencies":
                 for feature in dep.get("features", []):
@@ -3313,6 +3345,32 @@ def self_test() -> int:
     return 0
 
 
+def _probe_tool_dependency_gates() -> int:
+    for owner, dep, gate in [
+        ("nxrt-bench", "nxrt-ep-drift", "ablate-drift"),
+        ("nxrt-capi", "nxrt-engine", "workflow"),
+    ]:
+        enabled = ["dep:" + dep]
+        if owner == "nxrt-bench":
+            enabled.append(dep + "/fusion-ablation")
+        for optional, extra, refused in [
+            (True, {}, False),
+            (False, {}, True),
+            (True, {"default": [gate]}, True),
+            (True, {"other": [dep + "/other"]}, True),
+            (True, {dep: ["dep:" + dep]}, True),
+        ]:
+            metadata = {"packages": [{
+                "name": owner,
+                "dependencies": [{"name": dep, "kind": None, "optional": optional}],
+                "features": {gate: enabled, **extra},
+            }]}
+            if bool(extract_disallowed_layer_dep_edges(metadata)) != refused:
+                print(f"Wrong boundary for {owner} optional={optional} extra={extra}")
+                return 1
+    return 0
+
+
 def _self_test_arms() -> tuple[int, int]:
     """Prove both gates still refuse, on content and not merely on exit code.
 
@@ -3324,6 +3382,7 @@ def _self_test_arms() -> tuple[int, int]:
     """
     arms: list[tuple[str, object, dict, int, list[str]]] = [
         ("verify (control)", verify, {}, 0, []),
+        ("tool-only edges require explicit features", _probe_tool_dependency_gates, {}, 0, []),
         (
             "verify --simulate-missing nxrt-engine",
             verify,

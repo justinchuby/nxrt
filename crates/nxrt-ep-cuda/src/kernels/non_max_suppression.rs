@@ -697,10 +697,9 @@ pub(crate) fn unsupported_reason(
             }
             if node.inputs().get(slot).is_some_and(Option::is_some)
                 && input_layouts.get(slot).is_some_and(|layout| {
-                    input_shapes
-                        .get(slot)
-                        .and_then(|shape| nxrt_ir::as_static_shape(shape))
-                        .is_none_or(|shape| !layout.is_contiguous(&shape))
+                    input_shapes.get(slot).is_none_or(|shape| {
+                        !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
+                    })
                 })
             {
                 return Err(format!("input {slot} must be contiguous"));

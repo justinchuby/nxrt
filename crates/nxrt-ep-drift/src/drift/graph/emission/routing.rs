@@ -4,8 +4,11 @@ impl Emitter<'_, '_> {
         &mut self,
         id: NodeId,
         layout: crate::drift::rotary_layout::RotaryLayout,
+        selected: bool,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
         let node = graph.node(id);
         let input = bind_value(
             graph,
@@ -31,52 +34,88 @@ impl Emitter<'_, '_> {
             .map(|r| bind_value(graph, &mut self.builder, &mut self.inputs.values, r.scale))
             .transpose()?;
         let output = tensor(graph, layout.output)?;
-        let result = crate::drift::rotary_layout::emit(
-            &mut self.builder,
-            &layout,
-            &input,
-            &cos,
-            &sin,
-            rms_scale.as_ref(),
-            output,
-            self.plan.subgroup,
-        )
-        .map_err(|error| unsupported(node, error))?;
+        let available = layout.rms.is_none()
+            || (self.plan.subgroup && crate::drift::builder::supports_x(self.device_info, 32));
+        let result = if available && (selected || enabled!(DriftRotaryLayout, api)) {
+            let result = crate::drift::rotary_layout::emit(
+                &mut self.builder,
+                &layout,
+                &input,
+                &cos,
+                &sin,
+                rms_scale.as_ref(),
+                output,
+                self.plan.subgroup,
+            )
+            .map_err(|error| unsupported(node, error))?;
+            committed!(DriftRotaryLayout, api);
+            result
+        } else {
+            fixed::rotary::separate(
+                &mut self.builder,
+                &layout,
+                &input,
+                &cos,
+                &sin,
+                rms_scale.as_ref(),
+                output,
+            )
+            .map_err(|e| unsupported(node, e))?
+        };
         self.inputs.values.insert(layout.output, result);
         Ok(())
     }
 
-    pub(super) fn router(&mut self, router: RouterProjection) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn router(
+        &mut self,
+        id: NodeId,
+        router: fixed::banks::Router,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        let node = graph.node(id);
+        let (channels, k) = router.geometry(graph).ok_or_else(|| {
+            unsupported(
+                node,
+                "invalid normalized TopK geometry or denominator floor",
+            )
+        })?;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || enabled!(DriftRouter, api))
+        {
+            return Err(unsupported(
+                node,
+                "NormalizedRouter requires the enabled 32-lane router kernel. Recompile the standard routing graph on this device",
+            ));
+        }
         let scores = bind_value(
             graph,
             &mut self.builder,
             &mut self.inputs.values,
             router.scores,
         )?;
-        let pair = crate::top_k::emit_router(
-            &mut self.builder,
-            &scores,
-            router.channels,
-            router.k,
-            router.floor,
-        )?;
+        let pair =
+            crate::top_k::emit_router(&mut self.builder, &scores, channels, k, router.floor)?;
+        committed!(DriftRouter, api);
         self.inputs.values.insert(router.weights, pair[0].clone());
         self.inputs.values.insert(router.indices, pair[1].clone());
         self.scratch
             .topk_index_limits
-            .insert(router.indices, router.channels);
+            .insert(router.indices, channels);
         Ok(())
     }
 
-    pub(super) fn routed_expert(
-        &mut self,
-        id: NodeId,
-        router: RouterProjection,
-        down: Option<(Q8ScalarGate, usize)>,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
-        let node = graph.node(id);
+    pub(super) fn routed_expert(&mut self, op: fixed::compound::Expert) -> Result<()> {
+        let graph = self.revision.graph();
+        let node = &op.bank;
+        if (op.shared.is_some() && !crate::drift::builder::supports_x(self.device_info, 96))
+            || (op.route.is_some() && !self.plan.subgroup)
+        {
+            return Err(unsupported(node, "unsupported expert dispatch geometry"));
+        }
         let [Some(output)] = node.outputs() else {
             return Err(unsupported(node, "expected one tensor output"));
         };
@@ -85,25 +124,41 @@ impl Emitter<'_, '_> {
             None => tensor(graph, *output)?,
         };
         let ids = node.input_values().collect::<Vec<_>>();
-        let shapes = ids
+        let mut shapes = ids
             .iter()
             .map(|&vid| logical_shape(graph, vid))
             .collect::<Result<Vec<_>>>()?;
+        if let Some(r) = &op.route {
+            shapes[2] = vec![1, r.k];
+            shapes[5] = vec![1, r.k];
+        }
         let facts = ids
             .iter()
             .zip(&shapes)
-            .map(|(&vid, shape)| TensorMetadata::new(graph.value(vid).dtype(), shape, true))
+            .enumerate()
+            .map(|(i, (&v, s))| {
+                TensorMetadata::new(
+                    if i == 2 && op.route.is_some() {
+                        DataType::Int64
+                    } else {
+                        graph.value(v).dtype()
+                    },
+                    s,
+                    true,
+                )
+            })
             .collect::<Vec<_>>();
-        let scores = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            router.scores,
-        )?;
+        let scores = op
+            .route
+            .as_ref()
+            .map(|r| bind_value(graph, &mut self.builder, &mut self.inputs.values, r.scores))
+            .transpose()?;
         let mut pg_inputs = Vec::with_capacity(ids.len());
         for (slot_idx, &vid) in ids.iter().enumerate() {
-            if slot_idx == 2 || slot_idx == 5 {
-                pg_inputs.push(scores.clone());
+            if let Some(s) = &scores
+                && matches!(slot_idx, 2 | 5)
+            {
+                pg_inputs.push(s.clone());
             } else {
                 pg_inputs.push(
                     bind_value(graph, &mut self.builder, &mut self.inputs.values, vid)
@@ -111,8 +166,10 @@ impl Emitter<'_, '_> {
                 );
             }
         }
-        let shared_down_vals = down
-            .map(|(sh, sh_k)| {
+        let shared_down_vals = op
+            .shared
+            .map(|sh| {
+                let sh_k = sh.k;
                 Ok::<_, nxrt_ep_api::EpError>((
                     bind_value(
                         graph,
@@ -154,12 +211,15 @@ impl Emitter<'_, '_> {
             self.plan.subgroup,
             None,
             shared_down,
-            Some(crate::packed_grouped::FusedRouter {
-                scores: &scores,
-                channels: router.channels,
-                k: router.k,
-                floor: router.floor,
-            }),
+            op.route
+                .as_ref()
+                .zip(scores.as_ref())
+                .map(|(router, scores)| crate::packed_grouped::FusedRouter {
+                    scores,
+                    channels: router.channels,
+                    k: router.k,
+                    floor: router.floor,
+                }),
         )
         .map_err(|error| unsupported(node, error))?;
         self.scratch.failed.extend(status);
@@ -167,11 +227,17 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn permuted_gate(
-        &mut self,
-        (source, data, output, [groups, channels, width], _): PermutedGate,
-    ) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn permuted_gate(&mut self, op: fixed::PermutedGate, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let fixed::PermutedGate {
+            source,
+            data,
+            output,
+            ..
+        } = op;
+        let [groups, channels, width] = op
+            .geometry(graph)
+            .ok_or_else(|| invalid("invalid permuted gate geometry"))?;
         let data = bind_value(graph, &mut self.builder, &mut self.inputs.values, data)?;
         let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, source)?
             .storage_view()?;
@@ -179,6 +245,19 @@ impl Emitter<'_, '_> {
         let heads = groups * channels;
         let internal = Tensor::new([1, 1, heads, width], Scalar::F32)?;
         let data = self.builder.reshape(&data, internal.shape())?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !selected && !enabled!(DriftPermutedGate, api) {
+            let grouped = self.builder.reshape(&gate, [1, groups, channels, width])?;
+            let swapped = self.builder.transpose(&grouped, [0, 2, 1, 3])?;
+            let view = self.builder.reshape(&swapped, internal.shape())?;
+            let activated = self.builder.unary(Unary::Sigmoid, &view)?;
+            let result = self.builder.binary(Binary::Mul, &data, &activated)?;
+            self.inputs
+                .values
+                .insert(output, self.builder.reshape(&result, wire.shape())?);
+            return Ok(());
+        }
         let (gate, gate_read) = match gate.shape() {
             [1, 1, 1, words] if heads.checked_mul(width) == Some(words) => (
                 gate,
@@ -208,6 +287,7 @@ MAIN_FUNCTION($0) {{
 }}
 "#
         );
+        committed!(DriftPermutedGate, api);
         // SAFETY: the permutation is a bijection over the validated head axes.
         let result = unsafe {
             self.builder.shader(

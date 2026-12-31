@@ -1,11 +1,9 @@
-#[path = "support/legacy_cpu.rs"]
-mod legacy_cpu;
 use std::sync::Arc;
 
 use nxrt_ir::{DataType, Graph, Node, NodeId, static_shape};
 use nxrt_memory_api::{DeviceKey, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_session::{InferenceSession, Tensor};
 
@@ -108,13 +106,13 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
     let [expected, mean, inv] = reference(&sum, &scales, &betas);
     let expected_outputs = [first_mean, first_inv, expected, mean, inv, sum];
     for budget in [79u64, 80] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -124,7 +122,19 @@ fn layernorm_and_skip_share_one_governed_peak_and_readmit_after_reclamation() {
         .with_workspace_pool(pool.clone())
         .unwrap();
         let cpu = nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(resources).unwrap();
-        let mut session = legacy_cpu::build(&bytes, cpu);
+        let mut session = InferenceSession::builder()
+            .model_bytes(bytes.clone())
+            .execution_provider(Arc::new(cpu))
+            .build()
+            .unwrap();
+        assert!(
+            session
+                .graph()
+                .nodes()
+                .values()
+                .any(|n| n.domain() == nxrt_ir::RUNTIME_DOMAIN
+                    && n.op_type == "ResidualLayerNormalization")
+        );
         if budget < 80 {
             assert!(
                 session
@@ -223,13 +233,13 @@ fn broadcast_affine_shapes_change_without_expanded_workspace_or_stale_coefficien
         ([1, 3, 4], [1, 3, 4]),
     ];
     for budget in [111u64, 112] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -386,13 +396,13 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
     let beta = Tensor::from_f32(&[], &[0.25]).unwrap();
     let inputs = [("X", &x), ("scale", &scale), ("B", &beta)];
     for budget in [95u64, 96] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -415,7 +425,7 @@ fn cpu_scoped_layernorm_fusion_runs_broadcast_coefficients_with_one_admitted_buf
         );
         let fused = session.graph().nodes().values().next().unwrap();
         assert_eq!(fused.op_type, "LayerNormalization");
-        assert_eq!(fused.domain(), "com.microsoft");
+        assert!(fused.is_default_domain());
         if budget < 96 {
             assert!(
                 session

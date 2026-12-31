@@ -1,7 +1,7 @@
 //! ONNX opset-29 Pack, Unpack, and DequantizePacked.
 //!
 //! Vectorized MLX and tiled Metal paths preserve the normative little-endian block layouts.
-//! Exact host paths retain the full signed-INT64 grouped-radix contract and all 27 fixed
+//! Exact host paths retain the full signed-INT64 grouped-radix contract and all fixed
 //! GGUF profiles, including the pinned normative IQ codebooks.
 
 use std::ffi::c_void;
@@ -20,11 +20,11 @@ mod gpu;
 mod iq_tables;
 mod qmm;
 
-pub(super) use fusion::execute;
 pub(crate) use fusion::{
     FusedWeight, GpuLazyRegion, LazyPackedProducers, body_region_rejection, fusion_enabled,
     partition_regions, protected_grouped_regions, recognize,
 };
+pub(super) use fusion::{execute, valid_wire};
 
 const UINT8: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 const UINT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;
@@ -336,103 +336,21 @@ fn unpack_codes(
     Ok((output, output_shape))
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum PackedFormat {
-    Q4_0,
-    Q4_1,
-    Q5_0,
-    Q5_1,
-    Q8_0,
-    Q8_1,
-    Q2K,
-    Q3K,
-    Q4K,
-    Q5K,
-    Q6K,
-    Q8K,
-    Iq2Xxs,
-    Iq2Xs,
-    Iq3Xxs,
-    Iq1S,
-    Iq4Nl,
-    Iq3S,
-    Iq2S,
-    Iq4Xs,
-    Iq1M,
-    Tq1_0,
-    Tq2_0,
-    Mxfp4,
-    Nvfp4,
-    Q1_0,
-    Q2_0,
+use nxrt_ir::dequantize_packed::Format as PackedFormat;
+
+fn parse_format(name: &str) -> Result<PackedFormat, MlxError> {
+    PackedFormat::parse(name)
+        .ok_or_else(|| format!("MLX DequantizePacked: unsupported format identifier {name:?}"))
 }
 
-impl PackedFormat {
-    fn parse(name: &str) -> Result<Self, MlxError> {
-        match name {
-            "gguf:q4_0" => Ok(Self::Q4_0),
-            "gguf:q4_1" => Ok(Self::Q4_1),
-            "gguf:q5_0" => Ok(Self::Q5_0),
-            "gguf:q5_1" => Ok(Self::Q5_1),
-            "gguf:q8_0" => Ok(Self::Q8_0),
-            "gguf:q8_1" => Ok(Self::Q8_1),
-            "gguf:q2_k" => Ok(Self::Q2K),
-            "gguf:q3_k" => Ok(Self::Q3K),
-            "gguf:q4_k" => Ok(Self::Q4K),
-            "gguf:q5_k" => Ok(Self::Q5K),
-            "gguf:q6_k" => Ok(Self::Q6K),
-            "gguf:q8_k" => Ok(Self::Q8K),
-            "gguf:iq2_xxs" => Ok(Self::Iq2Xxs),
-            "gguf:iq2_xs" => Ok(Self::Iq2Xs),
-            "gguf:iq3_xxs" => Ok(Self::Iq3Xxs),
-            "gguf:iq1_s" => Ok(Self::Iq1S),
-            "gguf:iq4_nl" => Ok(Self::Iq4Nl),
-            "gguf:iq3_s" => Ok(Self::Iq3S),
-            "gguf:iq2_s" => Ok(Self::Iq2S),
-            "gguf:iq4_xs" => Ok(Self::Iq4Xs),
-            "gguf:iq1_m" => Ok(Self::Iq1M),
-            "gguf:tq1_0" => Ok(Self::Tq1_0),
-            "gguf:tq2_0" => Ok(Self::Tq2_0),
-            "gguf:mxfp4" => Ok(Self::Mxfp4),
-            "gguf:nvfp4" => Ok(Self::Nvfp4),
-            "gguf:q1_0" => Ok(Self::Q1_0),
-            "gguf:q2_0" => Ok(Self::Q2_0),
-            _ => Err(format!(
-                "MLX DequantizePacked: unsupported format identifier {name:?}"
-            )),
-        }
-    }
-
-    fn geometry(self) -> (usize, usize) {
-        match self {
-            Self::Q4_0 | Self::Iq4Nl => (32, 18),
-            Self::Q4_1 => (32, 20),
-            Self::Q5_0 => (32, 22),
-            Self::Q5_1 => (32, 24),
-            Self::Q8_0 => (32, 34),
-            Self::Q8_1 => (32, 36),
-            Self::Q2K => (256, 84),
-            Self::Q3K => (256, 110),
-            Self::Q4K => (256, 144),
-            Self::Q5K => (256, 176),
-            Self::Q6K => (256, 210),
-            Self::Q8K => (256, 292),
-            Self::Iq2Xxs => (256, 66),
-            Self::Iq2Xs => (256, 74),
-            Self::Iq3Xxs => (256, 98),
-            Self::Iq1S => (256, 50),
-            Self::Iq3S => (256, 110),
-            Self::Iq2S => (256, 82),
-            Self::Iq4Xs => (256, 136),
-            Self::Iq1M => (256, 56),
-            Self::Tq1_0 => (256, 54),
-            Self::Tq2_0 => (256, 66),
-            Self::Mxfp4 => (32, 17),
-            Self::Nvfp4 => (64, 36),
-            Self::Q1_0 => (128, 18),
-            Self::Q2_0 => (64, 18),
-        }
-    }
+fn float_activation(node: &NodeDesc) -> bool {
+    node.strings
+        .get(nxrt_ir::packed_arithmetic::ATTRIBUTE)
+        .is_none_or(|mode| mode == "float32")
+        && node
+            .ints
+            .get("block_layout_version")
+            .is_none_or(|&v| v == 1)
 }
 
 fn decode_block(format: PackedFormat, block: &[u8]) -> Vec<f32> {
@@ -446,7 +364,7 @@ fn decode_packed(input: &[u8], format: PackedFormat, shape: &[i64]) -> Result<Ve
                 .into(),
         );
     }
-    let (block_elements, block_bytes) = format.geometry();
+    let (block_elements, block_bytes) = format.block();
     if shape.last().copied().unwrap() % block_elements as i64 != 0 {
         return Err(format!(
             "MLX DequantizePacked: last dimension {} is not a multiple of block size {block_elements}",
@@ -463,6 +381,13 @@ fn decode_packed(input: &[u8], format: PackedFormat, shape: &[i64]) -> Result<Ve
             "MLX DequantizePacked: input has {} bytes; format and shape require {expected}",
             input.len()
         ));
+    }
+    if format == PackedFormat::F8E4M3 {
+        return Ok(input
+            .iter()
+            .copied()
+            .map(nxrt_ep_ops::block_dequant::decode_e4m3fn)
+            .collect());
     }
     let mut output = Vec::with_capacity(count);
     for block in input.chunks_exact(block_bytes) {
@@ -823,7 +748,7 @@ fn dequantize_input(
     if ctx.dtype_of(input) != mlx::mlx_dtype__MLX_UINT8 || ctx.ndim(input) != 1 {
         return Err("MLX DequantizePacked: input must be rank-1 UINT8".into());
     }
-    let (block_elements, block_bytes) = format.geometry();
+    let (block_elements, block_bytes) = format.block();
     let count = element_count(shape, "DequantizePacked")?;
     if shape.is_empty() || shape.last().unwrap() % block_elements as i64 != 0 {
         return Err(format!(
@@ -854,7 +779,7 @@ fn dequantize_common_mlx(
     shape: &[i64],
 ) -> Result<mlx::mlx_array, MlxError> {
     let (input, output_shape, count) = dequantize_input(ctx, node, format, shape)?;
-    let (block_elements, block_bytes) = format.geometry();
+    let (block_elements, block_bytes) = format.block();
     let blocks = count / block_elements;
     let blocks = dim_i32(blocks as i64)?;
     let matrix = ctx.reshape(input, &[blocks, block_bytes as i32])?;
@@ -1005,11 +930,17 @@ fn unpack_op(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxErr
 }
 
 fn dequantize_packed_op(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<(), MlxError> {
+    if !float_activation(node) {
+        return Err(
+            "MLX DequantizePacked requires float32 activation arithmetic and block layout v1"
+                .into(),
+        );
+    }
     let format_name = node
         .strings
         .get("format")
         .ok_or("MLX DequantizePacked: required format attribute is missing")?;
-    let format = PackedFormat::parse(format_name)?;
+    let format = parse_format(format_name)?;
     let shape = node
         .int_arrays
         .get("shape")
@@ -1149,6 +1080,16 @@ fn unpack_claim(node: &NodeView) -> ClaimResult {
 }
 
 fn dequantize_packed_claim(node: &NodeView) -> ClaimResult {
+    let mode = nxrt_ir::packed_arithmetic::ATTRIBUTE;
+    require!(
+        (!node.has_attr(mode)
+            || (node.attr_type(mode) == ort::ORT_OP_ATTR_STRING
+                && node.string_attr(mode, "") == "float32"))
+            && (!node.has_attr("block_layout_version")
+                || (node.attr_type("block_layout_version") == ort::ORT_OP_ATTR_INT
+                    && node.int_attr("block_layout_version", 0) == 1)),
+        "MLX requires float32 activation arithmetic with block layout v1. Place integer activation projections on a supporting EP"
+    );
     require!(
         node.num_inputs() == 1 && node.num_outputs() == 1,
         "DequantizePacked expects one input and one output"
@@ -1171,7 +1112,7 @@ fn dequantize_packed_claim(node: &NodeView) -> ClaimResult {
     );
     let format_name = node.string_attr("format", "");
     require!(!format_name.is_empty(), "DequantizePacked requires format");
-    let format = PackedFormat::parse(&format_name)?;
+    let format = parse_format(&format_name)?;
     let (present, shape) = node.ints_attr("shape");
     require!(
         present
@@ -1197,7 +1138,7 @@ fn dequantize_packed_claim(node: &NodeView) -> ClaimResult {
             "DequantizePacked output dimension {index} is {actual}, expected {expected}"
         );
     }
-    let (block_elements, block_bytes) = format.geometry();
+    let (block_elements, block_bytes) = format.block();
     require!(
         shape.last().unwrap() % block_elements as i64 == 0,
         "DequantizePacked last dimension must be a multiple of {block_elements}"
@@ -1304,51 +1245,7 @@ mod tests {
         eval(&arrays).unwrap();
     }
 
-    fn write_reference_half(bytes: &mut [u8], offset: usize, value: f32) {
-        bytes[offset..offset + 2].copy_from_slice(&f16::from_f32(value).to_bits().to_le_bytes());
-    }
-
-    fn reference_payload(name: &str, size: usize) -> Vec<u8> {
-        let mut bytes: Vec<_> = (0..size)
-            .map(|index| (index as u8).wrapping_mul(37).wrapping_add(11))
-            .collect();
-        match name {
-            "gguf:q4_0" | "gguf:q5_0" | "gguf:q8_0" | "gguf:iq2_xxs" | "gguf:iq2_xs"
-            | "gguf:iq3_xxs" | "gguf:iq1_s" | "gguf:iq4_nl" | "gguf:iq3_s" | "gguf:iq2_s"
-            | "gguf:q1_0" | "gguf:q2_0" => write_reference_half(&mut bytes, 0, 0.75),
-            "gguf:q4_1" | "gguf:q5_1" | "gguf:q8_1" => {
-                write_reference_half(&mut bytes, 0, 0.75);
-                write_reference_half(&mut bytes, 2, -0.5);
-            }
-            "gguf:q2_k" => {
-                write_reference_half(&mut bytes, 80, 0.75);
-                write_reference_half(&mut bytes, 82, 0.25);
-            }
-            "gguf:q3_k" => write_reference_half(&mut bytes, 108, 0.75),
-            "gguf:q4_k" | "gguf:q5_k" => {
-                write_reference_half(&mut bytes, 0, 0.75);
-                write_reference_half(&mut bytes, 2, 0.25);
-            }
-            "gguf:q6_k" => write_reference_half(&mut bytes, 208, 0.75),
-            "gguf:q8_k" => bytes[..4].copy_from_slice(&0.75f32.to_le_bytes()),
-            "gguf:iq4_xs" => write_reference_half(&mut bytes, 0, 0.75),
-            "gguf:iq1_m" => {
-                let bits = f16::from_f32(0.75).to_bits();
-                for index in 0..4 {
-                    let offset = 48 + 2 * index;
-                    let low = u16::from_le_bytes([bytes[offset], bytes[offset + 1]]) & 0x0fff;
-                    let word = low | (((bits >> (4 * index)) & 15) << 12);
-                    bytes[offset..offset + 2].copy_from_slice(&word.to_le_bytes());
-                }
-            }
-            "gguf:tq1_0" => write_reference_half(&mut bytes, 52, 0.75),
-            "gguf:tq2_0" => write_reference_half(&mut bytes, 64, 0.75),
-            "gguf:mxfp4" => bytes[0] = 126,
-            "gguf:nvfp4" => bytes[..4].copy_from_slice(&[0x38, 0x21, 0x01, 0x7f]),
-            _ => panic!("missing reference payload for {name}"),
-        }
-        bytes
-    }
+    use crate::blocks::{reference_payload, write_reference_half};
 
     fn iq_edge_payload(name: &str, block_size: usize) -> Vec<u8> {
         let mut state = 0x6d2b_79f5u32;
@@ -1546,39 +1443,9 @@ mod tests {
 
     #[test]
     fn every_format_decodes_zero_block() {
-        let formats = [
-            "gguf:q4_0",
-            "gguf:q4_1",
-            "gguf:q5_0",
-            "gguf:q5_1",
-            "gguf:q8_0",
-            "gguf:q8_1",
-            "gguf:q2_k",
-            "gguf:q3_k",
-            "gguf:q4_k",
-            "gguf:q5_k",
-            "gguf:q6_k",
-            "gguf:q8_k",
-            "gguf:iq2_xxs",
-            "gguf:iq2_xs",
-            "gguf:iq3_xxs",
-            "gguf:iq1_s",
-            "gguf:iq4_nl",
-            "gguf:iq3_s",
-            "gguf:iq2_s",
-            "gguf:iq4_xs",
-            "gguf:iq1_m",
-            "gguf:tq1_0",
-            "gguf:tq2_0",
-            "gguf:mxfp4",
-            "gguf:nvfp4",
-            "gguf:q1_0",
-            "gguf:q2_0",
-        ];
-        assert_eq!(formats.len(), 27);
-        for name in formats {
-            let format = PackedFormat::parse(name).unwrap();
-            let (elements, bytes) = format.geometry();
+        for &format in PackedFormat::ALL {
+            let name = format.name();
+            let (elements, bytes) = format.block();
             let output = decode_packed(&vec![0; bytes], format, &[elements as i64]).unwrap();
             assert_eq!(output.len(), elements, "{name}");
             assert!(output.iter().all(|value| value.is_finite()), "{name}");
@@ -1699,7 +1566,7 @@ mod tests {
         ];
         for (name, expected_hash) in expected {
             let format = PackedFormat::parse(name).unwrap();
-            let (elements, bytes) = format.geometry();
+            let (elements, bytes) = format.block();
             let output =
                 decode_packed(&reference_payload(name, bytes), format, &[elements as i64]).unwrap();
             let encoded: Vec<_> = output
@@ -1748,7 +1615,7 @@ mod tests {
         ];
         for (name, expected_hash) in expected {
             let format = PackedFormat::parse(name).unwrap();
-            let (elements, bytes) = format.geometry();
+            let (elements, bytes) = format.block();
             let output = decode_packed(
                 &iq_edge_payload(name, bytes),
                 format,
@@ -2031,57 +1898,74 @@ mod tests {
 
     #[test]
     fn metal_dequantize_matches_onnx_reference_vectors() {
-        for (name, format) in [
-            ("gguf:q4_0", PackedFormat::Q4_0),
-            ("gguf:q4_1", PackedFormat::Q4_1),
-            ("gguf:q5_0", PackedFormat::Q5_0),
-            ("gguf:q5_1", PackedFormat::Q5_1),
-            ("gguf:q8_0", PackedFormat::Q8_0),
-            ("gguf:q8_1", PackedFormat::Q8_1),
-            ("gguf:q2_k", PackedFormat::Q2K),
-            ("gguf:q3_k", PackedFormat::Q3K),
-            ("gguf:q4_k", PackedFormat::Q4K),
-            ("gguf:q5_k", PackedFormat::Q5K),
-            ("gguf:q6_k", PackedFormat::Q6K),
-        ] {
-            let (elements, bytes) = format.geometry();
-            let block = reference_payload(name, bytes);
-            let payload: Vec<_> = block.iter().copied().chain(block.iter().copied()).collect();
-            let expected = decode_packed(&payload, format, &[2, elements as i64]).unwrap();
-            let stream = Stream::new_default_gpu();
-            let mut plan = Plan::new(vec![]);
-            let mut ctx = TranslationContext::new(
-                &mut plan,
-                std::ptr::null(),
-                std::ptr::null_mut(),
-                stream.as_raw(),
-                &crate::resources::OperationResources::UNMANAGED,
+        for &format in PackedFormat::ALL {
+            let name = format.name();
+            let (_, bytes) = format.block();
+            let mut payload = reference_payload(name, bytes).repeat(2);
+            use PackedFormat::*;
+            match format {
+                Iq2Xxs | Iq2Xs | Iq2S | Iq3Xxs | Iq3S | Iq1S | Iq1M => {
+                    payload.extend(iq_edge_payload(name, bytes))
+                }
+                F8E4M3 => {
+                    // Retain a two-byte constant-address-space case as well.
+                    check_metal_decode(format, &payload);
+                    payload = (0..=255).collect();
+                }
+                Mxfp4 => {
+                    for e in [0, 1, 2, 127, 254, 255] {
+                        payload.push(e);
+                        payload.extend((0u8..16).map(|q| q | (q << 4)));
+                    }
+                }
+                _ => {}
+            }
+            check_metal_decode(format, &payload);
+        }
+    }
+    fn check_metal_decode(format: PackedFormat, payload: &[u8]) {
+        let name = format.name();
+        let (elements, bytes) = format.block();
+        let shape = [(payload.len() / bytes) as i64, elements as i64];
+        let expected = decode_packed(payload, format, &shape).unwrap();
+        let stream = Stream::new_default_gpu();
+        let mut plan = Plan::new(vec![]);
+        let mut ctx = TranslationContext::new(
+            &mut plan,
+            std::ptr::null(),
+            std::ptr::null_mut(),
+            stream.as_raw(),
+            &crate::resources::OperationResources::UNMANAGED,
+        );
+        let x = ctx.keep(Array::from_data(
+            payload.as_ptr().cast(),
+            &[payload.len() as i32],
+            mlx::mlx_dtype__MLX_UINT8,
+        ));
+        ctx.bind(&output("x", UINT8), x);
+        let mut node = NodeDesc::new(
+            "DequantizePacked".into(),
+            "".into(),
+            29,
+            CompileShapeSafety::ShapeKeyedOnly {
+                reason: "packed dequantize test",
+            },
+        );
+        node.inputs = vec![reference("x")];
+        node.outputs = vec![output("y", FLOAT)];
+        let actual = gpu::dequantize(&mut ctx, &node, format, &shape)
+            .unwrap()
+            .unwrap();
+        let actual = ctx.contiguous(actual).unwrap();
+        evaluate(actual);
+        let actual = unsafe {
+            std::slice::from_raw_parts(mlx::mlx_array_data_float32(actual), expected.len())
+        };
+        for (i, (&got, want)) in actual.iter().zip(expected).enumerate() {
+            assert!(
+                (got.is_nan() && want.is_nan()) || got.to_bits() == want.to_bits(),
+                "{name} element {i}: {got:?} vs {want:?}"
             );
-            let x = ctx.keep(Array::from_data(
-                payload.as_ptr().cast(),
-                &[payload.len() as i32],
-                mlx::mlx_dtype__MLX_UINT8,
-            ));
-            ctx.bind(&output("x", UINT8), x);
-            let mut node = NodeDesc::new(
-                "DequantizePacked".into(),
-                "".into(),
-                29,
-                CompileShapeSafety::ShapeKeyedOnly {
-                    reason: "packed dequantize test",
-                },
-            );
-            node.inputs = vec![reference("x")];
-            node.outputs = vec![output("y", FLOAT)];
-            let actual = gpu::dequantize(&mut ctx, &node, format, &[2, elements as i64])
-                .unwrap()
-                .unwrap();
-            let actual = ctx.contiguous(actual).unwrap();
-            evaluate(actual);
-            let actual = unsafe {
-                std::slice::from_raw_parts(mlx::mlx_array_data_float32(actual), expected.len())
-            };
-            assert_eq!(actual, expected, "{name}");
         }
     }
 }

@@ -2,7 +2,7 @@ use super::*;
 use crate::native_decode::{NativeDecodeDevice, NativeDecodeLoadOptions};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_metadata::{DecoderAbi, KvOwnership, SequenceInputKind};
 use sha2::{Digest, Sha256};
 use std::path::{Path, PathBuf};
@@ -10,8 +10,8 @@ use std::sync::Mutex;
 const LIMIT: u64 = 8 * 1024 * 1024;
 struct Fixture {
     root: tempfile::TempDir,
-    books: Arc<LedgerGovernor>,
-    manager: ProcessMemoryManager,
+    books: Arc<MemoryLedger>,
+    manager: AllocationRegistry,
     resources: CpuMemoryResources,
     memory: CpuBufferMemory,
     scope: ProcessorAllocationScope,
@@ -36,13 +36,13 @@ fn io() -> DecoderAbi {
 impl Fixture {
     fn new() -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             LIMIT,
             0,
         )));
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let memory = CpuBufferMemory::governed(&manager, books.clone())?;
         let resources = CpuMemoryResources::default().with_buffer_memory(memory.clone())?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
@@ -1312,7 +1312,7 @@ fn eagle_complete_file_preflight_truncation_pressure_and_last_alias_preserve_act
         registry.reclaim(u64::MAX)?;
     }
     let used = memory.used(Tier::Host);
-    let process = destination.governor.process_memory_manager();
+    let process = destination.governor.allocation_registry();
     let process_used = process.process_used(Tier::Host);
     for case in 0..3 {
         let (bad, end) = rewritten_eagle_manifest(&bytes, |state| match case {
@@ -1446,7 +1446,7 @@ fn eagle_complete_file_late_target_install_failure_retires_import_and_history_be
     destination.restore_native_session_state(did, &mut bytes.as_slice(), limits)?;
     let saved = model(&destination)?.capture_state()?;
     let memory = destination.governor.memory().clone();
-    let manager = destination.governor.process_memory_manager();
+    let manager = destination.governor.allocation_registry();
     if let Some(registry) = memory.pressure_registry(Tier::Host) {
         registry.reclaim(u64::MAX)?;
     }

@@ -20,8 +20,15 @@ impl Emitter<'_, '_> {
                 [id, view]
             )
         {
-            self.scratch.conv_prefixes.insert(conv, backing);
-
+            let node = graph.node(conv);
+            self.scratch
+                .conv_prefixes
+                .insert(node.inputs()[0].unwrap(), (source, backing));
+            self.revision.upgrade(
+                &self.plan.selection,
+                conv,
+                fixed::sequence::Conv::packed(graph, node, Some(source), None),
+            )?;
             return Ok(());
         }
         self.operator(id)

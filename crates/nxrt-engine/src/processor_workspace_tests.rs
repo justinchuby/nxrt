@@ -1,7 +1,7 @@
 //! Tests of the actual algorithms and quota ordering, not an inference mock.
 use super::*;
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::sync::Arc;
 
 #[test]
@@ -70,13 +70,13 @@ fn failed_late_preflight_preserves_mirostat_probability_owner_and_xtc_rng_then_r
         + (16 + 4 * std::mem::size_of::<bool>())
         + 4 * std::mem::size_of::<usize>()
         - 4;
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         limit as u64,
         0,
     )));
-    let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
+    let manager = nxrt_memory_governor::AllocationRegistry::new().unwrap();
     let scope = ProcessorAllocationScope::external_host(books.clone(), &manager).unwrap();
     let mirostat = Arc::new(MirostatProcessor::new(2., 0.1, MirostatVersion::V2));
     let xtc = Arc::new(XtcProcessor::new(1., 0.1, Some(7)));

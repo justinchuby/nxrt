@@ -678,13 +678,13 @@ mod tests {
     #[test]
     fn configured_governed_symbolic_spec_requires_configured_factory() {
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+        use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
         use std::sync::Arc;
 
         let path = std::env::current_exe().unwrap();
         let key = "nxrt.pre_factory.cuda.fixed_pair_replay";
         let options = PluginSessionOptions::new([(key.into(), "1".into())]).unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::device(0),
             64 << 20,
             0,

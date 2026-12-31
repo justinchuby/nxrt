@@ -147,7 +147,7 @@ ports from the value the pass started with — for a pass over a fresh context, 
 empty cache — so the drafter conditioned on nothing. The fixture's target writes
 zeros into its cache, so the fixture cannot tell the difference. The chain now
 binds a read-only alias from the cell's final writer in the
-[retained verification pass](../STATEFUL_INFERENCE.md#use-one-retained-pass-for-drafting-and-recovery).
+[retained verification pass](../state/STATEFUL_INFERENCE.md#use-one-retained-pass-for-drafting-and-recovery).
 The same rule selects recurrent seeds and rollback values even when a
 different session has run in between.
 

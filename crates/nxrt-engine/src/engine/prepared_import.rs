@@ -141,7 +141,7 @@ pub struct PreparedModel {
     directory: ModelDirectory,
     original_source: std::path::PathBuf,
     control: ModelLoadControl,
-    provider: Option<crate::memory_authority::SharedMemoryAuthorityProvider>,
+    provider: Option<crate::memory_authority::SharedDomains>,
     imported: Option<Arc<PreparedImport>>,
     file_workflow: Option<Arc<crate::pipeline::PreparedFileWorkflow>>,
     gguf_metadata_cache: std::sync::OnceLock<std::collections::BTreeMap<String, String>>,
@@ -344,7 +344,7 @@ impl PreparedModel {
     pub(super) fn from_file_workflow(
         original_source: &Path,
         product: crate::pipeline::PreparedFileWorkflow,
-        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        provider: Option<&crate::memory_authority::SharedDomains>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
         let source = crate::pipeline::HostedWorkflowSource::Files(&product);
@@ -620,7 +620,7 @@ impl PreparedModel {
     pub(super) fn validate_authority(
         &self,
         config: &EngineConfig,
-        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        provider: Option<&crate::memory_authority::SharedDomains>,
     ) -> anyhow::Result<()> {
         let audio_limit = validate_single_window_audio_policy(config)?;
         ensure!(
@@ -824,7 +824,7 @@ impl PreparedModel {
         config: &EngineConfig,
         session_options: &LoadOptions,
         selection: &onnx_model_package::SelectionRequest,
-        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        provider: Option<&crate::memory_authority::SharedDomains>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
         control.check(ModelLoadPhase::OpenSource)?;
@@ -874,7 +874,7 @@ impl PreparedModel {
         selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &LoadOptions,
-        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        provider: Option<&crate::memory_authority::SharedDomains>,
         control: ModelLoadControl,
     ) -> anyhow::Result<Arc<Self>> {
         control.check(ModelLoadPhase::OpenSource)?;
@@ -1253,7 +1253,7 @@ impl PreparedImport {
         selection: &GgufSourceSelection,
         config: &EngineConfig,
         session_options: &LoadOptions,
-        provider: Option<&crate::memory_authority::SharedMemoryAuthorityProvider>,
+        provider: Option<&crate::memory_authority::SharedDomains>,
         control: &ModelLoadControl,
     ) -> anyhow::Result<Self> {
         let path = selection.anchor();

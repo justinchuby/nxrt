@@ -35,6 +35,7 @@ bindgen = "0.73"
 hex.workspace = true
 nxrt-ep-cpu.workspace = true
 nxrt-session.workspace = true
+nxrt-loader.workspace = true
 anyhow.workspace = true
 
 [lints]

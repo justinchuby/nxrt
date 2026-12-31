@@ -1,0 +1,31 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 720 420" width="720" height="420" role="img" aria-labelledby="title desc">
+  <title id="title">Software overfitting during repeated optimization</title>
+  <desc id="desc">A schematic example. Both costs fall through candidate four. The development cost keeps falling while cost on independent workloads rises. The dotted line marks the lowest independent cost in hindsight.</desc>
+  <rect width="720" height="420" rx="14" fill="#f6f8fb"/>
+  <g font-family="system-ui, sans-serif" fill="#192d45">
+    <text x="28" y="39" font-size="22" font-weight="700">When the next benchmark win stops helping</text>
+    <text x="28" y="68" font-size="17">Cost per task · lower is better · illustrative curves</text>
+    <rect x="298" y="99" width="390" height="245" fill="#f9ebe4"/>
+    <path d="M46 99V344H688" stroke="#91a2b6" stroke-width="1.5" fill="none"/>
+    <path d="M298 99V344" stroke="#69788c" stroke-dasharray="5 5"/>
+    <g font-size="17" font-weight="600">
+      <text x="69" y="120">Both improve</text>
+      <text x="321" y="120">The results diverge</text>
+      <text x="464" y="157" fill="#9e3514">Held-out workloads</text>
+      <text x="454" y="327" fill="#08665f">Development suite</text>
+    </g>
+    <g stroke-width="4" fill="none" stroke-linejoin="round">
+      <path d="M64 143L142 197L220 233L298 249L376 239L454 224L532 201L610 180L688 168" stroke="#b9471e" stroke-dasharray="10 5"/>
+      <path d="M64 148L142 204L220 242L298 264L376 278L454 286L532 295L610 301L688 305" stroke="#08756d"/>
+    </g>
+    <circle cx="298" cy="249" r="7" fill="#b9471e" stroke="white" stroke-width="2"/>
+    <path d="M298 239V187H329" fill="none" stroke="#9e3514" stroke-width="1.5"/>
+    <text x="339" y="193" font-size="16" fill="#9e3514">Best in hindsight</text>
+    <g font-size="16" text-anchor="middle" fill="#425670">
+      <text x="64" y="369">1</text><text x="142" y="369">2</text><text x="220" y="369">3</text>
+      <text x="298" y="369">4</text><text x="376" y="369">5</text><text x="454" y="369">6</text>
+      <text x="532" y="369">7</text><text x="610" y="369">8</text><text x="688" y="369">9</text>
+      <text x="376" y="399" font-size="17">Successive candidate programs</text>
+    </g>
+  </g>
+</svg>

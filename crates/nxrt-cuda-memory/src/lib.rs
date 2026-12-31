@@ -17,11 +17,11 @@
 //! So the split is by concern rather than by convenience:
 //!
 //! * this crate — device memory: reserving it, committing it, handing it out,
-//!   and reporting it to a [`MemoryGovernor`];
+//!   and reporting it to a [`MemoryAuthority`];
 //! * `nxrt-ep-cuda` — operators, which *depend on* this crate the way
 //!   any consumer of device memory does.
 //!
-//! [`MemoryGovernor`]: nxrt_memory_governor::MemoryGovernor
+//! [`MemoryAuthority`]: nxrt_memory_governor::MemoryAuthority
 //!
 //! # What is here
 //!

@@ -139,26 +139,46 @@ fn tile_threads(width: i32, cooperative: bool) -> Option<u32> {
 
 const LONG_TILE_BYTES: u32 = 32 * (128 + 1) * 4;
 
-// The direct FP32 store writes a full 32-row tile. Unlike the narrowing
-// path it cannot slide the last group back over previously written rows.
-pub(crate) fn dense_float_source(
+// A split accumulator stores full tiles directly. Compact heads can
+// reuse the score slab to write only the valid part of a final tile.
+pub(crate) fn dense_float_tiles(
     [heads, kv_heads, queries, keys, width]: [i32; 5],
     bytes: u32,
-) -> Option<(String, u32)> {
-    if queries % 32 != 0
-        || queries < 1024
-        || keys < 1024
-        || width != 512
+) -> bool {
+    // Medium rows fit in the existing 32x128 score slab after the PV
+    // barrier. Each lane stores pairs from one quarter of a row.
+    // One full key tile amortizes packing for long 64-wide queries.
+    // Shorter queries and wider heads still require two key tiles.
+    let shared = (64..=128).contains(&width)
+        && width % 8 == 0
+        && queries >= 256
+        && (keys >= 256 || (width == 64 && queries >= 1024 && keys >= 128));
+    let direct = width == 512 && queries % 32 == 0 && queries >= 1024 && keys >= 1024;
+    if !(direct || shared)
         || bytes < LONG_TILE_BYTES
         || heads <= 0
         || kv_heads <= 0
         || heads % kv_heads != 0
     {
-        return None;
+        return false;
     }
     for (count, len) in [(heads, queries), (kv_heads, keys)] {
-        count.checked_mul(len)?.checked_mul(width)?;
+        if count
+            .checked_mul(len)
+            .and_then(|rows| rows.checked_mul(width))
+            .is_none()
+        {
+            return false;
+        }
     }
+    true
+}
+
+pub(crate) fn dense_float_source(shape: [i32; 5], bytes: u32) -> Option<(String, u32)> {
+    if !dense_float_tiles(shape, bytes) {
+        return None;
+    }
+    let [heads, kv_heads, queries, keys, width] = shape;
     let geometry = [
         1, heads, kv_heads, queries, keys, 0, width, width, 0, 0, 0, 0, 0, 0, 0, 0,
     ];
@@ -185,7 +205,9 @@ fn tiled_source(
     // after the final PV barrier. Short banks keep the smaller kernel.
     // The independent kernel must reduce the same key windows so
     // changing the query batch cannot change half rounding.
-    let long = width >= 40 && keys >= 512 && bytes >= LONG_TILE_BYTES;
+    // Dense FP32 always uses the cooperative 128-key product. Keep
+    // the half-precision window independent of the FP32 tuning threshold.
+    let long = elem == "float" || (width >= 40 && keys >= 512 && bytes >= LONG_TILE_BYTES);
     let groups = if cooperative { 4 } else { 1 };
     let stride = if long { 128 } else { 32 };
     let lane_keys = stride / 4;
@@ -215,7 +237,7 @@ fn tiled_source(
         score
     };
     let tile = groups * 8;
-    let direct = elem == "float";
+    let direct = elem == "float" && width == 512;
     let reuse = !direct && cooperative && (reuse_scores(width) || long);
     let columns = if reuse { width.max(stride) } else { stride };
     let tiles = 1 + (queries - 1) / tile;
@@ -313,7 +335,7 @@ fn tiled_source(
             } else {
                 format!(
                     r#"
-  // Normalize the FP32 output rows before narrowing.
+  // Normalize the FP32 output rows before storing.
   {rows}
   auto result = tensor<threadgroup float, dextents<int32_t,2>, tensor_inline>(rows, dextents<int32_t,2>({width},32));
   acc.store(result);
@@ -996,8 +1018,71 @@ mod tests {
     }
 
     #[test]
+    fn compact_float_tiles_allow_partial_queries_but_require_the_shared_slab() {
+        let width = 128;
+        let shape = [4, 2, 1025, 1027, width];
+        let (_, tiles) = dense_float_source(shape, LONG_TILE_BYTES).unwrap();
+        assert_eq!(tiles, 33);
+        assert!(dense_float_source(shape, LONG_TILE_BYTES - 1).is_none());
+        assert!(dense_float_source([4, 2, 751, 255, width], LONG_TILE_BYTES).is_none());
+        assert!(dense_float_source([4, 2, 255, 751, width], LONG_TILE_BYTES).is_none());
+    }
+
+    #[test]
+    fn shared_float_tiles_cover_partial_groups_and_keep_direct_stores_aligned() {
+        for tail in 0..32 {
+            assert!(dense_float_tiles(
+                [4, 2, 256 + tail, 257, 64],
+                LONG_TILE_BYTES
+            ));
+            assert_eq!(
+                dense_float_tiles([4, 2, 1024 + tail, 1024, 512], LONG_TILE_BYTES),
+                tail == 0
+            );
+        }
+        for (q, k) in [(255, 1024), (1024, 255)] {
+            assert!(!dense_float_tiles([4, 2, q, k, 128], LONG_TILE_BYTES));
+        }
+        assert!(!dense_float_tiles(
+            [4, 2, 257, 257, 64],
+            LONG_TILE_BYTES - 1
+        ));
+    }
+
+    #[test]
+    fn short_key_tiles_require_long_queries_and_a_complete_key_window() {
+        for keys in [128, 130, 255] {
+            assert!(dense_float_tiles([48, 24, 1024, keys, 64], LONG_TILE_BYTES));
+            assert!(!dense_float_tiles(
+                [48, 24, 1023, keys, 64],
+                LONG_TILE_BYTES
+            ));
+            assert!(!dense_float_tiles(
+                [48, 24, 1025, keys, 72],
+                LONG_TILE_BYTES
+            ));
+        }
+        for shape in [[48, 24, 1025, 127, 64], [48, 25, 1025, 130, 64]] {
+            assert!(!dense_float_tiles(shape, LONG_TILE_BYTES));
+        }
+        assert!(!dense_float_tiles(
+            [48, 24, 1025, 130, 64],
+            LONG_TILE_BYTES - 1
+        ));
+    }
+
+    #[test]
     fn float_tiles_require_complete_rows_and_bounded_offsets() {
         let shape = [4, 2, 1024, 1025, 512];
+        for width in 56..=136 {
+            let mut candidate = shape;
+            candidate[4] = width;
+            assert_eq!(
+                dense_float_source(candidate, LONG_TILE_BYTES).is_some(),
+                (64..=128).contains(&width) && width % 8 == 0,
+                "width={width}"
+            );
+        }
         assert!(dense_float_source(shape, LONG_TILE_BYTES).is_some());
         assert!(dense_float_source(shape, LONG_TILE_BYTES - 1).is_none());
         for (axis, value) in [

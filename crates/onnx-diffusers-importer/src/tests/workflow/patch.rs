@@ -4,6 +4,9 @@ pub(super) fn snapshot(kind: PatchImageModel) -> TempDir {
     snapshot_width(kind, 12)
 }
 pub(super) fn snapshot_width(kind: PatchImageModel, width: usize) -> TempDir {
+    patch_weights(kind, width, None)
+}
+fn patch_weights(kind: PatchImageModel, width: usize, dropout_width: Option<usize>) -> TempDir {
     let caption = !matches!(kind, PatchImageModel::DiT);
     let video = matches!(kind, PatchImageModel::Latte { .. });
     let volume = matches!(kind, PatchImageModel::Allegro { .. });
@@ -66,6 +69,9 @@ pub(super) fn snapshot_width(kind: PatchImageModel, width: usize) -> TempDir {
             values
         },
         |tensor| {
+            if let Some(w) = dropout_width {
+                tensor("caption_projection.y_embedding", &[120, w]);
+            }
             let mut pair = |name: &str, dims: &[usize]| {
                 tensor(&format!("{name}.weight"), dims);
                 tensor(&format!("{name}.bias"), &dims[..1]);
@@ -127,6 +133,57 @@ pub(super) fn snapshot_width(kind: PatchImageModel, width: usize) -> TempDir {
         },
     );
     root
+}
+
+pub(super) fn original_pixart(root: &Path) -> Result<Value> {
+    let mut cfg: Value = read_json(&root.join("transformer/config.json"), Limits::default())?;
+    cfg["_class_name"] = json!("Transformer2DModel");
+    cfg["num_vector_embeds"] = Value::Null;
+    for name in [
+        "double_self_attention",
+        "only_cross_attention",
+        "use_linear_projection",
+    ] {
+        cfg[name] = json!(false);
+    }
+    write(root, "transformer/config.json", cfg.clone());
+    Ok(cfg)
+}
+
+#[test]
+fn original_pixart_rejects_other_transformer_layouts() -> Result<()> {
+    let kind = PatchImageModel::PixArt { text_tokens: 3 };
+    let root = patch_weights(kind, 12, Some(12));
+    let bad = patch_weights(kind, 12, Some(8));
+    original_pixart(bad.path())?;
+    let dir = root.path().join("transformer");
+    let cfg = original_pixart(root.path())?;
+    let build = |dir: &Path, kind: PatchImageModel| {
+        kind.import(
+            dir,
+            1,
+            Limits::default(),
+            WeightLimits::default(),
+            dance::limits(),
+            Arc::new(Admission),
+        )
+    };
+    assert!(build(&bad.path().join("transformer"), kind).is_err());
+    crate::tests::quality::assert_clean(&build(&dir, kind)?.graph);
+    assert!(build(&dir, PatchImageModel::DiT).is_err());
+    for (name, value) in [
+        ("num_vector_embeds", json!(16)),
+        ("double_self_attention", json!(true)),
+        ("only_cross_attention", json!(true)),
+        ("use_linear_projection", json!(true)),
+        ("norm_type", json!("layer_norm")),
+    ] {
+        let mut changed = cfg.clone();
+        changed[name] = value;
+        write(&dir, "config.json", changed);
+        assert!(build(&dir, kind).is_err(), "{name}");
+    }
+    Ok(())
 }
 
 // Diffusers 0fe91f0, two blocks, 2x2 patches. Fill each parameter and each

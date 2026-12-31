@@ -1,11 +1,16 @@
 //! Provider-selected lowering of immutable standard affine RHS operands.
 
+mod block_projection;
+mod region;
+mod selected_experts;
+pub use block_projection::BlockProjectionFusion;
 use nxrt_ir::packed_arithmetic::ActivationArithmetic;
 use nxrt_ir::packed_matmul::PackedMatMul;
 use nxrt_ir::quantized_matmul::{AffineMatMul, Codes};
 use nxrt_ir::{
     Attribute, DataType, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape,
 };
+pub use selected_experts::SelectedExpertsFusion;
 
 use crate::{OptimizationPass, PassContext, Result};
 
@@ -13,6 +18,8 @@ pub const ROUND_AFFINE_WEIGHTS: &str = "_nxrt_round_affine_weights";
 pub const STREAM_DECODED_ROWS: &str = "_nxrt_stream_decoded_rows";
 
 pub struct AffineMatMulFusion {
+    /// Destination chosen by the provider that owns the packed kernel.
+    pub packed_domain: &'static str,
     /// CUDA only uses the packed GEMV when the graph proves one row.
     pub single_row_only: bool,
     pub max_columns: usize,
@@ -194,6 +201,12 @@ impl OptimizationPass for AffineMatMulFusion {
             {
                 continue;
             }
+            if graph
+                .opset_import(self.packed_domain)
+                .is_some_and(|v| v != 1)
+            {
+                continue;
+            }
             let Ok(repacked) = Repacked::new(graph, ctx, &pattern) else {
                 continue;
             };
@@ -204,7 +217,7 @@ impl OptimizationPass for AffineMatMulFusion {
                 vec![Some(pattern.activation), b, s, z],
                 vec![pattern.output],
             );
-            fused.set_domain("com.microsoft");
+            fused.set_domain(self.packed_domain);
             for (name, value) in [
                 ("K", pattern.k as i64),
                 ("N", pattern.n as i64),
@@ -577,6 +590,7 @@ mod ownership_tests {
             declare(graph, &policy.arithmetics);
         }
         AffineMatMulFusion {
+            packed_domain: nxrt_ir::RUNTIME_DOMAIN,
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: |name| {
@@ -593,6 +607,7 @@ mod ownership_tests {
         let implements: ArithmeticImplements =
             |arithmetic, format| arithmetic == ActivationArithmetic::Q8_0 && format == "gguf:q8_0";
         let fusion = AffineMatMulFusion {
+            packed_domain: nxrt_ir::RUNTIME_DOMAIN,
             single_row_only: false,
             max_columns: usize::MAX,
             gguf_layout: |name| {

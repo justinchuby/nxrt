@@ -11,7 +11,7 @@ sessions are owned and executed concurrently, and what may never be shared.
 
 This document records design history and implementation status. The current
 serving policy and its explicit limits are described in
-[`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md). The server admits independent
+[`../PARALLEL_SERVING.md`](../server/PARALLEL_SERVING.md). The server admits independent
 Native CPU decoder owners and the contracted ORT reference path. Native owners
 construct, execute and destroy independent engines on their own threads. A
 profile without a proven multi-owner factory remains serial under Auto and
@@ -34,10 +34,9 @@ expansion. Independent Native CPU owner factories now provide the narrower
 serving contract described above.
 
 Related: [`DESIGN.md`](DESIGN.md) for the execution architecture,
-[`../genai/SCHEDULING.md`](../genai/SCHEDULING.md) for inter-session scheduling
+[host scheduling](decisions/host.md) for inter-session scheduling
 policy, [`../genai/PIPELINE.md`](../genai/PIPELINE.md) for the workflow
-interpreter, [`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md)
-§12.5a for the normative session-lease contract, and
+interpreter, the [inference metadata specification](../../specs/INFERENCE_METADATA.md#125-sessions) for the normative session-lease contract, and
 [`ERROR_AND_LOGGING_CONVENTIONS.md`](ERROR_AND_LOGGING_CONVENTIONS.md) for how
 the refusals below must be typed.
 
@@ -46,6 +45,25 @@ the refusals below must be typed.
 ## 1. What is true today
 
 ### 1.1 The engine is structurally `!Send` and server-owned by one of N threads
+
+**One worker lifetime.** Repeat this sequence for each owner. Only the construction plan and messages cross the thread boundary.
+
+```mermaid
+sequenceDiagram
+  participant P as Worker pool
+  participant W as Owner thread
+  P->>W: Send construction plan
+  W->>W: Construct engine locally
+  W-->>P: Report readiness
+  loop While accepting work
+    P->>W: Submit command
+    W->>W: Drive engine
+    W-->>P: Report result
+  end
+  P->>W: Close queue
+  W->>W: Drop engine before exit
+  W-->>P: Join completes
+```
 
 `Engine` no longer has a hand-written `unsafe impl Send`. `EngineDriver`
 transfers only a `Send` construction plan into each OS thread.
@@ -108,15 +126,11 @@ pool. This is a serving guarantee, not a claim that the low-level
 > kept, unpromoted, and still narrow — read it that way rather than as a
 > statement about the runtime today.
 
-The metadata contract already declares this. A session-scoped state cell carries
-a `SessionLeaseContract` whose `policy` defaults to `exclusive`
-(`schema/inference_metadata.schema.json:3215-3254`), and the normative
-specification states the consequence:
-
-> A lease declared `policy: exclusive` is single-flight: a second turn that
-> starts while one is in flight is refused by name rather than allowed to read a
-> conversation the first is about to replace.
-> — [`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md):1103-1105
+The [session contract](../../specs/INFERENCE_METADATA.md#125-sessions)
+separates concurrency from transaction commit. A session-scoped cell's
+[`SessionLeaseContract`](../../crates/nxrt-metadata/src/schema/ir.rs) defaults
+to `exclusive`. Under that policy a second overlapping turn on the same
+session must be refused before it can read state being replaced.
 
 The runtime implements that refusal. `SessionLeaseGuard::acquire` inserts into
 the lease set or returns
@@ -398,7 +412,7 @@ reason.
   engine uses `native_max_sessions` for local LRU eviction. Serving workers
   require explicit close so only the registry, which sees leases and
   placement, can choose an eviction victim. See
-  [worker capacity](../NATIVE_SESSION_STATE.md#serving-worker-capacity).
+  [worker capacity](../state/NATIVE_SESSION_STATE.md#serving-worker-capacity).
 - **`SessionId` is not its own type.** `pub type SessionId = SequenceId`
   (`crates/nxrt-engine/src/config.rs:389`) and
   `pub type SequenceId = u64` (`crates/nxrt-kv/src/lib.rs:61`). On the ORT
@@ -421,11 +435,11 @@ reason.
   `ByteBudget` is already `Arc<Mutex<BudgetState>>` and documents itself as *"A
   shared, dynamic, cross-session KV byte budget"* whose clones "account against a
   single running total"
-  (`crates/nxrt-scheduler/src/byte_budget.rs:122-133`), `HostGovernor`
+  (`crates/nxrt-scheduler/src/byte_budget.rs:122-133`), `HostLedger`
   keeps its ledger behind `Mutex<Ledger>`
-  (`crates/nxrt-scheduler/src/pressure.rs:416-431`), and
-  `HostGovernorAccounting` bridges to it through `Mutex<Outstanding>`
-  (`crates/nxrt-scheduler/src/host_lease.rs:50-60`).
+  (`crates/nxrt-memory-governor/src/pressure.rs:416-431`), and
+  `HostLedgerAccounting` bridges to it through `Mutex<Outstanding>`
+  (`crates/nxrt-memory-governor/src/pressure/account.rs:50-60`).
 - **KV is one table per worker.** `PagedKvCache` owns a `PageTable` whose
   sequence ids are unique within that instance
   (`crates/nxrt-kv/src/paged_cache.rs:57-62`). `SessionPlacement` supplies
@@ -449,7 +463,7 @@ reason.
   sessions if rollback also fails. A selected but unmaterialized final token
   remains pending after restore. Inactive token histories and device-owned
   state are refused; neither is silently replayed or transferred as a snapshot.
-  The separate [Native state file codec](../NATIVE_SESSION_STATE.md) admits
+  The separate [Native state file codec](../state/NATIVE_SESSION_STATE.md) admits
   cross-engine/restart restores only after validating load-time model identity,
   bounded layout metadata, token vocabulary, payload checksum and exact file
   boundary. The serial Native `/slots` transport queues file actions on that
@@ -950,7 +964,7 @@ session.
 A placement stays on its worker until explicit migration or recovery.
 The driver restores portable state on the new owner and publishes under
 the source lease. A worker failure requires a current recovery point or
-a new session. See [registration and recovery](../NATIVE_SESSION_STATE.md#register-branch-and-retire-a-serving-session).
+a new session. See [registration and recovery](../state/NATIVE_SESSION_STATE.md#register-branch-and-retire-a-serving-session).
 
 ### 4.2 The routing lease
 
@@ -1328,7 +1342,7 @@ declared prompt continuation report counted generated tokens, not the number of
 committed turns; even a constant position does not identify a committed state.
 The profile must admit actual truncation. Exact Native checkpoints, workflow
 checkpoints, owner-affine captures, and supported portable state files have
-separate contracts; see [Native session state](../NATIVE_SESSION_STATE.md).
+separate contracts; see [Native session state](../state/NATIVE_SESSION_STATE.md).
 
 ### 5.1 Server-side identity is unaffected
 
@@ -1513,7 +1527,7 @@ are per-worker.**
   session can blow the global ceiling" (`byte_budget.rs:122-133`). Each worker
   holds a clone. This is the one place a shared lock is correct, because the
   invariant being protected genuinely is global.
-- `HostGovernor`'s `Mutex<Ledger>` and `HostGovernorAccounting`'s
+- `HostLedger`'s `Mutex<Ledger>` and `HostLedgerAccounting`'s
   `Mutex<Outstanding>` are likewise already shared and already correct
   (`pressure.rs:416-431`, `host_lease.rs:50-60`).
 - `AdmissionCeiling::ceiling_bytes` is documented as "called on the admission
@@ -1530,7 +1544,7 @@ by `close_session`, by shard-local eviction, or by worker failure. The pairing o
 leaking the global budget: a failing worker's reservations are released by
 dropping its ledger holder registration, on its own thread, in step 3 of §7.
 
-The one honest caveat: `HostGovernorAccounting` releases whole allocations as a
+The one honest caveat: `HostLedgerAccounting` releases whole allocations as a
 byte credit accumulates, so a partial `shrink` returns nothing immediately
 (`host_lease.rs:26-37`). Under `W` workers that credit is per-adapter, so the
 worst-case unreturned residue scales with `W`. It is bounded by construction —
@@ -1713,10 +1727,8 @@ sufficient.
    was told neither yes nor no, and instead waits for a decode that may run for
    thousands of tokens. The latency is invisible in the response, the queue is
    invisible in the metrics, and a client that would have retried elsewhere or
-   surfaced a conflict to its user cannot. The lease contract already chose the
-   other answer — *"a second turn that starts while one is in flight is refused
-   by name"* ([`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md):1103-1105) —
-   and silent queueing is a policy violation, not a correctness one.
+   surfaced a conflict to its user cannot. The lease contract already chose refusal.
+   Silent queueing would change the observable admission policy.
 
    A genuine lost update requires something narrower and worse: a lock or lease
    that does **not** span read → write commit. If a turn reads the conversation,
@@ -1800,7 +1812,7 @@ model checker over a simulated scheduler would not exercise the thread-affinity
 constraints that are the whole point. The house pattern is real threads with
 barriers — for example `crates/mlas-sys/tests/concurrent_dispatch.rs:57-105`
 (`std::thread::scope`, asserts no dispatch returns with unwritten slots),
-`crates/nxrt-scheduler/tests/pressure_conformance.rs:1011-1023` (spawns a
+`crates/nxrt-memory-governor/src/pressure/conformance.rs:1011-1023` (spawns a
 reclaim thread, asserts the waiter wakes), and
 `crates/nxrt-comm/tests/collective_ordering_conformance.rs:418-445`
 (per-rank threads, asserts the concurrent trace replays). These tests follow it.
@@ -2285,7 +2297,7 @@ already has one is refused instead of queued.
 
 ✅ **Implemented for admitted independent Native CPU and ORT reference owners.**
 The current signed policy, capability selection, quota behavior and physical
-slot contract are documented in [`../PARALLEL_SERVING.md`](../PARALLEL_SERVING.md).
+slot contract are documented in [`../PARALLEL_SERVING.md`](../server/PARALLEL_SERVING.md).
 `WorkerPool` owns N handles; each engine is constructed and destroyed on its
 actual owner thread. Startup is transactional and retains resource authority
 until all already-started owners have joined on failure.

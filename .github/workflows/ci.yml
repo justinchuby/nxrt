@@ -311,13 +311,16 @@ jobs:
         run: python -m unittest discover -s scripts -p test_tiny_tts_tokenizer.py
       - name: Check offline Diffusers inventory audit
         run: python -m unittest discover -s scripts -p test_audit_diffusers_inventory.py
+      - name: Check checkpoint comparison receipts
+        run: python -m unittest discover -s scripts -p test_compare_checkpoint_logits.py
       - name: Check ONNX export precision
         run: python -m unittest discover -s scripts -p test_export_precision.py
       - name: Check formatting
         run: cargo fmt --all -- --check
       - name: Resolve the locked Native header generator
         id: capi-tool
-        run: echo "version=$(python3 scripts/generate_capi.py --tool-version)" >> "$GITHUB_OUTPUT"
+        shell: bash
+        run: python3 scripts/generate_capi.py --tool-version | sed 's/^/version=/' >> "$GITHUB_OUTPUT"
       - name: Cache the pinned header generator
         uses: actions/cache@v6
         with:
@@ -1029,13 +1032,28 @@ jobs:
       - name: Fetch the locked dependency graph
         run: cargo fetch --locked
       - name: Extract aligned packages with system ZIP tools
-        run: cargo test --locked -p onnx-model-package --test model_package system_zip_extracts_aligned_package -- --ignored --exact
+        shell: bash
+        run: |
+          # shellcheck source=scripts/test_step.sh
+          . ./scripts/test_step.sh
+          run_test_step "system_zip_extracts_aligned_package" \
+            cargo test --locked -p onnx-model-package --test model_package system_zip_extracts_aligned_package -- --ignored --exact
       - name: Verify mapped weights on 16 KiB pages
         if: runner.os == 'macOS'
-        run: cargo test --locked -p nxrt-loader --features package --lib archive::tests::selected_graph_and_weight_stay_pinned_after_path_replacement -- --exact
+        shell: bash
+        run: |
+          # shellcheck source=scripts/test_step.sh
+          . ./scripts/test_step.sh
+          run_test_step "archive::tests::selected_graph_and_weight_stay_pinned_after_path_replacement" \
+            cargo test --locked -p nxrt-loader --features package --lib archive::tests::selected_graph_and_weight_stay_pinned_after_path_replacement -- --exact
       - name: Check ZIP64 alignment beyond 4 GiB
         if: runner.os == 'Linux' && github.event_name == 'schedule'
-        run: cargo test --locked -p onnx-model-package --test model_package zip64_large_payload_and_offset_interoperate -- --ignored --exact
+        shell: bash
+        run: |
+          # shellcheck source=scripts/test_step.sh
+          . ./scripts/test_step.sh
+          run_test_step "zip64_large_payload_and_offset_interoperate" \
+            cargo test --locked -p onnx-model-package --test model_package zip64_large_payload_and_offset_interoperate -- --ignored --exact
       # Never replace these explicit packages with bare `cargo test` or
       # `--workspace`. The latter selects nxrt-ort-sys, whose reference tests
       # require a separately provisioned ONNX Runtime distribution. The list is

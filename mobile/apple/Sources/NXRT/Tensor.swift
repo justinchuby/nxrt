@@ -63,7 +63,7 @@ public struct Tensor: Sendable {
   public func int32s() throws -> [Int32] { try copyValues(6, "int32") }
   public func int64s() throws -> [Int64] { try copyValues(7, "int64") }
 
-  func makeValue(_ name: String) throws -> OpaquePointer {
+  package func makeValue(_ name: String) throws -> OpaquePointer {
     var value: OpaquePointer?
     try bytes.withUnsafeBytes { data in
       try check(

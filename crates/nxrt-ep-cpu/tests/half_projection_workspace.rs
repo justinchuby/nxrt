@@ -8,7 +8,7 @@ use nxrt_ep_api::{
     WorkspacePlanning, WorkspacePreparation, WorkspaceView,
 };
 use nxrt_ep_cpu::CpuExecutionProvider;
-use nxrt_ir::{Attribute, Node, NodeId, static_shape};
+use nxrt_ir::{Attribute, static_shape};
 use std::alloc::Layout;
 use std::mem::MaybeUninit;
 
@@ -47,11 +47,11 @@ fn half_projection_factories_declare_and_require_their_complete_operation_lane()
                 let bias = Tensor::floats(FloatDType::F16, &[2], &[-5., -1.]);
                 let v = Tensor::floats(FloatDType::F16, &[2, 2], &[2., 4., 6., 8.]);
                 let mut inputs = vec![a.view(), b.view()];
-                let mut node = Node::new(NodeId(0), name, vec![], vec![]);
+                let mut node = common::test_call(name, if name == "MatMul" { 2 } else { 3 });
                 let opset = if name == "MatMul" {
                     29
                 } else {
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                     if name == "FusedAttention" {
                         node.attributes
                             .insert("k_transposed".into(), Attribute::Int(1));
@@ -174,8 +174,8 @@ fn half_inputs_with_direct_f32_bias_output_need_no_half_lane() {
         .unwrap()
         .install(|| {
             let provider = CpuExecutionProvider::new().unwrap();
-            let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-            node.set_domain("com.microsoft");
+            let mut node = common::test_call("FusedMatMulBias", 3);
+            node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
             let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
             let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1., 2., 1., 2., 1., 2.]);
@@ -226,8 +226,8 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
         .unwrap()
         .install(|| {
             let provider = CpuExecutionProvider::new().unwrap();
-            let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-            node.set_domain("com.microsoft");
+            let mut node = common::test_call("FusedMatMulBias", 3);
+            node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             let kernel = provider.get_kernel(&node, &[], 1).unwrap();
             let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
             let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1., 2., 1., 2., 1., 2.]);
@@ -290,8 +290,8 @@ fn bias_aliasing_f32_output_uses_staging_and_keeps_original_bias_readable() {
 #[test]
 fn direct_f32_output_rejects_oversized_buffer_before_writing() {
     let provider = CpuExecutionProvider::new().unwrap();
-    let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    let mut node = common::test_call("FusedMatMulBias", 3);
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();
     let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
     let b = Tensor::floats(FloatDType::F16, &[3, 2], &[1.; 6]);
@@ -318,8 +318,8 @@ fn direct_f32_output_rejects_oversized_buffer_before_writing() {
 #[test]
 fn empty_direct_f32_output_accepts_zero_width_bias_without_workspace() {
     let provider = CpuExecutionProvider::new().unwrap();
-    let mut node = Node::new(NodeId(0), "FusedMatMulBias", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    let mut node = common::test_call("FusedMatMulBias", 3);
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     let kernel = provider.get_kernel(&node, &[], 1).unwrap();
     let a = Tensor::floats(FloatDType::F16, &[2, 3], &[1.; 6]);
     let b = Tensor::floats(FloatDType::F16, &[3, 0], &[]);

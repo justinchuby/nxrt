@@ -20,9 +20,9 @@ mod options;
 #[cfg(test)]
 use nxrt_ort::{Environment, Session};
 pub(crate) use nxrt_scheduler::{
-    CapacityProvider, CapacityProviders, FixedCapacity, GovernorReconfigureOutcome,
-    GovernorSnapshot, ModelKvConfig, Priority, ResourceError, ResourceGovernor, ResourceLimit,
-    ResourceLimits, ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
+    CapacityProvider, CapacityProviders, FixedCapacity, ModelKvConfig, Priority, ResourceChange,
+    ResourceError, ResourceLimit, ResourceLimits, ResourcePlan, ResourceSnapshot,
+    ScheduledBudgetCap, ScheduledRequest, Scheduler, VramBreakdown,
 };
 pub(crate) use onnx_std::{MetadataHints, MetadataWarning, PlacementStrength};
 pub(crate) use options::LoadOptions;
@@ -118,7 +118,7 @@ pub use metadata::graph_port_contracts;
 
 pub(crate) use decode_backend::*;
 pub(crate) use governor::*;
-pub use governor::{EngineGovernorError, EngineResourceGovernor, resolve_device_vram_limit_bytes};
+pub use governor::{EngineResourceError, EngineResources, resolve_device_vram_limit_bytes};
 pub(crate) use ids::{SessionForkOrigin, SharedSessionIds};
 pub use load::{InvocationWorkerFactory, NativeCpuEngineWorkerFactory};
 pub(crate) use load::{
@@ -246,7 +246,7 @@ mod tests {
             .canonicalize()?;
         let tokenizer = Tokenizer::from_file(&fixture)
             .map_err(|e| anyhow::anyhow!("Failed to load tokenizer: {e}"))?;
-        let governor = EngineResourceGovernor::new(
+        let governor = EngineResources::new(
             ResourceLimits::default(),
             false,
             ModelKvConfig::known(1, 1),
@@ -1200,7 +1200,7 @@ mod tests {
             disk_spill_limit: None,
             os_memory_reserve: None,
         };
-        let governor = EngineResourceGovernor::new_with_capacities(
+        let governor = EngineResources::new_with_capacities(
             limits.clone(),
             true,
             test_capacities(),
@@ -1233,9 +1233,9 @@ mod tests {
     #[test]
     fn engine_governors_keep_disabled_host_cache_budgets_governed() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
 
-        let first = EngineResourceGovernor::new_with_capacities(
+        let first = EngineResources::new_with_capacities(
             ResourceLimits {
                 host_ram_limit: ResourceLimit::Bytes(400),
                 ..ResourceLimits::default()
@@ -1246,7 +1246,7 @@ mod tests {
             0,
         )
         .unwrap();
-        let second = EngineResourceGovernor::new_with_capacities(
+        let second = EngineResources::new_with_capacities(
             ResourceLimits {
                 host_ram_limit: ResourceLimit::Bytes(900),
                 ..ResourceLimits::default()
@@ -1281,8 +1281,7 @@ mod tests {
             disk_spill_limit: Some(ResourceLimit::Auto),
             os_memory_reserve: None,
         };
-        let governor =
-            EngineResourceGovernor::new(limits, false, ModelKvConfig::known(1, 1), 0).unwrap();
+        let governor = EngineResources::new(limits, false, ModelKvConfig::known(1, 1), 0).unwrap();
         let snapshot = governor.snapshot();
         assert_eq!(
             snapshot.resolved_limits.vram_bytes,
@@ -1312,7 +1311,7 @@ mod tests {
             host_ram: Arc::new(FixedCapacity::new(2_000, 1_500)),
             disk_spill: Some(Arc::new(FixedCapacity::new(4_000, 3_000))),
         };
-        let governor = EngineResourceGovernor::new_with_capacities(
+        let governor = EngineResources::new_with_capacities(
             ResourceLimits {
                 vram_limit: ResourceLimit::Bytes(800),
                 host_ram_limit: ResourceLimit::Bytes(1_200),
@@ -1326,7 +1325,7 @@ mod tests {
         )
         .unwrap();
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor as _};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority as _};
 
         let _device = governor
             .memory()
@@ -1370,7 +1369,7 @@ mod tests {
 
     #[test]
     fn governor_handle_rejects_disabled_runtime_override() {
-        let governor = EngineResourceGovernor::new_with_capacities(
+        let governor = EngineResources::new_with_capacities(
             ResourceLimits::default(),
             false,
             test_capacities(),
@@ -1380,7 +1379,7 @@ mod tests {
         .unwrap();
         assert!(matches!(
             governor.set_vram_limit(ResourceLimit::Bytes(800)),
-            Err(EngineGovernorError::RuntimeOverrideDisabled)
+            Err(EngineResourceError::RuntimeOverrideDisabled)
         ));
     }
 

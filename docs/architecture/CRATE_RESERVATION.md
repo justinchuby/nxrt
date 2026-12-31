@@ -39,7 +39,7 @@ lockfiles together.
 
 ## `nxrt-ep-cuda` — publish & build considerations
 
-`nxrt-ep-cuda` (the CUDA execution provider, `docs/architecture/ORT2.md` §15) only
+`nxrt-ep-cuda` (the CUDA execution provider, `docs/archive/architecture/ORT2.md` §15) only
 depends on `nxrt-ir` and `nxrt-ep-api` among the internal
 crates, so it publishes any time after `nxrt-ep-api` (it is placed right
 after `nxrt-ep-cpu` above, mirroring the CPU EP). Its one notable
@@ -68,7 +68,7 @@ crate feature selecting the CUDA binding version:
 
 `nxrt-ep-cpu` publishes as a **pure-Rust, offline** crate by default: its
 default GEMM backend is the Generic blocked/register-tiled, rayon-parallelized
-kernel (`docs/architecture/ORT2.md` §25.2), so `cargo publish`/`cargo build` need no external
+kernel (`docs/archive/architecture/ORT2.md` §25.2), so `cargo publish`/`cargo build` need no external
 library, C++ toolchain, or network beyond crates.io.
 
 The former oneDNN feature, its submodule, and its CMake/bindgen build path were
@@ -82,7 +82,7 @@ from the audited MIT-licensed llguidance archive. It uses the workspace version
 and is published before `nxrt-engine`; the engine exact-pins that package.
 Its canonical Rust import is `nxrt_llguidance`, with no legacy import alias
 or registry/path fallback. The source remains one tree in `vendor/llguidance`.
-See [compiler provenance and registry artifact verification](../GRAMMAR_COMPILER.md).
+See [compiler provenance and registry artifact verification](../genai/GRAMMAR_COMPILER.md).
 
 ## Maintained GenAI Matroska reader
 

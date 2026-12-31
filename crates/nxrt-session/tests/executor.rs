@@ -907,6 +907,13 @@ fn gqa_cache_graph(past_capacity: usize) -> Graph {
 fn run_gqa_decode(past_capacity: usize) -> Vec<Tensor> {
     let mut session =
         InferenceSession::from_graph(gqa_cache_graph(past_capacity)).expect("build GQA session");
+    assert!(
+        session
+            .graph()
+            .nodes()
+            .values()
+            .any(|p| p.domain() == nxrt_ir::RUNTIME_DOMAIN && p.op_type == "GroupQueryAttention")
+    );
     let query = Tensor::from_f32(&[1, 1, 8], &[1.0; 8]).unwrap();
     let key = Tensor::from_f32(&[1, 1, 4], &[0.5; 4]).unwrap();
     let value = Tensor::from_f32(&[1, 1, 4], &[2.0; 4]).unwrap();
@@ -1179,24 +1186,10 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
         "nxrt_cuda_decomposed_silu_{opset}_{dtype:?}_{}.onnx",
         std::process::id()
     ));
-    let already_rewritten = cuda()
-        .model_graph(
-            fused.graph().clone(),
-            std::sync::Arc::new(nxrt_loader::WeightStore::new()),
-        )
-        .option("ep.context_enable", "1")
-        .option("ep.context_file_path", path.to_str().unwrap())
-        .build()
-        .unwrap();
-    let error = already_rewritten
-        .export_ep_context(std::path::Path::new("source.onnx"), &[])
-        .unwrap_err();
-    assert!(
-        error
-            .to_string()
-            .contains("requires a runtime-only artifact")
-    );
-    assert!(!path.exists());
+    // Private ONNX can be reloaded on the same native EP. Portable export
+    // below must still preserve the two narrow stores in standard ONNX.
+    let private_bytes = encode_model(&Model::new(fused.graph())).unwrap();
+    let mut already_rewritten = cuda().model_bytes(private_bytes).build().unwrap();
 
     let mut portable = cuda()
         .model_bytes(bytes)
@@ -1252,6 +1245,8 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
     for len in [2, 4] {
         let end = Tensor::from_i64(&[1], &[len as i64]).unwrap();
         let inputs = [("data", &data), ("end", &end)];
+        let private = already_rewritten.run(&inputs).unwrap();
+        assert_eq!(private[0].shape, [len]);
         let output = fused.run(&inputs).unwrap();
         let expected = portable.run(&inputs).unwrap();
         let round_trip = reloaded.run(&inputs).unwrap();
@@ -1259,6 +1254,7 @@ fn check_cuda_dynamic_decomposed_silu(opset: u64, dtype: DataType) {
         assert_eq!(round_trip[0].shape, [len]);
         assert_eq!(expected[0].shape, [len]);
         assert_eq!(&expected[0].as_bytes()[..2], &distinguishing);
+        assert_eq!(private[0].as_bytes(), expected[0].as_bytes());
         assert_eq!(output[0].as_bytes(), expected[0].as_bytes());
         assert_eq!(round_trip[0].as_bytes(), expected[0].as_bytes());
     }

@@ -1,7 +1,9 @@
 //! Private Q/DQ matrix-product recognition. Quantized bytes are device-kernel inputs;
 //! dequantized tensors remain available to other consumers and graph outputs.
 
+mod wire;
 use std::collections::HashMap;
+pub(super) use wire::valid_wire;
 
 use super::float8::Format;
 use super::matmul::fused::{self, KernelKind, Routing};
@@ -168,6 +170,7 @@ pub(crate) fn partition_dq_candidate(node: &NodeView, weight: bool) -> Option<bo
 }
 
 pub(crate) fn recognize(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     nodes: &mut [NodeDesc],
     dtypes: &HashMap<String, ort::ONNXTensorElementDataType>,
 ) {
@@ -194,6 +197,12 @@ pub(crate) fn recognize(
                 node.outputs[0].otype,
             )
         {
+            // Only a certified consumer is an ablation proposal. Keep the
+            // ordinary inputs available for live geometry fallback.
+            #[cfg(feature = "fusion-ablation")]
+            if !ablation.propose(crate::fusion::Rules::MlxQdq) {
+                continue;
+            }
             let mut pattern = w.clone();
             pattern.x = producers.get(&node.inputs[0].name).and_then(|x| {
                 (x.weight_cast.is_none() && !x.weight_transposed).then(|| x.w.clone())
@@ -339,9 +348,7 @@ fn operand(
     };
     let scale = ctx.resolve(&dq.inputs[1])?;
     let float8 = float8.map(|(_, format)| format);
-    // Fused kernels decode FP8 only for weights; FP8 activations use their ordinary DQ output.
-    if (float8.is_some() && !weight)
-        || (packing == 0 && float8.is_none() && !integer8(ctx.dtype_of(data)))
+    if (packing == 0 && float8.is_none() && !integer8(ctx.dtype_of(data)))
         || ctx.dtype_of(scale) != F32
         || !(shape.len() == 2 || (weight && shape.len() == 3))
     {
@@ -758,10 +765,7 @@ impl Product<'_> {
         if total == 0 || self.k == 0 {
             return Ok(Some((ctx.zeros(shape, F32)?, None)));
         }
-        if self.w.float8.is_some() {
-            if self.pattern.x.is_some() {
-                return Ok(None);
-            }
+        if self.w.float8.is_some() && self.pattern.x.is_none() {
             if let Some((y, path)) = self.float8_gemv(ctx, shape)? {
                 return Ok(Some((y, Some(path))));
             }
@@ -771,14 +775,18 @@ impl Product<'_> {
                 return Ok(Some((y, Some("mlx_fp8_dequant_matmul"))));
             }
         }
-        let exact = integer_exact(
-            ctx,
-            self.pattern,
-            self.x,
-            self.w,
-            self.trans_a,
-            self.trans_b,
-        )?;
+        // Byte storage does not imply integer arithmetic. Each FP8 side must
+        // be decoded independently before applying its zero point and scale.
+        let dual_fp8 = self.x.float8.is_some() || self.w.float8.is_some();
+        let exact = !dual_fp8
+            && integer_exact(
+                ctx,
+                self.pattern,
+                self.x,
+                self.w,
+                self.trans_a,
+                self.trans_b,
+            )?;
         // Retain the proven-integer/compensated paths for doubly quantized and packed4 inputs.
         if self.pattern.x.is_none() && self.w.packed == 0 {
             let header = self.weight_only_header();
@@ -806,7 +814,7 @@ impl Product<'_> {
                 )));
             }
         }
-        if self.w.float8.is_some() {
+        if self.w.float8.is_some() && self.pattern.x.is_none() {
             return Ok(None);
         }
         let Some(threads) = total.checked_mul(32) else {
@@ -815,10 +823,20 @@ impl Product<'_> {
         let indices = self
             .routing
             .map_or_else(|| ctx.scalar_i32(0), |r| r.indices);
+        let mut header = String::from(HEADER);
+        for (name, format) in [("mlx_x_code", self.x.float8), ("mlx_w_code", self.w.float8)] {
+            if let Some(f) = format {
+                header.push_str(&f.metal_scalar(name));
+            } else {
+                header.push_str(&format!(
+                    "inline float {name}(int q) {{ return float(q); }}\n"
+                ));
+            }
+        }
         let y = Kernel {
             name: c"mlx_qdq_matmul",
             source: SOURCE,
-            header: HEADER,
+            header: &header,
             templates: &self.simd_templates(exact),
             shape,
             dtype: F32,
@@ -839,6 +857,7 @@ impl Product<'_> {
         )?;
         let packed = self.x.packed != 0 || self.w.packed != 0;
         let path = match (packed, exact) {
+            (_, false) if dual_fp8 => "mlx_qdq_fp8_matmul",
             (true, true) => "mlx_qdq_packed4_integer_matmul",
             (true, false) => "mlx_qdq_packed4_matmul",
             (false, true) => "mlx_qdq_integer_matmul",
@@ -941,7 +960,8 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         return Ok(false);
     };
     if pattern.weight_transposed && w.shape.len() != 2
-        || node.op_type == "GroupedMatMul" && node.outputs[0].otype != FLOAT
+        || matches!(node.op_type.as_str(), "GroupedMatMul" | "QdqGroupedMatMul")
+            && node.outputs[0].otype != FLOAT
     {
         return Ok(false);
     }
@@ -951,10 +971,14 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     } else {
         None
     };
-    if pattern.x.is_some() && quantized_x.is_none() && w.float8.is_none() {
+    // A source MatMul with a higher-rank activation may still use the
+    // weight-only FP8 path. A standalone call has only codes in this slot.
+    if pattern.x.is_some()
+        && quantized_x.is_none()
+        && (w.float8.is_none() || !node.domain.is_empty())
+    {
         return Ok(false);
     }
-    // Resolve ordinary DQ output for FP8 activations, rather than reading codes as integers.
     let x = if let Some(x) = quantized_x {
         x
     } else {
@@ -965,7 +989,10 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         {
             return Ok(false);
         }
-        if shape.len() > 2 && node.op_type == "MatMul" && w.float8.is_some() {
+        if shape.len() > 2
+            && matches!(node.op_type.as_str(), "MatMul" | "QdqMatMul")
+            && w.float8.is_some()
+        {
             let k = shape[shape.len() - 1];
             let Some(m) = shape[..shape.len() - 1]
                 .iter()
@@ -990,11 +1017,11 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
             float8: None,
         }
     };
-    let grouped = node.op_type == "GroupedMatMul";
+    let grouped = matches!(node.op_type.as_str(), "GroupedMatMul" | "QdqGroupedMatMul");
     if w.shape.len() != if grouped { 3 } else { 2 } {
         return Ok(false);
     }
-    let gemm = node.op_type == "Gemm";
+    let gemm = matches!(node.op_type.as_str(), "Gemm" | "QdqGemm");
     let trans_a = gemm && node.ints.get("transA").copied().unwrap_or(0) != 0;
     let trans_b = ((grouped || gemm) && node.ints.get("transB").copied().unwrap_or(0) != 0)
         ^ pattern.weight_transposed;
@@ -1191,6 +1218,17 @@ mod tests {
             nodes: vec![hidden],
         });
         let mut nodes = vec![unique, math, branch];
+        let mut pruned = nodes.clone();
+        super::super::lut4::prune_decoders(
+            &mut pruned,
+            &Default::default(),
+            &std::collections::HashSet::from([0, 1]),
+        );
+        assert_eq!(
+            pruned.len(),
+            3,
+            "nested private read keeps its entire producer chain"
+        );
         let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
         assert_eq!(
             schedule.captured_outputs(),
@@ -1551,20 +1589,48 @@ mod tests {
         mm.outputs = vec![output("y")];
         let mut nodes = vec![a, w, mm];
         nodes[1].outputs[0].external = true;
-        recognize(&mut nodes, &HashMap::new());
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use crate::fusion::Rules;
+            let off = nxrt_optimizer::ablation::Ablation::default()
+                .without_exact([Rules::MlxQdq])
+                .observed();
+            recognize(&off, &mut nodes[..2], &HashMap::new());
+            assert!(off.snapshot().is_empty());
+            recognize(&off, &mut nodes, &HashMap::new());
+            assert!(nodes[2].qdq.is_none());
+            let count = &off.snapshot()[&Rules::MlxQdq];
+            assert_eq!((count.proposals, count.skipped, count.changed), (1, 1, 0));
+        }
+        recognize(
+            #[cfg(feature = "fusion-ablation")]
+            &Default::default(),
+            &mut nodes,
+            &HashMap::new(),
+        );
         assert!(nodes[2].qdq.as_ref().unwrap().x.is_some());
         assert_eq!(nodes[1].op_type, "DequantizeLinear");
         assert!(nodes[1].outputs[0].external);
         assert_eq!(nodes[2].inputs[1].name, "wf");
         nodes[2].qdq = None;
         nodes[1].domain = "com.microsoft".into();
-        recognize(&mut nodes, &HashMap::new());
+        recognize(
+            #[cfg(feature = "fusion-ablation")]
+            &Default::default(),
+            &mut nodes,
+            &HashMap::new(),
+        );
         assert!(nodes[2].qdq.is_none());
         nodes[1].domain.clear();
         nodes[2].op_type = "GroupedMatMul".into();
         for version in [28, 30] {
             nodes[2].since_version = version;
-            recognize(&mut nodes, &HashMap::new());
+            recognize(
+                #[cfg(feature = "fusion-ablation")]
+                &Default::default(),
+                &mut nodes,
+                &HashMap::new(),
+            );
             assert!(nodes[2].qdq.is_none());
         }
     }
@@ -1616,7 +1682,12 @@ mod tests {
                     product.outputs = vec![output("y")];
                     product.outputs[0].otype = dtype;
                     nodes.push(product);
-                    recognize(&mut nodes, &HashMap::from([("w".into(), weight_type)]));
+                    recognize(
+                        #[cfg(feature = "fusion-ablation")]
+                        &Default::default(),
+                        &mut nodes,
+                        &HashMap::from([("w".into(), weight_type)]),
+                    );
                     let product = nodes.last().unwrap();
                     let supported =
                         dtype == FLOAT || weight_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;

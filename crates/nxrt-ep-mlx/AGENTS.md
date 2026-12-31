@@ -27,6 +27,60 @@ handler dispatches. A packed certificate or a cached closure alone cannot
 establish a kernel hit. Preserve independent region templates and keep
 diagnostic state out of ordinary builds.
 
+Use nxrt_ir::dequantize_packed::Format for bank names and geometry.
+Share the canonical IQ tables across Metal readers. Check activation
+arithmetic and layout before deferring a decoder. Extend both replay and
+source ablation matrices together when adding a format or consumer.
+
 Use optimizer selection proofs for deferred packed edges. Preserve the exact
 input slot, capture and external-output checks and require a common compiled
 span before suppressing any producer.
+
+Preserve both QDQ operands when replaying a selected product. Decode each
+FP8 encoding independently and keep FP8 out of integer accumulation. Check
+the full activation and weight type cross product in the strict session.
+
+Count a weight proposal only after proving the consumer signature. Keep
+producer reads through private certificates visible to scheduling, pruning
+and nested capture checks. Use the engine's lexical capture traversal so
+local formals, initializers and body results shadow outer names consistently.
+
+## Typed lowering
+
+Use the EP API registration table for operator handlers and ordered
+admission for alternative Metal implementations. Keep descriptor selection
+and capture boundaries intact when a physical kernel declines.
+
+Use the provider-local Diagnostics instance for V1 registration and
+queries. Hold the registration on the EP. Report successful execution
+after lazy specialization and keep compiler policy local to the instance.
+
+Run `scripts/check_mlx_ablation.py` for changes to weight dispatch or
+regional receipts. Empty products and gathers must not report a kernel
+launch. Keep grouped bank refusal separate from numerical comparisons.
+
+Keep Lookup4MatMul v1 self-contained. Its ordinary inputs carry X, the
+immutable packed bank and block scales. Preserve codebook bit patterns,
+rounding before transpose and the padded final block. A selected call must
+run after serialization without its decoder, matcher or diagnostic flag.
+Validate both a selected call and independently authored graphs. Check
+execution_region for every routed partition in strict plugin tests.
+
+For encoded consumers, register the v1 signature in `ops/weight_call.rs`.
+Use the same private handler for source selections and standalone calls.
+Keep standard handlers free of weight fusion branches. Only source plans
+can use a logical fallback. Never serialize a route proof, host pointer or
+physical stride. Recompute strides from validated axis permutations and
+validate live grouped IDs whenever a local TopK proof is unavailable.
+
+Extend the shared weight cases with a source graph, an independently
+authored private call and a numerical oracle. Exercise the selected call
+after ONNX serialization and source destruction on Metal. Reject malformed
+private attributes via the exclusive Native plugin.
+
+Bind versioned handlers after all descriptor rewrites in each graph body.
+Preserve the source registration for semantic state and valid live
+fallbacks. Never serialize a binding. Rebind a retargeted descriptor and
+keep live shape, routing and device checks in the implementation.
+For dispatch changes, compare both plugin builds with the same bench
+using the MLX ablation script's `--baseline-library` and `--runs`.

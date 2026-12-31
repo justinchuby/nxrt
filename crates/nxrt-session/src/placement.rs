@@ -5,7 +5,7 @@
 //!    [`PlacementCostModel`]) — dynamic-shape support, tensor rank/element limits,
 //!    preferred quantization formats, roofline bandwidth/compute rates, and
 //!    unified vs. discrete memory topology.
-//! 2. **Live resource budgets** ([`MemoryGovernor`] / explicit remaining device
+//! 2. **Live resource budgets** ([`MemoryAuthority`] / explicit remaining device
 //!    byte budgets) — spilling lower-value-density partitions to eligible
 //!    fallback EPs with explicit rationale when device memory is constrained,
 //!    while crediting weights already resident in a [`SharedWeightGroup`] at
@@ -39,7 +39,7 @@ use nxrt_executor::placement_source;
 use nxrt_ir::{DeviceId, Graph, NodeId, ValueId, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore};
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::MemoryGovernor;
+use nxrt_memory_governor::MemoryAuthority;
 use preferences::{CoverPreferences, PreferenceRank};
 
 use crate::error::{Result, SessionError};
@@ -67,7 +67,7 @@ pub struct EpCandidate {
     /// Hardware capabilities and calibrated rate profile for this provider.
     pub hardware_profile: EpHardwareProfile,
     /// Optional explicit remaining device byte budget (intersected with live
-    /// `MemoryGovernor`, `hardware_profile.memory_capacity_bytes`, and
+    /// `MemoryAuthority`, `hardware_profile.memory_capacity_bytes`, and
     /// `PlacementControl::max_device_bytes` via `min`).
     pub remaining_device_bytes: Option<u64>,
 }
@@ -120,7 +120,7 @@ impl EpCandidate {
     /// opaque resident bindings use `Tier::Device` and Native Host buffers
     /// use `Tier::Host`.
     #[must_use]
-    pub fn with_memory_governor(mut self, governor: &dyn MemoryGovernor) -> Self {
+    pub fn with_memory_governor(mut self, governor: &dyn MemoryAuthority) -> Self {
         let avail = if let Some(plugin) = resident_device_plugin(self.provider.as_ref()) {
             plugin
                 .spec()
@@ -261,7 +261,7 @@ pub struct PlacementControl {
     /// Host cover comparison checks ownership on caller-admitted covers.
     pub require_exclusive: Option<EpId>,
     /// Soft/caller per-EP device memory ceilings (bytes), intersected with
-    /// live `MemoryGovernor` availability and hardware capacity via `min`.
+    /// live `MemoryAuthority` availability and hardware capacity via `min`.
     pub max_device_bytes: BTreeMap<EpId, u64>,
     /// Trade-off in `[0.0, 1.0]`: `0.0` minimizes device memory footprint,
     /// `0.5` is balanced, `1.0` minimizes estimated latency aggressively.
@@ -1533,7 +1533,7 @@ impl PlacementPlanner {
     /// Constrain each candidate using its storage tier as described by
     /// [`EpCandidate::with_memory_governor`].
     #[must_use]
-    pub fn with_memory_governor(mut self, governor: &dyn MemoryGovernor) -> Self {
+    pub fn with_memory_governor(mut self, governor: &dyn MemoryAuthority) -> Self {
         self.candidates = self
             .candidates
             .into_iter()

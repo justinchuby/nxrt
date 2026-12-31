@@ -64,12 +64,18 @@ struct DiffusionArgs {
     /// Raise the audio sample limit per channel, including the denoiser alignment.
     #[arg(long, conflicts_with = "motion_dir")]
     max_audio_samples: Option<std::num::NonZeroUsize>,
+    /// Original ControlNetModel directory paired with an SD base.
+    #[arg(long,conflicts_with_all=["motion_dir","frames","max_audio_samples","edit_strength","t5_tokens"])]
+    controlnet_dir: Option<PathBuf>,
     /// Diffusers MotionAdapter or complete UNetMotionModel directory for an SD or SDXL base.
     #[arg(long, requires="frames", conflicts_with_all=["t5_tokens","batch"])]
     motion_dir: Option<PathBuf>,
     /// Default frames in the generated clip, within the motion checkpoint's capacity.
     #[arg(long, conflicts_with_all=["batch","max_audio_samples","t5_tokens"], value_parser=clap::value_parser!(u16).range(2..=4096))]
     frames: Option<u16>,
+    /// Fixed frame count before temporal VAE decoding for a single text-to-video clip.
+    #[arg(long, conflicts_with_all=["frames","batch","motion_dir","controlnet_dir","edit_strength","max_audio_samples"])]
+    latent_frames: Option<std::num::NonZeroUsize>,
     /// Height of the latent grid, before VAE decoding. Dynamic defaults use UNet sample_size or 128 for FLUX.
     #[arg(long)]
     latent_height: Option<std::num::NonZeroUsize>,
@@ -85,7 +91,7 @@ struct DiffusionArgs {
     /// Enable guidance and set the default for the request input guidance_scale.
     #[arg(long, allow_negative_numbers = true)]
     guidance_scale: Option<f32>,
-    /// Default padded T5 length for dynamic FLUX (up to 512). Required for fixed FLUX.
+    /// Padded text length for Wan or dynamic FLUX (up to 512). Required for fixed FLUX.
     #[arg(long)]
     t5_tokens: Option<std::num::NonZeroUsize>,
 }
@@ -386,7 +392,19 @@ impl DiffusionArgs {
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };
-        let model = if let Some(motion) = self.motion_dir {
+        let model = if let Some(frames) = self.latent_frames {
+            // The serialized fast UMT5 tokenizer exceeds the CLIP JSON budget.
+            let mut options = options;
+            options.config_limits.max_config_bytes = 32 << 20;
+            onnx_diffusers_importer::import_text_video(
+                source,
+                frames.get(),
+                mapping_budget(),
+                options,
+            )?
+        } else if let Some(control) = self.controlnet_dir {
+            onnx_diffusers_importer::import_controlnet(source, &control, mapping_budget(), options)?
+        } else if let Some(motion) = self.motion_dir {
             onnx_diffusers_importer::import_animatediff(
                 source,
                 &motion,

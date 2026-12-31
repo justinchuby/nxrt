@@ -1,17 +1,11 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
-    pub(super) permuted_gates: HashMap<NodeId, PermutedGate>,
-    pub(super) rotary_layouts: HashMap<NodeId, crate::drift::rotary_layout::RotaryLayout>,
+    pub(super) permuted_gates: HashMap<NodeId, fixed::PermutedGate>,
+    pub(super) rotary_layouts: HashMap<NodeId, fixed::rotary::Rotary>,
     pub(super) gated_norms: HashMap<NodeId, GatedRms>,
     pub(super) packed_swiglu_pairs: HashMap<NodeId, PackedSwiGluPair>,
-    pub(super) rotary_rms_pairs: HashMap<
-        NodeId,
-        (
-            crate::drift::rotary_layout::RotaryLayout,
-            crate::drift::rotary_layout::RotaryLayout,
-        ),
-    >,
+    pub(super) rotary_rms_pairs: HashMap<NodeId, fixed::rotary::Paired>,
 }
 
 impl Discovery<'_> {
@@ -28,19 +22,16 @@ impl Discovery<'_> {
             && self.layout.bounded_decode_keys > 1024
             && crate::drift::builder::supports_x(device_info, 32);
         for node in graph.nodes().values() {
-            if let Some(pattern) = permuted_sigmoid_gate(graph, &self.layout.matcher, node) {
-                if !admit!(
-                    DriftPermutedGate,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    pattern.4.iter().copied()
-                ) {
-                    continue;
-                }
-
-                self.gate.permuted_gates.insert(node.id(), pattern);
+            if let Some((op, consumed)) = permuted_sigmoid_gate(graph, &self.layout.matcher, node)
+                && self.layout.selection.commit(
+                    selection::Candidate::new(node.id(), consumed),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftPermutedGate, api),
+                )
+            {
+                // A later RMS upgrade may absorb this gate. Count only the
+                // final emitted kernel, never this provisional reservation.
+                self.gate.permuted_gates.insert(node.id(), op);
             }
         }
         if subgroup && crate::drift::builder::supports_x(device_info, 32) {
@@ -51,14 +42,11 @@ impl Discovery<'_> {
                 .map_err(|error| invalid(format!("matching router projection patterns: {error}")))?
             {
                 if let Some((topk_id, router)) = router_projection(graph, &matched) {
-                    if !admit!(
-                        DriftRouter,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        topk_id,
-                        router.skipped,
-                        [router.weights, router.indices]
+                    if !self.layout.selection.commit(
+                        selection::Candidate::new(topk_id, router.skipped)
+                            .publish([router.weights, router.indices]),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftRouter, api),
                     ) {
                         continue;
                     }
@@ -68,7 +56,7 @@ impl Discovery<'_> {
         }
         if subgroup {
             for node in graph.nodes().values() {
-                if let Some(tail) = crate::drift::stream_writeback::projection_tail(
+                if let Some((tail, skipped)) = crate::drift::stream_writeback::projection_tail(
                     graph,
                     &self.layout.matcher,
                     node,
@@ -80,7 +68,7 @@ impl Discovery<'_> {
                         self.layout.selection,
                         self.layout.skipped_views,
                         node.id(),
-                        tail.skipped.iter().copied()
+                        skipped.iter().copied()
                     ) {
                         continue;
                     }
@@ -178,90 +166,45 @@ impl Discovery<'_> {
             }
         }
         let allow_rms_rotary = subgroup && crate::drift::builder::supports_x(device_info, 32);
-        let mut fused_rms_rotary_count = 0usize;
-        for node in graph
-            .nodes()
-            .values()
-            .filter(|node| matches!(node.op_type.as_str(), "Concat" | "Add"))
-        {
-            if let Some(layout) = crate::drift::rotary_layout::recognize(
-                graph,
-                node,
-                &self.layout.matcher,
-                allow_rms_rotary,
-            ) {
-                if !admit!(
-                    DriftRotaryLayout,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    layout.removed.iter().copied()
-                ) {
-                    continue;
-                }
-                if layout.rms.is_some() {
-                    fused_rms_rotary_count += 1;
-                }
-
-                self.gate.rotary_layouts.insert(node.id(), layout);
-            }
-        }
+        self.gate.rotary_layouts = fixed::rotary::discover(
+            graph,
+            &self.layout.matcher,
+            allow_rms_rotary,
+            &mut self.layout.selection,
+            &mut self.layout.skipped_views,
+            |_| enabled!(DriftRotaryLayout, api),
+        );
         if graph_timer().is_some() {
             eprintln!(
                 "drift-rotary-layouts total={} fused_rms={}",
                 self.gate.rotary_layouts.len(),
-                fused_rms_rotary_count
+                self.gate
+                    .rotary_layouts
+                    .values()
+                    .filter(|op| op.scale.is_some())
+                    .count()
             );
         }
         self.layout.fused_visibility_bound =
             self.layout.parallel_mask_bounds && crate::drift::builder::supports_x(device_info, 128);
         if subgroup && crate::drift::builder::supports_x(device_info, 32) {
             for node in graph.nodes().values() {
-                if let Some(mut fusion) = match_gated_rms(graph, &self.layout.matcher, node) {
-                    if self.layout.skipped_views.contains(&node.id())
-                        || self.layout.skipped_views.contains(&fusion.norm)
-                    {
-                        continue;
-                    }
-                    let mut slices = Vec::new();
-                    if let Some(&(source, _, _, [groups, channels, width], _)) =
-                        self.gate.permuted_gates.get(&node.id())
-                    {
-                        let Some(heads) = groups.checked_mul(channels) else {
-                            continue;
-                        };
-                        if tensor(graph, fusion.input)?.shape() != [1, 1, heads, width] {
-                            continue;
-                        }
-
-                        fusion.gate = source;
-                        fusion.permuted = Some([groups, channels, width]);
-                        // If `source` comes from a private channel Slice (with optional
-                        // private Reshape) of a flat `[1, 1, full]` tensor (e.g. GDN
-                        // `Z = ssm_in[8192..12288]`), read it directly at a float4 offset.
-                        if let Some((to_skip, parent, offset_slices)) = unwrap_private_channel_slice(
-                            graph,
-                            source,
-                            (heads as usize) * (width as usize),
-                            &self.layout.skipped_views,
-                        ) {
-                            slices = to_skip;
-                            fusion.gate = parent;
-                            fusion.gate_slice_offset = offset_slices;
-                        }
-                    } else if self.layout.skipped_views.contains(&fusion.sigmoid) {
-                        continue;
-                    }
+                if let Some((fusion, _, slices)) = gated_candidate(
+                    graph,
+                    &self.layout.matcher,
+                    node,
+                    self.gate.permuted_gates.get(&node.id()),
+                    &self.layout.skipped_views,
+                ) {
                     // The smaller permuted gate remains valid until all shape
                     // checks and policy admission of its replacement succeed.
-                    if !upgrade!(
-                        DriftGatedRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        node.id(),
-                        slices.into_iter().chain([fusion.norm, fusion.sigmoid])
+                    if !self.layout.selection.upgrade(
+                        selection::Candidate::new(
+                            node.id(),
+                            slices.into_iter().chain([fusion.norm, fusion.sigmoid]),
+                        ),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftGatedRms, api),
                     ) {
                         continue;
                     }
@@ -275,6 +218,123 @@ impl Discovery<'_> {
             }
         }
 
+        Ok(())
+    }
+}
+
+fn gated_candidate(
+    graph: &Graph,
+    matcher: &MatchSession<'_>,
+    node: &Node,
+    permuted: Option<&fixed::PermutedGate>,
+    skipped: &HashSet<NodeId>,
+) -> Option<(GatedRms, fixed::GatedNorm, Vec<NodeId>)> {
+    let mut fusion = match_gated_rms(graph, matcher, node)?;
+    if skipped.contains(&node.id()) || skipped.contains(&fusion.norm) {
+        return None;
+    }
+    let mut slices = Vec::new();
+    if let Some(op) = permuted {
+        let [groups, channels, width] = op.geometry(graph)?;
+        let heads = groups.checked_mul(channels)?;
+        if tensor(graph, fusion.input).ok()?.shape() != [1, 1, heads, width] {
+            return None;
+        }
+        fusion.gate = op.source;
+        fusion.permuted = Some([groups, channels, width]);
+        // A private contiguous channel slice may be read directly from
+        // the packed parent. The wire representation uses element units.
+        if let Some((views, parent, offset)) = unwrap_private_channel_slice(
+            graph,
+            op.source,
+            heads.checked_mul(width)? as usize,
+            skipped,
+        ) {
+            slices = views;
+            fusion.gate = parent;
+            fusion.gate_slice_offset = offset;
+        }
+    } else if skipped.contains(&fusion.sigmoid) {
+        return None;
+    }
+    let op = fixed::GatedNorm::from_match(graph, &fusion)?;
+    Some((fusion, op, slices))
+}
+
+// Preserve larger linear-attention readouts for whole-graph compilation.
+fn follows_linear_attention(g: &Graph, input: ValueId) -> bool {
+    let Some(id) = g.value(input).producer() else {
+        return false;
+    };
+    let mut n = g.node(id);
+    if n.is_default_domain()
+        && n.op_type == "Reshape"
+        && let Some(Some(x)) = n.inputs().first()
+        && let Some(p) = g.value(*x).producer()
+    {
+        n = g.node(p);
+    }
+    crate::linear_attention::matches(n, g.effective_opset(n).unwrap_or(0))
+}
+
+pub(crate) struct FuseGatedRms;
+impl OptimizationPass for FuseGatedRms {
+    fn name(&self) -> &str {
+        "DriftGatedRmsFusion"
+    }
+    fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+        if !g.nodes().values().any(|n| n.op_type == "RMSNormalization") {
+            return Ok(());
+        }
+        let Ok(order) = g.topological_order() else {
+            return Ok(());
+        };
+        let matcher = MatchSession::new(g)?;
+        let mut selection = selection::Selection::new(g, &order);
+        let mut skipped = HashSet::new();
+        let mut calls = Vec::new();
+        for &id in &order {
+            let n = g.node(id);
+            if n.op_type != "Mul" || skipped.contains(&id) {
+                continue;
+            }
+            let permuted = permuted_sigmoid_gate(g, &matcher, n);
+            let Some((m, op, mut members)) =
+                gated_candidate(g, &matcher, n, permuted.as_ref().map(|p| &p.0), &skipped)
+            else {
+                continue;
+            };
+            if follows_linear_attention(g, op.input)
+                || op.input == op.scale
+                || op.scale == op.gate
+                || op.gate == op.input
+                || (!selection.exposed(op.output) && g.consumers(op.output).is_empty())
+            {
+                continue;
+            }
+            members.push(m.norm);
+            if let Some((_, views)) = permuted {
+                members.extend(views)
+            } else {
+                members.push(m.sigmoid)
+            }
+            if selection.commit(selection::Candidate::new(id, members), &mut skipped, || {
+                true
+            }) {
+                calls.push((id, op.into_node()));
+            }
+        }
+        if !calls.is_empty() {
+            let next = selection
+                .rewrite_specialized::<super::super::emission::private::Kind, _>(
+                    [],
+                    |_| calls,
+                    fixed::encoded_parameter,
+                )?
+                .finish()?
+                .into_owned();
+            *g = next;
+        }
         Ok(())
     }
 }

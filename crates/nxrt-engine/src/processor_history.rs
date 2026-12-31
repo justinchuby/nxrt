@@ -175,11 +175,11 @@ mod tests {
     -> anyhow::Result<()> {
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger,
         };
         use std::sync::Arc;
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             4096,

@@ -93,7 +93,7 @@ private suspend fun drive(
 }
 
 private suspend fun runGraph(
-    context: Context, graph: Graph, actions: Channel<Action>, host: ai.nxrt.HostAdmission,
+    context: Context, graph: Graph, actions: Channel<Action>, host: ai.nxrt.ConcurrencyLimiter,
     display: (String, String?, Boolean, String?) -> Unit
 ) {
     val file = File.createTempFile("state", ".onnx.textproto", context.cacheDir)

@@ -33,7 +33,7 @@ typedef enum NxrtErrorCode {
 /*
  Shared host grant. May be updated from any thread. Sessions retain their own references.
  */
-typedef struct NxrtAdmission NxrtAdmission;
+typedef struct NxrtConcurrencyLimiter NxrtConcurrencyLimiter;
 
 typedef struct NxrtDeclarations NxrtDeclarations;
 
@@ -455,40 +455,42 @@ struct NxrtStatus *nxrt_run(struct NxrtSession *session,
  Create a shared limit on concurrent session loads, state initialization and runs.
  Zero pauses admission. Already admitted calls retain their permits.
  # Safety
- Provide an independent writable output slot. Release once with nxrt_release_admission.
+ Provide an independent writable output slot. Release once with nxrt_release_concurrency_limiter.
  */
-struct NxrtStatus *nxrt_create_admission(uint32_t limit, struct NxrtAdmission **out);
+struct NxrtStatus *nxrt_create_concurrency_limiter(uint32_t limit,
+                                                   struct NxrtConcurrencyLimiter **out);
 
 /*
  Update the grant without waiting for inference or revoking live inputs.
  # Safety
  Borrow a live handle through return.
  */
-struct NxrtStatus *nxrt_set_admission_limit(const struct NxrtAdmission *host, uint32_t limit);
+struct NxrtStatus *nxrt_set_concurrency_limit(const struct NxrtConcurrencyLimiter *host,
+                                              uint32_t limit);
 
 /*
  Snapshot admitted native calls. This does not measure queued work or resident memory.
  # Safety
  Borrow a live handle and two disjoint writable output slots through return.
  */
-struct NxrtStatus *nxrt_admission_snapshot(const struct NxrtAdmission *host,
-                                           uint32_t *limit,
-                                           uint32_t *active);
+struct NxrtStatus *nxrt_concurrency_snapshot(const struct NxrtConcurrencyLimiter *host,
+                                             uint32_t *limit,
+                                             uint32_t *active);
 
 /*
  Attach the shared grant to subsequent loads and runs using these options.
  # Safety
  Borrow options exclusively and a live host through return.
  */
-struct NxrtStatus *nxrt_set_session_admission(struct NxrtSessionOptions *options,
-                                              const struct NxrtAdmission *host);
+struct NxrtStatus *nxrt_set_session_concurrency_limiter(struct NxrtSessionOptions *options,
+                                                        const struct NxrtConcurrencyLimiter *host);
 
 /*
  Drop the host reference without changing grants retained by sessions.
  # Safety
  Pass null or an exclusively owned live handle exactly once.
  */
-void nxrt_release_admission(struct NxrtAdmission *host);
+void nxrt_release_concurrency_limiter(struct NxrtConcurrencyLimiter *host);
 
 /*
  Inspect the immutable local ONNX source without opening external tensor data.
@@ -651,7 +653,7 @@ struct NxrtStatus *nxrt_create_invocation(const char *path,
                                           size_t max_bytes,
                                           const struct NxrtOwnerInput *owners,
                                           size_t count,
-                                          const struct NxrtAdmission *host,
+                                          const struct NxrtConcurrencyLimiter *host,
                                           struct NxrtInvocation **out);
 
 /*

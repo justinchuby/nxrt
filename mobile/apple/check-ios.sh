@@ -24,8 +24,10 @@ trap cleanup EXIT
 replay=$(python3 mobile/replay.py "$work")
 distribution="$PWD/mobile"
 if [[ -n "${NXRT_SWIFT_DISTRIBUTION:-}" ]]; then
-    python3 mobile/sdk_inventory.py apple-genai "$NXRT_SWIFT_DISTRIBUTION" "$version"
-    ditto -x -k "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-genai-$version.zip" "$work"
+    flavor=genai
+    if [[ -f "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-workflow-$version.zip" ]]; then flavor=workflow; fi
+    python3 mobile/sdk_inventory.py "apple-$flavor" "$NXRT_SWIFT_DISTRIBUTION" "$version"
+    ditto -x -k "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-$flavor-$version.zip" "$work"
     distribution="$work/sdk"
     cmp mobile/native/external.nxrtpackage "$distribution/native/external.nxrtpackage"
 fi
@@ -67,8 +69,8 @@ for platform in iphoneos iphonesimulator; do
         target=arm64-apple-ios16.0-simulator
     fi
     native="$distribution/apple/Artifacts/CNXRT.xcframework/$arch"
-    if [[ ! -f "$native/Headers/onnx_genai.h" ]]; then
-        echo "Missing generation headers for $arch. Run mobile/apple/build-xcframework.sh --release --genai." >&2
+    if [[ ! -f "$native/Headers/nxrt_workflow.h" ]]; then
+        echo "Missing workflow headers for $arch. Run mobile/apple/build-xcframework.sh --release --genai." >&2
         exit 1
     fi
     dir="$work/$platform"
@@ -77,26 +79,37 @@ for platform in iphoneos iphonesimulator; do
     swift=(xcrun --sdk "$platform" swiftc -swift-version 6 -O -target "$target" -sdk "$sdk"
            -Xlinker -dead_strip -Xlinker -S -Xlinker -x
            -I "$native/Headers" -I "$dir" -package-name nxrt)
-    for module in NXRT NXRTGenAI NXRTText NXRTModelSource NXRTHub; do
+    modules=(NXRT NXRTWorkflow NXRTText NXRTModelSource NXRTHub)
+    variants=(core hub text workflow)
+    if [[ -n "${2:-}" && ! -f "$native/Headers/onnx_genai.h" ]]; then
+        echo "Playground needs both workflow and generation products. Stage --genai." >&2
+        exit 1
+    fi
+    if [[ -f "$native/Headers/onnx_genai.h" ]]; then
+        modules+=(NXRTGenAI)
+        variants+=(genai)
+    fi
+    for module in "${modules[@]}"; do
         "${swift[@]}" -module-name "$module" -emit-module -emit-library -static \
             -o "$dir/lib$module.a" "$distribution/apple/Sources/$module"/*.swift
     done
     "${swift[@]}" "$work/empty.swift" -o "$dir/empty"
     baseline=$(stat -f %z "$dir/empty")
-    for variant in core hub text genai; do
+    for variant in "${variants[@]}"; do
         binary="$dir/$variant"
         flags=(-lNXRT)
         case "$variant" in
             hub) flags+=(-DCHECK_HUB -lNXRTHub -lNXRTModelSource) ;;
             text) flags+=(-DCHECK_TEXT -lNXRTText) ;;
-            genai) flags+=(-DCHECK_HUB -DCHECK_TEXT -DCHECK_GENAI -lNXRTGenAI -lNXRTText -lNXRTHub -lNXRTModelSource) ;;
+            workflow) flags+=(-DCHECK_WORKFLOW -lNXRTWorkflow) ;;
+            genai) flags+=(-DCHECK_WORKFLOW -lNXRTWorkflow -DCHECK_HUB -DCHECK_TEXT -DCHECK_GENAI -lNXRTGenAI -lNXRTText -lNXRTHub -lNXRTModelSource) ;;
         esac
         "${swift[@]}" mobile/apple/consumer/Sources/Check/main.swift \
             -L "$dir" "${flags[@]}" "$native/libnxrt_mobile_capi.a" -framework Accelerate -lc++ -o "$binary"
         size=$(stat -f %z "$binary")
         # Leave toolchain headroom over the measured release deltas in README.md.
         limit=36
-        if [[ $variant == genai ]]; then limit=80; fi
+        if [[ $variant == genai || $variant == workflow ]]; then limit=80; fi
         delta=$((size - baseline))
         echo "$platform $variant executable=$size empty=$baseline delta=$delta bytes limit=$limit MiB"
         if ((delta > limit * 1024 * 1024)); then
@@ -111,8 +124,15 @@ for platform in iphoneos iphonesimulator; do
             exit 1
         fi
         if [[ "$platform" == iphonesimulator && -n "$simulator" ]]; then
+            if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
+                export SIMCTL_CHILD_NXRT_SPEECH_FIXTURES="$NXRT_SPEECH_FIXTURES"
+            fi
             xcrun simctl spawn "$simulator" "$binary" "$version" \
                 "$distribution/native/relu.onnx.textproto" "$distribution/catalog/mnist.json" | tee "$dir/result"
+            if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
+                grep -qx 'NXRT speech passed' "$dir/result"
+                unset SIMCTL_CHILD_NXRT_SPEECH_FIXTURES
+            fi
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"
             if [[ "$variant" == core ]]; then
                 xcrun simctl spawn "$simulator" "$binary" --replay "$replay" "$model" "$window" "$work/replay-case.json" | tee "$dir/replay"

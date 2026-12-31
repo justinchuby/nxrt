@@ -144,7 +144,13 @@ fn q8_0_neon_prefill_tiles_match_single_rows_bitwise() {
         .build()
         .unwrap()
         .install(|| {
-            for (rows, blocks, n, use_bias) in [(7, 11, 245, true), (8, 14, 263, false)] {
+            for (rows, blocks, n, use_bias, divisor) in [
+                (7, 11, 245, true, 67.),
+                (8, 14, 263, false, 67.),
+                (7, 11, 245, true, 64.),
+                (8, 14, 263, false, 64.),
+                (5, 7, 21, true, 0.),
+            ] {
                 let k = blocks * Q8_0_QK;
                 let mut packed = vec![0u8; 1 + n * blocks * Q8_0_BLOCK_BYTES];
                 for (i, block) in packed[1..].chunks_exact_mut(Q8_0_BLOCK_BYTES).enumerate() {
@@ -155,7 +161,16 @@ fn q8_0_neon_prefill_tiles_match_single_rows_bitwise() {
                     }
                 }
                 let x: Vec<_> = (0..rows * k)
-                    .map(|i| ((i * 43 % 251) as f32 - 125.0) / 67.0)
+                    .map(|i| {
+                        let d = if divisor != 0. {
+                            divisor
+                        } else if i < k {
+                            64.
+                        } else {
+                            67.
+                        };
+                        ((i * 43 % 251) as f32 - 125.0) / d
+                    })
                     .collect();
                 let bias: Vec<_> = (0..n).map(|i| ((i % 17) as f32 - 8.0) / 32.0).collect();
                 let bias = use_bias.then_some(bias.as_slice());
@@ -995,7 +1010,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
         WorkspaceExecutionPreparation, WorkspaceTightFloor,
     };
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
 
     fn resolve<'k>(
         kernel: &'k BlockQuantizedMatMulKernel,
@@ -1044,7 +1059,7 @@ fn dense_host_ticket_retires_history_refunds_failures_and_reuses_cache_credit() 
     let budget = minimum.capacity.minimum() + dense_bytes as u64;
     let books = RecordingGovernor::new_host(budget);
     let memory = books.weight_memory(HolderId::new(91));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, Arc::new(books.clone())).unwrap();
     let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
         .unwrap()
@@ -1201,15 +1216,15 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
     };
     use nxrt_memory_api::Tier;
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-        MemoryGovernor, MemoryLease, ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority,
+        MemoryAuthorityId, MemoryLease, MemoryLedger,
     };
     // Optional packing requires non-reclaiming range admission, not merely
     // spare quota. RecordingGovernor intentionally lacks that capability; on
     // native x86 its larger packing layout therefore cannot be upgraded even
     // with a roomy budget (zero-panel backends masked this fixture mistake).
     struct CountingRangeGovernor {
-        ledger: LedgerGovernor,
+        ledger: MemoryLedger,
         calls: std::sync::atomic::AtomicUsize,
     }
     impl CountingRangeGovernor {
@@ -1217,7 +1232,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
             self.calls.load(std::sync::atomic::Ordering::Relaxed)
         }
     }
-    impl MemoryGovernor for CountingRangeGovernor {
+    impl MemoryAuthority for CountingRangeGovernor {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.ledger.authority_id(tier)
         }
@@ -1271,7 +1286,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
         let budget =
             minimum.capacity.minimum() + 256 + if roomy { preferred.bytes() as u64 } else { 0 };
         let books = Arc::new(CountingRangeGovernor {
-            ledger: LedgerGovernor::new(LeaseLedger::new_for_device(
+            ledger: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 budget,
@@ -1281,7 +1296,7 @@ fn dense_operation_workspace_uses_funded_peak_or_minimum_and_reuses_warm_credit(
         });
         let memory =
             crate::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(91)).unwrap();
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = crate::CpuMemoryResources::new(memory.clone(), Default::default())
             .unwrap()
@@ -1527,5 +1542,30 @@ fn derived_weight_state_refuses_foreign_configuration_type_and_grant_source() {
     ] {
         let streamed = kernel(arithmetic, dense);
         assert!(streamed.shareable_constant_state().is_none());
+    }
+}
+
+#[test]
+#[cfg(target_arch = "aarch64")]
+fn f32_projection_does_not_discard_small_activations_to_qualify_for_sdot() {
+    if !crate::isa::neon_fp16_dotprod() {
+        return;
+    }
+    let n = 32;
+    let mut packed = vec![0u8; n * Q8_0_BLOCK_BYTES];
+    for block in packed.chunks_exact_mut(Q8_0_BLOCK_BYTES) {
+        block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
+        block[3] = 1;
+    }
+    for rows in [1, 4] {
+        let mut input = vec![0f32; rows * 32];
+        for row in input.chunks_exact_mut(32) {
+            row[0] = 1.;
+            row[1] = 1. / 131072.;
+        }
+        let mut out = vec![f32::NAN; rows * n];
+        // SAFETY: NEON is available and each column has one full Q8_0 block.
+        unsafe { project_q8_0_f32_neon(&packed, &input, rows, 32, n, None, &mut out) };
+        assert!(out.iter().all(|&v| v == input[1]));
     }
 }

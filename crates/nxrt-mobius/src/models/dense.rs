@@ -3211,7 +3211,9 @@ fn select_logits_hidden(
     }
 }
 
+mod prompt;
 enum Readout<'a> {
+    Hidden,
     Vocabulary(Option<&'a Value>),
     Marked(
         &'a super::decision::MarkedScalarDecision,
@@ -4940,6 +4942,7 @@ impl DenseForward<'_> {
             }
         })?;
         let logits = match readout {
+            Readout::Hidden => hidden.clone(),
             Readout::Marked(head, positions, valid) => {
                 head.forward(op, &hidden, positions, valid)?
             }

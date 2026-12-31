@@ -105,7 +105,7 @@ id_newtype!(
 );
 
 id_newtype!(
-    /// Identifies the HostGovernor configuration generation (not an individual
+    /// Identifies the HostLedger configuration generation (not an individual
     /// request). Reconfiguration increments it.
     PressureGeneration,
     u64

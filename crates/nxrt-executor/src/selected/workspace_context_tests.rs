@@ -264,7 +264,7 @@ fn qmoe_context_graph() -> Graph {
     const E: usize = 4;
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([R, H]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([R, E]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([R, H]));
@@ -303,7 +303,7 @@ fn qmoe_context_graph() -> Graph {
     let (w2, s2) = weight("w2", I, H);
     let mut node = Node::new(
         NodeId(0),
-        "QMoE",
+        "SelectedQuantizedExperts",
         vec![
             Some(x),
             Some(router),
@@ -315,7 +315,7 @@ fn qmoe_context_graph() -> Graph {
         ],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, attr) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),
@@ -528,8 +528,8 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     use nxrt_ir::TensorData;
     use nxrt_memory_api::{DeviceKey, MemoryError};
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, LedgerGovernor, MemoryAuthorityId,
-        MemoryLease, PressureRegistry, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseAccounting, LeaseLedger, MemoryLedger, MemoryAuthorityId,
+        MemoryLease, PressureRegistry, AllocationRegistry,
     };
     use std::sync::atomic::AtomicU64;
 
@@ -564,7 +564,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
         }
     }
 
-    impl MemoryGovernor for WeightCharges {
+    impl MemoryAuthority for WeightCharges {
         fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
             self.books.inner.authority_id(tier)
         }
@@ -594,7 +594,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     }
 
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 8192, 0)),
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(DeviceKey::HOST, 0, 8192, 0)),
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
@@ -602,7 +602,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
         books: Arc::clone(&books.0),
         bytes: Arc::new(AtomicU64::new(0)),
     };
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(&weights, HolderId::new(19)).unwrap(),
@@ -621,8 +621,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     });
     assert!(ep.cpu.workspace_pressure_registry().unwrap().is_none());
     let mut graph = Graph::new();
-    graph
-        .set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 32]));
     graph.add_input(x);
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([32, 1, 34]));
@@ -919,17 +918,17 @@ fn native_deferred_memo_keeps_one_kernel_while_actual_packed_strides_change() {
 fn preferred_workspace_reaches_cpu_but_minimum_fit_never_replaces_a_live_lane() {
     use nxrt_memory_api::{DeviceKey, Tier};
     use nxrt_memory_governor::{
-        CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor,
-        ProcessMemoryLimits, ProcessMemoryManager,
+        CapacityRange, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, MemoryAuthority,
+        ProcessMemoryLimits, AllocationRegistry,
     };
     for budget in [16, 48, 96] {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             budget,
             0,
         )));
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: budget,
             ..ProcessMemoryLimits::UNLIMITED
         })
@@ -1245,7 +1244,7 @@ impl Kernel for HostAdmissionProbeKernel {
 #[test]
 fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota() {
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
     };
     for (later_node, unknown_later, explicit_prepare) in [
         (false, false, true),
@@ -1256,7 +1255,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
         (true, true, false),
     ] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 256,
@@ -1265,7 +1264,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
             claims: AtomicUsize::new(0),
             returns: AtomicUsize::new(0),
         })));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -1423,7 +1422,7 @@ fn session_host_admission_preserves_later_workspace_and_warm_weights_avoid_quota
 #[test]
 fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
     };
     for (budget, borrowed, pressure_bytes) in [
         (256, None, 0),
@@ -1433,7 +1432,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
         (512, Some(WorkspaceReplacement::CapturePinned), 0),
     ] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 budget,
@@ -1452,7 +1451,7 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
                 )
                 .unwrap()
         });
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -1661,10 +1660,10 @@ fn session_optional_upgrade_runs_after_weights_and_preserves_scope_minimum() {
 #[test]
 fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
     };
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             256,
@@ -1673,7 +1672,7 @@ fn inherited_parent_floor_is_restored_before_a_nested_host_weight_ticket() {
         claims: AtomicUsize::new(0),
         returns: AtomicUsize::new(0),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -2005,11 +2004,11 @@ fn automatic_run_metadata_tracks_dynamic_block_shapes_without_explicit_prepare()
 #[test]
 fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_parent() {
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
     };
     for initial_bytes in [8, 128] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 256,
@@ -2018,7 +2017,7 @@ fn actual_if_child_metadata_protects_later_minimum_without_retiring_unknown_pare
             claims: Default::default(),
             returns: Default::default(),
         })));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = nxrt_ep_cpu::CpuMemoryResources::new(
             nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -2277,17 +2276,17 @@ type ControlFlowWorkspaceFixture = (
     Arc<AtomicUsize>,
     Arc<WorkspaceCountingAuthority>,
     nxrt_memory_governor::HostWorkspacePool,
-    nxrt_memory_governor::ProcessMemoryManager,
+    nxrt_memory_governor::AllocationRegistry,
 );
 fn moe_control_flow_workspace_fixture(
     op: &str,
     kind: ControlFlowMoEKind,
 ) -> ControlFlowWorkspaceFixture {
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger, AllocationRegistry,
     };
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1024 * 1024,
@@ -2296,7 +2295,7 @@ fn moe_control_flow_workspace_fixture(
         claims: Default::default(),
         returns: Default::default(),
     })));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = nxrt_ep_cpu::CpuMemoryResources::new(
         nxrt_ep_cpu::DerivedWeightMemory::governed(books.as_ref(), HolderId::new(31))
@@ -2541,10 +2540,10 @@ fn loop_and_scan_workspace_metadata_rechecks_actual_child_execution_context() {
 
 #[test]
 fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     for reject_bound in [true, false] {
         let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-            inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+            inner: MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 1024,
@@ -2734,9 +2733,9 @@ fn run_metadata_exact_policy_does_not_compile_reservation_bounds() {
 
 #[test]
 fn run_exact_metadata_does_not_construct_unselected_child_kernels() {
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     let books = Arc::new(WorkspaceCountingAuthority(Arc::new(WorkspaceAccounting {
-        inner: LedgerGovernor::new(LeaseLedger::new_for_device(
+        inner: MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1024,

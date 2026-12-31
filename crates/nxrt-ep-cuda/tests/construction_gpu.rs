@@ -63,7 +63,7 @@ fn raw_capture_refuses_cold_workspace_admission_without_consuming_the_old_owner(
             .unwrap(),
     );
     let address = old.as_ref().unwrap().as_ptr();
-    let manager = ep.process_memory_manager();
+    let manager = ep.allocation_registry();
     let fingerprint = || {
         manager
             .snapshot()

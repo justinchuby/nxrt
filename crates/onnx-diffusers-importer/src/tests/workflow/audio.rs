@@ -672,11 +672,121 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     assert_eq!(render(window(45, 46)?)?.len(), 2);
     assert!(render(window(0, 47)?).is_err());
 
+    // Production Stable Audio Open serializes a floating-point frame count
+    // and selects cosine SDE rather than deterministic EDM.
+    let index_file = "model_index.json";
+    let mut index: serde_json::Value = read_json(&path.join(index_file), Limits::default())?;
+    let scheduler = "CosineDPMSolverMultistepScheduler";
+    index["scheduler"][1] = json!(scheduler);
+    write(path, index_file, index);
+    assert!(build(0).is_err());
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":scheduler}),
+    );
+    let transformer = "transformer/config.json";
+    let mut cfg: serde_json::Value = read_json(&path.join(transformer), Limits::default())?;
+    cfg["sample_size"] = json!(8.5);
+    write(path, transformer, cfg.clone());
+    assert!(build(0).is_err());
+    cfg["sample_size"] = json!(8.0);
+    write(path, transformer, cfg);
+    let cosine_dir = tempdir()?;
+    let mut cosine = package(cosine_dir.path(), build(0)?)?;
+    let mut replay = |seed: Option<u64>, steps: i64| -> Result<_> {
+        let mut req = request("ab")?.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
+        if let Some(seed) = seed {
+            req.inputs.remove("noise");
+            req = req.with_input(
+                "seed",
+                Tensor::from_raw_bytes(
+                    seed.to_le_bytes().to_vec(),
+                    &[],
+                    nxrt_model_io::DataType::Uint64,
+                )?,
+            );
+        }
+        let output = cosine.run_pipeline_outputs(req)?;
+        let pcm = output.aggregate("audio").unwrap().to_vec_f32()?;
+        assert!(pcm.iter().all(|v| v.is_finite()));
+        Ok(pcm)
+    };
+    let explicit = replay(None, 3)?;
+    assert_ne!(explicit, full);
+    let seeded = replay(Some(42), 3)?;
+    assert_ne!(seeded, replay(Some(42), 1)?);
+    assert_ne!(seeded, replay(Some(43), 3)?);
+    assert_eq!(seeded, replay(Some(42), 3)?);
+    assert_eq!(explicit, replay(None, 3)?);
+
     let file = "tokenizer/tokenizer_config.json";
     let mut config: serde_json::Value = read_json(&path.join(file), Limits::default())?;
     config["model_max_length"] = json!(1_000_000_000);
     write(path, file, config);
     assert!(build(0).is_err());
     build(8)?;
+    Ok(())
+}
+
+#[test]
+fn synthesis_windows_match_full_decode_across_odd_strides() -> Result<()> {
+    use nxrt_mobius::models::diffusion::audio::oobleck::synthesis_window;
+    use nxrt_session::{InferenceSession, Tensor};
+    let root = tempdir()?;
+    let dir = root.path().join("vae");
+    oobleck(&dir, "F32", true, 2);
+    let decoder = crate::audio::oobleck::decode(
+        &dir,
+        Limits::default(),
+        WeightLimits::default(),
+        dance::limits(),
+        Arc::new(Admission),
+    )?;
+    assert!(synthesis_window(dance::limits(), 2, &[1]).is_err());
+    assert!(synthesis_window(dance::limits(), 2, &[256; 8]).is_err());
+    let graph = synthesis_window(dance::limits(), decoder.latent_channels, &decoder.ratios)?;
+    crate::tests::quality::assert_clean(&graph);
+    let mut window = InferenceSession::builder()
+        .model_graph(graph, Arc::new(nxrt_loader::WeightStore::new()))
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+        .build()?;
+    let model = decoder.component;
+    crate::tests::quality::assert_clean(&model.graph);
+    let mut vae = InferenceSession::builder()
+        .model_graph_with_keyed_weights(model.graph, model.weights.keyed_files())
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused()?)
+        .build()?;
+    let frames = 128;
+    let latent = Tensor::from_f32(&[1, 2, frames], &values(2 * frames))?;
+    let full = vae.run(&[("latent", &latent)])?[0].to_vec_f32();
+    let samples = frames * 6 - 2;
+    assert_eq!(full.len(), 2 * samples);
+    for (start, end) in [
+        (0, 1),
+        (357, 401),
+        (360, 402),
+        (samples - 13, samples),
+        (0, samples),
+    ] {
+        let selected = window.run(&[
+            ("latent", &latent),
+            ("start", &Tensor::from_i64(&[], &[start as i64])?),
+            ("end", &Tensor::from_i64(&[], &[end as i64])?),
+        ])?;
+        if end - start < samples {
+            assert!(selected[0].shape[2] < frames);
+        }
+        let a = selected[1].to_vec_i64()[0] as usize;
+        let b = selected[2].to_vec_i64()[0] as usize;
+        assert_eq!(b - a, end - start);
+        let decoded = vae.run(&[("latent", &selected[0])])?[0].to_vec_f32();
+        for (part, reference) in decoded
+            .chunks_exact(decoded.len() / 2)
+            .zip(full.chunks_exact(samples))
+        {
+            assert_eq!(&part[a..b], &reference[start..end], "{start}..{end}");
+        }
+    }
     Ok(())
 }

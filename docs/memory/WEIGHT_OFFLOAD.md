@@ -252,7 +252,7 @@ already carries the range and shape needed to derive expert subranges
 For a host-accessible EP, executor construction aliases aligned initializer bytes
 with a borrowed `DeviceBuffer` rather than allocating and copying them. The comments
 explicitly rely on OS demand paging so weights may exceed RAM
-([executor.rs lines 691-733](../../crates/nxrt-session/src/executor.rs#L691-L733)).
+([executor.rs lines 691-733](https://github.com/justinchuby/nxrt/blob/f0d0890648604d304a8599a63969fdfaf5ad5772/crates/onnx-runtime-session/src/executor.rs#L691-L733)).
 The CPU EP correctly treats borrowed buffers as foreign mmap memory and does not free
 them
 ([provider.rs lines 176-200](../../crates/nxrt-ep-cpu/src/provider.rs#L176-L200)).
@@ -268,10 +268,10 @@ file-backed pages enter RAM on demand and can be reclaimed cleanly.
 The executor still creates one initializer binding for every graph initializer during
 build. Host EPs can borrow mmap, but a non-host EP takes the allocate-and-copy branch,
 which uploads every initializer eagerly
-([executor.rs lines 698-743](../../crates/nxrt-session/src/executor.rs#L698-L743)).
+([executor.rs lines 698-743](https://github.com/justinchuby/nxrt/blob/f0d0890648604d304a8599a63969fdfaf5ad5772/crates/onnx-runtime-session/src/executor.rs#L698-L743)).
 It also owns one EP for the whole plan, not per-node CPU/GPU placement
-([executor.rs lines 220-236](../../crates/nxrt-session/src/executor.rs#L220-L236),
-[lines 677-681](../../crates/nxrt-session/src/executor.rs#L677-L681)). Therefore
+([executor.rs lines 220-236](https://github.com/justinchuby/nxrt/blob/f0d0890648604d304a8599a63969fdfaf5ad5772/crates/onnx-runtime-session/src/executor.rs#L220-L236),
+[lines 677-681](https://github.com/justinchuby/nxrt/blob/f0d0890648604d304a8599a63969fdfaf5ad5772/crates/onnx-runtime-session/src/executor.rs#L677-L681)). Therefore
 partial GPU offload needs both lazy initializer binding and multi-EP/layer placement;
 it cannot be implemented as an allocator tweak.
 
@@ -281,7 +281,7 @@ offers `copy_async` and `Fence`
 [lines 258-295](../../crates/nxrt-ep-api/src/provider.rs#L258-L295)), while the
 CUDA implementation currently performs a synchronous copy and returns an already
 signalled placeholder fence
-([provider.rs lines 220-225](../../crates/nxrt-ep-cuda/src/provider.rs#L220-L225)).
+([provider.rs lines 220-225](https://github.com/justinchuby/nxrt/blob/f0d0890648604d304a8599a63969fdfaf5ad5772/crates/onnx-runtime-ep-cuda/src/provider.rs#L220-L225)).
 True prefetch requires stream-ordered host-to-device copies and awaitable completion.
 
 > **Update (issue #87, Phase-4 mechanism landed).** The placeholder fence is gone.

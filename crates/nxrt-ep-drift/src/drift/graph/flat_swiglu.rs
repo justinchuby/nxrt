@@ -26,10 +26,7 @@ static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
 });
 
 pub(super) struct Pair {
-    pub activation: ValueId,
-    pub gate: ValueId,
-    pub up: ValueId,
-    pub output: ValueId,
+    pub op: fixed::Dense,
     pub private: [NodeId; 2],
     pub swish: Option<NodeId>,
 }
@@ -38,7 +35,7 @@ pub(super) fn recognize(
     graph: &Graph,
     matcher: &MatchSession<'_>,
     mul: &Node,
-    layouts: &HashMap<ValueId, Tensor>,
+    layouts: Option<&HashMap<ValueId, Tensor>>,
     skipped: &std::collections::HashSet<NodeId>,
 ) -> Option<Pair> {
     let native = nxrt_ir::standard_math::is_unit_swiglu(graph, mul);
@@ -88,37 +85,31 @@ pub(super) fn recognize(
             let y = capture_value(&matched, "out")?;
             // Single-use K × N banks must already qualify for direct flat binding.
             let shape = |v| tensor(graph, v).ok().map(|t| t.shape());
-            let Some([1, 1, k, n]) = shape(gw) else {
-                return Ok(true);
-            };
-            let Some(words) = k.checked_mul(n) else {
-                return Ok(true);
-            };
-            if k < 256
-                || k % 64 != 0
-                || n < 128
-                || n % 128 != 0
-                || shape(uw) != shape(gw)
-                || shape(x) != Some([1, 1, 1, k])
-                || ![gw, uw].iter().all(|w| {
-                    layouts
-                        .get(w)
-                        .is_some_and(|t| t.shape() == [1, 1, 1, words])
-                })
-                || !matched.nodes().iter().all(|&id| {
-                    graph.node(id).output_values().all(|v| {
-                        graph.value(v).dtype() == DataType::Float32
-                            && shape(v) == Some([1, 1, 1, n])
-                    })
-                })
-            {
-                return Ok(true);
-            }
-            found = Some(Pair {
+            let op = fixed::Dense {
                 activation: x,
                 gate: gw,
                 up: uw,
                 output: y,
+            };
+            let Some(bank) = op.bank(graph) else {
+                return Ok(true);
+            };
+            if ![gw, uw].iter().all(|w| {
+                graph.inputs().contains(w)
+                    && graph.num_uses(*w) == 1
+                    && !selection::observable(graph, *w)
+                    && layouts
+                        .is_none_or(|map| map.get(w).is_some_and(|t| t.shape() == bank.shape()))
+            }) || !matched.nodes().iter().all(|&id| {
+                graph
+                    .node(id)
+                    .output_values()
+                    .all(|v| graph.value(v).dtype() == DataType::Float32 && shape(v) == shape(y))
+            }) {
+                return Ok(true);
+            }
+            found = Some(Pair {
+                op,
                 private: [gate, up],
                 swish: sw,
             });
@@ -126,6 +117,28 @@ pub(super) fn recognize(
         },
     );
     found
+}
+
+#[derive(Debug, Copy, Clone, PartialEq, Eq)]
+pub(super) enum Implementation {
+    PairedTiles,
+    SeparateProducts,
+}
+
+impl Implementation {
+    // Consult policy only for runnable tiles. Once chosen, a shader
+    // construction error is terminal and must not count as a decline.
+    pub(super) fn select(subgroup: bool, lanes: bool, enabled: impl Fn() -> bool) -> Self {
+        *nxrt_ep_api::registry::select_kernel(
+            &[Self::PairedTiles, Self::SeparateProducts],
+            |entry| match entry {
+                Self::PairedTiles => subgroup && lanes && enabled(),
+                Self::SeparateProducts => true,
+            },
+        )
+        .expect("separate products are always registered")
+        .implementation
+    }
 }
 
 pub(super) fn emit(
@@ -288,6 +301,20 @@ mod tests {
 
     #[test]
     fn only_closed_flat_unit_swish_pairs_fuse() {
+        use Implementation::{PairedTiles, SeparateProducts};
+        let select = |subgroup, lanes, enabled: fn() -> bool| {
+            Implementation::select(subgroup, lanes, enabled)
+        };
+        for (subgroup, lanes) in [(false, true), (true, false)] {
+            assert_eq!(
+                select(subgroup, lanes, || panic!(
+                    "unsupported tiles must not query policy"
+                )),
+                SeparateProducts
+            );
+        }
+        assert_eq!(select(true, true, || false), SeparateProducts);
+        assert_eq!(select(true, true, || true), PairedTiles);
         let flat = Tensor::new([1, 1, 1, 320 * 384], Scalar::F32).unwrap();
         let matches = |g: &Graph, layout: Tensor| {
             let banks = HashMap::from([(g.inputs()[1], flat), (g.inputs()[2], layout)]);
@@ -295,7 +322,7 @@ mod tests {
                 g,
                 &MatchSession::new(g).unwrap(),
                 g.node(g.value(g.outputs()[0]).producer().unwrap()),
-                &banks,
+                Some(&banks),
                 &Default::default(),
             )
             .is_some()
@@ -336,6 +363,22 @@ mod tests {
                 .unwrap();
             assert!(decomposed.nodes().values().any(|n| n.op_type == "SwiGLU"));
             assert!(matches(&decomposed, flat));
+            fixed::FuseDense
+                .run(&mut decomposed, &PassContext::new())
+                .unwrap();
+            assert_eq!(decomposed.nodes().len(), 1);
+            let root = decomposed.nodes().keys().next().unwrap();
+            assert!(standalone_graph_op(&decomposed, decomposed.node(root)));
+            let mut shared = g.clone();
+            shared.add_output(shared.inputs()[1]);
+            fixed::FuseDense
+                .run(&mut shared, &PassContext::new())
+                .unwrap();
+            assert_eq!(shared.nodes().len(), g.nodes().len());
+            let wrong = decomposed.create_value(DataType::Float32, static_shape([384, 320]));
+            decomposed.add_input(wrong);
+            decomposed.replace_input(root, 2, Some(wrong));
+            assert!(fixed::select(&decomposed, decomposed.node(root)).is_none());
             assert!(matches(&g, flat));
             assert!(!matches(
                 &g,
@@ -369,6 +412,28 @@ mod tests {
             let gate = data(k * n, 17);
             let up = data(k * n, 13);
             let result = run_static_metal(&g, &[&x, &gate, &up])?;
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            check_replay(
+                g,
+                crate::fusion::Rules::DriftFlatPair,
+                "DenseSwiGLU",
+                |exe| {
+                    let mut values = [x.clone(), gate.clone(), up.clone(), vec![f32::NAN; n]];
+                    crate::drift::tests::decoder_block::host_run(
+                        exe,
+                        &mut values,
+                        &[0, 1, 2],
+                        &[3],
+                    )?;
+                    for (&v, &reference) in values[3].iter().zip(&result) {
+                        assert!(
+                            (v - reference).abs() <= 1e-5 * (1. + reference.abs()),
+                            "replayed {v} vs {reference}"
+                        );
+                    }
+                    Ok(())
+                },
+            )?;
             for (j, v) in result.into_iter().enumerate() {
                 let dot = |w: &[f32]| {
                     x.iter()

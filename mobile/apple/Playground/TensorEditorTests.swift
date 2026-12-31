@@ -25,7 +25,7 @@ final class TensorEditorTests: XCTestCase {
 
   func testImageInput() async throws {
     let photo = try await Photo.load(nil)
-    let tensor = try await photo.normalized(admission: HostAdmission(limit: 1))
+    let tensor = try await photo.normalized(admission: ConcurrencyLimiter(limit: 1))
     XCTAssertEqual(tensor.shape, [1, 3, 224, 224])
     let values = try tensor.floats()
     let mean: [Float] = [0.485, 0.456, 0.406]

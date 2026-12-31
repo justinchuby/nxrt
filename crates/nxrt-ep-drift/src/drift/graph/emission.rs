@@ -1,7 +1,8 @@
 //! Consume the validated schedule in topological order. Keep port-dependent
 //! upgrades local to the dispatch that can prove their physical layout.
 use super::*;
-pub(super) struct Program {
+pub(super) struct Program<'g> {
+    pub(super) revision: std::borrow::Cow<'g, Graph>,
     pub(super) builder: Builder,
     pub(super) outputs: Vec<Value>,
     pub(super) index_status: GraphIndexStatus,
@@ -22,13 +23,15 @@ struct Scratch<'g> {
     projection_views: HashMap<ValueId, (Value, [i32; 3])>,
     recurrent_value_views: HashMap<ValueId, ([i32; 3], bool)>,
     shared_mask_bounds: HashMap<ValueId, Value>,
-    conv_prefixes: HashMap<NodeId, Value>,
+    conv_prefixes: HashMap<ValueId, (ValueId, Value)>,
+    normalized: HashMap<ValueId, Value>,
     topk_index_limits: HashMap<ValueId, usize>,
     visibility_bounds: HashMap<ValueId, Value>,
     rotary_views: BTreeSet<ValueId>,
     deferred_resizes: HashMap<NodeId, (&'g Node, Value)>,
 }
 struct Emitter<'g, 'env> {
+    revision: private::Revision<'g>,
     plan: plan::Layout<'g>,
     inputs: bindings::Inputs,
     builder: Builder,
@@ -38,15 +41,16 @@ struct Emitter<'g, 'env> {
     #[cfg(feature = "fusion-ablation")]
     api: &'env Api,
 }
-pub(super) fn lower(
-    plan: plan::LoweringPlan<'_>,
+pub(super) fn lower<'g>(
+    plan: plan::LoweringPlan<'g>,
     inputs: bindings::Inputs,
     builder: Builder,
     device_info: &ffi::NxrtDriftDeviceInfo,
     chunk_limit: usize,
     #[cfg(feature = "fusion-ablation")] api: &Api,
-) -> Result<Program> {
+) -> Result<Program<'g>> {
     let mut emitter = Emitter {
+        revision: plan.program,
         plan: plan.layout,
         inputs,
         builder,
@@ -62,8 +66,9 @@ pub(super) fn lower(
     }
     emitter.finish()
 }
-use plan::{Kernel, Operation, PermutedGate, Writeback};
-impl Emitter<'_, '_> {
+pub(super) mod private;
+use plan::Operation;
+impl<'g> Emitter<'g, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
         // Layout-dependent upgrades can claim a later step. Check ownership
@@ -72,57 +77,85 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         match step.op {
+            Operation::Fixed(call) => {
+                let g = self.revision.graph();
+                let node = g.node(call);
+                let selected = self.revision.selected(id);
+                match fixed::select(g, node).ok_or_else(|| {
+                    unsupported(node, "invalid fixed signature or unsupported tensor layout")
+                })? {
+                    fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
+                    fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
+                    fixed::Kernel::ProjectionGate(op) => self.gated_projection(op, selected),
+                    fixed::Kernel::Split(op) => self.split_projection(op, selected),
+                    fixed::Kernel::Qkv(op) => {
+                        let (q, kv) = op.parts();
+                        self.kv_pair(kv, Some(q), selected)
+                    }
+                    fixed::Kernel::Spatial(op) => self.spatial(*op),
+                    fixed::Kernel::State(op) => self.recurrence(call, Some(*op)),
+                    fixed::Kernel::Conv(op) => self.state_conv(call, *op),
+                    fixed::Kernel::Sparse(op) => {
+                        self.attention(call, op.spec, Some((op.indices, op.width)))
+                    }
+                    fixed::Kernel::Expert(op) => self.routed_expert(*op),
+                    fixed::Kernel::Tail(op) => self.stream_tail(call, op),
+                    fixed::Kernel::Slices(op) => self.projection_slices(op),
+                    fixed::Kernel::Mix(op) => self.stream_mix(op),
+                    fixed::Kernel::Visibility(op) => self.visibility(op),
+                    fixed::Kernel::Write(op) => self.writeback(op),
+                    fixed::Kernel::Glu(op) => self.split_gate(call, op, selected),
+                    fixed::Kernel::Rotary(op) => self.rotary(
+                        call,
+                        op.layout(g).ok_or_else(|| {
+                            unsupported(node, "invalid split-half rotary dimensions")
+                        })?,
+                        selected,
+                    ),
+                    fixed::Kernel::RotaryPair(op) => self.rotary_rms(
+                        call,
+                        op.layouts(g).ok_or_else(|| {
+                            unsupported(node, "invalid paired RMS rotary dimensions")
+                        })?,
+                        selected,
+                    ),
+                    fixed::Kernel::Embedding(op) => self.embedding(call, op),
+                    fixed::Kernel::Affine(op) => self.affine(call, op),
+                    fixed::Kernel::Router(op) => self.router(call, op, selected),
+                    fixed::Kernel::Scores(op) => self.packed_rhs(call, op, selected),
+                    fixed::Kernel::Rounded(op) => self.biased_projection(call, op, selected),
+                    fixed::Kernel::ElementsPair(op) => self.scatter_pair(call, op, selected),
+                    fixed::Kernel::TensorPair(op) => self.tensor_scatter_pair(call, op, selected),
+                    fixed::Kernel::Dense(op) => self.flat_pair(call, op, selected),
+                    fixed::Kernel::Index(op) => self.ngram_hash(op, selected),
+                    fixed::Kernel::Ngram(op) => self.ngram_gate(op, selected),
+                    fixed::Kernel::Flat(op) => self.flat_norm(op, selected),
+                    fixed::Kernel::Residual(op) => self.residual_rms(op, selected),
+                    fixed::Kernel::Mixed(op) => self.half_pair(op, selected),
+                    fixed::Kernel::KvPair(op) => self.kv_pair(op, None, selected),
+                    fixed::Kernel::Packed(op) => self.packed_swi_glu(op, selected),
+                    fixed::Kernel::Routed(op) => self.swi_glu_router(call, op, selected),
+                    fixed::Kernel::Gated(op) => self.gated_norm(call, op, selected),
+                    fixed::Kernel::Permuted(op) => self.permuted_gate(op, selected),
+                    fixed::Kernel::Snake(op) => self.snake(op, selected),
+                    fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
+                }
+            }
             Operation::Reserved => Ok(()),
-            Operation::Kernel(kernel) => match *kernel {
-                Kernel::Embedding(value) => self.embedding(id, value),
-                Kernel::Affine(value) => self.affine(id, value),
-                Kernel::Writeback(value) => self.writeback(id, value),
-                Kernel::StreamTail(value) => self.stream_tail(id, value),
-                Kernel::RotaryRms(value) => self.rotary_rms(id, value),
-                Kernel::QkvGate(value) => self.qkv_gate(id, value),
-                Kernel::SwiGluRouter(value) => self.swi_glu_router(value),
-                Kernel::Rotary(value) => self.rotary(id, value),
-                Kernel::Router(value) => self.router(value),
-                Kernel::RoutedExpert(router, down) => self.routed_expert(id, router, down),
-                Kernel::SharedDown(down) => self.emit_operator(id, None, Some(down)),
-                Kernel::Filter(filter) => self.emit_operator(id, Some(filter), None),
-                Kernel::PermutedGate(value) => self.permuted_gate(value),
-                Kernel::PairedProjection(value) => self.paired_projection(id, value),
-                Kernel::PackedRhs(value) => self.packed_rhs(id, value),
-                Kernel::DirectMatMul(value) => self.direct_mat_mul(id, value),
-                Kernel::BiasedProjection(value) => self.biased_projection(value),
-                Kernel::SplitGate(value) => self.split_gate(value),
-                Kernel::FlatPair(value) => self.flat_pair(id, value),
-                Kernel::SampleLogits => self.sample_logits(id),
-                Kernel::ProjectionSlices => self.projection_slices(id),
-                Kernel::NgramGate(value) => self.ngram_gate(value),
-                Kernel::ResidualRms(value) => self.residual_rms(value),
-                Kernel::NgramHash(value) => self.ngram_hash(value),
-                Kernel::FlatNorm(value) => self.flat_norm(value),
-                Kernel::SplitProjection(value) => self.split_projection(id, value),
-                Kernel::KvPair(value) => self.kv_pair(id, value),
-                Kernel::HalfPair(value) => self.half_pair(id, value),
-                Kernel::ScatterPair(value) => self.scatter_pair(value),
-                Kernel::TensorScatterPair(value) => self.tensor_scatter_pair(value),
-                Kernel::PackedSwiGlu(value) => self.packed_swi_glu(value),
-                Kernel::GatedProjection(value) => self.gated_projection(value),
-                Kernel::InputGate(value) => self.input_gate(id, value),
-                Kernel::GatedNorm(value) => self.gated_norm(id, value),
-                Kernel::Snake(value) => self.snake(value),
-                Kernel::L2Norm(value) => self.l2_norm(id, value),
-            },
-            Operation::CausalConv(token) => self.causal_conv(id, token.map(|b| *b)),
-            Operation::Recurrence(payload) => self.recurrence(id, *payload),
-            Operation::Attention(spec, sparse) => self.attention(id, *spec, sparse),
+
+            Operation::SampleLogits => self.sample_logits(id),
+            Operation::CausalConv => self.causal_conv(id),
+            Operation::Recurrence => self.recurrence(id, None),
+            Operation::Attention(spec) => self.attention(id, *spec, None),
             Operation::ConvPrefix(prefix) => self.conv_prefix(id, prefix),
-            Operation::Visibility => self.visibility(id),
             Operation::View => self.view(id),
             Operation::Layout => self.layout(id),
             Operation::Standard => self.operator(id),
         }
     }
-    fn finish(self) -> Result<Program> {
+    fn finish(self) -> Result<Program<'g>> {
         let Self {
+            revision,
             plan,
             inputs,
             mut builder,
@@ -130,6 +163,7 @@ impl Emitter<'_, '_> {
             device_info,
             ..
         } = self;
+        let revision = revision.finish()?;
         let plan::Layout {
             graph,
             tail_layouts,
@@ -185,6 +219,7 @@ impl Emitter<'_, '_> {
             })
             .count();
         Ok(Program {
+            revision,
             builder,
             outputs,
             index_status,

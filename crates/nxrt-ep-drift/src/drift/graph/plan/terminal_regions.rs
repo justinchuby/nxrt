@@ -2,17 +2,16 @@ use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
     pub(super) flat_norms: HashMap<NodeId, FlatStreamRms>,
-    pub(super) fused_ngram_gates:
-        HashMap<NodeId, crate::drift::prologue_fusion::FusedConditionedNgramGate>,
+    pub(super) fused_ngram_gates: HashMap<NodeId, fixed::Ngram>,
     pub(super) fused_residual_add_rms:
         HashMap<NodeId, crate::drift::prologue_fusion::FusedResidualAddRms>,
-    pub(super) fused_ngram_hashes: HashMap<NodeId, crate::drift::prologue_fusion::FusedNgramHash>,
-    pub(super) scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
-    pub(super) tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
+    pub(super) fused_ngram_hashes: HashMap<NodeId, fixed::NgramIndex>,
+    pub(super) scatter_pairs: HashMap<NodeId, fixed::ElementsPair>,
+    pub(super) tensor_scatter_pairs: HashMap<NodeId, fixed::TensorPair>,
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
-    pub(super) flat_pairs: HashMap<NodeId, flat_swiglu::Pair>,
+    pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
     pub(super) split_gates: HashMap<NodeId, math29::split::Gate>,
-    pub(super) biased_projections: HashMap<NodeId, half_projection::Biased>,
+    pub(super) biased_projections: HashMap<NodeId, fixed::Rounded>,
 }
 
 impl Discovery<'_> {
@@ -33,22 +32,22 @@ impl Discovery<'_> {
                     &order_pos,
                     &self.layout.skipped_views,
                 ) {
-                    if !upgrade!(
-                        DriftConditionedNgramGate,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        anchor,
-                        spec.skipped.iter().copied(),
-                        [spec.raw_out, spec.norm_out]
-                    ) {
+                    let Some(raw) = spec.op.raw_out else { continue };
+                    if spec.op.width(graph).is_none()
+                        || !self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, spec.skipped.iter().copied())
+                                .publish([raw, spec.op.norm_out]),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftConditionedNgramGate, api),
+                        )
+                    {
                         continue;
                     }
                     for &fid in &spec.consumed_flat_norms {
                         self.terminal.flat_norms.remove(&fid);
                     }
 
-                    self.terminal.fused_ngram_gates.insert(anchor, spec);
+                    self.terminal.fused_ngram_gates.insert(anchor, spec.op);
                 }
                 for (anchor, spec) in crate::drift::prologue_fusion::match_residual_add_rms(
                     graph,
@@ -57,15 +56,14 @@ impl Discovery<'_> {
                     &order_pos,
                     &self.layout.skipped_views,
                 ) {
-                    if !upgrade!(
-                        DriftResidualAddRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        anchor,
-                        spec.skipped.iter().copied(),
-                        [spec.sum_out, spec.norm_out]
-                    ) {
+                    if fixed::Residual::from_match(&spec).geometry(graph).is_none()
+                        || !self.layout.selection.upgrade(
+                            selection::Candidate::new(anchor, spec.skipped.iter().copied())
+                                .publish([spec.sum_out, spec.norm_out]),
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftResidualAddRms, api),
+                        )
+                    {
                         continue;
                     }
                     self.terminal.flat_norms.remove(&spec.flat_id);
@@ -79,19 +77,19 @@ impl Discovery<'_> {
                 &order_pos,
                 &self.layout.skipped_views,
             ) {
-                if !admit!(
-                    DriftNgramHash,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    anchor,
-                    spec.skipped.iter().copied(),
-                    [spec.present_tokens, spec.indices]
+                let Some(present) = spec.op.present_tokens else {
+                    continue;
+                };
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(anchor, spec.skipped)
+                        .publish([present, spec.op.indices]),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftNgramHash, api),
                 ) {
                     continue;
                 }
 
-                self.terminal.fused_ngram_hashes.insert(anchor, spec);
+                self.terminal.fused_ngram_hashes.insert(anchor, spec.op);
             }
             if graph_timer().is_some() {
                 eprintln!(
@@ -113,36 +111,35 @@ impl Discovery<'_> {
                 &self.layout.in_place_scatter_outputs,
             ) {
                 let (a, b) = (pair.first, pair.anchor);
-                let out_a = graph.node(a).outputs()[0].unwrap();
-                // Delaying a write to b is legal only if no earlier reader needs it.
                 match pair.kind {
-                    scatter_pairs::Kind::Elements
-                        if admit!(
-                            DriftScatterPair,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
+                    scatter_pairs::Kind::Elements => {
+                        if let Some((op, region)) = fixed::ElementsPair::candidate(
+                            graph,
+                            a,
                             b,
-                            [a],
-                            [out_a]
-                        ) =>
-                    {
-                        self.terminal.scatter_pairs.insert(b, (a, b));
+                            &self.layout.packed_update_casts,
+                        ) && self.layout.selection.commit(
+                            region,
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftScatterPair, api),
+                        ) {
+                            self.terminal.scatter_pairs.insert(b, op);
+                        }
                     }
-                    scatter_pairs::Kind::Tensor
-                        if admit!(
-                            DriftTensorScatterPair,
-                            api,
-                            self.layout.selection,
-                            self.layout.skipped_views,
+                    scatter_pairs::Kind::Tensor => {
+                        if let Some((op, region)) = fixed::TensorPair::candidate(
+                            graph,
+                            a,
                             b,
-                            [a],
-                            [out_a]
-                        ) =>
-                    {
-                        self.terminal.tensor_scatter_pairs.insert(b, (a, b));
+                            &self.layout.packed_update_casts,
+                        ) && self.layout.selection.commit(
+                            region,
+                            &mut self.layout.skipped_views,
+                            || enabled!(DriftTensorScatterPair, api),
+                        ) {
+                            self.terminal.tensor_scatter_pairs.insert(b, op);
+                        }
                     }
-                    _ => {}
                 }
             }
             if graph_timer().is_some() {
@@ -254,41 +251,30 @@ impl Discovery<'_> {
                     graph,
                     &self.layout.matcher,
                     graph.node(id),
-                    &self.layout.ordered_weight_layouts,
+                    Some(&self.layout.ordered_weight_layouts),
                     &self.layout.skipped_views,
                 ) {
-                    if !admit!(
-                        DriftFlatPair,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        id,
-                        pair.private.into_iter().chain(pair.swish)
+                    if !self.layout.selection.commit(
+                        selection::Candidate::new(id, pair.private.into_iter().chain(pair.swish)),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftFlatPair, api),
                     ) {
                         continue;
                     }
-                    self.terminal.flat_pairs.insert(id, pair);
+                    self.terminal.flat_pairs.insert(id, pair.op);
                 }
             }
             if graph_timer().is_some() && !self.terminal.flat_pairs.is_empty() {
                 eprintln!("drift-flat-swiglu count={}", self.terminal.flat_pairs.len());
             }
         }
-        let projection_scratch =
-            if device_info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
-                && device_info.max_threads_per_group >= 128
-                && device_info.max_group_size[0] >= 128
-            {
-                device_info.max_workgroup_bytes as usize
-            } else {
-                0
-            };
+        let projection_scratch = half_projection::projection_scratch(device_info);
         self.terminal.split_gates = math29::split::schedule(
             graph,
             &mut self.layout.skipped_views,
             projection_scratch,
             &mut self.layout.selection,
-            || dispatch!(DriftSplitGate, api),
+            |_| enabled!(DriftSplitGate, api),
         );
         self.projection.affine = affine_projection::Plan::find(graph);
         // Packed word inputs cannot fall back to plain FP32. Validate ownership
@@ -329,7 +315,7 @@ impl Discovery<'_> {
                 &self.projection.affine,
                 projection_scratch,
                 &mut self.layout.selection,
-                || dispatch!(DriftHalfBias, api),
+                |_| enabled!(DriftHalfBias, api),
             )
         } else {
             HashMap::new()

@@ -1,15 +1,16 @@
-use std::{collections::HashSet, sync::LazyLock};
+use std::sync::LazyLock;
 
 #[cfg(test)]
 use nxrt_ir::Attribute;
 use nxrt_ir::graph_rewrite::{self, ClosedReplacement, OptimizationPass, PassContext};
-use nxrt_ir::pattern::{BoundaryPolicy, MatchBudgetScope, MatchOptions, MatchSession, Pattern};
+use nxrt_ir::pattern::Pattern;
 use nxrt_ir::{Graph, Node, ValueId};
 
 use crate::fp32_pair;
 
-const DOMAIN: &str = "pkg.nxrt._private.amdgpu";
+use crate::closed::DOMAIN;
 pub(crate) const OP: &str = "SwishMul";
+#[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(include_str!("swiglu.hip"), "\0");
 
 static PATTERN: LazyLock<Pattern> = LazyLock::new(|| {
@@ -30,32 +31,17 @@ impl OptimizationPass for Fuse {
     }
 
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
-        if graph.opset_import("") != Some(crate::ONNX_OPSET) {
-            return Ok(Vec::new());
-        }
-        let session = MatchSession::new(graph)?;
-        let mut claimed = HashSet::new();
-        let mut replacements = Vec::new();
-        for matched in session.find_matches(
-            &PATTERN,
-            MatchOptions {
-                boundary: BoundaryPolicy::OrtBoundary,
-                budget_scope: MatchBudgetScope::Root,
-                ..Default::default()
-            },
-        )? {
+        crate::closed::select(graph, &PATTERN, |matched| {
             if matched.nodes().iter().any(|id| {
                 let node = graph.node(*id);
-                claimed.contains(id)
-                    || node.has_runtime_artifact()
-                    || !node.overload.is_empty()
+                !node.overload.is_empty()
                     || graph.effective_opset(node) != Some(crate::ONNX_OPSET)
                     || match node.op_type.as_str() {
                         "Swish" => nxrt_optimizer::expression::swish_alpha(node) != Some(1.0),
                         _ => !node.attributes.is_empty(),
                     }
             }) {
-                continue;
+                return Ok(None);
             }
             let capture = |name| {
                 matched.value(name).map(|value| {
@@ -73,52 +59,17 @@ impl OptimizationPass for Fuse {
             if (!graph.value(y).is_graph_output() && graph.uses(y).is_empty())
                 || !check_metadata(graph, [gate, up, activated, y])
             {
-                continue;
+                return Ok(None);
             }
-            claimed.extend(matched.nodes().iter().copied());
-            replacements.push(replace(graph, gate, up, y, matched.nodes().to_vec()));
-        }
-        for node in graph.nodes().values() {
-            if !nxrt_ir::standard_math::is_unit_swiglu(graph, node)
-                || graph.effective_opset(node) != Some(crate::ONNX_OPSET)
-            {
-                continue;
-            }
-            let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
-                continue;
-            };
-            if (graph.value(*y).is_graph_output() || !graph.uses(*y).is_empty())
-                && check_metadata(graph, [*gate, *up, *y])
-            {
-                replacements.push(replace(graph, *gate, *up, *y, vec![node.id()]));
-            }
-        }
-        Ok(replacements)
-    }
-}
-
-fn replace(
-    graph: &Graph,
-    gate: ValueId,
-    up: ValueId,
-    y: ValueId,
-    source_nodes: Vec<nxrt_ir::NodeId>,
-) -> ClosedReplacement {
-    let mut replacement = Node::new(
-        graph
-            .value(y)
-            .producer()
-            .expect("matched product has a producer"),
-        OP,
-        vec![Some(gate), Some(up)],
-        vec![y],
-    );
-    replacement.set_domain(DOMAIN);
-    replacement.version = Some(1);
-    replacement.set_required_runtime_artifact(std::sync::Arc::new(Slots { gate, up, y }));
-    ClosedReplacement {
-        source_nodes,
-        replacement,
+            let mut replacement = SwishCall { gate, up, y }.into_node();
+            replacement.set_id(
+                graph
+                    .value(y)
+                    .producer()
+                    .expect("matched product has a producer"),
+            );
+            Ok(Some(replacement))
+        })
     }
 }
 
@@ -131,11 +82,18 @@ fn check_metadata<const N: usize>(graph: &Graph, operands: [ValueId; N]) -> bool
         .all(|&id| fp32_pair::check_values(OP, graph.value(gate), graph.value(id)).is_ok())
 }
 
-#[derive(PartialEq, Eq)]
-struct Slots {
-    gate: ValueId,
-    up: ValueId,
-    y: ValueId,
+nxrt_ir::define_operator!(pub(crate) SwishCall, DOMAIN, OP,1,
+    inputs [gate,up],optional [],outputs [y],optional [],attributes []);
+
+struct DenseSwish;
+impl nxrt_ep_api::registry::KernelSpec for DenseSwish {
+    type Op<'g> = SwishCall;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] =
+        &[nxrt_ir::LayoutConstraint::Contiguous];
+    fn admits(&self, op: &SwishCall, g: &Graph) -> bool {
+        op.y != op.gate && op.y != op.up && check_metadata(g, [op.gate, op.up, op.y])
+    }
 }
 
 pub(crate) fn matches(node: &Node) -> bool {
@@ -147,29 +105,33 @@ pub(crate) fn replay_family(node: &Node) -> bool {
 }
 
 pub(crate) fn check_node(graph: &Graph, node: &Node, opset: u64) -> Result<(), &'static str> {
-    let ([Some(gate), Some(up)], [Some(y)]) = (node.inputs(), node.outputs()) else {
-        return Err("bind the two proved SwishMul operands and one result");
-    };
-    let slots = Slots {
-        gate: *gate,
-        up: *up,
-        y: *y,
-    };
-    if !matches(node)
-        || opset != 1
-        || !node.overload.is_empty()
-        || !node.attributes.is_empty()
-        || !graph.owns_required_runtime_artifact(node)
-        || node.runtime_artifact::<Slots>() != Some(&slots)
+    if opset != 1
+        || graph.opset_import(DOMAIN) != Some(1)
+        || !graph
+            .try_node(node.id())
+            .is_some_and(|live| std::ptr::eq(live, node))
+        || nxrt_ep_api::registry::select_typed_node(&[DenseSwish], graph, node, graph).is_none()
     {
         return Err(
-            "SwishMul requires graph-owned proof and original ordered slots; compile the closed standard Swish and Mul source nodes",
+            "bind a graph-owned revision 1 SwishMul with equal dense FP32 gate, up and result tensors",
         );
     }
-    if !check_metadata(graph, [*gate, *up, *y]) {
-        return Err("bind equally shaped dense FP32 gate, up and result tensors to SwishMul");
-    }
     Ok(())
+}
+
+// Compilation binds the actual request, which can outlive a graph rewrite.
+// Ordered operands are execution facts and must be checked even if both
+// graph revisions independently decode as valid SwishMul calls.
+pub(crate) fn bind_replay(
+    graph: &Graph,
+    node: &Node,
+    opset: u64,
+    inputs: &[Option<ValueId>],
+) -> Result<usize, &'static str> {
+    if node.inputs() != inputs {
+        return Err("SwishMul ordered slots changed after planning; rebuild the replay binding");
+    }
+    replay_width(graph, node, opset)
 }
 
 pub(crate) fn replay_width(graph: &Graph, node: &Node, opset: u64) -> Result<usize, &'static str> {
@@ -277,41 +239,32 @@ mod tests {
         {
             graph.remove_node(source);
         }
+        assert!(replay_family(graph.node(id)));
         assert_eq!(replay_width(&graph, graph.node(id), 1), Ok(9));
+        let bindings = graph.node(id).inputs().to_vec();
+        assert_eq!(bind_replay(&graph, graph.node(id), 1, &bindings), Ok(9));
         graph.set_node_inputs(id, vec![Some(up), Some(gate)]);
         assert!(
-            replay_width(&graph, graph.node(id), 1)
+            bind_replay(&graph, graph.node(id), 1, &bindings)
                 .unwrap_err()
                 .contains("ordered slots")
         );
     }
 
     #[test]
-    fn native_swiglu_has_the_same_ordered_proof() {
-        for (alpha, bad_shape, expected) in [(1., false, 1), (0.5, false, 0), (1., true, 0)] {
-            let mut graph = fixture(false, None, bad_shape, false);
-            let id = graph.value(graph.outputs()[0]).producer().unwrap();
-            let activation = graph
-                .value(graph.node(id).inputs()[0].unwrap())
-                .producer()
-                .unwrap();
-            graph.set_node_inputs(id, graph.inputs().iter().copied().map(Some).collect());
-            graph.remove_node(activation);
-            graph.node_mut(id).set_op_type("SwiGLU");
-            graph
-                .node_mut(id)
-                .attributes_mut()
-                .insert("alpha".into(), Attribute::Float(alpha));
-            let proposals = Fuse.closed_replacements(&graph).unwrap();
-            assert_eq!(proposals.len(), expected);
-            if let Some(proposal) = proposals.first() {
-                assert_eq!(
-                    proposal.replacement.input_values().collect::<Vec<_>>(),
-                    graph.inputs()
-                );
-                assert_eq!(proposal.source_nodes, [id]);
-            }
-        }
+    fn native_swiglu_is_not_a_multi_node_replacement() {
+        // A single standard op is handled directly by replay_width. The
+        // closed-region adapter requires at least two source nodes.
+        let mut graph = fixture(false, None, false, false);
+        let id = graph.value(graph.outputs()[0]).producer().unwrap();
+        let activation = graph
+            .value(graph.node(id).inputs()[0].unwrap())
+            .producer()
+            .unwrap();
+        graph.set_node_inputs(id, graph.inputs().iter().copied().map(Some).collect());
+        graph.remove_node(activation);
+        graph.node_mut(id).set_op_type("SwiGLU");
+        assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
     }
 
     #[test]
@@ -368,6 +321,8 @@ mod tests {
     fn both_operand_orders_require_closed_default_alpha_and_equal_shapes() {
         for (reverse, alpha) in [(false, None), (true, Some(1.0))] {
             let graph = fixture(reverse, alpha, false, false);
+            #[cfg(feature = "fusion-ablation")]
+            crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseSwishMul, 1);
             let [proposal] = Fuse
                 .closed_replacements(&graph)
                 .unwrap()
@@ -384,6 +339,28 @@ mod tests {
             );
             assert_eq!(proposal.source_nodes.len(), 2);
             assert!(check_node(&graph, &proposal.replacement, 1).is_err());
+            let mut graph = graph;
+            let id = proposal.replacement.id();
+            graph.ensure_opset_import(DOMAIN, 1);
+            graph.replace_node(id, proposal.replacement);
+            for source in proposal.source_nodes.into_iter().filter(|&v| v != id) {
+                graph.remove_node(source);
+            }
+            graph.validate().unwrap();
+            let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
+            drop(graph);
+            let mut loaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            let id = loaded.value(loaded.outputs()[0]).producer().unwrap();
+            let n = loaded.node(id);
+            assert_eq!(n.input_values().collect::<Vec<_>>(), loaded.inputs());
+            assert!(!n.has_runtime_artifact());
+            check_node(&loaded, n, 1).unwrap();
+            assert!(check_node(&loaded, n, 2).is_err());
+            loaded
+                .node_mut(id)
+                .attributes_mut()
+                .insert("alpha".into(), Attribute::Float(0.25));
+            assert!(check_node(&loaded, loaded.node(id), 1).is_err());
         }
         for graph in [
             fixture(false, Some(2.0), false, false),
