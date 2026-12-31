@@ -37,7 +37,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 
     data class GenerationView(val status: String, val reason: String?, val maxRows: Long?,
-                              val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?)
+                              val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?, val chat: Boolean?)
 
     private fun generation(views: JSONObject): Map<String, GenerationView> =
         views.keys().asSequence().associateWith { key ->
@@ -46,7 +46,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             fun count(field: String) = if (view.isNull(field)) null else view.getLong(field)
             GenerationView(view.getString("status"), if (view.isNull("reason")) null else view.getString("reason"),
                 count("max_rows"), count("vocab_size"), count("input_rows"),
-                ids?.let { List(it.length()) { i -> it.getLong(i) } })
+                ids?.let { List(it.length()) { i -> it.getLong(i) } },
+                if (view.isNull("chat")) null else view.getBoolean("chat"))
         }
 
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
@@ -183,6 +184,25 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 }
 
+/** A text turn in a complete conversation supplied to a package template. */
+data class ChatMessage(val role: Role, val content: String) {
+    enum class Role(internal val wire: String) { SYSTEM("system"), USER("user"), ASSISTANT("assistant") }
+}
+
+internal fun List<ChatMessage>.messagesJson(): String {
+    val array = JSONArray()
+    for (message in this) {
+        array.put(JSONObject().put("role", message.role.wire).put("content", message.content))
+    }
+    return array.toString()
+}
+
+data class ChatOptions(val maxRenderedBytes: Int, val maxOperations: Long, val toolsJson: String? = null) {
+    init {
+        require(maxRenderedBytes > 0 && maxOperations > 0) { "Choose positive chat byte and operation limits." }
+    }
+}
+
 /** Valid for the lifetime of the inspected Model. */
 class TensorModel internal constructor(private val live: () -> Long) {
     /** Select a generation view on the prepared logits program. Each collection starts fresh. */
@@ -191,6 +211,14 @@ class TensorModel internal constructor(private val live: () -> Long) {
                renderText: Boolean = false, onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
         tokenFlow(live, prompt, interfaceName, maxPromptTokens, maxNewTokens, queueItems, outputBytes,
             samplingJson, renderText, onMetrics)
+
+    /** Render the supplied history with the package template on the same prepared owner. */
+    fun chat(messages: List<ChatMessage>, interfaceName: String, options: ChatOptions,
+             maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2, outputBytes: Int = 4096,
+             samplingJson: String? = null, renderText: Boolean = true,
+             onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
+        tokenFlow(live, messages.messagesJson(), interfaceName, maxPromptTokens, maxNewTokens,
+            queueItems, outputBytes, samplingJson, renderText, onMetrics, options)
 
     /** Select a direct projection of this program for one call, or use its prepared ports. */
     fun run(inputs: Map<String, Tensor>, outputs: List<String>, projection: String? = null): Map<String, Tensor> {

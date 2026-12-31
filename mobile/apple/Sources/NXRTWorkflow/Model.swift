@@ -19,9 +19,10 @@ public final class Model: Sendable {
       public let reason: String?
       public let maxRows, vocabSize, inputRows: Int?
       public let stopIDs: [UInt32]?
+      public let chat: Bool?
 
       private enum CodingKeys: String, CodingKey {
-        case status, reason
+        case status, reason, chat
         case maxRows = "max_rows", vocabSize = "vocab_size", inputRows = "input_rows", stopIDs = "stop_ids"
       }
     }

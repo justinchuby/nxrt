@@ -919,15 +919,21 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareCompletion(JN
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startCompletion(
     JNIEnv *env, jobject, jlong model, jbyteArray key, jbyteArray prompt, jbyteArray sampling,
-    jboolean renderText, jint maxPrompt, jint maxNew, jint items, jint output) {
+    jint renderedBytes, jlong operations, jbyteArray tools, jboolean renderText, jint maxPrompt, jint maxNew, jint items, jint output) {
     return guarded<jlong>(env, [&] {
         if (maxPrompt <= 0 || maxNew <= 0 || items <= 0 || output <= 0)
             throw std::invalid_argument("Use positive completion token and queue limits");
         const auto text = utf8(env, prompt);
         auto holder = std::make_unique<StreamRun>();
         const auto policy = utf8(env, sampling);
+        const auto declarations = tools ? utf8(env, tools) : std::string{};
+        const bool chat = renderedBytes || operations || tools;
+        if (chat && (renderedBytes <= 0 || operations <= 0))
+            throw std::invalid_argument("Use positive chat byte and operation limits");
+        const NxrtChatOptions options{static_cast<size_t>(renderedBytes), static_cast<uint64_t>(operations),
+                                      tools ? declarations.c_str() : nullptr};
         check(env, nxrt_start_completion(reinterpret_cast<NxrtModel *>(model), key ? utf8(env, key).c_str() : nullptr,
-            reinterpret_cast<const uint8_t *>(text.data()), text.size(),
+            chat ? &options : nullptr, reinterpret_cast<const uint8_t *>(text.data()), text.size(),
             reinterpret_cast<const uint8_t *>(policy.data()), policy.size(), renderText, maxPrompt, maxNew, items, output, &holder->run));
         check(env, nxrt_stream_waiter(holder->run, &holder->input));
         check(env, nxrt_stream_waiter(holder->run, &holder->output));

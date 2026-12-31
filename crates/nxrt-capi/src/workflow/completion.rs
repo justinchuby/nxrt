@@ -41,19 +41,32 @@ pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut 
 }
 
 /// Start one independent completion with a fixed UTF-8 prompt.
+/// Positive bounds for rendering a package-owned conversation template.
+/// Optional tools_json is a NUL-terminated UTF-8 JSON tool declaration.
+#[repr(C)]
+pub struct NxrtChatOptions {
+    pub max_rendered_bytes: usize,
+    pub max_operations: u64,
+    pub tools_json: *const std::ffi::c_char,
+}
+
 /// Supply a v3 generation interface on a prepared tensor program to receive
 /// token events. Set render_text to 1 for generated UTF-8 replacement snapshots
 /// or 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
+/// Pass null chat for a raw prompt. With chat options, supply a named v3
+/// interface and a UTF-8 JSON array of role/content messages in prompt.
 /// Pass a UTF-8 JSON sampling object to replace the package policy for this
 /// request, or zero sampling bytes to use the package policy. Include a seed
 /// in the sampling object for reproducible categorical selection.
 /// # Safety
-/// Borrow the optional NUL-terminated UTF-8 interface name, exclusive model and writable out slot. Prompt and
+/// Borrow the optional NUL-terminated UTF-8 interface name, chat options
+/// and their strings, exclusive model and writable out slot. Prompt and
 /// nonempty sampling buffers must be readable for their declared byte lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_start_completion(
     model: *mut NxrtModel,
     interface_name: *const std::ffi::c_char,
+    chat: *const NxrtChatOptions,
     prompt: *const u8,
     length: usize,
     sampling: *const u8,
@@ -71,6 +84,9 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared completion model"))?;
+            if !chat.is_null() && interface_name.is_null() {
+                return Err(invalid("select a named v3 generation interface for chat"));
+            }
             if !matches!(render_text, 0 | 1) || (render_text != 0 && interface_name.is_null()) {
                 return Err(invalid(
                     "set render_text to 0 or, for a named generation interface, 1",
@@ -107,9 +123,29 @@ pub unsafe extern "C" fn nxrt_start_completion(
                     let request = TokenStream {
                         render_text: render_text != 0,
                         interface: super::text(interface_name)?.to_owned(),
-                        prompt: TokenPrompt::Text {
-                            prompt: prompt.to_owned(),
-                            max_tokens: max_prompt_tokens,
+                        prompt: if let Some(chat) = chat.as_ref() {
+                            let limits = nxrt_engine::application::TemplateLimits {
+                                max_output_bytes: positive(
+                                    chat.max_rendered_bytes,
+                                    "max_rendered_bytes",
+                                )?,
+                                max_operations: std::num::NonZeroU64::new(chat.max_operations)
+                                    .ok_or_else(|| {
+                                        invalid("chat max_operations must be positive")
+                                    })?,
+                            };
+                            let tools = if chat.tools_json.is_null() {
+                                None
+                            } else {
+                                Some(super::text(chat.tools_json)?)
+                            };
+                            TokenPrompt::chat_json(prompt, tools, limits, max_prompt_tokens)
+                                .map_err(|e| invalid(format!("chat: {e:#}")))?
+                        } else {
+                            TokenPrompt::Text {
+                                prompt: prompt.to_owned(),
+                                max_tokens: max_prompt_tokens,
+                            }
                         },
                         limit: max_new_tokens.get(),
                         selection,

@@ -572,6 +572,26 @@ pub enum TokenPrompt {
     },
 }
 
+impl TokenPrompt {
+    /// Decode a JSON array of messages for bindings, keeping the template and
+    /// tokenization policy on the selected model owner.
+    pub fn chat_json(
+        messages: &str,
+        tools_json: Option<&str>,
+        limits: nxrt_model_io::TemplateLimits,
+        max_tokens: std::num::NonZeroUsize,
+    ) -> Result<Self> {
+        let messages: Vec<nxrt_model_io::ChatMessage> = serde_json::from_str(messages)
+            .context("supply a JSON array of chat messages with role and content")?;
+        Ok(Self::Chat {
+            messages,
+            tools_json: tools_json.map(str::to_owned),
+            limits,
+            max_tokens,
+        })
+    }
+}
+
 /// Request-local generation over a prepared logits program. Held output
 /// leases count against both bounds until the caller releases them.
 pub struct TokenStream {

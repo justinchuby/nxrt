@@ -252,6 +252,31 @@ fn generation_reopens_moved_archive_with_both_selection_policies() -> Result<()>
 }
 
 #[test]
+fn binding_chat_json_preserves_utf8_and_rejects_incomplete_turns() -> Result<()> {
+    use crate::application::{ChatMessage, TokenPrompt};
+    let parse = |messages: &str| {
+        TokenPrompt::chat_json(messages, None, chat_limits(), std::num::NonZeroUsize::MIN)
+    };
+    for broken in ["{", "{}", r#"[{"role":"user"}]"#, r#"[{"content":"a"}]"#] {
+        let error = parse(broken).err().expect("invalid turn");
+        assert!(format!("{error:#}").contains("role and content"));
+    }
+    let TokenPrompt::Chat { messages, .. } =
+        parse(r#"[{"role":"user","content":"你好🌞\n\"a\""},{"role":"assistant","content":"k"}]"#)?
+    else {
+        bail!("expected chat input")
+    };
+    assert_eq!(
+        messages,
+        [
+            ChatMessage::user("你好🌞\n\"a\""),
+            ChatMessage::assistant("k")
+        ]
+    );
+    Ok(())
+}
+
+#[test]
 fn chat_assets_are_confined_and_checked_before_publication() -> Result<()> {
     let doc = DECL.replace("tokenizer: text.json", "tokenizer: text.json\n      chat: {template: ../dialog.jinja, add_special: false, parse_special: false}");
     let error = parse(&doc, Limits::default()).err().unwrap();

@@ -18,6 +18,7 @@ interfaces:
     contract: pkg.nxrt.text.generate@1
     parameters:
       tokenizer: text.json
+      chat: {template: dialog.jinja, add_special: false, parse_special: false}
       add_special: false
       parse_special: false
       ids: ids

@@ -1,18 +1,7 @@
 import CNXRT
 import Foundation
 import NXRT
-
-/// A text turn in a complete conversation supplied to a package template.
-public struct ChatMessage: Encodable, Sendable, Equatable {
-  public enum Role: String, Encodable, Sendable { case system, user, assistant }
-  public let role: Role
-  public let content: String
-
-  public init(_ role: Role, _ content: String) {
-    self.role = role
-    self.content = content
-  }
-}
+import NXRTWorkflow
 
 fileprivate enum Prompt: Sendable {
   case raw(String)

@@ -16,13 +16,6 @@ import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import kotlinx.coroutines.withContext
-import org.json.JSONArray
-import org.json.JSONObject
-
-/** A text turn in a complete conversation supplied to a package template. */
-data class ChatMessage(val role: Role, val content: String) {
-    enum class Role(internal val wire: String) { SYSTEM("system"), USER("user"), ASSISTANT("assistant") }
-}
 
 /** Directory claims only. Load the verified package before trusting its contents. */
 class PackagePreview private constructor(
@@ -98,11 +91,7 @@ class GenerationModel private constructor() : Closeable {
     fun chat(messages: List<ChatMessage>, maxNewTokens: Int = 128): Flow<GenerationEvent> {
         val history = messages.toList()
         return stream(maxNewTokens, chat = true) {
-            val array = JSONArray()
-            for (message in history) {
-                array.put(JSONObject().put("role", message.role.wire).put("content", message.content))
-            }
-            array.toString()
+            history.messagesJson()
         }
     }
 
