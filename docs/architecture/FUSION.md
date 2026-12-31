@@ -1507,7 +1507,7 @@ backend and run the ignored Drift suite through the machine queue.
 ```sh
 tq run cargo test --lib -p nxrt-ep-drift --features fusion-ablation -- \
   --ignored --test-threads=1 --skip causal_conv::state::tests::probe:: \
-  --skip whole_graph_original_gguf_q8_projection
+  --skip whole_graph_original_gguf_q8_projection --skip source_ablation_matrix
 ```
 
 The first three rows exercise serialization, source destruction, reload,
@@ -1615,12 +1615,83 @@ The small forward Conv was slower with the fold in all three runs.
 Keep profitability open. These are within-build comparisons including
 session overhead. They do not bound changes between revisions.
 
-An additional dynamic-plugin sweep verified 21 compiler controls for
-rounded projections, split gates, dense pairs and both scatter families
-(maximum absolute error 3.73e-9). The corresponding 21 provider rewrite
-controls were unverified because the partition compiler saw the original
-graph. Keep the in-process checks for those graph passes. Do not combine
-the two routes into a single hit count.
+#### Drift projection, gate and scatter matrix
+
+The [matrix](../../scripts/check_drift_ablation.py) uses the same 21
+opset 29 models in three independent comparisons. The dynamic plugin
+receives the source graph and cannot verify in-process graph passes.
+Each row checks the exact rule, the active change, the disabled skips
+and the output of every arm. Dense SwiGLU allows 1e-6 absolute error.
+All other cases require exact numerical equality.
+
+| Wire operator | In-process rewrite | Compiler in both modes |
+| --- | --- | --- |
+| RoundedProjection | DriftRoundedProjectionFusion | DriftHalfBias |
+| SplitGLU and ProjectedGLU | DriftSplitGluFusion | DriftSplitGate |
+| DenseSwiGLU | DriftDenseSwiGluFusion | DriftFlatPair |
+| ScatterElementsPair | DriftScatterElementsFusion | DriftScatterPair |
+| TensorScatterPair | DriftTensorScatterFusion | DriftTensorScatterPair |
+
+The rewrite arm requires the expected private call to disappear when
+disabled. The compiler arm keeps the graph unchanged and requires different
+executable partitions. Disabling DriftHalfBias on the plugin's residual
+source declines two candidates, the full chain followed by the shorter
+bias epilogue. The in-process compiler sees one lowered call.
+
+The [host CI check](../../.github/workflows/fusion-registry.yml) generates
+the same models with `--fixtures`. It verifies the disabled graph stays
+byte-identical, runs each enabled pass, checks typed selection and reloads
+the result into the direct planner. This check excludes execution.
+
+On an Apple Silicon Mac with the trusted Metal backend path in
+`NXRT_ML_DRIFT_BACKEND_LIBRARY` and Python with numpy and onnx installed, run the matrix as follows.
+
+```sh
+cargo build --locked --release -p nxrt-bench --no-default-features --features ablate-drift --bin nxrt-bench
+cargo build --locked --release -p nxrt-ep-drift --features fusion-ablation
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
+for i in 1 2 3; do
+  tq run python3 scripts/check_drift_ablation.py --bench target/release/nxrt-bench \
+    --library "$PWD/target/release/libnxrt_ep_drift.dylib" --runs 51 || exit 1
+done
+```
+
+Release code at 5e85da8ec passed 189 comparisons on Metal. Maximum
+absolute errors were 1.86e-9 for rewrites, 1.49e-8 for in-process compiler
+choices and 3.73e-9 for plugin compiler choices. Times are enabled/disabled
+microseconds per session run, the median of three medians. Each comparison
+used five warmups then 51 alternating-order pairs.
+
+| Case | Rewrite | Compiler | Plugin |
+| --- | ---: | ---: | ---: |
+| RoundedProjection-fp16-bias | 349/673 | 361/362 | 368/368 |
+| RoundedProjection-fp16-residual | 366/1044 | 370/376 | 374/376 |
+| SplitGLU-fp16-GeGLU | 315/654 | 317/350 | 315/343 |
+| SplitGLU-fp16-SwiGLU | 311/312 | 317/336 | 316/343 |
+| ProjectedGLU-fp16-GeGLU | 318/969 | 338/361 | 340/357 |
+| ProjectedGLU-fp16-SwiGLU | 326/656 | 328/348 | 336/355 |
+| RoundedProjection-bf16-bias | 356/699 | 357/360 | 361/368 |
+| RoundedProjection-bf16-residual | 351/1011 | 367/375 | 365/375 |
+| SplitGLU-bf16-GeGLU | 306/647 | 318/346 | 318/349 |
+| SplitGLU-bf16-SwiGLU | 319/323 | 312/332 | 323/341 |
+| ProjectedGLU-bf16-GeGLU | 340/1008 | 341/362 | 345/361 |
+| ProjectedGLU-bf16-SwiGLU | 334/666 | 336/350 | 341/358 |
+| DenseSwiGLU-native | 322/648 | 334/412 | 348/370 |
+| DenseSwiGLU-reverse | 342/960 | 354/653 | 357/387 |
+| ScatterElementsPair-shared | 383/637 | 392/394 | 380/383 |
+| ScatterElementsPair-separate | 376/633 | 388/393 | 389/392 |
+| ScatterElementsPair-half | 309/1124 | 311/325 | 332/338 |
+| TensorScatterPair-zero | 349/596 | 374/379 | 368/376 |
+| TensorScatterPair-linear | 378/627 | 386/392 | 382/383 |
+| TensorScatterPair-circular | 379/617 | 385/392 | 380/389 |
+| TensorScatterPair-half | 317/1156 | 322/336 | 340/348 |
+
+Across the 63 enabled sessions per route, median session construction
+took 2.37, 1.97 and 64.54 ms respectively. Median first runs took 8.44,
+8.33 and 8.66 ms. Each process builds the enabled session first, so startup
+includes different initialization and cache costs across arms. The script
+reports both arms separately. Small steady-state differences can reflect
+noise. These within-build comparisons do not establish parity across commits.
 
 #### Release ablation sample
 

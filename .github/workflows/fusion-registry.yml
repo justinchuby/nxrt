@@ -7,6 +7,7 @@ on:
       - 'crates/nxrt-session/tests/**'
       - 'scripts/check_fusion_registry.py'
       - 'scripts/check_cpu_ablation.py'
+      - 'scripts/check_drift_ablation.py'
       - 'scripts/fusion_probe.c'
       - 'scripts/check_fusion_patterns.py'
       - '.github/workflows/fusion-registry.yml'
@@ -44,11 +45,19 @@ jobs:
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
           cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
-          cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt
+          cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay::
           cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
           cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
           cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
           cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
+      - name: Verify Drift rewrite controls and replay without a GPU
+        run: |
+          set -o pipefail
+          export NXRT_DRIFT_TEST_MODELS="$RUNNER_TEMP/drift-matrix"
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --fixtures "$NXRT_DRIFT_TEST_MODELS"
+          cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \
+            --ignored --exact drift::graph::fixed::source_ablation_matrix | tee "$RUNNER_TEMP/drift-matrix.log"
+          grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/drift-matrix.log"
       - name: Verify actual CPU plans and outputs
         run: |
           cargo build --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench
