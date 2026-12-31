@@ -362,7 +362,6 @@ impl Discovery<'_> {
                 matched_conv_la.push((
                     la_id,
                     FusedConvLa {
-                        conv_id,
                         conv_x: *conv_x,
                         conv_w: *conv_w,
                         conv_past: *conv_past,

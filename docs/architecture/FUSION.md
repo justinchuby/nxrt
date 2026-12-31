@@ -438,12 +438,20 @@ A bypassed producer is reconstructed in the body and can still have external
 readers. Interior omitted slots stay in the body. An indexed graph attribute
 takes precedence over a load-time inline copy.
 
-[Drift's catalog](../../crates/nxrt-ep-drift/src/drift/graph/emission/private.rs)
-contracts disjoint winners in one pass. A packed bias or convolution upgrade
-rebuilds its definition from the original revision. Reopening expands the
-definition and repeats discovery, so a different device or disabled fusion
-can choose a different implementation. A private name alone never authorizes
-a fast path. Physical views, scheduling and scratch lifetimes stay local.
+[Drift's typed dispatch](../../crates/nxrt-ep-drift/src/drift/graph/fixed.rs)
+contracts disjoint winners together. The schedule stores the replacement
+node, with weights and live state on explicit ports. The EP decodes that
+signature again at emission. For instance, a routed expert retains its
+packed bank metadata, and sparse attention carries the index tensor and key
+count. Layout-dependent upgrades use the same signature checks. A shared
+expert edge may disappear only when the producer and writeback jointly
+internalize a private result. Device bindings and scratch stay local.
+
+The migration batch includes rounded projections, split and projected GLU,
+rotary layout and its paired form, affine banks, packed scores, routers,
+stream readout and writeback, grouped experts, sparse attention, recurrent
+state, causal convolution and spatial kernels. Coverage of the implementation
+does not establish a speedup or successful replay. Record those separately.
 
 Use [layout analysis](../../crates/nxrt-optimizer/src/layout.rs) to test
 alternatives while borrowing the graph. Drop it before rewriting. Offers
@@ -1431,3 +1439,84 @@ also passed.
 Graph-off includes partition scheduling, expansion and standalone
 index processing. These measurements do not establish a stable
 kernel-only improvement or a model-level speedup.
+
+### Drift fixed operator migration batch
+
+This batch removes the compiler proof enum and body expansion from Drift.
+It keeps typed selection separate from the graph matcher. The executable
+revision contains ports and attributes, including the live state results.
+The binding phase may still extend a winner. The extension uses the original
+selection and the same port validation as the initial batch.
+
+| Area | Signature and admission | Evidence to reproduce |
+| --- | --- | --- |
+| Rounded Gemm, bias and residual | [RoundedProjection](../../crates/nxrt-ep-drift/src/drift/graph/fixed/rounded.rs) | `metal_residual_projection_keeps_both_rounding_points` |
+| Split and projected GeGLU and SwiGLU | [GLU](../../crates/nxrt-ep-drift/src/drift/graph/math29/split/wire.rs) | `metal_projected_gate_preserves_both_rounding_points` |
+| Partial rotary and paired RMS | [Rotary](../../crates/nxrt-ep-drift/src/drift/graph/fixed/rotary.rs) | `metal_v5_whole_graph_rms_rotary_and_scatter_pair` and `metal_v5_whole_graph_swiglu_router_and_rotary_pair` |
+| Affine product and embedding, packed scores, normalized router | [Banks](../../crates/nxrt-ep-drift/src/drift/graph/fixed/banks.rs) | `metal_affine_projection`, `metal_affine_embedding`, `metal_broadcast_matmul_reads_packed_f16_rows`, `metal_v5_whole_graph_router_preserves_ties_and_denominator_floor` |
+| Stream tail and writeback | [Streams](../../crates/nxrt-ep-drift/src/drift/graph/fixed/streams.rs) | `metal_v5_stream_tail_preserves_shared_projection` and `metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate` |
+| Routed experts, shared down, sparse attention | [Compound](../../crates/nxrt-ep-drift/src/drift/graph/fixed/compound.rs) | `metal_v5_whole_graph_router_packed_grouped`, `metal_v5_whole_graph_grouped_shared_down`, `metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference` |
+| Token-major convolution, channel parts, input prefix and linear attention | [State](../../crates/nxrt-ep-drift/src/drift/graph/fixed/sequence.rs) | `metal_v5_causal_conv_token_major_valid_tokens_matches_unpadded_state`, `metal_v5_causal_conv_normalizes_two_parts_and_preserves_history`, `metal_v5_whole_graph_conv_la_gated_rms` |
+| OHWI filters, doubled nearest resize and GroupSwish | [Spatial](../../crates/nxrt-ep-drift/src/drift/graph/fixed/spatial.rs) | `metal_spatial_group_matches_unfused_rounding` and the graph convolution suite. Per-winner hit evidence remains open. |
+
+Run the host suites with `cargo test --lib -p nxrt-optimizer -p nxrt-ep-drift --features fusion-ablation`.
+On Apple Silicon set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to the trusted Metal
+backend and run the ignored Drift suite through the machine queue.
+
+```sh
+tq run cargo test --lib -p nxrt-ep-drift --features fusion-ablation -- \
+  --ignored --test-threads=1 --skip causal_conv::state::tests::probe:: \
+  --skip whole_graph_original_gguf_q8_projection
+```
+
+The first three rows exercise serialization, source destruction, reload,
+direct compilation with a discovery counter and enabled/disabled execution.
+The remaining rows list execution tests. They do not prove independent
+replay of each signature, alternate physical kernels on every device, or
+ablation of each serialized form. Mixed graphs with unsupported residual
+operators can still require planning. Late signatures need a separate
+post-binding export check.
+
+#### Release ablation sample
+
+Use opset 29 and FP16 and BF16. For projection use X [1,129,128],
+W [136,128], Gemm with transB=1, explicit vector Add, then optionally
+add a residual in the output shape. For GLU use [1,128,128], optionally
+project through a square Gemm with transB=1. Slice the last dimension at
+64. Use ordinary order for SwiGLU and reversed order with a vector bias
+before splitting for GeGLU. For each input use the flat sequence
+`((i * 37 % 151) - 75) / 83` rounded to the storage type.
+
+Run `nxrt-bench ablate --ep drift --exact --warmup 15 --runs 151` with
+`--library`, `--model`, a raw `--input name=file` per port and
+`--fusion drift/<rule>`. Disable the Metal disk cache for both arms.
+The table gives the median ratio of default to disabled warmed latency
+across four processes per shape and dtype. All 96 comparisons observed
+one change, one skip, distinct plans and zero maximum absolute error.
+
+| Rule | Comparisons | Median ratio |
+| --- | ---: | ---: |
+| DriftRoundedProjectionFusion | 16 | 0.429 |
+| DriftHalfBias | 16 | 0.988 |
+| DriftSplitGluFusion | 32 | 0.486 |
+| DriftSplitGate | 32 | 0.951 |
+
+Graph controls include partition overhead. The old build failed to report
+a changed rule on the rounded projection fixture, so that cross-revision
+comparison is excluded. These samples cannot establish model throughput,
+a cross-revision regression bound, or coverage beyond these four controls.
+
+The broader Metal run passed 210 tests, excluding four measurement probes
+and the external GGUF fixture. The decoder-block test compares provider
+and whole-graph binding results exactly. It retains the 1e-5 bound versus
+serial FP32 arithmetic and requires exact K/V. The observed whole versus
+serial maximum was 1.86e-9.
+
+**Known cache issue.** The 24 new controls and 14 scatter controls passed
+with the existing default disk cache. A separate DenseSwiGLU control emitted
+verified output but the process crashed during Metal binary archive teardown.
+Two earlier executables and the candidate each failed twice with the same
+existing cache. With an isolated directory or disk caching disabled, all
+42 controls passed (maximum absolute error 1.49e-8). Keep failed processes
+out of timing results. No cache was deleted and this migration does not
+change the native archive implementation.

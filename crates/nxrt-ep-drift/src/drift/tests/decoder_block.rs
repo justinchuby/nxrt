@@ -400,10 +400,16 @@ fn metal_v5_decoder_block_graph_boundary() -> anyhow::Result<()> {
         .collect();
     eprintln!("decoder-block-probe mode=provider-tensor-body sample=1");
     kernel.execute(&views, &mut mut_views)?;
-    for (actual, expected) in body_results.iter().zip(&expected) {
-        assert_eq!(actual, expected);
+    // Compare the two bindings of the same fused program exactly. Its
+    // reduction order can differ from the serial reference, whose error
+    // bound was checked above. Both K/V ports remain exact against serial.
+    for (slot, actual) in results.into_iter().zip(&body_results) {
+        assert_eq!(
+            actual, &values[slot],
+            "provider tensor-body output {slot} differs from whole-graph execution"
+        );
     }
-    println!("decoder-block parity mode=provider-tensor-body output_and_kv=exact");
+    println!("decoder-block parity mode=provider-tensor-body reference=whole output_and_kv=exact");
     Ok(())
 }
 
@@ -6761,6 +6767,28 @@ fn check_partial_rotary_shape(
             };
         }
     }
+    #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+    crate::drift::graph::check_replay(
+        g.clone(),
+        crate::fusion::Rules::DriftRotaryLayout,
+        "RotaryLayout",
+        |exe| {
+            let mut data = vec![xv.clone(), sv.clone(), cv.clone(), snv.clone()];
+            let expected = [exp.clone()];
+            let n = data.len();
+            data.extend(expected.iter().map(|v| vec![f32::NAN; v.len()]));
+            host_run(
+                exe,
+                &mut data,
+                &(0..n).collect::<Vec<_>>(),
+                &(n..n + expected.len()).collect::<Vec<_>>(),
+            )?;
+            for (a, b) in data[n..].iter().zip(expected) {
+                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(o_rot.host_bytes()?, &exp) < 1e-4,
         "Fused RMS+RoPE mismatch"
@@ -7465,6 +7493,35 @@ fn check_rotary_pair_shape(
         }
         exp
     };
+    #[cfg(all(target_os = "macos", feature = "fusion-ablation"))]
+    crate::drift::graph::check_replay(
+        gr.clone(),
+        crate::fusion::Rules::DriftRotaryRms,
+        "RotaryRmsPair",
+        |exe| {
+            let mut data = vec![
+                xqv.clone(),
+                xkv.clone(),
+                sqv.clone(),
+                skv.clone(),
+                cv.clone(),
+                snv.clone(),
+            ];
+            let expected = [ref_rms_rope(&xqv, &sqv, hq), ref_rms_rope(&xkv, &skv, hk)];
+            let n = data.len();
+            data.extend(expected.iter().map(|v| vec![f32::NAN; v.len()]));
+            host_run(
+                exe,
+                &mut data,
+                &(0..n).collect::<Vec<_>>(),
+                &(n..n + expected.len()).collect::<Vec<_>>(),
+            )?;
+            for (a, b) in data[n..].iter().zip(expected) {
+                assert!(a.iter().zip(b).all(|(x, y)| (x - y).abs() < 1e-4));
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(out_q.host_bytes()?, &ref_rms_rope(&xqv, &sqv, hq)) < 1e-4,
         "RotaryRmsPair Q mismatch"

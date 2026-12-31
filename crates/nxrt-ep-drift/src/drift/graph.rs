@@ -44,11 +44,12 @@ pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
-pub(crate) use fixed::FuseDense;
 pub(crate) use fixed::FuseIndex;
+pub(crate) use fixed::FuseRotary;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
+pub(crate) use fixed::{FuseDense, FuseRounded};
 pub(crate) use fixed::{FuseElementsPair, FuseTensorPair};
 pub(crate) use fixed::{
     FuseJoint, FuseMixed, FusePacked, FuseProjectionPair, FuseQ8Gate, FuseQ8Pair, FuseRouter,
@@ -63,6 +64,7 @@ mod half_layout;
 mod half_projection;
 mod half_rms;
 mod math29;
+pub(crate) use math29::split::wire::FuseSplitGlu;
 pub(crate) mod prefix;
 mod row_layer;
 mod snake;
@@ -339,13 +341,11 @@ fn compile_graph(
     let api = &stage;
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
-    let expanded;
     let prepared;
     let plan = if let Some(lowered) = plan::lowered(graph, subgroup)? {
         lowered
     } else {
-        expanded = emission::private::reopen(graph)?;
-        prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
+        prepared = prepare::prepare(api, &device_info, subgroup, graph)?;
         plan::discover(
             prepared.as_ref(),
             &device_info,
@@ -520,7 +520,28 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
-        "ScatterElementsPair"
+        "Filter"
+        | "GroupSwish"
+        | "ResizeConv"
+        | "ConvInputPrefix"
+        | "ConvChannelParts"
+        | "TokenMajorConv"
+        | "LinearAttention"
+        | "StreamTail"
+        | "Writeback"
+        | "SharedDown"
+        | "RoutedExpert"
+        | "SparseAttention"
+        | "AffineProjection"
+        | "AffineEmbedding"
+        | "NormalizedRouter"
+        | "PackedRhsScores"
+        | "RotaryLayout"
+        | "RotaryRmsPair"
+        | "SplitGLU"
+        | "ProjectedGLU"
+        | "RoundedProjection"
+        | "ScatterElementsPair"
         | "TensorScatterPair"
         | "DenseSwiGLU"
         | "NgramIndex"

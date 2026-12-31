@@ -144,53 +144,14 @@ impl Discovery<'_> {
                 }
             }
         }
-        // Merge paired single-row QSA `RMSNorm+RoPE` layouts sharing (cos, sin, width, rotary).
-        {
-            let mut by_key: HashMap<(ValueId, ValueId, i32, usize), Vec<NodeId>> = HashMap::new();
-            for &nid in &self.order {
-                if let Some(layout) = self.gate.rotary_layouts.get(&nid)
-                    && layout.rms.is_some()
-                    && let Ok(out_t) = tensor(graph, layout.output)
-                    && let [1, 1, _, width] = out_t.shape()
-                {
-                    by_key
-                        .entry((layout.cos, layout.sin, width, layout.rotary))
-                        .or_default()
-                        .push(nid);
-                }
-            }
-            for (_, ids) in by_key {
-                for chunk in ids.chunks_exact(2) {
-                    let (a_id, b_id) = (chunk[0], chunk[1]);
-                    let out_a = self.gate.rotary_layouts[&a_id].output;
-                    let a_used_before_b = graph
-                        .consumers(out_a)
-                        .into_iter()
-                        .any(|cid| order_pos.get(&cid).is_some_and(|&p| p < order_pos[&b_id]));
-                    if a_used_before_b {
-                        continue;
-                    }
-                    if !upgrade!(
-                        DriftRotaryRms,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        b_id,
-                        [a_id],
-                        [out_a]
-                    ) {
-                        continue;
-                    }
-                    if let (Some(la), Some(lb)) = (
-                        self.gate.rotary_layouts.remove(&a_id),
-                        self.gate.rotary_layouts.remove(&b_id),
-                    ) {
-                        self.gate.rotary_rms_pairs.insert(b_id, (la, lb));
-                    }
-                }
-            }
-        }
-
+        self.gate.rotary_rms_pairs = fixed::rotary::combine(
+            graph,
+            &self.order,
+            &mut self.layout.selection,
+            &mut self.layout.skipped_views,
+            &mut self.gate.rotary_layouts,
+            |_| enabled!(DriftRotaryRms, api),
+        );
         Ok(())
     }
 }

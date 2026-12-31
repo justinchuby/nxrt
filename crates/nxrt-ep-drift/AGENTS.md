@@ -55,14 +55,12 @@ larger proposal is disabled. Check plan parity and actual emitted dispatches.
 
 ## Typed lowering
 
-Register semantic contractions in `drift/graph/emission/private.rs` or
-provide a fixed private schema. Keep operands and definitions in ONNX. On
-reopen, rederive device facts and ownership. Late upgrades must update the
-independent body. Never persist a match, storage view or source arena ID.
-Exercise the same selection and rewrite API in tests and production. A wire
-round trip through expansion proves fallback only. For direct lowering, drop
-the producing graph and match state and assert that semantic discovery never
-runs when executing the serialized private call on a supported device.
+Represent semantic contractions as versioned ONNX operators with explicit
+ports and checked attributes. Keep discovery records out of the executable
+schedule. Use the same typed decoder for reload and first compilation.
+Binding-dependent upgrades must recheck the original selection and publish
+the replacement signature. Never serialize a storage view or source arena ID.
+Drop the producing graph before exercising the serialized revision.
 
 Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
 signatures with `Schedule::fixed`. Recheck typed admission at dispatch.

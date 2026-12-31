@@ -6,9 +6,13 @@ impl Emitter<'_, '_> {
         attention: crate::attention::AttentionSpec,
         sparse: Option<(ValueId, usize)>,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        let graph = if sparse.is_some() {
+            self.revision.graph()
+        } else {
+            self.plan.graph
+        };
         let node = graph.node(id);
-        let shapes = node
+        let mut shapes = node
             .inputs()
             .iter()
             .map(|slot| {
@@ -17,7 +21,16 @@ impl Emitter<'_, '_> {
                     .map(|shape| shape.unwrap_or_default())
             })
             .collect::<Result<Vec<_>>>()?;
-        if half_attention::is_half(graph, node) {
+        if let Some((_, width)) = sparse {
+            if !self.plan.subgroup || !crate::drift::builder::supports_x(self.device_info, 128) {
+                return Err(unsupported(
+                    node,
+                    "sparse attention requires a 128-thread subgroup kernel",
+                ));
+            }
+            shapes[3] = vec![1, 1, shapes[3][1], width];
+        }
+        if sparse.is_none() && half_attention::is_half(graph, node) {
             let inputs = node
                 .inputs()
                 .iter()
@@ -65,7 +78,7 @@ impl Emitter<'_, '_> {
         if node.inputs().iter().enumerate().any(|(slot, id)| {
             id.is_some_and(|id| {
                 graph.value(id).dtype() != DataType::Float32
-                    && !(slot == 3 && bool_mask)
+                    && !(slot == 3 && (bool_mask || sparse.is_some()))
                     && !(slot == 6 && graph.value(id).dtype() == DataType::Int64)
             })
         }) || node

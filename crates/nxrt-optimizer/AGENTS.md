@@ -12,6 +12,11 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 - Expose reusable passes and their configuration. Keep the choice of portable fusions with the provider and the authorization of required ingress lowering with the caller.
 - Device-independent graph-to-graph optimization passes over `nxrt-ir` (DCE, bounded constant folding, `com.microsoft` lowering for ingress and private candidates, structural rewrites).
 
+For cooperating replacements, check producer and consumer ownership together.
+An internalized edge must have exactly one reader and no external visibility.
+Keep the arithmetic equivalence proof in the caller. Late extensions must
+preserve the original selection identity and every live port.
+
 ## Does not own
 - EP-specific hardware fusions (those live inside each EP's claim/compile pass per Rule 2), execution, or source-format branching.
 

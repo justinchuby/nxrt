@@ -10,7 +10,7 @@ pub(super) fn aligned([_, _, _, width]: [i32; 4], [_, _, _, size]: [i32; 4]) -> 
 pub(super) struct Activation {
     pub(super) id: NodeId,
     pub(super) output: ValueId,
-    alpha: f32,
+    pub(super) alpha: f32,
 }
 
 fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
@@ -38,7 +38,7 @@ pub(super) fn lower(
     node: &Node,
     builder: &mut Builder,
     [x, scale, bias]: [&Value; 3],
-    eps: f32,
+    (eps, replay): (f32, Option<f32>),
     subgroup: bool,
     admit: impl FnMut(&Activation) -> bool,
 ) -> Result<(Value, Option<Activation>)> {
@@ -87,7 +87,11 @@ pub(super) fn lower(
                     (std, mean)
                 };
             let inverse = reciprocal(builder, &std)?;
-            let fused = swish(graph, *output).filter(admit);
+            let fused = replay
+                .is_none()
+                .then(|| swish(graph, *output))
+                .flatten()
+                .filter(admit);
             let value = emit(
                 builder,
                 x.shape(),
@@ -95,7 +99,7 @@ pub(super) fn lower(
                 &inverse,
                 scale,
                 bias,
-                fused.as_ref().map(|a| a.alpha),
+                replay.or_else(|| fused.as_ref().map(|a| a.alpha)),
             )?;
             return Ok((value, fused));
         }
@@ -107,6 +111,12 @@ pub(super) fn lower(
     } else {
         normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
     };
+    if replay.is_some() {
+        return Err(unsupported(
+            node,
+            "GroupSwish needs aligned subgroup normalization",
+        ));
+    }
     let scale = builder.reshape(scale, affine)?;
     let bias = builder.reshape(bias, affine)?;
     let scaled = builder.binary(Binary::Mul, &normed, &scale)?;

@@ -4,6 +4,16 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+pub(super) mod rotary;
+pub(crate) use rotary::FuseRotary;
+pub(super) mod banks;
+pub(super) mod compound;
+mod rounded;
+pub(super) mod sequence;
+pub(super) mod spatial;
+pub(super) mod streams;
+pub(crate) use rounded::FuseRounded;
+pub(super) use rounded::Rounded;
 mod elements_pair;
 pub(super) use elements_pair::ElementsPair;
 pub(crate) use tensor_pair::FuseElementsPair;
@@ -59,7 +69,7 @@ fn projection_view(g: &Graph) -> nxrt_ir::graph_rewrite::Result<ProjectionView<'
     Ok(ProjectionView { view, members })
 }
 
-fn unique_inputs(n: &Node) -> bool {
+pub(super) fn unique_inputs(n: &Node) -> bool {
     n.inputs()
         .iter()
         .enumerate()
@@ -69,8 +79,57 @@ fn unique_inputs(n: &Node) -> bool {
 // The source matcher verified each view and slice. Only their shape
 // parameters are represented by the serialized head mapping and range.
 pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
+    if matches!(call.op_type.as_str(), "RotaryLayout" | "RotaryRmsPair") {
+        return source.is_default_domain()
+            && matches!(
+                (source.op_type.as_str(), slot),
+                ("Slice", 1..=4) | ("Unsqueeze" | "Reshape", 1)
+            );
+    }
+    if matches!(call.op_type.as_str(), "SplitGLU" | "ProjectedGLU") {
+        return source.is_default_domain() && source.op_type == "Slice" && (1..=4).contains(&slot);
+    }
     if call.op_type == "ScatterElementsPair" {
         return source.is_default_domain() && source.op_type == "Expand" && slot == 1;
+    }
+    if source.is_default_domain() {
+        match call.op_type.as_str() {
+            "Writeback" | "StreamTail" => {
+                return matches!(
+                    (source.op_type.as_str(), slot),
+                    ("Reshape" | "Unsqueeze" | "ReduceMean", 1) | ("Slice", 1..=4)
+                );
+            }
+            "AffineProjection" | "AffineEmbedding" => {
+                return source.op_type == "Unpack" && slot == 1;
+            }
+            "ResizeConv" => return source.op_type == "Resize" && matches!(slot, 1..=3),
+            "TokenMajorConv" | "ConvInputPrefix" | "ConvChannelParts" | "LinearAttention" => {
+                return matches!(
+                    (source.op_type.as_str(), slot),
+                    ("Slice", 1..=4)
+                        | ("Reshape" | "Unsqueeze" | "ReduceSum" | "ReduceSumSquare", 1)
+                        | ("Where", 2)
+                        | ("Less", 0)
+                        | ("Range", 0..=2)
+                        | ("Add" | "Max" | "Mul", 0 | 1)
+                );
+            }
+            "SparseAttention" => return source.op_type == "Unsqueeze" && slot == 1,
+            "RoutedExpert" | "SharedDown" | "NormalizedRouter" => {
+                return matches!(
+                    (source.op_type.as_str(), slot),
+                    ("TopK" | "ReduceSum" | "Clip", 1)
+                );
+            }
+            "PackedRhsScores" => {
+                return matches!(
+                    (source.op_type.as_str(), slot),
+                    ("Unsqueeze" | "ReduceSum" | "Div", 1) | ("Where", 2)
+                );
+            }
+            _ => {}
+        }
     }
     if call.op_type == "NgramIndex" {
         return index_parameter(source, slot);
@@ -102,6 +161,21 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    Glu(math29::split::wire::Spec),
+    Rotary(rotary::Rotary),
+    RotaryPair(rotary::Paired),
+    Spatial(Box<spatial::Spatial>),
+    State(Box<sequence::State>),
+    Conv(Box<sequence::Conv>),
+    Sparse(compound::Sparse),
+    Expert(Box<compound::Expert>),
+    Tail(crate::drift::stream_writeback::ProjectionTail),
+    Write(streams::Write),
+    Affine(banks::Table),
+    Embedding(banks::Table),
+    Scores(banks::Scores),
+    Router(banks::Router),
+    Rounded(Rounded),
     ElementsPair(ElementsPair),
     TensorPair(TensorPair),
     Dense(Dense),
@@ -136,6 +210,16 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         }
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
+        }
+        "SplitGLU" | "ProjectedGLU" => math29::split::wire::select(graph, n).map(Kernel::Glu),
+        "RotaryLayout" => {
+            select_typed_node(&[rotary::Single], graph, n, graph).map(|k| Kernel::Rotary(k.op))
+        }
+        "RotaryRmsPair" => {
+            select_typed_node(&[rotary::Joint], graph, n, graph).map(|k| Kernel::RotaryPair(k.op))
+        }
+        "RoundedProjection" => {
+            select_typed_node(&[rounded::Kernel], graph, n, graph).map(|k| Kernel::Rounded(k.op))
         }
         "ScatterElementsPair" => select_typed_node(&[elements_pair::Kernel], graph, n, graph)
             .map(|k| Kernel::ElementsPair(k.op)),
@@ -180,7 +264,11 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "SumSquares" => {
             select_typed_node(&[HeadReduction], graph, n, graph).map(|k| Kernel::SumSquares(k.op))
         }
-        _ => None,
+        _ => banks::select(graph, n)
+            .or_else(|| streams::select(graph, n))
+            .or_else(|| compound::select(graph, n))
+            .or_else(|| sequence::select(graph, n))
+            .or_else(|| spatial::select(graph, n)),
     }
 }
 

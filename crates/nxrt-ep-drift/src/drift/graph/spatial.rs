@@ -342,7 +342,7 @@ pub(super) fn emit_graph_conv_or_transpose(
     let x_shape = logical_shape(graph, node.inputs()[0].unwrap())?;
     match x_shape.len() {
         3 | 4 if node.op_type == "ConvTranspose" && (x_shape.len() == 4 || x_shape[0] > 1) => {
-            emit_transpose_patches(graph, builder, node, inputs, output)
+            emit_transpose_patches(graph, builder, node, inputs, output, false)
         }
         3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output),
         4 | 5 if node.op_type == "Conv" => {
@@ -423,12 +423,13 @@ fn transpose_patch_tiles_keep_whole_channels_and_bound_gemm_indices() {
 
 /// Form patches using the original filter storage. IOHW multiplies on the
 /// right, OHWI on the left. Both share the filter across all images.
-fn emit_transpose_patches(
+pub(super) fn emit_transpose_patches(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
+    ohwi: bool,
 ) -> Result<Value> {
     let [x, w, rest @ ..] = inputs else {
         return Err(unsupported(node, "ConvTranspose needs data and filters"));
@@ -453,7 +454,13 @@ fn emit_transpose_patches(
         Ok(d.map(|v| v as i32))
     };
     let [batch, ic, ih, iw] = dims(node.inputs()[0].unwrap())?;
-    let [wc, oc, kh, kw] = dims(node.inputs()[1].unwrap())?;
+    let weight = dims(node.inputs()[1].unwrap())?;
+    let [wc, oc, kh, kw] = if ohwi {
+        let [oc, kh, kw, wc] = weight;
+        [wc, oc, kh, kw]
+    } else {
+        weight
+    };
     let [ob, co, oh, ow] = dims(output)?;
     if batch != ob || ic != wc || co != oc {
         return Err(unsupported(node, "ConvTranspose batch or channel mismatch"));
@@ -491,7 +498,7 @@ fn emit_transpose_patches(
             "one ConvTranspose output channel exceeds i32 patch indexing",
         )
     })?;
-    let channels_last = channels_last_filter(graph, node).is_some();
+    let channels_last = ohwi || channels_last_filter(graph, node).is_some();
     let (input, filter) = if channels_last {
         // W[O*KH*KW,I] × X[I,B*H*W]. The common single-image case
         // needs only views. For larger batches interchange B and I once.
@@ -641,7 +648,15 @@ pub(super) fn emit_spatial_conv(
 ) -> Result<Value> {
     let lower = |builder: &mut Builder, inputs: &[Value], doubled: bool| {
         if graph.value(output).dtype() == DataType::Float32 {
-            return try_emit_float_conv(graph, builder, node, inputs, output, subgroup, doubled);
+            return try_emit_float_conv(
+                graph,
+                builder,
+                node,
+                inputs,
+                output,
+                subgroup,
+                (doubled, None),
+            );
         }
         let shapes = node
             .input_values()
@@ -688,14 +703,14 @@ pub(super) fn emit_spatial_conv(
     lower(builder, inputs, false)?.ok_or_else(|| unsupported(node, "missing convolution program"))
 }
 
-fn try_emit_float_conv(
+pub(super) fn try_emit_float_conv(
     graph: &Graph,
     builder: &mut Builder,
     node: &Node,
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
-    doubled: bool,
+    (doubled, filter_layout): (bool, Option<bool>),
 ) -> Result<Option<Value>> {
     let (x, w, bias) = match inputs {
         [x, w] => (x, w, None),
@@ -705,8 +720,16 @@ fn try_emit_float_conv(
     let x_id = node.inputs()[0].unwrap();
     let w_id = node.inputs()[1].unwrap();
     let b_id = node.inputs().get(2).copied().flatten();
-    let x_shape = logical_shape(graph, x_id)?;
-    let w_shape = logical_shape(graph, w_id)?;
+    let mut x_shape = logical_shape(graph, x_id)?;
+    let ohwi = filter_layout.unwrap_or(false);
+    if doubled && filter_layout.is_some() {
+        x_shape[2] *= 2;
+        x_shape[3] *= 2;
+    }
+    let mut w_shape = logical_shape(graph, w_id)?;
+    if ohwi {
+        w_shape[1..].rotate_right(1);
+    }
     let y_shape = logical_shape(graph, output)?;
     let spatial_rank = x_shape.len() - 2;
     let (batch, ic, id, ih, iw, oc, w_ic, kd, kh, kw, out_b, out_oc, od, oh, ow) =
@@ -834,7 +857,8 @@ fn try_emit_float_conv(
     };
     let x_4d = builder.reshape(x, input_shape)?;
 
-    let channels_last = channels_last_filter(graph, node).is_some();
+    let channels_last =
+        filter_layout.unwrap_or_else(|| channels_last_filter(graph, node).is_some());
     let dense = !channels_last
         && dense_filter_port(graph, w_id).is_some_and(|port| port.shape() == w.shape());
     let flat_dtype = half_conv_source(graph, w_id)

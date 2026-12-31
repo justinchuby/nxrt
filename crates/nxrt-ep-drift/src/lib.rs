@@ -1487,6 +1487,11 @@ impl ExecutionProvider for DriftProvider {
                     passes.push(Box::new(drift::graph::FuseRouter));
                 }
                 passes.push(Box::new(drift::graph::FuseGatedRms));
+                if is_metal && self.backend.builder_api.supports_tensor_ops() {
+                    passes.push(Box::new(drift::graph::FuseSplitGlu));
+                    passes.push(Box::new(drift::graph::FuseRounded));
+                }
+                passes.push(Box::new(drift::graph::FuseRotary));
                 passes.push(Box::new(drift::graph::FuseElementsPair));
                 passes.push(Box::new(drift::graph::FuseTensorPair));
                 passes.push(Box::new(drift::graph::FuseDense));

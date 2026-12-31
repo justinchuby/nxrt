@@ -68,6 +68,21 @@ pub(super) fn check_replay_with_aliases(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "SplitGLU" | "ProjectedGLU" => {
+            check_provider(&source, Rules::DriftSplitGluFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
+        "RotaryLayout" | "RotaryRmsPair" => {
+            check_provider(&source, Rules::DriftRotaryFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
+        "RoundedProjection" => {
+            check_provider(&source, Rules::DriftRoundedProjectionFusion, name, |ops| {
+                assert!(!ops.contains(&name))
+            })?
+        }
         "ScatterElementsPair" if aliases.is_empty() => {
             check_provider(&source, Rules::DriftScatterElementsFusion, name, |ops| {
                 assert!(!ops.contains(&name))
