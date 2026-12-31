@@ -13,8 +13,26 @@ combination before running. The examples cover buffered WAV with PCM16
 little-endian and raw float32 little-endian, buffered or streaming.
 Interleave channels in sample order at the byte boundary. Only complete
 sample frames may cross it. Honor the declared `prevent_clipping` policy.
-A whole-clip transform needs buffering unless the driver can preserve it
-incrementally. Reject unsupported encoding or processing combinations.
+Reject unsupported encoding or processing combinations.
+
+### Sample conversion
+
+After resampling, use binary32 arithmetic. Raw float32 preserves finite
+samples unchanged. For PCM16, `prevent_clipping` defaults to false (gain 1).
+When true, use these rules before quantization.
+
+- Buffered delivery uses one peak P across the entire row and all channels.
+  Multiply by 1/P when P exceeds 1, otherwise use gain 1.
+- Streaming delivery uses one peak P across channels at each sample instant.
+  Gain is 1 up to 0.875, then `(1 - 0.015625 / (P - 0.875 + 0.125)) / P`.
+  Splitting a chunk cannot change the encoded bytes.
+
+Clamp to [-1,1], multiply by 32767 and round to nearest integer with
+ties away from zero. Encode signed little-endian. Without protection,
+[-2, -0.5, 0, 0.5, 2] yields [-32767, -16384, 0, 16384, 32767].
+For stereo [1, 0.5], protected streaming gives [30719, 15360].
+Buffered protection on [2, 1] gives [32767, 16384]. Compare chunking
+within one delivery mode. Different gains can legitimately differ.
 
 ## Publication and playback
 

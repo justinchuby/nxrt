@@ -115,3 +115,6 @@ interfaces:
       logits: logits
       feedback: matching_zero
       max_rows: 95
+      vocab_size: 50257
+      stop_ids:
+      - 50256

@@ -8,7 +8,7 @@ The YAML files do not redistribute weights, drivers or generated opaque graphs.
 The current v2 CLI must reject them.
 
 The 27 numbered catalogue entries, three integration fixtures and 21 Mobile
-workflows give 51 documents and 60 peer programs. This covers the maintained
+workflows give 51 documents and 63 peer programs. This covers the maintained
 example catalogue and Mobile workflow documents. It does not enumerate every
 generated model, test mutation or deployment. The Apple SD JSON files next to
 the catalogue select providers and remain deployment inputs.
@@ -36,7 +36,11 @@ loop into a reusable function.
 - **Host dependencies.** Versioned interfaces in this directory illustrate
   target bindings. Availability requires a matching trusted implementation
   and assets. A driver for speculation must validate acceptance, vocabulary,
-  rollback and state correspondence. The plain program exposes one round.
+  rollback and state correspondence. Example 11 exposes one graph-verified
+  round. Examples 20, 22 and 24 split the source calls into propose and
+  verify roles under the [driver contract](../../../specs/contracts/SPECULATIVE_DECODING.md).
+  Paths under `exports/` require new graph exports with explicit embedding
+  and context ports. The old graph binaries cannot substitute unchanged.
   An optimization hint with no executable drafter, such as the old DSpark
   hint, supplies no such guarantee. Resource estimates, plan residency and
   prefill reuse are host planning inputs.
@@ -161,6 +165,31 @@ valid extent. The clip interface makes no streaming promise.
 ## Mobile documents
 
 [kolam](mobile/kolam.yaml), [mms](mobile/mms.yaml), [mnist](mobile/mnist.yaml), [mnli](mobile/mnli.yaml), [mobilenet-rgb](mobile/mobilenet-rgb.yaml), [mobilenet](mobile/mobilenet.yaml), [nanoDecoder](mobile/nanoDecoder.yaml), [nanoEncoder](mobile/nanoEncoder.yaml), [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml), [nanoFeatures](mobile/nanoFeatures.yaml), [nemo-ctc](mobile/nemo-ctc.yaml), [nemo](mobile/nemo.yaml), [nemoFeatures](mobile/nemoFeatures.yaml), [normalize](mobile/normalize.yaml), [starlingDecoder](mobile/starlingDecoder.yaml), [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml), [starlingEncoder](mobile/starlingEncoder.yaml), [starlingFeatures](mobile/starlingFeatures.yaml), [starlingJoiner](mobile/starlingJoiner.yaml), [tiny](mobile/tiny.yaml), [u2netp](mobile/u2netp.yaml).
+
+## Evidence required at handoff
+
+Record four independent outcomes per program and interface. **Structure**
+checks authored names and dataflow. **Resolution** checks real graph ports,
+lineage, providers, assets and exact contract revisions. **Execution** runs
+a native turn. **Parity** compares outputs and subsequent state with an
+independent oracle. Include the missing dependency for a blocked outcome.
+A reference probe never counts as a native run.
+
+| Fixtures | Evidence possible from this checkout | Additional requirement for native parity |
+| --- | --- | --- |
+| 01–19, 21, 23, 25 | Structure | Matching model packages, assets and providers. Test optional interfaces separately. |
+| 20, 22, 24 | Structure and public role bindings | Actual graph signatures, new exports where indicated, accepted-prefix and replay oracle |
+| 26, 27, 29 | Structure | Opaque graph exports or verified explicit tensor paths, matching drivers and weights |
+| 28 | Structure and reference image and latent | Native graph and workflow execution |
+| 30 | Structure and reference tokens and PCM with tensor stand-ins | Actual opaque lineage and native publication tests |
+| All Mobile documents | Structure, plus two frontend windows for Starling | Staged model assets, target drivers and per-stream clock and cancellation checks |
+
+The [tool](../../../specs/contracts/examples/tools.yaml) and
+[packed decision](../../../specs/contracts/examples/decision.yaml)
+bindings are separate specification fixtures outside the catalogue count.
+The tool graph is a placeholder. The decision fixture references the
+[existing package](../../../tests/fixtures/onnx_genai_workflows/decision_sets).
+Only structural checks are claimed for these declarations.
 
 ## Reproduce the checks
 

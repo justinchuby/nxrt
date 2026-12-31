@@ -9,7 +9,9 @@ integer input ports and `logits` identifies the floating vocabulary
 output. Check row, sequence and vocabulary extents against the graph.
 `tokenizer` identifies a local asset. `add_special` and `parse_special`
 are explicit Booleans. `max_rows` is a positive bound. Resolve the actual
-token ID set before admitting inputs or selected outputs.
+token ID set before admitting inputs or selected outputs. Require positive
+`vocab_size` and a `stop_ids` list of distinct valid IDs. Match these
+against the tokenizer and output vocabulary. Reject inconsistent assets.
 
 `feedback: matching_zero` requires unambiguous input/output pairs by exact
 name, compatible dtypes and valid initial zero extents. Validate each
@@ -19,8 +21,12 @@ the next request, including masks and positions. Do not advance the
 consumed cursor merely because a selected token was delivered.
 
 Take the last valid logits for each active row. Greedy selection chooses
-a maximum with a deterministic tie rule fixed by the driver revision.
-Stop according to the resolved request bound and model stop IDs. A zero
+the lowest valid token ID among equal maxima. Reject nonfinite valid
+scores. Never select a padding column. Stop at the request bound or first
+stop ID. Report the selected stop ID and terminal status to the caller,
+omit it from generated text and do not feed it back automatically.
+For scores [0, 4, 4] select ID 1. With stop IDs [2], scores [0, 1, 4]
+yield terminal ID 2, unchanged text and no additional consumed input. A zero
 generation budget publishes no generated tokens. Check the exact cursor
 at the last consumed input before continuation. Keep prompt rendering
 and tool syntax outside the step registry.

@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T09:12:28-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T09:24:20-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -101,6 +101,26 @@ specialization when their preconditions hold. The target reader has no
 required list of generation algorithms. A draft verifier needs its own
 proof of equivalent selection, state, delivery and effects. Batching
 requires row independence and a reversible mapping back to callers.
+
+### Who can see a speculative result?
+
+A driver can see a program result. It cannot read a temporary inside a
+graph. When a graph verifies its own proposals, publish only the accepted
+tokens. When the driver chooses the accepted prefix, expose [two program
+roles](../../specs/contracts/SPECULATIVE_DECODING.md) with explicit results.
+
+```text
+propose → candidate IDs or logits → driver → mapped IDs → verify
+                                      ↑                     |
+                                      └── scores + feedback ─┘
+                                      |
+                            publish accepted prefix
+```
+
+Each program finishes a turn. The driver holds the returned tensors
+privately and can discard a rejected candidate. Committed external writes
+would break that guarantee. They require isolation or a single program
+that makes the decision before committing.
 
 ## Why keep explicit control flow?
 

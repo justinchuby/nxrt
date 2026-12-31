@@ -20,3 +20,7 @@ interfaces:
     program: main
     contract: pkg.nxrt.classification@1
     parameters: {input: input, logits: output}
+  scores:
+    program: main
+    inputs: {image: input}
+    outputs: {scores: output}

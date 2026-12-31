@@ -16,6 +16,12 @@ It must not replace a missing classifier with generated text.
 
 ## Revision 4
 
+[V3 binding](examples/decision.yaml) · `pkg.nxrt.decision@4`
+
+Bind `tokens` plus the six distinct `set.inputs` ports. Bind `results`
+to declared program outputs and check the packaged `tokenizer` descriptor.
+Reject a missing label mask, duplicate structural target or width mismatch.
+
 Use the [packed fixture](../../tests/fixtures/onnx_genai_workflows/decision_sets/inference_metadata.json)
 as a migration oracle. Preserve the stateless private-host requirement.
 Validate the input policy, set recipe, execution mode, question limit,

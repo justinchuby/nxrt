@@ -17,13 +17,15 @@ ship a driver, grant access to assets or certify an implementation.
 | [Transcription](TRANSCRIPTION.md) | Application driver | Interpret frame lengths, feedback, clock and text |
 | [Audio](AUDIO.md) | Application driver and output protocol | Distinguish PCM, encoding and playback |
 | [Tools](TOOL_PROTOCOLS.md) | Application driver | Pair rendering and incremental parsing |
+| [Catalogue capabilities](CATALOGUE.md) | Drivers, steps and hints | Image, text, segmentation, synthesis and reusable host steps |
 | [Decisions](DECISION.md) | Application driver | Validate joint questions, structural inputs and calibrated heads |
 
 Identities on existing v3 examples identify the proposed targets. The
 tensor feedback page defines validation shared by contracts and introduces
 no mandatory wire field. Tools and decisions describe the target mappings
-from existing v2 behavior. Their v3 wire bindings still need producer and
-reader conformance fixtures. Preserve all declared semantics during cutover
+from existing v2 behavior. Their [tool](examples/tools.yaml) and [decision](examples/decision.yaml)
+fixtures describe v3 bindings. Native conformance remains an implementation
+requirement. Preserve all declared semantics during cutover
 or reject the unsupported capability explicitly.
 
 A third-party provider supplies an owned identity and revision, a typed

@@ -46,8 +46,9 @@ Direct mappings are total, one-to-one and direction preserving. They inherit
 types, defaults, authority, ordering and delivery from the program. An
 implementation must never expose internal slots or runtime-only inputs,
 promote an intermediate value into a published result or guess missing
-bindings. Program keys, ports and roles in qualified mappings cannot contain
-the separator. A driver may supply defaults, combine ports or transform
+bindings. In an explicit multi-role mapping split `role.port` at the
+first dot. Roles cannot contain dots. The remaining port name is literal,
+including any further dots. Single-role ports are always literal. A driver may supply defaults, combine ports or transform
 values only as authorized by its contract.
 
 A required interface gates all entries, including direct invocation.
