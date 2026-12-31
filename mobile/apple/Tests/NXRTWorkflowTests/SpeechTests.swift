@@ -1,7 +1,7 @@
 #if targetEnvironment(simulator)
 import Foundation
 import NXRT
-import NXRTGenAI
+import NXRTWorkflow
 import Testing
 
 @Test(.enabled(if: ProcessInfo.processInfo.environment["NXRT_SPEECH_FIXTURES"] != nil))

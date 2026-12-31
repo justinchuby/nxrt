@@ -21,14 +21,14 @@ See the [universal SDK design](../docs/architecture/SDK_DESIGN.md) and [streamin
 
 ## Inspect a local model and run independent calls
 
-In the GenAI distribution, inspect the package before loading its graphs.
+In the workflow or GenAI distribution, inspect the package before loading its graphs.
 A descriptor with status `needs_preparation` still needs graph, placement
 and memory checks. Inspect the full UTF-8 descriptor document through Swift
 `descriptorData` or Kotlin `descriptorJson` for input and output contracts.
 The following examples use a package with logical ports `pixels` and `scores`.
 
 ```swift
-import NXRTGenAI
+import NXRTWorkflow
 let model = try await Model.inspect(directory)
 do {
   let prepared = try await model.prepareTensors()
@@ -290,7 +290,7 @@ the caller at dequeue. Account separately for results retained by the app.
 
 ## Stream paired speech
 
-The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.
+The workflow and GenAI distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
 Inspect `model.speech` for its sample rate, window and overlap sizes,
 languages and modes. Use a new inspection for a different prepared interface.
 Feed contiguous normalized mono float samples at that rate. Set the window
@@ -373,11 +373,11 @@ bazelisk test -c opt //:onnx-transformers-importer-test-llama_native \
 python3 mobile/stage_speech.py "$work/trace.log" "$NXRT_SAMPLE" "$NXRT_SPEECH" "$work/speech"
 ```
 
-With the local SwiftPM distribution staged by `mobile/apple/stage-swift.sh --genai`,
+With the local SwiftPM distribution staged by `mobile/apple/stage-swift.sh --workflow`,
 run the standalone consumer on the iOS simulator.
 
 ```bash
-NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-genai" \
+NXRT_SWIFT_DISTRIBUTION="$PWD/mobile/apple/Artifacts/release-workflow" \
 NXRT_SPEECH_FIXTURES="$work/speech" mobile/apple/check-ios.sh --simulator
 ```
 
@@ -453,13 +453,13 @@ Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
 
-The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.
+The optional workflow and GenAI distributions expose `Workflow` in Swift and Kotlin.
 The Rust engine loads a directory containing inference metadata and local
 artifacts, or a managed `.nxrtpackage`. Application code uses logical input
 and output names. The same API works after graph ports are renamed in metadata.
 
 ```swift
-import NXRTGenAI
+import NXRTWorkflow
 let model = try await Workflow.load(directory)
 do {
   let outputs = try await model.run(["image": image], outputs: ["scores"])
@@ -1060,8 +1060,8 @@ commit and run attempt when matching the Android binaries and symbols.
 
 | Artifact prefix | Contents |
 | --- | --- |
-| `nxrt-apple-` | `release/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
-| `nxrt-maven-` | Local repository with all five Android coordinates, sources, Playground ZIP, inventory and symbol index |
+| `nxrt-apple-` | `release/`, `release-workflow/` and `release-genai/` with SwiftPM and XCFramework ZIPs, inventories, SHA-256 sums and a GenAI Playground project |
+| `nxrt-maven-` | Local repository with all six Android coordinates, sources, Playground ZIP, inventory and symbol index |
 | `nxrt-android-symbols-` | Matching unstripped JNI libraries by variant and ABI, with SHA-256 sums |
 
 Extract each Actions download into a separate empty directory. Check the

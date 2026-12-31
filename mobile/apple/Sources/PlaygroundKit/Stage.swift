@@ -1,7 +1,7 @@
 #if NXRT_WORKFLOW
 import Foundation
 import NXRT
-import NXRTGenAI
+import NXRTWorkflow
 
 /// Assemble verified local files with the app's bundled workflow document.
 /// Only the Rust runtime interprets the document.

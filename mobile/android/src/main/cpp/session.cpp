@@ -717,8 +717,7 @@ Java_ai_nxrt_TextNative_release(JNIEnv *, jobject, jlong handle) {
 }
 #endif
 
-#ifdef NXRT_GENAI
-#include <onnx_genai.h>
+#ifdef NXRT_WORKFLOW
 #include <nxrt_workflow.h>
 
 namespace {
@@ -1316,6 +1315,10 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_WorkflowNative_close(JNIEnv *, jo
     nxrt_release_workflow(reinterpret_cast<NxrtWorkflow *>(ptr));
 }
 
+#endif
+
+#ifdef NXRT_GENAI
+#include <onnx_genai.h>
 
 namespace {
 void generationFailure(JNIEnv *env) {

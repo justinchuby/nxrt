@@ -133,6 +133,17 @@ decoding can revise a trailing partial character. Stop tokens preserve text.
 `nxrt_text_next` identifies append versus replace and lends UTF-8 until
 `nxrt_release_text_step`. Readers release each step before waiting for more.
 
+## Reproduce the transport checks
+
+Run the standalone clients with [check-ios.sh](../../mobile/apple/check-ios.sh)
+and [check-maven.sh](../../mobile/android/check-maven.sh) against staged workflow
+artifacts. The tensor case sends three 16-byte packets with one item of credit
+in each direction. The first reader exits after one result. Its metrics must
+record cancellation. A second run on the same session drains all three results.
+Both runs check first publication and both queue peaks. The upload case rejects
+an overlapping offset and retries with contiguous fragments. The transaction
+case uses the terminal outcome to reconcile a provisional preview.
+
 ## Start with a microphone
 
 A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?

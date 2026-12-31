@@ -1,7 +1,7 @@
 import PlaygroundKit
 import Foundation
 import NXRT
-import NXRTGenAI
+import NXRTWorkflow
 import NXRTHub
 
 struct Cohere {

@@ -9,6 +9,8 @@ mod tests {
     #[test]
     fn linked_surfaces_are_callable() {
         assert!(!super::native::nxrt_get_version_string().is_null());
+        #[cfg(feature = "workflow")]
+        let _ = super::native::workflow::nxrt_inspect_workflow_model;
         #[cfg(feature = "genai")]
         assert!(super::generation::oge_last_error().is_null());
     }

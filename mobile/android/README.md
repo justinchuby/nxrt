@@ -249,7 +249,7 @@ From this directory, maintainers with the build prerequisites above and Python
 3.11+ can run `./stage-maven.sh` followed by `./check-maven.sh`. The first
 command publishes to `build/maven` only. Keep `build/symbols` separately for
 native crash analysis. The second copies the [consumer](consumer) to a clean
-directory and builds five SDK variants, an empty baseline and a deliberately
+directory and builds six SDK variants, an empty baseline and a deliberately
 incomplete APK for loader tests. All seven APKs
 use R8 minification and the same debug signing key. It checks
 the AAR and APK library inventory, ELF segments and ZIP alignment.
@@ -272,11 +272,12 @@ Play Store downloads and installed storage can differ from both columns.
 
 | Maven suffix | AAR (bytes) | APK delta (bytes) | CI ceiling on delta |
 | --- | ---: | ---: | ---: |
-| core | 12,014,299 | 29,622,186 | 38 MiB |
-| hub | 12,214,473 | 29,997,291 | 38 MiB |
-| text | 12,680,743 | 31,198,410 | 38 MiB |
-| hub-text | 12,880,462 | 31,555,895 | 38 MiB |
-| genai | 28,045,040 | 69,241,707 | 84 MiB |
+| core | 12,106,945 | 30,008,447 | 38 MiB |
+| hub | 12,307,081 | 30,384,015 | 38 MiB |
+| text | 12,773,331 | 31,584,010 | 38 MiB |
+| hub-text | 12,968,037 | 31,942,231 | 38 MiB |
+| workflow | 27,587,046 | 68,642,064 | 84 MiB |
+| genai | 28,963,527 | 71,646,680 | 84 MiB |
 
 The ceilings leave room for toolchain variance while catching an accidental
 generation dependency in a smaller variant. Run `./check-maven.sh` to refresh
@@ -305,6 +306,7 @@ implementation("ai.nxrt:nxrt-core:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-hub:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-text:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-hub-text:0.1.0-dev.9")
+// implementation("ai.nxrt:nxrt-workflow:0.1.0-dev.9")
 // implementation("ai.nxrt:nxrt-genai:0.1.0-dev.9")
 ```
 
@@ -340,7 +342,10 @@ normal SDK variant. Without a device it verifies the omission in the APK.
 
 ## Optional streaming text generation
 
-Use the `nxrt-genai` coordinate for Session, Hub, Text and generation in one
+Use `nxrt-workflow` for Session, inspection, typed tasks and stream execution.
+Build only that AAR with `./build-aar.sh --workflow`. It omits the Hub, Text
+and Generation Kotlin bindings and does not link the generation C API.
+Use the `nxrt-genai` coordinate for Session, Hub, Text, workflows and generation in one
 AAR. Only this variant adds Kotlin coroutines and the generation engine.
 The AAR owns the native thread. Load a local decoder directory or a managed
 `.nxrtpackage` with a default text generation workflow, tokenizer artifacts

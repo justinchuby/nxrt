@@ -5,9 +5,10 @@ cd "$(dirname "$0")"
 version=$(python3 -c 'import tomllib; print(tomllib.load(open("../../Cargo.toml", "rb"))["workspace"]["package"]["version"])')
 suffix=""
 case "${1:-}" in
+    --workflow) suffix=-workflow ;;
     --genai) suffix=-genai ;;
     "") ;;
-    *) echo "Usage: $0 [--genai]" >&2; exit 2 ;;
+    *) echo "Usage: $0 [--workflow|--genai]" >&2; exit 2 ;;
 esac
 ./build-xcframework.sh --release "$@"
 inventory="$PWD/../sdk_inventory.py"
@@ -21,6 +22,11 @@ mkdir "$work/sdk/native/tests"
 cp ../native/tests/payload.onnx.textproto "$work/sdk/native/tests/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/sdk/native/"
+if [[ $suffix == -workflow ]]; then
+    mkdir -p "$work/sdk/catalog/workflows/normalize"
+    cp ../catalog/workflows/normalize/inference_metadata.json "$work/sdk/catalog/workflows/normalize/"
+    cp ../native/tests/{classifier,publications,revisions}.json "$work/sdk/native/tests/"
+fi
 if [[ $suffix == -genai ]]; then
     python3 ../stage_playground.py apple "$work/sdk" "$version"
     cp ../native/tests/{classifier,publications,revisions}.json "$work/sdk/native/tests/"

@@ -4,7 +4,7 @@ import NXRT
 import Testing
 
 #if NXRT_WORKFLOW
-import NXRTGenAI
+import NXRTWorkflow
 
 let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
   .appendingPathComponent("../../../catalog/workflows")
