@@ -62,6 +62,16 @@ pub fn generation_tokenizer(
         .get(path)
         .with_context(|| format!("include tokenizer {path}"))?;
     let tokenizer = crate::Tokenizer::from_json_bytes(source.as_slice(), path)?;
+    validate_generation_tokenizer(&tokenizer, binding)?;
+    Ok(tokenizer)
+}
+
+/// Check every binding independently, even if several share a tokenizer.
+pub fn validate_generation_tokenizer(
+    tokenizer: &crate::Tokenizer,
+    binding: &generation::Generation,
+) -> Result<()> {
+    let path = &binding.tokenizer;
     let ids = tokenizer.token_id_inventory();
     ensure!(
         ids.ids()
@@ -82,7 +92,7 @@ pub fn generation_tokenizer(
             "stop_ids: token {id} is missing from tokenizer {path} or outside vocab_size"
         );
     }
-    Ok(tokenizer)
+    Ok(())
 }
 
 pub fn write(

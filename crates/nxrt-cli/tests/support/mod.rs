@@ -1,14 +1,14 @@
 use anyhow::{Result, ensure};
 use nxrt_engine::{
-    ProcessorAllocationScope,
-    pipeline::program::{Budget, SelectionRequest, TextGenerator},
+    application::{ApplicationModel, TensorEntry},
+    pipeline::program::{Budget, SelectionRequest},
 };
 use nxrt_model_io::{
     ModelFormat, WeightExport,
     program::{self, Product},
 };
-use nxrt_session::{CpuExecutionProvider, ExecutionProviderOrder, HostTensorAllocator};
-use std::{path::Path, sync::Arc};
+
+use std::path::Path;
 
 #[derive(Debug)]
 pub struct BudgetOwner;
@@ -27,14 +27,8 @@ impl nxrt_memory_api::source_mapping::ExternalMappingAdmission for BudgetOwner {
         Ok(Box::new(bytes))
     }
 }
-fn run(product: &Product) -> Result<String> {
-    let resources = ExecutionProviderOrder::new(Arc::new(CpuExecutionProvider::new()?)).into();
-    let mut model = TextGenerator::from_product(
-        product,
-        "generate",
-        &resources,
-        HostTensorAllocator::standalone(),
-    )?;
+fn run(mut app: ApplicationModel) -> Result<String> {
+    let mut model = app.generator("generate")?;
     let mut result = vec![];
     for sampling in [
         None,
@@ -51,7 +45,6 @@ fn run(product: &Product) -> Result<String> {
                 seed: Some(33),
                 ..Default::default()
             },
-            ProcessorAllocationScope::standalone(1 << 22),
             Budget {
                 bytes: 1 << 22,
                 instructions: 100,
@@ -69,20 +62,16 @@ fn run(product: &Product) -> Result<String> {
     // Verify the raw entry too. Both fixtures expose BNSH float history,
     // integer token IDs and position IDs. Compare every output bit for
     // prefill and the first continuation, including hidden rows and K/V.
-    use nxrt_metadata::program::{Dim, Names};
+    use nxrt_metadata::program::Names;
+    use nxrt_metadata::schema::TensorDimension as Dim;
     use nxrt_session::Tensor;
-    let mut runtime = nxrt_engine::pipeline::program::ProgramRuntime::from_product(
-        product,
-        &["step"],
-        &resources,
-        &Names::new(),
-        Names::new(),
-        HostTensorAllocator::standalone(),
-    )?;
-    let doc = product.metadata().unwrap().declaration().document();
+    let inputs = &app.io().inputs;
     let mut history = Names::new();
-    for (name, spec) in &doc.programs["step"].inputs {
-        if let [_, Dim::Fixed(heads), Dim::Symbol(_), Dim::Fixed(width)] = spec.shape.as_slice() {
+    for (name, spec) in inputs {
+        let nxrt_engine::application::Input::Tensor { port, .. } = spec else {
+            anyhow::bail!("expected tensor")
+        };
+        if let [_, Dim::Fixed(heads), Dim::Symbol(_), Dim::Fixed(width)] = port.shape.as_slice() {
             history.insert(
                 name.clone(),
                 Tensor::from_f32(&[1, *heads as usize, 0, *width as usize], &[])?,
@@ -101,8 +90,8 @@ fn run(product: &Product) -> Result<String> {
             "position_ids".into(),
             Tensor::from_i64(&[1, pos.len()], pos)?,
         );
-        let out = runtime.run(
-            "step",
+        let out = app.call(
+            &TensorEntry::Program("step".into()),
             inputs,
             Budget {
                 bytes: 1 << 22,
@@ -114,7 +103,7 @@ fn run(product: &Product) -> Result<String> {
         for (name, t) in out.values {
             let data = t.to_vec_f32();
             ensure!(data.iter().all(|v| v.is_finite()), "nonfinite {name}");
-            if doc.programs["step"].inputs.contains_key(&name) {
+            if app.io().inputs.contains_key(&name) {
                 history.insert(name.clone(), Tensor::from_f32(&t.shape, &data)?);
             }
             trace.push((
@@ -130,13 +119,8 @@ fn run(product: &Product) -> Result<String> {
 pub fn roundtrip(import: impl FnOnce(&Path) -> Result<Product>) -> Result<()> {
     const REOPEN: &str = "NXRT_IMPORT_DECODER_READER";
     if let Some(path) = std::env::var_os(REOPEN) {
-        let product = program::open(
-            Path::new(&path),
-            "decoder",
-            Default::default(),
-            &Default::default(),
-        )?;
-        println!("reopened={}", run(&product)?);
+        let app = ApplicationModel::open(Path::new(&path), Default::default())?;
+        println!("reopened={}", run(app)?);
         return Ok(());
     }
     let dir = tempfile::tempdir()?;
@@ -144,7 +128,11 @@ pub fn roundtrip(import: impl FnOnce(&Path) -> Result<Product>) -> Result<()> {
     let expected = {
         let source = tempfile::tempdir()?;
         let product = import(source.path())?;
-        let answer = run(&product)?;
+        let answer = run(ApplicationModel::from_product(
+            &product,
+            Default::default(),
+            None,
+        )?)?;
         program::write(
             &product,
             &archive,

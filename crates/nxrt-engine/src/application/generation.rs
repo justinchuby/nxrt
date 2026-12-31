@@ -1,9 +1,13 @@
 //! Request-local token generation over a tensor program. The program owns
 //! numerical computation. Only the driver advances the consumed history.
-use super::*;
-pub(super) use generation::CONTRACT;
+use crate::pipeline::program::{Budget, ProgramRuntime, SelectionRequest, TokenSelector};
+use anyhow::{Context, Result, bail, ensure};
+use generation::CONTRACT;
 use generation::Generation;
+use nxrt_ir::{DataType, TensorBytes};
+use nxrt_metadata::program::{resolve::*, *};
 use nxrt_model_io::{TokenizationOptions, Tokenizer, program::Product};
+use std::sync::Arc;
 struct History {
     dtype: DataType,
     shape: Vec<usize>,
@@ -15,7 +19,7 @@ struct Binding {
     history: Names<History>,
 }
 
-pub(super) fn support(view: &Interface, programs: &Names<Program>) -> Outcome<()> {
+pub(crate) fn support(view: &Interface, programs: &Names<Program>) -> Outcome<()> {
     Binding::new(view, programs)
         .map(|_| ())
         .map_err(|e| Issue::Unavailable(format!("{e:#}")))
@@ -139,9 +143,10 @@ impl Binding {
 }
 
 /// One prepared generation interface. Every request starts from empty history.
-pub struct TextGenerator {
+pub struct TextGenerator<'a> {
     binding: Binding,
-    runtime: ProgramRuntime,
+    runtime: &'a mut ProgramRuntime,
+    scope: crate::ProcessorAllocationScope,
     tokenizer: Tokenizer,
     key: String,
 }
@@ -154,21 +159,69 @@ pub struct GeneratedTokens {
     pub consumed: usize,
 }
 
-impl TextGenerator {
-    pub fn from_product(
-        product: &Product,
-        key: &str,
-        resources: &nxrt_session::SessionResources,
-        allocator: HostTensorAllocator,
-    ) -> Result<Self> {
-        let resolved = product
-            .metadata()
-            .context("supply a generation declaration")?;
+/// Retain only immutable tokenizer storage for views of the selected program.
+/// Tensor-only callers never parse a tokenizer.
+#[derive(Default)]
+pub(super) struct GenerationAssets {
+    sources: Names<TensorBytes>,
+    loaded: Names<Tokenizer>,
+}
+impl GenerationAssets {
+    pub(super) fn for_program(product: &Product, doc: &Document, entry: &str) -> Self {
+        let mut assets = Self::default();
+        for view in doc.interfaces.values().filter(|v| {
+            v.program.as_deref() == Some(entry) && v.contract.as_deref() == Some(CONTRACT)
+        }) {
+            if let Ok(b) = Generation::decode(view)
+                && let Some(source) = product.assets().get(&b.tokenizer)
+            {
+                assets.sources.insert(b.tokenizer, source.clone());
+            }
+        }
+        assets
+    }
+    fn tokenizer(&mut self, b: &Generation) -> Result<Tokenizer> {
+        let path = &b.tokenizer;
+        if !self.loaded.contains_key(path) {
+            let bytes = self
+                .sources
+                .get(path)
+                .with_context(|| format!("include tokenizer {path}"))?;
+            let tokenizer = Tokenizer::from_json_bytes(bytes.as_slice(), path)?;
+            self.loaded.insert(path.clone(), tokenizer);
+        }
+        let tokenizer = &self.loaded[path];
+        nxrt_model_io::program::validate_generation_tokenizer(tokenizer, b)?;
+        Ok(tokenizer.clone())
+    }
+}
+
+impl super::ApplicationModel {
+    /// Borrow a generation view of the selected tensor program. The original
+    /// sessions and memory authority remain with this model across requests.
+    pub fn generator(&mut self, key: &str) -> Result<TextGenerator<'_>> {
+        let super::Backend::Program(owner) = &mut self.backend else {
+            bail!("select a v3 logits program")
+        };
+        let super::PublicPlan::Tensor {
+            entry: super::TensorEntry::Program(entry),
+            ..
+        } = &owner.plan
+        else {
+            bail!("select the logits program directly to use a generation driver")
+        };
+        let runtime = &mut owner.runtime;
+        let resolved = runtime.package();
         let doc = resolved.declaration().document();
         let view = doc
             .interfaces
             .get(key)
             .with_context(|| format!("unknown interface {key}"))?;
+        ensure!(
+            view.program.as_ref() == Some(entry),
+            "interfaces.{key}: select a generation interface for program {entry}"
+        );
+        resolved.interfaces()[key].as_ref().map_err(Clone::clone)?;
         let binding =
             Binding::new(view, &doc.programs).with_context(|| format!("interfaces.{key}"))?;
         for id in &resolved.program(&binding.entry)?.components {
@@ -181,22 +234,18 @@ impl TextGenerator {
                 "components.{name}: generation requires tensor-only graphs without effects"
             );
         }
-        let tokenizer = nxrt_model_io::program::generation_tokenizer(product, &binding.ports)?;
-        let runtime = ProgramRuntime::from_product(
-            product,
-            &[&binding.entry],
-            resources,
-            &Names::new(),
-            Names::new(),
-            allocator,
-        )?;
-        Ok(Self {
+        let tokenizer = owner.generation.tokenizer(&binding.ports)?;
+        Ok(TextGenerator {
+            scope: owner.scope.clone(),
             runtime,
             tokenizer,
             binding,
             key: key.into(),
         })
     }
+}
+
+impl TextGenerator<'_> {
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let p = &self.binding.ports;
         Ok(self.tokenizer.encode_with_options(
@@ -215,7 +264,6 @@ impl TextGenerator {
         prompt: &[u32],
         limit: usize,
         request: SelectionRequest,
-        scope: crate::ProcessorAllocationScope,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<GeneratedTokens> {
@@ -235,16 +283,18 @@ impl TextGenerator {
                 && self.tokenizer.token_id_inventory().contains(id)),
             "prompt contains an undefined token"
         );
-        let view = &self.runtime.resolved.declaration().document().interfaces[&self.key];
+        let view = &self.runtime.package().declaration().document().interfaces[&self.key];
         ensure!(!cancelled(), "generation cancelled");
+        let scope = self.scope.clone();
         let mut scores =
             scope.allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?;
         let mut selector = TokenSelector::bind(&self.key, view, &self.tokenizer, request, scope)?;
+        let allocator = self.runtime.allocator();
         let mut carry = Names::new();
         for (k, x) in &self.binding.history {
             carry.insert(
                 k.clone(),
-                Arc::new(self.runtime.allocator.zeros(x.dtype, x.shape.clone())?),
+                Arc::new(allocator.zeros(x.dtype, x.shape.clone())?),
             );
         }
         let mut result = GeneratedTokens {
@@ -262,10 +312,7 @@ impl TextGenerator {
             let mut input =
                 |key: &str, len: usize, values: &mut dyn Iterator<Item = i64>| -> Result<()> {
                     admission.charge(len.checked_mul(8).context("sequence byte overflow")?)?;
-                    let mut t = self
-                        .runtime
-                        .allocator
-                        .zeros(DataType::Int64, vec![1, len])?;
+                    let mut t = allocator.zeros(DataType::Int64, vec![1, len])?;
                     for (dest, v) in t.unique_host_bytes_mut()?.chunks_exact_mut(8).zip(values) {
                         dest.copy_from_slice(&v.to_ne_bytes());
                     }
@@ -286,7 +333,7 @@ impl TextGenerator {
             }
             let mut values = self
                 .runtime
-                .execute(&self.binding.entry, None, feeds, budget, cancelled, None)?
+                .run_shared(&self.binding.entry, feeds, budget, cancelled)?
                 .values;
             for (key, h) in &self.binding.history {
                 let next = values.remove(key).context("missing feedback result")?;

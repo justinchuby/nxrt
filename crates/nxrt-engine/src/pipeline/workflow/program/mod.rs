@@ -6,8 +6,7 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
-mod generate;
-pub use generate::{GeneratedTokens, TextGenerator};
+
 mod projection;
 pub use projection::RetainedProjection;
 mod steps;
@@ -73,8 +72,8 @@ impl Environment for NativeDrivers {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
         }
-        if contract == generate::CONTRACT {
-            return generate::support(view, programs);
+        if contract == generation::CONTRACT {
+            return crate::application::generation::support(view, programs);
         }
         if contract == ctc::CONTRACT {
             return ctc::Ctc::bind(view, programs)
@@ -94,10 +93,10 @@ impl Environment for Graphs<'_> {
         self.2.host(key, id, params)
     }
     fn protocol(&self, id: &str, output: &Output) -> Outcome<()> {
-        NativeDrivers.protocol(id, output)
+        self.2.protocol(id, output)
     }
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
-        NativeDrivers.driver(contract, view, programs)
+        self.2.driver(contract, view, programs)
     }
     fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
         if let Some(sig) = self.1.get(key) {
@@ -388,6 +387,16 @@ impl ProgramRuntime {
         &mut self,
         key: &str,
         inputs: Names<Tensor>,
+        budget: Budget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Committed> {
+        self.execute(key, None, inputs, budget, cancelled, None)
+    }
+    /// Run a program while retaining shared, immutable input tensors.
+    pub fn run_shared(
+        &mut self,
+        key: &str,
+        inputs: Names<Arc<Tensor>>,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Committed> {
