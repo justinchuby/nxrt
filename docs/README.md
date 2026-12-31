@@ -16,6 +16,7 @@ cited build and measurement date separately when assessing performance.
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
 | How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
 | How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
+| When several models compete for memory or compute | [Optional model hosting](architecture/decisions/hosting.md) |
 | How real apps and compatible servers test public APIs | [Usage validators](architecture/decisions/usage.md) |
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
 | What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |

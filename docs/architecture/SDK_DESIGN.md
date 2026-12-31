@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:44:15-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -203,22 +203,33 @@ deadline ordering or device reservation. In particular, the
 hold its permit through the entire drive loop, including waits for input.
 With a limit of one, a second model may be refused even on an idle device.
 
+**Choosing ownership.** Direct SDK use stays self-contained. For managed
+use, the [Model Host](decisions/hosting.md) is the role of the Rust
+`Runtime` in `nxrt-serving`. The application can inject one host into
+multiple features. A host manages entries and their generations. Closing a
+client releases its interest. Unloading an entry drains its runs. Closing
+a host leaves an externally owned budget available to other users.
+Both paths inspect the same local package and expose the same supported
+tasks, stream events and commit semantics. Downloading from Hugging Face
+is optional. The managed API below is a proposal for bindings.
+
 **Target API sketch.** Let the host inject the same optional scope before
 preparation charges any weights. Carry the binding through preparation,
 driver creation and internal component calls. Keep task methods simple.
 
 ```text
-scope = host.resources(policy)
-asr   = scope.load(speechPackage)
-lm    = scope.load(languagePackage)
-tts   = scope.load(voicePackage)
+scope = resources(policy)
+host  = Runtime.builder().resources(scope).build()
+asr   = host.load(speechPackage)
+lm    = host.load(languagePackage)
+tts   = host.load(voicePackage)
 text  = asr.transcribe(clip)
 reply = lm.generate(text)
 audio = tts.synthesize(reply)
 ```
 
 Independent packages retain separate workflows and histories. The caller
-chooses data flow and interruption policy. The scope can also receive
+chooses data flow and interruption policy. The host can also receive
 overlapping work from other tasks. A caller can request a deadline but
 cannot grant itself more capacity. Expose refusal, queue policy and
 unsupported controls explicitly. A required scope must propagate or fail

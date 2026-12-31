@@ -1,6 +1,6 @@
 # Usage validators for public contracts
 
-Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 **Decision.** Exercise reusable contracts through real consumers. A usage
 validator is a workload and a caller with a goal, such as an existing client
@@ -15,7 +15,8 @@ Playground      CLI / embedded app           external clients
     |                 |                       |              |
  public SDK     public Rust APIs          nxrt-server adapters
     |                 |                       |
-    |                 |                  nxrt-serving
+    |                 +-- managed ----> nxrt-serving
+    |                 | direct                | Model Host
     +-----------------+-----------------------+
            applicable model and execution contracts
                      engine / workflow
@@ -30,12 +31,18 @@ the engine. Neither needs to simulate a mobile application.
   defaults and errors, frame SSE or WebSockets and manage HTTP job handles.
   Map disconnection to the declared request lifecycle. An async job may
   intentionally outlive its submission connection.
-- **Serving.** Own shared model discovery, request preparation, worker
-  selection, budgets, leases, cancellation and reusable task execution.
-  A second transport should be able to reuse these decisions.
+- **Model Host (nxrt-serving).** Manage live entries, request preparation,
+  worker selection, cancellation and reusable task execution. Acquire
+  leases under the shared budget. An embedded app and a second transport
+  should be able to reuse these decisions.
 - **Engine and providers.** Execute declared workflows, enforce state and
   publication semantics, and implement computation. A route that needs its
   own diffusion loop or KV allocator exposes a missing reusable capability.
+
+The [offline voice validator](hosting.md#prove-the-design-offline) targets
+managed SDK and Rust calls with no listener. Compare the same packages
+through direct calls, then exercise resource contention and interruption.
+Keep wire compatibility tests separate so a failure identifies its owner.
 
 ## One model, several protocols
 

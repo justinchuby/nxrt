@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:27:32-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
@@ -60,6 +60,18 @@ yield an accelerator between windows. Closing the synthesizer cannot free
 a weight another model still uses. Only a coordinator that sees both
 claims can make those decisions. The app supplies intent. A shared resource
 scope connects otherwise independent models to the same budgets.
+
+Imagine deleting the HTTP server. The last gigabyte is still contested.
+That is why [model hosting](../architecture/decisions/hosting.md) belongs
+in a reusable library. The Model Host keeps models available across calls.
+The scheduler picks the next ready step. A memory governor can still
+decline its reservation. Two models may both *plan* to use the last
+gigabyte. Only one can hold an exclusive grant for it at a time.
+
+The distinction gives us a test. Pause the speaker halfway through a
+reply and let the user speak again. Can recognition make progress while
+the output queue is full? Can we stop synthesis without replaying words
+the user already heard? A faster kernel alone cannot answer either question.
 
 Now change the deployment while keeping the question. **Which decisions
 can we settle before the next input arrives?**

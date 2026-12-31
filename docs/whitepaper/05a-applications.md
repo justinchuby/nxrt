@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-30T23:43:19-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -98,6 +98,16 @@ choose a font, the SDK can leave that choice to the app.
 | Coding agent | Expensive resume, broken forks or state lost across tool calls |
 | Multimodal app | Component ordering assumptions hidden in a demo |
 | Independent provider | A plugin contract that works only with private runtime types |
+
+## Who keeps the model warm?
+
+A recorder calls `transcribe` once when the user saves a memo. A voice
+assistant calls it between turns while a language model and a synthesizer
+share the device. The verb can stay the same. In the first case the caller
+can own the model directly. In the second it can delegate residency and
+contention to an [in-process Model Host](../architecture/decisions/hosting.md).
+The application still decides whether an interruption cancels the reply.
+That decision depends on what the user heard.
 
 ## The client we did not write
 

@@ -1,6 +1,6 @@
 # Runtime design decisions
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:44:15-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T06:57:18-08:00`
 
 Read these notes after the [architecture overview](../RUNTIME_ARCHITECTURE.md)
 or alongside [Part II of the white paper](../../whitepaper/05-portability.md).
@@ -15,6 +15,7 @@ API and backend coverage.
 | Can independent clients use the same public contracts? | [Usage validators](usage.md) | #6381, #6926 |
 | When can a provider specialize or replay work? | [From a region to a reusable call](execution.md) | #6928, #4363, #4476, #6098, #4164, #5787, #6836 |
 | What can two sessions share, publish or undo? | [Ownership and recovery](state.md) | #4186, #3326, #4779, #4200, #4783 |
+| When should an app delegate model lifetimes and scheduling? | [Model hosting](hosting.md) | #6973, #4204, #6926 |
 | How can a host yield resources without violating an active call? | [Cooperative scheduling](host.md) | #4204, #4186 |
 | Should we move the weights, the work or the state? | [Topology and residency](placement.md) | #4559, #4563 |
 | What remains valuable if every model gets a custom implementation? | [Specialization and the future of a runtime](future.md) | #4209 |
