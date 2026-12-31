@@ -151,6 +151,19 @@ for the same `start` on each update. A final closes the utterance. Use
 includes trimmed silence. These positions refer to the PCM supplied to the
 segmenter. A final audio boundary alone does not commit a transcript.
 
+### Check the six-file caption adapter offline
+
+Use `DownloadTests/testCatalogCaptions` on the iOS simulator or
+`-e q4 true -e class ai.nxrt.playground.PlaygroundTest#catalogCaptions` on
+the Android emulator. Use release native libraries for the real-time
+sample feed. Under the Playground cache, install all six
+[Q4 pins](catalog/cohere.json) in `q4` and the three WAV pins from
+[Starling](catalog/starling.json) in `nxrt-caption-samples`. Use the
+`HubArtifact.file` locations (SHA-256 followed by the lowercase extension,
+or `.bin` for the external weight files). The tests open and verify local
+files before starting. They run the same samples and caption pipeline
+as **Stream three languages** without opening a microphone.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.

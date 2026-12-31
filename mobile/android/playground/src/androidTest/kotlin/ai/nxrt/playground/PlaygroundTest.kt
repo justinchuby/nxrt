@@ -43,6 +43,40 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun catalogCaptions() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("q4") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        fun pins(name: String) = ai.nxrt.HubSelection.restore(
+            context.assets.open(name).bufferedReader().use { it.readText() }, Downloads.ceiling)
+        val samples = File(context.cacheDir, "nxrt-caption-samples")
+        pins("starling.json").files.drop(4).forEach { it.open(samples) }
+        var lines = ""
+        var text = ""
+        var drafts = 0
+        var finals = 0
+        ai.nxrt.HostAdmission(1).use { host ->
+            runBlocking {
+                context.cohereCaptions(pins("cohere.json"), File(context.cacheDir, "q4"), host, true,
+                    kotlinx.coroutines.CompletableDeferred(), { lines = it }, {}) { value, metric ->
+                    if (metric.startsWith("Draft")) drafts++
+                    if (metric.startsWith("Final")) {
+                        finals++
+                        text = value
+                    }
+                }
+            }
+        }
+        fun digest(value: String) = java.security.MessageDigest.getInstance("SHA-256")
+            .digest(value.toByteArray()).joinToString("") { "%02x".format(it) }
+        assertEquals(7, drafts)
+        assertEquals(3, finals)
+        // Full UTF-8 transcript and timeline from the pinned three-language run.
+        assertEquals("36bd8ff29312b18c68b6f1502d5b65be8f2ab4fad0032b8b05eb59927341465b", digest(text))
+        assertEquals("bb8efd3a4750c8c289acf9139747693537b3b472c2bd1b2fe6cf72f54444b0f0", digest(lines))
+        check(listOf("研究", "lamps", "看板").all { it in text }) { text }
+        check("00:" in lines && "lamps" in lines) { lines }
+    }
+
     @Test fun catalogTensors() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
