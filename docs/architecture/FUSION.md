@@ -640,6 +640,62 @@ uses the same batch API.
 - This evidence covers source ownership and the existing fallback. Direct
   reload without semantic discovery remains open.
 
+### Atomic installation of closed replacements (P1)
+
+[Graph::try_replace_node_groups](../../crates/nxrt-ir/src/graph/replacement.rs)
+owns the reversible edit. The optimizer owns the selection policy. For
+one-node contractions, [rewrite_batch](../../crates/nxrt-optimizer/src/selection/replacements.rs)
+collects all winners on the same immutable revision. Shared attention,
+quantized projections, Drift region, view and normalization passes, and
+QNN partition installation also use the checked graph operation.
+
+1. Reject incompatible imports, non-live or repeated members, competing
+   producers and dropped outputs needed by a surviving or replacement
+   reader. Check lexical captures separately from positional edges.
+2. Move removed nodes, collected intermediates and indexed bodies into
+   a journal. Keep initializer storage and unaffected graph objects in place.
+3. Validate the combined graph. On failure, restore dropped values and
+   reverse the node operations in arena order. Reconnect edges, return
+   bodies to their owners and restore artifact ownership. On success,
+   publish the requested import.
+
+The transaction covers one batch. It does not undo earlier pass runs,
+provider side effects, or direct edits outside that call. Compilation
+on an isolated revision can still discard the entire candidate, including
+multiple extensions, after checking the final graph. Providers remain
+responsible for the numerical semantics of each replacement.
+
+Run `cargo test --locked -p nxrt-ir --lib -- graph::tests::failed_group_validation graph::tests::checked_group_preserves graph::tests::replace_node_groups`.
+The tests inject a cross-group cycle and a missing public result, compare
+the original graph and subsequent allocations after failure, and retry on
+the same graph. A nested reader keeps its captured input live even after
+the ordinary edge moves. The sequential controls check successful removal,
+orphan collection and ports shared by replacement groups.
+
+Validation tracks written arena slots directly. For valid edges it checks
+the consumer set without allocating a sorted list. Sort only a defective
+set when emitting the complete diagnostics. The regression
+`validation_keeps_every_defective_use_in_slot_order` covers repeated uses.
+
+On Apple Silicon the release comparison below used c598f535b as the
+control. The graph chains Sigmoid and Mul pairs. Contract every first,
+fourth or sixteenth pair into one call. Each arm includes the import,
+replacement and final graph validation. Timings exclude construction,
+output checks and destruction. The default tq queue ran four warmup
+and 31 measured ABBA cycles. Values are upper medians of 62 samples per
+arm in microseconds.
+
+| Source nodes | Calls installed | Original | Checked |
+| ---: | ---: | ---: | ---: |
+| 128 | 64 | 22.79 | 21.04 |
+| 2048 | 64 | 169.79 | 107.67 |
+| 2048 | 1024 | 356.58 | 332.17 |
+| 8192 | 1024 | 933.17 | 778.58 |
+
+These results apply to previously validated batches. They do not measure
+passes that formerly skipped structural validation, model startup, or
+steady-state inference.
+
 ### Drift TransposeMatMulFusion evidence
 
 [The rewrite and tests](../../crates/nxrt-ep-drift/src/drift/transpose_matmul.rs)
@@ -2273,8 +2329,8 @@ calls with explicit inputs and outputs. The selector checks provenance,
 external readers, lexical captures, ownership, ordering and immutable
 literals. It tries the latest legal producing anchor first. Member removal
 order is independent of schema port order. Preparation errors discard the
-batch before mutation. The final graph validation is a postcondition and
-does not roll back a provider bug. The immediate materialization path
+batch before mutation. Structural validation errors also restore the source
+of the batch, including slot reuse order. The immediate materialization path
 reuses the boundary checks and leaves allocation and arithmetic to CPU.
 Storage attention separately proves and redirects shape readers. CPU
 can still fold an exact sliding window and prune orphaned mask nodes.

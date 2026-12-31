@@ -65,8 +65,7 @@ impl OptimizationPass for Fuse {
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
         let replacements = self.closed_replacements(graph)?;
-        apply_closed_replacements(graph, replacements);
-        Ok(())
+        apply_closed_replacements(graph, replacements)
     }
 }
 
@@ -1546,8 +1545,7 @@ impl OptimizationPass for FuseProjectionSlices {
 
     fn run(&self, graph: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
         let replacements = self.closed_replacements(graph)?;
-        apply_closed_replacements(graph, replacements);
-        Ok(())
+        apply_closed_replacements(graph, replacements)
     }
 }
 

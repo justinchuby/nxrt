@@ -2,6 +2,7 @@
 //! topological ordering, and validation.
 
 mod compact;
+mod replacement;
 
 use std::collections::{BinaryHeap, HashMap, HashSet};
 use std::sync::Arc;
@@ -1276,37 +1277,8 @@ impl Graph {
             graph_outputs,
             &self.outputs.iter().copied().collect::<HashSet<_>>()
         );
-        let mut removed_nodes = HashSet::new();
-        for (node_ids, _) in &groups {
-            assert!(
-                !node_ids.is_empty(),
-                "replace_node_groups: group must not be empty"
-            );
-            for &id in node_ids {
-                assert!(
-                    self.nodes.contains(id),
-                    "replace_node_groups: node id not live"
-                );
-                assert!(
-                    removed_nodes.insert(id),
-                    "replace_node_groups: groups must be disjoint"
-                );
-            }
-        }
-
-        let replacement_ports = groups
-            .iter()
-            .flat_map(|(_, node)| node.input_values().chain(node.output_values()))
-            .collect();
-        let mut inserted = Vec::with_capacity(groups.len());
-        for (node_ids, replacement) in groups {
-            for id in node_ids {
-                self.remove_node_preserving_ports(id, Some(&replacement_ports));
-            }
-            inserted.push(self.insert_node(replacement));
-        }
-
-        inserted
+        self.apply_groups::<false>(groups)
+            .expect("replace_node_groups requires nonempty disjoint live groups")
     }
 
     /// Replace node `old` in place with `new`, preserving the [`NodeId`].
@@ -1672,7 +1644,9 @@ impl Graph {
         }
 
         // 1. Node edges reference live values; collect produced values.
-        let mut produced: HashMap<ValueId, NodeId> = HashMap::new();
+        // The live-value check below bounds every slot. Validation needs
+        // a flag per slot, never the ID of the previous producer.
+        let mut produced = vec![false; self.values.capacity()];
         for (nid, node) in self.nodes.iter() {
             for (input_index, input) in node.inputs.iter().enumerate() {
                 if let Some(value) = input {
@@ -1692,7 +1666,7 @@ impl Graph {
                     errors.push(GraphError::DanglingValue(v));
                     continue;
                 }
-                if produced.insert(v, nid).is_some() {
+                if std::mem::replace(&mut produced[v.0 as usize], true) {
                     errors.push(GraphError::DuplicateOutput(v));
                 }
             }
@@ -1707,12 +1681,21 @@ impl Graph {
                     errors.push(GraphError::ProducerLinkMismatch(vid));
                 }
             }
-            for (consumer, input_index) in val.consumers.uses() {
-                if !self.nodes.contains(consumer) {
-                    errors.push(GraphError::DanglingNode(consumer));
-                } else if self.node(consumer).inputs.get(input_index as usize) != Some(&Some(vid)) {
-                    errors.push(GraphError::ConsumerLinkMismatch(vid));
+            // No ordering or allocation is necessary for a valid use set.
+            // Keep every diagnostic in deterministic slot order on failure.
+            let defect = |(consumer, input_index): (NodeId, u32)| match self.nodes.get(consumer) {
+                None => Some(GraphError::DanglingNode(consumer)),
+                Some(node) if node.inputs.get(input_index as usize) != Some(&Some(vid)) => {
+                    Some(GraphError::ConsumerLinkMismatch(vid))
                 }
+                Some(_) => None,
+            };
+            if val
+                .consumers
+                .first_use_where(|usage| defect(usage).is_some())
+                .is_some()
+            {
+                errors.extend(val.consumers.uses().into_iter().filter_map(defect));
             }
         }
 
@@ -1809,26 +1792,32 @@ impl Graph {
     /// Remove a live node's edges from its input/output values, without
     /// deleting the values or the node itself.
     fn disconnect_edges(&mut self, id: NodeId) {
-        let input_count = self.node(id).inputs.len();
-        let outputs = self.node(id).outputs.clone();
-        for input_index in 0..input_count {
-            self.replace_input(id, input_index, None);
-        }
-        for v in outputs.into_iter().flatten() {
-            if let Some(val) = self.values.get_mut(v)
-                && val.producer == Some(id)
+        // Leave the node intact so a rejected transaction can reconnect it.
+        let node = self.nodes.get(id).expect("live node");
+        for (index, input) in node.inputs().iter().enumerate() {
+            if let Some(value) = input
+                && let Some(metadata) = self.values.get_mut(*value)
             {
-                val.producer = None;
+                let removed = metadata.consumers.remove(id, index as u32);
+                debug_assert!(removed, "old input edge must be present");
+            }
+        }
+        for value in node.output_values() {
+            if let Some(metadata) = self.values.get_mut(value)
+                && metadata.producer == Some(id)
+            {
+                metadata.producer = None;
             }
         }
     }
 
     /// Delete `value` if it has no producer, no consumers, and is not part of
     /// the graph's I/O or initializers.
-    ///
-    /// Clears the value's entries in the unknown-type/shape sets so a later
-    /// arena slot reuse does not inherit stale "unknown" flags.
     pub fn gc_value_if_orphan(&mut self, value: ValueId) {
+        self.take_orphan(value);
+    }
+
+    fn take_orphan(&mut self, value: ValueId) -> Option<Value> {
         let orphan = match self.values.get(value) {
             Some(v) => {
                 v.producer.is_none()
@@ -1840,7 +1829,9 @@ impl Graph {
             None => false,
         };
         if orphan {
-            self.values.remove(value);
+            self.values.remove(value)
+        } else {
+            None
         }
     }
 }
@@ -2508,6 +2499,128 @@ mod tests {
                 reference_topological_order(&graph),
                 "topology mismatch on trial {trial}"
             );
+        }
+    }
+
+    #[test]
+    fn validation_keeps_every_defective_use_in_slot_order() {
+        let mut g = Graph::new();
+        let x = g.create_value(DataType::Float32, vec![]);
+        let y = g.create_value(DataType::Float32, vec![]);
+        g.add_input(x);
+        let id = g.insert_node(Node::new(NodeId(0), "Add", vec![Some(x), Some(x)], vec![y]));
+        let uses = &mut g.values.get_mut(x).unwrap().consumers;
+        uses.insert(NodeId(91), 0);
+        uses.insert(NodeId(77), 1);
+        uses.insert(id, 3);
+        uses.insert(NodeId(77), 0);
+        assert_eq!(
+            g.validate().unwrap_err(),
+            vec![
+                GraphError::ConsumerLinkMismatch(x),
+                GraphError::DanglingNode(NodeId(77)),
+                GraphError::DanglingNode(NodeId(77)),
+                GraphError::DanglingNode(NodeId(91)),
+            ]
+        );
+    }
+
+    #[test]
+    fn failed_group_validation_restores_slots_edges_bodies_and_issuer() {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, inner, y, z, spare] =
+            std::array::from_fn(|_| g.create_value(DataType::Float32, vec![]));
+        g.add_input(x);
+        let first = g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(x), Some(x)],
+            vec![inner],
+        ));
+        let second = g.insert_node(Node::new(NodeId(0), "Relu", vec![Some(inner)], vec![y]));
+        let sibling = g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![z]));
+        g.set_outputs(vec![z, y]);
+        g.set_subgraph(first, "body", Graph::new());
+        let dead = g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![spare]));
+        g.remove_node(dead);
+        g.validate().unwrap();
+        let before = g.clone();
+        let call = |input, outputs| {
+            let mut node = Node::new(NodeId(99), "Pair", vec![Some(input)], outputs);
+            node.set_domain("private");
+            node.set_required_runtime_artifact(Arc::new(37u32));
+            node
+        };
+        let import = Some(("private", 1));
+        let groups = |input, outputs| {
+            vec![
+                (vec![second, first], call(input, vec![y])),
+                (vec![sibling], call(y, outputs)),
+            ]
+        };
+        for (batch, defect) in [
+            (groups(z, vec![z]), GraphError::CycleDetected),
+            (groups(x, vec![]), GraphError::MissingProducer(z)),
+            (groups(x, vec![y]), GraphError::DuplicateOutput(y)),
+            (groups(inner, vec![z]), GraphError::MissingProducer(inner)),
+        ] {
+            let Err(crate::IrError::GraphInvalid(errors)) =
+                g.try_replace_node_groups(batch, import)
+            else {
+                panic!("accepted {defect:?}")
+            };
+            assert!(errors.contains(&defect), "{errors:?}");
+            g.validate().unwrap();
+            assert!(g.runtime_artifact_issuer.is_none());
+            assert_graphs_identical(g.clone(), before.clone(), 6, 6, 0);
+        }
+        let mut overlap = groups(x, vec![z]);
+        overlap[1].0.push(second);
+        assert!(g.try_replace_node_groups(overlap, import).is_err());
+        assert!(
+            g.try_replace_node_groups(groups(x, vec![z]), Some(("ai.onnx", 28)))
+                .is_err()
+        );
+        assert_graphs_identical(g.clone(), before, 6, 6, 0);
+        let ids = g
+            .try_replace_node_groups(groups(x, vec![z]), import)
+            .unwrap();
+        assert_eq!(ids, [first, sibling]);
+        assert!(g.subgraphs.is_empty());
+        assert!(g.try_value(inner).is_none());
+        assert_eq!(g.opset_import("private"), Some(1));
+        assert!(
+            ids.iter()
+                .all(|&id| g.owns_required_runtime_artifact(g.node(id)))
+        );
+        g.validate().unwrap();
+    }
+
+    #[test]
+    fn checked_group_preserves_lexical_and_positional_readers() {
+        let mut g = Graph::new();
+        let x = g.create_named_value("x", DataType::Float32, vec![]);
+        g.add_input(x);
+        let hidden = g.create_named_value("hidden", DataType::Float32, vec![]);
+        let y = g.create_named_value("y", DataType::Float32, vec![]);
+        let producer = g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(x)], vec![hidden]));
+        let reader = g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(hidden)], vec![y]));
+        g.add_output(y);
+        let mut nested = Graph::new();
+        nested.create_named_value("hidden", DataType::Float32, vec![]);
+        g.set_subgraph(reader, "branch", nested);
+        for capture_only in [false, true] {
+            if capture_only {
+                g.replace_input(reader, 0, Some(x));
+            }
+            let replacement = Node::new(NodeId(0), "Omit", vec![Some(x)], vec![]);
+            let result = g.try_replace_node_groups(vec![(vec![producer], replacement)], None);
+            assert!(
+                matches!(result, Err(crate::IrError::GraphInvalid(errors)) if errors==[GraphError::MissingProducer(hidden)])
+            );
+            assert_eq!(g.value(hidden).producer(), Some(producer));
+            g.validate().unwrap();
         }
     }
 

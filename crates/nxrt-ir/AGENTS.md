@@ -45,3 +45,8 @@ to each schema.
 Keep layout predicates on declared tensor metadata. Check the ports of
 the supplied candidate, including outputs and present optional inputs.
 Neither an alternative layout nor a physical allocation is implicit.
+
+Use `Graph::try_replace_node_groups` for fallible batch installation.
+Preserve arena reuse order, repeated input slots, nested bodies and
+artifact ownership on rollback. Keep the journal local to the edit.
+Do not clone unrelated graphs or initializer data for recovery.

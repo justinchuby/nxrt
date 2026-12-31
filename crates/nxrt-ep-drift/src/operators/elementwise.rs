@@ -372,11 +372,7 @@ impl OptimizationPass for FuseSigmoidMul {
             claimed.insert(mul_id);
             groups.push((vec![sig_id, mul_id], fused));
         }
-        if !groups.is_empty() {
-            graph.ensure_opset_import(DOMAIN, 1);
-        }
-        let outputs = graph.outputs().iter().copied().collect();
-        graph.replace_node_groups(groups, &outputs);
+        graph.try_replace_node_groups(groups, Some((DOMAIN, 1)))?;
         Ok(())
     }
 }

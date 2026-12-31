@@ -164,3 +164,7 @@ plugin checks separate. They cannot attest to a private graph export.
 Qualify each present port of a reloaded dense call. Perturb one layout
 at a time, require rejection, restore the original layout and execute
 the restored graph. Keep physical filter packing in the binding stage.
+
+Install disjoint calls and their opset with the checked graph transaction
+when editing the caller's graph. Keep multi-stage binding edits on the
+isolated compiler revision until final validation.

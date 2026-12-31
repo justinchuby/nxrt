@@ -70,17 +70,16 @@ pub(super) fn drift_node(
 
 /// Apply closed replacements in one batch and ensure `pkg.nxrt._private.drift`
 /// is imported at opset 1 whenever at least one replacement is emitted.
-pub(super) fn apply_closed_replacements(graph: &mut Graph, replacements: Vec<ClosedReplacement>) {
-    if replacements.is_empty() {
-        return;
-    }
-    graph.ensure_opset_import(DRIFT_DOMAIN, 1);
+pub(super) fn apply_closed_replacements(
+    graph: &mut Graph,
+    replacements: Vec<ClosedReplacement>,
+) -> nxrt_ir::graph_rewrite::Result<()> {
     let groups = replacements
         .into_iter()
         .map(|replacement| (replacement.source_nodes, replacement.replacement))
         .collect();
-    let outputs = graph.outputs().iter().copied().collect();
-    graph.replace_node_groups(groups, &outputs);
+    graph.try_replace_node_groups(groups, Some((DRIFT_DOMAIN, 1)))?;
+    Ok(())
 }
 
 #[cfg(test)]

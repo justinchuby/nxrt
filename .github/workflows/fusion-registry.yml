@@ -47,6 +47,7 @@ jobs:
           . ./scripts/test_step.sh
           run_test_step "nxrt-ep-api fusion" cargo test --locked -p nxrt-ep-api --lib abi::extensions
           run_test_step "nxrt-bench fusion" cargo test --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench ablate
+          run_test_step "nxrt-ir group transactions" cargo test --locked -p nxrt-ir --lib -- graph::tests::validation_keeps_every_defective_use graph::tests::failed_group_validation graph::tests::checked_group_preserves graph::tests::replace_node_groups
           run_test_step "nxrt-optimizer fusion" cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
           run_test_step "nxrt-ep-drift fusion" cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
           run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
