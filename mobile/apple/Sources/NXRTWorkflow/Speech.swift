@@ -668,24 +668,59 @@ public struct CompletionModel: Sendable {
     onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TextSnapshot>) async throws -> T
   ) async throws -> T {
-    guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
-      throw NXRTError("Choose positive completion token and queue limits.")
-    }
-    let run = try await model.worker.perform { model in
-      var handle: OpaquePointer?
-      let bytes = Array(prompt.utf8)
-      guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
-      let policy = Array((samplingJSON ?? "").utf8)
-      try check(nxrt_start_completion(model, bytes, bytes.count, policy, policy.count,
-                                      maxPromptTokens, maxNewTokens,
-                                      queueItems, outputBytes, &handle), "Starting completion")
-      return try StreamRun(handle: handle)
-    }
+    let run = try await startCompletion(model, key: nil, prompt: prompt, maxPromptTokens: maxPromptTokens,
+                                        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
+                                        queueItems: queueItems, outputBytes: outputBytes)
     return try await run.scope(onMetrics, produce: {}, read: {
       try run.nextStep(operation: 2) { text, info in
         TextSnapshot(text: text, elapsed: .nanoseconds(info.elapsed_ns), token: info.token,
                      stopped: info.stopped != 0, changed: info.changed != 0,
                      rows: info.rows, feedbackBytes: info.feedback_bytes)
+      }
+    }, body)
+  }
+}
+
+private func startCompletion(_ model: Model, key: String?, prompt: String, maxPromptTokens: Int,
+                             maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
+                             outputBytes: Int) async throws -> StreamRun {
+  guard key?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the generation key.") }
+  guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
+    throw NXRTError("Choose positive completion token and queue limits.")
+  }
+  return try await model.worker.perform { model in
+    var handle: OpaquePointer?
+    let bytes = Array(prompt.utf8)
+    guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
+    let policy = Array((samplingJSON ?? "").utf8)
+    try check(nxrt_start_completion(model, key, bytes, bytes.count, policy, policy.count,
+                                    maxPromptTokens, maxNewTokens,
+                                    queueItems, outputBytes, &handle), "Starting completion")
+    return try StreamRun(handle: handle)
+  }
+}
+
+public struct TokenEvent: Sendable {
+  public let token: UInt32
+  /// Number of rows consumed before this selection.
+  public let consumed: Int
+  public let stopped: Bool
+}
+
+extension TensorModel {
+  /// Select a generation view on the prepared logits program. Each run starts fresh.
+  public func withTokens<T: Sendable>(
+    _ prompt: String, interface: String, maxPromptTokens: Int, maxNewTokens: Int,
+    samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
+    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
+  ) async throws -> T {
+    let run = try await startCompletion(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
+                                        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
+                                        queueItems: queueItems, outputBytes: outputBytes)
+    return try await run.scope(onMetrics, produce: {}, read: {
+      try run.nextStep(operation: 3) { _, info in
+        TokenEvent(token: info.token, consumed: info.rows, stopped: info.stopped != 0)
       }
     }, body)
   }

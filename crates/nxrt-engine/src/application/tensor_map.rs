@@ -19,6 +19,10 @@ impl TensorPacket {
         )?))
     }
 
+    pub fn into_tensor(self) -> Tensor {
+        self.0
+    }
+
     pub fn tensor(&self) -> &Tensor {
         &self.0
     }
@@ -110,5 +114,30 @@ impl TensorMap {
                 return Ok(StreamOutcome::Cancelled);
             }
         }
+    }
+}
+
+impl super::StreamRunner<super::FiniteModel> {
+    /// Run on the stream owner. Only compact host buffers cross the thread boundary.
+    pub fn run_tensors(
+        &mut self,
+        projection: Option<String>,
+        inputs: Vec<(String, TensorPacket)>,
+        outputs: Vec<String>,
+    ) -> Result<Vec<TensorPacket>> {
+        self.call(move |model| {
+            let inputs = inputs
+                .iter()
+                .map(|(name, packet)| (name.as_str(), packet.tensor()))
+                .collect::<Vec<_>>();
+            let outputs = outputs.iter().map(String::as_str).collect::<Vec<_>>();
+            match projection {
+                Some(key) => model.run_projection(&key, &inputs, &outputs),
+                None => model.run(&inputs, &outputs),
+            }?
+            .iter()
+            .map(TensorPacket::copy)
+            .collect()
+        })
     }
 }

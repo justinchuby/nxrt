@@ -36,9 +36,22 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         Port(port.getString("dtype"), dimensions, if (port.has("required")) port.getBoolean("required") else null)
     }
 
+    data class GenerationView(val status: String, val reason: String?, val maxRows: Long?,
+                              val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?)
+
+    private fun generation(views: JSONObject): Map<String, GenerationView> =
+        views.keys().asSequence().associateWith { key ->
+            val view = views.getJSONObject(key)
+            val ids = view.optJSONArray("stop_ids")
+            fun count(field: String) = if (view.isNull(field)) null else view.getLong(field)
+            GenerationView(view.getString("status"), if (view.isNull("reason")) null else view.getString("reason"),
+                count("max_rows"), count("vocab_size"), count("input_rows"),
+                ids?.let { List(it.length()) { i -> it.getLong(i) } })
+        }
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
-                          val tensors: TensorPorts?)
+                          val tensors: TensorPorts?, val generation: Map<String, GenerationView>)
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -68,7 +81,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
-                if (availability.has("reason")) availability.getString("reason") else null, execution, tensors)
+                if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
+                d.optJSONObject("generation")?.let(::generation).orEmpty())
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -169,6 +183,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
 /** Valid for the lifetime of the inspected Model. */
 class TensorModel internal constructor(private val live: () -> Long) {
+    /** Select a generation view on the prepared logits program. Each collection starts fresh. */
+    fun tokens(prompt: String, interfaceName: String, maxPromptTokens: Int, maxNewTokens: Int,
+               queueItems: Int = 2, outputBytes: Int = 4096, samplingJson: String? = null,
+               onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
+        tokenFlow(live, prompt, interfaceName, maxPromptTokens, maxNewTokens, queueItems, outputBytes,
+            samplingJson, onMetrics)
+
     /** Select a direct projection of this program for one call, or use its prepared ports. */
     fun run(inputs: Map<String, Tensor>, outputs: List<String>, projection: String? = null): Map<String, Tensor> {
         val pairs = inputs.toList()

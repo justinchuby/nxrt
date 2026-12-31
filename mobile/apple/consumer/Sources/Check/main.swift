@@ -576,6 +576,57 @@ func checkProjection(_ native: URL) async throws {
 try await checkProjection(file.deletingLastPathComponent())
 print("NXRT v3 program and projection passed")
 
+func checkGeneration(_ assets: URL) async throws {
+  let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: assets.appendingPathComponent("generation.yaml"),
+                  to: root.appendingPathComponent("inference_metadata.yaml"))
+  for name in ["head.onnx.textproto", "text.json"] {
+    try fm.copyItem(at: assets.appendingPathComponent("completion/" + name), to: root.appendingPathComponent(name))
+  }
+  let admission = try ConcurrencyLimiter(limit: 1)
+  let model = try await Model.inspect(root, admission: admission)
+  guard let (key, view) = model.descriptors.first?.generation.first else { fatalError("Missing generation view") }
+  precondition(key == "reply" && view.status == "needs_preparation" && view.maxRows == 16)
+  precondition(view.inputRows == 3 && view.vocabSize == 3 && view.stopIDs == [])
+  let prepared = try await model.prepareTensors()
+  func logits() async throws -> [Float]? {
+    let ids = try Tensor(int64: [0], shape: [1, 1])
+    return try await prepared.run(["ids": ids], outputs: ["logits"])["logits"]?.floats()
+  }
+  func tokens(_ policy: String?, early: Bool = false, prompt: String = "a") async throws -> [UInt32] {
+    try await prepared.withTokens(prompt, interface: key, maxPromptTokens: 1, maxNewTokens: 4,
+                                  samplingJSON: policy, queueItems: 1) { events in
+      var result = [UInt32]()
+      for try await event in events {
+        precondition(!event.stopped && event.consumed == result.count + 1)
+        result.append(event.token)
+        if early { break }
+      }
+      return result
+    }
+  }
+  let before = try await logits()
+  precondition(before == [0, 1, 0])
+  let cancelled = try await tokens(nil, early: true)
+  precondition(cancelled == [1])
+  do {
+    _ = try await tokens(nil, prompt: "a k")
+    preconditionFailure("Oversized prompt accepted")
+  } catch is NXRTError {}
+  let policy = #"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#
+  let draw = try await tokens(policy)
+  let replay = try await tokens(policy)
+  let greedy = try await tokens(nil)
+  let after = try await logits()
+  precondition(draw == [0, 1, 0, 1] && replay == draw && greedy == [1, 1, 1, 1] && after == before)
+  await model.close()
+  print("NXRT v3 resident generation passed", draw)
+}
+try await checkGeneration(file.deletingLastPathComponent().appendingPathComponent("tests"))
+
 func checkSampling(_ root: URL) async throws {
   let model = try await Model.inspect(root)
   let decoder = try await model.prepareCompletion()

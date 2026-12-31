@@ -485,14 +485,24 @@ impl Payload for TokenEvent {
     }
 }
 
+/// Text is encoded by the selected view's tokenizer on the model owner.
+pub enum TokenPrompt {
+    Ids(Vec<u32>),
+    Text {
+        prompt: String,
+        max_tokens: std::num::NonZeroUsize,
+    },
+}
+
 /// Request-local generation over a prepared logits program. Held output
 /// leases count against both bounds until the caller releases them.
 pub struct TokenStream {
     pub interface: String,
-    pub prompt: Vec<u32>,
+    pub prompt: TokenPrompt,
     pub limit: usize,
     pub selection: SelectionRequest,
-    pub step: Budget,
+    /// Omission applies the same per-call budget as finite tensor execution.
+    pub step: Option<Budget>,
     pub output: QueueLimits,
 }
 impl StreamRequest for TokenStream {
@@ -509,8 +519,24 @@ impl StreamRequest for TokenStream {
             "allow at least {} bytes for a token event",
             std::mem::size_of::<TokenEvent>()
         );
+        let step = match (&model.backend, self.step) {
+            (_, Some(budget)) => budget,
+            (super::Backend::Program(owner), None) => owner.finite_budget(),
+            _ => bail!("select a v3 logits program"),
+        };
         let mut generator = model.generator(&self.interface)?;
-        let selector = generator.prepare(&self.prompt, self.limit, self.selection.clone())?;
+        let prompt: std::borrow::Cow<'_, [u32]> = match &self.prompt {
+            TokenPrompt::Ids(ids) => std::borrow::Cow::Borrowed(ids),
+            TokenPrompt::Text { prompt, max_tokens } => {
+                let ids = generator.encode(prompt)?;
+                ensure!(
+                    ids.len() <= max_tokens.get(),
+                    "encoded prompt exceeds the limit of {max_tokens} tokens"
+                );
+                std::borrow::Cow::Owned(ids)
+            }
+        };
+        let selector = generator.prepare(&prompt, self.limit, self.selection.clone())?;
         let mut ports = transport::open(
             self.output,
             self.output,
@@ -520,10 +546,10 @@ impl StreamRequest for TokenStream {
         Ok(StreamRun::bind(ports, move |mut worker| {
             let control = worker.control();
             let result = generator.drive(
-                &self.prompt,
+                &prompt,
                 self.limit,
                 selector,
-                self.step,
+                step,
                 &|| control.cancelled(),
                 |event| {
                     ensure!(

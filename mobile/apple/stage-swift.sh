@@ -25,7 +25,7 @@ cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/s
 if [[ $suffix == -workflow ]]; then
     mkdir "$work/sdk/native/tests/completion"
     cp ../native/tests/completion/{head.onnx.textproto,inference_metadata.json,text.json} "$work/sdk/native/tests/completion/"
-    cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml} "$work/sdk/native/tests/"
+    cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml,generation.yaml} "$work/sdk/native/tests/"
     mkdir -p "$work/sdk/catalog/workflows/normalize"
     cp ../catalog/workflows/normalize/inference_metadata.json "$work/sdk/catalog/workflows/normalize/"
 fi

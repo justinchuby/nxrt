@@ -133,9 +133,14 @@ inside the runner closure. For inspected models, select the owning program,
 prepare it with `selection.prepare_finite()` inside the closure and use
 `StreamRunner<FiniteModel>::start_tokens`. A finite `call` can use that same
 model before or after the stream. While a stream is active the runner rejects
-another call immediately. Closing the runner interrupts a blocked publication. Each request supplies an interface
-name, prompt IDs, selection limit, policy overrides, a per-call program budget
-and output limits. The finite and streaming APIs share one selector loop.
+another call immediately. Closing the runner interrupts a blocked publication.
+
+Each request supplies an interface name, a `TokenPrompt`, a selection limit,
+policy overrides and output limits. Use `TokenPrompt::Ids` for encoded input
+or `TokenPrompt::Text` with a positive token ceiling to encode on the owner.
+The ceiling applies to the resulting token count. Omitting the per-call
+program budget uses the finite tensor budget. The finite and streaming APIs
+share one selector loop.
 A `TokenEvent` carries the selected ID, the number of input rows consumed
 before that selection and a stop flag. A stop ID is visible and is never
 fed back. These events carry IDs only. Rendering text is a separate operation.

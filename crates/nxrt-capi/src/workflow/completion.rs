@@ -5,7 +5,7 @@ use super::{
 };
 use nxrt_engine::{
     application::{
-        StreamOutcome, StreamRequest, StreamRunner,
+        StreamOutcome, StreamRequest, StreamRunner, TokenEvent, TokenPrompt, TokenStream,
         completion::{Completion, Snapshot},
         transport::{Delivery, Lease, Limits},
     },
@@ -41,15 +41,18 @@ pub unsafe extern "C" fn nxrt_prepare_completion(model: *mut NxrtModel) -> *mut 
 }
 
 /// Start one independent completion with a fixed UTF-8 prompt.
+/// Supply a v3 generation interface on a prepared tensor program to receive
+/// token events. Pass null on a prepared snapshot completion model.
 /// Pass a UTF-8 JSON sampling object to replace the package policy for this
 /// request, or zero sampling bytes to use the package policy. Include a seed
 /// in the sampling object for reproducible categorical selection.
 /// # Safety
-/// Exclusively borrow the prepared model and writable out slot. Prompt and
+/// Borrow the optional NUL-terminated UTF-8 interface name, exclusive model and writable out slot. Prompt and
 /// nonempty sampling buffers must be readable for their declared byte lengths.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_start_completion(
     model: *mut NxrtModel,
+    interface_name: *const std::ffi::c_char,
     prompt: *const u8,
     length: usize,
     sampling: *const u8,
@@ -66,9 +69,6 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared completion model"))?;
-            let ModelState::Completion(runner) = &mut m.state else {
-                return Err(invalid("call nxrt_prepare_completion before starting"));
-            };
             if prompt.is_null() || length == 0 || length > isize::MAX as usize {
                 return Err(invalid("supply a nonempty UTF-8 prompt"));
             }
@@ -89,19 +89,44 @@ pub unsafe extern "C" fn nxrt_start_completion(
                 NonZeroUsize::new(n)
                     .ok_or_else(|| invalid(format!("completion {field} must be positive")))
             };
-            let run = runner
-                .start(Completion {
-                    selection,
-                    prompt: prompt.to_owned(),
-                    max_prompt_tokens: positive(max_prompt, "max_prompt")?,
-                    max_new_tokens: positive(max_new, "max_new")?,
-                    output: Limits {
-                        items: positive(items, "items")?,
-                        bytes: positive(bytes, "bytes")?,
-                    },
-                })
-                .map_err(failed)?;
-            Ok(NxrtStreamRun(Stream::Completion(Ports::new(run, 0))))
+            let max_prompt_tokens = positive(max_prompt, "max_prompt")?;
+            let max_new_tokens = positive(max_new, "max_new")?;
+            let output = Limits {
+                items: positive(items, "items")?,
+                bytes: positive(bytes, "bytes")?,
+            };
+            let stream = match &mut m.state {
+                ModelState::Resident(runner) if !interface_name.is_null() => {
+                    let request = TokenStream {
+                        interface: super::text(interface_name)?.to_owned(),
+                        prompt: TokenPrompt::Text {
+                            prompt: prompt.to_owned(),
+                            max_tokens: max_prompt_tokens,
+                        },
+                        limit: max_new_tokens.get(),
+                        selection,
+                        step: None,
+                        output,
+                    };
+                    Stream::Tokens(Ports::new(runner.start_tokens(request).map_err(failed)?, 0))
+                }
+                ModelState::Completion(runner) if interface_name.is_null() => {
+                    let request = Completion {
+                        selection,
+                        prompt: prompt.to_owned(),
+                        max_prompt_tokens,
+                        max_new_tokens,
+                        output,
+                    };
+                    Stream::Completion(Ports::new(runner.start(request).map_err(failed)?, 0))
+                }
+                _ => {
+                    return Err(invalid(
+                        "select a declared generation interface on its prepared v3 tensor program, or omit the interface on a snapshot completion model",
+                    ));
+                }
+            };
+            Ok(NxrtStreamRun(stream))
         })
     }
 }
@@ -110,12 +135,14 @@ pub struct NxrtTextStep(Text);
 enum Text {
     Append(Lease<Step>),
     Replace(Lease<Snapshot>),
+    Token(Lease<TokenEvent>),
 }
 
 #[repr(C)]
 #[derive(Default)]
 pub struct NxrtStepInfo {
     /// 1 appends a transducer delta. 2 replaces the complete decoded text.
+    /// 3 delivers one token ID with empty text and rows consumed before selection.
     pub operation: i32,
     pub text: *const u8,
     pub text_len: usize,
@@ -132,6 +159,16 @@ pub struct NxrtStepInfo {
 impl Text {
     fn info(&self) -> NxrtStepInfo {
         let (s, elapsed, mut info) = match self {
+            Self::Token(v) => {
+                return NxrtStepInfo {
+                    operation: 3,
+                    text: b"".as_ptr(),
+                    token: v.token,
+                    stopped: i32::from(v.stopped),
+                    rows: v.consumed,
+                    ..Default::default()
+                };
+            }
             Self::Append(v) => (
                 &v.delta,
                 v.elapsed,
@@ -212,6 +249,7 @@ pub unsafe extern "C" fn nxrt_text_next(
         *out = ptr::null_mut();
         *status = match &r.0 {
             Stream::Transducer(p) => read(p, Text::Append, out, info)?,
+            Stream::Tokens(p) => read(p, Text::Token, out, info)?,
             Stream::Completion(p) => read(p, Text::Replace, out, info)?,
             _ => {
                 return Err(invalid(

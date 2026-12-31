@@ -172,7 +172,7 @@ internal object StreamNative {
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
     external fun prepareCompletion(model: Long)
-    external fun startCompletion(model: Long, prompt: ByteArray, sampling: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+    external fun startCompletion(model: Long, key: ByteArray?, prompt: ByteArray, sampling: ByteArray, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducer(model: Long)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
@@ -255,14 +255,31 @@ class CompletionModel internal constructor(private val live: () -> Long) {
     fun snapshots(prompt: String, maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2,
                   outputBytes: Int = 1024 * 1024, samplingJson: String? = null,
                   onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TextSnapshot> = flow {
-        require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
-        val run = StreamNative.startCompletion(live(), prompt.encodeToByteArray(throwOnInvalidSequence = true),
-            samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
-            maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+        val run = startCompletion(live, null, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
         stream(run, onMetrics, {}) { handle ->
             readStep(handle, 2) { text, info ->
                 TextSnapshot(text, info[1], info[4], info[5] != 0L, info[6] != 0L, info[7], info[8])
             }
         }
+    }
+}
+
+private fun startCompletion(live: () -> Long, key: String?, prompt: String, samplingJson: String?,
+                            maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int, outputBytes: Int): Long {
+    require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
+    return StreamNative.startCompletion(live(), key?.utf8("Generation key"), prompt.encodeToByteArray(throwOnInvalidSequence = true),
+        samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
+        maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+}
+
+/** Consumed counts rows fed to the program before this selection. */
+data class TokenEvent(val token: Long, val consumed: Long, val stopped: Boolean)
+
+internal fun tokenFlow(live: () -> Long, prompt: String, key: String, maxPromptTokens: Int, maxNewTokens: Int,
+                       queueItems: Int, outputBytes: Int, samplingJson: String?,
+                       onMetrics: ((StreamMetrics) -> Unit)?): Flow<TokenEvent> = flow {
+    val run = startCompletion(live, key, prompt, samplingJson, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
+    stream(run, onMetrics, {}) { handle ->
+        readStep(handle, 3) { _, info -> TokenEvent(info[4], info[7], info[5] != 0L) }
     }
 }

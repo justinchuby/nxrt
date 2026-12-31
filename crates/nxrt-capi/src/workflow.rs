@@ -8,8 +8,8 @@ pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
 use nxrt_engine::application::{
-    FiniteModel, InspectedModel, PreviewModel, PublicationModel, StreamRunner, TensorModel,
-    completion::CompletionModel,
+    FiniteModel, GenerationView, InspectedModel, PreviewModel, PublicationModel, StreamRunner,
+    TensorModel, TensorPacket, completion::CompletionModel,
 };
 use nxrt_engine::managed::HostWorkflow;
 use nxrt_engine::transcription::{paired::SpeechModel, transducer::Transducer};
@@ -254,6 +254,7 @@ pub struct NxrtModel {
 enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<FiniteModel>),
+    Resident(Box<StreamRunner<FiniteModel>>),
     Publications(Box<PublicationModel>),
     Preview(Box<StreamRunner<PreviewModel>>),
     Upload(Box<StreamRunner<TensorModel>>),
@@ -265,6 +266,10 @@ enum ModelState {
 }
 impl NamedRun for NxrtModel {
     fn admission(&self) -> Option<&Grant> {
+        // Resident calls acquire their single permit on the model owner.
+        if matches!(self.state, ModelState::Resident(_)) {
+            return None;
+        }
         self.host.as_ref()
     }
     fn invoke(
@@ -274,6 +279,20 @@ impl NamedRun for NxrtModel {
         names: &[&str],
     ) -> Result<Vec<Tensor>, Error> {
         match &mut self.state {
+            ModelState::Resident(worker) => {
+                let inputs = feeds
+                    .iter()
+                    .map(|&(key, tensor)| TensorPacket::copy(tensor).map(|p| (key.to_owned(), p)))
+                    .collect::<Result<Vec<_>, _>>()
+                    .map_err(failed)?;
+                let outputs = names.iter().map(|&key| key.to_owned()).collect();
+                Ok(worker
+                    .run_tensors(projection.map(str::to_owned), inputs, outputs)
+                    .map_err(failed)?
+                    .into_iter()
+                    .map(TensorPacket::into_tensor)
+                    .collect())
+            }
             ModelState::Prepared(model) => match projection {
                 Some(key) => model.run_projection(key, feeds, names),
                 None => model.run(feeds, names),
@@ -397,6 +416,16 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
             m.state = if contract == "nxrt.publications" {
                 ModelState::Publications(Box::new(
                     selection.prepare_publications().map_err(failed)?,
+                ))
+            } else if selection
+                .descriptor()
+                .generation
+                .values()
+                .any(|v| matches!(v, GenerationView::NeedsPreparation { .. }))
+            {
+                ModelState::Resident(Box::new(
+                    StreamRunner::prepare(move || selection.prepare_finite(), m.host.clone())
+                        .map_err(failed)?,
                 ))
             } else {
                 ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?))
