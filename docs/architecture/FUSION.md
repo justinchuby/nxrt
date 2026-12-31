@@ -554,3 +554,22 @@ and strided down banks.
   `half_prefill_uses_transposed_initializer_with_blockwise_enabled`
   control failed device detection on the virtual Mac. Numerical agreement,
   device dispatch counts and latency remain unverified.
+
+### ANE packed projection boundaries
+
+The [typed boundary selector](../../crates/nxrt-ep-ane/src/prefill/residual.rs)
+preserves the runtime domain consumed by shape inference. Auxiliary slots
+are checked before extracting the plain projection. Projection-to-RMS and
+residual edges must be private at input slots zero and one respectively.
+
+The same macOS command above passed 281 tests with 126 ignored after this
+change. Two checks narrow the claim.
+
+- `reloaded_boundary_matches_disabled_host_path` observed one change or
+  one skip, reloaded both graphs and executed the one-row Host fallback.
+  All 32 elements equaled the known projection plus the varying residual.
+  No ANE dispatch was expected or observed.
+- [`fold_post_rms_only_across_private_results`](../../crates/nxrt-ep-ane/src/prefill/norm.rs)
+  checked admission after reload for packed linear and SwiGLU, including
+  rejection of a malformed epsilon and an overridable scale. It does not
+  measure device execution or cover every rotary and attention variant.
