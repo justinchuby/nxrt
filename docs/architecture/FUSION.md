@@ -3380,8 +3380,18 @@ Run `cargo test -p nxrt-ep-qnn --features fusion-ablation` for mock coverage.
 | QnnQdqBinary, QnnQdqBias | Same matrix distinguishes two dequantized operands from a static bias |
 | QnnQdqConcat, QnnQdqReshape, QnnQdqUnary | Same matrix covers axis-zero concatenation, constant shape and Relu |
 
-The 13 matrix cases check exact disable, failed preflight and successful
-retry. Mock compilation does not verify QAIRT numerical parity or latency on
+The 13 matrix cases compile and execute the exact disabled path with
+partial partitioning off. Each checks every graph result against the
+same hand-computed codes as the active path. The disabled plan must
+contain one Dequantize per data input, the expected vendor operation
+and one Quantize per output. Twelve cases also exercise disabling their
+parent (MatMul or Residual). Split has no parent. Each enabled case
+checks failed preflight and successful retry. The separate INT4 block-32
+case runs a two-operation control and compares all four FP32 columns.
+The matrix checks local optional catalog coverage, including the
+Residual family. The registry smoke test rejects exact requests for
+family-only entries and requests for mandatory compilation or opaque
+vendor optimization before a model or backend is needed. Mock compilation does not verify QAIRT numerical parity or latency on
 HTP or Adreno. Vendor-internal rewrites remain opaque.
 
 ### QNN semantic export and fresh compilation
@@ -3424,14 +3434,22 @@ The mock matrix `qdq_regions_report_only_finalized_units` checks 13
 non-weight signatures with the matching source rule disabled on reload.
 It compares vendor operations, parameters, dimensions, types and encodings,
 and rejects changed layout, malformed quantization vectors and NaN scales.
-All 13 cases check exact encoded outputs against hand-computed values after
-source compilation, fresh ONNX reload and mock context binary restore.
+The source graph and its compilation state are dropped before loading
+ONNX. Only the expected signature values are retained for comparison.
+For all 13 signatures and INT4 block-32, the binary recovery test drops
+the prior kernel and checks weak references to both its context and
+runtime expire. It rejects an HTP binary on a mock GPU and a truncated
+binary on a fresh mock HTP runtime. The intact binary plus owned port
+metadata must reproduce all output bytes with exactly one successful
+restore, no operator additions, no finalization and one execution.
+Target rejection here models vendor behavior in the mock. A vendor
+binary remains opaque to the production provider.
 The mock reads the vendor permutation, split axis and split indices from
 the ABI. A last-axis split checks both output ports. Gelu uses the Gaussian
 CDF. These tests do not establish hardware accuracy or speed.
 The separate INT4 block-32 test
 compares output bytes on a fresh HTP mock and verifies a GPU mock selects
-Dequantize followed by MatMul for the same serialized graph.
+Dequantize followed by MatMul and executes it for the same serialized graph.
 `replay_signed_blocks_and_live_rhs_without_source_matches` checks signed
 INT4 and INT8 payloads and affine tables in both orientations plus live RHS
 transpose selection. No QAIRT device latency or numerical equivalence on

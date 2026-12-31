@@ -22,7 +22,9 @@ for toolkit versions. Keep the default and plugin-only binary independent
 of linked GPU providers.
 
 Discover rules and supported controls from the selected diagnostics-enabled
-provider. Keep provider setup separate from rule discovery. Do not maintain
+provider. Validate explicit controls before loading the model or running
+the enabled arm. Only the all-rules sweep needs observed hits to form its
+groups. Keep provider setup separate from rule discovery. Do not maintain
 a private rule list here. Treat missing diagnostics as unsupported and keep
 ordinary provider execution available. See the
 [target protocol](../../docs/architecture/FUSION.md#optional-diagnostics).
