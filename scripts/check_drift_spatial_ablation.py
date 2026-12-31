@@ -48,6 +48,7 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
     graph = h.make_graph(nodes, rule, [value(k, d) for k, d in feeds.items()],
                          [value("y", output)], init, value_info=[value("z", mid)])
     model = root / f"{rule}-{nodes[-1].op_type}.onnx"
+    # export-precision: synthetic convolution probes pin the selected spatial dtype
     save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10), model)
     key = f"drift/{rule}"
     cmd = [args.bench, "ablate", "--ep", "ml_drift", "--plugin", "--library", args.library,

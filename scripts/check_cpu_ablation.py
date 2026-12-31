@@ -263,6 +263,7 @@ def case(kind, root):
         value_info=[tensor(k, v) for k, v in facts.items() if k not in outputs],
     )
     model = root / f"{kind}.onnx"
+    # export-precision: synthetic operator probes require the original operand dtypes
     save(
         h.make_model(
             graph,

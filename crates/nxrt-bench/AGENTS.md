@@ -15,6 +15,11 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Fusion ablation
 
+Gate linked GPU fixtures behind their explicit ablate-* feature. Use
+dep: syntax to suppress implicit provider switches and weak forwarding
+for toolkit versions. Keep the default and plugin-only binary independent
+of linked GPU providers.
+
 Discover rules and supported controls from the selected diagnostics-enabled
 provider. Keep provider setup separate from rule discovery. Do not maintain
 a private rule list here. Treat missing diagnostics as unsupported and keep

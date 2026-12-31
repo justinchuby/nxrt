@@ -99,6 +99,7 @@ def fixture(kind, root):
             emit("Gemm", [x, w, put("bias", values(128))], [1, 128], transB=1)
     graph = h.make_graph(nodes, kind, inputs, info[-1:], constants, value_info=info[:-1])
     path = root / f"{kind}.onnx"
+    # export-precision: synthetic ablation fixtures require exact FP32 and encoded bank bytes
     onnx.save(h.make_model(graph, ir_version=12, opset_imports=[h.make_opsetid("", 29)]), path)
     return path, feeds
 

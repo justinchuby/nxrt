@@ -8,6 +8,10 @@ on:
       - 'scripts/check_fusion_registry.py'
       - 'scripts/check_cpu_ablation.py'
       - 'scripts/check_drift_ablation.py'
+      - 'scripts/check_mlx_ablation.py'
+      - 'scripts/test_step.sh'
+      - 'crates/nxrt-ep-mlx/tests/**'
+      - 'crates/nxrt-ep-mlx/src/metal/**'
       - 'scripts/fusion_probe.c'
       - 'scripts/check_fusion_patterns.py'
       - '.github/workflows/fusion-registry.yml'
@@ -38,18 +42,20 @@ jobs:
           "$RUNNER_TEMP/fusion-audit/bin/python" -m pip install tree-sitter==0.25.2 tree-sitter-rust==0.24.0 numpy onnx
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_fusion_patterns.py
       - name: Check registry invariants and session isolation
+        shell: bash
         run: |
-          cargo test --locked -p nxrt-ep-api --lib abi::extensions
-          cargo test --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench ablate
-          cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
-          cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
-          cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
-          cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
-          cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay::
-          cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
-          cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
-          cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
-          cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
+          . ./scripts/test_step.sh
+          run_test_step "nxrt-ep-api fusion" cargo test --locked -p nxrt-ep-api --lib abi::extensions
+          run_test_step "nxrt-bench fusion" cargo test --locked -p nxrt-bench --features fusion-ablation --bin nxrt-bench ablate
+          run_test_step "nxrt-optimizer fusion" cargo test --locked -p nxrt-optimizer --features fusion-ablation --lib
+          run_test_step "nxrt-ep-drift fusion" cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation
+          run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation silu
+          run_test_step "nxrt-ep-cpu fusion" cargo test --locked -p nxrt-ep-cpu --lib --features fusion-ablation -- local_swish packed_fp32_fusion:: optimizer::normalizer::
+          run_test_step "nxrt-ep-cuda fusion" cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation -- swish silu swiglu optimizer::private:: rounding_chains l2_normalize reciprocal_of_sqrt fixed_pair_replay::
+          run_test_step "nxrt-ep-plugin fusion" cargo test --locked -p nxrt-ep-plugin --lib -- verified_packed_members_require_exact_declarations_and_final_routes
+          run_test_step "nxrt-ep-amdgpu fusion" cargo test --locked -p nxrt-ep-amdgpu --lib --features fusion-ablation -- cache_attention:: rotary_phase:: residual_rms:: swiglu:: recurrent_region::
+          run_test_step "nxrt-ep-qnn fusion" cargo test --locked -p nxrt-ep-qnn --features fusion-ablation --lib
+          run_test_step "nxrt-session fusion" cargo test --locked -p nxrt-session --features fusion-ablation --test packed_fusion_perf --test affine_moe
       - name: Verify Drift rewrite controls and replay without a GPU
         run: |
           set -o pipefail
@@ -79,4 +85,7 @@ jobs:
     steps:
       - uses: actions/checkout@v7
       - name: Check ANE projection boundaries and host reloads
-        run: cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::
+        shell: bash
+        run: |
+          . ./scripts/test_step.sh
+          run_test_step "nxrt-ep-ane fusion" cargo test --locked -p nxrt-ep-ane --features fusion-ablation --lib prefill::
