@@ -541,7 +541,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 }
 
 /// Standalone operations share the whole-graph compiler.
-/// Require a complete, non-aliased boundary so the plugin input order is exact.
+/// Only audited read-only calls can expand a repeated value into positional
+/// inputs. State and parameter bindings retain their original restrictions.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "TensorScatter" => fixed::standalone_tensor_scatter(graph, node),
@@ -567,20 +568,16 @@ pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
         }
         slots => slots,
     };
-    slots
-        .iter()
-        .enumerate()
-        .all(|(i, slot)| slot.is_some() && !slots[..i].contains(slot))
+    slots.iter().all(Option::is_some)
+        && (slots
+            .iter()
+            .enumerate()
+            .all(|(i, slot)| !slots[..i].contains(slot))
+            || standalone::positional_reads(graph, node))
 }
 
 pub(crate) fn prepare_graph_op(api: Api, graph: &Graph, node: &Node) -> Result<Box<dyn Kernel>> {
-    let inputs = node.input_values().collect::<Vec<_>>();
-    let outputs = node.output_values().collect::<Vec<_>>();
-    let mut region = graph
-        .isolate_region(&[node.id()], &inputs, &outputs)
-        .map_err(|e| invalid(format!("isolate Drift operation {}: {e}", node.name)))?;
-    // The standalone ABI binds weights through its input slots on each run.
-    region.clear_initializers();
+    let region = standalone::isolate_call(graph, node)?;
     standalone::prepare_call(api, graph, node, region)
 }
 

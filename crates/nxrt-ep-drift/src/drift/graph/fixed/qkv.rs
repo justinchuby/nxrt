@@ -235,7 +235,7 @@ impl OptimizationPass for FuseJoint {
                 (id, qid)
             };
             let call = Qkv::compose(q, kv).call();
-            if !unique_inputs(&call)
+            if call.inputs().iter().any(Option::is_none)
                 || [q.out0, q.out1, kv.out_a, kv.out_b]
                     .iter()
                     .any(|&v| !selection.exposed(v) && g.consumers(v).is_empty())

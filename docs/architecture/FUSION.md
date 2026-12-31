@@ -591,8 +591,8 @@ the source rule must remove the call, while replay with the rule disabled
 must retain it. Both distance variants stayed within 2.99e-8. All six
 packed-row controls were exact with repeated indices, a partial final
 block, 2/4/8-bit data and either implicit or explicit zero points.
-The host registry job generates the same 59 fixtures and tests selection
-after reload without a device.
+The original host registry run covered those 59 fixtures without a device.
+The [shared projection checks](#drift-q8-projection-pairs) add five fixtures.
 
 MLX passed 19 controls across seven rules. For the extended sweep build
 `cargo test -p nxrt-ep-mlx --features fusion-ablation --test strict_session --no-run`
@@ -2157,6 +2157,26 @@ the anchor and the raw projection has no other reader. If only the second
 bank has a bias, the builder can swap the complete bank, bias and result
 triples to keep optional inputs dense. Existing graph outputs retain their
 original order and identities.
+
+For Q8ProjectionPair, Q8QKVGatedProjection and Q8HalfPair, the same
+read-only ONNX value may occupy multiple slots. Keep these edges through
+serialization. [Standalone preparation](../../crates/nxrt-ep-drift/src/drift/graph/standalone.rs)
+extracts unique graph inputs, then creates independent typed formal inputs
+for repeated reads in slot order. It copies no tensor data. A caller may
+change one weight or bias independently on the next invocation. Writable
+state and optional holes do not gain alias permission.
+
+Run `metal_shared_projection_ports_rebind_by_slot` with the same command
+below to vary bank and bias separately on one reloaded kernel. The default
+`scripts/check_drift_ablation.py` suite covers shared banks, biases and an
+activation reused as the half projection bias. Use `--partitioned-only`
+only for comparisons with the original 51-model baseline.
+
+On virtual Apple Metal, with matching debug bench and plugin builds
+based on 8ebbbfae6, the default verification run passed all 64 rewrite,
+56 compiler and 56 plugin controls. It compared 103 reloaded outputs.
+The maximum absolute difference between arms was 9.54e-7. These are
+correctness checks. They do not measure release performance.
 
 The host test `bias_selection_respects_producer_order_and_live_raw_results`
 covers an earlier bias producer, a later one and a visible raw result.

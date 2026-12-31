@@ -92,11 +92,13 @@ class Case:
         return self.feed(name, shape, T.FLOAT, [self.rng.uniform(-bound, bound)
                                                for _ in range(math.prod(shape))])
 
-    def linear(self, key, k, n, *, bits=8, prefix=(1, 1), result=False):
+    def linear(self, key, k, n, *, bits=8, prefix=(1, 1), result=False, bank=None):
         # GGUF Q4_0 / Q8_0. Retain the scale word and signed payload bytes.
-        blocks = b"".join(struct.pack("<e", 1 / 256) + self.rng.randbytes(bits * 4)
-                          for _ in range(n * (k // 32)))
-        w = self.feed("w" + key, [len(blocks)], T.UINT8, np.frombuffer(blocks, dtype="u1"))
+        w = bank
+        if w is None:
+            blocks = b"".join(struct.pack("<e", 1 / 256) + self.rng.randbytes(bits * 4)
+                              for _ in range(n * (k // 32)))
+            w = self.feed("w" + key, [len(blocks)], T.UINT8, np.frombuffer(blocks, dtype="u1"))
         d = self.emit("DequantizePacked", [w], "d" + key, [n, k], T.FLOAT,
                       format=f"gguf:q{bits}_0", shape=[n, k])
         t = self.emit("Transpose", [d], "t" + key, [k, n], T.FLOAT)
@@ -363,7 +365,7 @@ def packed_projections():
             c.emit("Mul", ["mm", "g"], "y", [1, rows, 512], T.FLOAT, result=True)
         yield c
 
-    for style in ("plain", "biased", "visible"):
+    for style in ("plain", "biased", "visible", "shared-bias", "shared-bank"):
         c = Case("Q8ProjectionPair", style)
         if style == "visible":
             # The raw K is also public. Only the V bias can move inside the pair.
@@ -371,8 +373,11 @@ def packed_projections():
         c.fp("x", [1, 1024])
         for key in ("k", "v"):
             visible = key == "k" and style == "visible"
-            c.linear(key, 1024, 512, prefix=[1], result=visible or style == "plain")
-            if style != "plain":
+            bank = "wk" if style == "shared-bank" and key == "v" else None
+            c.linear(key, 1024, 512, prefix=[1], result=visible or style == "plain", bank=bank)
+            if style == "shared-bias" and key == "v":
+                c.emit("Add", ["bk", "v"], "yv", [1, 512], T.FLOAT, result=True)
+            elif style != "plain":
                 c.bias(key, [1, 512], first=key == "v")
         c.outputs.reverse()
         yield c
@@ -392,7 +397,18 @@ def packed_projections():
         c.outputs.reverse()
         yield c
 
-    for style in ("split", "four", "biased"):
+    c = Case("Q8HalfPair", "shared-input")
+    c.fp("x", [512])
+    c.linear("q", 512, 2048, prefix=[], result=True)
+    c.feed("wh", [512, 512], T.FLOAT16, [c.rng.randint(-9, 9) / 16 for _ in range(512 * 512)])
+    c.emit("Cast", ["wh"], "dh", [512, 512], T.FLOAT, to=T.FLOAT)
+    c.emit("Transpose", ["dh"], "th", [512, 512], T.FLOAT)
+    c.emit("MatMul", ["x", "th"], "h", [512], T.FLOAT)
+    c.emit("Add", ["x", "h"], "yh", [512], T.FLOAT, result=True)
+    c.outputs.reverse()
+    yield c
+
+    for style in ("split", "four", "biased", "shared-bias", "shared-bank"):
         split = style == "split"
         c = Case("Q8SplitGate" if split else "Q8QKVGatedProjection", style)
         c.fp("x", [1, 1, 1024])
@@ -404,8 +420,11 @@ def packed_projections():
             c.reshape("gate", "g", [1, 1, 1024])
             c.emit("Sigmoid", ["g"], "sig", [1, 1, 1024], T.FLOAT, result=True)
             for key in ("k", "v"):
-                c.linear(key, 1024, 256, result=style == "four")
-                if style == "biased":
+                bank = "wk" if style == "shared-bank" and key == "v" else None
+                c.linear(key, 1024, 256, result=style == "four", bank=bank)
+                if style == "shared-bias" and key == "v":
+                    c.emit("Add", ["bk", "v"], "yv", [1, 1, 256], T.FLOAT, result=True)
+                elif style != "four":
                     c.bias(key, [1, 1, 256])
         c.outputs.reverse()
         yield c
@@ -744,10 +763,11 @@ def run_suite(args, root):
     else:
         cases = [*source_calls(), *projections(), *scatters(), *packed_projections(),
                  *gates(), *rotations(), *streams(), *indices()]
-        if len({c.name for c in cases}) != 59 or len(cases) != 59:
-            raise RuntimeError("Expected 59 distinct Drift fixtures")
+        if len({c.name for c in cases}) != 64 or len(cases) != 64:
+            raise RuntimeError("Expected 64 distinct Drift fixtures")
         if args.partitioned_only:
-            cases = [c for c in cases if c.physical is not None]
+            # Keep the historical paired benchmark compatible with its saved baseline.
+            cases = [c for c in cases if c.physical is not None and "-shared-" not in c.name]
             if len(cases) != 51:
                 raise RuntimeError("Expected 51 partitioned fixtures")
     failures = []
