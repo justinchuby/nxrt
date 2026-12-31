@@ -48,7 +48,6 @@ nxrt-qnn-sys
 nxrt-executor
 nxrt-session
 nxrt-ep-qnn
-nxrt-capi
 nxrt-mobius
 nxrt-model-io
 nxrt-toktrie-hf-tokenizers
@@ -58,6 +57,7 @@ onnx-torch-importer
 nxrt-decode
 nxrt-ort
 nxrt-engine
+nxrt-capi
 onnx-transformers-importer
 onnx-diffusers-importer
 nxrt-serving

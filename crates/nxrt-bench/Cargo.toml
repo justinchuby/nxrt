@@ -23,10 +23,10 @@ fusion-ablation = [
     "nxrt-optimizer/fusion-ablation", "nxrt-ep-cpu/fusion-ablation",
     "nxrt-ep-qnn/fusion-ablation",
 ]
-ablate-cuda = ["fusion-ablation", "nxrt-ep-cuda/fusion-ablation", "nxrt-session/cuda"]
-ablate-drift = ["fusion-ablation", "nxrt-ep-drift/fusion-ablation"]
+ablate-cuda = ["fusion-ablation", "dep:nxrt-ep-cuda", "nxrt-ep-cuda/fusion-ablation", "nxrt-session/cuda"]
+ablate-drift = ["fusion-ablation", "dep:nxrt-ep-drift", "nxrt-ep-drift/fusion-ablation"]
 ablate-ane = ["fusion-ablation", "nxrt-ep-ane/fusion-ablation", "dep:nxrt-apple-placement"]
-ablate-amdgpu = ["fusion-ablation", "nxrt-ep-amdgpu/fusion-ablation"]
+ablate-amdgpu = ["fusion-ablation", "dep:nxrt-ep-amdgpu", "nxrt-ep-amdgpu/fusion-ablation"]
 
 checkpoint = [
     "dep:nxrt-session", "dep:nxrt-ir",

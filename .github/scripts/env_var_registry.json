@@ -349,6 +349,13 @@
     },
     {
       "name": "NXRT_ML_DRIFT_BACKEND_LIBRARY",
+      "owner": "nxrt-session",
+      "scope": "runtime",
+      "purpose": "Reject development overrides when resolving the bundled mobile Drift plugin.",
+      "default": "Unset. Bundled selection only permits the app image."
+    },
+    {
+      "name": "NXRT_ML_DRIFT_BACKEND_LIBRARY",
       "owner": "nxrt-ep-drift",
       "scope": "runtime",
       "purpose": "Select the ML Drift backend shared library by path.",
