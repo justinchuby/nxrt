@@ -41,3 +41,10 @@ replacements. Reserve a shared mask conversion with all its readers and
 a recurrent convolution with its readout. Keep packed member validation
 in the Device adapter. Decode RotaryPhase with typed positions, frequency,
 cosine and sine ports, then validate live layout and retained consumers.
+
+Keep FP16 cache attention, mask conversion and the two recurrent writers
+self-contained in the private ONNX graph. Reconstruct the shared mask fanout
+and the writer pair from live links. Derive literal values from checked
+geometry, preserve repeated input slots and revalidate owned operands during
+Device compilation. Do not serialize HIP handles or infer admission for the
+separate composed Q8 route from a successful writer reload.

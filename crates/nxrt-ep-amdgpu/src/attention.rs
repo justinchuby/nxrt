@@ -1,13 +1,19 @@
-use std::{ffi::c_void, sync::Arc};
-
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    EpError, Result,
     attention_window::{AttentionWindow, validate_attention_head_attributes},
+};
+#[cfg(target_os = "linux")]
+use nxrt_ep_api::{
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
-use nxrt_ir::{DataType, DeviceId, Dim, Node, Shape, TensorLayout};
-
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
+use nxrt_ir::{DataType, Dim, Node, Shape, TensorLayout};
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 
 const THREADS: u32 = 128;
 pub(crate) const WAVE64_LANES: usize = 64;
@@ -116,6 +122,38 @@ impl Spec {
                 "supports causal attention without window, softcap, or extra score outputs; use another provider for those modes",
             ));
         }
+        Self::head_spec(node)
+    }
+
+    // Cache calls fix causal attention without windowing in the schema.
+    // The default scale depends on runtime head width and must stay absent.
+    pub(crate) fn cache_spec(node: &Node) -> Result<Self> {
+        if node
+            .attributes
+            .keys()
+            .any(|key| !matches!(key.as_str(), "q_num_heads" | "kv_num_heads" | "scale"))
+        {
+            return Err(unavailable("unexpected cache attention attribute"));
+        }
+        Self::head_spec(node)
+    }
+
+    pub(crate) fn write_cache_attributes(&self, node: &mut Node) {
+        for (key, value) in [
+            ("q_num_heads", self.q_heads),
+            ("kv_num_heads", self.kv_heads),
+        ] {
+            // Both values came from positive ONNX INT attributes.
+            node.attributes
+                .insert(key.into(), nxrt_ir::Attribute::Int(value as i64));
+        }
+        if let Some(scale) = self.scale {
+            node.attributes
+                .insert("scale".into(), nxrt_ir::Attribute::Float(scale));
+        }
+    }
+
+    fn head_spec(node: &Node) -> Result<Self> {
         let heads = |name| {
             node.attr(name)
                 .and_then(nxrt_ir::Attribute::as_int)
@@ -489,6 +527,7 @@ impl Geometry {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct Attention {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
@@ -498,6 +537,7 @@ pub(crate) struct Attention {
     pub(crate) masked_graph: Option<MaskedGraph>,
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct MaskedGraph {
     pub(crate) api: GraphApi,
     pub(crate) binding: MaskBinding,
@@ -505,6 +545,7 @@ pub(crate) struct MaskedGraph {
     pub(crate) context_width: Option<usize>,
 }
 
+#[cfg(target_os = "linux")]
 impl Attention {
     fn check_retained_context(&self, query: &[usize], g: &Geometry) -> Result<()> {
         if let Some(width) = self
@@ -546,6 +587,7 @@ impl Attention {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for Attention {
     fn supports_metadata_output_shapes(&self) -> bool {
         self.cache == Cache::Float16
@@ -597,6 +639,7 @@ impl Kernel for Attention {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for Attention {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let Some(graph) = self.masked_graph.as_ref().filter(|graph| graph.aggregate) else {
@@ -626,6 +669,7 @@ impl DeviceRecordingKernel for Attention {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl Attention {
     fn execute_bound(
         &self,
@@ -947,6 +991,9 @@ mod tests {
         for past in [0, 1, 516] {
             let g = geometry(1, past, 64, 64);
             assert!(g.is_wave64_decode());
+            assert_eq!(g.past, past);
+            assert_eq!(g.y, [2, 1, 384]);
+            assert!(g.blocks > 0 && g.copy_blocks > 0);
             assert_eq!(g.present_key, [2, 2, past + 1, 64]);
             assert_eq!(g.present_value, g.present_key);
         }

@@ -11,9 +11,15 @@ pub mod fusion;
 
 #[cfg(target_os = "linux")]
 mod argmax;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod attention;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod cache_attention;
 #[cfg(any(
     target_os = "linux",
@@ -61,7 +67,10 @@ mod packed_projection;
 mod pointwise;
 #[cfg(target_os = "linux")]
 mod provider;
-#[cfg(target_os = "linux")]
+#[cfg(any(
+    target_os = "linux",
+    all(test, target_os = "macos", target_arch = "aarch64")
+))]
 mod recurrent_region;
 #[cfg(target_os = "linux")]
 mod registration;
