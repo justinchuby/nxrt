@@ -2268,6 +2268,10 @@ impl nxrt_ep_api::HostRegionCompiler for PluginExecutionProvider {
                 },
             )
         };
+        // Reproduce the exact function proof seen at discovery. In particular
+        // an exporter-specific VJP uses different nonfinite arithmetic.
+        let projection = verified_plugin_projection(Cow::Borrowed(graph), matcher.as_ref());
+        let graph = projection.as_ref();
         let mut compilation = compile(graph)?;
         let isolated;
         if compilation.claims().is_empty() && claim.node_ids.len() < graph.num_nodes() {
@@ -3184,7 +3188,7 @@ impl OptimizationPass for PluginFusionPass {
             return Ok(());
         }
         use nxrt_ep_api::abi::PluginClaimRequirement;
-        const MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;
+        const MAX_MODEL_FUNCTION_EXPANSION_ROUNDS: usize = 8;
         let (effective_spec, effective_library) = self
             .identity
             .effective_configuration(self.ep_context_override.as_ref())
@@ -3206,13 +3210,13 @@ impl OptimizationPass for PluginFusionPass {
             nxrt_ep_api::abi::PluginEpContextNode,
         )> = Vec::new();
         let mut final_compat_info: Option<String> = None;
-        for round in 0..=MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS {
+        for round in 0..=MAX_MODEL_FUNCTION_EXPANSION_ROUNDS {
             let has_model_function_calls = nxrt_executor::contains_model_function_calls(graph);
-            let can_expand_declined_functions = !allow_cpu_fallback
-                && round < MAX_EXCLUSIVE_MODEL_FUNCTION_EXPANSION_ROUNDS
-                && has_model_function_calls;
+            let can_expand_declined_functions =
+                round < MAX_MODEL_FUNCTION_EXPANSION_ROUNDS && has_model_function_calls;
             let requirement = if exclusive_host
-                || (allow_cpu_fallback && (staged_partitions || has_model_function_calls))
+                || (allow_cpu_fallback
+                    && (staged_partitions || has_model_function_calls || round > 0))
                 || can_expand_declined_functions
             {
                 PluginClaimRequirement::AllowNoNodes
@@ -3330,7 +3334,10 @@ impl OptimizationPass for PluginFusionPass {
             }
             let compatibility_info = plan.compatibility_info().map(str::to_owned);
             drop(compilation);
-            if !allow_cpu_fallback {
+            // A declined function may expose a body with its own older opset.
+            // Give the plugin a fresh preparation round before direct Host
+            // dispatch. Leave calls that the fallback can execute intact.
+            if !allow_cpu_fallback || can_expand_declined_functions {
                 let covered = exclusive_host_coverage.unwrap_or_else(|| {
                     groups
                         .iter()
@@ -3350,7 +3357,14 @@ impl OptimizationPass for PluginFusionPass {
                                         node.op_type.as_str(),
                                         node.overload.as_str(),
                                     ),
-                                ))
+                                )
+                                && (!allow_cpu_fallback
+                                    || !nxrt_ep_api::capability::node_capability(
+                                        graph,
+                                        node,
+                                        self.cpu.as_ref(),
+                                    )
+                                    .is_supported()))
                             .then_some(id)
                         })
                         .collect();
@@ -3365,31 +3379,31 @@ impl OptimizationPass for PluginFusionPass {
                         continue;
                     }
                 }
-                annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
-                // Optional and sequence values are owned by the native executor.
-                // Their structural operators are never CPU EP fallback.
-                if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
-                    let reason = format!(
-                        "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
-                        spec.library().display(),
-                        id.0,
-                        node.name,
-                        node.op_type
-                    );
-                    return Err(if exclusive_host {
-                        OptimizerError::ProviderDeclined {
-                            provider: spec.provider_name().to_owned(),
-                            reason: format!(
-                                "{reason}; select a provider that covers this node or configure CPU fallback"
-                            ),
-                        }
-                    } else {
-                        OptimizerError::Fusion(reason)
-                    });
+                if !allow_cpu_fallback {
+                    // Optional and sequence values are owned by the native executor.
+                    // Their structural operators are never CPU EP fallback.
+                    if let Some((id, node)) = uncovered_exclusive_nodes(graph, &covered).next() {
+                        let reason = format!(
+                            "plugin {} did not claim node #{} '{}' ({}); CPU fallback is disabled",
+                            spec.library().display(),
+                            id.0,
+                            node.name,
+                            node.op_type
+                        );
+                        return Err(if exclusive_host {
+                            OptimizerError::ProviderDeclined {
+                                provider: spec.provider_name().to_owned(),
+                                reason: format!(
+                                    "{reason}; select a provider that covers this node or configure CPU fallback"
+                                ),
+                            }
+                        } else {
+                            OptimizerError::Fusion(reason)
+                        });
+                    }
                 }
-            } else {
-                annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
             }
+            annotate_plugin_fusion_decisions(&accepted, &declined, min_net_score);
             final_groups = groups;
             final_ep_context = staged_ep_context;
             final_compat_info = compatibility_info;

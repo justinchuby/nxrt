@@ -64,3 +64,9 @@ Leave recognition and kernel recovery to the provider.
 ## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
 
 Price competing regions on original boundaries including conversions, transfers, synchronization and live storage. Revalidate changed offers. Keep placement and fallback outside a prepared region. Test independent invocations and cancellation with pending work.
+
+For selected Host plugin regions reproduce the verified model-function
+projection at compilation as well as discovery. A name or cached tag
+alone cannot authorize exporter-specific arithmetic. When plugin and
+fallback both decline a model function, give the expanded body its own
+bounded preparation round before selecting kernels for its local opset.
