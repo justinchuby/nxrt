@@ -175,5 +175,8 @@ isolated compiler revision until final validation.
 Use the same terminal primitive decoder for ordinary emission and private
 graph replay. Verify residual operand and result shapes on the decoded graph.
 Preserve source opportunities when only part of a graph has been lowered.
-Extend the pointwise host matrix, the Metal numerical reference and the
-exact replay test list in drift-ep.yml together.
+Validate static views with the emission geometry checks. Only omit a
+literal after checking every use is a compile-time parameter slot and
+the value is unobservable. Extend the pointwise or view host matrix,
+the Metal numerical reference and the exact replay list in drift-ep.yml
+together.

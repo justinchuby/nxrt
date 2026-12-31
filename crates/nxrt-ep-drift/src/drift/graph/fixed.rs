@@ -319,6 +319,8 @@ impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
 
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 mod tests;
+#[cfg(test)]
+mod view_tests;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use tests::check_replay;
 

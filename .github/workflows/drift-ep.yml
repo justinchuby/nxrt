@@ -250,6 +250,7 @@ jobs:
             drift::graph::fixed::tests::metal_reloaded_projection_pair_keeps_both_outputs
             drift::graph::fixed::tests::metal_reloaded_snake_runs_both_kernels_without_discovery
             drift::graph::fixed::tests::metal_reloaded_snake_with_standard_pointwise_consumers
+            drift::graph::fixed::view_tests::metal_reloaded_snake_with_static_views
             drift::graph::fixed::tests::metal_reloaded_sum_squares_preserves_normalization
           )
           cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
