@@ -6438,16 +6438,7 @@ const ASSIGNMENT_FIXTURES: &[(&str, &str)] = &[
     // precision, and `MoE` advertised f32 only while its kernel widens f16 and
     // bf16 to f32 and narrows on the way out. This row is the falsifier.
     ("moe_assignment_f16", "MoE"),
-    // ORT has no CPU kernel for PackedMultiHeadAttention, so for that one the
-    // shape-table decline bought a *load failure* rather than a slower run; it
-    // does have CPU kernels for MoE and QMoE, so for those it was simply us not
-    // running an op we implement. Each was rescued here and each needs its own real
-    // session to prove it, because the pure-Rust inventory test builds
-    // synthetic nodes and never opens one -- it cannot see a dtype-filter or
-    // kernel-factory rejection, which are exactly the layers that were
-    // silently declining GQA and RoPE.
     ("qmoe_assignment_f32", "QMoE"),
-    ("packed_mha_assignment_f32", "PackedMultiHeadAttention"),
     ("trilu_assignment_f32", "Trilu"),
     ("scatter_elements_assignment_f32", "ScatterElements"),
 ];

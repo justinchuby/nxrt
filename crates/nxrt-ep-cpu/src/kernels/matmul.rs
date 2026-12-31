@@ -11438,7 +11438,6 @@ mod weight_cache_accounting {
             | "SparseAttention"
             | "MoE"
             | "QMoE"
-            | "PackedMultiHeadAttention"
             | "PackedVarlenAttention"
             | "VarlenAttention"
             | "LinearAttention"

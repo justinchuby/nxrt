@@ -1439,3 +1439,83 @@ fn packed_projection_preserves_tail_groups_and_bias_rounding() {
         }
     }
 }
+
+#[test]
+fn packed_attention_preserves_segment_boundaries() {
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    let mut g = Graph::new();
+    g.set_opset_import("", 18);
+    g.set_opset_import(MICROSOFT_DOMAIN, 1);
+    let [q, k, v] = ["q", "k", "v"]
+        .map(|name| g.create_named_value(name, DataType::Float32, static_shape([4, 2])));
+    let offsets = g.create_named_value("offset", DataType::Int32, static_shape([3, 3]));
+    let cumulative = g.create_named_value("cu", DataType::Int32, static_shape([4]));
+    for input in [q, k, v, offsets, cumulative] {
+        g.add_input(input)
+    }
+    let y = g.create_named_value("y", DataType::Float32, static_shape([4, 2]));
+    g.add_output(y);
+    g.insert_node(contrib_node(
+        "PackedMultiHeadAttention",
+        vec![
+            Some(q),
+            Some(k),
+            Some(v),
+            None,
+            Some(offsets),
+            Some(cumulative),
+        ],
+        vec![Some(y)],
+        HashMap::from([("num_heads".into(), Attribute::Int(2))]),
+    ));
+    let mut standard = g.clone();
+    nxrt_optimizer::MicrosoftDomainLowering::new()
+        .run(&mut standard, &PassContext::new())
+        .unwrap();
+    assert!(standard.nodes().values().all(Node::is_default_domain));
+    let mask = standard
+        .nodes()
+        .values()
+        .find(|n| n.op_type == "Equal")
+        .unwrap()
+        .outputs()[0]
+        .unwrap();
+    standard.add_output(mask);
+    let q = Tensor::from_f32(&[4, 2], &[0.; 8]).unwrap();
+    let v = Tensor::from_f32(&[4, 2], &[1., 10., 3., 30., 5., 50., 7., 70.]).unwrap();
+    let offsets = Tensor::from_raw(DataType::Int32, vec![3, 3], &[0; 36]).unwrap();
+    for (graph, fused) in [(standard, false), (g, true)] {
+        let mut session = InferenceSession::from_graph(graph).unwrap();
+        let ops: Vec<_> = session
+            .graph()
+            .nodes()
+            .values()
+            .map(|p| p.op_type.as_str())
+            .collect();
+        assert_eq!(ops.contains(&"PackedVarlenAttention"), fused, "{ops:?}");
+        for (bounds, want) in [
+            ([0i32, 2, 2, 4], [2., 20., 2., 20., 6., 60., 6., 60.]),
+            ([0, 1, 3, 4], [1., 10., 4., 40., 4., 40., 7., 70.]),
+        ] {
+            let cu = Tensor::from_raw(
+                DataType::Int32,
+                vec![4],
+                &bounds
+                    .into_iter()
+                    .flat_map(i32::to_le_bytes)
+                    .collect::<Vec<_>>(),
+            )
+            .unwrap();
+            let got = session
+                .run(&[
+                    ("q", &q),
+                    ("k", &q),
+                    ("v", &v),
+                    ("offset", &offsets),
+                    ("cu", &cu),
+                ])
+                .unwrap();
+            assert_eq!(got[0].to_vec_f32(), want);
+        }
+    }
+}

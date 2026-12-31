@@ -2,38 +2,7 @@
 //! logical elements, including the partially filled last byte of zero points.
 use super::*;
 
-struct Builder<'a> {
-    g: &'a mut Graph,
-    emitted: &'a mut HashSet<NodeId>,
-}
-
 impl Builder<'_> {
-    fn scalar(&mut self, ty: DataType, bytes: Vec<u8>) -> ValueId {
-        let v = self.g.create_value(ty, Shape::new());
-        self.g.set_initializer(
-            v,
-            WeightRef::Inline(TensorData::from_raw(ty, vec![], bytes).into()),
-        );
-        v
-    }
-    fn op(
-        &mut self,
-        op: &str,
-        inputs: &[ValueId],
-        ty: DataType,
-        shape: Vec<Dim>,
-        attrs: HashMap<String, Attribute>,
-    ) -> ValueId {
-        let out = self.g.create_value(ty, shape);
-        self.emitted.insert(self.g.insert_node(make_default_node(
-            op,
-            inputs.iter().copied().map(Some).collect(),
-            vec![Some(out)],
-            attrs,
-            String::new(),
-        )));
-        out
-    }
     fn rows(&mut self, x: ValueId, i: ValueId) -> ValueId {
         let shape = self
             .g
@@ -167,22 +136,6 @@ pub(super) fn gather(
 }
 
 impl Builder<'_> {
-    fn ints(&mut self, values: &[usize]) -> ValueId {
-        let v = self
-            .g
-            .create_value(DataType::Int64, vec![Dim::Static(values.len())]);
-        let bytes = values
-            .iter()
-            .flat_map(|&d| (d as i64).to_le_bytes())
-            .collect();
-        self.g.set_initializer(
-            v,
-            WeightRef::Inline(
-                TensorData::from_raw(DataType::Int64, vec![values.len()], bytes).into(),
-            ),
-        );
-        v
-    }
     fn matrix(&mut self, v: ValueId, n: usize, k: usize) -> ValueId {
         let shape = vec![Dim::Static(n), Dim::Static(k)];
         if self.g.value(v).shape() == shape {
@@ -213,13 +166,6 @@ impl Builder<'_> {
             shape,
             HashMap::new(),
         )
-    }
-    fn wide(&mut self, v: ValueId) -> ValueId {
-        if self.g.value(v).dtype() == DataType::Float32 {
-            v
-        } else {
-            emit_cast(self.g, v, DataType::Float32, String::new(), self.emitted)
-        }
     }
 }
 

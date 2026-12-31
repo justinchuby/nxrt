@@ -3,6 +3,7 @@ mod distance;
 mod embedding;
 mod normalizer;
 mod residual;
+mod segmented;
 
 use nxrt_ir::graph_rewrite::Result as OptimizerResult;
 use nxrt_ir::graph_rewrite::{OptimizationPass, OptimizerError, PassContext};
@@ -136,6 +137,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
     ];
     if standalone {
+        passes.push(Box::new(segmented::Fusion));
         passes.push(Box::new(normalizer::Fusion));
     }
     let projection_fusion = ProjectionFusion::new();

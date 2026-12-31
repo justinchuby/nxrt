@@ -292,7 +292,6 @@ pub fn input_dtype_constraints_for_op(
     // The last two are strictly int32 (`packed_multi_head_attention.rs`
     // rejects anything else). ORT has no CPU kernel for this op, so failing
     // the union here does not fall back -- it fails session creation.
-    static PACKED_MHA_SLOTS: &[(usize, &[DataType])] = &[(4, I32_ONLY), (5, I32_ONLY)];
     // QMoE stores its experts int4/int8-packed in uint8, so the float union
     // rejects the weight and zero-point slots outright. Slot order:
     // input, router_probs, fc1_w, fc1_scales, fc1_bias, fc2_w, fc2_scales,
@@ -376,7 +375,6 @@ pub fn input_dtype_constraints_for_op(
         ("GroupQueryAttention", "com.microsoft") => GQA_SLOTS,
         ("MultiHeadAttention", "com.microsoft") => MHA_SLOTS,
         ("Attention", "com.microsoft") => MSFT_ATTENTION_SLOTS,
-        ("PackedMultiHeadAttention", "com.microsoft") => PACKED_MHA_SLOTS,
         ("QMoE", "com.microsoft") => QMOE_SLOTS,
         ("DFT", "") => DFT_SLOTS,
         ("HannWindow", "") | ("HammingWindow", "") | ("BlackmanWindow", "") => WINDOW_SLOTS,
@@ -936,7 +934,6 @@ pub mod multi_head_attention;
 mod negative_log_likelihood_loss;
 
 mod packed_matmul;
-pub mod packed_multi_head_attention;
 pub mod packed_varlen_attention;
 pub mod pad;
 pub(crate) mod qgemm_native;
@@ -1637,11 +1634,6 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("PackedVarlenAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(packed_varlen_attention::PackedVarlenAttentionFactory),
-    );
-    rec.register(
-        OpKey::new("PackedMultiHeadAttention", "com.microsoft", 1),
-        nxrt_ep_api::WorkspacePlanning::None,
-        Box::new(packed_multi_head_attention::PackedMultiHeadAttentionFactory),
     );
     rec.register(
         OpKey::new("SparseKvGather", nxrt_ir::RUNTIME_DOMAIN, 1),
@@ -4333,7 +4325,7 @@ mod tests {
         );
         assert!(
             reg.lookup("PackedMultiHeadAttention", "com.microsoft", 1)
-                .is_some()
+                .is_none()
         );
         assert!(
             reg.lookup("SparseKvGather", nxrt_ir::RUNTIME_DOMAIN, 1)
