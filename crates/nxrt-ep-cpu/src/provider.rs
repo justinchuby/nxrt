@@ -886,6 +886,26 @@ impl ExecutionProvider for CpuExecutionProvider {
         if self.skip_optional_passes || self.expert_target.is_some() {
             return Ok(());
         }
+        // Select on the full lowered graph before folding constant heads,
+        // pruning unused attention results or simplifying expert routing.
+        // Retry on the ordinary compute path for patterns exposed by folding.
+        if !ctx.required_only()
+            && !ctx.folding_only()
+            && !ctx.preserves_opsets()
+            && graph.nodes().values().any(|n| {
+                n.is_default_domain() && matches!(n.op_type.as_str(), "TensorScatter" | "TopK")
+            })
+            && graph.validate().is_ok()
+        {
+            let passes = crate::optimizer::cpu_recovery_passes();
+            #[cfg(feature = "fusion-ablation")]
+            let passes = {
+                let mut passes = passes;
+                self.ablation.register(&mut passes);
+                passes
+            };
+            nxrt_optimizer::run_passes(graph, &passes, ctx)?;
+        }
         // MatMul+Add can be part of a larger activation fusion or an
         // observable packed base. Keep it for the CPU projection passes.
         nxrt_ep_ops::optimize::standard_with_rules(graph, ctx, self, |rules| {

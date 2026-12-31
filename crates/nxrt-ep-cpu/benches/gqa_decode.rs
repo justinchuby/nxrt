@@ -12,7 +12,7 @@
 //!   KV-traffic effect is visible without any scheduling noise. `row` calls
 //!   `sdpa_decode_row` once per query head (the pre-fusion schedule); `group`
 //!   makes the single fused call. Both produce bit-identical output.
-//! * `gqa_kernel_decode` — the whole `com.microsoft::GroupQueryAttention`
+//! * `gqa_kernel_decode` — the whole `private GroupQueryAttention`
 //!   kernel through the EP registry on a fixed-width pool, so the model-visible
 //!   op time (KV append and output transpose included) is covered too. The
 //!   fusion is gated on the decode pool staying saturated *and* on the attended
@@ -212,7 +212,7 @@ fn gqa_kernel(
     input_shapes: &[Vec<usize>],
 ) -> Box<dyn Kernel> {
     let mut node = Node::new(NodeId(0), "GroupQueryAttention", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     node.attributes
         .insert("num_heads".into(), Attribute::Int(num_heads as i64));
     node.attributes
@@ -220,7 +220,7 @@ fn gqa_kernel(
     CpuExecutionProvider::new()
         .unwrap()
         .get_kernel(&node, input_shapes, 1)
-        .expect("CPU EP must register com.microsoft::GroupQueryAttention")
+        .expect("CPU EP must register private GroupQueryAttention")
 }
 
 /// Whole-kernel decode through the EP registry. `NXRT_GQA_GROUP_FUSED`

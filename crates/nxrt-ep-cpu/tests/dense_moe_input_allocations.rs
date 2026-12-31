@@ -108,11 +108,11 @@ fn dense_moe_floating_payloads_use_the_admitted_snapshots() {
                         .collect::<Vec<_>>();
                     let mut node = Node::new(
                         NodeId(0),
-                        "MoE",
+                        "SelectedExperts",
                         (0..8).map(|i| Some(ValueId(i))).collect(),
                         vec![ValueId(8)],
                     );
-                    node.set_domain("com.microsoft");
+                    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
                     node.attributes.insert("k".into(), Attribute::Int(2));
                     node.attributes.insert(
                         "activation_type".into(),

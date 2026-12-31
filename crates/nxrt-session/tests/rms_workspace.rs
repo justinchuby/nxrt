@@ -9,8 +9,7 @@ use nxrt_session::{InferenceSession, Tensor};
 
 fn graph() -> Graph {
     let mut graph = Graph::new();
-    graph.set_opset_import(String::new(), 23);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(String::new(), 29);
     let x = graph.create_named_value("X", DataType::Float32, static_shape([2, 4]));
     let scale = graph.create_named_value("scale", DataType::Float32, static_shape([4]));
     let first = graph.create_named_value("first", DataType::Float32, static_shape([2, 4]));
@@ -24,13 +23,12 @@ fn graph() -> Graph {
         vec![Some(x), Some(scale)],
         vec![first],
     ));
-    let mut second = Node::new(
+    let second = Node::new(
         NodeId(1),
         "SimplifiedLayerNormalization",
         vec![Some(first), Some(scale)],
         vec![y, inv],
     );
-    second.set_domain("com.microsoft");
     graph.insert_node(second);
     graph.add_output(y);
     graph.add_output(inv);

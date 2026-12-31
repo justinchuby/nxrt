@@ -1653,12 +1653,30 @@ fn routed_banks_select_before_unpack_and_preserve_ties() {
         }
         let y = g.create_named_value("y", Float32, static_shape([2, 16]));
         g.add_output(y);
-        g.insert_node(contrib_node(
+        let expert = g.insert_node(contrib_node(
             if bits == 0 { "MoE" } else { "QMoE" },
             args,
             vec![Some(y)],
             attrs,
         ));
+        if bits == 4 {
+            let mut opaque = g.clone();
+            opaque
+                .node_mut(expert)
+                .attributes_mut()
+                .insert("weights_prepacked".into(), Attribute::Int(1));
+            nxrt_optimizer::MicrosoftDomainLowering::new()
+                .run(&mut opaque, &PassContext::new())
+                .unwrap();
+            assert_eq!(
+                count_msft(&opaque),
+                1,
+                "provider-packed bytes have no portable layout"
+            );
+            g.node_mut(expert)
+                .attributes_mut()
+                .insert("weights_prepacked".into(), Attribute::Int(0));
+        }
         let mut standard = g.clone();
         nxrt_optimizer::MicrosoftDomainLowering::new()
             .run(&mut standard, &PassContext::new())

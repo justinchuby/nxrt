@@ -28,8 +28,8 @@ fn cpu_qmoe_oracle_prepares_declared_workspace_without_cuda() {
             scales,
         ];
         let output = common::run_cpu(
-            "QMoE",
-            "com.microsoft",
+            "SelectedQuantizedExperts",
+            nxrt_ir::RUNTIME_DOMAIN,
             1,
             &inputs,
             &[(DataType::Float32, vec![rows, H])],

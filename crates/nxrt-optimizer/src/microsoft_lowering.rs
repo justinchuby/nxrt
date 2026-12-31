@@ -95,6 +95,20 @@ pub struct MicrosoftDomainLowering {
 }
 
 impl MicrosoftDomainLowering {
+    /// Preserve a candidate call until its operand geometry is available.
+    /// The model-local function remains available if the rewrite declines.
+    pub fn is_ingress_candidate(node: &Node, imported: Option<u64>) -> bool {
+        node.domain() == MICROSOFT_DOMAIN
+            && node.op_type != "EPContext"
+            && node.overload.is_empty()
+            && !node.has_runtime_artifact()
+            && node
+                .version
+                .and_then(|v| u64::try_from(v).ok())
+                .or(imported)
+                .is_none_or(|v| v == 1)
+    }
+
     pub fn new() -> Self {
         Self::default()
     }
@@ -126,22 +140,7 @@ impl OptimizationPass for MicrosoftDomainLowering {
             if !graph.nodes().contains(id) {
                 continue;
             }
-            let eligible = {
-                let node = graph.node(id);
-                if node.domain() != MICROSOFT_DOMAIN
-                    || !node.overload.is_empty()
-                    || node.has_runtime_artifact()
-                {
-                    false
-                } else {
-                    let effective = node
-                        .version
-                        .and_then(|v| u64::try_from(v).ok())
-                        .or(contrib_opset);
-                    effective.is_none_or(|v| v == 1)
-                }
-            };
-            if !eligible {
+            if !Self::is_ingress_candidate(graph.node(id), contrib_opset) {
                 continue;
             }
 
@@ -2666,6 +2665,21 @@ mod tests {
             .values()
             .filter(|n| n.domain() == domain)
             .count()
+    }
+
+    #[test]
+    fn ingress_respects_local_revisions_overloads_and_contexts() {
+        let candidate = MicrosoftDomainLowering::is_ingress_candidate;
+        let mut node = contrib_node("MatMulNBits", vec![], vec![], HashMap::new());
+        assert!(candidate(&node, Some(1)));
+        assert!(!candidate(&node, Some(2)));
+        node.version = Some(1);
+        assert!(candidate(&node, Some(2)));
+        node.overload = "custom".into();
+        assert!(!candidate(&node, Some(1)));
+        node.overload.clear();
+        node.op_type = "EPContext".into();
+        assert!(!candidate(&node, Some(1)));
     }
 
     #[test]

@@ -61,13 +61,17 @@ fn dispatch_relu_f32() {
 
 #[test]
 fn dispatch_custom_domain_gelu() {
-    // `Gelu` is registered under `com.microsoft` in ep-cpu — exercises the
-    // custom-domain routing path (opset resolution + shape inference + kernel
-    // lookup keyed on a non-default domain).
+    // Exercise custom-domain routing with an exact GELU and zero channel bias.
     let ctx = EagerContext::new().unwrap();
     let x = Tensor::from_f32(&[4], &[0.0, 1.0, -1.0, 2.0]).unwrap();
     let out = ctx
-        .dispatch("Gelu", "com.microsoft", &[&x], &HashMap::new(), None)
+        .dispatch(
+            "ChannelGelu",
+            nxrt_ir::RUNTIME_DOMAIN,
+            &[&x, &Tensor::from_f32(&[4], &[0.; 4]).unwrap()],
+            &HashMap::new(),
+            Some(1),
+        )
         .unwrap();
     assert_eq!(out[0].shape(), &[4]);
     // Exact GELU: 0.5·x·(1 + erf(x/√2)).

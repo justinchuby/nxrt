@@ -292,7 +292,7 @@ fn causal_conv_rejects_dilation_in_older_schemas_and_invalid_opset29_values() {
     for (domain, opset, attr, message) in [
         ("", 27, Attribute::Int(1), "opset 29"),
         ("", 28, Attribute::Int(2), "opset 29"),
-        ("com.microsoft", 1, Attribute::Int(2), "opset 29"),
+        ("com.microsoft", 1, Attribute::Int(2), "no EP handler"),
         ("", 29, Attribute::Int(0), "integer >= 1"),
         ("", 29, Attribute::Int(-1), "integer >= 1"),
         ("", 29, Attribute::Float(2.0), "integer >= 1"),

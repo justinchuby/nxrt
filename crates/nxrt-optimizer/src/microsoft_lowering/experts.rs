@@ -48,6 +48,7 @@ impl Experts {
                 "activation_type" | "activation_alpha" | "activation_beta" | "swiglu_limit" => {
                     false
                 }
+                "weights_prepacked" if quant => v.as_int() != Some(0),
                 "quant_type" if quant => v.as_str() != Some("int"),
                 _ => true,
             })

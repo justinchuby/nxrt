@@ -4041,6 +4041,11 @@ impl NativeDecodeSession {
     pub(crate) fn shareable_bound_model_source(
         &self,
     ) -> Option<crate::native_model_source::NativeModelSource> {
+        // An adapted graph already has extra inputs and provider-private
+        // consumers. Each sibling must bind overlays on the original graph.
+        if !self.parameter_inputs.is_empty() {
+            return None;
+        }
         let weights = self.session.initializer_store();
         if weights
             .retained_external_mappings()

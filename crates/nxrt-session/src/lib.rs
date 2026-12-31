@@ -1671,7 +1671,11 @@ impl SessionBuilder {
                           dtypes: &[nxrt_ir::DataType],
                           function: &nxrt_ir::onnx::FunctionProto,
                           has_local_calls: bool| {
-            provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
+            // Keep ingress calls until graph-level lowering can inspect the actual
+            // operands. Unresolved calls still have their model-local fallback
+            // in the IR function catalog for provider legalization.
+            nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(node, Some(opset))
+                || provider.retains_model_function(node, opset, dtypes, function, has_local_calls)
         };
         let (graph, weights, model_dir, model_path, metadata) = match self.model_source.take() {
             Some(ModelSource::Bound(mut model)) => {
@@ -2619,10 +2623,11 @@ fn lower_ingress(
     use nxrt_ir::Attribute;
     // Lower the parent first so any opset bump pins the original operators
     // in nested scopes before those scopes introduce newer operators.
+    let imported = graph.opset_import("com.microsoft");
     if graph
         .nodes()
         .values()
-        .any(|n| n.domain() == "com.microsoft" && n.op_type != "EPContext")
+        .any(|n| nxrt_optimizer::MicrosoftDomainLowering::is_ingress_candidate(n, imported))
         && graph.validate().is_ok()
     {
         let pass = nxrt_optimizer::MicrosoftDomainLowering::with_config(

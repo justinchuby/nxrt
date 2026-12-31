@@ -127,8 +127,9 @@ pub(crate) fn cpu_sparse_preparation_passes() -> Vec<Box<dyn OptimizationPass>> 
     ]
 }
 
-pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
-    let mut passes: Vec<Box<dyn OptimizationPass>> = vec![
+/// Cache updates and routing both rely on the complete lowered dataflow.
+pub(crate) fn cpu_recovery_passes() -> Vec<Box<dyn OptimizationPass>> {
+    vec![
         Box::new(nxrt_optimizer::grouped_attention::GroupedAttentionFusion {
             domain: nxrt_ir::RUNTIME_DOMAIN,
         }),
@@ -137,6 +138,12 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
             floating: Some("SelectedExperts"),
             packed: "SelectedQuantizedExperts",
         }),
+    ]
+}
+
+pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn OptimizationPass>> {
+    let mut passes = cpu_recovery_passes();
+    let compute: Vec<Box<dyn OptimizationPass>> = vec![
         Box::new(nxrt_optimizer::quantized_matmul::BlockProjectionFusion {
             domain: PACKED_DOMAIN,
         }),
@@ -144,6 +151,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
         Box::new(nxrt_optimizer::standard_fusion::LocalSwish),
         Box::new(crate::storage_attention_fusion::StorageAttentionFusion::new()),
     ];
+    passes.extend(compute);
     if standalone {
         passes.push(Box::new(segmented::Fusion));
         passes.push(Box::new(normalizer::Fusion));

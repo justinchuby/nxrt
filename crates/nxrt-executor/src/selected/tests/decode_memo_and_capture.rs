@@ -2809,7 +2809,7 @@ fn check_sequential_nbits_funded_peak() {
         ProcessMemoryManager,
     };
     let mut graph = Graph::new();
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let a = graph.create_named_value("a", DataType::Float16, static_shape([2, 16]));
     let b = graph.create_named_value("b", DataType::Uint8, static_shape([8, 1, 8]));
     let c = graph.create_named_value("c", DataType::Uint8, static_shape([2, 1, 8]));
@@ -2830,7 +2830,7 @@ fn check_sequential_nbits_funded_peak() {
             vec![Some(lhs), Some(rhs), Some(scales)],
             vec![out],
         );
-        node.set_domain("com.microsoft");
+        node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         for (name, value) in [("K", k), ("N", n), ("bits", 4), ("block_size", 16)] {
             node.attributes
                 .insert(name.into(), nxrt_ir::Attribute::Int(value));

@@ -264,7 +264,7 @@ fn qmoe_context_graph() -> Graph {
     const E: usize = 4;
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
-    graph.set_opset_import("com.microsoft", 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([R, H]));
     let router = graph.create_named_value("router", DataType::Float32, static_shape([R, E]));
     let y = graph.create_named_value("y", DataType::Float32, static_shape([R, H]));
@@ -303,7 +303,7 @@ fn qmoe_context_graph() -> Graph {
     let (w2, s2) = weight("w2", I, H);
     let mut node = Node::new(
         NodeId(0),
-        "QMoE",
+        "SelectedQuantizedExperts",
         vec![
             Some(x),
             Some(router),
@@ -315,7 +315,7 @@ fn qmoe_context_graph() -> Graph {
         ],
         vec![y],
     );
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, attr) in [
         ("expert_weight_bits", Attribute::Int(4)),
         ("block_size", Attribute::Int(16)),
@@ -621,8 +621,7 @@ fn cpu_three_node_runs_share_one_checkout_and_warm_calls_keep_the_original_grant
     });
     assert!(ep.cpu.workspace_pressure_registry().unwrap().is_none());
     let mut graph = Graph::new();
-    graph
-        .set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+    graph.set_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
     let x = graph.create_named_value("x", DataType::Float32, static_shape([3, 32]));
     graph.add_input(x);
     let w = graph.create_named_value("w", DataType::Uint8, static_shape([32, 1, 34]));

@@ -103,7 +103,7 @@ fn build_kernel(provider: &CpuExecutionProvider, case: &Case, m: usize) -> Box<d
         shapes.push(vec![case.k]);
     }
     let mut node = Node::new(NodeId(0), "MatMulNBits", vec![], vec![]);
-    node.set_domain("com.microsoft");
+    node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
     for (name, value) in [
         ("K", Attribute::Int(case.k as i64)),
         ("N", Attribute::Int(case.n as i64)),
