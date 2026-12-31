@@ -1723,12 +1723,14 @@ and throughput still require a device run.
 
 ### CUDA native arithmetic calls
 
-The standalone provider accepts eight revision 1 signatures in
+The standalone provider accepts ten revision 1 signatures in
 `pkg.nxrt._private.cuda` through `optimizer/private.rs`.
 
 | Calls | Wire semantics |
 | --- | --- |
 | DecomposedSilu | Keep the FP16 or BF16 store after Sigmoid |
+| SiluMul | Two equal-shape operands and explicit Sigmoid rounding |
+| GateUpQ4 | Shared activation, two block-32 int4 projections and the same rounding contract |
 | HalfWeightMatMul | FP32 input and a stored FP16 or BF16 matrix in output-row order |
 | FusedMatMulBias, FusedGemm | FP32 matrix product and vector bias, with ReLU for FusedGemm |
 | BiasGelu, FastGelu | FP32 final-axis bias with exact or tanh GELU |
@@ -1739,18 +1741,33 @@ decoder checks ordered ports, revision, shapes and dtypes. The kernel
 checks dense layout before static dispatch and symbolic metadata sizing
 diverge. Graph kernel construction checks the live node and ordered inputs
 again. The ORT plugin does not advertise these native calls. Portable
-export from source still requests the standard graph. The derived narrow
-SwiGLU forms tagged on Mul and MatMulNBits remain runtime-only. Their
-attributes change arithmetic and need separate private signatures before
-they can safely round-trip. Fixed replay retains its own resource owner.
+export from source still requests the standard graph. Fixed replay retains its own resource owner.
 
 Run `cargo test --locked -p nxrt-ep-cuda --lib` with and without
 `--features fusion-ablation`. The test
 `native_signatures_select_after_reload_and_reject_invalid_ports` encodes
-each signature, drops the source graph and selects from reloaded metadata.
+the eight initial signatures, drops the source graph and selects from reloaded metadata.
 It also rejects stale output shapes, wrong revisions, unknown attributes,
-missing operands and wrong output types. The source SiLU test additionally
-checks that downstream fusion cannot leak a tagged Mul into export.
+missing operands and wrong output types. The source SiLU test also reloads
+the graph before and after the SwiGLU rewrite.
+
+Native SiluMul and GateUpQ4 use an explicit integer `round_sigmoid`
+to distinguish direct SiLU from the intermediate narrow Sigmoid store.
+The ORT checkpoint keeps its advertised operators and internal markers.
+GateUpQ4 validates both ordered weight and scale pairs. Optional RMS
+gamma occupies slot 5 with an explicit epsilon. Two asymmetric zero
+points occupy slots 6 and 7 even when gamma is absent. Reject mutable
+packed inputs and truncated inline bytes. The registry reuses the existing
+CUDA factories and sizes dynamic outputs from runtime input metadata.
+
+`native_swiglu_preserves_asymmetric_ports_and_layout` covers both narrow
+dtypes, symbolic rows and malformed weights. `gate_up_pass_chains_after_swiglu_fusion`
+checks the full native pass list and reload. The RMS tests exercise both
+sides of the existing reduction threshold. Under fusion-ablation,
+`native_swiglu_controls_report_only_committed_rewrites` checks independent
+change and skip counts and reloaded operator selection. These are host
+rewrite observations. GPU dispatch and latency remain unverified.
+
 On CUDA hardware run `cuda_dynamic_decomposed_silu_executes_and_round_trips_portably`
 in the session executor tests to compare native reload, portable reload
 and direct execution at two dynamic lengths. Hardware parity, applied

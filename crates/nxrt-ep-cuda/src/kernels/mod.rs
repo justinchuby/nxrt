@@ -698,7 +698,8 @@ pub fn cuda_supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [Da
             nxrt_ir::standard_math::DTYPES,
 
         // Block-quantized GEMM / MoE: f16/f32 activation + Uint8 packed weight.
-        ("MatMulNBits", "com.microsoft")
+        (crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN)
+        | ("MatMulNBits", "com.microsoft")
         | ("QMoE", "com.microsoft")
         | ("BlockQuantizedMatMul", _)
         | ("BlockQuantizedMoE", _)
@@ -895,6 +896,21 @@ pub(crate) fn register_standalone_kernels(reg: &mut OpRegistry, runtime: Arc<Cud
         OpKey::new(nxrt_ir::storage_attention::OP, nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(standard_attention::StorageAttentionFactory {
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::SILU_MUL_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::None,
+        Box::new(BinaryFactory {
+            op: BinaryOp::Mul,
+            runtime: runtime.clone(),
+        }),
+    );
+    reg.register_native_only(
+        OpKey::new(crate::optimizer::GATE_UP_OP, crate::CUDA_DOMAIN, 1),
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(matmul_nbits::MatMulNBitsFactory {
             runtime: runtime.clone(),
         }),
     );
