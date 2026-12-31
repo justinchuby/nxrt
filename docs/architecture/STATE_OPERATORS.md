@@ -1840,6 +1840,22 @@ on the provider and model.
 
 ## Managed slots in memory
 
+**Binding a decoder.** The graph names opaque values. The caller chooses the slots. A successor becomes current only at publication.
+
+```mermaid
+flowchart TD
+  A["Request state group"] --> B["Pin slot 0"]
+  A --> C["Pin slot N"]
+  B -->|cache 0| D["Decoder invocation"]
+  C -->|cache N| D
+  T["Token IDs"] --> D
+  D --> L["Requested logits"]
+  D --> V["Candidate cache 0 and cache N"]
+  V --> P{"Expected heads and completion valid?"}
+  P -->|commit| H["Advance the selected slots together"]
+  P -->|abort| R["Retain the committed heads"]
+```
+
 A caller can also give a session the right to advance a specific slot.
 The slot name survives changes to graph port names. Both sessions must
 agree on the owner and accept the concrete history. The binding names
@@ -3263,7 +3279,7 @@ a managed generation session.
 
 Slot capacity limits storage even if the graph selects its own tokens.
 Only an explicit deployment context ceiling requires the runtime to
-measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#serving-the-root-workflow)
+measure a generation clock. The [server](../genai/MODEL_PACKAGE.md#inspecting-running-and-serving-the-root-workflow)
 moves the inspected package to the ordinary owner thread.
 
 The [generation test](../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package/generation.rs)
@@ -3271,6 +3287,19 @@ uses a three-token prefill and one-token feedback. Changing logit bias
 changes the selected token and the actual rows in history.
 
 ## Version semantics
+
+**Ownership across calls.** An explicit value edge identifies a version. A slot holds a reference across invocations. Only a successful transaction advances the selected heads.
+
+```mermaid
+flowchart TD
+  G["Group of slots"] --> A["Pin committed KV and recurrent state"]
+  A --> K["KV update"]
+  A --> H["Recurrent update"]
+  K --> T["Resolve required completions and expected versions"]
+  H --> T
+  T -->|all valid| P["Atomically publish both successors"]
+  T -->|failure or conflict| F["Discard staged changes and retain published heads"]
+```
 
 A stateful computation describes a transition. For instance, two decoders can
 extend one prefix differently while a third request reads the original. Choosing
@@ -5283,6 +5312,17 @@ A successful export does not grant
 a provider permission to mutate or publish any of these results.
 
 ## Two graph entry points
+
+**Reading and updating the same history.** Both reads use the candidate version. The existing branch keeps its original prefix. Publication is a separate decision.
+
+```mermaid
+flowchart LR
+  A["s0 · retained prefix"] --> W["Append once"]
+  W --> B["s1 · candidate"]
+  B --> R1["Read for layer 1"]
+  B --> R2["Read for layer 2"]
+  A --> F["Another branch still sees s0"]
+```
 
 - For native state, load the graph once. Supply a positive logical capacity
   per KV input via `NativeKvInput`. Call `inspect_native` to validate all

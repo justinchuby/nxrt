@@ -1,6 +1,6 @@
 # Usage validators for public contracts
 
-Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-31T06:57:18-08:00`
+Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 **Decision.** Exercise reusable contracts through real consumers. A usage
 validator is a workload and a caller with a goal, such as an existing client
@@ -46,6 +46,25 @@ Keep wire compatibility tests separate so a failure identifies its owner.
 
 ## One model, several protocols
 
+**Chat example.** A protocol adapter supplies request data. Package resolution supplies the workflow. They meet at the same generation path.
+
+```text
+messages → application template ─┐
+text prompt ─────────────────────┼→ ordinary GenerateRequest
+token IDs ───────────────────────┘          │
+                                   common generation pipeline
+                                   sampling, stop, callbacks
+                                             │
+directory ─┐                          declared workflow
+           ├→ resolved assets + plan ────────┤
+ZIP64 ─────┘                         component execution
+                                      ├─ tensor graphs
+                                      ├─ opaque state bindings
+                                      └─ declared token policy
+                                             │
+                                  one publication boundary
+```
+
 The [world routes](../../../crates/nxrt-server/src/routes/world.rs) adapt
 NVIDIA NIM-style `POST /v1/infer` and task-specific requests. The video
 paths share [preparation and execution](../../../crates/nxrt-serving/src/world_model/execution.rs).
@@ -60,6 +79,22 @@ video, asynchronous video creation/status/content, action generation,
 unified inference and chat completions. It checks invalid modes and missing
 jobs too. This is in-process router evidence. It does not establish external
 client compatibility, full vendor parity, real Cosmos quality or GPU speed.
+
+**One video task, three transports.** Compare the media after decoding. Only the asynchronous client needs the job lifecycle.
+
+```mermaid
+flowchart TD
+  A["POST /v1/infer"] --> U["Resolve task and validate options"]
+  B["POST /v1/videos/sync"] --> U
+  C["Create video job"] --> U
+  U --> E["Same package entry and execution path"]
+  E --> M["Encode result for the selected adapter"]
+  M --> D["Direct response"]
+  M --> J["Retained job content"]
+  P["Poll status and request content"] --> J
+  J --> V["Compare decoded media"]
+  D --> V
+```
 
 **Next test.** Hold the package, entry, media, seed where applicable,
 precision and options fixed. Exercise an overlapping video mode through

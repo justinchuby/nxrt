@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:08:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
@@ -47,6 +47,25 @@ and charged. A compiled plan can survive the reclamation of that workspace
 if its binding contract permits rebinding.
 
 ## Who owns the last free gigabyte?
+
+**Follow one microphone stream.** Silence releases the execution opportunity. State remains charged until its owner releases it.
+
+```mermaid
+sequenceDiagram
+  participant MIC as Microphone
+  participant S as Scheduler
+  participant M as Resource Manager
+  participant E as Engine
+  MIC->>S: Ready speech window
+  S->>M: Request incremental workspace
+  M-->>S: Granted lease
+  S->>E: Run recognition
+  E-->>M: Release workspace after completion
+  Note over MIC,E: Idle stream retains history and bounded input
+  S->>M: Request synthesis workspace
+  M-->>S: Grant within the same budget
+  S->>E: Run synthesis
+```
 
 A phone has room for two voice models and one large workspace. Each model
 fits when tested alone. The recognizer waits for the next syllable while

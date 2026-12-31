@@ -47,6 +47,25 @@ the refusals below must be typed.
 
 ### 1.1 The engine is structurally `!Send` and server-owned by one of N threads
 
+**One worker lifetime.** Repeat this sequence for each owner. Only the construction plan and messages cross the thread boundary.
+
+```mermaid
+sequenceDiagram
+  participant P as Worker pool
+  participant W as Owner thread
+  P->>W: Send construction plan
+  W->>W: Construct engine locally
+  W-->>P: Report readiness
+  loop While accepting work
+    P->>W: Submit command
+    W->>W: Drive engine
+    W-->>P: Report result
+  end
+  P->>W: Close queue
+  W->>W: Drop engine before exit
+  W-->>P: Join completes
+```
+
 `Engine` no longer has a hand-written `unsafe impl Send`. `EngineDriver`
 transfers only a `Send` construction plan into each OS thread.
 `WorkerHandle::spawn` constructs the engine there, returns a typed readiness

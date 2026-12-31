@@ -19,6 +19,22 @@ those decisions to Native execution and the more specific contracts below.
 
 ## Execution architecture
 
+**Two entry points.** A workflow owns control flow across components. A graph caller can invoke a session independently.
+
+```mermaid
+flowchart TD
+  W["Package workflow and typed inputs"] --> I["Interpret control flow"]
+  I -->|invoke| B["Bind component inputs and state"]
+  B --> G["Graph session"]
+  A["Direct graph caller"] --> G
+  G --> P["Selected EP regions"]
+  P --> O["Resolved outputs"]
+  O -->|workflow| N{"More steps?"}
+  N -->|yes| I
+  N -->|no| R["Return workflow outputs"]
+  O -->|direct| D["Return graph outputs"]
+```
+
 An authored package workflow declares its typed inputs and outputs, component
 registry, state, and control flow in `pipeline.workflow`. Component ports and
 state groups define how graphs connect to each other. An execution path

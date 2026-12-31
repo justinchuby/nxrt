@@ -1,6 +1,6 @@
 # 1 · What are we optimizing?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
 
 On Friday evening, you ask three agents to make the same model run faster
 on a laptop. By Monday, one has rewritten a matrix kernel,
@@ -79,6 +79,22 @@ can price it. In that case we keep the objectives separate and compare
 the [trade-offs](03-evaluation.md) directly.
 
 ## Who is the optimizer?
+
+**A candidate can lose twice.** A contract violation excludes it immediately. A correct candidate can still lose on cost or on held-out workloads.
+
+```mermaid
+flowchart TD
+  A["Observe deployed behavior"] --> B["Choose a bottleneck"]
+  B --> C["Agent proposes an implementation"]
+  C --> D{"Invariants and contracts hold?"}
+  D -->|no| C
+  D -->|yes| E["Evaluate representative and held-out workloads"]
+  E --> F{"Worth the complexity and regression risk?"}
+  F -->|no| B
+  F -->|yes| G["Review and promote"]
+  G --> H["Monitor and roll back if needed"]
+  H --> A
+```
 
 In machine learning, an optimizer adjusts parameters after observing a
 loss. Here an agent reads a trace, changes a program, observes the result

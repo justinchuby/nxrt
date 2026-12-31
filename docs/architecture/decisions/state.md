@@ -1,6 +1,6 @@
 # Ownership and recovery across calls
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 **Decision.** Make state evolution visible in the graph and keep the storage
 private. A read consumes a specific version. A write computes a successor.
@@ -8,6 +8,20 @@ The caller or transaction chooses what becomes visible. This lets an EP
 change physical layout without acquiring the right to change history.
 
 ## Why an object and an operation are both necessary
+
+**Two input routes, one proof obligation.** A failed match keeps the original tensor path. An unsupported opaque region requires a checked lowering or an explicit refusal.
+
+```mermaid
+flowchart TD
+  A["Standard ONNX + explicit binding"] --> R["Prove tensor region equivalence"]
+  B["Native ONNX · opaque state inputs and outputs"] --> V["Validate domain, specs and versioned effects"]
+  R --> I["Same proven effects and SSA versions"]
+  V --> I
+  I --> P["EP claim and private compilation"]
+  I --> T["Lower declined regions or explicit export"]
+  P --> C["Contiguous, paged or fixed storage"]
+  T --> O["Standard ONNX reference"]
+```
 
 An opaque handle can hide a page table. By itself it says nothing about
 whether an attention call reads the prefix before or after an append.
@@ -36,7 +50,39 @@ original tensor path. When lowering native values for reference, fallback
 or export, materialize only an equivalent tensor contract. Decline if an
 observable operation cannot be reproduced.
 
+**Visibility is separate from retention.** A key hidden at this step can be visible later. Providers may lower a proven rule without materializing a dense mask. Explicit masks and score bias still require their declared semantics.
+
+```mermaid
+flowchart TD
+  S["Causal, window or prefix rule"] --> V["Which keys may this query see?"]
+  D["Lengths, offsets and boundaries"] --> V
+  M["Explicit boolean mask"] --> V
+  V --> A["Attention over a pinned version"]
+  B["Additive score bias"] --> A
+  A --> C["CPU ranges"]
+  A --> G["GPU tile selection"]
+  A --> N["Specialized accelerator path"]
+```
+
 ## Six families, one ownership rule
+
+**Track the successor, independent of its layout.** Hidden tuples also cover recurrent cells. Bounded history covers both causal convolutions and streaming windows.
+
+```mermaid
+flowchart TD
+  M["Mobius semantic call"] --> S["Typed state input and successor"]
+  S --> A["KV update"]
+  S --> B["Replace tuple or matrix"]
+  S --> C["Bounded history"]
+  S --> D["Advance or split RNG"]
+  A --> V["Validate bindings, observed outputs and version edges"]
+  B --> V
+  C --> V
+  D --> V
+  V --> T["Tensor oracle and optional lowering"]
+  V --> F["Native opaque ONNX graph and version edges"]
+  F --> N["Native EP claim or checked lowering"]
+```
 
 These are semantic families. Availability depends on the selected operator
 profile, store and EP.
@@ -56,6 +102,17 @@ For a chunk after P past tokens, causal query i sees keys through P+i.
 Overwriting a ring too soon can corrupt earlier queries in that same chunk.
 
 ## A handle is not permission to write
+
+**A fork at version 7.** The snapshot keeps the published tail frozen. A writer can reuse sealed blocks while advancing a private tail.
+
+```text
+Committed v7    [ sealed 0 ][ sealed 1 ][ frozen tail ]
+                    │           │             │
+Snapshot v7         └───────────┴─────────────┘  pins logical contents
+Candidate v8    [ reuse 0  ][ reuse 1  ][ private writable tail + Δ ]
+                                                  │
+                                  freeze before publication
+```
 
 Keep three identities independent. A logical version changes on publication.
 An equivalent new representation can appear without a semantic change.
@@ -79,7 +136,46 @@ window rules, conditioning and logical geometry. A compatible store can hand
 off a lease and readiness dependency. Otherwise price an explicit conversion,
 copy or replay. Keep the source live until the consumer can safely proceed.
 
+**Follow the two writers.** Unloading the producer leaves the pinned prefix alive. A failed branch cannot rewind its sibling.
+
+```mermaid
+sequenceDiagram
+    participant P as Prefill executor
+    participant S as Sequence A
+    participant R as State store
+    participant D as Decode executor
+    participant B as Sequence B
+    P->>S: Acquire writer at A0
+    P->>R: Stage layers
+    R-->>S: Sealed and ready
+    S->>S: Publish A1
+    S->>R: Pin A1
+    R-->>B: Fork B0 from A1
+    Note over S,B: Both heads pin the prefix
+    D->>S: Acquire writer at A1
+    D->>R: Stage private x
+    R-->>S: Ready
+    S->>S: Publish A2
+    D->>B: Acquire writer at B0
+    D->>R: Stage alternative y
+    R-->>B: Cancel or fail
+    B->>B: Keep B0
+```
+
 ## The failure case defines the transaction
+
+**A stochastic step.** Model state and the random draws it consumed must agree on the accepted cut. A retry needs the original inputs.
+
+```mermaid
+flowchart TD
+  S["Committed model and RNG versions"] --> F["Stage verification or denoising step"]
+  F --> C["Candidate model state and draw history"]
+  C --> D{"Decision"}
+  D -->|"cancel or fail"| A["Discard candidates and retain both inputs"]
+  D -->|"accept legal cut"| V["Resolve every state at the same decision"]
+  V --> P["Publish model, sampler and RNG atomically"]
+  A -->|"retry from identical inputs"| F
+```
 
 Suppose four proposed tokens touch KV, recurrent state and the sampler.
 The verifier accepts two. A shortened KV cursor cannot recover the recurrent
@@ -105,6 +201,28 @@ next step against a serial reference, including rejected cuts and stale writers.
 
 ## A coding agent gives us a counterexample
 
+**A tool call is outside the invocation.** The application reconciles external effects before resuming. No accelerator slot is needed during the wait.
+
+```mermaid
+sequenceDiagram
+    participant W as Agent workflow
+    participant E as Engine
+    participant R as Runtime
+    participant T as Tool runner
+    W->>E: Initial task and stable context
+    E->>R: Execute with bound state
+    R-->>E: Outputs and version
+    E-->>W: Tool request
+    W->>W: Persist intent and call ID
+    W->>T: Run build or test
+    Note over R: Yield slot and idle scratch
+    T-->>W: Result or uncertain outcome
+    W->>W: Record reconciled result
+    W->>E: Supply validated delta or revised context
+    E->>R: Check version or rebuild
+    R-->>E: Output and next version
+```
+
 After changing A B C D E to A B C′ D E, only A B is a direct prefix
 candidate. Even unchanged D E can have different causal state. Check the
 actual rendered tokens, conditioning, model and revision before reuse.
@@ -120,6 +238,20 @@ covers 100 tool returns. Also exercise concurrent forks, cancellation after
 staging, eviction during a wait and the next append after a failed restore.
 
 ## Research boundary: adaptive KV representation
+
+**Hypothetical representation only.** One logical KV version can span regions of different precision. The example bit widths are research choices, never a required graph layout.
+
+```text
+Logical KV version, positions [0, 32768)
+          |                      |                    |
+    prefix [0,128)       history [128,30720)    tail [30720,32768)
+K       FP16              INT4 per-channel             FP16
+V       FP16              INT2 per-token               FP16
+          |                      |                    |
+          +----------- EP-specific views -------------+
+                                 |
+                      one logical attention
+```
 
 A high-precision writable tail and more heavily compressed sealed history
 may save memory. Independent key/value formats, per-head scales and age

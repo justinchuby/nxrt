@@ -1,6 +1,6 @@
 # 7 · State outlives a call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:33:42-08:00`
 
 A coding assistant has read a repository. It generates a tool call and
 waits. The tool returns a long log. The user then asks to explore two
@@ -33,6 +33,20 @@ survives.
 
 ## Four responsibilities
 
+**One denoising step.** Conditioning stays available across iterations. The solver update here is part of the model workflow. It is distinct from device scheduling.
+
+```mermaid
+flowchart TD
+    E["Text encoder"] --> C["Pinned conditioning"]
+    C --> N["Denoiser"]
+    A["Latent at step i"] --> N
+    N --> U["Solver update"]
+    H["Solver history and RNG if needed"] --> U
+    U --> B["Candidate latent and history"]
+    B -->|commit and continue| A
+    B -->|after final commit| V["VAE decoder"]
+```
+
 - **Graph.** Define which version each operation reads and what successor
   it produces. An opaque type conceals layout while the operation schema
   specifies behavior.
@@ -54,6 +68,14 @@ The same reasoning applies to a streaming filter retaining recent samples
 or a generator carrying a random stream. Context summarization and the
 decision to call a tool remain application concerns. The common runtime
 needs a precise way to carry state across calls.
+
+**Two possible music workflows.** Each route needs enough state to continue generation and preserve the overlap with audio already delivered.
+
+```text
+conditioning → token generator → audio codes → codec decoder ─┐
+                                                             ├→ overlap → sink
+conditioning → latent refinement ───────────→ audio decoder ─┘
+```
 
 Try the [streaming sum](../STATEFUL_INFERENCE.md#run-a-streaming-sum).
 For the exact limits of each store, see [functional state operators](../architecture/STATE_OPERATORS.md).
