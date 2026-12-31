@@ -3,12 +3,13 @@ use super::*;
 use nxrt_session::{
     SessionOutput,
     state::{
-        BoundInvocation, InvocationPort, InvocationSession, InvocationType, SlotBinding,
-        StateSlots, StateValue,
+        BoundInvocation, InvocationPort, InvocationSession, InvocationType, SharedStateInput,
+        SlotBinding, StateSlots, StateValue,
     },
 };
 
 pub(super) struct Stateful {
+    pub(super) inputs: Names<SharedStateInput>,
     pub(super) signatures: Names<Signature>,
     pub(super) invocations: Vec<Option<BoundInvocation>>,
     pub(super) slots: Option<Arc<StateSlots>>,
@@ -47,6 +48,7 @@ impl Stateful {
         mut initial: Names<StateValue>,
         allocator: &HostTensorAllocator,
     ) -> Result<Self> {
+        let mut inputs = Names::<SharedStateInput>::new();
         let mut signatures = Names::new();
         let mut invocations = Vec::with_capacity(doc.components.len());
         for (key, c) in &doc.components {
@@ -99,19 +101,14 @@ impl Stateful {
                         successor: b.successor.map(str::to_owned),
                     },
                 );
-                if !initial.contains_key(b.slot) {
-                    ensure!(
-                        doc.state[b.slot].initial == Initial::Empty,
-                        "state.{} requires a prepared initial value, supply it when binding",
-                        b.slot
-                    );
-                    initial.insert(
-                        b.slot.to_owned(),
-                        session.empty(b.input).with_context(|| {
-                            format!("state.{}: cannot create empty state", b.slot)
-                        })?,
-                    );
-                }
+                let input = session.shared_state_input(b.input)?;
+                let shared = match inputs.remove(b.slot) {
+                    Some(other) => other.intersect(input).with_context(|| {
+                        format!("components.{key}.slots.{}: bind the same owner and compatible state across consumers", b.slot)
+                    })?,
+                    None => input,
+                };
+                inputs.insert(b.slot.to_owned(), shared);
             }
             signatures.insert(key.clone(), sig);
             invocations.push(Some(bound));
@@ -121,21 +118,40 @@ impl Stateful {
             "unknown state components {:?}, use declared component keys",
             sessions.keys()
         );
-        ensure!(
-            initial.keys().all(|k| doc.state.contains_key(k)),
-            "supply only declared state slots"
-        );
-        let slots = if initial.is_empty() {
+        for name in initial.keys() {
+            ensure!(
+                inputs.contains_key(name) && doc.state[name].initial == Initial::Required,
+                "state.{name}: supply caller state only for a prepared required input"
+            );
+        }
+        let mut values = Vec::with_capacity(inputs.len());
+        for (name, input) in &inputs {
+            let value = match doc.state[name].initial {
+                Initial::Empty => input.empty().with_context(|| {
+                    format!("state.{name}: cannot construct empty state, check all consumer shapes")
+                })?,
+                Initial::Zero => input.zeroed_fields(allocator).with_context(|| {
+                    format!("state.{name}: cannot zero this slot, supply a fixed bundle schema")
+                })?,
+                Initial::Required => {
+                    let value = initial.remove(name).with_context(|| {
+                        format!("state.{name}: supply the required initial state")
+                    })?;
+                    input.validate(&value).with_context(|| {
+                        format!("state.{name}: incompatible initial value, check owner and schema")
+                    })?;
+                    value
+                }
+            };
+            values.push((name.as_str(), value));
+        }
+        let slots = if values.is_empty() {
             None
         } else {
-            Some(Arc::new(StateSlots::new(
-                &initial
-                    .iter()
-                    .map(|(k, v)| (k.as_str(), v.clone()))
-                    .collect::<Vec<_>>(),
-            )?))
+            Some(Arc::new(StateSlots::new(&values)?))
         };
         Ok(Self {
+            inputs,
             signatures,
             invocations,
             slots,
