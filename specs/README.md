@@ -3,6 +3,9 @@
 | Document | Status | Scope |
 | --- | --- | --- |
 | [Inference metadata](INFERENCE_METADATA.md) | v3 design target | Portable programs, components, opaque state and publication |
+| [Components](inference/COMPONENTS.md) | v3 design target | Graph and host sources, resolution and bound calls |
+| [Extensions](inference/EXTENSIONS.md) | v3 design target | Independent versions, scope and capability checks |
+| [Optional contracts](contracts/README.md) | v3 design target | Tensor feedback, generation, speculation, adapters, speech, audio, tools and decisions |
 | [Execution](inference/EXECUTION.md) | v3 design target | Bindings, branches, loops and worked forecast |
 | [State and transactions](inference/STATE.md) | v3 design target | Opaque slots, recovery and commit |
 | [Publication and batching](inference/PUBLICATION.md) | v3 design target | Visible results and independence |
