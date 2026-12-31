@@ -119,8 +119,9 @@ In Playground, install an imported paired speech package under **Models**
 and choose **Inspect model**. **Transcribe bundled WAV** runs the local
 sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
 The app caps model context at one minute. Choose an adequate model limit
-before installing. The separate catalog Q4 download still uses individual
-graphs with explicit decoder feedback.
+before installing. The catalog Q4 download stages the pinned files with a
+[paired contract](catalog/workflows/nanoFeatures/paired.json). Both paths use
+`prepareSpeech`. Rust manages the Q4 decoder feedback tensors.
 
 For opt-in simulator tests, stage the paired Nano test package as
 `speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer

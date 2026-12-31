@@ -5,14 +5,6 @@ import NXRT
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
-  func testNanoAlignment() {
-    XCTAssertEqual(NanoAlignment.spans([0, 0], scores: [5, 0, 0, 5, 5, 0], blank: 1), [0..<8, 16..<24])
-    XCTAssertNil(NanoAlignment.spans([0, 0], scores: [1, 0], blank: 1))
-    let scores = [Float](repeating: 0, count: 40)
-    XCTAssertEqual(NanoAlignment.refine([1, 9, 10, 20], scores, length: 20), [1, 9, 10, 20])
-    XCTAssertNil(NanoAlignment.refine([0, 3], scores, length: 3))
-  }
-
   func testNanoSegments() throws {
     let segment = try Cohere.segmenter()
     let silence = [Float](repeating: 0, count: 1600)

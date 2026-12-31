@@ -26,12 +26,14 @@ moves. A generic SDK caller cannot assume them for another package.
 
 ## Catalog caption adapters
 
-- Nano Q4 uses [features](workflows/nanoFeatures/inference_metadata.json),
+- Nano Q4 uses the [paired speech declaration](workflows/nanoFeatures/paired.json).
+  Rust binds the pinned graphs, initializes each decoder carry on its declared
+  growth axis, and owns the automatic verbatim prompt, 192-step limit,
+  tokenizer pairing, feature extraction and timing. The separate
+  [features](workflows/nanoFeatures/inference_metadata.json),
   [encoder](workflows/nanoEncoder/inference_metadata.json) and
-  [decoder](workflows/nanoDecoder/inference_metadata.json). Its current
-  automatic verbatim prompt is 13764, 7, 4, 5, 221, 21. No-speech token 1,
-  the 192-step ceiling, tokenizer pairing and timing logits belong in the
-  speech contract. The shared [utterance policy](workflows/nanoFeatures/utterances.json) uses 100 ms blocks,
+  [decoder](workflows/nanoDecoder/inference_metadata.json) remain graph fixtures.
+  The shared [utterance policy](workflows/nanoFeatures/utterances.json) uses 100 ms blocks,
   mean-square silence below 0.00000625, 800 ms quiet or 15 seconds per
   utterance, minimum 300 ms, up to 150 ms trailing quiet and optional drafts
   at 2, 5 and 10 seconds. The Rust segmenter returns absolute sample

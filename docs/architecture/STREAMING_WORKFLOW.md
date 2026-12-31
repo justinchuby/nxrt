@@ -23,6 +23,16 @@ and `drive` with independent source and reader tasks. Each full window
 runs before EOF. Finish flushes new samples once and rejects a tail shorter
 than two feature frames including context. An empty source emits no windows.
 
+The speech contract binds one acoustic epoch per clip. With opaque state,
+declare the immutable group, append group and mask port. With
+[explicit tensor feedback](../../mobile/catalog/workflows/nanoFeatures/paired.json),
+declare `epoch.feedback` as a map from logical input/output key to zero-based
+history axis. That axis starts empty. The other dimensions must be fixed and
+agree on both sides. The encoder supplies `last_hidden_state` to the decoder
+as `encoder_hidden_states`. Each cursor owns its own feedback. A turn reads
+the final logits row whether the graph returns one row or all input positions.
+Closing the cursor releases its history without consuming the encoded clip.
+
 Each transcript and its optional aligned units describe the **whole context**.
 Display these as separate window results. Concatenating them would repeat
 overlapping speech. Only `coverage` advances the source clock. The terminal

@@ -22,6 +22,7 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
+pub(crate) use workflow::ProgramState;
 pub use workflow::{
     HostWorkflow, ManagedEngineBindings, ManagedEntrypoint, ManagedLoadOptions, ManagedPreparation,
     ManagedWorkerFactory, ManagedWorkflow, ManagedWorkflowState, PreparedWorkflowPackage,

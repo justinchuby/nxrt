@@ -11,15 +11,6 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
-    @Test fun nanoAlignment() {
-        assertEquals(listOf(0 until 8, 16 until 24),
-            NanoAlignment.spans(listOf(0, 0), floatArrayOf(5f, 0f, 0f, 5f, 5f, 0f), 1))
-        assertNull(NanoAlignment.spans(listOf(0, 0), floatArrayOf(1f, 0f), 1))
-        val anchors = listOf(1, 9, 10, 20)
-        assertEquals(anchors, NanoAlignment.refine(anchors, FloatArray(40), 20))
-        assertNull(NanoAlignment.refine(listOf(0, 3), FloatArray(40), 3))
-    }
-
     @Test fun captionTiming() {
         val timing = CaptionTiming()
         assertNull(timing.factor)
