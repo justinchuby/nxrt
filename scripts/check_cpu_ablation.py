@@ -32,7 +32,7 @@ OTHER = {
     "StorageAttention": ["StorageAttention"],
     "SegmentedAttention": ["PackedVarlenAttention"],
     "Embedding": ["BlockwiseEmbedding"],
-    "ConvBatchNormActivation": ["::Conv"] * 2,
+    "ConvBatchNormActivation": ["::Conv", "pkg.nxrt._private.cpu::ConvRelu"],
     "MatMulNBitsBias": ["pkg.nxrt._private.cpu::MatMulNBitsBias"],
     "Projection": ["MatMulNBits", "::Split", "::SwiGLU"],
     "SiblingProjectionMerge": ["::MatMul", "::Split", "::Relu"] * 2 + ["::Relu"] * 2,
@@ -228,7 +228,8 @@ def case(kind, root, projection_pairs=2):
         # Share parameters across the dependency edge and expose both results.
         y = emit("BatchNormalization", ["c", *params], "y", feeds["x"])
         emit("Conv", [y, "w"], "c2", feeds["x"])
-        outputs = [y, emit("BatchNormalization", ["c2", *params], "y2", feeds["x"])]
+        emit("BatchNormalization", ["c2", *params], "bn2", feeds["x"])
+        outputs = [y, emit("Relu", ["bn2"], "y2", feeds["x"])]
     elif kind == "SiblingProjectionMerge":
         outputs = []
         for name in ("a", "b"):

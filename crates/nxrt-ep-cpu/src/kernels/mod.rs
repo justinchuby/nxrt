@@ -761,6 +761,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
 
         // CNN ops (feature-gated). `Conv` computes through MLAS in f32 and
         // rejects f64 in `ConvKernel::execute`, so it must not advertise it.
+        (crate::optimizer::CONV_RELU, crate::optimizer::CPU_DOMAIN) => &[DataType::Float32],
         ("Conv", "") => nxrt_ir::conv::DTYPES,
         ("DeformConv", "") => nxrt_ir::deform_conv::DTYPES,
         ("MaxRoiPool", "") => nxrt_ir::max_roi_pool::DTYPES,
@@ -1213,6 +1214,16 @@ register_operator_group!(register_cnn_ops, "ops-cnn", |registry, backend| {
             Box::new(max_roi_pool::Factory(version)),
         );
     }
+    registry.register_exact(
+        OpKey::new(crate::optimizer::CONV_RELU, crate::optimizer::CPU_DOMAIN, 1),
+        nxrt_ep_api::registry::CallSignature::new(2..=3, 1..=1).checked(|node| {
+            !node.has_runtime_artifact()
+                && (1..=2).any(|rank| crate::optimizer::conv_geometry_attributes(node, rank))
+        }),
+        nxrt_ep_api::registry::Exposure::Native,
+        nxrt_ep_api::WorkspacePlanning::Metadata,
+        Box::new(conv::ConvFactory::new(backend)),
+    );
     registry.register_through(
         OpKey::new("Conv", "", 1),
         nxrt_ir::conv::SCHEMA_BF16_SINCE_OPSET - 1,

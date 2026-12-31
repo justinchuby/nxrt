@@ -3564,11 +3564,50 @@ independently check the number of installed regions.
 Storage attention separately proves and redirects shape readers. CPU
 can still fold an exact sliding window and prune orphaned mask nodes.
 
+#### CPU ConvRelu wire contract
+
+`pkg.nxrt._private.cpu::ConvRelu` revision 1 computes FP32 convolution
+followed by ReLU. The wire has X, W, optional vector B and one output.
+NCL and NCHW use the standard Conv attributes for their spatial rank.
+The [registry](../../crates/nxrt-ep-cpu/src/kernels/mod.rs) restricts
+the private call to Native. It checks arity, revision and geometry.
+The [factory](../../crates/nxrt-ep-cpu/src/kernels/conv_ref.rs) verifies
+the actual rank and binding, then selects the ordinary Conv workspace
+and epilogue. Folded weights remain graph initializers. No extra
+transposed-weight cache is charged.
+
+The current [producer](../../crates/nxrt-ep-cpu/src/optimizer.rs) folds
+inference BatchNormalization with a constant 2D filter and folds ReLU
+only on a private edge. Portable export and conflicting private imports
+retain standard Relu. A plain Conv with an activation annotation fails
+admission. A narrow intermediate retains its original rounding point.
+
+Run `cargo test --locked -p nxrt-ep-cpu --test conv_native_reference`
+for the f64 oracle and rejected signatures. In the CPU reload gate,
+`CpuConvBatchNormActivationFusion` must yield one standard Conv and
+one ConvRelu. Disabling the rule retains two Conv, two BatchNormalization
+and one Relu. Both public outputs participate in the comparison.
+
+For the wire change, run the candidate ConvBatchNormActivation fixture
+against the previous materialization build and the new Native build.
+Require the old active plan to contain two standard Conv calls, the new
+plan to contain Conv and ConvRelu, and the disabled plan to stay identical.
+Use `measure` with output digests, then `paired_timings` with two outputs
+and order ABBABAAB. The regular cross-build gate continues to require
+identical plans. On the virtual Apple host under tq (debug, one thread,
+15 warmups and 301 measurements per process), the median of process
+medians was 42.21 µs before and 42.00 µs after. The disabled result was
+115.31 and 114.73 µs. Both arms retained their output bytes across the
+change. Maximum absolute error against the independent reference was
+9.54e-7 for the fold and zero for the disabled graph. The small difference
+between builds does not establish a speedup.
+
 #### Streaming CPU selection evidence
 
 Build both binaries with `cargo build --locked -p nxrt-bench --no-default-features --features fusion-ablation`
-using separate targets. A is `4de14b060`. B adds batched materialization.
-Use the candidate script with the two bench paths. Limit Rayon, Accelerate
+using separate targets. A is `4de14b060`. B is the materialization branch
+`d54a255e6` merged in #7063. Use the script from that branch before the
+second Conv gained a trailing Relu. Limit Rayon, Accelerate
 and OpenMP to one thread, then swap the paths for the second run.
 
 ```sh

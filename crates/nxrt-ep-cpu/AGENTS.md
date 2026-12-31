@@ -78,6 +78,12 @@ Keep descriptors small, check lengths before the first edit and resolve
 only the current group. Preserve public IDs and shared literals. Cover
 multiple regions and verify every reloaded output against the ONNX oracle.
 
+Keep standard Conv free of private activation attributes. Represent a
+folded ReLU with the revisioned Native ConvRelu call. Validate geometry
+at recognition, registry lookup and construction. Preserve intermediate
+stores on narrow routes and separate portable Conv and Relu operations.
+Exercise both the independent convolution oracle and the reload gate.
+
 Keep every CPU private rule in the dynamic inventory comparison in
 `scripts/check_cpu_ablation.py`. Require the active graph to survive
 `--verify-reload` even for rules that materialize weights or lower to
