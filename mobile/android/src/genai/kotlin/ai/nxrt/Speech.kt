@@ -46,7 +46,7 @@ data class CaptionWindow(
     data class Unit(val text: String, val start: Long, val endExclusive: Long)
 }
 
-data class SpeechMetrics(
+data class StreamMetrics(
     val input: Queue,
     val output: Queue,
     val firstPublicationNs: Long?,
@@ -62,85 +62,111 @@ data class SpeechMetrics(
 class SpeechModel internal constructor(private val live: () -> Long) {
     fun captions(
         source: Flow<FloatArray>, options: SpeechOptions,
-        onMetrics: ((SpeechMetrics) -> Unit)? = null
+        onMetrics: ((StreamMetrics) -> Unit)? = null
     ): Flow<CaptionWindow> = flow {
         val run = with(options) {
             require(origin >= 0 && sampleRate > 0 && maxWindowSamples > 0 &&
                 queueItems > 0 && inputBytes > 0 && outputBytes > 0) {
                 "Choose a nonnegative origin and positive sample rate and speech limits."
             }
-            SpeechNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
+            StreamNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
                 timing, resample, maxWindowSamples, queueItems, inputBytes, outputBytes)
         }
-        try {
-            coroutineScope {
-                // Wake both native waits even if either coroutine is blocked in JNI.
-                val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
-                    try { awaitCancellation() } finally { SpeechNative.cancel(run) }
-                }
-                val producer = launch(Dispatchers.IO) {
-                    var position = options.origin
-                    try {
-                        source.collect { pcm ->
-                            val end = Math.addExact(position, pcm.size.toLong())
-                            if (!SpeechNative.send(run, position, pcm)) throw InputClosed()
-                            position = end
-                        }
-                        SpeechNative.finish(run)
-                    } catch (_: InputClosed) {
-                        // The reader owns the terminal result.
-                    } catch (error: Throwable) {
-                        SpeechNative.cancel(run)
-                        throw error
-                    }
-                }
-                try {
-                    while (true) {
-                        val caption = withContext(Dispatchers.IO) { readCaption(run) } ?: break
-                        emit(caption)
-                    }
-                } finally {
-                    SpeechNative.cancel(run)
-                    producer.cancel()
-                    cancellation.cancel()
-                }
+        stream(run, onMetrics, { handle ->
+            var position = options.origin
+            source.collect { pcm ->
+                val end = Math.addExact(position, pcm.size.toLong())
+                if (!StreamNative.send(handle, position, pcm)) throw InputClosed()
+                position = end
             }
-        } finally {
-            // Keep the return to the collector non-cancellable too. A dispatcher
-            // change back to a cancelled Job would discard the settled snapshot.
-            withContext(NonCancellable) {
-                val m = withContext(Dispatchers.IO) { SpeechNative.close(run, onMetrics != null) }
-                if (m != null) onMetrics?.invoke(SpeechMetrics(
-                    SpeechMetrics.Queue(m[0], m[1], m[2], m[3]),
-                    SpeechMetrics.Queue(m[4], m[5], m[6], m[7]),
-                    m[8].takeIf { it >= 0 }, m[9].takeIf { it >= 0 }
-                ))
-            }
-        }
+        }, ::readCaption)
     }
 
-    private class InputClosed : Exception()
-
     private fun readCaption(run: Long): CaptionWindow? {
-        val lease = SpeechNative.next(run)
+        val lease = StreamNative.next(run)
         if (lease == 0L) return null
         if (lease == -1L) throw CancellationException("Speech recognition cancelled")
         try {
-            val info = SpeechNative.info(lease)
+            val info = StreamNative.info(lease)
             val units = if (info[5] < 0) null else List(info[5].toInt()) { index ->
                 val range = LongArray(2)
-                val bytes = SpeechNative.text(lease, index, range)
+                val bytes = StreamNative.text(lease, index, range)
                 CaptionWindow.Unit(bytes.decodeToString(), range[0], range[1])
             }
-            return CaptionWindow(SpeechNative.text(lease, -1, null).decodeToString(),
+            return CaptionWindow(StreamNative.text(lease, -1, null).decodeToString(),
                 info[0], info[1], info[2], info[3].toInt(), CaptionWindow.Stop.entries[info[4].toInt() - 1], units)
         } finally {
-            SpeechNative.release(lease)
+            StreamNative.release(lease)
         }
     }
 }
 
-internal object SpeechNative {
+/** Each input is an independent complete invocation. Collect on the model owner. */
+class TensorStreamModel internal constructor(private val live: () -> Long) {
+    fun map(source: Flow<Tensor>, input: String, output: String, inputBytes: Int, outputBytes: Int,
+            queueItems: Int = 2, onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<Tensor> = flow {
+        val run = StreamNative.startMap(live(), input.utf8("Input"), output.utf8("Output"),
+            queueItems, inputBytes, outputBytes)
+        stream(run, onMetrics, { handle ->
+            source.collect { packet ->
+                if (!StreamNative.sendTensor(handle, arrayOf(packet))) throw InputClosed()
+            }
+        }, StreamNative::nextTensor)
+    }
+}
+
+private suspend fun <T : Any> kotlinx.coroutines.flow.FlowCollector<T>.stream(
+    run: Long, onMetrics: ((StreamMetrics) -> Unit)?, produce: suspend (Long) -> Unit, read: (Long) -> T?
+) {
+    try {
+        coroutineScope {
+            // Wake both native waits even if either coroutine is blocked in JNI.
+            val cancellation = launch(Dispatchers.IO, start = CoroutineStart.UNDISPATCHED) {
+                try { awaitCancellation() } finally { StreamNative.cancel(run) }
+            }
+            val producer = launch(Dispatchers.IO) {
+                try {
+                    produce(run)
+                    StreamNative.finish(run)
+                } catch (_: InputClosed) {
+                    // The reader owns the terminal result.
+                } catch (error: Throwable) {
+                    StreamNative.cancel(run)
+                    throw error
+                }
+            }
+            try {
+                while (true) {
+                    val event = withContext(Dispatchers.IO) { read(run) } ?: break
+                    emit(event)
+                }
+            } finally {
+                StreamNative.cancel(run)
+                producer.cancel()
+                cancellation.cancel()
+            }
+        }
+    } finally {
+        // Keep the return to the collector non-cancellable too. A dispatcher
+        // change back to a cancelled Job would discard the settled snapshot.
+        withContext(NonCancellable) {
+            val m = withContext(Dispatchers.IO) { StreamNative.close(run, onMetrics != null) }
+            if (m != null) onMetrics?.invoke(StreamMetrics(
+                StreamMetrics.Queue(m[0], m[1], m[2], m[3]),
+                StreamMetrics.Queue(m[4], m[5], m[6], m[7]),
+                m[8].takeIf { it >= 0 }, m[9].takeIf { it >= 0 }
+            ))
+        }
+    }
+}
+
+private class InputClosed : Exception()
+
+internal object StreamNative {
+    external fun prepareMap(model: Long, entry: ByteArray?)
+    external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
+    external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
+    external fun nextTensor(run: Long): Tensor?
     external fun prepare(model: Long)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
         timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long

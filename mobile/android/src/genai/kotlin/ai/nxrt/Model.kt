@@ -54,8 +54,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return handle
     }
 
+    fun prepareTensorStream(entry: String? = null): TensorStreamModel {
+        StreamNative.prepareMap(live(), entry?.utf8("Entry"))
+        return TensorStreamModel(::live)
+    }
+
     fun prepareSpeech(): SpeechModel {
-        SpeechNative.prepare(live())
+        StreamNative.prepare(live())
         return SpeechModel(::live)
     }
 

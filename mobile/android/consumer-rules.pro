@@ -26,5 +26,5 @@
 -keep class ai.nxrt.Turn { boolean receive(int, byte[]); }
 -keep class ai.nxrt.WorkflowNative { native <methods>; }
 -keep class ai.nxrt.ModelNative { native <methods>; }
--keep class ai.nxrt.SpeechNative { native <methods>; }
+-keep class ai.nxrt.StreamNative { native <methods>; }
 -keep class ai.nxrt.UtteranceNative { native <methods>; }

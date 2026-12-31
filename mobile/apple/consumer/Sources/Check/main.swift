@@ -496,6 +496,27 @@ func checkClassifier(_ native: URL) async throws {
                   to: root.appendingPathComponent("model.onnx.textproto"))
   let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
   let inspected = try await Model.inspect(root)
+  let stream = try await Model.inspect(root).prepareTensorStream()
+  let expected: [Float] = [0, 2, 0, 3]
+  for count in [1, 3] {
+    let packets = AsyncStream<Tensor> { sink in
+      for _ in 0..<3 { sink.yield(input) }
+      sink.finish()
+    }
+    let received = try await stream.withOutputs(packets, input: "pixels", output: "scores",
+                                               inputBytes: 16, outputBytes: 16, queueItems: 1) { events in
+      var seen = 0
+      for try await result in events {
+        let values = try result.floats()
+        precondition(values == expected)
+        seen += 1
+        if count == 1 { break }
+      }
+      return seen
+    }
+    precondition(received == count)
+  }
+  await stream.close()
   let classifier = try await inspected.prepareClassifier()
   let ranking = try await classifier.classify(input)
   await inspected.close()

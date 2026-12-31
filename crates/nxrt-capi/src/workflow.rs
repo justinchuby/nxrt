@@ -1,6 +1,7 @@
 //! Optional managed workflow ABI. One worker owns a sequence and its tensors.
 pub mod publications;
 pub mod speech;
+pub mod stream;
 pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
@@ -228,6 +229,7 @@ enum ModelState {
     Inspected(Box<InspectedModel>),
     Prepared(Box<FiniteModel>),
     Publications(Box<nxrt_engine::application::PublicationModel>),
+    TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }

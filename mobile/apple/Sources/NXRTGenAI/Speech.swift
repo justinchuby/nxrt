@@ -19,7 +19,7 @@ public struct SpeechCapability: Sendable, Decodable {
   }
 }
 
-public struct SpeechMetrics: Sendable {
+public struct StreamMetrics: Sendable {
   public struct Queue: Sendable {
     public let peakItems, peakBytes: Int
     public let accepted, blockedAttempts: UInt64
@@ -27,7 +27,7 @@ public struct SpeechMetrics: Sendable {
   public let input, output: Queue
   public let firstPublicationNs, cancellationToOutcomeNs: Int64?
 
-  fileprivate init(_ m: NxrtSpeechMetrics) {
+  fileprivate init(_ m: NxrtStreamMetrics) {
     input = Queue(peakItems: m.input_peak_items, peakBytes: m.input_peak_bytes,
                   accepted: m.input_accepted, blockedAttempts: m.input_blocked)
     output = Queue(peakItems: m.output_peak_items, peakBytes: m.output_peak_bytes,
@@ -100,10 +100,75 @@ public struct SpeechModel: Sendable {
   /// Each transcript includes the full window context, possibly overlapping.
   public func withCaptions<Source: AsyncSequence & Sendable, T: Sendable>(
     _ source: Source, options: Options,
-    onMetrics: (@Sendable (SpeechMetrics) -> Void)? = nil,
-    _ body: @Sendable @escaping (Captions) async throws -> T
+    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<CaptionWindow>) async throws -> T
   ) async throws -> T where Source.Element == [Float] {
-    let run = try await model.worker.perform { try CaptionRun($0, options) }
+    let run = try await model.worker.perform { try StreamRun($0, options) }
+    return try await run.scope(onMetrics, produce: {
+      var offset = options.origin
+      for try await samples in source {
+        try Task.checkCancellation()
+        let (end, overflow) = offset.addingReportingOverflow(UInt64(samples.count))
+        guard !overflow else { throw NXRTError("PCM sample position overflow.") }
+        let start = offset
+        let accepted = try await blocking { try run.send(samples, at: start) }
+        if !accepted { return }
+        offset = end
+      }
+    }, read: { try run.next() }, body)
+  }
+}
+
+extension Model {
+  public func prepareTensorStream(entry: String? = nil) async throws -> TensorStreamModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform {
+      try check(nxrt_prepare_tensor_stream($0, entry), "Preparing tensor stream")
+    }
+    return TensorStreamModel(model: self)
+  }
+}
+
+public struct TensorStreamModel: Sendable {
+  fileprivate let model: Model
+
+  /// Each input is an independent call. Returning early cancels the producer.
+  public func withOutputs<Source: AsyncSequence & Sendable, T: Sendable>(
+    _ source: Source, input: String, output: String, inputBytes: Int, outputBytes: Int,
+    queueItems: Int = 2, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<Tensor>) async throws -> T
+  ) async throws -> T where Source.Element == Tensor {
+    guard inputBytes > 0, outputBytes > 0, queueItems > 0,
+          !input.utf8.contains(0), !output.utf8.contains(0) else {
+      throw NXRTError("Supply positive stream limits and port names without NUL.")
+    }
+    let run = try await model.worker.perform { handle in
+      var limits = NxrtStreamLimits(input_items: queueItems, input_bytes: inputBytes,
+                                    output_items: queueItems, output_bytes: outputBytes)
+      var stream: OpaquePointer?
+      try check(nxrt_start_tensor_stream(handle, input, output, &limits, &stream), "Starting tensor stream")
+      return try StreamRun(handle: stream)
+    }
+    return try await run.scope(onMetrics, produce: {
+      for try await tensor in source {
+        try Task.checkCancellation()
+        let accepted = try await blocking { try run.send(tensor) }
+        if !accepted { return }
+      }
+    }, read: { try run.nextTensor() }, body)
+  }
+
+  public func close() async { await model.close() }
+}
+
+private extension StreamRun {
+  func scope<Element: Sendable, T: Sendable>(
+    _ onMetrics: (@Sendable (StreamMetrics) -> Void)?,
+    produce: @escaping @Sendable () async throws -> Void,
+    read: @escaping @Sendable () throws -> Element?,
+    _ body: @Sendable @escaping (StreamEvents<Element>) async throws -> T
+  ) async throws -> T {
+    let run = self
     defer {
       if let onMetrics, let metrics = try? run.metrics() { onMetrics(metrics) }
     }
@@ -112,16 +177,7 @@ public struct SpeechModel: Sendable {
         let result = try await withThrowingTaskGroup(of: T?.self, returning: T.self) { group in
           group.addTask {
             do {
-              var offset = options.origin
-              for try await samples in source {
-                try Task.checkCancellation()
-                let (end, overflow) = offset.addingReportingOverflow(UInt64(samples.count))
-                guard !overflow else { throw NXRTError("PCM sample position overflow.") }
-                let start = offset
-                let accepted = try await blocking { try run.send(samples, at: start) }
-                if !accepted { return nil }
-                offset = end
-              }
+              try await produce()
               try run.finish()
               return nil
             } catch {
@@ -131,7 +187,7 @@ public struct SpeechModel: Sendable {
           }
           group.addTask {
             defer { run.cancel() }
-            return .some(try await body(Captions(run: run)))
+            return .some(try await body(StreamEvents(read: read)))
           }
           defer { group.cancelAll() }
           while let completed = try await group.next() {
@@ -150,18 +206,16 @@ public struct SpeechModel: Sendable {
   }
 }
 
-public struct Captions: AsyncSequence, Sendable {
-  public typealias Element = CaptionWindow
-  fileprivate let run: CaptionRun
+public struct StreamEvents<Element: Sendable>: AsyncSequence, Sendable {
+  fileprivate let read: @Sendable () throws -> Element?
   public struct AsyncIterator: AsyncIteratorProtocol {
-    fileprivate let run: CaptionRun
-    public mutating func next() async throws -> CaptionWindow? {
+    fileprivate let read: @Sendable () throws -> Element?
+    public mutating func next() async throws -> Element? {
       try Task.checkCancellation()
-      let current = run
-      return try await blocking { try current.next() }
+      return try await blocking(read)
     }
   }
-  public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(run: run) }
+  public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(read: read) }
 }
 
 // Never park Swift's cooperative executor in a native readiness wait.
@@ -171,20 +225,20 @@ private func blocking<T: Sendable>(_ work: @escaping @Sendable () throws -> T) a
   }
 }
 
-private final class CaptionRun: @unchecked Sendable {
+private final class StreamRun: @unchecked Sendable {
   private let run: OpaquePointer
   private let producer: OpaquePointer
   private let consumer: OpaquePointer
   private let readLock = NSLock()
   private var closed = false
 
-  init(_ model: OpaquePointer, _ options: SpeechModel.Options) throws {
+  convenience init(_ model: OpaquePointer, _ options: SpeechModel.Options) throws {
     guard options.queueItems > 0, options.maxWindowSamples > 0, options.inputBytes > 0,
           options.outputBytes > 0, options.language?.utf8.contains(0) != true,
           options.mode?.utf8.contains(0) != true else {
       throw NXRTError("Choose positive speech limits and remove NUL from language and mode.")
     }
-    var handle: OpaquePointer?, sender: OpaquePointer?, reader: OpaquePointer?
+    var handle: OpaquePointer?
     func start(_ language: UnsafePointer<CChar>?, _ mode: UnsafePointer<CChar>?) throws {
       var config = NxrtSpeechOptions(origin: options.origin, sample_rate: options.sampleRate,
         language: language, mode: mode, timing: options.timing ? 1 : 0, resample: options.resample ? 1 : 0,
@@ -197,17 +251,22 @@ private final class CaptionRun: @unchecked Sendable {
         try start(options.language == nil ? nil : lang, options.mode == nil ? nil : mode)
       }
     }
+    try self.init(handle: handle)
+  }
+
+  init(handle: OpaquePointer?) throws {
+    var sender: OpaquePointer?, reader: OpaquePointer?
     do {
-      try check(nxrt_speech_waiter(handle, &sender), "Creating PCM waiter")
-      try check(nxrt_speech_waiter(handle, &reader), "Creating caption waiter")
-      guard let handle, let sender, let reader else { throw NXRTError("Missing speech run endpoints.") }
+      try check(nxrt_stream_waiter(handle, &sender), "Creating input waiter")
+      try check(nxrt_stream_waiter(handle, &reader), "Creating output waiter")
+      guard let handle, let sender, let reader else { throw NXRTError("Missing stream endpoints.") }
       run = handle
       producer = sender
       consumer = reader
     } catch {
-      nxrt_release_speech_waiter(sender)
-      nxrt_release_speech_waiter(reader)
-      nxrt_release_speech_run(handle)
+      nxrt_release_stream_waiter(sender)
+      nxrt_release_stream_waiter(reader)
+      nxrt_release_stream_run(handle)
       throw error
     }
   }
@@ -217,11 +276,40 @@ private final class CaptionRun: @unchecked Sendable {
       var status: Int32 = 0
       try check(nxrt_speech_send(run, offset, samples, samples.count, &status), "Sending PCM")
       if status != 0 { return status == 1 }
-      try check(nxrt_speech_wait(producer), "Waiting for input credit")
+      try check(nxrt_stream_wait(producer), "Waiting for input credit")
     }
   }
 
-  func finish() throws { try check(nxrt_speech_finish(run), "Finishing PCM") }
+  func finish() throws { try check(nxrt_stream_finish(run), "Finishing stream input") }
+
+  func send(_ tensor: Tensor) throws -> Bool {
+    let value = try tensor.makeValue("stream input")
+    defer { nxrt_release_value(value) }
+    while true {
+      var status: Int32 = 0
+      try check(nxrt_stream_send_tensor(run, value, &status), "Sending tensor")
+      if status != 0 { return status == 1 }
+      try check(nxrt_stream_wait(producer), "Waiting for input credit")
+    }
+  }
+
+  func nextTensor() throws -> Tensor? {
+    guard readLock.try() else { throw NXRTError("Use one tensor reader at a time.") }
+    defer { readLock.unlock() }
+    if closed { return nil }
+    while true {
+      var status: Int32 = 0
+      var value: OpaquePointer?
+      try check(nxrt_stream_next_tensor(run, &value, &status), "Reading tensor stream")
+      if let value {
+        defer { nxrt_release_value(value) }
+        return try Tensor(copying: value, name: "stream output")
+      }
+      if status == 3 { throw CancellationError() }
+      if status != 0 { return nil }
+      try check(nxrt_stream_wait(consumer), "Waiting for tensor output")
+    }
+  }
 
   func next() throws -> CaptionWindow? {
     guard readLock.try() else { throw NXRTError("Use one caption reader at a time.") }
@@ -237,24 +325,24 @@ private final class CaptionRun: @unchecked Sendable {
       }
       if status == 3 { throw CancellationError() }
       if status != 0 { return nil }
-      try check(nxrt_speech_wait(consumer), "Waiting for captions")
+      try check(nxrt_stream_wait(consumer), "Waiting for captions")
     }
   }
 
-  func metrics() throws -> SpeechMetrics {
-    var value = NxrtSpeechMetrics()
-    try check(nxrt_speech_metrics(consumer, &value), "Reading speech metrics")
-    return SpeechMetrics(value)
+  func metrics() throws -> StreamMetrics {
+    var value = NxrtStreamMetrics()
+    try check(nxrt_stream_metrics(consumer, &value), "Reading stream metrics")
+    return StreamMetrics(value)
   }
 
-  func cancel() { nxrt_release_status(nxrt_speech_cancel(consumer)) }
+  func cancel() { nxrt_release_status(nxrt_stream_cancel(consumer)) }
 
   private func close() {
     cancel()
     readLock.withLock {
       if !closed {
         closed = true
-        nxrt_release_speech_run(run)
+        nxrt_release_stream_run(run)
       }
     }
   }
@@ -267,7 +355,7 @@ private final class CaptionRun: @unchecked Sendable {
 
   deinit {
     close()
-    nxrt_release_speech_waiter(consumer)
-    nxrt_release_speech_waiter(producer)
+    nxrt_release_stream_waiter(consumer)
+    nxrt_release_stream_waiter(producer)
   }
 }

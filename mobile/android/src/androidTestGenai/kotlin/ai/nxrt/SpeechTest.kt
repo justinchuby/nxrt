@@ -23,7 +23,7 @@ class SpeechTest {
             Model.inspect(File(root, "speech.nxrtpackage").path).use { model ->
                 val speech = model.prepareSpeech()
                 val options = SpeechOptions(16000, 560000, origin = 12345, timing = true, queueItems = 1)
-                var metrics: SpeechMetrics? = null
+                var metrics: StreamMetrics? = null
                 val idle = launch {
                     speech.captions(flow { awaitCancellation() }, options) { metrics = it }.single()
                 }

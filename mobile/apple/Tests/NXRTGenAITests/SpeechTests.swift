@@ -15,7 +15,7 @@ func speechWindows() async throws {
   options.timing = true
   options.queueItems = 1
   let idle = AsyncStream<[Float]> { _ in }
-  let (traces, sink) = AsyncStream<SpeechMetrics>.makeStream(bufferingPolicy: .bufferingNewest(1))
+  let (traces, sink) = AsyncStream<StreamMetrics>.makeStream(bufferingPolicy: .bufferingNewest(1))
   var metrics = traces.makeAsyncIterator()
   try await speech.withCaptions(idle, options: options, onMetrics: { sink.yield($0) }) { _ in }
   let cancelled = await metrics.next()
