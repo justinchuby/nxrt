@@ -24,9 +24,28 @@ pub struct Committed {
     pub events: Vec<(String, Arc<Tensor>)>,
     pub invocations: Vec<usize>,
 }
-struct Graphs<'a>(&'a Names<InferenceSession>);
+mod recovery;
+mod state;
+use nxrt_session::state::{InvocationSession, StateSlots, StateValue};
+pub use recovery::{BranchState, Checkpoint};
+fn tensor_type(dtype: DataType, shape: &[nxrt_ir::Dim]) -> Result<TensorType> {
+    let dtype = values::dtype(dtype)
+        .with_context(|| format!("unsupported type {dtype:?}, supply a supported tensor type"))?;
+    let shape = shape
+        .iter()
+        .map(|d| match d {
+            nxrt_ir::Dim::Static(n) => Dim::Fixed(*n as u64),
+            nxrt_ir::Dim::Symbolic(id) => Dim::Symbol(id.0.to_string()),
+        })
+        .collect();
+    Ok(TensorType { dtype, shape })
+}
+struct Graphs<'a>(&'a Names<InferenceSession>, &'a Names<Signature>);
 impl Environment for Graphs<'_> {
-    fn graph(&self, _: &str, path: &str) -> Outcome<Signature> {
+    fn graph(&self, key: &str, path: &str) -> Outcome<Signature> {
+        if let Some(sig) = self.1.get(key) {
+            return Ok(sig.clone());
+        }
         let session = self
             .0
             .get(path)
@@ -34,21 +53,9 @@ impl Environment for Graphs<'_> {
         let ports = |ports: &[IoMeta]| -> Outcome<Names<TensorType>> {
             let mut result = Names::new();
             for p in ports {
-                let dtype = values::dtype(p.dtype)
-                    .with_context(|| format!("unsupported port {} type {:?}", p.name, p.dtype))
-                    .map_err(|e| Issue::Unavailable(e.to_string()))?;
-                let shape = p
-                    .shape
-                    .iter()
-                    .map(|d| match d {
-                        nxrt_ir::Dim::Static(n) => Dim::Fixed(*n as u64),
-                        nxrt_ir::Dim::Symbolic(id) => Dim::Symbol(id.0.to_string()),
-                    })
-                    .collect();
-                if result
-                    .insert(p.name.clone(), TensorType { dtype, shape })
-                    .is_some()
-                {
+                let t = tensor_type(p.dtype, &p.shape)
+                    .map_err(|e| Issue::Unavailable(format!("port {}: {e}", p.name)))?;
+                if result.insert(p.name.clone(), t).is_some() {
                     return Err(Issue::Invalid(format!(
                         "duplicate port {}, use unique graph names",
                         p.name
@@ -64,12 +71,18 @@ impl Environment for Graphs<'_> {
         })
     }
 }
+enum Target {
+    Tensor(usize),
+    State(Vec<String>),
+}
 struct Bound {
-    session: usize,
+    target: Target,
     inputs: Vec<String>,
     outputs: Vec<usize>,
 }
 pub struct ProgramRuntime {
+    owner: Arc<()>,
+    state: state::Stateful,
     resolved: ResolvedPackage,
     sessions: Vec<InferenceSession>,
     bindings: Vec<Option<Bound>>,
@@ -83,7 +96,19 @@ impl ProgramRuntime {
         sessions: Names<InferenceSession>,
         allocator: HostTensorAllocator,
     ) -> Result<Self> {
-        let resolved = document.resolve(&Graphs(&sessions))?;
+        Self::bind_with_state(document, sessions, Names::new(), Names::new(), allocator)
+    }
+    /// Supply stateful sessions by component key. Each session proves the declared
+    /// slot lineage before any program can run. Tensor-only sessions use paths.
+    pub fn bind_with_state(
+        document: CheckedDocument,
+        sessions: Names<InferenceSession>,
+        stateful: Names<InvocationSession>,
+        initial: Names<StateValue>,
+        allocator: HostTensorAllocator,
+    ) -> Result<Self> {
+        let state = state::Stateful::bind(document.document(), stateful, initial, &allocator)?;
+        let resolved = document.resolve(&Graphs(&sessions, &state.signatures))?;
         let paths: Names<_> = sessions
             .keys()
             .enumerate()
@@ -97,6 +122,14 @@ impl ProgramRuntime {
                 bindings.push(None);
                 continue;
             };
+            if state.signatures.contains_key(key) {
+                bindings.push(Some(Bound {
+                    target: Target::State(sig.outputs.keys().cloned().collect()),
+                    inputs: sig.inputs.keys().cloned().collect(),
+                    outputs: (0..sig.outputs.len()).collect(),
+                }));
+                continue;
+            }
             let outputs = sessions[graph]
                 .outputs()
                 .iter()
@@ -108,17 +141,27 @@ impl ProgramRuntime {
                 })
                 .collect::<Result<_>>()?;
             bindings.push(Some(Bound {
-                session: paths[graph],
+                target: Target::Tensor(paths[graph]),
                 inputs: sig.inputs.keys().cloned().collect(),
                 outputs,
             }));
         }
         Ok(Self {
+            owner: Arc::new(()),
+            state,
             resolved,
             sessions: sessions.into_values().collect(),
             bindings,
             allocator,
         })
+    }
+    pub fn state(&self, slot: &str) -> Result<&StateValue> {
+        Ok(self
+            .state
+            .slots
+            .as_ref()
+            .context("no state slots bound, supply a stateful component")?
+            .get(slot)?)
     }
     pub fn package(&self) -> &ResolvedPackage {
         &self.resolved
@@ -130,7 +173,7 @@ impl ProgramRuntime {
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Committed> {
-        self.execute(key, None, inputs, budget, cancelled)
+        self.execute(key, None, inputs, budget, cancelled, None)
     }
     pub fn project(
         &mut self,
@@ -142,7 +185,7 @@ impl ProgramRuntime {
         let (view, _) = self.resolved.projection(key)?;
         let entry = view.program.clone().context("projection needs a program")?;
         let view = view.clone();
-        self.execute(&entry, Some(&view), inputs, budget, cancelled)
+        self.execute(&entry, Some(&view), inputs, budget, cancelled, None)
     }
     fn execute(
         &mut self,
@@ -151,6 +194,7 @@ impl ProgramRuntime {
         inputs: Names<Tensor>,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
+        branch: Option<&mut BranchState>,
     ) -> Result<Committed> {
         let plan = self.resolved.program(key)?;
         let declaration = &self.resolved.declaration().document().programs[key];
@@ -159,11 +203,25 @@ impl ProgramRuntime {
             &self.allocator,
             &self.bindings,
             &mut self.sessions,
+            &mut self.state,
             budget,
             cancelled,
         );
-        frame
+        if let Some(child) = &branch {
+            frame.candidate = Some(child.0.slots.clone());
+        }
+        let committed = frame
             .run(declaration, view, inputs)
-            .with_context(|| format!("programs.{key} failed before commit"))
+            .with_context(|| format!("programs.{key} failed before commit"))?;
+        if let Some(child) = branch {
+            child.0.slots = frame
+                .candidate
+                .context("missing branch state after execution")?;
+        } else {
+            self.state.slots = frame.candidate;
+        }
+        Ok(committed)
     }
 }
+#[cfg(test)]
+mod generation_tests;

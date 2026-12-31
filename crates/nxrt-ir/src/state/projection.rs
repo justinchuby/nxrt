@@ -37,6 +37,11 @@ fn combine(left: Prefix, right: &Prefix) -> Prefix {
 
 #[derive(Debug, Clone)]
 pub(super) enum Projection {
+    Gather {
+        input: String,
+        dtype: DataType,
+        shape: Vec<Dim>,
+    },
     Row {
         input: String,
         prefix: Prefix,
@@ -75,7 +80,7 @@ impl Projection {
             Self::Linear { input, prefix, .. } | Self::Indices { input, prefix, .. } => {
                 (input, 1, prefix)
             }
-            Self::Padding { .. } => return None,
+            Self::Padding { .. } | Self::Gather { .. } => return None,
         };
         Some((KvRowFeed { name, axis }, prefix.as_ref()?.as_slice()))
     }
@@ -83,6 +88,11 @@ impl Projection {
     /// The original public binding determines the projected batch and time.
     pub(super) fn binding<'a>(&'a self, row: &'a [Dim; 4]) -> (&'a str, DataType, &'a [Dim]) {
         match self {
+            Self::Gather {
+                input,
+                dtype,
+                shape,
+            } => (input, *dtype, shape),
             Self::Row { input, .. } => (input, DataType::Float32, row),
             Self::Linear { input, shape, .. } => (input, DataType::Float32, shape),
             Self::Indices {
@@ -218,6 +228,9 @@ pub(super) fn prove(
             prefix,
         });
     }
+    if let Some(gather) = node(g, row, "Gather") {
+        return gather_projection(g, gather, shape);
+    }
     if let Some(add) = node(g, row, "Add") {
         let [Some(a), Some(b)] = add.inputs() else {
             return None;
@@ -247,6 +260,51 @@ pub(super) fn prove(
         });
     }
     linear(g, row, id, shape, origins, prefix)
+}
+
+// Gather replaces one table dimension with all index dimensions. Prove
+// that exact geometry from the immutable table and the public index feed.
+// The actual Gather still runs and checks index values. This grants no
+// prefix, row-selection or aliasing privileges.
+fn gather_projection(g: &Graph, gather: &Node, shape: [Dim; 4]) -> Option<Projection> {
+    let [Some(table), Some(index)] = gather.inputs() else {
+        return None;
+    };
+    let dims = parameter_dims(g, *table)?;
+    let rank = i64::try_from(dims.len()).ok()?;
+    let axis = match gather.attributes.len() {
+        0 => 0,
+        1 => gather.attr("axis")?.as_int()?,
+        _ => return None,
+    };
+    if !(-rank..rank).contains(&axis) {
+        return None;
+    }
+    let axis = usize::try_from(axis.rem_euclid(rank)).ok()?;
+    let feed = g.value(*index);
+    let dtype = feed.tensor_dtype()?;
+    if !feed.is_graph_input()
+        || g.is_initializer(*index)
+        || feed.producer().is_some()
+        || !matches!(dtype, DataType::Int32 | DataType::Int64)
+    {
+        return None;
+    }
+    let indices = feed.tensor_shape()?;
+    let geometry = dims[..axis]
+        .iter()
+        .copied()
+        .map(Dim::Static)
+        .chain(indices.iter().copied())
+        .chain(dims[axis + 1..].iter().copied().map(Dim::Static));
+    if !geometry.eq(shape) {
+        return None;
+    }
+    Some(Projection::Gather {
+        input: feed.name.clone()?,
+        dtype,
+        shape: indices.clone(),
+    })
 }
 
 fn broadcasts_to_row(bias: &[usize], shape: [Dim; 4]) -> bool {
@@ -559,4 +617,45 @@ pub(super) fn reduced_scores(g: &Graph, result: ValueId) -> Option<ValueId> {
         return None;
     };
     (g.value(result).tensor_shape()?.as_slice() == [b, h, u, Dim::Static(1)]).then_some(*scores)
+}
+
+#[test]
+fn gather_proves_the_table_axes_without_granting_row_authority() {
+    let mut g = Graph::new();
+    g.set_opset_import(String::new(), 17);
+    let dims = vec![1, 7, 2, 3];
+    let table = g.create_value(DataType::Float32, crate::static_shape(dims.clone()));
+    g.set_initializer(
+        table,
+        WeightRef::Unresolved {
+            dtype: DataType::Float32,
+            dims,
+        },
+    );
+    let length = Dim::Symbolic(g.intern_symbol("length"));
+    let index = g.create_named_value("positions", DataType::Int64, vec![length]);
+    g.add_input(index);
+    let shape = [1.into(), length, 2.into(), 3.into()];
+    let row = g.create_value(DataType::Float32, shape.to_vec());
+    let mut gather = Node::new(
+        NodeId(0),
+        "Gather",
+        vec![Some(table), Some(index)],
+        vec![row],
+    );
+    for (axis, valid) in [(1, true), (-3, true), (0, false), (4, false), (-5, false)] {
+        gather
+            .attributes
+            .insert("axis".into(), crate::Attribute::Int(axis));
+        let proof = gather_projection(&g, &gather, shape);
+        assert_eq!(proof.is_some(), valid);
+        if let Some(p) = proof {
+            assert!(p.prefix_feeds().is_none());
+            assert_eq!(
+                p.binding(&shape),
+                ("positions", DataType::Int64, &[length][..])
+            );
+        }
+        assert!(gather_projection(&g, &gather, [1.into(), length, 3.into(), 2.into()]).is_none());
+    }
 }

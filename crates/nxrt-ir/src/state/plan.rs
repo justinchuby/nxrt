@@ -398,7 +398,7 @@ impl KvPlan {
                     } else {
                         let origins = origins.get_or_insert_with(|| projection::Origins::new(&ops));
                         let proof = projection::prove(g, id, shape, origins).ok_or_else(|| error(format!(
-                        "{id:?} needs a graph input, an input field, an axis-preserving FP32 bias Add, or a proven FP32 projection with head split and transpose"
+                        "{id:?} needs a graph input, an input field, an immutable FP32 Gather with public indices, an axis-preserving FP32 bias Add, or a proven FP32 projection with head split and transpose"
                     )))?;
                         Source::Projected {
                             proof,

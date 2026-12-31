@@ -6,6 +6,7 @@ pub(super) struct Frame<'a> {
     allocator: &'a HostTensorAllocator,
     bindings: &'a [Option<Bound>],
     sessions: &'a mut [InferenceSession],
+    state: &'a mut state::Stateful,
     budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
     registers: Vec<Option<Arc<Tensor>>>,
@@ -13,6 +14,7 @@ pub(super) struct Frame<'a> {
     outputs: Vec<Option<Arc<Tensor>>>,
     events: Vec<(usize, Arc<Tensor>)>,
     calls: Vec<usize>,
+    pub(super) candidate: Option<Arc<StateSlots>>,
 }
 impl<'a> Frame<'a> {
     pub(super) fn new(
@@ -20,6 +22,7 @@ impl<'a> Frame<'a> {
         allocator: &'a HostTensorAllocator,
         bindings: &'a [Option<Bound>],
         sessions: &'a mut [InferenceSession],
+        state: &'a mut state::Stateful,
         budget: Budget,
         cancelled: &'a dyn Fn() -> bool,
     ) -> Self {
@@ -28,6 +31,8 @@ impl<'a> Frame<'a> {
             allocator,
             bindings,
             sessions,
+            candidate: state.slots.clone(),
+            state,
             budget,
             cancelled,
             registers: vec![None; plan.types.len()],
@@ -170,9 +175,20 @@ impl<'a> Frame<'a> {
                 ))
             })
             .collect::<Result<Vec<_>>>()?;
-        let results = self.sessions[bound.session]
-            .run(&feeds)
-            .with_context(|| format!("component {} failed", id.0))?;
+        let results = match &bound.target {
+            Target::Tensor(index) => self.sessions[*index]
+                .run(&feeds)
+                .map_err(anyhow::Error::from),
+            Target::State(names) => state::invoke(
+                self.state.invocations[id.0]
+                    .as_mut()
+                    .context("stateful component is unavailable, bind the requested session")?,
+                &mut self.candidate,
+                &feeds,
+                names,
+            ),
+        }
+        .with_context(|| format!("component {} failed", id.0))?;
         self.calls[id.0] += 1;
         ensure!(
             results.len() == outputs.len(),
