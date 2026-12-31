@@ -294,9 +294,26 @@ impl Emitter<'_, '_> {
 
     pub(super) fn swi_glu_router(
         &mut self,
-        (pair, [wide, gate]): (PackedSwiGluPair, [ProjectionPort; 2]),
+        id: NodeId,
+        op: fixed::Routed,
+        selected: bool,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 64)
+            || !(selected || enabled!(DriftSwiGluRouter, api))
+        {
+            self.packed_swi_glu(op.packed(), false)?;
+            return self.paired_projection(id, op.projection(), false);
+        }
+        committed!(DriftSwiGluRouter, api);
+        let graph = self.revision.graph();
+        let pair = op.packed();
+        let matrix = pair
+            .matrix(graph)
+            .ok_or_else(|| invalid("Q8 SwiGLU router requires two matching Q8_0 banks"))?;
+        let [wide, gate] = op.projection().ports(graph)?;
         let input_shape = logical_shape(graph, pair.activation)?;
         let swiglu_out_shape = logical_shape(graph, pair.output)?;
         let router_out_shape = tensor(graph, wide.output)?.shape();
@@ -340,8 +357,7 @@ impl Emitter<'_, '_> {
         let scalar_weights = self.builder.reshape(&scalar_raw, gate.layout.shape())?;
         let (v_sw, v_rt, v_sc) = crate::packed_matmul::emit_graph_q8_swiglu_router(
             &mut self.builder,
-            graph.node(pair.gate_proj),
-            graph.node(pair.up_proj),
+            &matrix,
             &activation,
             &gate_weights,
             &up_weights,

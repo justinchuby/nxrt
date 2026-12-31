@@ -30,14 +30,16 @@ impl Discovery<'_> {
                 node,
                 &self.layout.skipped_views,
             ) {
-                if !self.layout.selection.commit(
-                    selection::Candidate::new(
-                        node.id(),
-                        [pair.gate_proj, pair.up_proj].into_iter().chain(pair.swish),
-                    ),
-                    &mut self.layout.skipped_views,
-                    || enabled!(DriftPackedSwiGlu, api),
-                ) {
+                if fixed::Packed::from_match(&pair).matrix(graph).is_none()
+                    || !self.layout.selection.commit(
+                        selection::Candidate::new(
+                            node.id(),
+                            [pair.gate_proj, pair.up_proj].into_iter().chain(pair.swish),
+                        ),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftPackedSwiGlu, api),
+                    )
+                {
                     continue;
                 }
                 self.gate.packed_swiglu_pairs.insert(node.id(), pair);

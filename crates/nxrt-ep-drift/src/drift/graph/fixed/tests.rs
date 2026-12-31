@@ -44,19 +44,33 @@ fn check_provider(
     Ok(())
 }
 
-fn check_replay(
+pub(in crate::drift) fn check_replay(
     source: Graph,
     rule: Fusion,
     name: &str,
     execute: impl Fn(&Executable) -> anyhow::Result<()>,
 ) -> anyhow::Result<Graph> {
+    use crate::fusion::Rules;
+    match name {
+        "PackedSwiGLU" => check_provider(&source, Rules::DriftPackedSwiGluFusion, name, |ops| {
+            assert!(!ops.contains(&name))
+        })?,
+        "Q8SwiGLURouter" => check_provider(&source, Rules::DriftSwiGluRouterFusion, name, |ops| {
+            assert!(
+                ops.contains(&"PackedSwiGLU") && ops.contains(&"ProjectionPair"),
+                "{ops:?}"
+            );
+        })?,
+        _ => {}
+    }
     let path = std::env::var_os(crate::BACKEND_PATH)
         .ok_or_else(|| anyhow::anyhow!("select the built Metal backend"))?;
     // SAFETY: the backend is supplied by the operator for this hardware test.
     let base = unsafe { Device::open(std::path::Path::new(&path), 0)? };
 
     let bytes = {
-        let selected = plan::discover(&source, &base.info()?, true, &[], base.api())?;
+        let prepared = prepare::prepare(base.api(), &base.info()?, true, &source)?;
+        let selected = plan::discover(prepared.as_ref(), &base.info()?, true, &[], base.api())?;
         let lowered = selected.program.graph();
         let mut calls = lowered
             .nodes()

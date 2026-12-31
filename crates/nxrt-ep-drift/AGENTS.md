@@ -76,3 +76,9 @@ Express slice positions in logical elements in private schemas. Check the
 complete interval before converting to shader units. Share candidate
 validation between provider passes and the whole-graph compiler. Preserve
 larger attention readouts when selecting gated normalization.
+
+For packed projection compounds, preserve the GGUF format separately from
+activation arithmetic. Check both bank lengths against the logical shape and
+validate inherited opsets at placement and kernel creation. Probe the full
+provider pass order as well as the compiler. Keep unrelated projections
+available to the parallel pass and ablate the graph and kernel separately.

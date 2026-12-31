@@ -5108,6 +5108,15 @@ fn q4_0_fuses_swiglu_with_tail_columns() -> anyhow::Result<()> {
     check_packed_swiglu([nxrt_ir::dequantize_packed::Format::Q4_0; 2], 352, 18, None)
 }
 
+#[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+fn bank_words(bytes: &[u8]) -> Vec<f32> {
+    assert!(bytes.len().is_multiple_of(4));
+    bytes
+        .chunks_exact(4)
+        .map(|b| f32::from_ne_bytes(b.try_into().unwrap()))
+        .collect()
+}
+
 fn check_packed_swiglu(
     [format, up_format]: [nxrt_ir::dequantize_packed::Format; 2],
     depth: usize,
@@ -5259,6 +5268,38 @@ fn check_packed_swiglu(
         max_abs_difference(out_swiglu.host_bytes()?, &exp_swiglu) < 1e-4,
         "{format:?}/{up_format:?} SwiGLU pair mismatch"
     );
+
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    if format == up_format {
+        let mut wire = crate::drift::graph::check_replay(
+            g_swiglu,
+            crate::fusion::Rules::DriftPackedSwiGlu,
+            "PackedSwiGLU",
+            |exe| {
+                let mut values = vec![
+                    input.clone(),
+                    bank_words(&p_gate),
+                    bank_words(&p_up),
+                    vec![f32::NAN; hidden],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                assert!(
+                    values[3]
+                        .iter()
+                        .zip(&exp_swiglu)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+                Ok(())
+            },
+        )?;
+        // A valid codec with a mismatched byte length must also fail.
+        let id = wire.nodes().keys().next().unwrap();
+        wire.node_mut(id).attributes_mut().insert(
+            "bits".into(),
+            Attribute::Int(if format == Format::Q8_0 { 4 } else { 8 }),
+        );
+        assert!(!crate::drift::graph::admits_source(&wire));
+    }
 
     let exec_gate = crate::drift::graph::compile(&device, &g_gate)?;
     let mut wd_buf = device.allocate(p_down.len(), true)?;
@@ -6699,6 +6740,42 @@ fn check_swiglu_router(
         }
     };
     let Some(device) = device else {
+        use nxrt_ir::graph_rewrite::{OptimizationPass, PassContext};
+        let pass = crate::drift::graph::FusePacked;
+        let ctx = PassContext::new();
+        let mut observed = g.clone();
+        observed.add_output(mg);
+        let mut integer = g.clone();
+        let gate = integer.value(mg).producer().unwrap();
+        let mut integer_gate = integer.node_mut(gate);
+        let attrs = integer_gate.attributes_mut();
+        attrs.insert(
+            "activation_arithmetic".into(),
+            Attribute::String("q8_0".into()),
+        );
+        attrs.insert("block_layout_version".into(), Attribute::Int(2));
+        for mut rejected in [observed, integer] {
+            pass.run(&mut rejected, &ctx)?;
+            assert_eq!(rejected.nodes().len(), g.nodes().len());
+            assert!(
+                rejected
+                    .nodes()
+                    .values()
+                    .all(|n| n.op_type != "PackedSwiGLU")
+            );
+        }
+        let mut accepted = g.clone();
+        // Model imports can carry the domain version without a local hint.
+        let mut imported = accepted.node(gate).clone();
+        imported.version = None;
+        accepted.replace_node(gate, imported);
+        pass.run(&mut accepted, &ctx)?;
+        assert!(
+            accepted
+                .nodes()
+                .values()
+                .any(|n| n.op_type == "PackedSwiGLU")
+        );
         super::assert_single_shader(&g)?;
         separate(&mut g, &[rt_out, sc_raw]);
         // A distinct activation prevents the triple fusion but keeps the
@@ -6748,6 +6825,8 @@ fn check_swiglu_router(
         }])?;
         Ok((sw, rt, sc))
     };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let original = g.clone();
     let (mut o_sw, mut o_rt, mut o_sc) = run(&g)?;
     #[cfg(feature = "fusion-ablation")]
     {
@@ -6794,6 +6873,37 @@ fn check_swiglu_router(
         .collect();
     let sc_dot: f32 = (0..depth).map(|k| w_sc[k] * x_in[k]).sum();
     let exp_sc = [1.0f32 / (1.0 + (-sc_dot).exp())];
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    crate::drift::graph::check_replay(
+        original,
+        crate::fusion::Rules::DriftSwiGluRouter,
+        "Q8SwiGLURouter",
+        |exe| {
+            let mut values = vec![
+                x_in.clone(),
+                bank_words(&p_gate),
+                bank_words(&p_up),
+                w_rt.clone(),
+                w_sc.clone(),
+                vec![f32::NAN; sw_cols],
+                vec![f32::NAN; rt_cols],
+                vec![f32::NAN],
+            ];
+            host_run(exe, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
+            for (actual, expected) in values[5..]
+                .iter()
+                .zip([exp_sw.as_slice(), &exp_rt, &exp_sc])
+            {
+                assert!(
+                    actual
+                        .iter()
+                        .zip(expected)
+                        .all(|(a, b)| (a - b).abs() < 1e-4)
+                );
+            }
+            Ok(())
+        },
+    )?;
     assert!(
         max_abs_difference(o_sw.host_bytes()?, &exp_sw) < 1e-4,
         "Q8SwiGluRouter SwiGLU mismatch"

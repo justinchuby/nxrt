@@ -41,12 +41,20 @@ fn invalid(reason: impl std::fmt::Display) -> EpError {
 }
 
 pub(super) fn matches(node: &Node) -> bool {
-    node.domain() == RUNTIME_DOMAIN
-        && matches!(node.op_type.as_str(), OP | HALF_OP)
-        && node.version == Some(1)
+    matches_at(node, 0)
 }
 
-struct Matrix {
+/// Serialized nodes usually inherit the graph import. A locally generated
+/// projection can instead have a version independent of its source domain.
+pub(super) fn matches_at(node: &Node, imported: u64) -> bool {
+    node.domain() == RUNTIME_DOMAIN
+        && node.overload.is_empty()
+        && !node.has_runtime_artifact()
+        && matches!(node.op_type.as_str(), OP | HALF_OP)
+        && node.local_opset().unwrap_or(imported) == 1
+}
+
+pub(crate) struct Matrix {
     n: usize,
     k: usize,
     row_bytes: usize,
@@ -55,6 +63,18 @@ struct Matrix {
 }
 
 impl Matrix {
+    /// Both banks share this descriptor. Rebuild it from the logical call
+    /// and require exact byte lengths before either shader reads the banks.
+    pub(crate) fn swiglu(n: usize, k: usize, format: Format, lengths: [usize; 2]) -> Option<Self> {
+        let matrix = Self::with_format(n, k, DataType::Uint8, Some(format)).ok()?;
+        let bytes = matrix.row_bytes * n;
+        (matches!(format, Format::Q4_0 | Format::Q8_0)
+            && lengths == [bytes; 2]
+            && bytes.is_multiple_of(4)
+            && bytes <= (i32::MAX - 48) as usize)
+            .then_some(matrix)
+    }
+
     fn from_node(node: &Node) -> Result<Self> {
         if node.op_type == HALF_OP {
             let ([n, k], dtype) = half_metadata(node).map_err(invalid)?;
@@ -66,6 +86,13 @@ impl Matrix {
                 ));
             }
             return Self::new(n, k, dtype);
+        }
+        use nxrt_ir::packed_arithmetic::ActivationArithmetic;
+        if ActivationArithmetic::from_node(node).map_err(invalid)? != ActivationArithmetic::Float32
+        {
+            return Err(invalid(
+                "Drift PackedMatMul requires float32 activation arithmetic. Select a provider that supports integer activations",
+            ));
         }
         let metadata = Metadata::from_node(node).map_err(invalid)?;
         let [n, k] = *metadata.shape() else {
@@ -212,8 +239,38 @@ pub(crate) fn emit_graph_with_gate(
     scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
     input_gate: Option<&crate::drift::builder::Value>,
 ) -> Result<crate::drift::builder::Value> {
+    emit_matrix(
+        builder,
+        &Matrix::from_node(node)?,
+        activation,
+        weights,
+        input_shape,
+        (weight_dtype, weight_shape),
+        output_shape,
+        subgroup,
+        activation_matches_weights,
+        head_view,
+        scalar_sigmoid_gate,
+        input_gate,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn emit_matrix(
+    builder: &mut crate::drift::builder::Builder,
+    matrix: &Matrix,
+    activation: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    input_shape: &[usize],
+    (weight_dtype, weight_shape): (DataType, &[usize]),
+    output_shape: &[usize],
+    subgroup: bool,
+    activation_matches_weights: bool,
+    head_view: Option<[i32; 3]>,
+    scalar_sigmoid_gate: Option<&crate::drift::builder::Value>,
+    input_gate: Option<&crate::drift::builder::Value>,
+) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let matrix = Matrix::from_node(node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid(
             "whole-graph projection needs an activation channel axis",
@@ -245,7 +302,7 @@ pub(crate) fn emit_graph_with_gate(
     }
     let wire_words = i32::try_from(weight_bytes / 4)
         .map_err(|_| invalid("packed word count exceeds GPU limits"))?;
-    if weight_bytes % 4 != 0 || weights.shape() != [1, 1, 1, wire_words] {
+    if !weight_bytes.is_multiple_of(4) || weights.shape() != [1, 1, 1, wire_words] {
         return Err(invalid(
             "whole-graph weight port must preserve the exact word-aligned input bytes",
         ));
@@ -4037,8 +4094,7 @@ MAIN_FUNCTION($0) {{
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_packed_swiglu(
     builder: &mut crate::drift::builder::Builder,
-    gate_node: &Node,
-    up_node: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     gate_weights: &crate::drift::builder::Value,
     up_weights: &crate::drift::builder::Value,
@@ -4046,8 +4102,6 @@ pub(crate) fn emit_graph_packed_swiglu(
     output_shape: &[usize],
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let gate_m = Matrix::from_node(gate_node)?;
-    let up_m = Matrix::from_node(up_node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid("packed SwiGLU needs an activation channel axis"));
     };
@@ -4056,26 +4110,22 @@ pub(crate) fn emit_graph_packed_swiglu(
     let Some((&columns, out_prefix)) = output_shape.split_last() else {
         return Err(invalid("packed SwiGLU needs an output channel axis"));
     };
-    let Some(format @ (Format::Q4_0 | Format::Q8_0)) = gate_m.format else {
+    let Some(format @ (Format::Q4_0 | Format::Q8_0)) = matrix.format else {
         return Err(invalid(format!(
             "packed SwiGLU gate has format {:?}. Use Q4_0 or Q8_0 for both banks",
-            gate_m.format
+            matrix.format
         )));
     };
-    if gate_m.weights != DataType::Uint8
-        || up_m.weights != DataType::Uint8
-        || up_m.format != gate_m.format
-        || gate_m.n != columns
-        || up_m.n != columns
-        || gate_m.k != depth
-        || up_m.k != depth
+    if matrix.weights != DataType::Uint8
+        || matrix.n != columns
+        || matrix.k != depth
         || prefix != out_prefix
         || rows == 0
         || rows > 8
     {
         return Err(invalid(format!(
-            "packed SwiGLU requires matching Q4_0 or Q8_0 banks [{columns}, {depth}] and 1..=8 matching rows, got gate {:?} [{}, {}], up {:?} [{}, {}], input {input_shape:?}, output {output_shape:?}. Use separate projections for incompatible banks",
-            gate_m.format, gate_m.n, gate_m.k, up_m.format, up_m.n, up_m.k
+            "packed SwiGLU requires matching Q4_0 or Q8_0 banks [{columns}, {depth}] and 1..=8 matching rows, got bank {:?} [{}, {}], input {input_shape:?}, output {output_shape:?}. Use separate projections for incompatible banks",
+            matrix.format, matrix.n, matrix.k
         )));
     }
     let (block, _) = format.block();
@@ -4169,8 +4219,7 @@ pub(crate) fn emit_graph_packed_swiglu(
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph_q8_swiglu_router(
     builder: &mut crate::drift::builder::Builder,
-    gate_node: &Node,
-    up_node: &Node,
+    matrix: &Matrix,
     activation: &crate::drift::builder::Value,
     gate_weights: &crate::drift::builder::Value,
     up_weights: &crate::drift::builder::Value,
@@ -4188,8 +4237,6 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     crate::drift::builder::Value,
 )> {
     use crate::drift::builder::{Scalar, Tensor};
-    let gate_m = Matrix::from_node(gate_node)?;
-    let up_m = Matrix::from_node(up_node)?;
     let Some((&depth, prefix)) = input_shape.split_last() else {
         return Err(invalid("Q8 SwiGLU+router needs activation depth"));
     };
@@ -4201,14 +4248,10 @@ pub(crate) fn emit_graph_q8_swiglu_router(
     let router_cols = router_out_shape[3] as usize;
     if rows != 1
         || prefix != out_prefix
-        || gate_m.weights != DataType::Uint8
-        || up_m.weights != DataType::Uint8
-        || gate_m.format != Some(Format::Q8_0)
-        || up_m.format != Some(Format::Q8_0)
-        || gate_m.n != columns
-        || up_m.n != columns
-        || gate_m.k != depth
-        || up_m.k != depth
+        || matrix.weights != DataType::Uint8
+        || matrix.format != Some(Format::Q8_0)
+        || matrix.n != columns
+        || matrix.k != depth
         || !columns.is_multiple_of(4)
         || !router_cols.is_multiple_of(4)
         || !depth.is_multiple_of(32)

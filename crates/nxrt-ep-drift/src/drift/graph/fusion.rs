@@ -279,7 +279,14 @@ pub(super) fn match_packed_swiglu_pair(
     };
     use nxrt_ir::dequantize_packed::Format;
     let projection = |n: &Node| -> Option<(usize, usize, Format)> {
-        if skipped.contains(&n.id()) || n.version != Some(1) {
+        use nxrt_ir::packed_arithmetic::{ActivationArithmetic, is_attribute};
+        if skipped.contains(&n.id())
+            || graph.effective_opset(n) != Some(1)
+            || n.attributes.keys().any(|name| {
+                !matches!(name.as_str(), "format" | "shape" | "output_dtype") && !is_attribute(name)
+            })
+            || ActivationArithmetic::from_node(n).ok()? != ActivationArithmetic::Float32
+        {
             return None;
         }
         let meta = nxrt_ir::dequantize_packed::Metadata::from_node(n).ok()?;

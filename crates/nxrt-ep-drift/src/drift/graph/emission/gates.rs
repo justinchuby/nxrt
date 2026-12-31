@@ -1,10 +1,12 @@
 use super::*;
 impl Emitter<'_, '_> {
-    pub(super) fn packed_swi_glu(&mut self, pair: PackedSwiGluPair) -> Result<()> {
+    pub(super) fn packed_swi_glu(&mut self, pair: fixed::Packed, selected: bool) -> Result<()> {
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;
-        committed!(DriftPackedSwiGlu, api);
-        let graph = self.plan.graph;
+        let graph = self.revision.graph();
+        let matrix = pair
+            .matrix(graph)
+            .ok_or_else(|| invalid("packed SwiGLU requires two matching Q4_0 or Q8_0 banks"))?;
         let input_shape = logical_shape(graph, pair.activation)?;
         let output_shape = logical_shape(graph, pair.output)?;
         let activation = bind_value(
@@ -25,10 +27,38 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             pair.up_weights,
         )?;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || enabled!(DriftPackedSwiGlu, api))
+        {
+            let mut project = |id, weights: &Value| {
+                crate::packed_matmul::emit_matrix(
+                    &mut self.builder,
+                    &matrix,
+                    &activation,
+                    weights,
+                    &input_shape,
+                    (DataType::Uint8, &logical_shape(graph, id)?),
+                    &output_shape,
+                    self.plan.subgroup,
+                    false,
+                    None,
+                    None,
+                    None,
+                )
+            };
+            let gate = project(pair.gate_weights, &gate_weights)?;
+            let up = project(pair.up_weights, &up_weights)?;
+            let sigmoid = self.builder.unary(Unary::Sigmoid, &gate)?;
+            let swish = self.builder.binary(Binary::Mul, &gate, &sigmoid)?;
+            let result = self.builder.binary(Binary::Mul, &swish, &up)?;
+            self.inputs.values.insert(pair.output, result);
+            return Ok(());
+        }
+        committed!(DriftPackedSwiGlu, api);
         let result = crate::packed_matmul::emit_graph_packed_swiglu(
             &mut self.builder,
-            graph.node(pair.gate_proj),
-            graph.node(pair.up_proj),
+            &matrix,
             &activation,
             &gate_weights,
             &up_weights,
