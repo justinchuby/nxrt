@@ -105,15 +105,15 @@ def android(root, version):
                 if "hub" in features:
                     wrappers.add("HubSelection")
                 if "genai" in features:
-                    wrappers.update({"Workflow", "Model"})
+                    wrappers.update({"Workflow", "Model", "Utterances", "ClassificationModel"})
                 with zipfile.ZipFile(root / (base + "-sources.jar")) as sources:
                     for wrapper in wrappers:
                         jar.getinfo(f"ai/nxrt/{wrapper}.class")
-                        source = (
-                            "ModelSource"
-                            if wrapper in {"LocalFileSource", "StagingPolicy"}
-                            else wrapper
-                        )
+                        source = {
+                            "ClassificationModel": "Model",
+                            "LocalFileSource": "ModelSource",
+                            "StagingPolicy": "ModelSource",
+                        }.get(wrapper, wrapper)
                         sources.getinfo(f"ai/nxrt/{source}.kt")
                 require(
                     ("ai/nxrt/HubSelection.class" in jar.namelist())
@@ -131,6 +131,7 @@ def android(root, version):
                 ("genai", "WorkflowNative"),
                 ("genai", "ModelNative"),
                 ("genai", "SpeechNative"),
+                ("genai", "UtteranceNative"),
             ):
                 if feature in features:
                     expected.append(binding)
@@ -222,6 +223,9 @@ def apple(root, version, genai):
         swift.getinfo("sdk/LICENSE")
         swift.getinfo("sdk/native/external.pin.json")
         if genai:
+            swift.getinfo("sdk/native/tests/classifier.json")
+            for module in ("Model", "Speech", "Utterances"):
+                swift.getinfo(f"sdk/apple/Sources/NXRTGenAI/{module}.swift")
             project = "sdk/apple/Playground/Playground.xcodeproj/"
             swift.getinfo(project + "project.pbxproj")
             script = swift.getinfo("sdk/apple/embed-metal.sh")

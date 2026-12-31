@@ -59,8 +59,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return SpeechModel(::live)
     }
 
-    fun prepareTensors(entry: String? = null): TensorModel {
-        ModelNative.prepare(live(), entry?.utf8("Workflow entry"))
+    fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
+
+    fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
+        require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }
+        ModelNative.prepare(live(), entry?.utf8("Workflow entry"), contract.utf8("Contract"), version)
         return TensorModel(::live)
     }
 
@@ -86,7 +89,22 @@ class TensorModel internal constructor(private val live: () -> Long) {
 private object ModelNative {
     external fun inspect(path: ByteArray, limit: Long, host: Long): Long
     external fun descriptors(handle: Long): ByteArray
-    external fun prepare(handle: Long, entry: ByteArray?)
+    external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
     external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
     external fun close(handle: Long)
+}
+
+/** Class indices in descending score order with aligned probabilities. */
+class Classification internal constructor(val indices: LongArray, val probabilities: FloatArray)
+
+class ClassificationModel internal constructor(private val tensors: TensorModel) {
+    fun classify(input: Tensor): Classification {
+        val result = tensors.run(mapOf("input" to input), listOf("indices", "probabilities"))
+        val indices = result.getValue("indices").toLongArray()
+        val probabilities = result.getValue("probabilities").toFloatArray()
+        check(indices.isNotEmpty() && indices.size == probabilities.size) {
+            "Incomplete classification ranking. Check the native SDK version."
+        }
+        return Classification(indices, probabilities)
+    }
 }

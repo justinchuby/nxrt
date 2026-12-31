@@ -88,14 +88,32 @@ class PlaygroundTest {
                     result
                 }
             fun zeros(vararg dims: Long) = Tensor.floats(dims, FloatArray(dims.reduce(Long::times).toInt()))
-            val digit = run("mnist", mapOf("image" to zeros(1, 1, 28, 28)), "scores")
+            fun compare(name: String, input: Tensor, scores: Tensor) {
+                val graph = File(root, "$name.onnx")
+                val result = Stage.withModel(name, graph, admission = host) { it.prepareClassifier().classify(input) }
+                val logits = scores.toFloatArray()
+                check(result.indices.size == logits.size)
+                check(result.indices.first() == logits.indices.maxBy { logits[it] }.toLong())
+                check(kotlin.math.abs(result.probabilities.sum() - 1f) < 0.00001f)
+                Stage.withModel(name, graph, admission = host) { model ->
+                    val dynamic = model.prepareTensors(contract = "pkg.nxrt.classification")
+                    val values = dynamic.run(mapOf("input" to input), listOf("probabilities", "indices"))
+                    check(result.indices.contentEquals(values.getValue("indices").toLongArray()))
+                    check(result.probabilities.contentEquals(values.getValue("probabilities").toFloatArray()))
+                }
+            }
+            val pixels = zeros(1, 1, 28, 28)
+            val digit = run("mnist", mapOf("image" to pixels), "scores")
+            compare("mnist", pixels, digit)
             check(digit.shape.contentEquals(longArrayOf(1, 10)))
             val context = InstrumentationRegistry.getInstrumentation().targetContext
             val input = context.withNormalizer(host) {
                 val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
                 it.run(mapOf("rgb" to rgb), listOf("input"))
             }
-            check(run("mobilenet", input, "output").toFloatArray().size == 1000)
+            val scores = run("mobilenet", input, "output")
+            check(scores.toFloatArray().size == 1000)
+            compare("mobilenet", input.getValue("input"), scores)
             val mask = run("u2netp", mapOf("image" to zeros(1, 3, 320, 320)), "mask")
             check(mask.shape.contentEquals(longArrayOf(1, 1, 320, 320)))
             check(mask.toFloatArray().all { it in 0f..1f })

@@ -28,14 +28,11 @@ internal class DigitModel(entry: JSONObject, private val directory: File) {
 
     fun classify(pixels: FloatArray, host: ai.nxrt.HostAdmission? = null): Int {
         checkLocal()
-        return Stage.open("mnist", file.absolutePath, admission = host).use { session ->
+        return Stage.withModel("mnist", file, admission = host) { model ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)
-            val logits = session.run(mapOf("image" to image), listOf("scores")).getValue("scores")
-            val scores = logits.toFloatArray()
-            check(logits.shape.contentEquals(longArrayOf(1, 10)) && scores.size == 10 && scores.all { it.isFinite() }) {
-                "Expected ten finite digit scores from the catalog classifier. Check the installed model."
-            }
-            scores.indices.maxBy { scores[it] }
+            val result = model.prepareClassifier().classify(image)
+            check(result.indices.size == 10) { "Expected ten digit classes. Check the installed model." }
+            result.indices.first().toInt()
         }
     }
 }

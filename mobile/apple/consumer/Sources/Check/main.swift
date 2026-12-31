@@ -484,4 +484,29 @@ func checkInspectedTensors(_ catalog: URL) async throws {
 }
 try await checkInspectedTensors(URL(fileURLWithPath: arguments[3]).deletingLastPathComponent())
 print("NXRT inspected tensors passed")
+
+func checkClassifier(_ native: URL) async throws {
+  let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  let fm = FileManager.default
+  try fm.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? fm.removeItem(at: root) }
+  try fm.copyItem(at: native.appendingPathComponent("tests/classifier.json"),
+                  to: root.appendingPathComponent("inference_metadata.json"))
+  try fm.copyItem(at: native.appendingPathComponent("relu.onnx.textproto"),
+                  to: root.appendingPathComponent("model.onnx.textproto"))
+  let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
+  let inspected = try await Model.inspect(root)
+  let classifier = try await inspected.prepareClassifier()
+  let ranking = try await classifier.classify(input)
+  await inspected.close()
+  precondition(ranking.indices == [3, 1, 0, 2])
+  let reopened = try await Model.inspect(root)
+  let dynamic = try await reopened.prepareTensors(contract: "pkg.nxrt.classification")
+  let result = try await dynamic.run(["input": input], outputs: ["probabilities"])
+  let probabilities = try result["probabilities"]?.floats()
+  precondition(probabilities == ranking.probabilities)
+  await reopened.close()
+}
+try await checkClassifier(file.deletingLastPathComponent())
+print("NXRT classification passed")
 #endif

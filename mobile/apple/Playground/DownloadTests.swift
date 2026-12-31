@@ -65,12 +65,32 @@ final class DownloadTests: XCTestCase {
     func zeros(_ shape: [Int64]) -> Tensor {
       Tensor([Float](repeating: 0, count: Int(shape.reduce(1, *))), shape: shape)
     }
-    let digit = try await run("mnist", ["image": zeros([1, 1, 28, 28])], "scores")
+    func compare(_ name: String, _ input: Tensor, _ scores: Tensor) async throws {
+      let graph = root.appendingPathComponent(name + ".onnx")
+      let ranking = try await Stage.withModel(name, graph, admission: host) { model in
+        let classifier = try await model.prepareClassifier()
+        return try await classifier.classify(input)
+      }
+      let logits = try scores.floats()
+      XCTAssertEqual(ranking.indices.count, logits.count)
+      XCTAssertEqual(ranking.indices.first, logits.indices.max(by: { logits[$0] < logits[$1] }).map { Int64($0) })
+      XCTAssertEqual(ranking.probabilities.reduce(0, +), 1, accuracy: 0.00001)
+      let result = try await Stage.withModel(name, graph, admission: host) { model in
+        let dynamic = try await model.prepareTensors(contract: "pkg.nxrt.classification")
+        return try await dynamic.run(["input": input], outputs: ["probabilities", "indices"])
+      }
+      XCTAssertEqual(try result["indices"]?.int64s(), ranking.indices)
+      XCTAssertEqual(try result["probabilities"]?.floats(), ranking.probabilities)
+    }
+    let pixels = zeros([1, 1, 28, 28])
+    let digit = try await run("mnist", ["image": pixels], "scores")
+    try await compare("mnist", pixels, digit)
     XCTAssertEqual(digit.shape, [1, 10])
     let photo = try await Photo.load(nil)
     let input = try await photo.normalized(admission: host)
     let scores = try await run("mobilenet", ["input": input], "output")
     XCTAssertEqual(try scores.floats().count, 1000)
+    try await compare("mobilenet", input, scores)
     let mask = try await run("u2netp", ["image": zeros([1, 3, 320, 320])], "mask")
     XCTAssertEqual(mask.shape, [1, 1, 320, 320])
     XCTAssertTrue(try mask.floats().allSatisfy { (0...1).contains($0) })

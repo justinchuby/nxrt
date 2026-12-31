@@ -39,6 +39,18 @@ private fun checkInspectedTensors(context: Context) {
                 check(result.toFloatArray().contentEquals(direct))
             }
         }
+        for ((asset, name) in listOf("classifier.json" to "inference_metadata.json",
+            "relu.onnx.textproto" to "model.onnx.textproto")) {
+            context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
+        }
+        val pixels = Tensor.floats(longArrayOf(1, 4), floatArrayOf(-1f, 2f, 0f, 3f))
+        val ranking = Model.inspect(root.path).use { it.prepareClassifier().classify(pixels) }
+        check(ranking.indices.contentEquals(longArrayOf(3, 1, 0, 2)))
+        Model.inspect(root.path).use { model ->
+            val dynamic = model.prepareTensors(contract = "pkg.nxrt.classification")
+            val result = dynamic.run(mapOf("input" to pixels), listOf("probabilities"))
+            check(result.getValue("probabilities").toFloatArray().contentEquals(ranking.probabilities))
+        }
     } finally {
         root.deleteRecursively()
     }

@@ -932,9 +932,12 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_ModelNative_descriptors(JNI
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_prepare(JNIEnv *env, jobject, jlong ptr, jbyteArray key) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_prepare(
+    JNIEnv *env, jobject, jlong ptr, jbyteArray key, jbyteArray contract, jint version) {
     guarded<int>(env, [&] {
-        check(env, nxrt_prepare_tensor_model(reinterpret_cast<NxrtModel *>(ptr), key ? utf8(env, key).c_str() : nullptr));
+        check(env, nxrt_prepare_tensor_model(reinterpret_cast<NxrtModel *>(ptr),
+                                             key ? utf8(env, key).c_str() : nullptr,
+                                             utf8(env, contract).c_str(), static_cast<uint32_t>(version)));
         return 0;
     });
 }

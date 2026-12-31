@@ -89,10 +89,16 @@ public final class Model: Sendable {
     }
   }
 
-  public func prepareTensors(entry: String? = nil) async throws -> TensorModel {
+  public func prepareClassifier() async throws -> ClassificationModel {
+    let model = try await prepareTensors(contract: "pkg.nxrt.classification")
+    return ClassificationModel(tensors: model)
+  }
+
+  public func prepareTensors(entry: String? = nil, contract: String = "nxrt.tensor", version: UInt32 = 1) async throws -> TensorModel {
+    guard !contract.isEmpty, !contract.utf8.contains(0) else { throw NXRTError("Provide a contract ID without NUL.") }
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
     try await worker.perform {
-      try check(nxrt_prepare_tensor_model($0, entry), "Preparing tensor model")
+      try check(nxrt_prepare_tensor_model($0, entry, contract, version), "Preparing tensor model")
     }
     return TensorModel(model: self)
   }
@@ -110,4 +116,26 @@ public struct TensorModel: Sendable {
   }
 
   public func close() async { await model.close() }
+}
+
+
+/// Class indices in descending score order with aligned probabilities.
+public struct Classification: Sendable {
+  public let indices: [Int64]
+  public let probabilities: [Float]
+}
+
+public struct ClassificationModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  public func classify(_ input: Tensor) async throws -> Classification {
+    let result = try await tensors.run(["input": input], outputs: ["indices", "probabilities"])
+    guard let indices = try result["indices"]?.int64s(), let probabilities = try result["probabilities"]?.floats(),
+          !indices.isEmpty, indices.count == probabilities.count else {
+      throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
+    }
+    return Classification(indices: indices, probabilities: probabilities)
+  }
+
+  public func close() async { await tensors.close() }
 }
