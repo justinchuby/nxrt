@@ -50,6 +50,7 @@ pub(super) struct Step {
 pub(super) enum Operation {
     Reserved,
     Private(Box<Call>),
+    Product(NodeId),
     SampleLogits,
     ProjectionSlices,
     Visibility,
@@ -102,6 +103,71 @@ struct Discovery<'g> {
     state: state_updates::Candidates,
     terminal: terminal_regions::Candidates,
 }
+impl<'g> Layout<'g> {
+    fn new(graph: &'g Graph, order: &[NodeId], subgroup: bool) -> Result<Self> {
+        let selection = selection::Selection::new(graph, order);
+        let matcher = MatchSession::new(graph)
+            .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
+        Ok(Self {
+            l2_sources: Default::default(),
+            fused_visibility_bound: Default::default(),
+            matcher,
+            recurrent_layouts: Default::default(),
+            flat_cache_layouts: Default::default(),
+            tail_layouts: Default::default(),
+            packed_cache_casts: Default::default(),
+            packed_update_casts: Default::default(),
+            half_conv_casts: Default::default(),
+            in_place_scatter_outputs: Default::default(),
+            gate_views: Default::default(),
+            skipped_views: Default::default(),
+            selection,
+            conv_norm_pairs: Default::default(),
+            ordered_weight_layouts: Default::default(),
+            bounded_decode_keys: Default::default(),
+            parallel_mask_bounds: Default::default(),
+            aliased_inputs: Default::default(),
+            graph,
+            subgroup,
+        })
+    }
+}
+
+/// Compile an already lowered program directly from typed calls. A mixed
+/// source program still needs discovery for its remaining ordinary nodes.
+pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
+    if graph.num_nodes() == 0
+        || !graph
+            .nodes()
+            .values()
+            .all(|n| crate::fused_matmul::private_kernel(graph, n).is_some())
+    {
+        return Ok(None);
+    }
+    let order = graph
+        .topological_order()
+        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
+    let layout = Layout::new(graph, &order, subgroup)?;
+    let steps = order
+        .into_iter()
+        .map(|anchor| Step {
+            anchor,
+            op: Operation::Product(anchor),
+        })
+        .collect();
+    let program = super::emission::private::Revision::borrowed(&layout.selection)?;
+    Ok(Some(LoweringPlan {
+        layout,
+        steps,
+        program,
+    }))
+}
+
+#[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+thread_local! {
+    pub(super) static DISCOVERIES:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};
+}
+
 pub(super) fn discover<'g>(
     graph: &'g Graph,
     device_info: &ffi::NxrtDriftDeviceInfo,
@@ -109,6 +175,8 @@ pub(super) fn discover<'g>(
     aliased_outputs: &[bool],
     #[cfg(feature = "fusion-ablation")] api: &Api,
 ) -> Result<LoweringPlan<'g>> {
+    #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
+    DISCOVERIES.with(|n| n.set(n.get() + 1));
     if graph
         .outputs()
         .iter()
@@ -121,8 +189,6 @@ pub(super) fn discover<'g>(
     let order = graph
         .topological_order()
         .map_err(|error| invalid(format!("ONNX graph order: {error:?}")))?;
-    let matcher = MatchSession::new(graph)
-        .map_err(|error| invalid(format!("indexing Drift whole-graph IR patterns: {error}")))?;
     let recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     let flat_cache_layouts = flat_scatter_cache_layouts(graph)?;
     let tail_layouts = crate::drift::tail_state::TailLayouts::recognize(graph)?;
@@ -260,32 +326,19 @@ pub(super) fn discover<'g>(
         }
     }
     let gate_views = recurrent_gate_transposes(graph)?;
-    let skipped_views = std::collections::HashSet::new();
-    let selection = selection::Selection::new(graph, &order);
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    layout.recurrent_layouts = recurrent_layouts;
+    layout.flat_cache_layouts = flat_cache_layouts;
+    layout.tail_layouts = tail_layouts;
+    layout.packed_cache_casts = packed_cache_casts;
+    layout.packed_update_casts = packed_update_casts;
+    layout.half_conv_casts = half_conv_casts;
+    layout.in_place_scatter_outputs = in_place_scatter_outputs;
+    layout.gate_views = gate_views;
+    layout.aliased_inputs = aliased_inputs;
     let mut plan = Discovery {
         order,
-        layout: Layout {
-            l2_sources: Default::default(),
-            fused_visibility_bound: Default::default(),
-            matcher,
-            recurrent_layouts,
-            flat_cache_layouts,
-            tail_layouts,
-            packed_cache_casts,
-            packed_update_casts,
-            half_conv_casts,
-            in_place_scatter_outputs,
-            gate_views,
-            skipped_views,
-            selection,
-            conv_norm_pairs: Default::default(),
-            ordered_weight_layouts: Default::default(),
-            bounded_decode_keys: Default::default(),
-            parallel_mask_bounds: Default::default(),
-            aliased_inputs,
-            graph,
-            subgroup,
-        },
+        layout,
         projection: Default::default(),
         gate: Default::default(),
         quantized: Default::default(),
@@ -396,7 +449,9 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
         schedule.place(&mut self.projection.paired_matmuls, Proof::PairedProjection);
         schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
-        schedule.place(&mut self.projection.direct_matmuls, Proof::DirectMatMul);
+        for &id in self.projection.direct_matmuls.keys() {
+            schedule.proposals[positions[&id]].get_or_insert(Operation::Product(id));
+        }
         schedule.place(
             &mut self.terminal.biased_projections,
             Proof::BiasedProjection,
@@ -433,15 +488,19 @@ impl<'g> Discovery<'g> {
                     || self.layout.skipped_views.contains(&anchor)
                 {
                     Operation::Reserved
-                } else if let Some(proof) = proposal {
-                    Operation::Private(proof.lower(anchor))
+                } else if let Some(op) = proposal {
+                    op
                 } else {
                     self.classify(anchor)
                 };
                 Step { anchor, op }
             })
             .collect();
-        let program = super::emission::private::materialize(&self.layout.selection, &mut steps)?;
+        let program = super::emission::private::materialize(
+            &self.layout.selection,
+            &mut steps,
+            &self.projection.direct_matmuls,
+        )?;
         Ok(LoweringPlan {
             program,
             steps,
@@ -452,6 +511,9 @@ impl<'g> Discovery<'g> {
     fn classify(&mut self, id: NodeId) -> Operation {
         let graph = self.layout.graph;
         let node = graph.node(id);
+        if crate::fused_matmul::private_kernel(graph, node).is_some() {
+            return Operation::Product(id);
+        }
         if self.layout.fused_visibility_bound && is_drift_op(node, crate::drift::visibility::OP) {
             return Operation::Visibility;
         }
@@ -527,11 +589,12 @@ impl<'g> Discovery<'g> {
 
 struct Schedule<'a> {
     positions: &'a HashMap<NodeId, usize>,
-    proposals: &'a mut [Option<Box<Proof>>],
+    proposals: &'a mut [Option<Operation>],
 }
 impl Schedule<'_> {
     fn install(&mut self, id: NodeId, proof: Proof) {
-        self.proposals[self.positions[&id]].get_or_insert_with(|| Box::new(proof));
+        self.proposals[self.positions[&id]]
+            .get_or_insert_with(|| Operation::Private(proof.lower(id)));
     }
     fn place<T>(&mut self, table: &mut HashMap<NodeId, T>, proposal: fn(T) -> Proof) {
         for (id, choice) in table.drain() {
@@ -556,16 +619,14 @@ mod tests {
         };
         schedule.install(ids[2], Proof::L2Norm(ValueId(5)));
         let mut candidates = HashMap::from([(ids[0], ValueId(9)), (ids[2], ValueId(7))]);
-        schedule.place(&mut candidates, Proof::DirectMatMul);
+        schedule.place(&mut candidates, Proof::Filter);
         assert!(candidates.is_empty());
-        assert!(matches!(
-            proposals[0].as_deref(),
-            Some(Proof::DirectMatMul(ValueId(9)))
-        ));
+        assert!(
+            matches!(&proposals[0],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::Filter(ValueId(9))) if id==ids[0]))
+        );
         assert!(proposals[1].is_none());
-        assert!(matches!(
-            proposals[2].as_deref(),
-            Some(Proof::L2Norm(ValueId(5)))
-        ));
+        assert!(
+            matches!(&proposals[2],Some(Operation::Private(c)) if matches!(c.decision(),(id,Proof::L2Norm(ValueId(5))) if id==ids[2]))
+        );
     }
 }

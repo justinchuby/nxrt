@@ -158,23 +158,54 @@ fn metal_direct_projection_reports_only_emitted_work() -> anyhow::Result<()> {
             vec![Some(x), Some(t)],
             vec![y],
         ));
-        // Reopening a private call must honor the new device policy. Even
-        // a valid two-node body cannot force the single-row specialization.
-        let order = g.topological_order().unwrap();
-        let mut picked = selection::Selection::new(&g, &order);
-        assert!(picked.commit(
-            selection::Candidate::new(order[1], [order[0]]),
-            &mut Default::default(),
-            || true
-        ));
-        let g = picked
-            .rewrite_calls([(order[1], emission::private::Kind::DirectMatMul)])?
-            .finish()?;
+        // Serialize the actual selected program, then release the graph
+        // and all compiler state before exercising both device policies.
+        let bytes = {
+            let info = base.info()?;
+            let selected = plan::discover(&g, &info, true, &[], base.api())?;
+            let lowered = selected.program.graph();
+            if rows == 1 {
+                assert_eq!(lowered.num_nodes(), 1);
+                let call = lowered.node(lowered.value(y).producer().unwrap());
+                assert_eq!(call.op_type, "FusedMatMul");
+                assert!(call.attr("body").is_none());
+                assert_eq!(call.inputs(), [Some(x), Some(w)]);
+            } else {
+                assert_eq!(lowered.num_nodes(), 2);
+            }
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(lowered))?
+        };
+        drop(g);
+        let g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
         let run = |policy: Ablation| -> anyhow::Result<_> {
             let mut api = base.api().clone();
             api.ablation = policy.observed();
             let device = Device::open_device(api, 0)?;
-            let _executable = compile(&device, &g)?;
+            let before = plan::DISCOVERIES.with(|v| v.get());
+            let executable = compile(&device, &g)?;
+            assert_eq!(
+                plan::DISCOVERIES.with(|v| v.get()) - before,
+                usize::from(rows != 1)
+            );
+            let input = device.allocate(rows * 64 * 4, true)?;
+            let weight = device.allocate(32 * 64 * 4, true)?;
+            let output = device.allocate(rows * 32 * 4, true)?;
+            let a = input.span(0..rows * 64 * 4)?;
+            let b = weight.span(0..32 * 64 * 4)?;
+            let y = output.span(0..rows * 32 * 4)?;
+            let encode = |n: usize, f: fn(usize) -> f32| {
+                (0..n).flat_map(|i| f(i).to_le_bytes()).collect::<Vec<_>>()
+            };
+            a.write(&encode(rows * 64, |i| (i % 64 + 1) as f32))?;
+            b.write(&encode(32 * 64, |i| f32::from(i % 64 == i / 64)))?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[a, b],
+                outputs: &[y],
+            }])?;
+            let mut out = vec![0; rows * 32 * 4];
+            y.read(&mut out)?;
+            assert_eq!(out, encode(rows * 32, |i| (i % 32 + 1) as f32));
             let report = &device.api().ablation;
             let counts = report.snapshot().remove(&rule).unwrap_or_default();
             Ok((counts, report.partitions()))

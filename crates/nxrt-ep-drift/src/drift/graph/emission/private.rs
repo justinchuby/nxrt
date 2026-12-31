@@ -1,6 +1,6 @@
-//! Each private call defines its computation in an ONNX graph attribute.
-//! Each instruction has real SSA ports and a topologically ordered body.
-//! The proof is compiler-owned and cannot be supplied by an imported node.
+//! Batch fixed-schema operators with positional graph definitions.
+//! Fixed calls are decoded from the new revision. Only the remaining
+//! body-based calls carry compiler-local discovery data.
 use super::*;
 use crate::drift::{packed_rhs_matmul as packed, rotary_layout::RotaryLayout};
 use nxrt_ir::operator::{BodyCall, BodyKind};
@@ -43,6 +43,9 @@ macro_rules! operators {
             }
         }
         impl Call {
+            #[cfg(test)]
+            pub(in super::super) fn decision(&self) -> (NodeId,&Proof) { (self.node,&self.proof) }
+
             pub(super) fn emit(self, anchor: NodeId, emitter: &mut Emitter<'_, '_>) -> Result<()> {
                 let Self { node, proof } = self;
                 let implementation = emitter.revision.resolve(node)?;
@@ -60,7 +63,19 @@ macro_rules! operators {
 }
 
 pub(in super::super) struct Revision<'g>(selection::RewrittenCalls<'g>);
-impl Revision<'_> {
+impl<'g> Revision<'g> {
+    pub(in super::super) fn borrowed(selection: &selection::Selection<'g>) -> Result<Self> {
+        selection
+            .rewrite_calls::<Kind>([])
+            .map(Self)
+            .map_err(|error| invalid(format!("Invalid lowered program: {error}")))
+    }
+    pub(in super::super) fn graph(&self) -> &Graph {
+        self.0.graph()
+    }
+    pub(super) fn selected(&self, anchor: NodeId) -> bool {
+        self.0.call(anchor).is_some()
+    }
     fn resolve(&self, id: NodeId) -> Result<Kind> {
         nxrt_ep_api::registry::select_typed(REGISTRATIONS, self.0.graph(), id, &())
             .map(|choice| *choice.implementation)
@@ -103,17 +118,43 @@ impl Revision<'_> {
 pub(in super::super) fn materialize<'g>(
     selection: &selection::Selection<'g>,
     steps: &mut [plan::Step],
+    direct: &HashMap<NodeId, ValueId>,
 ) -> Result<Revision<'g>> {
     let calls = steps.iter().filter_map(|step| match &step.op {
         Operation::Private(call) => Some((step.anchor, call.proof.kind())),
         _ => None,
     });
-    let revision = selection.rewrite_calls(calls).map_err(|e| {
-        invalid(format!(
-            "Cannot rewrite Drift calls. Check the selected boundaries: {e}"
-        ))
-    })?;
+    let revision = selection
+        .rewrite_mixed(calls, |graph| {
+            steps
+                .iter()
+                .filter_map(|step| {
+                    let Operation::Product(id) = step.op else {
+                        return None;
+                    };
+                    let &right = direct.get(&id)?;
+                    let n = graph.node(id);
+                    let op = crate::fused_matmul::TransposedProduct {
+                        left: n.inputs()[0].expect("admitted projection input"),
+                        right,
+                        output: n.outputs()[0].expect("admitted projection output"),
+                        trans_b: 1,
+                    };
+                    Some((id, op.into_node()))
+                })
+                .collect::<Vec<_>>()
+        })
+        .map_err(|e| {
+            invalid(format!(
+                "Cannot rewrite Drift calls. Check the selected boundaries: {e}"
+            ))
+        })?;
     for step in steps {
+        if let Operation::Product(id) = &mut step.op
+            && let Some(call) = revision.call(step.anchor)
+        {
+            *id = call;
+        }
         if let Operation::Private(call) = &mut step.op {
             call.node = revision
                 .call(step.anchor)
@@ -159,7 +200,6 @@ operators! {
     PermutedGate(PermutedGate) => |ep, _id, value| ep.permuted_gate(value);
     PairedProjection([ProjectionPort; 2]) => |ep, id, value| ep.paired_projection(id, value);
     PackedRhs((packed::Match, Option<ValueId>, Option<packed::MaskedScores>)) => |ep, id, value| ep.packed_rhs(id, value);
-    DirectMatMul(ValueId) => |ep, id, value| ep.direct_mat_mul(id, value);
     BiasedProjection(half_projection::Biased) => |ep, _id, value| ep.biased_projection(value);
     SplitGate(math29::split::Gate) => |ep, _id, value| ep.split_gate(value);
     FlatPair(flat_swiglu::Pair) => |ep, id, value| ep.flat_pair(id, value);
@@ -232,8 +272,29 @@ mod tests {
                     .rewrite_calls([(NodeId(u32::MAX), Kind::L2Norm)])
                     .is_err()
             );
+            let fixed = |input| {
+                crate::fused_matmul::TransposedProduct {
+                    left: input,
+                    right: input,
+                    output: y,
+                    trans_b: 1,
+                }
+                .into_node()
+            };
+            // A private intermediate cannot leak into a replacement.
+            assert!(
+                selection
+                    .rewrite_mixed::<Kind, _>([], |_| [(sum, fixed(square))])
+                    .is_err()
+            );
+            // Body and fixed rewrites share one ownership check.
+            assert!(
+                selection
+                    .rewrite_mixed([(sum, Kind::L2Norm)], |_| [(sum, fixed(x))])
+                    .is_err()
+            );
             g.validate().unwrap();
-            let mut revision = materialize(&selection, &mut steps)?;
+            let mut revision = materialize(&selection, &mut steps, &HashMap::new())?;
             let other = g.clone();
             let mut unrelated = selection::Selection::new(&other, &[mul, sum]);
             assert!(unrelated.commit(

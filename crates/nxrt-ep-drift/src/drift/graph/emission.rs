@@ -75,6 +75,7 @@ impl Emitter<'_, '_> {
             return Ok(());
         }
         match step.op {
+            Operation::Product(call) => self.direct_mat_mul(call, self.revision.selected(id)),
             Operation::Reserved => Ok(()),
             Operation::Private(call) => call.emit(id, self),
             Operation::SampleLogits => self.sample_logits(id),

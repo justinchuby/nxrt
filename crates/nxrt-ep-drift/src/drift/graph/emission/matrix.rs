@@ -115,15 +115,48 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn direct_mat_mul(&mut self, id: NodeId, right: ValueId) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn direct_mat_mul(&mut self, id: NodeId, already_selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let left = node.inputs()[0].expect("validated MatMul left input");
-        let output = node.outputs()[0].expect("validated MatMul output");
-        let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, left)?;
-        let right = bind_value(graph, &mut self.builder, &mut self.inputs.values, right)?;
+        let op = nxrt_ep_api::registry::select_typed(
+            &[crate::fused_matmul::DenseProduct],
+            graph,
+            id,
+            graph,
+        )
+        .ok_or_else(|| unsupported(node, "expected a dense transposed FP32 product"))?
+        .op;
+        let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.left)?;
+        let right = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.right)?;
+        let output = op.output;
         let target = tensor(graph, output)?;
         let columns = target.shape()[3] as u32;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        enum Product {
+            OrderedTiles,
+            General,
+        }
+        let choice = nxrt_ep_api::registry::select_kernel(
+            &[Product::OrderedTiles, Product::General],
+            |kernel| match kernel {
+                Product::OrderedTiles => {
+                    self.plan.subgroup
+                        && crate::drift::builder::supports_x(self.device_info, 32)
+                        && matches!(left.shape(),[1,1,1,k] if k>0 && k<=i32::MAX-128)
+                        && matches!(right.shape(),[1,1,n,_] if n>0)
+                        && (already_selected || dispatch!(DriftDirectMatMul, api))
+                }
+                Product::General => true,
+            },
+        )
+        .expect("general product is always registered");
+        if matches!(choice.implementation, Product::General) {
+            let transposed = self.builder.transpose(&right, [0, 1, 3, 2])?;
+            let product = self.builder.matmul(&left, &transposed)?;
+            self.inputs.values.insert(output, product);
+            return Ok(());
+        }
         // SAFETY: each 32-lane group writes one disjoint output slice and
         // the shader bounds both inputs by their matching inner extent.
         let result = unsafe {

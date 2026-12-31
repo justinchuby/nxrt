@@ -225,6 +225,21 @@ pub(super) fn direct_matmul_source(
     let [1, 1, columns, rhs_inner] = tensor(graph, *right).ok()?.shape() else {
         return None;
     };
+    // Do not consume a transpose if the physical call would be declined
+    // later (including an explicitly strided output).
+    let candidate = crate::fused_matmul::TransposedProduct {
+        left: *left,
+        right: *right,
+        output: *output,
+        trans_b: 1,
+    };
+    if !nxrt_ep_api::registry::KernelSpec::admits(
+        &crate::fused_matmul::DenseProduct,
+        &candidate,
+        graph,
+    ) {
+        return None;
+    }
     const SHORT_PREFILL_ROWS: i32 = 16;
     (rows <= SHORT_PREFILL_ROWS
         && inner == rhs_inner

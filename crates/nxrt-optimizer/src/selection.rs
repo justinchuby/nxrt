@@ -346,30 +346,73 @@ impl<'a> Selection<'a> {
         &self,
         calls: impl IntoIterator<Item = (NodeId, K)>,
     ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
+        self.rewrite_mixed(calls, |_| std::iter::empty())
+    }
+
+    /// Construct fixed signatures on this source revision alongside body
+    /// calls. Check both sets together so neither can consume the other's
+    /// nodes. Fixed schemas may reorder or repeat inputs, but must preserve
+    /// the selected boundary and declare the same private domain and opset.
+    pub fn rewrite_mixed<
+        K: nxrt_ir::operator::BodyKind,
+        I: IntoIterator<Item = (NodeId, nxrt_ir::Node)>,
+    >(
+        &self,
+        calls: impl IntoIterator<Item = (NodeId, K)>,
+        fixed: impl FnOnce(&Graph) -> I,
+    ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
         use nxrt_ir::IrError;
         let mut claimed = HashSet::new();
         let mut groups = Vec::new();
         let mut sources = Vec::new();
-        for (anchor, kind) in calls {
+        let fail = |anchor, why: &str| IrError::GraphExtraction {
+            reason: format!(
+                "cannot rewrite {anchor:?} in {}: {why}. Recheck the selected boundary and opset",
+                K::DOMAIN
+            ),
+        };
+        let check = |anchor| {
             if self.graph.try_node(anchor).is_none()
                 || !self.positions.contains_key(&anchor)
                 || self.owner.contains_key(&anchor)
             {
-                return Err(IrError::GraphExtraction {
-                    reason: format!(
-                        "cannot rewrite {anchor:?} as {}. Select a live, unconsumed anchor on this revision",
-                        kind.name()
-                    ),
-                });
+                return Err(fail(anchor, "missing or consumed anchor"));
             }
-            let region = self.replacement(anchor, kind)?;
+            Ok(())
+        };
+        let bodies = calls.into_iter().map(|(anchor, kind)| {
+            check(anchor)?;
+            Ok((anchor, self.replacement(anchor, kind)?))
+        });
+        let signatures = fixed(self.graph).into_iter().map(|(anchor, node)| {
+            check(anchor)?;
+            let boundary = self.region(anchor);
+            if node.domain() != K::DOMAIN
+                || node.version != Some(K::VERSION)
+                || node.has_runtime_artifact()
+                || !node.overload.is_empty()
+                || node.input_values().any(|v| !boundary.inputs.contains(&v))
+                || boundary
+                    .inputs
+                    .iter()
+                    .any(|v| !node.input_values().any(|slot| slot == *v))
+                || !node.output_values().eq(boundary.outputs)
+            {
+                return Err(fail(anchor, "fixed signature changed the interface"));
+            }
+            Ok((
+                anchor,
+                nxrt_ir::graph_rewrite::ClosedReplacement {
+                    source_nodes: boundary.body,
+                    replacement: node,
+                },
+            ))
+        });
+        for edit in bodies.chain(signatures) {
+            let (anchor, region) = edit?;
             for &id in &region.source_nodes {
                 if !claimed.insert(id) {
-                    return Err(IrError::GraphExtraction {
-                        reason: format!(
-                            "overlapping calls at {id:?}. Resolve competing anchors before rewriting"
-                        ),
-                    });
+                    return Err(fail(anchor, "overlapping calls"));
                 }
             }
             sources.push((anchor, region.source_nodes.clone()));

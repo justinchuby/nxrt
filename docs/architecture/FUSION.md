@@ -515,5 +515,20 @@ dispatch control also checks wrong dtype and incompatible inner dimensions.
 Run `tq run cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation metal_reloaded_projection_dispatches_without_discovery -- --ignored`
 with the native Metal backend selected. On Apple Silicon the test passed
 with output [1, 5, 7] for the reloaded fixed-schema operator. A whole-graph
-probe would panic. This is independent of the compiler's DirectMatMul body
-path, which still needs its own execution proof and ablation measurements.
+probe would panic. The whole-graph test below exercises a separate compiler entry.
+
+### DriftDirectMatMul whole-graph evidence
+
+[Selection](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs) emits the
+same fixed FusedMatMul schema. [Mixed rewrites](../../crates/nxrt-optimizer/src/selection.rs)
+retain the other body calls in one transaction. The all-fixed compiler
+entry does not run semantic discovery. Mixed graphs may still discover
+patterns in the remaining standard nodes.
+
+Run the above Metal command with filter
+`metal_direct_projection_reports_only_emitted_work`. It passed after ONNX
+reload with the selector enabled and disabled. The single-row case checks
+zero discovery calls and the four-row control exercises standard discovery.
+Both check the compiled plan, diagnostic counts and output values. The
+119-test hardware selection above passed again, as did the 215 optimizer
+and 315 Drift host tests. No latency conclusion follows from these checks.

@@ -325,18 +325,23 @@ fn compile_graph(
     let api = &stage;
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
-    let expanded = emission::private::reopen(graph)?;
-    let prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
-    let graph = prepared.as_ref();
-
-    let plan = plan::discover(
-        graph,
-        &device_info,
-        subgroup,
-        aliased_outputs,
-        #[cfg(feature = "fusion-ablation")]
-        api,
-    )?;
+    let expanded;
+    let prepared;
+    let plan = if let Some(lowered) = plan::lowered(graph, subgroup)? {
+        lowered
+    } else {
+        expanded = emission::private::reopen(graph)?;
+        prepared = prepare::prepare(api, &device_info, subgroup, expanded.as_ref())?;
+        plan::discover(
+            prepared.as_ref(),
+            &device_info,
+            subgroup,
+            aliased_outputs,
+            #[cfg(feature = "fusion-ablation")]
+            api,
+        )?
+    };
+    let graph = plan.layout.graph;
     let mut builder = device.builder()?;
     let inputs = bindings::bind(
         &plan.layout,
