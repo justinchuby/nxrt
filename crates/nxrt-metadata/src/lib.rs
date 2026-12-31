@@ -22,6 +22,7 @@ pub mod lowering;
 mod opaque_slots;
 pub use opaque_slots::ResolvedOpaqueSlots;
 pub mod parser;
+pub mod program;
 pub mod realtime;
 pub mod schema;
 pub mod session_state;
