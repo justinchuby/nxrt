@@ -470,8 +470,8 @@ impl ArenaInventory {
             bytes,
             table_bytes::<NodeId, NodeConstantStates>(self.nodes)?,
         )?;
-        // Cache keys occur in entries, LRU metadata, and one bounded eviction
-        // scratch collection. Their nested shape vectors are real new copies.
+        // Budget key shapes in entries, the per-node index and active
+        // bindings. Eviction copies only the selected victim key.
         bytes = plus(
             bytes,
             times(times(self.kernel_shape_words, self.maximum_runs)?, 3)?,

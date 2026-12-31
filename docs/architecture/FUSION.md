@@ -3743,6 +3743,32 @@ measure plan misses, worker coordination or application throughput. The
 remaining Session gap includes output allocation and retirement. It cannot
 justify a second execution path. P7 and P8 remain open.
 
+### P7 failure during variant replacement (#6928)
+
+The [selected kernel cache](../../crates/nxrt-executor/src/selected/kernel_cache.rs)
+prepares and checks a new kernel before retiring the device graph that
+may reference the old workspace. At the per-node limit it retires the
+exact registration before dropping the least recently used entry. Only
+then can it publish the new key, miss count, readiness epoch and shared
+constant owner. Selection scans this node's live keys and copies one
+victim key. No warm lookup needs to sort variants.
+
+On 2bf4ff252 a forced reset error at the default four-entry limit
+left five visible entries and five misses. A retry could hit the new
+entry without retrying retirement. The
+[regression](../../crates/nxrt-executor/src/selected/tests/mod.rs)
+fails retirement twice and checks the old key set, statistics and next
+readiness epoch after each error. Recovery must retry the same
+registration, publish once and evict only the coldest variant. This
+tests the provider boundary through an injected failure. It does not
+simulate device memory access after a driver error.
+
+```sh
+for cap in 1 2 4 9; do
+  ONNX_RUNTIME_KERNEL_CACHE_VARIANTS_PER_NODE=$cap cargo test --locked -p nxrt-executor --lib failed_variant_retirement
+done
+```
+
 ### P7 guarded CPU dispatch (#6928)
 
 The selected executor already guards prebound calls by input shapes, shape
