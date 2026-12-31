@@ -87,7 +87,9 @@ Exercise both the independent convolution oracle and the reload gate.
 Keep every CPU private rule in the dynamic inventory comparison in
 `scripts/check_cpu_ablation.py`. Require the active graph to survive
 `--verify-reload` even for rules that materialize weights or lower to
-several standard operators.
+several standard operators. Check the exact disabled operator sequence
+including smaller surviving fusions. Cover distinct calls, activation
+modes and visible output sets even when they share one registered rule.
 
 Derive fixed GGML normalization and reduction arity from the IR wire
 operands. Exercise the valid slots and missing operands in the registry

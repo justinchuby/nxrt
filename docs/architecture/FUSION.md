@@ -4591,3 +4591,76 @@ NXRT_HETERO=1 cargo test --locked -p nxrt-session --lib -- projection_cover host
 NXRT_HETERO=0 cargo test --locked -p nxrt-session --lib projection_cover
 cargo test --locked -p nxrt-ep-cpu --lib -- kernels::fused_gemm:: kernels::matmul::result_workspace_tests::
 ```
+
+#### CPU exact disabled plans and output variants (#6928 P5)
+
+The [CPU CI sweep](../../scripts/check_cpu_ablation.py) now requires the
+ordered domain and operator list after disabling each rule. The control
+uses the authored graph except where a shorter fusion survives. Disabling
+MatMul + bias + Relu retains FusedMatMulBias. Disabling packed SwiGLU
+retains BlockQuantizedMultiMatMul on the two inputs. Check both plans,
+the observed rule, its commit and skip, independent ONNX outputs and
+active replay. The 16 registered CPU private rules have 27 cases.
+Two shared rules bring the total to 29 graphs and 44 replayed outputs.
+Each case passed in debug verification and release timing.
+
+ResidualLayer1 through 4 respectively publish Y, Y and sum, Y with
+mean and inverse standard deviation, or all four. The two even cases
+also include pre-normalization bias. GuardedSwish uses alpha 0.75 and
+a negative infinity sentinel. Only the masked intermediate may be
+non-finite. The final output must agree with the Where oracle.
+
+Use release nxrt-bench built with `--no-default-features --features fusion-ablation`.
+On the same macOS arm64 M5 Ultra host, A was 344ed293f and B was
+c3f64c9c4 with the #7098 FP32 epilogue. Run the current script twice
+with interchanged arguments. The table reports B only, in µs per call,
+as active / disabled. Each cell uses the median of the two process
+medians for B, 15 warmups and 1001 calls per arm. Both orders agreed
+on each arm's output digests across binaries. The error column is the
+larger absolute error against the independent reference across arms.
+
+```sh
+export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort
+export VECLIB_MAXIMUM_THREADS=1 RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+tq run python3 scripts/check_cpu_ablation.py --bench "$B" --baseline-bench "$A" --runs 1001
+tq run python3 scripts/check_cpu_ablation.py --bench "$A" --baseline-bench "$B" --runs 1001
+```
+
+| Case | Outputs | ABBA | BAAB | Max error |
+|---|---:|---:|---:|---:|
+| Bias | 1 | 6.854 / 6.958 | 6.333 / 6.438 | 3.6e-07 |
+| Epilogue | 1 | 6.062 / 7.208 | 6.167 / 7.375 | 4.2e-07 |
+| Sibling | 2 | 11.416 / 11.791 | 10.917 / 11.396 | 4.8e-07 |
+| SwiGlu | 1 | 20.083 / 18.166 | 19.646 / 18.354 | 1.8e-07 |
+| ShortConv | 2 | 7.021 / 14.229 | 7.166 / 14.479 | 1.5e-08 |
+| ChannelGeluAndGuardedSwish | 1 | 1.958 / 2.312 | 1.958 / 2.292 | 1.2e-07 |
+| ResidualNormalization | 2 | 2.083 / 2.396 | 2.083 / 2.396 | 2.4e-07 |
+| PairwiseDistance | 1 | 1.355 / 3.458 | 1.562 / 3.896 | 4.4e-16 |
+| AttentionLogNormalizer | 2 | 2.458 / 3.833 | 2.437 / 3.896 | 1.2e-07 |
+| StorageAttention | 1 | 2.292 / 2.959 | 2.270 / 2.959 | 6e-08 |
+| SegmentedAttention | 1 | 2.687 / 12.604 | 2.708 / 12.750 | 6e-08 |
+| Embedding | 1 | 1.875 / 4.750 | 1.875 / 4.688 | 0 |
+| ConvBatchNormActivation | 2 | 5.479 / 9.021 | 5.334 / 8.917 | 9.5e-07 |
+| MatMulNBitsBias | 1 | 3.208 / 3.604 | 3.229 / 3.583 | 2.4e-07 |
+| Projection | 2 | 10.917 / 10.750 | 10.958 / 10.791 | 1.2e-07 |
+| SiblingProjectionMerge | 4 | 9.146 / 8.667 | 9.208 / 8.688 | 1.9e-06 |
+| MatMul+Bias | 1 | 3.458 / 3.792 | 3.500 / 3.833 | 0 |
+| MatMul+Bias+Relu | 1 | 3.479 / 4.417 | 3.417 / 4.354 | 0 |
+| PairwiseSquaredDistance | 1 | 1.583 / 3.916 | 1.396 / 3.479 | 8.9e-16 |
+| ResidualRmsBias | 1 | 1.625 / 2.646 | 1.375 / 2.271 | 2.4e-07 |
+| ResidualLayer1 | 1 | 1.688 / 2.021 | 1.938 / 2.312 | 2.4e-07 |
+| ResidualLayer2 | 2 | 2.249 / 2.875 | 2.521 / 3.229 | 0 |
+| ResidualLayer3 | 3 | 2.521 / 3.105 | 2.500 / 3.062 | 4.8e-07 |
+| ResidualLayer4 | 4 | 3.501 / 4.354 | 3.521 / 4.354 | 0 |
+| ChannelTanhGelu | 1 | 1.812 / 2.167 | 1.833 / 2.167 | 2.4e-07 |
+| GuardedSwish | 1 | 1.500 / 2.625 | 1.708 / 2.979 | 6e-08 |
+| EpilogueTanh | 1 | 6.021 / 7.146 | 5.833 / 7.042 | 4.2e-07 |
+| EpilogueSwish | 1 | 6.167 / 7.396 | 5.833 / 7.084 | 4.9e-07 |
+| SwiGluNoDown | 1 | 12.604 / 11.812 | 12.688 / 12.167 | 6.6e-07 |
+
+Packed SwiGLU with and without down projection, Projection and
+SiblingProjectionMerge were slower active in both orders at these
+specific shapes. The latter two are explicitly enabled for the sweep.
+Compare the packed path against the surviving sibling kernel before
+changing defaults. These short fixtures establish neither model-level
+throughput nor universal shape thresholds.

@@ -7,11 +7,10 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ablation_outputs import paired_timings, reference_args
-
 import numpy as np
+from ablation_outputs import paired_timings, reference_args
+from onnx import TensorProto, load, numpy_helper, save
 from onnx import helper as h
-from onnx import TensorProto, numpy_helper, save
 
 DOMAIN = "pkg.nxrt._private"
 MATMUL = "BlockQuantizedMatMul"
@@ -45,6 +44,20 @@ PORTABLE = {
 }
 
 
+# Multiple emitted calls and arithmetic modes can share one registered pass.
+VARIANTS = {
+    "PairwiseSquaredDistance": ("PairwiseDistance", "PairwiseSquaredDistance"),
+    "ResidualRmsBias": ("ResidualNormalization", "ResidualRmsNormalization"),
+    **{f"ResidualLayer{count}": ("ResidualNormalization", "ResidualLayerNormalization")
+       for count in range(1, 5)},
+    "ChannelTanhGelu": ("ChannelGeluAndGuardedSwish", "ChannelTanhGelu"),
+    "GuardedSwish": ("ChannelGeluAndGuardedSwish", "GuardedSwish"),
+    "EpilogueTanh": ("Epilogue", MATMUL),
+    "EpilogueSwish": ("Epilogue", MATMUL),
+    "SwiGluNoDown": ("SwiGlu", "BlockQuantizedSwiGLU"),
+}
+
+
 def reference_model(model):
     """Expand only the two packed formats authored below, without CPU EP code."""
     if all(not node.domain for node in model.graph.node):
@@ -65,15 +78,15 @@ def reference_model(model):
         if node.domain != DOMAIN or data.dtype != np.uint8 or k % 32:
             raise ValueError(f"unexpected projection layout for {packed}")
         if (node.op_type == "BlockQuantizedMatMul" and not extra
-                and attrs == dict(K=k, N=n, format=b"gguf:q8_0", block_layout_version=1,
-                                  activation_arithmetic=b"float32")
+                and attrs == {"K": k, "N": n, "format": b"gguf:q8_0", "block_layout_version": 1,
+                                  "activation_arithmetic": b"float32"}
                 and data.shape == (n, k // 32, 34)):
             # Each Q8_0 block has one little-endian binary16 multiplier
             # and 32 signed int8 coefficients, including negative values.
             scales = data[..., :2].view("<f2").astype("<f4")
             values = data[..., 2:].view("i1")
         elif (node.op_type == "MatMulNBits" and len(extra) == 1
-              and attrs == dict(K=k, N=n, block_size=32, bits=4)
+              and attrs == {"K": k, "N": n, "block_size": 32, "bits": 4}
               and data.shape == (n, k // 32, 16)):
             scales = weights[extra[0]].reshape(n, k // 32, 1)
             # Adjacent K values use low then high nibble, centered at 8.
@@ -138,25 +151,42 @@ def case(kind, root, projection_pairs=2):
         mm = emit("MatMul", ["x", w], "mm", shape)
         y = emit("Add", [mm, bias], "biased", shape)
         outputs = [emit("Relu", [y], "y", shape) if kind.endswith("+Relu") else y]
-    elif kind == "ChannelGeluAndGuardedSwish":
+    elif kind in ("ChannelGeluAndGuardedSwish", "ChannelTanhGelu"):
         emit("Add", ["x", init("b", np.ones(width, "<f4"))], "a", shape)
-        outputs = [emit("Gelu", ["a"], "y", shape)]
-    elif kind == "ResidualNormalization":
+        attrs = {"approximate": "tanh"} if kind == "ChannelTanhGelu" else {}
+        outputs = [emit("Gelu", ["a"], "y", shape, **attrs)]
+    elif kind == "GuardedSwish":
+        types["mask"] = TensorProto.BOOL
+        emit("Equal", ["x", init("neg_inf", np.float32(-np.inf))], "mask", shape)
+        emit("Swish", ["x"], "sw", shape, alpha=0.75)
+        outputs = [emit("Where", ["mask", init("zero", np.float32(0)), "sw"], "y", shape)]
+    elif kind.startswith("Residual"):
         feeds["r"] = shape
-        emit("Add", ["x", "r"], "sum", shape)
-        emit(
-            "RMSNormalization",
-            ["sum", init("scale", np.ones(width, "<f4"))],
-            "y",
-            shape,
-        )
-        outputs = ["y", "sum"]
-    elif kind == "PairwiseDistance":
+        layer = kind.startswith("ResidualLayer")
+        count = int(kind[-1]) if layer else (1 if kind == "ResidualRmsBias" else 2)
+        biased = kind == "ResidualRmsBias" or (layer and count in (2, 4))
+        emit("Add", ["x", "r"], "partial" if biased else "sum", shape)
+        if biased:
+            emit("Add", ["partial", init("bias", rng.normal(size=width).astype("<f4"))], "sum", shape)
+        inputs = ["sum", init("scale", np.ones(width, "<f4"))]
+        if layer and count > 1:
+            inputs.append(init("beta", np.full(width, 0.25, "<f4")))
+        outputs = ["y"]
+        facts["y"] = shape
+        if count >= 3:
+            outputs.extend(["mean", "inv"])
+            facts.update(mean=[1, 1], inv=[1, 1])
+        op = "LayerNormalization" if layer else "RMSNormalization"
+        nodes.append(h.make_node(op, inputs, outputs))
+        if count in (2, 4):
+            outputs.append("sum")
+    elif kind in ("PairwiseDistance", "PairwiseSquaredDistance"):
         feeds = {"x": [2, 8], "b": [3, 8]}
         emit("Unsqueeze", ["x", init("i", [1])], "u", [2, 1, 8])
         emit("Unsqueeze", ["b", init("j", [0])], "v", [1, 3, 8])
         emit("Sub", ["u", "v"], "delta", [2, 3, 8])
-        outputs = [emit("ReduceL2", ["delta", init("d", [2])], "y", [2, 3], keepdims=0)]
+        op = "ReduceL2" if kind == "PairwiseDistance" else "ReduceSumSquare"
+        outputs = [emit(op, ["delta", init("d", [2])], "y", [2, 3], keepdims=0)]
         types.update(dict.fromkeys([*feeds, *facts], 11))
     elif kind == "AttentionLogNormalizer":
         dims = [1, 1, 4, 4]
@@ -317,14 +347,16 @@ def case(kind, root, projection_pairs=2):
         outputs = [project("gated", "y"), "present"]
     elif kind == "Sibling":
         outputs = [project("x", "b"), project("x", "a")][::-1]
-    elif kind == "SwiGlu":
+    elif kind in ("SwiGlu", "SwiGluNoDown"):
         emit("SwiGLU", [project("x", "a"), project("x", "b")], "hidden", shape)
-        outputs = [project("hidden", "y")]
+        outputs = [project("hidden", "y") if kind == "SwiGlu" else "hidden"]
     elif kind == "Bias":
         bias = init("bias", rng.normal(size=width).astype("<f4"))
         outputs = [emit("Add", [project("x", "a"), bias], "y", shape)]
     else:
-        outputs = [emit("Gelu", [project("x", "a")], "y", shape)]
+        op = "Swish" if kind == "EpilogueSwish" else "Gelu"
+        attrs = {"approximate": "tanh"} if kind == "EpilogueTanh" else {}
+        outputs = [emit(op, [project("x", "a")], "y", shape, **attrs)]
 
     def tensor(name, dims):
         return h.make_tensor_value_info(name, types.get(name, 1), dims)
@@ -356,13 +388,21 @@ def case(kind, root, projection_pairs=2):
         else:
             dtype = {10: "<f2", 11: "<f8"}.get(types.get(name), "<f4")
             arrays[name] = rng.uniform(-1, 1, dims).astype(dtype)
+        if kind == "GuardedSwish":
+            # The Where branch must repair the otherwise undefined -inf * 0.
+            arrays[name][0, :3] = [-np.inf, -2.0, 2.0]
         arrays[name].tofile(path)
         args.extend(["--input", f"{name}={path}"])
-    args.extend(reference_args(reference_model(proto), arrays, root))
+    # Only the masked intermediate is undefined. reference_args rejects
+    # any non-finite final value, including an incorrectly routed guard.
+    with np.errstate(invalid="ignore" if kind == "GuardedSwish" else "warn"):
+        args.extend(reference_args(reference_model(proto), arrays, root))
     return args
 
 
 def rule_key(kind):
+    if kind in VARIANTS:
+        kind = VARIANTS[kind][0]
     if kind in PORTABLE:
         return f"shared/OpFusion.{kind}"
     if kind in PACKED:
@@ -370,9 +410,23 @@ def rule_key(kind):
     return f"cpu/Cpu{kind}" + ("" if kind == "SiblingProjectionMerge" else "Fusion")
 
 
+def disabled_plan(kind, inputs):
+    # Exact ablation leaves smaller fusions eligible. Otherwise every
+    # source operator must survive, including repeated nodes and domains.
+    if kind in PORTABLE:
+        return PORTABLE[kind][1]
+    source = load(inputs[inputs.index("--model") + 1]).graph
+    ops = [f"{node.domain}::{node.op_type}" for node in source.node]
+    if kind in ("SwiGlu", "SwiGluNoDown"):
+        return [f"{DOMAIN}::BlockQuantizedMultiMatMul", *ops[2:]]
+    return ops
+
+
 def measure(args, inputs, kind, bench):
     key = rule_key(kind)
-    if kind in PORTABLE:
+    if kind in VARIANTS:
+        ops = [VARIANTS[kind][1]]
+    elif kind in PORTABLE:
         ops = [PORTABLE[kind][0]]
     else:
         ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
@@ -412,6 +466,9 @@ def measure(args, inputs, kind, bench):
     if result.returncode:
         raise SystemExit(f"{key} exited {result.returncode}\n{result.stdout}")
     active, control, replay = map(json.loads, result.stdout.splitlines())
+    if args.runs and active["profile"] != "release":
+        raise ValueError("timed CPU evidence requires a release nxrt-bench")
+    expected_control = disabled_plan(kind, inputs)
     counts = [
         (row["stats"][key]["changed"], row["stats"][key]["skipped"])
         for row in (active, control)
@@ -424,12 +481,14 @@ def measure(args, inputs, kind, bench):
         or replay["bytes"] < 1
         or active["plan"] != plan
         or active["plan"] == control["plan"]
-        # Disabling the longer rule must leave the smaller fusion eligible.
-        or (kind in PORTABLE and control["plan"] != PORTABLE[kind][1])
+        or control["plan"] != expected_control
+        or control["observed_rules"] != [key]
+        or set(control["reference_max_abs"]) != {"default", "disabled"}
         or counts != [(1, 0), (0, 1)]
     ):
         raise SystemExit(
             f"{key} failed verification {counts} {active['plan']} {control['plan']} {control['status']}"
+            f" expected {plan} vs {expected_control}"
         )
     evidence = (active["plan"], control["plan"], replay["outputs"],
                 active["stats"][key], control["stats"][key], control["max_abs"], active["profile"])
@@ -443,8 +502,8 @@ def check(args, root, kind):
               for arm in order]
     control, evidence = trials[0]
     plan, disabled, outputs, _, _, error, profile = evidence
-    row = dict(rule=rule_key(kind), profile=profile, plan=plan, control=disabled,
-               reloaded_outputs=outputs, max_abs=error)
+    row = {"case": kind, "rule": rule_key(kind), "profile": profile, "plan": plan, "control": disabled,
+               "reloaded_outputs": outputs, "max_abs": error}
     row["reference_max_abs"] = control["reference_max_abs"]
     if args.baseline_bench:
         if any(trace != evidence for _, trace in trials[1:]):
@@ -471,7 +530,7 @@ def reject_bad_references(bench, root):
 
     def reject(paths, expected):
         flags = [arg for path in paths for arg in ("--reference-output", path)]
-        run = subprocess.run(cmd + flags, capture_output=True, text=True)
+        run = subprocess.run(cmd + flags, capture_output=True, text=True, check=False)
         if run.returncode == 0 or expected not in run.stderr or '"default_ms"' in run.stdout:
             raise SystemExit(f"invalid reference was not rejected as expected: {run.stderr} {run.stdout}")
 
@@ -495,6 +554,8 @@ if __name__ == "__main__":
     parser.add_argument("--projection-pairs", type=int, default=2,
                         help="independent packed gate/up pairs in the Projection fixture")
     options = parser.parse_args()
+    if options.runs < 0:
+        parser.error("--runs must be nonnegative")
     if options.projection_pairs < 1:
         parser.error("--projection-pairs must be positive")
     if options.baseline_bench and options.runs <= 0:
@@ -514,7 +575,7 @@ if __name__ == "__main__":
         if not options.runs:
             reject_bad_references(options.bench, Path(directory))
         failures = []
-        for rule in (*PACKED, *OTHER, *PORTABLE):
+        for rule in (*PACKED, *OTHER, *PORTABLE, *VARIANTS):
             try:
                 check(options, Path(directory), rule)
             except (SystemExit, RuntimeError, KeyError, ValueError) as exc:
