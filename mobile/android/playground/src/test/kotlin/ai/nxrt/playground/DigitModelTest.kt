@@ -54,6 +54,6 @@ class DigitModelTest {
         } else model.artifact.install(File(requireNotNull(source)), temp.root)
         val pixels = FloatArray(784)
         for (y in 4..23) for (x in 13..15) pixels[28 * y + x] = 1f
-        assertEquals(1, entry().classify(pixels))
+        assertEquals(1, entry().classify(pixels).winner)
     }
 }

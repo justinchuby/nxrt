@@ -414,6 +414,39 @@ print("NXRT state handoff passed")
 #if CHECK_GENAI
 import NXRTGenAI
 
+// Run the same graph through the public metadata contract of the packaged SDK.
+do {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let metadata = file.deletingLastPathComponent().appendingPathComponent("tests/workflow/inference_metadata.json")
+  try FileManager.default.copyItem(at: metadata, to: root.appendingPathComponent("inference_metadata.json"))
+  try FileManager.default.copyItem(at: file, to: root.appendingPathComponent("model.onnx.textproto"))
+  let workflow = try await Workflow.load(root)
+  let input = feeds["X"]!
+  do {
+    do {
+      _ = try await workflow.run(["X": input], outputs: ["scores"])
+      preconditionFailure("Workflow accepted a raw graph port")
+    } catch is NXRTError {}
+    for pass in 0...1 {
+      if pass == 1 { try await workflow.reset() }
+      let outputs = try await workflow.run(["pixels": input], outputs: ["scores"])
+      let scores = try outputs["scores"]?.floats()
+      precondition(scores == [0, 0, 2, 3])
+    }
+  } catch {
+    await workflow.close()
+    throw error
+  }
+  await workflow.close()
+  do {
+    try await workflow.reset()
+    preconditionFailure("Closed workflow accepted reset")
+  } catch is NXRTError {}
+  print("NXRT workflow verified")
+}
+
 let package = file.deletingLastPathComponent().appendingPathComponent("generation.nxrtpackage")
 let events = try await GenerationModel.withModel(package) { decoder in
   var result: [GenerationEvent] = []

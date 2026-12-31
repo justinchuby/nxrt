@@ -1,10 +1,22 @@
 import NXRT
 import SwiftUI
 
+enum PlaygroundStyle {
+  static let ink = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark
+      ? UIColor(red: 0.65, green: 0.70, blue: 1, alpha: 1)
+      : UIColor(red: 0.23, green: 0.29, blue: 0.84, alpha: 1)
+  })
+  static let paper = Color(uiColor: UIColor { traits in
+    traits.userInterfaceStyle == .dark ? .systemGroupedBackground
+      : UIColor(red: 0.973, green: 0.972, blue: 0.961, alpha: 1)
+  })
+}
+
 @main
 struct PlaygroundApp: App {
   var body: some Scene {
-    WindowGroup { PlaygroundRoot() }
+    WindowGroup { PlaygroundRoot().tint(PlaygroundStyle.ink) }
   }
 }
 
@@ -29,8 +41,8 @@ private struct PlaygroundRoot: View {
         }
       } else if let admission {
         TabView {
-          Handwriting(admission: admission).tabItem { Label("Digits", systemImage: "pencil.tip") }
-          Models(admission: admission).tabItem { Label("Models", systemImage: "shippingbox") }
+          Explore(admission: admission).tabItem { Label("Explore", systemImage: "square.grid.2x2.fill") }
+          NavigationStack { Models(admission: admission) }.tabItem { Label("Models", systemImage: "shippingbox") }
           StateLab(admission: admission, accepting: accepting).tabItem { Label("State Lab", systemImage: "arrow.triangle.branch") }
           TensorLab(admission: admission).tabItem { Label("Tensor Lab", systemImage: "waveform.path.ecg") }
         }
