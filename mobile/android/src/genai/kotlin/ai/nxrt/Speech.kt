@@ -73,14 +73,7 @@ class SpeechModel internal constructor(private val live: () -> Long) {
             StreamNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
                 timing, resample, maxWindowSamples, queueItems, inputBytes, outputBytes)
         }
-        stream(run, onMetrics, { handle ->
-            var position = options.origin
-            source.collect { pcm ->
-                val end = Math.addExact(position, pcm.size.toLong())
-                if (!StreamNative.send(handle, position, pcm)) throw InputClosed()
-                position = end
-            }
-        }, ::readCaption)
+        stream(run, onMetrics, { source.sendPCM(it, options.origin) }, ::readCaption)
     }
 
     private fun readCaption(run: Long): CaptionWindow? {
@@ -178,6 +171,9 @@ internal object StreamNative {
     external fun startMap(model: Long, input: ByteArray, output: ByteArray, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
+    external fun prepareTransducer(model: Long)
+    external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
+    external fun nextStep(run: Long, header: LongArray): ByteArray?
     external fun prepare(model: Long)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
         timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
@@ -212,5 +208,32 @@ class UploadModel internal constructor(private val live: () -> Long) {
             }, { handle -> StreamNative.uploadNext(handle, keys.size) })
         }.single()
         return keys.zip(result.asList()).toMap()
+    }
+}
+
+private suspend fun Flow<FloatArray>.sendPCM(run: Long, origin: Long) {
+    var position = origin
+    collect { pcm ->
+        val end = Math.addExact(position, pcm.size.toLong())
+        if (!StreamNative.send(run, position, pcm)) throw InputClosed()
+        position = end
+    }
+}
+
+data class TranscriptStep(val delta: String, val elapsedNs: Long, val flushing: Boolean)
+
+class TransducerModel internal constructor(private val live: () -> Long) {
+    /** Collect once per independent recording on the model owner. Append every delta in order. */
+    fun steps(source: Flow<FloatArray>, sampleRate: Int, maxWindowSamples: Int, lineBreakAfter: Int = 0,
+              queueItems: Int = 2, inputBytes: Int = 1024 * 1024, outputBytes: Int = 1024 * 1024,
+              onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TranscriptStep> = flow {
+        val run = StreamNative.startTransducer(live(), sampleRate, maxWindowSamples, lineBreakAfter,
+            queueItems, inputBytes, outputBytes)
+        stream(run, onMetrics, { source.sendPCM(it, 0) }) { handle ->
+            val header = LongArray(3)
+            val bytes = StreamNative.nextStep(handle, header)
+            if (header[0] == 3L) throw CancellationException("Transducer cancelled")
+            bytes?.let { TranscriptStep(it.decodeToString(throwOnInvalidSequence = true), header[1], header[2] != 0L) }
+        }
     }
 }

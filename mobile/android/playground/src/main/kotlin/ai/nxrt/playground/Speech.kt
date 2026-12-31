@@ -116,18 +116,6 @@ internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.HostAdmission
     }
 }
 
-internal inline fun <T> Context.withFeatures(host: ai.nxrt.HostAdmission, stage: String, asset: String, block: (Stage) -> T): T {
-    val graph = File.createTempFile("features", ".onnx.textproto", cacheDir)
-    return try {
-        assets.open(asset).use { input ->
-            graph.outputStream().use { input.copyTo(it) }
-        }
-        Stage.open(stage, graph.absolutePath, maxLoadBytes = 30_000_000, admission = host).use(block)
-    } finally {
-        graph.delete()
-    }
-}
-
 @Composable
 internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
                       openStory: ((String) -> Unit)?, openTicket: ((String) -> Unit)?,

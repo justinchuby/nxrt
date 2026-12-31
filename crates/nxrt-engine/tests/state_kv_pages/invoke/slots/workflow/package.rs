@@ -3011,3 +3011,79 @@ graph {
     assert_eq!(out[0].shape, [4]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NXRT_TRANSDUCER with pinned programs, vocabulary and zh/en/ja.f32"]
+fn transducer_packet_parity() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        application::{
+            InspectedModel, Session, StreamOutcome,
+            transport::{Delivery, Limits},
+        },
+        transcription::{paired::PcmPacket, transducer::Request},
+    };
+    let root = std::path::PathBuf::from(std::env::var("NXRT_TRANSDUCER")?);
+    let mut audio = Vec::new();
+    for lang in ["zh", "en", "ja"] {
+        let bytes = fs::read(root.join(format!("{lang}.f32")))?;
+        audio.extend(
+            bytes
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap())),
+        );
+        audio.extend(std::iter::repeat_n(0., 32000));
+    }
+    let mut session = Session::<Request>::prepare(
+        move || InspectedModel::inspect(&root, Default::default())?.prepare_transducer(),
+        None,
+    )?;
+    let mut reference = None;
+    for size in [1600, 4093] {
+        let mut run = session.start(Request {
+            sample_rate: 16000,
+            max_window_samples: 32000.try_into()?,
+            line_break_after: Some(30.try_into()?),
+            input: Limits {
+                items: 400.try_into()?,
+                bytes: 2400000.try_into()?,
+            },
+            output: Limits {
+                items: 1.try_into()?,
+                bytes: 4096.try_into()?,
+            },
+        })?;
+        for (i, v) in audio.chunks(size).enumerate() {
+            run.input
+                .try_send(PcmPacket {
+                    offset: (i * size) as u64,
+                    samples: v.into(),
+                })
+                .unwrap();
+        }
+        run.input.finish();
+        let mut steps = Vec::new();
+        loop {
+            let epoch = run.control.epoch();
+            match run.output.try_next() {
+                Delivery::Pending => run.control.wait(epoch),
+                Delivery::Publication(s) => steps.push((s.delta.clone(), s.flushing)),
+                Delivery::Terminal(status) => {
+                    assert!(matches!(&*status, StreamOutcome::Completed), "{status:?}");
+                    break;
+                }
+                Delivery::End => panic!("missing transducer outcome"),
+            }
+        }
+        let text = steps.iter().map(|s| s.0.as_str()).collect::<String>();
+        eprintln!("{size}: {text}");
+        assert_eq!(steps.iter().filter(|s| !s.1).count(), 100);
+        for word in ["研究", "LIGHT", "看板"] {
+            assert!(text.contains(word), "{word} in {text}");
+        }
+        if let Some(expected) = &reference {
+            assert_eq!(&steps, expected);
+        }
+        reference = Some(steps);
+    }
+    Ok(())
+}

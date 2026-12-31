@@ -11,6 +11,7 @@ public final class Model: Sendable {
     public let availability: Availability
 
     fileprivate let speech: SpeechCapability?
+    public let transducer: TransducerCapability?
 
     private enum Key: String, CodingKey { case entry, contract, version, availability }
     private enum Field: String, CodingKey { case io }
@@ -21,6 +22,12 @@ public final class Model: Sendable {
       contract = try data.decode(String.self, forKey: .contract)
       version = try data.decode(UInt32.self, forKey: .version)
       availability = try data.decode(Availability.self, forKey: .availability)
+      if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
+        transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(TransducerCapability.self, forKey: .io)
+      } else {
+        transducer = nil
+      }
       if contract == "pkg.nxrt.speech.encoder_decoder", version == 1,
          availability.status == "needs_preparation" {
         speech = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -269,4 +276,16 @@ public struct PublicationModel: Sendable {
   }
 
   public func close() async { await model.close() }
+}
+
+public struct TransducerCapability: Decodable, Sendable {
+  public let sampleRate: UInt32
+  public let hop: Int
+  public let window: Int
+  public let flush: Int
+
+  private enum CodingKeys: String, CodingKey {
+    case sampleRate = "sample_rate"
+    case hop, window, flush
+  }
 }

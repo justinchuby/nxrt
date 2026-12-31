@@ -105,16 +105,7 @@ public struct SpeechModel: Sendable {
   ) async throws -> T where Source.Element == [Float] {
     let run = try await model.worker.perform { try StreamRun($0, options) }
     return try await run.scope(onMetrics, produce: {
-      var offset = options.origin
-      for try await samples in source {
-        try Task.checkCancellation()
-        let (end, overflow) = offset.addingReportingOverflow(UInt64(samples.count))
-        guard !overflow else { throw NXRTError("PCM sample position overflow.") }
-        let start = offset
-        let accepted = try await blocking { try run.send(samples, at: start) }
-        if !accepted { return }
-        offset = end
-      }
+      try await run.producePCM(source, origin: options.origin)
     }, read: { try run.next() }, body)
   }
 }
@@ -562,6 +553,85 @@ private extension StreamRun {
       if status == 3 { throw CancellationError() }
       if status != 0 { return nil }
       try check(nxrt_stream_wait(consumer), "Waiting for upload outputs")
+    }
+  }
+}
+
+extension Model {
+  public func prepareTransducer() async throws -> TransducerModel {
+    try await worker.perform { try check(nxrt_prepare_transducer($0), "Preparing transducer") }
+    return TransducerModel(model: self)
+  }
+}
+
+public struct TranscriptStep: Sendable {
+  public let delta: String
+  public let elapsed: Duration
+  public let flushing: Bool
+}
+
+public struct TransducerModel: Sendable {
+  fileprivate let model: Model
+
+  /// Each run starts a new recording. Append all deltas in order, including the flush.
+  public func withSteps<Source: AsyncSequence & Sendable, T: Sendable>(
+    _ source: Source, sampleRate: UInt32, maxWindowSamples: Int, lineBreakAfter: Int = 0,
+    queueItems: Int = 2, inputBytes: Int = 1024 * 1024, outputBytes: Int = 1024 * 1024,
+    onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<TranscriptStep>) async throws -> T
+  ) async throws -> T where Source.Element == [Float] {
+    guard maxWindowSamples > 0, lineBreakAfter >= 0, queueItems > 0, inputBytes > 0, outputBytes > 0 else {
+      throw NXRTError("Choose positive transducer limits and a nonnegative blank gap.")
+    }
+    let run = try await model.worker.perform { model in
+      var handle: OpaquePointer?
+      var limits = NxrtStreamLimits(input_items: queueItems, input_bytes: inputBytes,
+                                    output_items: queueItems, output_bytes: outputBytes)
+      try check(nxrt_start_transducer(model, sampleRate, maxWindowSamples, lineBreakAfter, &limits, &handle),
+                "Starting transducer")
+      return try StreamRun(handle: handle)
+    }
+    return try await run.scope(onMetrics, produce: {
+      try await run.producePCM(source, origin: 0)
+    }, read: { try run.nextStep() }, body)
+  }
+}
+
+private extension StreamRun {
+  func producePCM<Source: AsyncSequence & Sendable>(_ source: Source, origin: UInt64) async throws
+    where Source.Element == [Float] {
+    var offset = origin
+    for try await samples in source {
+      try Task.checkCancellation()
+      let (end, overflow) = offset.addingReportingOverflow(UInt64(samples.count))
+      guard !overflow else { throw NXRTError("PCM sample position overflow.") }
+      let start = offset
+      let accepted = try await blocking { try self.send(samples, at: start) }
+      if !accepted { return }
+      offset = end
+    }
+  }
+
+  func nextStep() throws -> TranscriptStep? {
+    guard readLock.try() else { throw NXRTError("Use one transducer reader at a time.") }
+    defer { readLock.unlock() }
+    if closed { return nil }
+    while true {
+      var status: Int32 = 0
+      var event: OpaquePointer?
+      var info = NxrtStepInfo()
+      try check(nxrt_transducer_next(run, &event, &info, &status), "Reading transducer output")
+      if let event {
+        defer { nxrt_release_transducer_step(event) }
+        let bytes = UnsafeBufferPointer(start: info.text, count: info.text_len)
+        guard let text = String(bytes: bytes, encoding: .utf8) else {
+          throw NXRTError("Expected a UTF-8 delta. Check the native SDK version.")
+        }
+        return TranscriptStep(delta: text, elapsed: .nanoseconds(info.elapsed_ns), flushing: info.flushing != 0)
+      }
+      if status == 3 { throw CancellationError() }
+      if status != 0 { return nil }
+      try check(nxrt_stream_wait(consumer), "Waiting for transducer output")
     }
   }
 }

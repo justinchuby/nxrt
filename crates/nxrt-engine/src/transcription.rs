@@ -2,6 +2,7 @@
 pub mod acoustic;
 pub mod generative;
 pub mod paired;
+pub mod transducer;
 pub mod utterances;
 use crate::{Engine, GenerateOptions, GeneratePrompt, GenerateRequest, PipelineGenerateRequest};
 use anyhow::{Context, ensure};

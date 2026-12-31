@@ -84,7 +84,7 @@ final class RunMetricsTests: XCTestCase {
   }
 
   func testCaptionTiming() {
-    var timing = CaptionTiming()
+    var timing = CaptionTiming(hop: .milliseconds(320))
     XCTAssertNil(timing.factor)
     XCTAssertTrue(timing.summary.isEmpty)
     timing.record(.milliseconds(160))

@@ -233,6 +233,9 @@ enum ModelState {
     Preview(Box<nxrt_engine::application::Session<nxrt_engine::application::Preview>>),
     Upload(Box<nxrt_engine::application::Session<nxrt_engine::application::UploadRequest>>),
     TensorStream(Box<nxrt_engine::application::Session<nxrt_engine::application::TensorMap>>),
+    Transducer(
+        Box<nxrt_engine::application::Session<nxrt_engine::transcription::transducer::Request>>,
+    ),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }

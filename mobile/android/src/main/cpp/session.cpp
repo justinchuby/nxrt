@@ -889,6 +889,51 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_StreamNative_nextTensor(
     });
 }
 
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareTransducer(JNIEnv *env, jobject, jlong model) {
+    guarded<int>(env, [&] {
+        check(env, nxrt_prepare_transducer(reinterpret_cast<NxrtModel *>(model)));
+        return 0;
+    });
+}
+
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTransducer(
+    JNIEnv *env, jobject, jlong model, jint rate, jint window, jint gap, jint items, jint input, jint output) {
+    return guarded<jlong>(env, [&] {
+        if (rate <= 0 || window <= 0 || gap < 0 || items <= 0 || input <= 0 || output <= 0)
+            throw std::invalid_argument("Use a nonnegative blank gap and positive transducer limits and sample rate");
+        const NxrtStreamLimits limits = {static_cast<size_t>(items), static_cast<size_t>(input),
+                                         static_cast<size_t>(items), static_cast<size_t>(output)};
+        auto holder = std::make_unique<StreamRun>();
+        check(env, nxrt_start_transducer(reinterpret_cast<NxrtModel *>(model), rate, window, gap, &limits, &holder->run));
+        check(env, nxrt_stream_waiter(holder->run, &holder->input));
+        check(env, nxrt_stream_waiter(holder->run, &holder->output));
+        return reinterpret_cast<jlong>(holder.release());
+    });
+}
+
+extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_nextStep(
+    JNIEnv *env, jobject, jlong ptr, jlongArray header) {
+    return guarded<jbyteArray>(env, [&]() -> jbyteArray {
+        auto &r = *reinterpret_cast<StreamRun *>(ptr);
+        for (;;) {
+            NxrtTransducerStep *step = nullptr;
+            NxrtStepInfo info{};
+            int32_t status = 0;
+            check(env, nxrt_transducer_next(r.run, &step, &info, &status));
+            if (!status) {
+                check(env, nxrt_stream_wait(r.output));
+                continue;
+            }
+            std::unique_ptr<NxrtTransducerStep, decltype(&nxrt_release_transducer_step)>
+                release(step, nxrt_release_transducer_step);
+            const jlong fields[] = {status, static_cast<jlong>(info.elapsed_ns), info.flushing};
+            env->SetLongArrayRegion(required(header), 0, 3, fields);
+            checked(env);
+            return step ? bytes(env, info.text, info.text_len) : nullptr;
+        }
+    });
+}
+
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepare(JNIEnv *env, jobject, jlong model) {
     guarded<int>(env, [&] {
         check(env, nxrt_prepare_speech(reinterpret_cast<NxrtModel *>(model)));
