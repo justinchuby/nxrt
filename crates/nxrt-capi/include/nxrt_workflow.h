@@ -51,6 +51,23 @@ typedef struct NxrtCaptionInfo {
 } NxrtCaptionInfo;
 
 /*
+ Peaks include leased payloads. Blocked counts measure attempts, including
+ retries. Times are nanoseconds, or -1 when the interval was not observed.
+ */
+typedef struct NxrtSpeechMetrics {
+  size_t input_peak_items;
+  size_t input_peak_bytes;
+  uint64_t input_accepted;
+  uint64_t input_blocked;
+  size_t output_peak_items;
+  size_t output_peak_bytes;
+  uint64_t output_accepted;
+  uint64_t output_blocked;
+  int64_t first_publication_ns;
+  int64_t cancellation_to_outcome_ns;
+} NxrtSpeechMetrics;
+
+/*
  Open a CPU workflow directory or package. Null entry selects the root.
  Set capacity to zero for ordinary directory execution. A positive slot
  capacity, an explicit entry or an archive selects the managed loader
@@ -279,6 +296,15 @@ struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
                                        int32_t *status,
                                        int32_t *has_end,
                                        uint64_t *end);
+
+/*
+ Snapshot the run without draining publications. A waiter retained across
+ run release can read the final metrics after the owner has settled.
+ # Safety
+ Borrow a live waiter and a disjoint writable metrics slot through return.
+ */
+struct NxrtStatus *nxrt_speech_metrics(const struct NxrtSpeechWait *wait,
+                                       struct NxrtSpeechMetrics *out);
 
 #ifdef __cplusplus
 }

@@ -9,6 +9,10 @@ has independent input and output credit. Take an epoch before trying an operatio
 and wait on that epoch only after observing pending work or backpressure.
 Drop a lease to return its credit. Finish the sender to drain. Dropping an
 unfinished sender or the reader requests cancellation.
+`Control::metrics` takes a consistent snapshot of both queues, first
+publication and accepted cancellation to owner resolution. Item and byte
+peaks include outstanding leases. Blocked attempts count retries.
+They do not measure capture overruns or total process memory.
 
 [Paired speech](../../crates/nxrt-engine/src/transcription/paired/window.rs)
 offers windowed recognition through `SpeechModel::stream`. Supply contiguous
