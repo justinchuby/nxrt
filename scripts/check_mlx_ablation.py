@@ -10,14 +10,27 @@ from pathlib import Path
 
 import numpy as np
 import onnx
-from ablation_outputs import paired_timings, reference_args
+from ablation_outputs import paired_timings, reference_args, repeated_timings
 from onnx import TensorProto as T
 from onnx import helper as h
 from onnx import numpy_helper
 
+# Vary route occupancy across the tiled kernel boundaries. The first
+# dimension of W is the number of experts. K and N remain 256 and 128.
+GROUPED = {
+    f"qdq_grouped_m{m}_e{experts}_s{selections}": (m, experts, selections)
+    for m, experts, selections in [
+        (1, 2, 1), (1, 2, 2), (2, 2, 2), (4, 2, 2), (8, 2, 2),
+        (15, 2, 2), (16, 2, 2), (32, 2, 2), (2, 8, 2), (8, 8, 2), (32, 8, 2),
+    ]
+}
+
 
 def fixture(kind, root):
     # Dyadic weights and small integral dot products make zero tolerance meaningful.
+    m, experts, selections = GROUPED.get(kind, (2, 2, 2))
+    if kind in GROUPED:
+        kind = "qdq_grouped"
     empty = kind.startswith("empty_")
     kind = kind.removeprefix("empty_")
     rng = np.random.default_rng(32)
@@ -71,7 +84,7 @@ def fixture(kind, root):
         rows = 0 if empty else 1
         emit("MatMul", [put("x", values((rows, 128)), True), w], [rows, 128])
     else:
-        shape = [2, 256, 128] if kind in ("grouped", "qdq_grouped") else [128, 256]
+        shape = [experts, 256, 128] if kind in ("grouped", "qdq_grouped") else [128, 256]
         if kind.startswith("qdq"):
             codes = put("codes", rng.integers(-16, 16, shape, np.int8), True)
             w = emit("DequantizeLinear", [codes, put("scale", np.array(1/32, np.float32))], shape)
@@ -84,9 +97,10 @@ def fixture(kind, root):
             ids = np.array([] if empty else [-1, 0, 4], np.int64)
             emit("Gather", [w, put("ids", ids, True)], [len(ids), 256])
         elif kind in ("grouped", "qdq_grouped"):
-            x = put("x", values((2, 256)), True)
-            ids = put("ids", np.array([[0, 1], [1, 0]], np.int64), True)
-            emit("GroupedMatMul", [x, w, ids], [2, 2, 128])
+            x = put("x", values((m, 256)), True)
+            routes = np.arange(m, dtype=np.int64)[:, None] + np.arange(selections, dtype=np.int64)
+            ids = put("ids", routes % experts, True)
+            emit("GroupedMatMul", [x, w, ids], [m, selections, 128])
         elif kind == "conv":
             w = emit("Reshape", [w, ints(128, 256, 1, 1)], [128, 256, 1, 1])
             batch = 0 if empty else 1
@@ -222,10 +236,10 @@ def check_host(directory):
             if actual.dtype != expected.dtype or not np.array_equal(actual.ravel(), expected):
                 raise RuntimeError(f"{path.name}: ONNX output disagrees with the host weight oracle")
             count += 1
-        for kind in [*CASES, "empty_gather", "empty_conv", "empty_lut4"]:
+        for kind in [*CASES, *GROUPED, "empty_gather", "empty_conv", "empty_lut4"]:
             path, feeds = fixture(kind, Path(tmp))
             references(path, feeds, None)
-    print(f"Validated {count} weight references and {len(CASES) + 3} base graph signatures")
+    print(f"Validated {count} weight references and {len(CASES) + len(GROUPED) + 3} graph signatures")
 
 
 def expected_plans(path, kind, rule, kernel):
@@ -253,7 +267,7 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
     replayable = kind != "grouped" and not kind.startswith("empty_")
     if replayable:
         cmd.append("--verify-reload")
-    if args.baseline_library:
+    if args.baseline_library or args.repeat > 1:
         cmd.append("--output-digest")
     env = os.environ.copy()
     # Opaque regions prove capture but cannot attest to individual kernel dispatches.
@@ -317,7 +331,7 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
             if not math.isfinite(value) or value <= 0:
                 raise RuntimeError(f"{label}: invalid {metric} {value}")
             row[metric] = value
-        if args.baseline_library:
+        if args.baseline_library or args.repeat > 1:
             for arm in ("default", "disabled"):
                 row[f"{arm}_output_sha256"] = off.get(f"{arm}_output_sha256")
     return row, evidence
@@ -330,11 +344,11 @@ def check(args, root, kind, rule, kernel, source=None):
     else:
         path, feeds = fixture(kind, root)
     feeds.extend(references(path, feeds, root))
-    if not args.baseline_library:
+    if not args.baseline_library and args.repeat == 1:
         result, _ = measure(args, kind, rule, kernel, args.library, label, path, feeds)
     else:
         # Only the plugin changes. Keep the bench, model and input bytes fixed.
-        order = "ABBA"
+        order = "ABBA" if args.baseline_library else "B" * args.repeat
         trials = [measure(args, kind, rule, kernel, args.baseline_library if arm == "A" else args.library,
                           label, path, feeds) for arm in order]
         result, reference = trials[0]
@@ -344,7 +358,11 @@ def check(args, root, kind, rule, kernel, source=None):
         if any(("default_ms" in row) != ("default_ms" in result) for row, _ in trials):
             raise RuntimeError(f"{label}: inconsistent timing eligibility")
         if "default_ms" in result:
-            result.update(paired_timings((row for row, _ in trials), order))
+            rows = [row for row, _ in trials]
+            if args.baseline_library:
+                result.update(paired_timings(rows, order))
+            else:
+                result.update(repeated_timings(rows, args.runs, feeds.count("--reference-output")))
     print(json.dumps(result), flush=True)
 
 
@@ -356,9 +374,18 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--strict-session", help="MLX strict_session test executable for all weight banks")
     parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
+    parser.add_argument("--repeat", type=int, default=1,
+                        help="fresh bench processes per case for one plugin")
+    parser.add_argument("--case", action="append", default=[], help="exact case label, repeatable")
+    parser.add_argument("--grouped-sweep", action="store_true", help="only run the QDQ route occupancy sweep")
     args = parser.parse_args()
+    if args.grouped_sweep and (args.strict_session or args.check_host):
+        parser.error("--grouped-sweep uses synthetic fixtures without bank exports")
+    if args.repeat < 1 or (args.repeat > 1 and (args.runs <= 0 or args.baseline_library)):
+        parser.error("--repeat must be positive and repeats require one plugin and positive --runs")
+    remaining = set(args.case)
     if args.check_host:
-        if args.bench or args.library or args.strict_session or args.runs or args.baseline_library:
+        if args.bench or args.library or args.strict_session or args.runs or args.baseline_library or args.case:
             parser.error("--check-host cannot certify plugin or timing paths, use it alone")
         check_host(args.check_host)
         raise SystemExit(0)
@@ -369,16 +396,26 @@ if __name__ == "__main__":
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
         cases = {**CASES, **{"empty_" + k: CASES[k] for k in ("gather", "conv", "lut4")}}
+        if args.grouped_sweep:
+            cases = dict.fromkeys(GROUPED, CASES["qdq_grouped"])
         for kind, (rule, kernel) in cases.items():
+            if args.case and kind not in remaining:
+                continue
+            remaining.discard(kind)
             try:
                 check(args, Path(tmp), kind, rule, kernel)
             except (RuntimeError, KeyError, ValueError) as exc:
                 failures.append(f"{kind}: {exc}")
         if args.strict_session:
             for kind, rule, kernel, source in source_cases(args, Path(tmp)):
+                if args.case and source.stem not in remaining:
+                    continue
+                remaining.discard(source.stem)
                 try:
                     check(args, Path(tmp), kind, rule, kernel, source)
                 except (RuntimeError, KeyError, ValueError) as exc:
                     failures.append(f"{source.stem}: {exc}")
+    if remaining:
+        failures.append(f"Cases not run (bank fixtures require --strict-session): {sorted(remaining)}")
     if failures:
         raise SystemExit("\n".join(failures))

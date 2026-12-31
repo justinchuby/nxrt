@@ -4846,3 +4846,69 @@ active median was lower than the disabled median.
 This single-build comparison measures rule ablation. The 50 cases with
 no observed improvement need repeated measurements before changing
 selection. These data cannot establish cross-build regression bounds.
+
+#### Repeatability of rule ablation (#6928 P5)
+
+The CPU, Drift, Drift spatial and MLX Python gates accept
+`--runs 100 --repeat 5` for single-build timing. Each repeat starts a
+fresh bench process on identical feeds. The bench alternates which arm
+runs first on each iteration, so even counts balance order. A process
+reports each arm's median. The scripts retain those pairs and take the
+median of the active/disabled ratios. Below one favors the active rule.
+Do not divide medians from independently sorted arms. Each arm must
+reproduce its own qualified output digests across processes and each
+case must keep the same plans and counters. Cross-build mode retains
+its own ordering. Use separate invocations for these two questions.
+
+On the M5 Ultra macOS VM, repeat the 50 MLX cases from the preceding
+sweep where active time was at least disabled time. Append one
+`--case LABEL` per selected case to the strict command above, replacing
+`--runs 51` with `--runs 100 --repeat 5`. For example, select labels from
+a saved JSONL sweep with
+
+```sh
+jq -r 'select(has("default_ms") and .default_ms >= .disabled_ms) | .case' sweep.jsonl
+```
+
+Of the 50, 27 improved in all five processes and 46 had a median ratio
+below one. PackedGemm iq1_s, PackedMatMul iq3_xxs and PackedMatMul q8_k
+had median ratios 1.011, 1.010 and 1.007 with mixed signs. Only
+`qdq_grouped` was slower in all five (ratios 1.065, 1.030, 1.043,
+1.050 and 1.069). Both arms recorded 100 prebind hits per process.
+This is a selected subset of one sweep. A single slow observation
+does not establish a regression or justify changing dispatch.
+
+To isolate routing geometry, run with the release bench and plugin,
+omitting the bank exporter. The following sweep uses runtime INT8 codes,
+scalar scale 1/32, FP32 X, K=256, N=128 and expert ID
+`(row + selection) % experts`.
+
+```sh
+tq run python scripts/check_mlx_ablation.py --bench "$B/nxrt-bench" \
+  --library "$B/libnxrt_ep_mlx.dylib" --grouped-sweep --runs 100 --repeat 5
+```
+
+With two experts and two selections, M=1, 2, 4, 8, 15, 16 and 32
+gave median active/disabled ratios of 1.052, 1.062, 1.055, 1.064,
+1.046, 1.059 and 1.093 respectively. One row and one selection gave
+1.068. With eight experts and two selections, M=2, 8 and 32 gave
+1.020, 1.004 and 1.056. All 55 process pairs matched the ONNX reference
+exactly and passed public replay. 53 were slower with the tiled kernel.
+
+This N-contiguous layout goes through the grouped tiled selector.
+It validates live IDs, groups rows by expert and creates route, expert
+and offset arrays. The slowdown also occurs at eight rows per expert
+with a full tile. The sweep does not isolate metadata construction,
+launch overhead or arithmetic, and does not cover persistent banks.
+Do not extrapolate to larger banks or bypass route validation.
+
+The CPU and Drift scripts also ran with `--runs 10 --repeat 2` using a
+release bench built with `ablate-drift` at 2ac0c14ed. The 29 CPU cases
+and four Drift spatial cases passed. The default Metal archive run of
+the Drift main suite failed after TensorScatterPair-linear printed its
+successful rewrite replay. The process exited with SIGBUS while
+`BinaryArchiveEntry` released a Metal archive. The gate rejected that
+process. With `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=0`, the full 64-model
+matrix passed (64 rewrite, 56 compiler and 56 plugin checks, maximum
+absolute difference 9.54e-7). These short runs validate the harness.
+The default archive teardown failure remains open.

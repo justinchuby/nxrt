@@ -1,4 +1,4 @@
-"""Qualify paired timings against both runs of the reference build."""
+"""Qualify repeated rule timings and paired build comparisons."""
 
 import math
 import re
@@ -24,6 +24,27 @@ def paired_outputs(trials, expected_count=None):
                 if before != after:
                     raise RuntimeError(f"trial {index} {arm} output {slot} changed dtype, shape or bytes")
     return reference
+
+
+def repeated_timings(trials, runs, expected_count):
+    """Compare the enabled path with its control within each fresh process."""
+    rows = list(trials)
+    if len(rows) < 2 or runs < 1:
+        raise RuntimeError("repeated timings need multiple processes and positive runs")
+    result = paired_outputs(rows, expected_count)
+    for key in ("default_ms", "disabled_ms"):
+        samples = [row[key] for row in rows]
+        if not all(math.isfinite(x) and x > 0 for x in samples):
+            raise RuntimeError(f"invalid {key} samples: {samples}")
+        result[key] = samples
+    for key in ("kernel_cache", "default_startup", "disabled_startup"):
+        if any(key in row for row in rows):
+            result[key] = [row.get(key) for row in rows]
+    ratios = [row["default_ms"] / row["disabled_ms"] for row in rows]
+    if not all(math.isfinite(x) and x > 0 for x in ratios):
+        raise RuntimeError(f"invalid active/disabled ratios: {ratios}")
+    return dict(result, runs_per_process=runs, active_over_disabled=ratios,
+                median_ratio=statistics.median(ratios))
 
 
 def paired_timings(trials, order, expected_count=None):

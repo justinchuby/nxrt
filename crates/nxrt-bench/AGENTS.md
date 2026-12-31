@@ -85,3 +85,9 @@ enabled versus disabled comparisons, replay or cross-build digests.
 Emit the independently checked enabled result before attempting a
 disabled control. A refused control must retain its unsupported status
 and cannot contribute a paired timing or disabled numerical result.
+
+For repeated rule ablation, qualify each process against the independent
+reference and compare like-arm output digests before reporting timing.
+Preserve active/disabled pairings within each process. Keep these ratios
+separate from cross-build order and never count refused controls as
+timing samples.
