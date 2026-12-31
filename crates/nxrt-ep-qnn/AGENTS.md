@@ -45,8 +45,11 @@ recipes explicitly. Derive physical packing and widening on the target.
 Never serialize a compiled kernel, provider identity or vendor handle.
 Recheck every port and geometry on reload. An already lowered call must
 not increment source discovery counters. For each new non-weight QDQ signature,
-check independent expected codes after source compilation, ONNX reload
-and mock context restore. Execute the captured vendor parameters and
+check independent expected codes after source compilation, exact and
+applicable family disable, ONNX reload and mock context restore. Drop
+the source before decoding. Prove the prior context and runtime have
+expired before restoring with only the binary and owned I/O metadata.
+Reject a mismatched backend and truncated binary before retry. Execute the captured vendor parameters and
 check every output port. A mock fallback that fills zeros cannot establish
 numerical correctness.
 Keep QAIRT hardware evidence separate.

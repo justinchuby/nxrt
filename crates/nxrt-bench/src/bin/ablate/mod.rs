@@ -338,6 +338,39 @@ impl Args {
             self.device == 0 || matches!(self.ep.as_str(), "cuda" | "amdgpu"),
             "nonzero --device requires cuda or amdgpu"
         );
+        let sweep = self.fusion == "all";
+        let mut groups = Vec::new();
+        // Explicit controls depend only on the discovered catalog. Reject
+        // invalid requests before touching a model or executing a baseline.
+        if !sweep {
+            let mut selected = Vec::new();
+            for token in self.fusion.split(',') {
+                let found: Vec<_> = rules
+                    .iter()
+                    .filter(|r| {
+                        r.optional()
+                            && (!self.exact || r.descriptor().2 != "family")
+                            && (token == "all-off"
+                                || r.descriptor().1 == token
+                                || r.descriptor().2 == token
+                                || format!("{}/{}", r.key().0, r.key().1) == token)
+                    })
+                    .cloned()
+                    .collect();
+                ensure!(
+                    !found.is_empty(),
+                    "unknown or non-ablatable rule/group {token}, check --list"
+                );
+                ensure!(
+                    found.len() == 1 || !found.iter().any(|r| r.key().1 == token),
+                    "ambiguous rule {token}, qualify with owner/name"
+                );
+                selected.extend(found);
+            }
+            selected.sort_unstable();
+            selected.dedup();
+            groups.push(selected);
+        }
         let path = self
             .model
             .as_ref()
@@ -393,8 +426,6 @@ impl Args {
         }
         println!("{active}");
         drop(active);
-        let sweep = self.fusion == "all";
-        let mut groups = Vec::new();
         if sweep {
             for r in rules
                 .iter()
@@ -412,34 +443,6 @@ impl Args {
                     );
                 }
             }
-        } else {
-            let mut selected = Vec::new();
-            for token in self.fusion.split(',') {
-                let found: Vec<_> = rules
-                    .iter()
-                    .filter(|r| {
-                        r.optional()
-                            && (!self.exact || r.descriptor().2 != "family")
-                            && (token == "all-off"
-                                || r.descriptor().1 == token
-                                || r.descriptor().2 == token
-                                || format!("{}/{}", r.key().0, r.key().1) == token)
-                    })
-                    .cloned()
-                    .collect();
-                ensure!(
-                    !found.is_empty(),
-                    "unknown or non-ablatable rule/group {token}, check --list"
-                );
-                ensure!(
-                    found.len() == 1 || !found.iter().any(|r| r.key().1 == token),
-                    "ambiguous rule {token}, qualify with owner/name"
-                );
-                selected.extend(found);
-            }
-            selected.sort_unstable();
-            selected.dedup();
-            groups.push(selected);
         }
         let mut failures = 0;
         for group in groups {

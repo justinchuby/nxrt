@@ -34,7 +34,7 @@ def audit():
         blocks[owner] = block
     pattern = r'^\s*(\w+),\s*"([\w.+-]+)",\s*"(\w+)"(?:,\s*\("([^"]+)",\s*"([^"]+)"\))?;'
     for owner, block in blocks.items():
-        entries = re.findall(pattern, block.split("}", 1)[0], re.M)
+        entries = re.findall(pattern, block.split("}", 1)[0], re.MULTILINE)
         if not entries:
             errors.append(f"{owner}: no rules")
         for variant, name, group, parent, family in entries:
@@ -91,9 +91,8 @@ def audit():
             # LocalSwish is a separate, opt-in EP pass.
             configured = re.search(r"\b(?:rules|r)\.with_ablation\(", joined)
             for variant, (label, role) in shared.items():
-                if role == "standard" and variant != "LocalSwish":
-                    if bool(configured) != (variant in imports[owner]):
-                        errors.append(f"{owner}: check StandardOpFusion selector {variant}")
+                if role == "standard" and variant != "LocalSwish" and bool(configured) != (variant in imports[owner]):
+                    errors.append(f"{owner}: check StandardOpFusion selector {variant}")
         for variant, provider, name, group in rows:
             if owner != provider:
                 continue
@@ -124,37 +123,36 @@ def smoke(binary, registry, mlx_library=None, drift_library=None, amdgpu_library
         if forbidden.intersection(row):
             raise SystemExit(f"Unexpected timing in qualification report {row}")
 
-    # Only adapters compiled into the default diagnostic binary are available.
-    for ep in ("cpu", "qnn"):
-        listing = subprocess.check_output([binary, "ablate", "--ep", ep, "--list"], text=True)
-        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
-        expected = registry[ep]
-        if expected != observed:
+    def catalog(ep, expected, *flags):
+        cli = [binary, "ablate", "--ep", ep, *flags]
+        listing = subprocess.check_output([*cli, "--list"], text=True)
+        entries = list(map(json.loads, listing.splitlines()))
+        observed = {(row["owner"], row["rule"]) for row in entries}
+        if expected != observed or len(observed) != len(entries):
             raise SystemExit(f"{ep} inconsistent CLI entries {sorted(expected ^ observed)}")
+        # No model or hardware is needed to reject a non-ablatable request.
+        for row in entries:
+            if row["group"] not in ("required", "opaque", "cleanup", "family"):
+                continue
+            key = f'{row["owner"]}/{row["rule"]}'
+            exact = ["--exact"] if row["group"] == "family" else []
+            probe = subprocess.run([*cli, "--fusion", key, "--verify-only", *exact],
+                                   check=False, capture_output=True, text=True)
+            if probe.returncode == 0 or probe.stdout or f"non-ablatable rule/group {key}" not in probe.stderr:
+                raise SystemExit(f"Expected preflight rejection of {key}, got {probe}")
 
-
+    for ep in ("cpu", "qnn"):
+        catalog(ep, registry[ep])
     if amdgpu_library:
-        # The strict adapter runs provider-local passes only. Shared optimizer
-        # families advertised by the linked EP are not Device controls.
-        listing = subprocess.check_output(
-            [binary, "ablate", "--ep", "amdgpu", "--plugin",
-             "--library", amdgpu_library, "--list"], text=True)
-        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
+        # The strict adapter exposes only provider-local passes.
         expected = {key for key in registry["amdgpu"] if key[0] == "amdgpu"}
-        if observed != expected:
-            raise SystemExit(f"AMDGPU plugin catalog mismatch {sorted(expected ^ observed)}")
+        catalog("amdgpu", expected, "--plugin", "--library", amdgpu_library)
         print("Verified the strict AMDGPU plugin catalog without HIP")
-
     if drift_library:
-        # Discovery must work without opening an accelerator runtime or
-        # compiling a provider-specific adapter into the benchmark.
-        listing = subprocess.check_output(
-            [binary, "ablate", "--ep", "ml_drift", "--plugin",
-             "--library", drift_library, "--list"], text=True)
-        observed = {(row["owner"], row["rule"]) for row in map(json.loads, listing.splitlines())}
-        if observed != registry["drift"]:
-            raise SystemExit(f"Drift plugin catalog mismatch {sorted(observed ^ registry['drift'])}")
+        catalog("ml_drift", registry["drift"], "--plugin", "--library", drift_library)
         print("Verified the Drift plugin catalog without a backend")
+    if mlx_library:
+        catalog("mlx", registry["mlx"], "--plugin", "--library", mlx_library)
 
     # Minimal ModelProto. Every length and varint in this fixture fits one byte.
     def field(n, data):
@@ -216,7 +214,7 @@ def smoke(binary, registry, mlx_library=None, drift_library=None, amdgpu_library
                                for row in (active, control))):
                 raise SystemExit(result)
             mlx[mlx.index("shared/Activation")] = "mlx/MlxRegional"
-            probe = subprocess.run([*mlx, "--exact"], capture_output=True, text=True)
+            probe = subprocess.run([*mlx, "--exact"], check=False, capture_output=True, text=True)
             inactive = json.loads(probe.stdout.splitlines()[-1])
             check_untimed(inactive)
             if not probe.returncode or inactive["status"] != "unverified":
