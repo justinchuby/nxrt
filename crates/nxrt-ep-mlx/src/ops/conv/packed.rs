@@ -16,7 +16,7 @@ pub(crate) fn profile(
         && pads.is_none_or(|v| v.len() == 2 * (weight.len() - 2) && v.iter().all(|&p| p == 0))
 }
 
-pub(super) fn execute(
+pub(in crate::ops) fn execute(
     ctx: &mut TranslationContext,
     node: &NodeDesc,
 ) -> Result<Option<mlx::mlx_array>, MlxError> {

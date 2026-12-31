@@ -272,3 +272,62 @@ fn lookup4_reloads_without_decoder_or_source_graph() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+mod weight_cases;
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
+    use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
+    for op in weight_cases::CASES {
+        let bytes = encode_model(&Model::new(&weight_cases::graph(op, true)))?;
+        let graph = load_model_ir_bytes(&bytes, &Default::default())?;
+        drop(bytes);
+        assert_eq!(graph.num_nodes(), 1);
+        let mut run = session(graph).with_context(|| format!("reload {op}"))?;
+        let input = if op == "PackedGather" {
+            Tensor::from_i64(&[1], &[-1])?
+        } else {
+            let mut data = [0f32; 32];
+            data[0] = 1.;
+            let shape: &[usize] = if op == "PackedConv" {
+                &[1, 32, 1, 1]
+            } else {
+                &[1, 32]
+            };
+            Tensor::from_f32(shape, &data)?
+        };
+        let y = run
+            .run(&[("x", &input)])
+            .with_context(|| format!("execute {op}"))?;
+        let expected = weight_cases::expected(op);
+        assert_eq!(y[0].to_vec_f32(), expected, "{op}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built MLX dylib and Metal GPU"]
+fn encoded_consumers_decline_invalid_private_contracts() {
+    use nxrt_ir::Attribute::{Int, Ints};
+    for (op, key, value) in [
+        ("PackedMatMul", "weight_views", Ints(vec![2, 32, 32, 0, 0])),
+        ("PackedGemm", "weight_shape", Ints(vec![31, 32])),
+        ("PackedGroupedMatMul", "device_routes", Int(1)),
+        ("PackedGather", "axis", Int(1)),
+        ("PackedConv", "group", Int(2)),
+        ("QdqMatMul", "weight_transposed", Int(3)),
+        ("QdqGemm", "w_axis", Ints(vec![1])),
+        ("QdqGroupedMatMul", "weight_transposed", Int(1)),
+    ] {
+        let mut graph = weight_cases::graph(op, true);
+        graph
+            .node_mut(NodeId(0))
+            .attributes_mut()
+            .insert(key.into(), value);
+        assert!(
+            session(graph).is_err(),
+            "unexpected admission for {op}.{key}"
+        );
+    }
+}

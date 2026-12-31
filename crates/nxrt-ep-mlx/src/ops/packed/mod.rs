@@ -20,11 +20,11 @@ mod gpu;
 mod iq_tables;
 mod qmm;
 
-pub(super) use fusion::execute;
 pub(crate) use fusion::{
     FusedWeight, GpuLazyRegion, LazyPackedProducers, body_region_rejection, fusion_enabled,
     partition_regions, protected_grouped_regions, recognize,
 };
+pub(super) use fusion::{execute, valid_wire};
 
 const UINT8: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT8;
 const UINT32: ort::ONNXTensorElementDataType = ort::ONNX_TENSOR_ELEMENT_DATA_TYPE_UINT32;

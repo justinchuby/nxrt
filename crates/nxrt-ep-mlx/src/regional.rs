@@ -422,7 +422,9 @@ impl Schedule {
             .collect();
         let mut deferred = HashSet::new();
         for node in nodes {
-            if let Some(pattern) = &node.packed_weight {
+            if node.domain.is_empty()
+                && let Some(pattern) = &node.packed_weight
+            {
                 let (root, mut value) = pattern.deferred_weight(node);
                 let mut remaining = nodes.len() + 1;
                 loop {

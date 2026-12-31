@@ -113,11 +113,6 @@ fn normalize_indices(
 // ---- handlers ----------------------------------------------------------------------------------
 
 fn gather_op(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    if super::packed::execute(ctx, n)? {
-        #[cfg(feature = "fusion-ablation")]
-        ctx.record_dispatch(crate::fusion::packed_rule(n));
-        return Ok(());
-    }
     let idx_host_eligible = match n.inputs[1].source {
         Src::Absent => false,
         Src::Initializer => true,

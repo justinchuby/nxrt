@@ -1,7 +1,9 @@
 //! Private Q/DQ matrix-product recognition. Quantized bytes are device-kernel inputs;
 //! dequantized tensors remain available to other consumers and graph outputs.
 
+mod wire;
 use std::collections::HashMap;
+pub(super) use wire::valid_wire;
 
 use super::float8::Format;
 use super::matmul::fused::{self, KernelKind, Routing};
@@ -948,7 +950,8 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         return Ok(false);
     };
     if pattern.weight_transposed && w.shape.len() != 2
-        || node.op_type == "GroupedMatMul" && node.outputs[0].otype != FLOAT
+        || matches!(node.op_type.as_str(), "GroupedMatMul" | "QdqGroupedMatMul")
+            && node.outputs[0].otype != FLOAT
     {
         return Ok(false);
     }
@@ -958,7 +961,10 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     } else {
         None
     };
-    if pattern.x.is_some() && quantized_x.is_none() && w.float8.is_none() {
+    if pattern.x.is_some()
+        && quantized_x.is_none()
+        && (w.float8.is_none() || !node.domain.is_empty())
+    {
         return Ok(false);
     }
     // Resolve ordinary DQ output for FP8 activations, rather than reading codes as integers.
@@ -972,7 +978,10 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         {
             return Ok(false);
         }
-        if shape.len() > 2 && node.op_type == "MatMul" && w.float8.is_some() {
+        if shape.len() > 2
+            && matches!(node.op_type.as_str(), "MatMul" | "QdqMatMul")
+            && w.float8.is_some()
+        {
             let k = shape[shape.len() - 1];
             let Some(m) = shape[..shape.len() - 1]
                 .iter()
@@ -997,11 +1006,11 @@ pub(super) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
             float8: None,
         }
     };
-    let grouped = node.op_type == "GroupedMatMul";
+    let grouped = matches!(node.op_type.as_str(), "GroupedMatMul" | "QdqGroupedMatMul");
     if w.shape.len() != if grouped { 3 } else { 2 } {
         return Ok(false);
     }
-    let gemm = node.op_type == "Gemm";
+    let gemm = matches!(node.op_type.as_str(), "Gemm" | "QdqGemm");
     let trans_a = gemm && node.ints.get("transA").copied().unwrap_or(0) != 0;
     let trans_b = ((grouped || gemm) && node.ints.get("transB").copied().unwrap_or(0) != 0)
         ^ pattern.weight_transposed;

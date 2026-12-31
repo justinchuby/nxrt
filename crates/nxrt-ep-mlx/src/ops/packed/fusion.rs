@@ -1,7 +1,9 @@
 //! Private packed-weight consumers. Original decode/view nodes remain live for shared outputs.
 
+mod wire;
 use std::collections::HashMap;
 use std::fmt::Write;
+pub(in crate::ops) use wire::valid_wire;
 
 use super::super::matmul::fused::{self, KernelKind, Routing};
 use super::{BFLOAT16, FLOAT, FLOAT16, INT64, PackedFormat, dequantize_input, gpu};
@@ -11,6 +13,7 @@ use crate::sys::{mlx, ort};
 
 #[derive(Clone)]
 struct Permutation {
+    axes: Vec<i64>,
     dimensions: Vec<i32>,
     source_strides: Vec<usize>,
 }
@@ -503,6 +506,7 @@ fn trace_weight(
                 .map(|&axis| weight.shape[axis as usize])
                 .collect();
             weight.permutations.push(Permutation {
+                axes: axes.clone(),
                 dimensions: shape,
                 source_strides: axes.iter().map(|&axis| source[axis as usize]).collect(),
             });
@@ -1276,8 +1280,11 @@ fn product(
     pattern: &FusedWeight,
     packed: mlx::mlx_array,
 ) -> Result<bool, MlxError> {
-    let grouped = node.op_type == "GroupedMatMul";
-    let gemm = node.op_type == "Gemm";
+    let grouped = matches!(
+        node.op_type.as_str(),
+        "GroupedMatMul" | "PackedGroupedMatMul"
+    );
+    let gemm = matches!(node.op_type.as_str(), "Gemm" | "PackedGemm");
     let trans_b = (grouped || gemm) && node.ints.get("transB").copied().unwrap_or(0) != 0;
     let mut x = ctx.resolve(&node.inputs[0])?;
     let dtype = mlx_dtype_from_onnx(node.outputs[0].otype);
@@ -1464,7 +1471,10 @@ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
     let Some(pattern) = &node.packed_weight else {
         return Ok(false);
     };
-    let routed = node.op_type == "GroupedMatMul";
+    let routed = matches!(
+        node.op_type.as_str(),
+        "GroupedMatMul" | "PackedGroupedMatMul"
+    );
     if routed && grouped_empty_output(ctx, node, pattern)? {
         return Ok(true);
     }
@@ -1472,7 +1482,7 @@ pub(crate) fn execute(ctx: &mut TranslationContext, node: &NodeDesc) -> Result<b
         return Ok(false);
     }
     let packed = pattern.payload(ctx)?;
-    let executed = if node.op_type == "Gather" {
+    let executed = if matches!(node.op_type.as_str(), "Gather" | "PackedGather") {
         gather(ctx, node, pattern, packed)?
     } else {
         product(ctx, node, pattern, packed)?

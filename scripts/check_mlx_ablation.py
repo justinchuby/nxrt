@@ -66,7 +66,7 @@ def fixture(kind, root):
         rows = 0 if empty else 1
         emit("MatMul", [put("x", values((rows, 128)), True), w], [rows, 128])
     else:
-        shape = [2, 256, 128] if kind == "grouped" else [128, 256]
+        shape = [2, 256, 128] if kind in ("grouped", "qdq_grouped") else [128, 256]
         if kind.startswith("qdq"):
             codes = put("codes", rng.integers(-16, 16, shape, np.int8), True)
             w = emit("DequantizeLinear", [codes, put("scale", np.array(1/32, np.float32))], shape)
@@ -78,7 +78,7 @@ def fixture(kind, root):
         if kind == "gather":
             ids = np.array([] if empty else [-1, 0, 4], np.int64)
             emit("Gather", [w, put("ids", ids, True)], [len(ids), 256])
-        elif kind == "grouped":
+        elif kind in ("grouped", "qdq_grouped"):
             x = put("x", values((2, 256)), True)
             ids = put("ids", np.array([[0, 1], [1, 0]], np.int64), True)
             emit("GroupedMatMul", [x, w, ids], [2, 2, 128])
@@ -87,6 +87,11 @@ def fixture(kind, root):
             batch = 0 if empty else 1
             x = put("x", values((batch, 256, 1, 4)), True)
             emit("Conv", [x, w, put("bias", values(128))], [batch, 128, 1, 4])
+        elif kind == "qdq_both":
+            codes = put("x_codes", rng.integers(-8, 8, (2, 128), np.int8), True)
+            x = emit("DequantizeLinear", [codes, put("x_scale", np.array(1/16, np.float32)),
+                                           put("x_zero", np.array(2, np.int8))], [2, 128])
+            emit("MatMul", [x, w], [2, 256])
         elif kind in ("matmul", "qdq_matmul"):
             emit("MatMul", [put("x", values((2, 128)), True), w], [2, 256])
         else:
@@ -106,6 +111,8 @@ CASES = {
     "grouped": ("MlxPackedGrouped", "mlx_packed_tiled_matmul"),
     "gather": ("MlxPackedGather", "mlx_packed_gather"),
     "qdq": ("MlxQdq", "mlx_qdq_matvec"),
+    "qdq_grouped": ("MlxQdq", "mlx_qdq_tiled_matmul"),
+    "qdq_both": ("MlxQdq", "mlx_qdq_integer_matmul"),
     "qdq_matmul": ("MlxQdq", "mlx_qdq_tiled_matmul"),
     **{"lut4" + layout + rounding: ("MlxLut4", "lookup4 decode + MLX GEMM" if rounding else "mlx_lookup4_matmul")
        for layout in ("", "_transposed") for rounding in ("", "_fp16", "_bf16")},

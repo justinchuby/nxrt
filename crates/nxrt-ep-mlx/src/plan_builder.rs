@@ -721,6 +721,9 @@ fn build_graph(
         &mut nodes,
         &graph_outputs,
     )?;
+    for node in &mut nodes {
+        crate::ops::weight_call::prepare(node)?;
+    }
     Ok(nodes)
 }
 
