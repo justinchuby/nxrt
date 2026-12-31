@@ -56,3 +56,15 @@ rounding before transpose and the padded final block. A selected call must
 run after serialization without its decoder, matcher or diagnostic flag.
 Validate both a selected call and independently authored graphs. Check
 execution_region for every routed partition in strict plugin tests.
+
+For encoded consumers, register the v1 signature in `ops/weight_call.rs`.
+Use the same private handler for source selections and standalone calls.
+Keep standard handlers free of weight fusion branches. Only source plans
+can use a logical fallback. Never serialize a route proof, host pointer or
+physical stride. Recompute strides from validated axis permutations and
+validate live grouped IDs whenever a local TopK proof is unavailable.
+
+Extend the shared weight cases with a source graph, an independently
+authored private call and a numerical oracle. Exercise the selected call
+after ONNX serialization and source destruction on Metal. Reject malformed
+private attributes via the exclusive Native plugin.

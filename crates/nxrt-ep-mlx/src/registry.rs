@@ -413,6 +413,7 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::shape::register(registry);
     crate::ops::matmul::register(registry);
     crate::ops::lut4::register(registry);
+    crate::ops::weight_call::register(registry);
     // signal/random/recurrent/ssm/misc/controlflow
     crate::ops::signal::register(registry);
     crate::ops::random::register(registry);
@@ -437,22 +438,30 @@ fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::stragglers::register(registry); // stragglers
 }
 
-/// Run-time dispatch: find the handler for a node and translate it.
-pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
-    let handler = registry()
-        .find_entry(&n.domain, &n.op_type, n.since_version)
+fn registered_handler(domain: &str, op: &str, version: i32) -> Result<OpHandler, MlxError> {
+    registry()
+        .find_entry(domain, op, version)
         .map(|e| e.handler)
         .ok_or_else(|| {
+            let display = if domain.is_empty() { "ai.onnx" } else { domain };
             format!(
-                "MLX: no translation for op {}::{} at opset {}. Convert standard ONNX to opset 29 before lowering",
-                if n.domain.is_empty() {
-                    "ai.onnx"
-                } else {
-                    &n.domain
-                },
-                n.op_type,n.since_version
+                "MLX: no translation for op {display}::{op} at opset {version}. Convert standard ONNX to opset 29 before lowering"
             )
-        })?;
+        })
+}
+
+pub(crate) fn source_handler(node: &NodeDesc) -> Result<OpHandler, MlxError> {
+    registered_handler(&node.domain, &node.op_type, node.since_version)
+}
+
+/// Run-time dispatch: find the handler for a node and translate it.
+pub fn translate(ctx: &mut TranslationContext, n: &NodeDesc) -> Result<(), MlxError> {
+    use crate::ops::weight_call;
+    let handler = if let Some(op) = weight_call::selected_name(n) {
+        registered_handler(weight_call::DOMAIN, op, 1)?
+    } else {
+        source_handler(n)?
+    };
     // Bracket the handler so it can declare (via ctx.mark_fast/mark_composed) which path it took;
     // the tracer then surfaces composed (fallback) paths prominently. Near-zero cost when tracing
     // is off: `op_timer_start`/`record_op_path` early-return on the atomic enable flag.

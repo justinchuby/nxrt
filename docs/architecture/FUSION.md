@@ -1924,9 +1924,67 @@ The source and replay checks exercise different boundaries.
   The latter launches a separate decode. The tests distinguish those
   receipts even when numerical outputs happen to coincide.
 
-Independent serialized replay of QDQ and packed consumers remains open.
-Their descriptors retain the source operands for fallback and grouped
-routing needs a fresh validation of the live index bounds.
+#### Encoded MLX consumers at version 1
+
+[Weight signatures](../../crates/nxrt-ep-mlx/src/ops/weight_call.rs) define
+eight operators in `pkg.nxrt._private.mlx`. Both the selected source
+operation and the standalone node dispatch through the same private
+registration. The plan builder compiles the ONNX fields into bound kernel
+arguments once. The source plan retains logical operands when it can
+fall back to the standard handler. A standalone call with unsupported
+live geometry reports an error. It cannot refer back to a decoder.
+
+| Operator | Ordered input slots |
+| --- | --- |
+| PackedMatMul | X, bank |
+| PackedGemm | X, bank, optional C |
+| PackedGroupedMatMul | X, bank, indices, optional bias |
+| PackedGather | bank, indices |
+| PackedConv | X, bank, optional bias |
+| QdqMatMul | X, W codes, W scale, optional W zero, optional X scale, optional X zero |
+| QdqGemm | QdqMatMul slots, optional C |
+| QdqGroupedMatMul | QdqMatMul slots, indices, optional bias |
+
+The [packed schema](../../crates/nxrt-ep-mlx/src/ops/packed/fusion/wire.rs)
+uses a rank-one UINT8 bank. `bank_format` and `bank_shape` describe
+DequantizePacked storage. `weight_shape` describes the final logical
+operand. Each optional `weight_views` record stores rank, the dimensions
+before a transpose and the permutation. Each reshape preserves element
+count. Each axis occurs once. The compiler derives the strides.
+PackedGather selects rows and PackedConv supports ungrouped pointwise
+filters. PackedGroupedMatMul never expands the whole bank. Only a proof
+from the local graph can authorize the device routing shortcut. Reloaded
+calls validate live IDs.
+
+The [QDQ schema](../../crates/nxrt-ep-mlx/src/ops/qdq/wire.rs) uses FP32
+scales. X contains codes when X scale is present. Otherwise X contains
+floating activations. Optional `w_axis`, `x_axis`, `w_block_size` and
+`x_block_size` follow the respective DequantizeLinear operands.
+`weight_transposed` applies after decoding and the output-precision cast,
+before consumer attributes such as Gemm transB. Preserve holes before
+later ports. Omitted trailing optional slots are accepted.
+
+Reproduce with a release plugin built with `fusion-ablation` on Apple
+Silicon. Run local GPU jobs through the shared default queue.
+
+```sh
+cargo build -p nxrt-ep-mlx --release --features fusion-ablation
+tq run cargo test -p nxrt-ep-mlx --features fusion-ablation --lib -- --test-threads=1
+tq run env NXRT_MLX_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_mlx.dylib" cargo test -p nxrt-ep-mlx --features fusion-ablation --test strict_session -- --ignored --test-threads=1
+```
+
+- `all_weight_selections_run_after_source_destruction` selects all eight
+  source graphs, exports the actual ports and attributes, drops the
+  source plan and rebuilds each one-node model on a fresh Metal stream.
+  The scalar oracle distinguishes row order, column order and experts.
+- `encoded_consumers_reload_without_weight_producers` independently
+  constructs each private graph and checks execution through an exclusive
+  Native plugin. `encoded_consumers_decline_invalid_private_contracts`
+  covers a rejected model per operator, including a forged route attribute.
+- These replay cases cover GGUF Q8_0 and INT8 with nonzero zero points.
+  FP8, packed four-bit QDQ and every other GGUF format still need their
+  own independent replay evidence. This is operator replay inside the EP.
+  It does not export an arbitrary mixed partition from nxrt-bench.
 
 ### QNN QDQ region selection and evidence
 
