@@ -1,6 +1,7 @@
 //! Exercise the actual post-binding revision. No source IDs, plan, staged
 //! counters or primitive handles cross this serialization boundary.
 use super::*;
+mod controls;
 
 pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<Graph> {
     let path = std::env::var_os(crate::BACKEND_PATH)
@@ -10,6 +11,7 @@ pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<G
     let info = device.info()?;
     let subgroup = info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let limit = crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT;
+    controls::check(&backend.primitive_api, &source, expected, limit)?;
     let bytes = {
         let api = Api {
             ablation: device.api().ablation.staged(),

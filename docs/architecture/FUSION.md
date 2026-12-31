@@ -2217,8 +2217,30 @@ the decoded expert call can reconstruct its packed bank version. The
 resize call must recover the flat OIHW port from its own layout. Cache
 casts can use the existing packed reader only for compatible, exclusive
 attention inputs. Remaining unsupported mixed graphs still need planning.
-These checks do not establish ablation, speed or cross-device coverage
-for every signature. Serialization and export pruning are test-only.
+Serialization and export pruning are test-only.
+
+The [source control matrix](../../crates/nxrt-ep-drift/src/drift/graph/replay/controls.rs)
+runs before serialization in all 17 post-binding fixtures. Each arm
+compiles the same source with a fresh observed policy and the provider's
+pass registry. Each of 19 optional rules must produce the declared change
+count, zero changes when disabled, the corresponding skips and a distinct
+compiled partition. LinearAttention checks four controls independently,
+including two sum-of-squares dispatches. SparseAttention checks both
+IndexVisibility and DriftSparseIndices. The required DriftAffineDecode
+keeps its original dispatch and identical plan even when requested off
+in the internal test policy.
+
+| Source calls | Evidence in addition to the numerical replay fixture |
+| --- | --- |
+| ConvChannelParts, ConvInputPrefix, Filter, GroupSwish, LinearAttention, ResizeConv, StreamProjectionSlices, TokenMajorConv, Writeback | Compare every FP32 output in both plans with deterministic input data, using absolute and relative tolerance 1e-5. |
+| NormalizedRouter | Compare weights with the same tolerance and INT64 routing indices bit for bit. |
+| PackedRhsScores, RoutedExpert, SharedDown, SparseAttention, StreamTail | Plan and counter checks only for disablement. The original replay fixtures use specialized inputs. |
+| AffineEmbedding, AffineProjection | Required decoder invariance, no disabled kernel comparison. |
+
+Run the exact `replay_tests` array in [Drift CI](../../.github/workflows/drift-ep.yml)
+with the fusion-ablation release build and Metal backend. The CI gate
+checks the executed test count. These checks do not measure throughput
+or demonstrate cross-device support.
 
 #### Stream and visibility replay
 
