@@ -1,0 +1,22 @@
+{
+  "name": "inside-inference",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "vite",
+    "build": "vite build && node offline.mjs",
+    "test": "npm run build && node tour-test.mjs && node test.mjs"
+  },
+  "dependencies": {
+    "@fontsource-variable/inter": "^6.0.2",
+    "@fontsource/ibm-plex-mono": "^6.0.2",
+    "lucide": "^1.98.0",
+    "three": "^0.188.0",
+    "yaml": "^2.9.1"
+  },
+  "devDependencies": {
+    "playwright-core": "^1.66.1",
+    "prettier": "^3.10.3",
+    "vite": "^8.4.6"
+  }
+}

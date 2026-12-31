@@ -1,0 +1,475 @@
+#explorer,
+#book,
+.exploring :is(main, footer, #returnWorld) {
+  display: none;
+}
+.exploring #book {
+  display: flex;
+}
+body.exploring {
+  height: 100dvh;
+  min-height: 540px;
+  --pad: 3.2vw;
+  background: radial-gradient(ellipse at 55% 40%, #fffef9 12%, #f6f3ea 64%, #ece8dc);
+}
+.exploring header {
+  height: 70px;
+  flex-shrink: 0;
+  border: 0;
+}
+.exploring #explorer {
+  display: block;
+  flex: 1;
+  position: relative;
+  isolation: isolate;
+}
+#worldCanvas {
+  position: absolute;
+  inset: 7% 10% 12% 27%;
+  touch-action: none;
+  transition:
+    left 0.7s,
+    right 0.7s,
+    bottom 0.7s,
+    top 0.7s;
+}
+#worldCanvas:before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  z-index: -1;
+  background:
+    radial-gradient(ellipse 36% 7% at 50% 88%, #40392930, transparent),
+    radial-gradient(ellipse 49% 12% at 50% 88%, #7c674719, transparent);
+}
+#worldCanvas canvas,
+#worldCanvas svg {
+  position: absolute;
+  inset: 0;
+}
+#worldCanvas svg {
+  width: 100%;
+  height: 100%;
+  pointer-events: none;
+  stroke: #626a60;
+  stroke-width: 1;
+  fill: none;
+}
+#worldCanvas .callout {
+  position: absolute;
+  top: 0;
+  left: 0;
+  padding: 6px 10px;
+  border: 1px solid #766b532b;
+  background: #fffdf5f5;
+  border-radius: 5px;
+  font: 500 clamp(11px, 0.87vw, 16px) 'IBM Plex Mono';
+  box-shadow: 0 3px 10px #3e331410;
+  white-space: nowrap;
+}
+#worldCanvas .callout:hover,
+#worldCanvas .lit,
+#explorer button.on,
+#landing button {
+  color: white;
+  background: #225c56;
+}
+#landing {
+  position: absolute;
+  bottom: 6%;
+  left: 0;
+  right: 0;
+  text-align: center;
+  pointer-events: none;
+}
+#landing h1 {
+  font-size: clamp(30px, 3.3vw, 64px);
+  margin: 0 0 22px;
+  letter-spacing: -0.053em;
+}
+#landing button {
+  pointer-events: auto;
+  margin: auto;
+  font-size: 15px;
+  padding: 14px 23px;
+}
+#explorer.sealed #worldCanvas {
+  inset: 0 7% 24%;
+}
+.sealed :is(#inspector, #worldRail, #worldTools, #worldTop, #timeline),
+#explorer:not(.sealed) #landing {
+  display: none !important;
+}
+#worldTop,
+#timeline,
+#worldPath,
+#worldTools,
+#transport,
+.opts {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+#worldTop,
+#timeline {
+  position: absolute;
+  left: var(--pad);
+  right: var(--pad);
+  justify-content: space-between;
+}
+#worldTop {
+  border-top: 1px solid var(--line);
+  top: 0;
+  height: 56px;
+}
+#worldPath {
+  color: #a29e92;
+}
+#worldPath button {
+  font-size: 13px;
+  color: #48655d;
+  padding-inline: 4px;
+}
+#modelPick {
+  font: 500 14px 'Inter Variable';
+  padding: 9px 12px;
+  background: #ffffff6e;
+  border: 1px solid var(--line);
+  border-radius: 7px;
+}
+#inspector {
+  position: absolute;
+  left: var(--pad);
+  width: clamp(260px, 23vw, 418px);
+  top: 10%;
+  bottom: 13%;
+  overflow: auto;
+  scrollbar-width: thin;
+  align-content: center;
+}
+#inspector h2 {
+  font-size: clamp(32px, 3vw, 55px);
+  line-height: 1.05;
+  margin: 14px 0;
+}
+#inspector p {
+  font-size: clamp(14px, 1.09vw, 20px);
+  color: #434942;
+}
+.fact {
+  display: flex;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 7px 0;
+  border-top: 1px solid var(--line);
+  font-size: 13px;
+}
+.fact strong {
+  font: 500 12px 'IBM Plex Mono';
+  color: #265950;
+  overflow-wrap: anywhere;
+  text-align: right;
+}
+.opts {
+  margin: 15px 0;
+  flex-wrap: wrap;
+}
+.opts button,
+#worldTools,
+#timeline > button {
+  border: 1px solid var(--line);
+  background: #ffffff69;
+  border-radius: 7px;
+}
+.opts button,
+.readMore {
+  font-size: 13px;
+  padding: 8px;
+}
+.readMore {
+  color: var(--mint);
+  padding-left: 0;
+}
+.yaml {
+  padding: 10px;
+  background: #efece1;
+  border-radius: 5px;
+  overflow: auto;
+  margin: 8px 0;
+}
+.yaml code,
+.yaml button {
+  display: block;
+  text-align: left;
+  white-space: pre;
+  font: 12px/1.65 'IBM Plex Mono';
+  min-width: 100%;
+  padding: 1px;
+}
+.yaml button {
+  color: #26615b;
+  text-decoration: underline;
+}
+#worldRail {
+  position: absolute;
+  right: var(--pad);
+  top: 45%;
+  transform: translateY(-50%);
+  display: grid;
+  justify-items: end;
+}
+#worldRail button {
+  font-size: 12px;
+  font-weight: 500;
+  color: #696b64;
+  padding: 8px;
+}
+#worldRail button:after {
+  content: '';
+  width: 5px;
+  height: 5px;
+  border: 1px solid currentColor;
+  border-radius: 50%;
+}
+#worldTools {
+  position: absolute;
+  bottom: 15%;
+  right: var(--pad);
+  gap: 0;
+}
+#worldTools button,
+#timeline > button {
+  font-size: 19px;
+  width: 38px;
+  height: 38px;
+}
+#timeline {
+  bottom: 0;
+  height: 10%;
+  min-height: 70px;
+  border-top: 1px solid var(--line);
+}
+#clockline {
+  flex: 1;
+  margin: 0 2vw;
+  min-width: 0;
+}
+#clockline div {
+  display: flex;
+  justify-content: space-between;
+  gap: 12px;
+  font: 12px 'IBM Plex Mono';
+}
+#life {
+  color: var(--muted);
+}
+#time {
+  display: block;
+  accent-color: var(--mint);
+  width: 100%;
+  height: 14px;
+  margin: 6px 0;
+  cursor: ew-resize;
+}
+#transport button {
+  font-size: 18px;
+}
+#transport button:nth-child(2) {
+  background: var(--mint);
+  border-radius: 50%;
+  width: 38px;
+  height: 38px;
+  font-size: 14px;
+  color: white;
+}
+#transport button:last-child {
+  font: 13px 'IBM Plex Mono';
+}
+.preview {
+  display: grid;
+  grid-template-columns: repeat(4, 19px);
+  margin: 10px 0;
+}
+.preview i {
+  height: 19px;
+}
+@media (max-width: 1020px) {
+  #worldCanvas {
+    left: 31%;
+  }
+  #life {
+    display: none;
+  }
+}
+@media (max-width: 810px) {
+  body.exploring {
+    height: auto;
+    min-height: 100svh;
+  }
+  .exploring header {
+    height: 52px;
+    gap: 3px;
+  }
+  .exploring .sub,
+  .exploring header .divider,
+  .exploring #help {
+    display: none;
+  }
+  .exploring header button {
+    font-size: 12px;
+    padding: 5px;
+  }
+  .exploring #brand {
+    font-size: 19px;
+  }
+  #explorer:not(.sealed) {
+    display: flex;
+    flex-direction: column;
+  }
+  #worldTop,
+  #worldRail,
+  #inspector,
+  #timeline,
+  #worldCanvas {
+    position: relative;
+    inset: auto;
+    width: auto;
+    margin-inline: 3vw;
+    transform: none;
+  }
+  #worldTop {
+    order: 0;
+    height: 45px;
+  }
+  #worldPath {
+    overflow: auto;
+    white-space: nowrap;
+  }
+  #worldPath button,
+  #modelPick {
+    font-size: 11px;
+  }
+  #worldRail {
+    display: flex;
+    order: 1;
+    overflow: auto;
+  }
+  #worldRail button {
+    font-size: 11px;
+  }
+  #worldCanvas {
+    order: 2;
+    height: min(47svh, 95vw);
+    margin: 0;
+  }
+  #worldCanvas .callout {
+    font-size: 10px;
+    padding: 4px;
+  }
+  #worldTools {
+    right: 2%;
+    bottom: auto;
+    top: calc(58px + min(47svh, 95vw));
+    z-index: 2;
+  }
+  #worldTools button {
+    width: 26px;
+    height: 26px;
+    font-size: 14px;
+  }
+  #timeline {
+    order: 3;
+    gap: 2px;
+  }
+  #transport button,
+  #timeline > button {
+    padding: 4px;
+    width: 26px;
+  }
+  #transport button:last-child {
+    display: none;
+  }
+  #event {
+    font-size: 10px;
+    overflow-wrap: anywhere;
+  }
+  #inspector {
+    order: 4;
+    overflow: visible;
+    padding: 14px 2% 40px;
+  }
+  #explorer.sealed #worldCanvas {
+    position: absolute;
+    inset: 0 0 26%;
+    height: auto;
+  }
+}
+@media (prefers-reduced-motion: reduce) {
+  #worldCanvas {
+    transition: none;
+  }
+}
+#tourLine,
+.guided #timeline,
+.guided #modelPick {
+  display: none;
+}
+.guided #tourLine {
+  position: absolute;
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  left: var(--pad);
+  right: var(--pad);
+  bottom: 0;
+  height: 10%;
+  min-height: 58px;
+  border-top: 1px solid var(--line);
+}
+#tourLine span {
+  font: 12px 'IBM Plex Mono';
+}
+#tourLine button {
+  border: 1px solid var(--line);
+}
+#inspector .yaml {
+  scrollbar-width: thin;
+}
+@media (max-width: 810px) {
+  .guided #tourLine {
+    order: 3;
+    position: relative;
+    inset: auto;
+    margin: 0 3%;
+    gap: 5px;
+  }
+  #tourLine button:last-child {
+    display: none;
+  }
+}
+.tracing :is(#time, #modelPick) {
+  display: none;
+}
+.tracing #inspector h2 {
+  font-size: clamp(25px, 2.45vw, 42px);
+}
+.tracing #inspector a {
+  font: 12px 'IBM Plex Mono';
+  color: #256158;
+  overflow-wrap: anywhere;
+}
+.tracing #inspector small {
+  letter-spacing: 0.03em;
+  line-height: 1.5;
+}
+.tracing #inspector p {
+  line-height: 1.5;
+  font-size: clamp(14px, 1.01vw, 18px);
+}
+.tracing #transport {
+  font: 14px 'IBM Plex Mono';
+}
+#landing button + button {
+  background: transparent;
+  color: #305b50;
+}

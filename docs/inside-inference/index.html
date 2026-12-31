@@ -1,0 +1,95 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width,initial-scale=1" />
+    <meta name="theme-color" content="#f6f3ea" />
+    <link rel="icon" href="data:," />
+    <title>Inside Inference · NXRT</title>
+  </head>
+  <body>
+    <header>
+      <button id="brand" aria-label="Home">
+        <svg
+          viewBox="0 0 38 36"
+          width="36"
+          fill="none"
+          stroke="currentColor"
+          stroke-width="2.7"
+          stroke-linejoin="round"
+        >
+          <path d="m2 11 17-9 17 9-17 9zM2 18l17 9 17-9M2 25l17 9 17-9" /></svg
+        >NXRT
+      </button>
+      <span class="divider"></span><span class="sub">Architecture Explorer</span>
+      <div class="grow"></div>
+      <button id="returnWorld">Explore 3D</button><button id="book">White paper</button
+      ><button id="index"><i data-lucide="layout-grid"></i> Chapters</button>
+      <button id="help" aria-label="Keyboard shortcuts"><i data-lucide="keyboard"></i></button>
+      <button id="full" aria-label="Fullscreen"><i data-lucide="maximize"></i></button>
+    </header>
+    <section id="explorer" class="sealed">
+      <div id="worldCanvas" aria-label="NXRT interactive machine"></div>
+      <div id="landing">
+        <h1>Any Model, Anywhere.</h1>
+        <button data-action="trace">Trace a decision →</button>
+        <button data-action="overview">Explore freely</button>
+      </div>
+      <div id="worldTop">
+        <div id="worldPath"></div>
+        <select id="modelPick" aria-label="Model">
+          <option value="sd">Stable Diffusion</option>
+          <option value="ace">ACE Music</option>
+          <option value="code">Coding agent</option>
+        </select>
+      </div>
+      <aside id="inspector"></aside>
+      <aside id="worldRail" aria-label="Levels"></aside>
+      <div id="worldTools">
+        <button data-action="reset" aria-label="Reset camera">↺</button
+        ><button data-action="out" aria-label="Zoom out">−</button
+        ><button data-action="in" aria-label="Zoom in">+</button>
+      </div>
+      <div id="tourLine"></div>
+      <div id="timeline">
+        <div id="transport"></div>
+        <div id="clockline">
+          <div><span id="event"></span><span id="life"></span></div>
+          <input id="time" type="range" min="0" aria-label="Execution step" />
+        </div>
+        <button data-action="prev" aria-label="Back">←</button
+        ><button data-action="next" aria-label="Next level">→</button>
+      </div>
+    </section>
+    <main>
+      <article aria-live="polite"></article>
+      <section id="stage" aria-label="Interactive architecture diagram">
+        <div id="scene"></div>
+        <div id="switch"></div>
+        <div id="paper"></div>
+        <div id="lab"></div>
+        <div id="tools">
+          <button id="reset" aria-label="Reset view"><i data-lucide="rotate-ccw"></i></button
+          ><button id="minus" aria-label="Zoom out"><i data-lucide="minus"></i></button
+          ><button id="plus" aria-label="Zoom in"><i data-lucide="plus"></i></button>
+        </div>
+      </section>
+    </main>
+    <footer>
+      <nav aria-label="Presentation progress"></nav>
+      <div class="row">
+        <button id="prev" aria-label="Previous slide"><i data-lucide="arrow-left"></i></button>
+        <button id="play" aria-label="Play presentation"></button>
+        <button id="next" aria-label="Next slide"><i data-lucide="arrow-right"></i></button>
+        <b id="count"></b><span class="divider"></span><span id="chapter"></span>
+        <div class="grow"></div>
+        <button id="notes"><i data-lucide="notebook-text"></i> Field notes</button>
+      </div>
+    </footer>
+    <dialog>
+      <button id="close" aria-label="Close"><i data-lucide="x"></i></button>
+      <div id="panel"></div>
+    </dialog>
+    <script type="module" src="/main.js"></script>
+  </body>
+</html>
