@@ -667,6 +667,9 @@ via three controls:
   Normal process teardown saves the remainder. Between completed graph
   compilations with successful writes, an abrupt exit can leave up to 255
   pipelines to recompile in automatic mode or 31 with an explicit directory.
+  The v2 filename selects indexed archives. Preserve the entire file
+  when staging a package. The index filters out unrelated snapshots
+  before driver lookup. Existing v1 files will be rebuilt on demand.
   Loaded archives are read-only. Each process collects misses in a fresh
   in-memory archive. With automatic cache placement and a free regular slot, Drift
   keeps a successful checkpoint available for lookup and starts a new

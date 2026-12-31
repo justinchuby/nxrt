@@ -3,11 +3,11 @@
 import ctypes
 import hashlib
 import os
-from pathlib import Path
 import re
 import shutil
 import subprocess
 import sys
+from pathlib import Path
 from tempfile import TemporaryDirectory
 
 
@@ -16,13 +16,20 @@ def exercise(command, directory, *tests):
                NXRT_DRIFT_METAL_TIMING="1")
     result = subprocess.run(
         [*command, "--ignored", "--exact", "--nocapture", "--test-threads=1", *tests],
-        env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
+        env=env, check=False, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True,
     )
     log = result.stdout
     records = re.findall(r"drift-metal-binary-cache .* loaded=(\d+) hits=(\d+) misses=(\d+)", log)
     if result.returncode or f"{len(tests)} passed; 0 failed" not in log or not records:
         raise RuntimeError(f"Metal archive test failed for {tests} (exit {result.returncode}). "
                            f"Check the Metal backend and private cache directory.\n{log[-4000:]}")
+    # The final drop can fail after the Rust harness prints its success
+    # summary. Require a single process writer and an observed ARC drain.
+    opened = re.findall(r"drift-metal-archive-open snapshots=(\d+)", log)
+    closed = re.findall(r"drift-metal-archive-closed hits=(\d+) misses=(\d+)", log)
+    if len(opened) != 1 or closed != [records[-1][1:]]:
+        raise RuntimeError(f"Unbalanced archive lifetime for {tests}: "
+                           f"opened={opened} closed={closed} last={records[-1]}")
     print(tests, records[-1])
     return tuple(map(int, records[-1]))
 
@@ -56,7 +63,30 @@ def main(command):
         files = list(Path(directory).glob("*.metallib"))
         if cold[0] or not cold[2] or [p.name for p in files] != [predicted]:
             raise RuntimeError(f"Expected one fresh Metal archive {predicted}, got {files} and {cold}")
-        original = hashlib.sha256(files[0].read_bytes()).digest()
+        # Index metadata must travel in the same file. Test byte copies,
+        # absent keys and unbounded counts without modifying the producer.
+        payload = files[0].read_bytes()
+        count = int.from_bytes(payload[-16:-8], "little")
+        if not 0 < count <= 4096 or payload[-8:] != b"NXRTIDX2":
+            raise RuntimeError("Expected a bounded self-contained Metal pipeline index")
+        prefix = payload[:-(16 + count * 8)]
+        for tag, data in [
+            ("copied", payload),
+            ("absent", prefix),
+            ("unrelated", prefix + bytes(8 * count) + payload[-16:]),
+            ("oversized", payload[:-16] + (4097).to_bytes(8, "little") + payload[-8:]),
+        ]:
+            with TemporaryDirectory(dir=Path.home()) as receiver:
+                staged = Path(receiver, predicted)
+                staged.write_bytes(data)
+                staged.chmod(0o600)
+                loaded, hits, misses = exercise(command, receiver, first)
+                if tag == "copied":
+                    if not loaded or not hits or misses:
+                        raise RuntimeError("Copied archive lost pipeline reuse")
+                elif hits or not misses or loaded != int(tag == "unrelated"):
+                    raise RuntimeError(f"Unexpected archive admission for {tag}: {loaded, hits, misses}")
+        original = hashlib.sha256(payload).digest()
         extended = exercise(command, directory, second)
         if not extended[0] or not extended[2] or hashlib.sha256(files[0].read_bytes()).digest() != original:
             raise RuntimeError(f"Metal must extend the cache without rewriting the loaded file: {extended}")
@@ -74,6 +104,20 @@ def main(command):
         full = exercise(command, directory, first, second)
         if full != warm:
             raise RuntimeError(f"Full cache did not reuse the last mirror: {full} vs {warm}")
+
+        # Repeat warm process teardown with the full archive set. Include
+        # the cache-update shader family seen in the original SIGBUS.
+        scatter = "drift::graph::fixed::tensor_pair::tests::metal_reloaded_tensor_pair_checks_both_caches"
+        with TemporaryDirectory(dir=Path.home()) as reuse:
+            cold_scatter = exercise(command, reuse, scatter)
+            if cold_scatter[0] or not cold_scatter[2]:
+                raise RuntimeError(f"Expected cold scatter compilation, got {cold_scatter}")
+            for _ in range(3):
+                hot = exercise(command, reuse, scatter)
+                if not hot[0] or not hot[1] or hot[2]:
+                    raise RuntimeError(f"Expected warm scatter cache hits, got {hot}")
+        if exercise(command, directory, first, second) != warm:
+            raise RuntimeError("Full archive reuse changed across fresh processes")
 
         # A new compilation must rotate a regular secondary slot even when
         # a mirror is older. Never replace the package or any mirror.

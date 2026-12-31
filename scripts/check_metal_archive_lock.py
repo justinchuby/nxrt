@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Check that a second process can lock the Drift cache during Metal serialization.
 
 Pass a command that compiles fresh pipelines, such as a native Metal test
@@ -8,10 +7,10 @@ binary. The child uses a new private cache. Exit 2 means no usable samples.
 import argparse
 import fcntl
 import os
-from pathlib import Path
 import subprocess
 import tempfile
 import time
+from pathlib import Path
 
 
 def staging(directory: Path) -> bool:
@@ -42,7 +41,7 @@ def probe(directory: Path, command: list[str]) -> int:
             if child.returncode:
                 return child.returncode
     print(f"Metal archive staging samples={samples} lock_available={available}")
-    if staging(directory) or not any(directory.glob("v1-*.metallib")):
+    if staging(directory) or not any(directory.glob("v2-*.metallib")):
         print("Expected a published archive and no pending temporary files")
         return 1
     if not samples:

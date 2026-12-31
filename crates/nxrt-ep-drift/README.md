@@ -115,6 +115,10 @@ archive and use ordinary runtime compilation. The query may probe Metal
 language features. It opens no archive and compiles no model.
 
 Use the same bridge and feature options at query and execution time.
+The v2 cache file includes a bounded pipeline index after the Metal
+payload. Copy its complete bytes. Older unindexed snapshots require a
+fresh compilation. An index match only permits a descriptor probe.
+Metal must still confirm the exact pipeline.
 Check the full prepared target and independently authorize the artifact
 before staging it under the local name in a private directory. The name
 alone cannot establish compatibility or trust. See the
