@@ -7,6 +7,7 @@ use std::collections::BTreeMap;
 pub type Names<T> = BTreeMap<String, T>;
 pub type Parameters = Names<serde_json::Value>;
 
+pub mod builder;
 mod check;
 pub mod feedback;
 mod parse;
