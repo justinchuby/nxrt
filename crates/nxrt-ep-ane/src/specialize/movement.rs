@@ -153,6 +153,12 @@ pub(super) fn video_pad(g: &Source, b: &Builder, pad: &Node, x: &Tensor) -> Resu
     if front == 0 && back == 0 {
         return Ok(b.reshape(&spatial, [n, c, d * height, width])?);
     }
+    // MIL rejects a two-frame replica halo on a singleton time axis.
+    // Repeat the entire spatial plane without changing the boundary ABI.
+    if d == 1 && mode == ane::PadFillMode::Replicate && front + back <= 3 {
+        let frame = b.reshape(&spatial, [n, c, height, width])?;
+        return Ok(b.concat(&vec![&frame; 1 + front + back], 2, false)?);
+    }
     let padded = pad_planes(
         b,
         &spatial,
@@ -699,7 +705,7 @@ pub(super) fn embedding(
     })
 }
 
-fn fixed_indices<'a>(
+pub(super) fn fixed_indices<'a>(
     g: &'a Source<'_>,
     id: ValueId,
     bound: usize,
@@ -723,11 +729,16 @@ pub(super) fn gather_runs(g: &Source, b: &Builder, n: &Node, x: Tensor) -> Resul
     if shape != x.shape() || len == 0 {
         return Err("fixed Gather requires untiled data and nonempty indices".into());
     }
-    let bound = shape[a];
     shape[a] = len;
     if dims(g, n.outputs()[0].unwrap())? != shape {
         return Err("fixed Gather output shape mismatch".into());
     }
+    runs(g, b, id, x, a)
+}
+
+pub(super) fn runs(g: &Source, b: &Builder, id: ValueId, x: Tensor, a: usize) -> Result<Tensor> {
+    let mut shape = x.shape().to_vec();
+    let bound = shape[a];
     let mut runs: Vec<std::ops::Range<usize>> = Vec::new();
     for index in fixed_indices(g, id, bound)? {
         let i = index?;
@@ -764,6 +775,8 @@ pub(super) fn gather_runs(g: &Source, b: &Builder, n: &Node, x: Tensor) -> Resul
 // filter view. No expanded checkpoint or runtime Gather is needed.
 pub(super) fn gather(g: &Source, b: &Builder, n: &Node, target: &[usize]) -> Result<Tensor> {
     let data = input(n, 0)?;
+    // Exact widening commutes with selection, including matrix indices.
+    let data = projection::widened_weight(g, data).unwrap_or(data);
     let source = dims(g, data)?;
     let id = input(n, 1)?;
     let index_shape = dims(g, id)?;
