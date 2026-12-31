@@ -6,6 +6,10 @@ An application interface tells a caller how to use one or more programs.
 The same program may support multiple public views. An interface never
 changes program control flow, state ownership or publication.
 
+See the [optional contract index](../contracts/README.md) for examples of
+typed driver parameters and the [resolution rules](COMPONENTS.md) for
+admitting the underlying steps. A driver cannot grant a step capability.
+
 ## Three ways to use a package
 
 1. Select any `programs` entry and pass typed values directly.

@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T08:46:52-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T09:12:28-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -75,6 +75,12 @@ The current reader uses [v2 profiles](../../crates/nxrt-metadata/src/schema/pack
 Discovery reads bounded metadata before allocating weights. Pin the selected package identity and entry through preparation. A remote catalog can advertise likely capabilities before download. Validate the installed package independently. Stale descriptors must trigger reinspection.
 
 ### Descriptor and resolution rules
+
+Use the [same resolved requirements](COMPONENT_RESOLUTION.md) as managed
+and direct execution. Bind [task contracts](../../specs/contracts/README.md)
+at the application boundary. A driver registered for request assembly
+cannot satisfy a tensor step with the same name. Report the missing
+boundary before the first invocation.
 
 | Projection | Minimum information |
 |---|---|

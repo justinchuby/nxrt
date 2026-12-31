@@ -75,20 +75,10 @@ ports, duplicate bindings, incompatible shapes and accidental aliasing
 are errors. A tensor may have many readers. Each ordinary result name
 has one definition in its scope.
 
-A component has exactly one implementation source.
-
-- **`graph`** names a package-relative ONNX artifact. Bind its interface
-  from the graph. In-memory construction may supply the same graph directly.
-  The graph owns operator imports, computation, types and weight references.
-- **`host`** names a versioned capability such as `org.example.codec.decode@1`.
-  Its registered contract defines ports, typed parameters, effects, retry
-  rules and state access. Resolve it only from trusted host providers. A
-  declaration never grants code-loading, network or filesystem permission.
-
-An optional `slots` map connects logical state to actual graph or host
-ports. An optional `parameters` map supplies contract-validated host
-arguments. Graphs receive algorithm parameters through constants or typed
-inputs. A reusable process composed of steps belongs in a function.
+Each component selects one graph or trusted host implementation. See
+[components](inference/COMPONENTS.md) for the fields, binding rules and
+capability checks. A reusable process composed of steps belongs in a
+function.
 
 ## Execution
 
@@ -109,14 +99,12 @@ observable by a caller and the independence required to combine calls.
 
 ## Extensions and conformance
 
-Versioned references use `namespace.name@revision` with an owned namespace
-and exact revision. No implicit upgrade. An extension entry is keyed by
-that identity and holds `requirement` (`required` by default or `optional`)
-and typed `parameters`. Top-level required extensions apply to every entry.
-Unknown required semantics fail closed. An optional
-extension may be omitted only if execution remains completely defined
-without it. Ignoring an interface never changes its underlying program.
-A package cannot make a required effect optional by relabeling it.
+[Extensions](inference/EXTENSIONS.md) defines version matching, scope and
+failure behavior. A required capability must resolve at its declared
+boundary. [Optional contract families](contracts/README.md) specify the
+additional obligations of hosts that implement them. A core reader can
+ignore an unknown optional declaration only when the remaining behavior
+is completely defined.
 
 A reader must distinguish structural validity, resolved capabilities and
 admission under current resources. Report the entry, failing reference,

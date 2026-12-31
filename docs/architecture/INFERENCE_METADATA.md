@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:51:25-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T09:12:28-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -20,6 +20,11 @@ inputs and run it using components it supports. A developer can also call
 a bare graph and own the loop in code. That path needs no metadata.
 
 ## What travels with the model?
+
+A package declares a contract. The host decides which provider can fulfill
+it in the selected environment. [Component resolution](COMPONENT_RESOLUTION.md)
+traces that decision from discovery to a prepared call. [Optional contracts](../../specs/contracts/README.md)
+keep task semantics out of the core reader.
 
 ```mermaid
 flowchart TD
