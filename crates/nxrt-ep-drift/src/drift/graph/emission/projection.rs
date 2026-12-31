@@ -229,69 +229,6 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn qkv_gate(
-        &mut self,
-        id: NodeId,
-        (sg, kv, q_proj_id): (Q8SplitGate, Q8KvPair, NodeId),
-    ) -> Result<()> {
-        let graph = self.plan.graph;
-        let input_shape = logical_shape(graph, sg.activation)?;
-        let activation = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            sg.activation,
-        )?;
-        let w_q = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            sg.weights,
-        )?;
-        let w_k = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            kv.weights_a,
-        )?;
-        let w_v = bind_value(
-            graph,
-            &mut self.builder,
-            &mut self.inputs.values,
-            kv.weights_b,
-        )?;
-        let out_q_shape = tensor(graph, sg.out0)?.shape();
-        let out_g_shape = tensor(graph, sg.out1)?.shape();
-        let out_k_shape = tensor(graph, kv.out_a)?.shape();
-        let out_v_shape = tensor(graph, kv.out_b)?.shape();
-        let ([a, b], biases) = self.packed_bias(id, [kv.out_a, kv.out_b])?;
-        let (vq, vg, vk, vv) = crate::packed_matmul::emit_graph_q8_qkv_gate(
-            &mut self.builder,
-            graph.node(q_proj_id),
-            &kv.matrix(graph)
-                .ok_or_else(|| invalid("QKV requires matching Q8_0 key and value banks"))?,
-            &activation,
-            &w_q,
-            &w_k,
-            &w_v,
-            &input_shape,
-            sg.groups,
-            sg.half_width,
-            out_q_shape,
-            out_g_shape,
-            out_k_shape,
-            out_v_shape,
-            sg.out1_flat,
-            sg.apply_sigmoid,
-            biases.each_ref().map(Option::as_ref),
-        )?;
-        self.inputs.values.insert(sg.out0, vq);
-        self.inputs.values.insert(sg.out1, vg);
-        self.inputs.values.insert(a, vk);
-        self.inputs.values.insert(b, vv);
-        Ok(())
-    }
-
     pub(super) fn swi_glu_router(
         &mut self,
         id: NodeId,

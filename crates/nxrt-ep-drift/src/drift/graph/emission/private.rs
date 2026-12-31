@@ -186,7 +186,6 @@ operators! {
     Writeback(Writeback) => |ep, id, value| ep.writeback(id, value);
     StreamTail(crate::drift::stream_writeback::ProjectionTail) => |ep, id, value| ep.stream_tail(id, value);
     RotaryRms((RotaryLayout, RotaryLayout)) => |ep, id, value| ep.rotary_rms(id, value);
-    QkvGate((Q8SplitGate, Q8KvPair, NodeId)) => |ep, id, value| ep.qkv_gate(id, value);
     Rotary(crate::drift::rotary_layout::RotaryLayout) => |ep, id, value| ep.rotary(id, value);
     Router(RouterProjection) => |ep, _id, value| ep.router(value);
     RoutedExpert((RouterProjection, Option<(Q8ScalarGate, usize)>)) => |ep, id, (router, down)| ep.routed_expert(id, router, down);
@@ -200,7 +199,6 @@ operators! {
     ResidualRms(crate::drift::prologue_fusion::FusedResidualAddRms) => |ep, _id, value| ep.residual_rms(value);
     NgramHash(crate::drift::prologue_fusion::FusedNgramHash) => |ep, _id, value| ep.ngram_hash(value);
     FlatNorm(FlatStreamRms) => |ep, _id, value| ep.flat_norm(value);
-    SplitProjection(Q8SplitGate) => |ep, id, value| ep.split_projection(id, value);
     HalfPair(Q8HalfPair) => |ep, id, value| ep.half_pair(id, value);
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);

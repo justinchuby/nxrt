@@ -180,7 +180,7 @@ pub(super) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
 // INT64 axes and reshape targets may be Constant nodes. The typed
 // consumer validates their payload. Omit a dispatch only for parameters
 // with no observable result and no other readers.
-fn fixed_parameter(g: &Graph, n: &Node) -> bool {
+pub(super) fn constant_parameter(g: &Graph, n: &Node) -> bool {
     let [Some(id)] = n.outputs() else {
         return false;
     };
@@ -193,8 +193,16 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
         && n.attributes.len() == 1
         && g.try_value(*id)
             .is_some_and(|v| v.dtype() == DataType::Int64)
+        && !g.inputs().contains(id)
+}
+
+// Specialization may encode the final use as an attribute, leaving a dead literal.
+fn fixed_parameter(g: &Graph, n: &Node) -> bool {
+    let [Some(id)] = n.outputs() else {
+        return false;
+    };
+    constant_parameter(g, n)
         && !selection::observable(g, *id)
-        && !g.consumers(*id).is_empty()
         && g.consumers(*id)
             .iter()
             .all(|&user| match fixed::select(g, g.node(user)) {
@@ -472,7 +480,12 @@ pub(super) fn discover<'g>(
         // QKV upgrades take priority. Only surviving pairs own their bias
         // operands. Store them on the wire before freezing the revision.
         for &id in &plan.order {
-            if let Some(op) = plan.quantized.q8_kv_pairs.get_mut(&id) {
+            if let Some(op) = plan
+                .quantized
+                .q8_kv_pairs
+                .get_mut(&id)
+                .or_else(|| plan.quantized.q8_qkv_gates.get_mut(&id).map(|(_, kv)| kv))
+            {
                 op.absorb_bias(
                     graph,
                     id,
@@ -543,8 +556,10 @@ impl<'g> Discovery<'g> {
         }
         schedule.place(&mut self.state.stream_tails, Proof::StreamTail);
         schedule.place(&mut self.gate.rotary_rms_pairs, Proof::RotaryRms);
-        schedule.place(&mut self.quantized.q8_qkv_gates, Proof::QkvGate);
         let mut signatures = HashMap::new();
+        for (id, (q, kv)) in self.quantized.q8_qkv_gates.drain() {
+            schedule.fixed(&mut signatures, id, fixed::Qkv::compose(q, kv).call());
+        }
         for (id, (sw, ports)) in self.quantized.q8_swiglu_routers.drain() {
             schedule.fixed(
                 &mut signatures,
@@ -603,7 +618,9 @@ impl<'g> Discovery<'g> {
         );
         schedule.place(&mut self.terminal.fused_ngram_hashes, Proof::NgramHash);
         schedule.place(&mut self.terminal.flat_norms, Proof::FlatNorm);
-        schedule.place(&mut self.quantized.q8_split_gates, Proof::SplitProjection);
+        for (id, sg) in self.quantized.q8_split_gates.drain() {
+            schedule.fixed(&mut signatures, id, sg.into_node());
+        }
         for (id, kv) in self.quantized.q8_kv_pairs.drain() {
             schedule.fixed(&mut signatures, id, kv.call());
         }

@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod qkv;
+pub(crate) use qkv::{FuseJoint, FuseSplit};
+pub(super) use qkv::{Qkv, Split};
 mod q8_pair;
 pub(crate) use q8_pair::FuseQ8Pair;
 pub(super) use q8_pair::Q8KvPair;
@@ -17,6 +20,24 @@ mod gated_rms;
 pub(super) use gated_rms::{GateLayout, GatedNorm};
 mod permuted_gate;
 pub(super) use permuted_gate::PermutedGate;
+// Match compound consumers without committing unrelated decompositions.
+struct ProjectionView<'a> {
+    view: std::borrow::Cow<'a, Graph>,
+    members: HashMap<NodeId, Vec<NodeId>>,
+}
+fn projection_view(g: &Graph) -> nxrt_ir::graph_rewrite::Result<ProjectionView<'_>> {
+    let proposals = PackedMatMulFusion::selecting(crate::packed_matmul::accepts_graph)
+        .closed_replacements(g)?;
+    let mut view = std::borrow::Cow::Borrowed(g);
+    let mut members = HashMap::new();
+    for proposal in proposals {
+        let id = proposal.replacement.id();
+        members.insert(id, proposal.source_nodes);
+        view.to_mut().replace_node(id, proposal.replacement);
+    }
+    Ok(ProjectionView { view, members })
+}
+
 fn unique_inputs(n: &Node) -> bool {
     n.inputs()
         .iter()
@@ -33,8 +54,10 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
             && source.op_type == "Reshape"
             && slot == 1;
     }
-    call.op_type == "GatedRMS"
-        && source.is_default_domain()
+    matches!(
+        call.op_type.as_str(),
+        "GatedRMS" | "Q8SplitGate" | "Q8QKVGatedProjection"
+    ) && source.is_default_domain()
         && matches!(
             (source.op_type.as_str(), slot),
             ("Reshape", 1) | ("Slice", 1..=4)
@@ -42,6 +65,8 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    Split(Split),
+    Qkv(Qkv),
     KvPair(Q8KvPair),
     ProjectionGate(GatedProjection),
     Packed(Packed),
@@ -60,6 +85,12 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
+        }
+        "Q8SplitGate" => {
+            select_typed_node(&[qkv::SplitKernel], graph, n, graph).map(|k| Kernel::Split(k.op))
+        }
+        "Q8QKVGatedProjection" => {
+            select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
         }
         "Q8ProjectionPair" => {
             select_typed_node(&[q8_pair::Pair], graph, n, graph).map(|k| Kernel::KvPair(k.op))

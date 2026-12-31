@@ -33,6 +33,12 @@ fn check_provider(
         let ops: Vec<_> = candidate
             .nodes()
             .values()
+            .filter(|n| {
+                !plan::constant_parameter(&candidate, n)
+                    || n.outputs().iter().flatten().any(|&id| {
+                        !candidate.consumers(id).is_empty() || selection::observable(&candidate, id)
+                    })
+            })
             .map(|n| n.op_type.as_str())
             .collect();
         if enabled {
@@ -52,6 +58,15 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "Q8SplitGate" => check_provider(&source, Rules::DriftQ8SplitFusion, name, |ops| {
+            assert!(!ops.contains(&name))
+        })?,
+        "Q8QKVGatedProjection" => check_provider(&source, Rules::DriftQ8QkvFusion, name, |ops| {
+            assert!(
+                ops.contains(&"Q8SplitGate") && ops.contains(&"Q8ProjectionPair"),
+                "{ops:?}"
+            )
+        })?,
         "Q8GatedProjection" => check_provider(&source, Rules::DriftQ8GateFusion, name, |ops| {
             assert!(!ops.contains(&name))
         })?,

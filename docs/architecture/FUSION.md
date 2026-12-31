@@ -1030,3 +1030,59 @@ warmups and 151 runs each. With both biases fused all four comparisons
 favored the typed pair. Plain timings overlapped and reversed once. The
 visible case retains a separate Add. Do not infer model throughput from
 these timings.
+
+### Drift grouped Q8 query and gate (P3 checkpoint)
+
+The v1 private call `Q8SplitGate(x, wq) -> (q, gate)` encodes the group
+count and a binary `sigmoid` attribute. The source projection has two
+adjacent halves **per group**. Validate the actual Reshape target, both
+unit-stride Slice intervals and the last axis before specializing. A
+nonobservable INT64 Constant can lose its final reader in this rewrite.
+The provider checks a temporary packed projection view and only commits
+members selected for this call.
+
+`Q8QKVGatedProjection(x, wq, wa, wb, bias_a?, bias_b?)` returns those
+two results followed by the pair in bank order. Selection checks the
+shared activation, available inputs and exposed results. Replay derives
+matrix geometry from types and packed byte counts. Disabling the joint
+kernel emits the component paths. Only surviving dispatches contribute
+kernel changes.
+
+Run the Drift library tests with `--features fusion-ablation` and run
+`metal_v5_whole_graph_q8_split_gate_and_kv_pair` separately with
+`--ignored` and the Metal backend configured. The test serializes the
+selected calls, drops the source, checks discovery stays idle on reload
+and compares both policies with an independent reference. It covers
+reversed raw outputs, an activated flat gate, biased banks, a negative
+Constant axis and malformed attributes.
+
+For release Metal ablation use opset 29, IR 12, FP32 x [1,1,1024] and
+DequantizePacked (gguf:q8_0) → Transpose → MatMul per bank. Reshape
+2048 query columns to [1,1,8,256] and slice each half at 128. For four
+outputs flatten the gate to [1,1,1024] before Sigmoid and add two
+256-column banks, optionally with individual [256] Add inputs. Reverse
+graph output order. Reset Python Random(6859) per model. Draw x then
+Q, K, V, drawing each enabled bias immediately after its bank. Use
+uniform floats in [-0.125,0.125] and blocks of FP16 scale 1/256 followed
+by randbytes(32). Use little-endian raw inputs with nxrt-bench ablate
+`--ep drift --exact --fusion drift/<rule>`.
+
+Seven verify-only controls changed plans. Disable DriftQ8SplitFusion
+and DriftQ8SplitGate individually on the split, DriftQ8QkvFusion and
+DriftQkv individually on each joint graph, and DriftPackedBias on the
+biased graph. The last skipped two stores with exact parity. Maximum
+absolute difference across controls was 4.77e-7. The joint winner
+counted one DriftQkv and zero component kernel changes.
+
+| Graph | Disabled rule | Default µs | Disabled µs |
+| --- | --- | ---: | ---: |
+| Split | DriftQ8SplitFusion | 316.31 | 612.60 |
+| Four outputs | DriftQ8SplitFusion | 333.58 | 628.54 |
+| Four outputs | DriftQ8QkvFusion | 336.29 | 600.90 |
+| Four outputs with biases | DriftQ8SplitFusion | 337.12 | 639.50 |
+| Four outputs with biases | DriftQ8QkvFusion | 337.12 | 607.00 |
+
+Each row reports the median of four process medians with 15 warmups
+and 151 runs on Apple Silicon Metal. These comparisons isolate disabled
+rules on synthetic graphs. They do not measure end-to-end model speed
+or changes relative to the previous release.

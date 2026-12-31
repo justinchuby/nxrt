@@ -92,3 +92,8 @@ For multi-output packed projections, keep each bias with its own weight
 bank and output identity. Let Selection check computed bias availability
 before scheduling the pair. Test raw and biased readers together, reversed
 result order and counters when a larger QKV program wins.
+
+For grouped Q/gate splits, prove the Slice ranges and final axis from
+immutable parameters. Derive widths from the typed outputs on replay.
+Exercise both raw and activated gates. A joint QKV dispatch owns its
+kernel counter exclusively, even if both component proposals matched.
