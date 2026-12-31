@@ -104,8 +104,9 @@ pub(crate) use native_component::{
 pub use nxrt_metadata::WorkflowOutputRole;
 pub use output::{
     OutputFinality, OutputLineage, OutputRevision, OutputSequence, OutputStreamId,
-    RevisionEnvelopeValidationError, RevisionEnvelopeValidator, TYPED_REVISION_PROTOCOL_VERSION,
-    TypedRevisionEnvelope, TypedRevisionOperation, WorkflowOutputPublication,
+    PublicationReceiver, PublicationView, Resolution, RevisionEnvelopeValidationError,
+    RevisionEnvelopeValidator, TYPED_REVISION_PROTOCOL_VERSION, TypedRevisionEnvelope,
+    TypedRevisionOperation, WorkflowOutputPublication,
 };
 pub use row_state::{RowPlan, RowScopedState, RowTable, check_selection, gather_rows};
 pub use stream_control::{

@@ -299,6 +299,46 @@ impl InspectedModel {
 /// Proven finite tensor interface. Independent calls have fresh private state.
 pub struct TensorModel(ApplicationSession);
 impl TensorModel {
+    fn arguments(&self, inputs: &[(&str, &nxrt_session::Tensor)]) -> Result<super::Inputs> {
+        let mut args = super::Inputs::new();
+        for &(key, tensor) in inputs {
+            ensure!(
+                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
+                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
+                self.0.io().inputs.keys()
+            );
+            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
+        }
+        Ok(args)
+    }
+
+    /// Execute once and deliver the ordered journal with the finite results.
+    /// A projection error happens after commit. Do not retry the invocation.
+    pub fn run_published(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        limits: super::transport::Limits,
+    ) -> Result<(
+        crate::pipeline::PipelineOutputs,
+        crate::pipeline::PublicationReceiver,
+    )> {
+        let args = self.arguments(inputs)?;
+        self.0.validate_args(&args)?;
+        let request = super::tensor_request(&self.0.io, args)?;
+        let mut receiver = crate::pipeline::PublicationReceiver::new(
+            self.0
+                .engine
+                .package_workflow()
+                .context("missing tensor workflow, reinspect the package")?,
+            limits,
+        );
+        let outputs = self.0.engine.run_pipeline_outputs(request)?;
+        receiver
+            .deliver_committed(outputs.publications())
+            .context("tensor turn committed but delivery failed, do not retry the turn")?;
+        Ok((outputs, receiver))
+    }
+
     pub fn run(
         &mut self,
         inputs: &[(&str, &nxrt_session::Tensor)],
@@ -315,15 +355,7 @@ impl TensorModel {
                 self.0.io().outputs.keys()
             );
         }
-        let mut args = super::Inputs::new();
-        for &(key, tensor) in inputs {
-            ensure!(
-                self.0.io().inputs.contains_key(key) && !args.contains_key(key),
-                "unknown or duplicate input {key:?}, supply distinct names from {:?}",
-                self.0.io().inputs.keys()
-            );
-            args.insert(key.to_owned(), super::Argument::Tensor(tensor.try_clone()?));
-        }
+        let args = self.arguments(inputs)?;
         let mut results = self.0.run(args)?;
         outputs
             .iter()

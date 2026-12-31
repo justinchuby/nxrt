@@ -26,6 +26,21 @@ overlapping speech. Only `coverage` advances the source clock. The terminal
 This API leaves continuous resampling and reconciliation of overlapping text
 for a higher-level caption driver.
 
+The [publication receiver](../../crates/nxrt-engine/src/pipeline/output/receiver.rs)
+keeps committed host tensors separate from a live preview. Create one per
+session using its declared workflow and a stream, chunk and byte budget.
+Call `begin` with the admitted transaction and baseline, then `receive` in
+authored order through the engine resolution. Finalize closes a stream.
+Only commit replaces the durable view. Abort validates the original cursors
+and discards the preview. Read events once on commit for irreversible sinks.
+
+For end-only execution, pass a whole committed journal to `deliver_committed`.
+Use `TensorModel::run_published` for a fresh tensor invocation with both
+aggregate results and a reduced view. Each append preserves a chunk. Respect
+the declared tensor axis when folding them. The receiver bounds its own
+projection independently of the engine's journal. A failure during committed
+delivery must not trigger another invocation.
+
 ## Start with a microphone
 
 A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?
