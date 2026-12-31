@@ -1,8 +1,10 @@
 # File transcription
 
+For live sessions, see [Realtime audio](REALTIME.md).
+
 Both `POST /v1/audio/transcriptions` and `/audio/transcriptions` accept multipart
 `file`, `model`, `response_format`, `max_tokens` and `stream` fields. Supported encoded audio is detected
-by content, regardless of the upload filename; see [formats](AUDIO_PREPROCESSING.md#encoded-audio-formats). The model is
+by content, regardless of the upload filename; see [formats](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats). The model is
 selected before execution; a package with no
 admitted speech path returns `501 not_supported_error`.
 
@@ -151,7 +153,7 @@ program-derived segmentation are implemented. Realtime sessions use their separa
 [contract](REALTIME.md). This feature does not establish complete audio parity.
 
 Encoded audio support and decoder limitations are documented in
-[audio preprocessing](AUDIO_PREPROCESSING.md#encoded-audio-formats).
+[audio preprocessing](../genai/AUDIO_PREPROCESSING.md#encoded-audio-formats).
 
 ## Generative decoder prompting and transcript projection
 

@@ -413,7 +413,7 @@ compatibility keys use `output.row.<position>`, but consumers use the structured
 than parsing those names. Metadata never serializes a row identity — no `row_ids`, no `slot_ids`,
 no `request_epochs`. Under compaction the runtime applies one permutation to every request-aligned
 value and every row-scoped component, and associates output rows with requests through its own API.
-See [INFERENCE_METADATA_DECISIONS.md](genai/INFERENCE_METADATA_DECISIONS.md#8-batching-varlen-and-paged-attention).
+See [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#8-batching-varlen-and-paged-attention).
 
 ONNX port contracts may be omitted when the artifact is authoritative. Declare only semantic
 bindings, bounds/overrides, cross-component constraints, or adapter ports that ONNX cannot describe.
@@ -421,37 +421,15 @@ Device transfers are planner-derived from resource placement rather than authore
 
 ## Execution islands and graph capture
 
-Workflow component boundaries are semantic composition boundaries, not mandatory ORT session,
-kernel-launch, or CUDA Graph boundaries. After validation and SSA lowering, the planner links
-adjacent pure, effect-free ONNX invokes on the same device into one execution island. Intermediate
-SSA tensors remain internal graph values, so ORT can optimize across decoder, logits-processing,
-sampling, and termination components without host round trips.
+Components specify observable computation. A provider may combine
+compatible calls when placement, state effects and requested outputs allow
+it. An override must keep its declared behavior even when a default
+implementation had a prepared fast path.
 
-CUDA island outputs remain device-resident in the workflow value store. The interpreter
-materializes them on the host only for host control, stateful host adapters, ragged emission, or
-public package outputs; separate same-device islands exchange device tensors without a CPU hop.
-
-Control flow, device changes, explicit effects, and stateful host adapters delimit islands. The
-default implementation of an application-overridable pure ONNX component remains fusible. A
-request selecting a replacement executes the preserved unfused invoke sequence, so the fused
-default cannot silently ignore a per-request replacement.
-
-CUDA capture is decided per island and concrete shape signature. Eligibility requires:
-
-- a CUDA placement with stable device-resident I/O bindings;
-- static or runtime-specialized bounded shapes, with no data-dependent allocation/control ops;
-- no implicit ONNX RNG (counter RNG seed/offset must be tensor inputs/state);
-- no host control or external mutation inside the island; and
-- kernels accepted by the selected execution provider during capture.
-
-The first run resolves artifact-inferred dynamic extents and establishes stable bindings. A
-subsequent equal-shape run captures, then later runs replay. Unsupported graph features, allocator
-failure, shape changes, or provider capture errors fall back to ordinary island execution rather
-than changing workflow semantics. `PipelineEngine::execution_island_diagnostics()` reports each
-island's components, device, session/capture/replay counts, transfers, synchronizations, stable
-memory, observed CUDA memory high-watermark delta, and fallback reason. The benchmark methodology
-and acceptance bar are defined in
-[`WORKFLOW_PERFORMANCE_CONFORMANCE.md`](WORKFLOW_PERFORMANCE_CONFORMANCE.md).
+For the planning rules see [workflow producer guidance](MOBIUS_WORKFLOW_PRODUCER.md#execution-islands-and-graph-capture).
+For implementation choices and invalidation see [provider execution](../architecture/decisions/execution.md).
+Compare the result with a [direct reference composite](../testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md)
+before claiming a speedup.
 
 ## Versioned component contracts
 
@@ -862,7 +840,7 @@ replaces `shared_buffer`: it states whether the graph is correct when past and p
 memory — a property of the graph, not a request to use one buffer — and defaults to `forbidden`.
 Legacy top-level `kv_cache` and `model.runtime_configurable.kv_cache` hints
 are rejected. See
-[INFERENCE_METADATA_DECISIONS.md](genai/INFERENCE_METADATA_DECISIONS.md#12-state).
+[INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md#12-state).
 Bare decoder documents use ordinary functional past/present dataflow; metadata attention family,
 dtype strings, or artifact custom-metadata tags never select shared-buffer execution. Explicit
 low-level ORT shared-buffer and static-cache APIs remain available as generic mechanisms, but are

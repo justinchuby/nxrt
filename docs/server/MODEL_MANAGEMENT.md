@@ -11,19 +11,20 @@ The cache can also accompany a positional model, `--models-dir`, or
 `--model-cache-dir`. This option enables the llama-server `/models` management
 protocol; it does not enable the separate `/v1/admin/*` API.
 
-Managed downloads distinguish **executable nxrt packages** from **cache-only
-GGUF artifact sets**. Packages declare an ONNX graph, metadata, tokenizer and
-workflow through supported inference metadata, GenAI configuration or a recognized
-model-package manifest. Their colon suffix remains an exact authored variant key.
-Native packages may explicitly bind GGUF/SafeTensors weights with `graph_weights`.
+An entry can be present in the cache without being executable. Inspect
+`in_cache` and `executable` independently in `GET /models`.
 
-Repositories without an executable package declaration can instead cache GGUF
-files, select filename quants and manage sidecars as described below. A GGUF
-artifact download never constructs a runtime `ModelSpec`: `GET /models` reports
-`executable:false`, no invented architecture, and `POST /models/load` (including
-lazy inference) returns an actionable 501 explaining the missing explicit ONNX
-graph/tensor bindings. Bare GGUF graph import remains unimplemented. `/props`
-advertises `gguf_artifact_set` separately from executable package formats.
+- **Packages** declare a graph, metadata and assets. A colon suffix selects
+  an authored variant. Native packages may bind GGUF or SafeTensors weights
+  explicitly with `graph_weights`.
+- **GGUF artifacts** use filename quant selection and sidecar roles.
+  The [cache](../../crates/nxrt-serving/src/model_cache.rs) checks the
+  primary source group before offering it for [direct GGUF import](../genai/BARE_GGUF_IMPORT.md).
+  Passing that check still leaves model and device admission to the loader.
+  A malformed cached header can produce a 400 on load. Restore the complete
+  original source group before retrying.
+- **Cache-only entries** such as a draft without a primary cannot run by
+  themselves. Downloading a preset also leaves its sections inactive.
 
 ## Hub files and server presets
 
@@ -66,10 +67,9 @@ pinned upstream `common/download.cpp`. Only that bounded configuration file is
 downloaded. HTTP `POST /models` retains upstream's `model`, `revision` and
 `sidecars` contract; it has no `hf_file` extension. Downloading a preset through
 HTTP caches it without silently importing its sections into the running router.
-A cached preset or opaque/GGUF file has `executable:false` and an actionable 501
-load error. Single-model `-hf` downloads its source before binding HTTP and
-loads only an actual executable package; an artifact-only source is retained
-in the cache when this startup correctly refuses to execute it.
+A cache-only preset or opaque artifact returns a 501 load error. Single-model
+`-hf` resolves the source before binding HTTP. A failed attempt to run a
+cache-only source leaves the downloaded files available for management.
 
 `--models-preset` (`LLAMA_ARG_MODELS_PRESET`) interprets a local INI file. Starting
 with `-hf` against a preset repository interprets its pinned cached INI instead.
@@ -132,7 +132,7 @@ authored variant remains the executable binding. Ambiguous inherited source
 names diagnose rather than choose a variant.
 
 Implemented INI options are model/HF sources, `load-on-startup`,
-`dedup-cache-models`, backend/device selection, context caps, temperature/top-p/
+`dedup-cache-models`, device selection, context caps, temperature/top-p/
 top-k defaults (including explicit HTTP zero overriding a positive default), explicit Jinja source/file and `jinja=true`, including their
 supported CLI aliases and environment-name spellings. Model context metadata
 remains authoritative; excessive caps and per-decoder sampling on composed
@@ -151,7 +151,7 @@ policy and appear in debug logs. Managed packages stay owned by registrations
 and workers; preset aliases cannot turn cache paths into unowned configured
 models. `dedup-cache-models=true` hides a duplicate cache row while retaining
 its actual owner, and configured references prevent destructive asset cleanup.
-This does not add bare GGUF graph import or execute tools in the server.
+The server leaves tool execution to the application.
 
 ## Download, pause and resume
 
@@ -175,7 +175,7 @@ transfers as `incomplete`. An incomplete model is not available for inference;
 requests for it receive an actionable unavailable response. After publication,
 `in_cache` and `can_remove` are true and `source` is `cache`. It can be loaded
 with `POST /models/load` or through ordinary lazy inference when it is an
-executable package. Cache-only GGUF entries remain downloadable/removable but
+executable source. Cache-only GGUF entries remain downloadable/removable but
 cannot become the default executable model.
 
 Pause a running download with:

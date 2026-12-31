@@ -7,7 +7,7 @@
 [runtime architecture](../../architecture/RUNTIME_ARCHITECTURE.md#three-meanings-of-scheduling)
 for the division between algorithm, workflow and live scheduling. For actual
 region placement and worker limits see [Native placement](../../execution/HETEROGENEOUS_PLACEMENT.md)
-and [parallel serving](../../PARALLEL_SERVING.md). The cost models and preemption
+and [parallel serving](../../server/PARALLEL_SERVING.md). The cost models and preemption
 schemes below are proposals, not universal backend capabilities.
 
 ---

@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 **Any Model, Anywhere.**
 
@@ -409,7 +409,7 @@ must be honored or rejected. A preference can yield to a cheaper legal plan.
 A transfer is explicit in the lowered execution plan. Never serialize the
 current machine's transfers, memory budget, page geometry or queue order as
 portable workflow semantics. See [metadata](../genai/MODEL_METADATA.md) and
-[workflow policy components](../WORKFLOW_POLICY_COMPONENTS.md).
+[workflow policy components](../genai/WORKFLOW_POLICY_COMPONENTS.md).
 
 ## How much compiler does a provider need?
 
@@ -540,7 +540,7 @@ successors. Managed slots relate calls, groups coordinate recovery and a
 transaction publishes the authorized updates together. Check store support
 for the actual cut, including coupled convolution, recurrent and RNG state.
 A shared weight or component identity alone cannot authorize handoff.
-See [state operations](STATE_OPERATORS.md) and [stateful inference](../STATEFUL_INFERENCE.md).
+See [state operations](STATE_OPERATORS.md) and [stateful inference](../state/STATEFUL_INFERENCE.md).
 
 ## Dynamic scheduling and resource ownership
 
@@ -607,7 +607,7 @@ live request state, addresses or ownership grants as compiled code.
 | [Component contracts](../genai/AUTHORING_GUIDE.md), [Native execution](NATIVE_ONLY.md) | Compare a direct call with the same component inside a package. Check bindings, state and outputs at every observable boundary. |
 | [EP preparation](EP_GRAPH_PREPARATION.md), [fusion](FUSION.md), [placement](../execution/HETEROGENEOUS_PLACEMENT.md) | Preserve source ports and compare optional rewrites on/off. Joint component compilation and live placement changes require separate proofs. |
 | [Node plans](../../crates/nxrt-executor/src/selected/mod.rs), [dispatch](../../crates/nxrt-executor/src/selected/dispatch.rs), [CPU workers](../../crates/nxrt-ep-cpu/src/decode_spmd.rs) | Compare current execution, prebound steps, planned scratch and worker reuse separately. Check guard misses, changed addresses, cancellation and concurrent owners. |
-| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
+| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../server/PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
 
 Use real workloads alongside small dispatch tests. Compare identical kernels
 and precision to isolate scheduling overhead. Check the next invocation

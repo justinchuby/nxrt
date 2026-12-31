@@ -1,6 +1,6 @@
 # Model hosting without a server
 
-Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 **Decision · [#6973](https://github.com/justinchuby/nxrt/issues/6973).**
 Evolve `nxrt-serving` in place. Model Host names the job of its existing
@@ -207,4 +207,4 @@ A later shared process would add authenticated IPC, isolation, client
 disconnect and crash recovery. Split a crate only when a real consumer
 demonstrates a cost that feature selection cannot remove.
 
-[Host scheduling](host.md) · [SDK](../SDK_DESIGN.md#several-models-in-one-application) · [Rust serving today](../../RUST_SERVING.md)
+[Host scheduling](host.md) · [SDK](../SDK_DESIGN.md#several-models-in-one-application) · [Rust serving today](../../server/RUST_SERVING.md)

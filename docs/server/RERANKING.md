@@ -59,7 +59,7 @@ tensors accepting one batch row. Fixed sequence lengths require matching
 padding/truncation. Supported score dtypes are float16, bfloat16 and float32.
 Required unsupported profile versions, ambiguous profiles and invalid bindings
 fail package admission; unsupported ignorable profiles advertise no capability.
-The [text fixture](../tests/fixtures/onnx_genai_workflows/reranking) remains an
+The [text fixture](../../tests/fixtures/onnx_genai_workflows/reranking) remains an
 executable example.
 
 A multimodal package uses core schema v1.12 and reranking profile v2:
@@ -92,7 +92,7 @@ invocation. ABI v1 retains its workflow-scoped output names and single-invocatio
 contract.
 
 The executable native fixture is
-[`reranking_multimodal`](../tests/fixtures/onnx_genai_workflows/reranking_multimodal).
+[`reranking_multimodal`](../../tests/fixtures/onnx_genai_workflows/reranking_multimodal).
 It decodes real PNGs, resizes/rescales them, combines text and three image inputs,
 and makes the primary/secondary image ordering observable in the final score.
 It is a correctness fixture, not an accuracy or performance benchmark.

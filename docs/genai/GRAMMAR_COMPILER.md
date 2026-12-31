@@ -7,7 +7,7 @@ registry/path feature switch or import alias. Package versions track the
 workspace and engine dependencies are exact-pinned like other owned crates.
 
 The code derives from the published MIT-licensed llguidance 1.9.1 archive.
-[Source provenance and patches](../vendor/llguidance/NXRT-PATCHES.md) describe the
+[Source provenance and patches](../../vendor/llguidance/NXRT-PATCHES.md) describe the
 retained archive checksum, immutable original metadata, original source hashes,
 exact compiler patch footprint and owned manifest/test hashes. The original
 Rust 2021 edition, features and runtime dependency requirements are preserved.

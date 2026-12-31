@@ -84,7 +84,7 @@ the original conditioning and funding, even if a new input is bound.
 A conflict requires reconciling the input with the current conversation
 even if the old and new histories have identical lengths. Tool execution
 and durable result delivery stay with the caller.
-See the [100-turn, wait and middle-edit traces](validation/state-kv/delta.md).
+See the [100-turn, wait and middle-edit traces](../validation/state-kv/delta.md).
 
 #### Stream a tool result
 
@@ -121,7 +121,7 @@ A failed callback can leave a committed prefix. Reconcile what was
 delivered with the session before retrying. Keep the tool's own effect
 and delivery records in the application. To measure how long the caller
 waits, start when the tool result is available and stop on the first
-committed token callback. [Run the CPU comparison](validation/state-kv/delta.md#measure-time-to-first-token-after-a-tool).
+committed token callback. [Run the CPU comparison](../validation/state-kv/delta.md#measure-time-to-first-token-after-a-tool).
 
 #### Park the session during a long wait
 
@@ -146,7 +146,7 @@ The next forward allocates a replacement only if it needs the evicted slot.
 
 ### Versioned turns on a serving worker
 
-For rendered chat, [save the turn receipt and use `Chat::if_version`](RUST_SERVING.md#resume-after-a-tool-wait).
+For rendered chat, [save the turn receipt and use `Chat::if_version`](../server/RUST_SERVING.md#resume-after-a-tool-wait).
 Use the lower-level APIs below for explicit token deltas.
 
 A named Native decoder and a stateful workflow share
@@ -208,7 +208,7 @@ A stamp from the source cannot follow the transfer.
 
 On failure, keep the `TurnReceipt` returned by `generate_at_version`.
 Drain or drop `turn.events`, then call `receipt.wait().await`. Inspect
-[`TurnOutcome`](RUST_SERVING.md#check-what-survived-an-interrupted-stream)
+[`TurnOutcome`](../server/RUST_SERVING.md#check-what-survived-an-interrupted-stream)
 to distinguish a rejected base, a failed turn that left the version
 unchanged, and a failure after publication. A worker that drops the
 command without reporting leaves an indeterminate outcome. An engine
@@ -237,7 +237,7 @@ directory. Workflow sessions do not accept Native prefix scopes.
 
 #### Reuse a prefix in a continuous batch
 
-Run the [CPU example](../crates/nxrt-engine/examples/scoped_batch.rs) from
+Run the [CPU example](../../crates/nxrt-engine/examples/scoped_batch.rs) from
 the repository root. It uses the checked-in tiny model and a RAM-only cache.
 
 ```sh
@@ -275,7 +275,7 @@ let handle = batch.submit_in_scope(request, scope, AdmissionOptions::default())?
 Drive `step()` while `has_pending_work()`, then `drain()`. Match
 `Finished` events from `poll()` by handle and read `result.prefix_cache_hit_len`.
 Handle `Aborted` separately. With a queue deadline, also check
-[`poll_admissions()` for rejections](validation/state-kv/fair-prefill.md#waiting-for-a-slot).
+[`poll_admissions()` for rejections](../validation/state-kv/fair-prefill.md#waiting-for-a-slot).
 The scope follows the request through priority scheduling and slot reuse.
 Only a successful commit shares a new block. Set `request.options.cold_start`
 before submission to skip both lookup and publication for that row.
@@ -283,9 +283,9 @@ before submission to skip both lookup and publication for that row.
 `submit` and `submit_with_admission` use the unscoped partition, distinct
 even from an all-zero ID. Anonymous HTTP requests do not select a scope.
 For async Rust services, use [`Runtime::generate_in_scope` or
-`Chat::prefix_scope`](RUST_SERVING.md#partition-prefix-reuse-across-requests).
+`Chat::prefix_scope`](../server/RUST_SERVING.md#partition-prefix-reuse-across-requests).
 An unsupported backend can still generate with zero reuse.
-[Check isolation and cancellation](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
+[Check isolation and cancellation](../validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
 
 #### Share an exact checkpoint between a batch and a named session
 
@@ -341,7 +341,7 @@ can miss while the first is still running. A failed or cancelled row
 leaves earlier checkpoints available. A cache eviction may force replay
 on the next request. Check `engine.recurrent_prefix_cache_stats()` after
 dropping the manager. Its counters cover both named and batched requests.
-RAM/SSD block hits have [separate counters](validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
+RAM/SSD block hits have [separate counters](../validation/state-kv/fair-prefill.md#sharing-committed-prefixes).
 
 For custom `BatchedDecodeSession` implementations, the final two arguments
 of `try_restore_prefix_for_row` are the trusted scope (`Option<&[u8; 32]>`)
@@ -398,7 +398,7 @@ If you see zero hits, confirm that the package allows prefix reuse, both
 sessions have the same explicit scope, and the prompt has a complete block
 before the last token. The ordinary `create_session()` and anonymous paths
 skip tiered caching of conditioned requests. A scope never overrides a state
-group's reuse policy. [Run the isolation checks](validation/state-kv/README.md#check-conditioned-prefix-reuse).
+group's reuse policy. [Run the isolation checks](../validation/state-kv/README.md#check-conditioned-prefix-reuse).
 
 ### Replacing or restoring a history
 
@@ -465,7 +465,7 @@ Check `engine.recurrent_prefix_cache_stats()` for successful installs and
 publications. Eviction, a different scope, conditioning or insufficient
 rollback space can reduce reuse. A cancelled restore can increment the
 counters while leaving the session version unchanged.
-[Run the CPU tests](validation/state-kv/README.md#check-automatic-recurrent-reuse).
+[Run the CPU tests](../validation/state-kv/README.md#check-automatic-recurrent-reuse).
 
 #### Reuse a checkpoint after a prompt edit
 
@@ -540,7 +540,7 @@ still abort the turn.
 Check `result.prefix_cache_hit_len` for the request. Compare
 `engine.recurrent_prefix_cache_stats()` and `engine.tiered_prefix_cache_stats()`
 before and after a turn to see which store supplied rows. Counters include
-work performed on cancelled turns. Try the [three selection cases](validation/state-kv/README.md#check-tiered-prefix-recovery)
+work performed on cancelled turns. Try the [three selection cases](../validation/state-kv/README.md#check-tiered-prefix-recovery)
 locally without a model download. Expect three passing tests.
 
 ```sh
@@ -571,7 +571,7 @@ You do not need to pin B first. Both sets of tensors stay funded until
 the decision. Normal forward execution still needs working memory.
 Separate writable CPU KV buffers require their own rollback protection.
 An evicted checkpoint or insufficient rollback capacity can reduce reuse.
-[Run the pressure and cancellation checks](validation/state-kv/README.md#check-recurrent-checkpoint-ownership).
+[Run the pressure and cancellation checks](../validation/state-kv/README.md#check-recurrent-checkpoint-ownership).
 
 #### Reusing blocks across model loads
 
@@ -600,7 +600,7 @@ The new Native cache namespace ignores blocks written with the old
 sampled file identity. Expect a cold first request after upgrading.
 No manual purge is required. To avoid persistent caching, set
 `config.kv_cache_disk_bytes = Some(0)` and give RAM its own positive
-budget. [Verify isolation across reloads](validation/state-kv/README.md#check-model-identity-across-reloads).
+budget. [Verify isolation across reloads](../validation/state-kv/README.md#check-model-identity-across-reloads).
 
 #### Storage and publication
 
@@ -647,7 +647,7 @@ before appending. A failed append leaves the old cursor in place. If a
 replacement needs more Host memory than is available, the worker can try
 a shorter prefix or recompute. Budget separately for the cached block,
 other model state and subsequent forward passes.
-[Check CPU restore under memory pressure](validation/state-kv/README.md#check-cpu-prefix-storage).
+[Check CPU restore under memory pressure](../validation/state-kv/README.md#check-cpu-prefix-storage).
 
 Publication transfers the provisional Host grant with the two encoded
 frames. A RAM entry, an asynchronous writer and readers can pin the
@@ -704,7 +704,7 @@ pub fn try_blocks<E>(
 }
 ```
 
-Run the [recovery tests](validation/state-kv/README.md#check-tiered-prefix-recovery)
+Run the [recovery tests](../validation/state-kv/README.md#check-tiered-prefix-recovery)
 to compare both execution paths against a cold turn.
 
 With no recoverable cut, a supported full replacement reprocesses the
@@ -763,7 +763,7 @@ rejected. Cache layouts and floating types are validated separately per tensor.
 Saving uses the admitted loaded identity and never re-reads changed asset files.
 
 For shared payload owners, fallible snapshots and the remaining memory-accounting
-boundaries, see [Generation payload ownership](memory/GENERATION_PAYLOAD_OWNERSHIP.md).
+boundaries, see [Generation payload ownership](../memory/GENERATION_PAYLOAD_OWNERSHIP.md).
 State-file support alone does not establish complete Host or worker governance.
 Major Host past/tensor buffer copies retain the owning Engine governor and
 allocator/process authority. Borrowed restore copies actual buffers; owned restore
@@ -778,7 +778,7 @@ ownership, with no separate per-object credits. Committed workflow tables retain
 their actual payload owners across reset, failure and publication. These controls
 preserve backing lifetimes and cancellation/commit semantics; they do not claim
 exact accounting of allocator overhead, provider-private caches or process RSS.
-See [resource-limit principles](architecture/RESOURCE_LIMITS.md).
+See [resource-limit principles](../architecture/RESOURCE_LIMITS.md).
 
 The content identity covers the ONNX model, referenced external weight regions
 (including nested graphs, sparse tensors and local functions), external compiled
@@ -827,7 +827,7 @@ the saved reply for a matching retry. Run the model only for turn 43.
 
 ### Try it on CPU
 
-From the repository root, run the [complete Rust example](../crates/nxrt-engine/examples/checkpoint_reply.rs).
+From the repository root, run the [complete Rust example](../../crates/nxrt-engine/examples/checkpoint_reply.rs).
 It uses checked-in fixtures and a temporary directory.
 
 ```sh
@@ -855,7 +855,7 @@ is a test control. Omit it in an application.
 3. **Publish once** with `engine.write_session_checkpoint_at_version(&completed, writer_factory, options)?`.
    The factory gets the exact state byte count
    after admission checks. Budget the application header separately. In
-   [`publish`](../crates/nxrt-engine/examples/checkpoint_reply.rs) the factory
+   [`publish`](../../crates/nxrt-engine/examples/checkpoint_reply.rs) the factory
    writes a bounded JSON header and returns the same temporary file for the
    engine to append its checkpoint. Finish and sync the file, rename it in
    the same directory and sync the directory where supported. A transactional
@@ -1060,7 +1060,7 @@ and how to upgrade checkpoints](#ordinary-native-component-files).
 
 ### Managed packages with opaque slots
 
-Start with [Save a workflow session and resume it on another KV store](genai/WORKFLOW_CHECKPOINTS.md)
+Start with [Save a workflow session and resume it on another KV store](../genai/WORKFLOW_CHECKPOINTS.md)
 for the complete package settings, file handling and a runnable Native CPU example.
 
 The same Engine APIs can move a committed managed workflow between
@@ -1096,7 +1096,7 @@ payload. TensorBundle export borrows dense fields and streams append
 segments in logical order. Restore allocates dense destination fields.
 Budget separately for buffering, segment traversal, allocator overhead,
 the checkpoint itself and the restored state. See the
-[bare graph example](genai/WORKFLOW_CHECKPOINTS.md#stream-a-tensorbundle-from-a-bare-graph).
+[bare graph example](../genai/WORKFLOW_CHECKPOINTS.md#stream-a-tensorbundle-from-a-bare-graph).
 
 The destination checks each field and KV capacity, then rebuilds the
 slots under local owners. A paged history can resume on a contiguous
@@ -1136,29 +1136,29 @@ authorizes sharing allocation domains.
 An incompatible transfer returns an error without trying another route.
 
 To check how much storage forks still share within one engine,
-[measure committed slots](genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
+[measure committed slots](../genai/WORKFLOW_CHECKPOINTS.md#measure-live-storage-across-branches)
 with `engine.workflow_slot_storage(&[&parent_name, &child_name], SlotScope::All)?`.
 Import `SlotScope` from `nxrt_engine::managed`. Select a single slot with
 `SlotScope::Slot("left")` or a declared group with `SlotScope::Group("history")`.
 Use `unique_bytes` for their combined backing and `saved_bytes()` for
 the extra space separate copies at the same capacity would need.
 
-To decide whether a move pays off, [compare generation offers](genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session)
+To decide whether a move pays off, [compare generation offers](../genai/WORKFLOW_CHECKPOINTS.md#compare-destinations-for-a-live-generation-session)
 with `source.quote_managed_session_handoff`. Inspect `offer.quote()` for
 the peak additional Host bytes and projected savings. `offer.install`
 rechecks the two versions and costs before staging. The next generation
 is a separate operation on the new owner. To keep both original sessions
 until the first buffered response succeeds, [commit the move with the first
-response](genai/WORKFLOW_CHECKPOINTS.md#commit-the-move-with-the-first-response)
+response](../genai/WORKFLOW_CHECKPOINTS.md#commit-the-move-with-the-first-response)
 using `offer.generate`. Check `retirement` separately after success.
 
 If you know the next write
-size, [include a KV append forecast](genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append)
+size, [include a KV append forecast](../genai/WORKFLOW_CHECKPOINTS.md#budget-for-the-next-kv-append)
 with `SwitchWorkload`. A sibling can use the last free row before
 installation, even when neither of the two session versions changes.
 
 The report counts shared and migrated slots, logical Host copy bytes and
-peak provisional KV tensor bytes. A [shared owner](genai/MODEL_PACKAGE.md)
+peak provisional KV tensor bytes. A [shared owner](../genai/MODEL_PACKAGE.md)
 keeps the original immutable history and its grants. Other owners negotiate
 lossless import. The copy limit includes tensor carries and retained outputs.
 Descriptors, staging and store workspace still need their own headroom.
@@ -1168,7 +1168,7 @@ payload still cross scopes. With two independent paged stores the same
 handoff copies 88 bytes and needs zero temporary KV tensor bytes. With two
 owners writing and reading the same pool it stages one block, 32 bytes
 for two rows in this example. The destination still funds its pages.
-See [the live handoff example](genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines).
+See [the live handoff example](../genai/WORKFLOW_CHECKPOINTS.md#move-a-session-between-live-engines).
 
 A `SessionVersionConflict` means at least one observation is stale or
 foreign. Reconcile both owners before making a new decision. A refused
@@ -1321,7 +1321,7 @@ all logical slot bytes. The original allocations stay charged while
 pinned. Release obsolete points promptly. Use Host or Disk to release
 the original pages while parked. Neither pin survives process exit.
 
-With an Engine transfer, [estimate each candidate](genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+With an Engine transfer, [estimate each candidate](../genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
 using `point.estimate_slot_restore(&peer)?` before creating a destination.
 This checks the owner and funding rules for pins. It reserves no capacity.
 
@@ -1330,8 +1330,8 @@ slot storage plus peak transfer scratch. Siblings and reloads reusing
 every owner need zero additional slot bytes. A mixed restore counts only
 new allocations and scratch. A denied resume preserves the parked point
 and publishes no session. The original limits travel with the point.
-See [a worked two-slot example](genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
-and [sizing examples](genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
+See [a worked two-slot example](../genai/WORKFLOW_CHECKPOINTS.md#reuse-kv-across-a-worker-reload)
+and [sizing examples](../genai/WORKFLOW_CHECKPOINTS.md#limit-host-memory-for-restoring-slots).
 
 For a durable application-owned file, [save the reply and exact session
 together](#save-a-reply-and-its-exact-session-together). A driver recovery
@@ -1429,7 +1429,7 @@ On a conflict, decide whether the old work still applies before resubmitting.
 committed, so never repeat it to fix cleanup. For `Uncertain` or a lost
 reply, inspect `runtime.sessions.inspect_placement(id)?` and reconcile
 the current turn before continuing. See the
-[handoff tests](validation/state-kv/fair-prefill.md#session-publication).
+[handoff tests](../validation/state-kv/fair-prefill.md#session-publication).
 
 #### Estimate restore costs on serving workers
 
@@ -1485,13 +1485,13 @@ an instance boundary. A normal shutdown never proves worker failure.
 - Queuing holds no lease or destination capacity. Cancelling a queued
   query releases the caller's interest without extending the lifetime of
   the checkpoint. An inspection already running can finish.
-- The [per-group figures](genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
+- The [per-group figures](../genai/WORKFLOW_CHECKPOINTS.md#estimate-storage-before-restoring)
   cover opaque slot storage. The estimate does not validate the payload,
   reserve a name or grant fork rights. Restore checks the complete cut
   and current placement before publishing.
 
-Run the [queue test](../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
-and [reload tests](../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
+Run the [queue test](../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+and [reload tests](../../crates/nxrt-serving/src/driver/tests/admission_tests/reload.rs)
 from the repository root. Expect seven passes with Native execution.
 
 ```sh
@@ -1722,7 +1722,7 @@ If the receiving package contains `4096` instead, restore fails with
 destination stays unchanged. A refused migration also leaves the source live.
 Load a fresh worker with the original assets and retry from the start of the
 file. Replacing the input on disk cannot change an already loaded worker.
-See the [runnable identity check](validation/state-kv/README.md#check-workflow-input-identity).
+See the [runnable identity check](../validation/state-kv/README.md#check-workflow-input-identity).
 
 **Upgrading ordinary workflows** — The package identity now includes the
 input count even when it is zero. Earlier ordinary `NXRTWF02` checkpoints
@@ -2178,7 +2178,7 @@ scope names as `SlotScope<&str>`. The queued driver takes `SlotScope<String>`.
 - Supply each name and capture once. A cloned handle is still the same
   capture. Two distinct captures can share every page.
 - Query one worker at a time. Shared backing across workers can appear
-  in both results. The [accounting limits](genai/WORKFLOW_CHECKPOINTS.md#how-much-storage-do-checkpoints-add)
+  in both results. The [accounting limits](../genai/WORKFLOW_CHECKPOINTS.md#how-much-storage-do-checkpoints-add)
   apply even after a session closes. Portable recovery points have a
   separate [restore estimate](#estimate-restore-costs-on-serving-workers).
 - Release turn leases before calling. The worker measures the current
@@ -2187,7 +2187,7 @@ scope names as `SlotScope<&str>`. The queued driver takes `SlotScope<String>`.
   Cancelling while queued releases the request without holding a lease
   or keeping the pin alive.
 
-Run the [two CPU tests](../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
+Run the [two CPU tests](../../crates/nxrt-serving/src/driver/tests/admission_tests/version.rs)
 without downloading a model.
 
 ```sh

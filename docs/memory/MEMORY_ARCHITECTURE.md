@@ -3880,7 +3880,7 @@ copies. Layout only sets fragment size and cost:
 
 The full shareability grid across layout × granule × prefix-length for both
 qwen14b and qwen2.5-0.5b, and the derivation, live in
-[`PREFIX_SHARE_INVESTIGATION.md`](PREFIX_SHARE_INVESTIGATION.md). At this
+[`PREFIX_SHARE_INVESTIGATION.md`](../archive/memory/PREFIX_SHARE_INVESTIGATION.md). At this
 device's measured 2 MiB granule (#776), token-major remains the cheapest and
 seq-major the practical middle, but "head-major cannot share" is only true
 *below the 8,192-token threshold at 2 MiB* — corrected from the earlier absolute
@@ -3896,7 +3896,7 @@ dummy-page composition, and the measured copy-on-write boundary cost. Its
 production-shaped kernel-store probe clarifies the protection contract: writing
 a `PROT_READ` alias is a fail-stop CUDA illegal-address error, not a recoverable
 kernel fault. Measured answers are in
-[`PREFIX_SHARE_INVESTIGATION.md`](PREFIX_SHARE_INVESTIGATION.md).
+[`PREFIX_SHARE_INVESTIGATION.md`](../archive/memory/PREFIX_SHARE_INVESTIGATION.md).
 
 **First production consumer landed (#777).** A pooled CUDA allocator exposes
 `create_shared_prefix`/`commit_shared_prefix` through the optional

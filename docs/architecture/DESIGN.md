@@ -145,7 +145,7 @@ can describe from what the runtime groups today.
 Session handles, execution owners and mutable request state have distinct
 sharing rules. Keep thread-affine resources on their owner. Worker count and
 concurrent admission depend on the backend and profile. Consult the
-[current serving limits](../PARALLEL_SERVING.md) before relying on multiple
+[current serving limits](../server/PARALLEL_SERVING.md) before relying on multiple
 owners. [Session concurrency](SESSION_CONCURRENCY.md) records the ownership
 rationale and migration history.
 
@@ -158,4 +158,4 @@ new combinations with existing contracts. Add runtime machinery only for a
 missing general capability. Check support for the selected path separately.
 
 See [MODEL_METADATA.md](../genai/MODEL_METADATA.md) and
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md).
+[WORKFLOW_POLICY_COMPONENTS.md](../genai/WORKFLOW_POLICY_COMPONENTS.md).

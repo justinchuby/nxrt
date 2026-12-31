@@ -82,7 +82,7 @@ from the audited MIT-licensed llguidance archive. It uses the workspace version
 and is published before `nxrt-engine`; the engine exact-pins that package.
 Its canonical Rust import is `nxrt_llguidance`, with no legacy import alias
 or registry/path fallback. The source remains one tree in `vendor/llguidance`.
-See [compiler provenance and registry artifact verification](../GRAMMAR_COMPILER.md).
+See [compiler provenance and registry artifact verification](../genai/GRAMMAR_COMPILER.md).
 
 ## Maintained GenAI Matroska reader
 

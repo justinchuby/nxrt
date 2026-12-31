@@ -15,8 +15,8 @@ This file preserves implementation milestones and their original test counts.
 Statements such as “No merge has been performed”, references to PR #2427 and old
 unchecked delivery rows describe their recorded checkpoints, not the current
 repository or proof that later work is complete. Current supported capabilities
-and remaining acceptance are tracked in [compatibility scope](LLAMA_CPP_COMPATIBILITY.md)
-and the full [behavioral matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md); source-linked test
+and remaining acceptance are tracked in [compatibility scope](../../server/LLAMA_CPP_COMPATIBILITY.md)
+and the full [behavioral matrix](../../server/LLAMA_CPP_BEHAVIOR_MATRIX.md); source-linked test
 definitions are not fresh passing results.
 
 Server-provided tool execution, shell/MCP runtimes and their background-task
@@ -31,7 +31,7 @@ The current bare-GGUF implementation supports the explicitly declared dense
 Native CPU recipe with separate input embedding/output/tokenizer facts, sealed
 source/cache owners and explicit Host/Disk authority. Additional architecture,
 GPU/MoE/sliding/rotary profiles, combined adapters, actual cross-filesystem work
-and broader full-goal acceptance remain open. See [bare import boundaries](BARE_GGUF_IMPORT.md).
+and broader full-goal acceptance remain open. See [bare import boundaries](../../genai/BARE_GGUF_IMPORT.md).
 Sibling-header funding, sparse-input probability reporting and load rollback
 require matching revision-bound Session, Engine and HTTP evidence. Actual
 CLI/TCP and official-frontend acceptance use a real executable and its served
@@ -46,7 +46,7 @@ is not completion of the original goal. The user requested continuing all
 remaining work on 2026-11-23. Unchecked acceptance items below remain required;
 a successful merge or an endpoint name alone does not close them.
 The supported surface and explicit limitations are documented in
-[`LLAMA_CPP_COMPATIBILITY.md`](LLAMA_CPP_COMPATIBILITY.md).
+[`LLAMA_CPP_COMPATIBILITY.md`](../../server/LLAMA_CPP_COMPATIBILITY.md).
 
 ## Delivery order and acceptance
 
@@ -60,7 +60,7 @@ The supported surface and explicit limitations are documented in
 - [ ] Responses and Anthropic Messages, including tools and streamed event contracts.
 - [ ] Generation controls/sampling and reporting needed by the upstream frontend.
 - [ ] Capability-backed ranking, adapter and slot/state operations; audit the engine boundary before introducing transport support.
-- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download/resume/deletion, GGUF artifact and sidecar management, explicit Hub file selection and lazy preset catalogues are implemented. The initial dense Native CPU bare GGUF importer is implemented; broader recipes and model/audio acceptance remain open; see [managed model contracts](MODEL_MANAGEMENT.md).
+- [ ] Complete model catalogue/source-format semantics and audio transports; preserve explicit configuration and resource bounds. Native-package download/resume/deletion, GGUF artifact and sidecar management, explicit Hub file selection and lazy preset catalogues are implemented. The initial dense Native CPU bare GGUF importer is implemented; broader recipes and model/audio acceptance remain open; see [managed model contracts](../../server/MODEL_MANAGEMENT.md).
 - [ ] Full compatibility matrix and executable conformance tests.
 - [ ] Fresh full checks, adversarial self-review, PR description update and merge (CI is currently blocked; user authorized merging after local verification).
 
@@ -76,7 +76,7 @@ source conversation advances, resets or closes. Restore failures undo physical
 writes; failed undo poisons the affected conversations until reset.
 
 Inactive histories and device state are explicitly refused as snapshot sources. Bounded, checksummed
-[Native state files](NATIVE_SESSION_STATE.md) now preserve that boundary across
+[Native state files](../../state/NATIVE_SESSION_STATE.md) now preserve that boundary across
 engine instances/restarts after load-time model/weight/metadata/tokenizer identity
 validation. Strict schema, layout, cursor, token and checksum checks precede
 transactional publication. CPU live KV can restore into a smaller initial
@@ -1830,7 +1830,7 @@ bindings and multiple fused slices. Model-governed host leases cover parsed
 weights, bounded staging and generated tensors, surviving no-copy aliases.
 Token-history replay supports named adapter sessions; other retained state is
 refused before mutation. Native generated-token tests run with ORT unavailable.
-See [LoRA serving](LORA_SERVING.md) for the executed contract and remaining
+See [LoRA serving](../../server/LORA_SERVING.md) for the executed contract and remaining
 source-format, device and embedding gaps. The overall acceptance rows stay open.
 
 
@@ -1879,7 +1879,7 @@ changes its decisions with the input; it does not simulate a chat answer.
 
 This increment does not establish all upstream decision-model conformance.
 Multimodal inputs, joint/packed heads and shared workflow entry points remain
-required; [SystemOne](SYSTEMONE.md) records the
+required; [SystemOne](../../server/SYSTEMONE.md) records the
 current executable contract and explicit gaps. Server tools remain out of scope.
 
 
@@ -1913,7 +1913,7 @@ server-owned cache entries can be removed.
 The SSE stream reports upstream model envelopes with actual per-file counters,
 bounded notification storage and consumer-side coalescing. Pause and retry
 retain the original plan and byte prefixes. Model revision changes require
-explicit deletion first. See [model management](MODEL_MANAGEMENT.md) for public
+explicit deletion first. See [model management](../../server/MODEL_MANAGEMENT.md) for public
 requests, limits and unsupported GGUF/sidecar source selections.
 
 
@@ -1929,7 +1929,7 @@ Reusable image-preprocess@2 binds program output names to component-local ports;
 each invocation publishes its own SSA values. ABI v1 keeps its established
 workflow-scoped single-invocation contract. Chat media capabilities derive from
 runtime Media roles, independently of task-owned application inputs. See
-[reranking](RERANKING.md) for the public contract and native fixture.
+[reranking](../../server/RERANKING.md) for the public contract and native fixture.
 
 
 ### Multiple images in one chat request
@@ -1964,7 +1964,7 @@ and bounds unique retained media through the image loader shared with reranking.
 Prepared decisions retain shared encoded images across questions and variants;
 native workflow steps perform vision preprocessing and calibrated probability
 inference. Negative/underreported usage is rejected, and a typed input-limit
-error reaches HTTP as a client error. See [SystemOne](SYSTEMONE.md) for the
+error reaches HTTP as a client error. See [SystemOne](../../server/SYSTEMONE.md) for the
 explicit contract and the remaining audio/video, joint/packed and shared-entry
 work. This increment does not close the overall compatibility acceptance rows.
 
@@ -1975,7 +1975,7 @@ instruction endpoint. HTTP extraction preserves state structure and media order;
 PCM16 WAV bytes enter authored reusable audio-preprocess@2 components. Actual
 workflow token usage includes media expansion and is bounded. Native fixture
 and HTTP acceptance cover independent spoken questions, byte-budget sharing,
-invalid media and capability discovery; see [SystemOne](SYSTEMONE.md).
+invalid media and capability discovery; see [SystemOne](../../server/SYSTEMONE.md).
 
 ## Native prompt-only prefix reuse
 
@@ -2087,7 +2087,7 @@ The former external vendored-package identity did not supply these fixes to
 registry-only consumers after Cargo removed local dependency paths. The compiler
 is now the first-class `nxrt-llguidance` package, published before the engine
 with the same audited source and public typed distinction. See the
-[compiler artifact verification](GRAMMAR_COMPILER.md) for the exact packaged/local
+[compiler artifact verification](../../genai/GRAMMAR_COMPILER.md) for the exact packaged/local
 registry proof; configuring that release graph does not claim an upload occurred.
 
 Full server verification also exposed a realtime disconnect release race.
@@ -2743,7 +2743,7 @@ preserve declared analysis rates and produce `[batch,bins,frames]` tensors with
 branch-local valid frames and masks. Shared streaming FFT/window analysis keeps
 log-mel projection and normalization intact; compiled Spectrum/Mel kinds reject
 Whisper normalization on linear power. Other DSP/window/centering conventions
-remain open. See [audio preprocessing](AUDIO_PREPROCESSING.md#linear-spectrograms).
+remain open. See [audio preprocessing](../../genai/AUDIO_PREPROCESSING.md#linear-spectrograms).
 
 Independent review preserved checked mel dimension/allocation admission before
 FFT planning. Validation: all 120 preprocessing tests passed, including varied
@@ -2757,7 +2757,7 @@ performance claim and no completion of the broader acceptance list.
 
 ## Executable behavioral acceptance inventory
 
-The [behavioral matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md) accounts for all 55 pinned
+The [behavioral matrix](../../server/LLAMA_CPP_BEHAVIOR_MATRIX.md) accounts for all 55 pinned
 method/path contracts and nine original acceptance categories, including explicit
 external-harness exclusions and unfinished requirements. Its source-linked cases
 are not fresh execution claims. The optional POSIX receipt runner discovers an
@@ -2873,7 +2873,7 @@ path/git/patch overrides; its registry-only public tests passed locked/offline.
 This proves the artifact surface, not a crates.io publication. The standalone
 key-ownership regression uses legal raw DEL spelling; the engine normalizes
 arbitrary JSON Unicode escapes before backend recognition. See
-[compiler checks](GRAMMAR_COMPILER.md) for reproducible artifact evidence.
+[compiler checks](../../genai/GRAMMAR_COMPILER.md) for reproducible artifact evidence.
 
 ### Canonical named-parameter XML generation wire strategy
 

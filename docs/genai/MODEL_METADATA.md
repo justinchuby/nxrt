@@ -111,7 +111,7 @@ graph inputs, Phase-2 segment routing generalized to ordered composition, exact
 SHA-256 verification, and identity-free request-aligned selection that compacts with
 every other row-scoped value. The
 normative ABI and reuse/adapt/retire matrix are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md#parameter-adapters-lora).
 
 ## Manifest and validation
 
@@ -120,7 +120,7 @@ versions. Capabilities are derived from used features and checked at load. Unkno
 unsupported, unresolved, unordered, or ill-typed documents fail before execution.
 
 Policy artifact port contracts and minimal workflows are specified in
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md). The normative contract
+[WORKFLOW_POLICY_COMPONENTS.md](WORKFLOW_POLICY_COMPONENTS.md). The normative contract
 is [INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md), and the
 practical model-author & builder guide is [AUTHORING_GUIDE.md](AUTHORING_GUIDE.md).
 
@@ -131,7 +131,7 @@ confidence formulas and score policy for a `kind: decision`, `version: '1'`
 profile. Unknown required profiles and
 unsupported versions fail before execution. The workflow supplies calibrated
 floating probabilities, independent of model architecture or execution provider.
-See [the SystemOne contract](../SYSTEMONE.md) and the executable
+See [the SystemOne contract](../server/SYSTEMONE.md) and the executable
 `tests/fixtures/onnx_genai_workflows/decision` package for precise input/output
 roles, shape/resource admission, and remaining multimodal/entry-point work.
 
@@ -178,7 +178,7 @@ An authored pair names both A and B saved encodings (`float32`, `float16`,
 The field is supported only for GGUF-only artifacts under the one canonical
 `onnx-genai.adapters.gguf@1` loader. Original decoded dimensions and saved
 encodings are checked before normalization; packed UINT8 byte shape is not a
-logical matrix shape. See [GGUF LoRA](../GGUF_LORA.md) for block layout, mixed
+logical matrix shape. See [GGUF LoRA](adapters/GGUF_LORA.md) for block layout, mixed
 storage, scale rules, limits and the remaining quantized-format gaps.
 
 

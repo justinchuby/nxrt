@@ -6,6 +6,9 @@ input-driven duplex sessions. Ordinary buffered transcription packages do not
 automatically acquire realtime capability. Remaining conformance work is listed
 at the end; this is not a claim of complete llama-server parity.
 
+For a complete recording, use [file transcription](TRANSCRIPTION.md).
+For the package's input transforms, see [audio preprocessing](../genai/AUDIO_PREPROCESSING.md).
+
 ## Native quantum ABI v1
 
 Schema v1.13 introduces a `kind: realtime`, `version: '1'` task profile with a

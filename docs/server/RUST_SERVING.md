@@ -1,21 +1,21 @@
 # Build a server with the Rust API
 
-See [usage validators](architecture/decisions/usage.md) for the boundary
+See [usage validators](../architecture/decisions/usage.md) for the boundary
 between a protocol adapter and the reusable serving API, with video and chat
 conformance examples.
 
 ## Choose the owner
 
-Use the [lower-level example](../crates/nxrt/examples/serving.rs) for
-application-owned execution or the [shared runtime example](../crates/nxrt-serving/examples/chat_server.rs)
+Use the [lower-level example](../../crates/nxrt/examples/serving.rs) for
+application-owned execution or the [shared runtime example](../../crates/nxrt-serving/examples/chat_server.rs)
 for reusable serving behavior. HTTP stays in the adapter. The
-[Model Host design](architecture/decisions/hosting.md) extends this same
+[Model Host design](../architecture/decisions/hosting.md) extends this same
 runtime to managed SDK use.
 
 ## Host local packages
 
 Run `cargo run -p nxrt-serving --example offline_assistant` for a complete
-[public consumer](../crates/nxrt-serving/tests/support/assistant.rs).
+[public consumer](../../crates/nxrt-serving/tests/support/assistant.rs).
 It constructs local deterministic packages and compares direct and hosted
 execution. Its workspace reservations simulate competing demand. Its timings
 measure coordination on the host CPU. Use measured model workloads to size
@@ -85,7 +85,7 @@ async fn run(path: &std::path::Path) -> anyhow::Result<()> {
 }
 ```
 
-Run the [standalone streaming service](../crates/nxrt-serving/examples/chat_server.rs).
+Run the [standalone streaming service](../../crates/nxrt-serving/examples/chat_server.rs).
 It has no dependency on `nxrt-server`. Stop it with Ctrl-C.
 
 ```sh
@@ -106,7 +106,7 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
   assistant content. A tool-aware transport can read terminal publications
   after draining the stream. Avoid unbounded forwarding queues.
 - Use `Runtime::load_from_specs` for an application-supplied list of models.
-  Stop accepting work before shutdown. The [external consumer tests](../crates/nxrt-serving/tests/runtime.rs)
+  Stop accepting work before shutdown. The [external consumer tests](../../crates/nxrt-serving/tests/runtime.rs)
   cover concurrent requests, limits, stream cancellation and shutdown.
 
 | Layer | Responsibilities |
@@ -123,7 +123,7 @@ request can reuse committed work in its partition without inheriting another
 request's conversation. To resume or branch a particular conversation,
 use a [named session](#open-and-resume-a-named-session).
 
-Run the [CPU example](../crates/nxrt-serving/examples/scoped_prefixes.rs)
+Run the [CPU example](../../crates/nxrt-serving/examples/scoped_prefixes.rs)
 from the repository root. It uses the bundled tiny model.
 
 ```sh
@@ -183,7 +183,7 @@ the token sequence. Sharing a scope alone never guarantees a hit.
   as in the example and repeat an identical prompt after it commits. A
   different worker may have a cold cache. Set `request.options.cold_start`
   to `true` to bypass reuse for a comparison. For recurrent models see
-  [exact checkpoints](NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session).
+  [exact checkpoints](../state/NATIVE_SESSION_STATE.md#share-an-exact-checkpoint-between-a-batch-and-a-named-session).
 - **Rejected requests** — Use standalone Native text or token prompts.
   Media and `.session(...)` cannot override the scope. For a persistent
   conversation, assign the scope at creation and use only the session ID
@@ -249,7 +249,7 @@ Keep the version from the response that started the tool. When its result
 arrives, ask the worker to apply it only if that version is still current.
 You can release the worker during the wait.
 
-Run the [complete example](../crates/nxrt-serving/examples/versioned_chat.rs)
+Run the [complete example](../../crates/nxrt-serving/examples/versioned_chat.rs)
 from the repository root. It uses the bundled CPU fixture and simulates a
 late result without running an external tool.
 
@@ -285,7 +285,7 @@ Versions do not pin state or survive migration as write authority.
 If a receipt lacks a version, a stream fails or the reply is lost, check
 what committed before sending more input. A stream may have published a
 prefix. A version check cannot tell you whether an external tool ran.
-See the [reproduction commands](validation/state-kv/fair-prefill.md#versioned-chat).
+See the [reproduction commands](../validation/state-kv/fair-prefill.md#versioned-chat).
 
 ## Check what survived an interrupted stream
 
@@ -346,7 +346,7 @@ The Rust call returns `(child_id, child_version)`. Pass both to
 The parent version belongs to the parent. Looking up the child again
 could pick up someone else's edit. The HTTP fork response still returns
 the child ID. For moves and peer forks see
-[Use the published session version](NATIVE_SESSION_STATE.md#use-the-published-session-version).
+[Use the published session version](../state/NATIVE_SESSION_STATE.md#use-the-published-session-version).
 
 After an external wait, pass the saved `SessionVersion` in place of
 `position` to fork only if the source still matches. Two revisions can
@@ -433,7 +433,7 @@ async fn try_branch(
 - **Lifetime.** Keep every live participant on the same worker and idle
   during selection. A local pin survives closing the captured child.
   Drop the last clone to free it. For worker loss or migration use a
-  [portable checkpoint](NATIVE_SESSION_STATE.md). Restore issues a new
+  [portable checkpoint](../state/NATIVE_SESSION_STATE.md). Restore issues a new
   version even when the tokens match a previous turn.
 - **Refusal.** A stale generation reports `DriverFailureKind::SessionConflict`.
   Stale pin, restore, promotion and close errors can be checked with
@@ -441,7 +441,7 @@ async fn try_branch(
   retrying if a reply is lost. Selection changes model state only. Track
   delivered output and external tool effects in the application.
 
-Run [the CPU and package tests](validation/state-kv/fair-prefill.md#named-branch-selection)
+Run [the CPU and package tests](../validation/state-kv/fair-prefill.md#named-branch-selection)
 to compare the winning branch to fresh generation and check the next
 HTTP turn after closing the child.
 
@@ -478,7 +478,7 @@ An absent binding alone cannot prove the worker released its storage.
 
 ## Implement a custom owner loop
 
-Run the [lower-level Axum example](../crates/nxrt/examples/serving.rs) from the workspace root.
+Run the [lower-level Axum example](../../crates/nxrt/examples/serving.rs) from the workspace root.
 
 ```sh
 cargo run -p nxrt --example serving -- tests/fixtures/tiny-llm
@@ -519,7 +519,7 @@ For streaming, set both `token` and `stream`. Eligible Native streams reserve
 a permit before committing a batch, then publish to that permit. Other paths
 use the token callback. Avoid sending the terminal result's tokens again.
 Release the session lease and admission permit before waking a terminal client.
-See the [public API tests](../crates/nxrt/tests/serving.rs) for a bounded sink
+See the [public API tests](../../crates/nxrt/tests/serving.rs) for a bounded sink
 and retry after reservation failure.
 
 For queued stateless work, set `native_decode_batch` at load time and check
@@ -582,4 +582,4 @@ No model, request, or pointer labels are exported by these series.
 Alert on an increase in either counter or sustained growth in quarantined
 bytes. Interpret progress age with workload-specific prefill, decode and
 delivery budgets. Long prompts can be healthy without a token callback.
-See the [conformance and sanitizer runs](../scripts/conformance/README.md).
+See the [conformance and sanitizer runs](../../scripts/conformance/README.md).

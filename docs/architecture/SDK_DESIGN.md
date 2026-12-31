@@ -218,7 +218,7 @@ client releases its interest. Unloading an entry drains its runs. Closing
 a host leaves an externally owned budget available to other users.
 Both paths inspect the same local package and expose the same supported
 tasks, stream events and commit semantics. Downloading from Hugging Face
-is optional. See the [Rust guide](../RUST_SERVING.md#host-local-packages)
+is optional. See the [Rust guide](../server/RUST_SERVING.md#host-local-packages)
 for the runnable assistant. The managed host currently lives in Rust.
 Mobile callers can share the concurrency limiter.
 
