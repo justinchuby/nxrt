@@ -273,35 +273,50 @@ fn lookup4_reloads_without_decoder_or_source_graph() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[path = "weight_cases/blocks.rs"]
+mod blocks;
 mod weight_cases;
 
 #[test]
 #[ignore = "requires a built MLX dylib and Metal GPU"]
 fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
     use nxrt_loader::{Model, encode_model, load_model_ir_bytes};
-    for op in weight_cases::CASES {
-        let bytes = encode_model(&Model::new(&weight_cases::graph(op, true)))?;
+    for (op, bank) in weight_cases::cases() {
+        let side = bank.side();
+        let bytes = encode_model(&Model::new(&weight_cases::graph(op, true, bank)))?;
         let graph = load_model_ir_bytes(&bytes, &Default::default())?;
         drop(bytes);
         assert_eq!(graph.num_nodes(), 1);
-        let mut run = session(graph).with_context(|| format!("reload {op}"))?;
+        let mut run = session(graph).with_context(|| format!("reload {op} {bank:?}"))?;
         let input = if op == "PackedGather" {
             Tensor::from_i64(&[1], &[-1])?
         } else {
-            let mut data = [0f32; 32];
+            let mut data = vec![0f32; side];
             data[0] = 1.;
             let shape: &[usize] = if op == "PackedConv" {
-                &[1, 32, 1, 1]
+                &[1, side, 1, 1]
             } else {
-                &[1, 32]
+                &[1, side]
             };
             Tensor::from_f32(shape, &data)?
         };
         let y = run
             .run(&[("x", &input)])
-            .with_context(|| format!("execute {op}"))?;
-        let expected = weight_cases::expected(op);
-        assert_eq!(y[0].to_vec_f32(), expected, "{op}");
+            .with_context(|| format!("execute {op} {bank:?}"))?;
+        let expected = weight_cases::expected(op, bank)?;
+        assert_eq!(y[0].to_vec_f32(), expected, "{op} {bank:?}");
+        // Give nxrt-bench the matching unfused graph, never the private call.
+        if let Some(dir) = std::env::var_os("NXRT_MLX_ABLATION_FIXTURES") {
+            use std::io::Write;
+            let tag = match bank {
+                weight_cases::Bank::Gguf(f) => f.name().trim_start_matches("gguf:").to_owned(),
+                weight_cases::Bank::Qdq(t) => format!("{t:?}"),
+            };
+            let path = std::path::PathBuf::from(dir).join(format!("{op}--{tag}"));
+            let source = encode_model(&Model::new(&weight_cases::graph(op, false, bank)))?;
+            std::fs::File::create_new(path.with_extension("onnx"))?.write_all(&source)?;
+            std::fs::File::create_new(path.with_extension("bin"))?.write_all(input.as_bytes())?;
+        }
     }
     Ok(())
 }
@@ -310,6 +325,23 @@ fn encoded_consumers_reload_without_weight_producers() -> anyhow::Result<()> {
 #[ignore = "requires a built MLX dylib and Metal GPU"]
 fn encoded_consumers_decline_invalid_private_contracts() {
     use nxrt_ir::Attribute::{Int, Ints};
+    // These are source semantics. Selecting the Metal reader and silently
+    // computing FP32 would change an explicitly requested integer dot product.
+    for (arithmetic, version) in [("float32", 1), ("q8_0", 2), ("q8_k", 3), ("float32", 2)] {
+        let mut g = weight_cases::graph(
+            "PackedGemm",
+            false,
+            weight_cases::Bank::Gguf(nxrt_ir::dequantize_packed::Format::Q8_0),
+        );
+        let mut dq = g.node_mut(NodeId(0));
+        dq.attributes_mut().insert(
+            "activation_arithmetic".into(),
+            nxrt_ir::Attribute::String(arithmetic.into()),
+        );
+        dq.attributes_mut()
+            .insert("block_layout_version".into(), Int(version));
+        assert_eq!(session(g).is_ok(), version == 1, "{arithmetic} v{version}");
+    }
     for (op, key, value) in [
         ("PackedMatMul", "weight_views", Ints(vec![2, 32, 32, 0, 0])),
         ("PackedGemm", "weight_shape", Ints(vec![31, 32])),
@@ -320,7 +352,12 @@ fn encoded_consumers_decline_invalid_private_contracts() {
         ("QdqGemm", "w_axis", Ints(vec![1])),
         ("QdqGroupedMatMul", "weight_transposed", Int(1)),
     ] {
-        let mut graph = weight_cases::graph(op, true);
+        let bank = if op.starts_with("Packed") {
+            weight_cases::Bank::Gguf(nxrt_ir::dequantize_packed::Format::Q8_0)
+        } else {
+            weight_cases::Bank::Qdq(DataType::Int8)
+        };
+        let mut graph = weight_cases::graph(op, true, bank);
         graph
             .node_mut(NodeId(0))
             .attributes_mut()

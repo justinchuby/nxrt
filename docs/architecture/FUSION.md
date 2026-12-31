@@ -1989,10 +1989,36 @@ tq run env NXRT_MLX_PLUGIN_PATH="$PWD/target/release/libnxrt_ep_mlx.dylib" cargo
   constructs each private graph and checks execution through an exclusive
   Native plugin. `encoded_consumers_decline_invalid_private_contracts`
   covers a rejected model per operator, including a forged route attribute.
-- These replay cases cover GGUF Q8_0 and INT8 with nonzero zero points.
-  FP8, packed four-bit QDQ and every other GGUF format still need their
-  own independent replay evidence. This is operator replay inside the EP.
-  It does not export an arbitrary mixed partition from nxrt-bench.
+- Both routes cover all 28 IR bank formats across five packed operators
+  and eight weight-only QDQ types across three operators. The QDQ set
+  includes signed and unsigned 4/8-bit integers and four FLOAT8 variants.
+  The packed reader requires layout v1 and float32 activation arithmetic.
+  Explicit integer activation contracts must go to a capable provider.
+  These fixtures verify individual operators. Mixed partition export and
+  every combination of quantized activations remain outside this check.
+
+Run the same fixtures through the dynamic plugin with source fusion enabled
+and disabled. The script needs Python with NumPy and ONNX. Use a matching
+build of nxrt-bench with the ablation command enabled.
+
+```sh
+strict=$(cargo test -p nxrt-ep-mlx --features fusion-ablation --test strict_session \
+  --no-run --message-format=json | jq -r 'select(.target.name=="strict_session" and .executable!=null) | .executable')
+tq run python3 scripts/check_mlx_ablation.py --bench target/release/nxrt-bench \
+  --library "$PWD/target/release/libnxrt_ep_mlx.dylib" --strict-session "$strict" --runs 51
+```
+
+The Apple Silicon run produced 183 results including the 19 existing
+controls. Among the 164 additional cases, 136 had exact output parity.
+All 28 packed grouped cases showed a real kernel dispatch and a refusal
+with fusion disabled. Their correctness evidence comes from the separate
+CPU oracle. They have no disabled latency. With five warmups and 51 runs,
+median ratios of enabled to disabled time across formats were 0.977 for
+PackedMatMul, 0.984 for PackedGemm, 0.912 for PackedConv, 0.932 for
+PackedGather, 0.956 for QdqMatMul, 0.955 for QdqGemm and 0.931 for
+QdqGroupedMatMul. Thirteen individual pairs were slower with fusion,
+up to 4.7% for PackedGemm IQ1_M. These small one-hot fixtures measure
+dispatch and arithmetic together. Model throughput remains unverified.
 
 ### QNN QDQ region selection and evidence
 

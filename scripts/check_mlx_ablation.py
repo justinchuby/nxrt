@@ -119,8 +119,39 @@ CASES = {
 }
 
 
-def check(args, root, kind, rule, kernel):
-    path, feeds = fixture(kind, root)
+def source_cases(args, root):
+    # The strict test checks an independently authored private node against the
+    # CPU oracle before exporting its standard source graph and identical feed.
+    env = dict(os.environ, NXRT_MLX_PLUGIN_PATH=str(Path(args.library).resolve()),
+               NXRT_MLX_ABLATION_FIXTURES=str(root))
+    subprocess.run([args.strict_session, "--exact", "encoded_consumers_reload_without_weight_producers",
+                    "--ignored", "--test-threads=1"], check=True, env=env, stdout=subprocess.DEVNULL)
+    kinds = {"PackedMatMul": "gemm", "PackedGemm": "gemm", "PackedConv": "conv",
+             "PackedGather": "gather", "PackedGroupedMatMul": "grouped",
+             "QdqGemm": "qdq", "QdqMatMul": "qdq", "QdqGroupedMatMul": "qdq_grouped"}
+    banks = {}
+    for op, kind in kinds.items():
+        paths = sorted(root.glob(op + "--*.onnx"))
+        tags = {path.stem.split("--")[1] for path in paths}
+        packed = op.startswith("Packed")
+        if len(tags) != (28 if packed else 8) or tags != banks.setdefault(packed, tags):
+            raise RuntimeError(f"Incomplete format coverage for {op}: {tags}")
+        for path in paths:
+            rule, kernel = CASES[kind]
+            tag = path.stem.split("--")[1]
+            if tag.startswith("Float8"):
+                kernel = "mlx_fp8_gemv_n" if kind == "qdq_grouped" else "mlx_fp8_gemv_k"
+            elif tag in ("Int4", "Uint4"):
+                kernel = "mlx_qdq_packed4_matmul"
+            yield kind, rule, kernel, path
+
+
+def check(args, root, kind, rule, kernel, source=None):
+    label = source.stem if source else kind
+    if source:
+        path, feeds = source, ["--input", f"x={source.with_suffix('.bin')}"]
+    else:
+        path, feeds = fixture(kind, root)
     key = "mlx/" + rule
     cmd = [args.bench, "ablate", "--ep", "mlx", "--library", args.library,
            "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
@@ -139,7 +170,7 @@ def check(args, root, kind, rule, kernel):
         if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
                 or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
             raise RuntimeError(run.stdout + run.stderr)
-        print(json.dumps({"case": kind, "rule": key, "dispatch": False}))
+        print(json.dumps({"case": label, "rule": key, "dispatch": False}))
         return
     marker = kernel if kind == "regional" else rule + "/" + kernel
     if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
@@ -150,7 +181,7 @@ def check(args, root, kind, rule, kernel):
                 or "did not claim node #0" not in off["reason"]
                 or "(DequantizePacked)" not in off["reason"]):
             raise RuntimeError(run.stdout + run.stderr)
-        print(json.dumps({"case": kind, "rule": key, "kernel": kernel, "disabled": "unsupported"}))
+        print(json.dumps({"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported"}))
         return
     if run.returncode:
         raise RuntimeError(run.stdout + run.stderr)
@@ -161,7 +192,7 @@ def check(args, root, kind, rule, kernel):
             or [(s["proposals"], s["changed"], s["skipped"])
                 for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
         raise RuntimeError(run.stdout)
-    print(json.dumps({"case": kind, "rule": key, "kernel": kernel,
+    print(json.dumps({"case": label, "rule": key, "kernel": kernel,
                       **{k: off[k] for k in ("max_abs", "default_ms", "disabled_ms") if k in off}}))
 
 
@@ -170,6 +201,7 @@ if __name__ == "__main__":
     parser.add_argument("--bench", required=True)
     parser.add_argument("--library", required=True)
     parser.add_argument("--runs", type=int, default=0)
+    parser.add_argument("--strict-session", help="MLX strict_session test executable for all weight banks")
     args = parser.parse_args()
     failures = []
     with tempfile.TemporaryDirectory() as tmp:
@@ -179,5 +211,11 @@ if __name__ == "__main__":
                 check(args, Path(tmp), kind, rule, kernel)
             except (RuntimeError, KeyError, ValueError) as exc:
                 failures.append(f"{kind}: {exc}")
+        if args.strict_session:
+            for kind, rule, kernel, source in source_cases(args, Path(tmp)):
+                try:
+                    check(args, Path(tmp), kind, rule, kernel, source)
+                except (RuntimeError, KeyError, ValueError) as exc:
+                    failures.append(f"{source.stem}: {exc}")
     if failures:
         raise SystemExit("\n".join(failures))

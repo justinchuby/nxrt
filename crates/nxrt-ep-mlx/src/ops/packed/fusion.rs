@@ -163,11 +163,11 @@ fn gpu_lazy_decode(node: &NodeDesc) -> bool {
     let Some(format) = node
         .strings
         .get("format")
-        .and_then(|format| PackedFormat::parse(format).ok())
+        .and_then(|format| PackedFormat::parse(format))
     else {
         return false;
     };
-    if format.gpu_id().is_none() {
+    if !super::float_activation(node) {
         return false;
     }
     let Some(shape) = node.int_arrays.get("shape") else {
@@ -177,7 +177,7 @@ fn gpu_lazy_decode(node: &NodeDesc) -> bool {
         || shape
             .iter()
             .any(|&dim| !(0..=i64::from(i32::MAX)).contains(&dim))
-        || shape.last().unwrap() % format.geometry().0 as i64 != 0
+        || shape.last().unwrap() % format.block().0 as i64 != 0
     {
         return false;
     }
@@ -454,8 +454,10 @@ fn trace_weight(
         && node.inputs.len() == 1
         && matches!(node.outputs[0].otype, FLOAT | FLOAT16 | BFLOAT16)
     {
-        let format = PackedFormat::parse(node.strings.get("format")?).ok()?;
-        format.gpu_id()?;
+        let format = PackedFormat::parse(node.strings.get("format")?)?;
+        if !super::float_activation(node) {
+            return None;
+        }
         let shape = node
             .int_arrays
             .get("shape")?
@@ -463,7 +465,7 @@ fn trace_weight(
             .map(|&dim| i32::try_from(dim).ok().filter(|&dim| dim >= 0))
             .collect::<Option<Vec<_>>>()?;
         if shape.is_empty()
-            || *shape.last()? % format.geometry().0 as i32 != 0
+            || *shape.last()? % format.block().0 as i32 != 0
             || strides(&shape).is_none()
         {
             return None;
@@ -861,8 +863,8 @@ fn routed_packed_source(
                     && source
                         .strings
                         .get("format")
-                        .and_then(|format| PackedFormat::parse(format).ok())
-                        .is_some_and(|format| format.gpu_id().is_some()))
+                        .and_then(|format| PackedFormat::parse(format))
+                        .is_some())
                 .then_some(internal);
             }
             "Transpose" | "Reshape" => {
@@ -1086,7 +1088,7 @@ impl FusedWeight {
     fn header(&self) -> String {
         let mut header = format!(
             "#include <metal_simdgroup_matrix>\n{}\ninline size_t mlx_packed_source_index(size_t i) {{\n",
-            gpu::DECODE
+            gpu::header(self.format)
         );
         for permutation in self.permutations.iter().rev() {
             let output = strides(&permutation.dimensions).expect("validated dimensions");
@@ -1135,8 +1137,8 @@ impl FusedWeight {
         } else {
             format!("mlx_packed_source_index({logical})")
         };
-        let (block, bytes) = self.format.geometry();
-        let format = self.format.gpu_id().expect("recognized format");
+        let (block, bytes) = self.format.block();
+        let format = gpu::id(self.format);
         write!(
             header,
             include_str!("../../metal/fusion/packed_weight.metal"),
@@ -1245,16 +1247,13 @@ fn gather(
         ctx.zeros(&shape, dtype)?
     } else {
         let indices = ctx.contiguous(indices)?;
-        let (block, bytes) = pattern.format.geometry();
+        let (block, bytes) = pattern.format.block();
         let output = gpu::Kernel {
             name: c"mlx_packed_gather",
             source: include_str!("../../metal/packed/gather.metal"),
             header: &pattern.header(),
             templates: &[
-                (
-                    "FORMAT",
-                    pattern.format.gpu_id().expect("recognized format"),
-                ),
+                ("FORMAT", gpu::id(pattern.format)),
                 ("BLOCK", block as i32),
                 ("BYTES", bytes as i32),
                 ("ROWS", pattern.shape[0]),
@@ -2460,11 +2459,11 @@ mod certification_tests {
                 "variant {variant} must retain its old producer barriers"
             );
         }
-        let mut cpu_only = base[0].clone();
-        cpu_only
+        let mut incompatible = base[0].clone();
+        incompatible
             .strings
-            .insert("format".into(), "gguf:iq2_xxs".into());
-        assert!(!gpu_lazy_decode(&cpu_only));
+            .insert("activation_arithmetic".into(), "q8_0".into());
+        assert!(!gpu_lazy_decode(&incompatible));
         let mut wrong_dtype = base[0].clone();
         wrong_dtype.outputs[0].otype = super::super::DOUBLE;
         assert!(!gpu_lazy_decode(&wrong_dtype));

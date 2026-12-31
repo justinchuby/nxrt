@@ -25,10 +25,9 @@ fn layout(
     logical: &[i64],
     mut views: &[i64],
 ) -> Option<Layout> {
-    let format = PackedFormat::parse(format).ok()?;
-    format.gpu_id()?;
+    let format = PackedFormat::parse(format)?;
     let base = dimensions(bank)?;
-    if *base.last()? % format.geometry().0 as i32 != 0 {
+    if *base.last()? % format.block().0 as i32 != 0 {
         return None;
     }
     if logical.iter().any(|&d| d < 0) {
