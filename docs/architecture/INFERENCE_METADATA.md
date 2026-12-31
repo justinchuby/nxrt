@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T09:24:20-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T10:15:30-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -18,6 +18,54 @@ Inference metadata lets the author ship those decisions with the graphs.
 A compatible host can inspect a previously unseen composition, bind its
 inputs and run it using components it supports. A developer can also call
 a bare graph and own the loop in code. That path needs no metadata.
+
+## Who writes the program?
+
+Imagine importing the same decoder twice. A direct load stops at EOS.
+After export it emits another token. Both ONNX graphs can be correct.
+The bug is in the two places that decided how generation ends. Make that
+decision once, while the source configuration is still available.
+
+```mermaid
+flowchart TD
+  S["Checkpoint or exported graph"] --> I["Importer resolves source facts"]
+  I --> G["Graph frontend or Mobius modules"]
+  I --> A["Reusable workflow authoring"]
+  G -->|typed ports| A
+  T["ComfyUI translator or user code"] --> D["Portable declaration"]
+  A --> D
+  G --> B["Check final graphs, bindings and assets"]
+  D --> B
+  X["Existing graphs and assets"] --> B
+  B -->|direct| R["Resolve selected program on this host"]
+  B --> W["Bind destination paths and publish"]
+  W --> L["Reopen and check actual members"]
+  L --> R
+  G -->|bare graph| C["Caller controls execution"]
+```
+
+There are two independent opportunities for reuse. [Mobius](MOBIUS_MODELING.md#final-model-assembly)
+builds graphs such as an encoder or decoder. Workflow helpers combine their
+contracts into programs. GGUF and Transformers can supply different weights
+and token facts to the same generation helper. Diffusers can expose latent
+and rendered results as peers sharing a denoiser. A third party can author
+a new refinement loop with ordinary functions. Only genuinely new execution
+semantics require a host capability.
+
+| Owner | Decision |
+| --- | --- |
+| Source importer | Interpret source declarations and overrides. A SafeTensors byte range alone says nothing about a generation loop. |
+| Graph frontend and Mobius assembly | Preserve graph ABI, weight ownership and state lineage across rewrites. Check the declaration against actual components. |
+| Workflow author or shared helper | Choose calls, iteration, token policy, publications and interfaces. A translator can stop at a declaration. |
+| nxrt-metadata | Supply general builders, the wire types and shared validation. Keep source parsing and family-specific recipes outside the schema. |
+| nxrt-model-io | Bind portable artifacts and verify the selected declaration and assets. Delegate container mechanics to onnx-model-package. |
+| Engine | Initiate import, resolve capabilities and prepare calls. Preserve the same semantics across direct and packaged execution. |
+
+Share helpers where consumers actually overlap. A task-specific helper can
+live beside its producer until it needs a common lower module. Keep it
+callable without an Engine, device or session. The [publication contract](../../specs/inference/AUTHORING.md)
+defines what each stage can promise, including when a missing asset must
+prevent offline export.
 
 ## What travels with the model?
 

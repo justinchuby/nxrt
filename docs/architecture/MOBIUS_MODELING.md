@@ -340,7 +340,10 @@ flowchart TB
     M --> G["ComponentArtifact: graph + bindings + local contract"]
     O["Existing ONNX + declared metadata"] --> V["Validate existing graph and declarations"]
     V --> G
-    G --> B["ModelAssembly: components, workflow, assets"]
+    F --> H["Workflow helper or explicit author"]
+    G -->|component contract| H
+    H -->|optional declaration| B["ModelAssembly: components, programs, assets"]
+    G --> B
     L --> B
     A --> B
     B --> C["nxrt-metadata: typed schema and validation"]
@@ -350,6 +353,26 @@ flowchart TB
     R --> K["Target-specific compiled cache"]
     K -->|optional AOT export| W
     W --> D["Distribution package"]
+    D --> U["Reopen and validate published artifacts"]
+    U --> R
+```
+
+**V3 target.** A graph module exposes typed computation. A workflow helper
+consumes those contracts and explicit facts to compose programs. For example,
+a decoder exposes logits and state transitions. The generation helper binds
+selection and stopping, while another author can use the same decoder for
+scoring. Keep helper code out of the runtime dependency chain of a published
+model. Ship any referenced function bodies. See the [authoring contract](../../specs/inference/AUTHORING.md).
+
+A third-party frontend can supply its own graphs, its own declaration or
+both. The following illustrates the boundary without prescribing Rust names.
+
+```text
+decoder = build_decoder(source.weights, source.config)
+programs = autoregressive(decoder.contract, source.token_facts, options)
+checked = assemble([decoder], programs, assets).finish()
+run(checked)                         # same declared behavior
+run(reopen(publish(checked)))        # new bindings and runtime plan
 ```
 
 Hybrid QSA tasks bind two separate typed replacement edges: the pooled
