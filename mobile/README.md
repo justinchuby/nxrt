@@ -139,6 +139,11 @@ Each event reports program execution time and logical feedback tensor bytes. For
 answers allow enough output bytes for the event and its full UTF-8 text.
 ID-only requests skip this rendering and leave `event.text` absent.
 
+For a named v3 generation interface, `maxNewTokens = 0` validates the
+prompt and sampling policy and completes with no events. Prompt and queue
+limits must still be positive. The explicit decoder API requires a positive
+generation limit.
+
 The same prepared handle can run tensor calls again once the stream scope
 ends. A call during an active stream fails immediately. Each request gets
 fresh history and a new selector. Pass a complete JSON object via Swift

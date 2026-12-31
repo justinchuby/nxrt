@@ -216,6 +216,24 @@ static void check_tokens(const char *path) {
         assert(error && !run);
         nxrt_release_status(error);
     }
+    /* A validated empty run needs no token credit beyond a positive byte bound. */
+    assert(!nxrt_start_tokens(model, "reply", NULL, prompt, 1, NULL, 0, 2, 1, 0, 1, 1, &run));
+    NxrtStreamWait *empty_waiter = NULL;
+    assert(!nxrt_stream_waiter(run, &empty_waiter));
+    NxrtTextStep *empty_step = NULL;
+    NxrtStepInfo empty_info;
+    int32_t empty_status = -1;
+    for (;;) {
+        assert(!nxrt_text_next(run, &empty_step, &empty_info, &empty_status));
+        if (empty_status != 0) break;
+        assert(!nxrt_stream_wait(empty_waiter));
+    }
+    assert(!empty_step && empty_status == 2);
+    assert(!nxrt_text_next(run, &empty_step, &empty_info, &empty_status));
+    assert(!empty_step && empty_status == 4);
+    nxrt_release_stream_waiter(empty_waiter);
+    nxrt_release_stream_run(run);
+    run = NULL;
     for (int render = 0; render <= 2; ++render) {
         assert(!nxrt_start_tokens(model, "reply", NULL, prompt, 1, NULL, 0,
                                   render, 1, 1, 1, 256, &run));

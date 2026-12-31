@@ -64,6 +64,8 @@ template <typename T, typename Fn> T guarded(JNIEnv *env, Fn fn) noexcept {
             env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), "Missing JNI argument");
     } catch (const std::bad_alloc &) {
         env->ThrowNew(env->FindClass("java/lang/OutOfMemoryError"), "NXRT could not allocate tensor buffers");
+    } catch (const std::invalid_argument &e) {
+        env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), e.what());
     } catch (const std::length_error &e) {
         env->ThrowNew(env->FindClass("java/lang/IllegalArgumentException"), e.what());
     } catch (...) {
@@ -914,8 +916,8 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTokens(
     JNIEnv *env, jobject, jlong model, jbyteArray key, jbyteArray prompt, jbyteArray sampling,
     jint renderedBytes, jlong operations, jbyteArray tools, jint rendering, jint maxPrompt, jint maxNew, jint items, jint output) {
     return guarded<jlong>(env, [&] {
-        if (maxPrompt <= 0 || maxNew <= 0 || items <= 0 || output <= 0)
-            throw std::invalid_argument("Use positive completion token and queue limits");
+        if (maxPrompt <= 0 || maxNew < 0 || items <= 0 || output <= 0)
+            throw std::invalid_argument("Use nonnegative maxNewTokens and positive prompt and queue limits");
         const auto text = utf8(env, prompt);
         auto holder = std::make_unique<StreamRun>();
         const auto policy = utf8(env, sampling);

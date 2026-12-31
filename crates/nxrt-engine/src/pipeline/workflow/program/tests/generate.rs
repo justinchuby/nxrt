@@ -166,9 +166,27 @@ fn exercise(mut model: ApplicationModel) -> Result<Vec<GeneratedTokens>> {
         } else {
             assert!(chat.unwrap_err().to_string().contains("parameters.chat"));
         }
+        let no_work = Budget {
+            instructions: 0,
+            events: 0,
+            bytes: 0,
+        };
+        assert_eq!(
+            generator.generate(&[1, 0], 0, Default::default(), no_work, &|| false)?,
+            GeneratedTokens {
+                selected: vec![],
+                consumed: 0,
+                stopped: false
+            }
+        );
         let mut run = |ids: &[u32], limit, request, cancel: &dyn Fn() -> bool| {
             generator.generate(ids, limit, request, BUDGET, cancel)
         };
+        assert!(run(&[], 0, Default::default(), &|| false).is_err());
+        assert!(run(&[0; 9], 0, Default::default(), &|| false).is_err());
+        assert!(run(&[4], 0, Default::default(), &|| false).is_err());
+        assert!(run(&[0], 0, Default::default(), &|| true).is_err());
+        assert!(run(&[0, 1], usize::MAX, Default::default(), &|| false).is_err());
         assert!(run(&[0], 9, Default::default(), &|| false).is_err());
         assert!(run(&[4], 1, Default::default(), &|| false).is_err());
         let count = std::cell::Cell::new(0);
@@ -509,6 +527,25 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
         limits: chat_limits(),
         max_tokens: max_tokens.try_into().unwrap(),
     };
+    let mut invalid = request("generate");
+    invalid.limit = 0;
+    invalid.selection.sampling = Some(json!({"select":"unknown"}));
+    assert!(runner.start(invalid).is_err());
+    let mut empty = request("generate");
+    empty.limit = 0;
+    empty.prompt = chat(2);
+    empty.rendering = crate::application::TokenRendering::WithPrompt;
+    empty.output.bytes = std::num::NonZeroUsize::MIN;
+    empty.step = Some(Budget {
+        instructions: 0,
+        events: 0,
+        bytes: 0,
+    });
+    let mut run = runner.start(empty)?;
+    assert!(matches!(next(&mut run), Delivery::Terminal(outcome)
+        if matches!(*outcome, StreamOutcome::Completed)));
+    assert_eq!(run.control.metrics().output.accepted, 0);
+    assert!(matches!(run.output.try_next(), Delivery::End));
     let mut too_long = request("generate");
     too_long.prompt = chat(1);
     assert!(runner.start(too_long).is_err());

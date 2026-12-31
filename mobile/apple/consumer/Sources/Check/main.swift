@@ -630,8 +630,8 @@ func checkGeneration(_ assets: URL) async throws {
     let ids = try Tensor(int64: [0], shape: [1, 1])
     return try await prepared.run(["ids": ids], outputs: ["logits"])["logits"]?.floats()
   }
-  func tokens(_ policy: String?, early: Bool = false, prompt: String = "a") async throws -> [UInt32] {
-    try await prepared.withTokens(prompt, interface: key, maxPromptTokens: 1, maxNewTokens: 4,
+  func tokens(_ policy: String?, early: Bool = false, prompt: String = "a", limit: Int = 4) async throws -> [UInt32] {
+    try await prepared.withTokens(prompt, interface: key, maxPromptTokens: 1, maxNewTokens: limit,
                                   samplingJSON: policy, queueItems: 1) { events in
       var result = [UInt32]()
       for try await event in events {
@@ -644,6 +644,12 @@ func checkGeneration(_ assets: URL) async throws {
   }
   let before = try await logits()
   precondition(before == [0, 1, 0])
+  let empty = try await tokens(nil, limit: 0)
+  precondition(empty.isEmpty)
+  do {
+    _ = try await tokens(nil, limit: -1)
+    preconditionFailure("Negative generation limit accepted")
+  } catch is NXRTError {}
   let cancelled = try await tokens(nil, early: true)
   precondition(cancelled == [1])
   do {

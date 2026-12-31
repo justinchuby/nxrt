@@ -25,6 +25,7 @@ pub struct NxrtChatOptions {
 /// Supply a v3 generation interface on a prepared tensor program to receive
 /// token events. Set render_text to 1 for generated UTF-8 replacement snapshots
 /// or 2 to include the prompt. Use 0 for IDs only.
+/// Set max_new to zero to validate and finish without executing a graph.
 /// Pass null chat for a raw prompt. With chat options, supply a named v3
 /// interface and a UTF-8 JSON array of role/content messages in prompt.
 /// Pass a UTF-8 JSON sampling object to replace the package policy for this
@@ -87,7 +88,6 @@ pub unsafe extern "C" fn nxrt_start_tokens(
                     .ok_or_else(|| invalid(format!("completion {field} must be positive")))
             };
             let max_prompt_tokens = positive(max_prompt, "max_prompt")?;
-            let max_new_tokens = positive(max_new, "max_new")?;
             let output = Limits {
                 items: positive(items, "items")?,
                 bytes: positive(bytes, "bytes")?,
@@ -121,7 +121,7 @@ pub unsafe extern "C" fn nxrt_start_tokens(
                                 max_tokens: max_prompt_tokens,
                             }
                         },
-                        limit: max_new_tokens.get(),
+                        limit: max_new,
                         selection,
                         step: None,
                         output,
