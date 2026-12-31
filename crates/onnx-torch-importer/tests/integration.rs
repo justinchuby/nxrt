@@ -13,7 +13,7 @@ use common::native_cpu_session;
 use nxrt_ir::{Attribute, DataType, Graph, TensorData, WeightRef};
 use nxrt_loader::{OnnxLoadLimits, WeightStore, load_model_ir};
 use nxrt_metadata::{
-    ShapeRecurrence, StateAliasing, StateKind,
+    ShapeRecurrence, StateAliasing,
     program::{self, Limits},
 };
 use nxrt_session::{DevicePreference, InferenceSession, Tensor};
@@ -2637,7 +2637,6 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
         "acc".to_string(),
         StateHint {
             group: Some("recurrent_carry".to_string()),
-            kind: Some(StateKind::Recurrent),
             aliasing: Some(StateAliasing::Permitted),
             recurrence: Some(ShapeRecurrence::Bounded {
                 axis: 1,

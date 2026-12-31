@@ -10,6 +10,7 @@ catalogue parsing do not establish end-to-end support.
 | Source or tool | Declaration | Binding | Offline | Native | Evidence and remaining work |
 | --- | --- | --- | --- | --- | --- |
 | Workflow-only Rust classifier | Pass | Pass | — | — | [Builder tests](../../crates/nxrt-metadata/tests/programs.rs) compare the authored classifier to YAML and reject a changed output extent. |
+| Indexed quantized feedback | Pass | Pass | — | Pass | [Paired scatter](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/quantized_feedback.rs) updates INT8 codes and FP32 scales with one index. A failed update retains both previous tensors. |
 | Shared recurrent state | Pass | Pass | — | Pass | [Directed recovery tests](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/recovery_groups.rs) use four matrix slots, a read-only projection and a transitive dependency. The projection recomputes on access. This test does not measure projection caching. |
 | Graph with registered host step | Pass | Pass | Pass | Pass | [Mixed classifier](../../crates/nxrt-engine/src/pipeline/workflow/program/tests/host.rs) adds an explicitly registered tensor operation after MatMul. Tests cover late registration, directory reopening, missing authorization and stale bindings. |
 | Mobius direct graph | Pass | Pass | Pass | Pass | [Assembly](../../crates/nxrt-mobius/src/assembly/program.rs) derives ports. [Engine tests](../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs) check initializer omission, overrides and carry after an archive round trip. |
