@@ -5,6 +5,8 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 mod execute;
+mod specialize;
+pub use specialize::Strategy;
 #[cfg(test)]
 mod tests;
 mod values;
@@ -81,6 +83,7 @@ struct Bound {
     outputs: Vec<usize>,
 }
 pub struct ProgramRuntime {
+    strategy: Strategy,
     owner: Arc<()>,
     state: state::Stateful,
     resolved: ResolvedPackage,
@@ -148,6 +151,7 @@ impl ProgramRuntime {
         }
         Ok(Self {
             owner: Arc::new(()),
+            strategy: Strategy::default(),
             state,
             resolved,
             sessions: sessions.into_values().collect(),
@@ -162,6 +166,9 @@ impl ProgramRuntime {
             .as_ref()
             .context("no state slots bound, supply a stateful component")?
             .get(slot)?)
+    }
+    pub fn set_strategy(&mut self, strategy: Strategy) {
+        self.strategy = strategy;
     }
     pub fn package(&self) -> &ResolvedPackage {
         &self.resolved
@@ -207,6 +214,7 @@ impl ProgramRuntime {
             budget,
             cancelled,
         );
+        frame.strategy = self.strategy;
         if let Some(child) = &branch {
             frame.candidate = Some(child.0.slots.clone());
         }
