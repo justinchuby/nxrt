@@ -12,7 +12,7 @@ public final class Workflow: Sendable {
   /// and empty symbolic axes. Leave it off for workflows with their own state.
   public static func load(_ root: URL, entry: String? = nil, capacity: Int? = nil,
                           feedback: Bool = false, maxLoadBytes: Int? = nil,
-                          admission: HostAdmission? = nil) async throws -> Workflow {
+                          admission: ConcurrencyLimiter? = nil) async throws -> Workflow {
     try Task.checkCancellation()
     let path = root.path(percentEncoded: false)
     guard root.isFileURL, !path.isEmpty, !path.utf8.contains(0),
@@ -25,7 +25,7 @@ public final class Workflow: Sendable {
       try check(nxrt_create_session_options(&options), "Creating workflow options")
       defer { nxrt_release_session_options(options) }
       if let admission {
-        try check(nxrt_set_session_admission(options, admission.handle), "Binding workflow admission")
+        try check(nxrt_set_session_concurrency_limiter(options, admission.handle), "Binding workflow admission")
       }
       if let maxLoadBytes {
         try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Limiting workflow load")

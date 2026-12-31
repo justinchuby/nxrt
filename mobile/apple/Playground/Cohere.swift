@@ -39,7 +39,7 @@ struct Cohere {
     return (caption.transcript.trimmingCharacters(in: .whitespacesAndNewlines), lines)
   }
 
-  static func run(_ selection: HubSelection, root: URL, admission: HostAdmission, sample: Bool,
+  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   timeline: @MainActor @Sendable (String) -> Void,
                   ready: SpeechStream.Ready, update: @MainActor @Sendable (String, String) -> Void) async throws {
     let files = try selection.open(in: root)

@@ -88,7 +88,7 @@ public final class InvocationSession: Sendable {
   private init() {}
 
   public static func load(_ model: URL, owners: [String: StateOwner],
-                          maxLoadBytes: Int? = nil, admission: HostAdmission? = nil) async throws -> InvocationSession {
+                          maxLoadBytes: Int? = nil, admission: ConcurrencyLimiter? = nil) async throws -> InvocationSession {
     try Task.checkCancellation()
     let path = model.path(percentEncoded: false)
     guard model.isFileURL, !path.isEmpty, !path.utf8.contains(0), (maxLoadBytes ?? 1) > 0 else {

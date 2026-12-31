@@ -47,7 +47,7 @@ final class DownloadTests: XCTestCase {
     var residentBytes: [UInt64?] = []
     var drafts = 0
     var finals = 0
-    try await Cohere.run(pins("cohere.json"), root: root, admission: HostAdmission(limit: 1),
+    try await Cohere.run(pins("cohere.json"), root: root, admission: ConcurrencyLimiter(limit: 1),
                          sample: true, timeline: { lines = $0 }, ready: { _ in start = .now }) { value, metric in
       let elapsed = start?.duration(to: .now)
       if metric.hasPrefix("Draft") {
@@ -85,7 +85,7 @@ final class DownloadTests: XCTestCase {
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned story model and tokenizer in the simulator cache.")
     let stories = try XCTUnwrap(Stories.pins)
     var story = ""
-    let timing = try await stories.generate(root: root, admission: HostAdmission(limit: 1), prompt: "Once upon a time") {
+    let timing = try await stories.generate(root: root, admission: ConcurrencyLimiter(limit: 1), prompt: "Once upon a time") {
       story = $0
     }
     XCTAssertTrue(story.hasPrefix("Once upon a time, there was a little girl"), story)
@@ -99,7 +99,7 @@ final class DownloadTests: XCTestCase {
     let root = URL.cachesDirectory.appendingPathComponent("decision")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned text pair model and tokenizer in the simulator cache.")
     let decision = try XCTUnwrap(Decision.pins)
-    let host = try HostAdmission(limit: 1)
+    let host = try ConcurrencyLimiter(limit: 1)
     for (ticket, team) in [(billingTicket, "Billing"), ("My computer crashes when I open the app.", "Technical")] {
       let lines = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer wants a refund.")
       XCTAssertEqual(lines.first, "Suggested team · " + team)
@@ -119,7 +119,7 @@ final class DownloadTests: XCTestCase {
     let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { root.appendingPathComponent($0) }
     let folder = try Starling.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
-    let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: HostAdmission(limit: 1))
+    let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
     do {
       let recognizer = try await model.prepareTransducer()
       XCTAssertEqual(model.descriptors.compactMap(\.transducer).first?.hop, 5120)
@@ -162,7 +162,7 @@ final class DownloadTests: XCTestCase {
     let graph = URL.cachesDirectory.appendingPathComponent("catalog/nemo.onnx")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: graph.path), "Stage the pinned acoustic graph in the simulator cache.")
     let samples = try Speech.waveform(Speech.resource("brother.wav"))
-    let host = try HostAdmission(limit: 1)
+    let host = try ConcurrencyLimiter(limit: 1)
     try await Speech.withCTC(graph, admission: host) { recognizer in
       let prefix = Tensor(Array(try samples.floats().prefix(16000)), shape: [1, 16000])
       _ = try await recognizer.transcribe(prefix, sampleRate: 16000)
@@ -175,7 +175,7 @@ final class DownloadTests: XCTestCase {
   func testCatalogTensors() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("catalog")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage verified catalog graphs in the simulator cache.")
-    let host = try HostAdmission(limit: 1)
+    let host = try ConcurrencyLimiter(limit: 1)
     func run(_ name: String, _ inputs: [String: Tensor], _ key: String, execution: Stage.Execution = .tensors) async throws -> Tensor {
       let graph = root.appendingPathComponent(name + ".onnx")
       let stage = try await Stage.load(name, graph, admission: host, execution: execution)
@@ -284,7 +284,7 @@ final class DownloadTests: XCTestCase {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
     let limit = 1024 * 1024 * 1024
-    let host = try HostAdmission(limit: 1)
+    let host = try ConcurrencyLimiter(limit: 1)
     let inspected = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
     let capability = inspected.speech
     await inspected.close()
@@ -297,11 +297,11 @@ final class DownloadTests: XCTestCase {
   @MainActor
   func testBundledWorkflow() async throws {
     let photo = try await Photo.load(nil)
-    let input = try await photo.normalized(admission: HostAdmission(limit: 1))
+    let input = try await photo.normalized(admission: ConcurrencyLimiter(limit: 1))
     XCTAssertEqual(input.shape, [1, 3, 224, 224])
     XCTAssertTrue(try input.floats().allSatisfy(\.isFinite))
 
-    let stage = try await Photo.normalizer(HostAdmission(limit: 1))
+    let stage = try await Photo.normalizer(ConcurrencyLimiter(limit: 1))
     do {
       let plane = 224 * 224
       for level: UInt8 in [0, 255] {

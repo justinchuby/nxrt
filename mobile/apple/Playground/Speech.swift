@@ -64,7 +64,7 @@ enum Speech {
                   shape: [1, file.length])
   }
 
-  static func withCTC<T: Sendable>(_ path: URL, admission: HostAdmission,
+  static func withCTC<T: Sendable>(_ path: URL, admission: ConcurrencyLimiter,
                                    _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
     let folder = try Stage.assemble(resource("workflows").appendingPathComponent("nemo/ctc.json"), files: [
       (path, "model.onnx"), (resource("nemo_features.onnx.textproto"), "features.onnx.textproto"),
@@ -82,7 +82,7 @@ enum Speech {
     }
   }
 
-  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: HostAdmission) async throws -> Transcript {
+  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter) async throws -> Transcript {
     let start = ContinuousClock.now
     let samples = try waveform(file)
     let path = try pin.open(in: root)
@@ -112,7 +112,7 @@ struct SpeechLab: View {
     descriptor: Data(contentsOf: Speech.resource("nemo.json")), maxBytes: 30_000_000)
   let pin: HubArtifact
   let root: URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let openTicket: ((String) -> Void)?
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
@@ -221,7 +221,7 @@ struct PackageSpeech: View {
   // The WAV reader accepts 16 kHz. Limit the model context to one minute.
   static let windowLimit = 60 * 16_000
   let open: () async throws -> URL
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   let limit: Int
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var captions: String?
@@ -245,7 +245,7 @@ struct PackageSpeech: View {
     }
   }
 
-  static func transcribe(_ path: URL, audio: URL, admission: HostAdmission, limit: Int) async throws -> String {
+  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int) async throws -> String {
     let pcm = try Speech.waveform(audio).floats()
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {

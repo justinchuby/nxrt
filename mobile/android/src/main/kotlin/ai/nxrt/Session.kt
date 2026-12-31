@@ -199,7 +199,7 @@ class PreparationReport internal constructor(
 
 /** Open, run and close on one worker thread. Use Kotlin's use {} to release the model. */
 class Session private constructor(path: String, diagnostics: Boolean, limit: Long, placement: PlacementPolicy,
-                                  admission: HostAdmission?) : Closeable {
+                                  admission: ConcurrencyLimiter?) : Closeable {
     private val diagnosticsEnabled = diagnostics
     val requestedPlacement = placement
     private val owner = Thread.currentThread()
@@ -224,7 +224,7 @@ class Session private constructor(path: String, diagnostics: Boolean, limit: Lon
          * External mappings and execution memory are separate.
          */
         fun open(path: String, diagnostics: Boolean = false, maxLoadBytes: Long? = null,
-                 placement: PlacementPolicy = PlacementPolicy.Automatic, admission: HostAdmission? = null): Session {
+                 placement: PlacementPolicy = PlacementPolicy.Automatic, admission: ConcurrencyLimiter? = null): Session {
             require(maxLoadBytes == null || maxLoadBytes > 0) {
                 "Use a positive byte limit or omit maxLoadBytes for loader defaults."
             }

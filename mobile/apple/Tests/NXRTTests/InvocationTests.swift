@@ -21,7 +21,7 @@ func immutableHandoff(_ filename: String) async throws {
     try await foreign.invoke(["x": zero], states: ["history": prefix], outputs: ["y"], successors: [])
   }
   await foreign.close()
-  let host = try HostAdmission(limit: 1)
+  let host = try ConcurrencyLimiter(limit: 1)
   let b = try await InvocationSession.load(model, owners: ["history": owner], admission: host)
   try host.setLimit(0)
   await #expect(throws: NXRTError.self) { try await b.empty("history") }

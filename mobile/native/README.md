@@ -166,8 +166,8 @@ a package workflow. See [state semantics](../../docs/STATEFUL_INFERENCE.md).
 
 ## Optional host admission
 
-Use `nxrt_create_admission` to share a concurrent call limit across any
-chosen set of sessions. Attach it with `nxrt_set_session_admission` before
+Use `nxrt_create_concurrency_limiter` to share a concurrent call limit across any
+chosen set of sessions. Attach it with `nxrt_set_session_concurrency_limiter` before
 load or pass it to `nxrt_create_invocation`. The latter now takes a nullable
 grant immediately before the output slot. Rebuild pre-release consumers and
 native libraries together. Pass NULL for ordinary unrestricted invocation.
@@ -175,7 +175,7 @@ native libraries together. Pass NULL for ordinary unrestricted invocation.
 A permit spans one synchronous native load, state initialization or inference
 call, including failure paths. Saturated calls return an error immediately.
 A limit of zero prevents new calls. Calls already admitted keep their inputs
-until they return. Observe the active count with `nxrt_admission_snapshot`.
+until they return. Observe the active count with `nxrt_concurrency_snapshot`.
 Keep the limit at zero while waiting for drain. The count excludes queued
 work, copies in the caller, device activity outside the call and idle sessions.
 Close sessions separately to release resources. Coordinate cancellation of

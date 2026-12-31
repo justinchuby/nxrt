@@ -190,7 +190,7 @@ enum SpeechStream {
     try await consume(blocks, rate)
   }
 
-  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: HostAdmission,
+  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
                   ready: @escaping Ready, update: @escaping Update) async throws {
     let path = try pin.open(in: root)
     try await Speech.withCTC(path, admission: admission) { recognizer in

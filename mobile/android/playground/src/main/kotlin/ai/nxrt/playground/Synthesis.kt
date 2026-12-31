@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import android.content.BroadcastReceiver
@@ -30,7 +30,7 @@ internal class Synthesis(context: Context) {
     val model = context.pin("mms.json")
     val vocab = context.pin("mms_vocab.json")
 
-    suspend fun render(root: File, host: HostAdmission, text: String): SpeechClip = withContext(Dispatchers.IO) {
+    suspend fun render(root: File, host: ConcurrencyLimiter, text: String): SpeechClip = withContext(Dispatchers.IO) {
         ensureActive()
         val waveform = Stage.withModel("mms", model.open(root), maxLoadBytes = 128_000_000,
             admission = host, sidecar = vocab.open(root) to "vocab.json") {

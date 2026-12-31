@@ -25,7 +25,7 @@ if arguments.count == 6 && arguments[1] == "--replay" {
   let key = config.count == 4 ? String(config[3]) : "external"
   precondition(fixture.recipe == key + "-zero-v1")
   let limit = Int(config[1])!
-  let admission = try HostAdmission(limit: UInt32(config[2])!)
+  let admission = try ConcurrencyLimiter(limit: UInt32(config[2])!)
   let file = URL(fileURLWithPath: arguments[3])
   let zeros = [Float](repeating: 0, count: Int(fixture.shape.reduce(1, *)))
   let inputs = [fixture.input: Tensor(zeros, shape: fixture.shape)]
@@ -146,7 +146,7 @@ let file = URL(fileURLWithPath: arguments[2])
 func now() -> UInt64 { DispatchTime.now().uptimeNanoseconds }
 let start = now()
 precondition(Session.runtimeVersion == arguments[1], "Wrapper and native SDK versions differ")
-let host = try HostAdmission(limit: 1)
+let host = try ConcurrencyLimiter(limit: 1)
 let initialized = now()
 let model = try await Session.load(file, diagnostics: true, admission: host)
 let loaded = now()

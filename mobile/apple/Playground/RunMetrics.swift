@@ -150,7 +150,7 @@ struct HostConditions: Encodable, Equatable {
     self.thermal = thermal
   }
 
-  init(_ host: HostAdmission) throws {
+  init(_ host: ConcurrencyLimiter) throws {
     callLimit = try host.snapshot().limit
     lowPower = ProcessInfo.processInfo.isLowPowerModeEnabled
     switch ProcessInfo.processInfo.thermalState {
@@ -205,7 +205,7 @@ struct CPUReference: Encodable {
     }
   }
 
-  static func measure(path: URL, limit: Int, host: HostAdmission, inputs: [String: Tensor],
+  static func measure(path: URL, limit: Int, host: ConcurrencyLimiter, inputs: [String: Tensor],
                       names: [String], candidate: [String: Tensor], count: Int) async throws -> Self {
     let bytes = candidate.values.reduce(0) { $0 + $1.bytes.count }
     guard bytes <= 16 * 1024 * 1024 else {

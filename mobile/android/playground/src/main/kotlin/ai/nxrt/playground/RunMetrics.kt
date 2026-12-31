@@ -1,7 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ExecutionDevice
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.Session
 import ai.nxrt.Tensor
@@ -183,7 +183,7 @@ internal class CpuReference private constructor(
             return true
         }
 
-        fun measure(path: String, limit: Long, host: HostAdmission, inputs: Map<String, Tensor>, names: List<String>,
+        fun measure(path: String, limit: Long, host: ConcurrencyLimiter, inputs: Map<String, Tensor>, names: List<String>,
                     candidate: Map<String, Tensor>, count: Int, conditions: () -> HostConditions,
                     checkCancelled: () -> Unit): CpuReference {
             val bytes = candidate.values.sumOf { it.data.size.toLong() }

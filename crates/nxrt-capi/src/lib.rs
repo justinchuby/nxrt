@@ -271,7 +271,7 @@ pub unsafe extern "C" fn nxrt_release_status(status: *mut OrtStatus) {
 
 /// Opaque session handle wrapping an [`InferenceSession`].
 pub struct OrtSession {
-    admission: Option<nxrt_session::admission::Admission>,
+    admission: Option<nxrt_session::admission::ConcurrencyLimiter>,
     inner: InferenceSession,
     timing: Option<Box<diagnostics::Timing>>,
     placement: placement::Placement,
@@ -326,7 +326,7 @@ pub unsafe extern "C" fn nxrt_release_session(session: *mut OrtSession) {
 /// (the session layer) and the C API adds no divergent option logic.
 #[derive(Default)]
 pub struct OrtSessionOptions {
-    admission: Option<nxrt_session::admission::Admission>,
+    admission: Option<nxrt_session::admission::ConcurrencyLimiter>,
     entries: Vec<(String, String)>,
     diagnostics: bool,
     device: nxrt_session::DeviceRequest,

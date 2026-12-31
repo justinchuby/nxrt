@@ -1,6 +1,6 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HostAdmission
+import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import android.content.Context
 import androidx.compose.material3.*
@@ -29,7 +29,7 @@ internal class Decision(context: Context) {
         return weights.map { it / sum }
     }
 
-    suspend fun analyze(root: File, host: HostAdmission, ticket: String, claim: String): List<String> =
+    suspend fun analyze(root: File, host: ConcurrencyLimiter, ticket: String, claim: String): List<String> =
         withContext(Dispatchers.IO) {
             require(listOf(ticket, claim).all { it.isNotBlank() && it.toByteArray().size <= 1024 }) {
                 "Enter a ticket and a claim, each up to 1024 bytes."

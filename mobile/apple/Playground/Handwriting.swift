@@ -4,7 +4,7 @@ import PlaygroundKit
 import SwiftUI
 
 struct Handwriting: View {
-  let admission: HostAdmission
+  let admission: ConcurrencyLimiter
   @Environment(\.scenePhase) private var phase
   @Environment(\.dynamicTypeSize) private var typeSize
   private var actions: AnyLayout {
