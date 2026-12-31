@@ -1,10 +1,17 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:08:36-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:28:36-08:00`
 
 **Any Model, Anywhere.**
 
+**Author once. Specialize many times.**
+
 **Keep the core small. Make capabilities composable. Pay only for what you use.**
+
+Author each logical computation once by default. Preserve its observable
+contract across devices, shapes and workload phases. A provider can prepare
+several plans ahead of time or at runtime. Components with different
+semantics keep their own graphs. See [one decoder, several plans](#example-one-decoder-several-plans).
 
 **Design direction.** This is the architectural guide for deciding where a
 capability belongs. Examples describe choices a capable implementation can

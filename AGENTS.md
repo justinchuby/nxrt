@@ -1,6 +1,7 @@
 # AGENTS.md
 
 - **Any Model, Anywhere.**
+- **Author once. Specialize many times.**
 - **Keep the core small. Make capabilities composable. Pay only for what you use.**
 
 Read [`RULES.md`](RULES.md). It binds every human contributor and every AI agent working on this repository.
