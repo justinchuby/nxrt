@@ -1,6 +1,6 @@
 //! Windowed recognition over contiguous source samples. The model sees
 //! bounded clips. Transport packet boundaries never affect clip boundaries.
-use super::{SpeechModel, Stop};
+use super::{SpeechModel, Stop, source::Source};
 use anyhow::{Context, Result, ensure};
 use std::{num::NonZeroUsize, ops::Range};
 
@@ -28,6 +28,8 @@ pub struct SpeechOptions<'a> {
     pub language: Option<&'a str>,
     pub mode: Option<&'a str>,
     pub timing: bool,
+    /// Permit continuous conversion to the declared frontend rate.
+    pub resample: bool,
     /// Caller policy. Reject packages whose declared clip exceeds this limit.
     pub max_window_samples: NonZeroUsize,
 }
@@ -132,6 +134,7 @@ pub struct SpeechStream<'a> {
     model: &'a mut SpeechModel,
     options: SpeechOptions<'a>,
     framer: Option<Framer>,
+    source: Source,
 }
 
 impl SpeechModel {
@@ -142,11 +145,7 @@ impl SpeechModel {
         options: SpeechOptions<'a>,
     ) -> Result<SpeechStream<'a>> {
         let f = &self.profile.frontend;
-        ensure!(
-            rate == f.sampling_rate,
-            "PCM rate {rate} Hz, supply mono audio at {} Hz or resample the continuous source before streaming",
-            f.sampling_rate
-        );
+        let source = Source::new(origin, rate, f.sampling_rate, options.resample)?;
         if let Some(language) = options.language {
             ensure!(
                 self.profile.languages.contains_key(language),
@@ -163,11 +162,11 @@ impl SpeechModel {
         }
         let samples = |seconds: usize| {
             seconds
-                .checked_mul(rate as usize)
+                .checked_mul(f.sampling_rate as usize)
                 .context("speech clip exceeds platform sample range, shorten the package window")
         };
         let framer = Framer::new(
-            origin,
+            0,
             samples(f.max_audio_clip_s)?,
             samples(f.overlap_chunk_second)?,
             2 * f.hop_length,
@@ -177,6 +176,7 @@ impl SpeechModel {
             model: self,
             options,
             framer: Some(framer),
+            source,
         })
     }
 
@@ -236,11 +236,16 @@ impl SpeechStream<'_> {
             .take()
             .context("speech stream already failed, open a fresh run")?;
         check()?;
-        framer.push(offset, samples, |clip| {
-            emit(
-                self.model
-                    .recognize_window(self.options, clip, &mut check)?,
-            )
+        self.source.push(offset, samples, |clock, block| {
+            check()?;
+            framer.push(framer.next, block, |clip| {
+                emit(
+                    clock.project(
+                        self.model
+                            .recognize_window(self.options, clip, &mut check)?,
+                    ),
+                )
+            })
         })?;
         self.framer = Some(framer);
         Ok(())
@@ -248,14 +253,27 @@ impl SpeechStream<'_> {
 
     pub fn finish(
         mut self,
-        check: impl FnMut() -> Result<()>,
-        emit: impl FnOnce(CaptionWindow) -> Result<()>,
+        mut check: impl FnMut() -> Result<()>,
+        mut emit: impl FnMut(CaptionWindow) -> Result<()>,
     ) -> Result<()> {
-        let framer = self
+        let mut framer = self
             .framer
             .take()
             .context("speech stream already failed, open a fresh run")?;
-        framer.finish(|clip| emit(self.model.recognize_window(self.options, clip, check)?))
+        check()?;
+        let clock = self.source.finish(framer.next, |clock, block| {
+            framer.push(framer.next, block, |clip| {
+                emit(
+                    clock.project(
+                        self.model
+                            .recognize_window(self.options, clip, &mut check)?,
+                    ),
+                )
+            })
+        })?;
+        framer.finish(|clip| {
+            emit(clock.project(self.model.recognize_window(self.options, clip, check)?))
+        })
     }
 }
 

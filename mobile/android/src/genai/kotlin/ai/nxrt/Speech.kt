@@ -27,6 +27,7 @@ data class SpeechOptions(
     val language: String? = null,
     val mode: String? = null,
     val timing: Boolean = false,
+    val resample: Boolean = false,
     val queueItems: Int = 2,
     val inputBytes: Int = 1024 * 1024,
     val outputBytes: Int = 1024 * 1024
@@ -57,7 +58,7 @@ class SpeechModel internal constructor(private val live: () -> Long) {
                 "Choose a nonnegative origin and positive sample rate and speech limits."
             }
             SpeechNative.start(live(), origin, sampleRate, language?.utf8("Language"), mode?.utf8("Mode"),
-                timing, maxWindowSamples, queueItems, inputBytes, outputBytes)
+                timing, resample, maxWindowSamples, queueItems, inputBytes, outputBytes)
         }
         try {
             coroutineScope {
@@ -121,7 +122,7 @@ class SpeechModel internal constructor(private val live: () -> Long) {
 internal object SpeechNative {
     external fun prepare(model: Long)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
-        timing: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
+        timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun send(run: Long, position: Long, samples: FloatArray): Boolean
     external fun finish(run: Long)
     external fun cancel(run: Long)

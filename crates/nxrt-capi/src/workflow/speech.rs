@@ -30,6 +30,8 @@ pub struct NxrtSpeechOptions {
     pub language: *const c_char,
     pub mode: *const c_char,
     pub timing: i32,
+    /// Set to one to convert continuous source PCM to the frontend rate.
+    pub resample: i32,
     pub max_window_samples: usize,
     pub input_items: usize,
     pub input_bytes: usize,
@@ -119,6 +121,11 @@ pub unsafe extern "C" fn nxrt_start_speech(
                     0 => false,
                     1 => true,
                     _ => return Err(invalid("speech timing must be 0 or 1")),
+                },
+                resample: match o.resample {
+                    0 => false,
+                    1 => true,
+                    _ => return Err(invalid("speech resample must be 0 or 1")),
                 },
                 max_window_samples: positive(o.max_window_samples, "max_window_samples")?,
                 input: Limits {

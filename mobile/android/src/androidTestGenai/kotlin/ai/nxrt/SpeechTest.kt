@@ -45,6 +45,16 @@ class SpeechTest {
                     check(phrase in window.transcript && window.stop == CaptionWindow.Stop.END)
                     check(window.coverageStart == options.origin && window.endExclusive == options.origin + bytes.size / 4)
                     check(window.units!!.first().start == first)
+                    if (locale == "en") {
+                        val expanded = FloatArray(input.limit() * 3 + 1) { i ->
+                            if (i / 3 == input.limit()) 0f else input.get(i / 3)
+                        }
+                        val converted = speech.captions(flow { emit(expanded) },
+                            options.copy(sampleRate = 48000, resample = true, inputBytes = expanded.size * 4)).single()
+                        check(phrase in converted.transcript && converted.sampleRate == 48000)
+                        check(converted.endExclusive == options.origin + expanded.size)
+                        check(converted.units!!.all { it.start >= options.origin && it.endExclusive <= converted.endExclusive })
+                    }
                 }
             }
         }

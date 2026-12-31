@@ -7,6 +7,9 @@ and [MobileNetV2](https://huggingface.co/onnxmodelzoo/mobilenetv2-12).
 
 ## What controls execution
 
+See the [contract inventory](CONTRACTS.md) for the nine scenarios, including
+which model assumptions still live in the apps.
+
 The pins in this directory select bytes. The v2 [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. Both apps consume the same declarations. Changes to a physical

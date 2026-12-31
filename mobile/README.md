@@ -63,7 +63,10 @@ Inspect `model.speech` for its sample rate, window and overlap sizes,
 languages and modes. Use a new inspection for a different prepared interface.
 Feed contiguous normalized mono float samples at that rate. Set the window
 limit to at least the advertised window size. Split packets to fit the input
-byte budget and bound the capture source separately.
+byte budget and bound the capture source separately. To convert continuous
+mono PCM, set `sampleRate` to the source rate and enable `resample`. Both
+rates must be 8–192 kHz with at most 16:1 downsampling. Window limits count
+frontend samples. Output offsets and aligned units stay in source samples.
 
 ```swift
 let speech = try await model.prepareSpeech()
