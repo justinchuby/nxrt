@@ -19,7 +19,7 @@ the RFC 2119 sense.
 1. **One executable description.** A package states everything a runtime needs
    to execute it correctly, and nothing about how to deploy it.
 2. **Structural, not nominal.** Behavior follows from typed structure — values,
-   ports, control flow, state kinds — never from a model-family name, an
+   ports, control flow, typed state bindings — never from a model-family name, an
    architecture string, or a filename convention.
 3. **Fail-closed.** A document that a reader does not fully understand is
    rejected, not approximated. Silence never grants a capability.
@@ -64,8 +64,9 @@ the RFC 2119 sense.
 | **Component** | A named unit of computation with typed ports: an ONNX graph, a native implementation, or a runtime binding. |
 | **Contract** | A versioned semantic ABI a component claims to implement. |
 | **Value** | A named SSA tensor produced once and read many times. |
-| **State cell** | A named mutable location with declared scope, recurrence, and lifetime. |
-| **State group** | A runtime-owned collection of state ports sharing one semantic kind and geometry. |
+| **State cell** | A named tensor carry with declared scope, recurrence and lifetime. |
+| **Opaque slot** | A logical typed value shared across component calls through input and optional successor ports. |
+| **State group** | A management contract for related state bindings. Membership alone grants no write access and implies neither shared storage nor a commit boundary. |
 | **Row** | One request's position along a batched tensor's request axis. Rows are positional and unnamed. |
 | **Request** | A caller-visible unit of work. Requests are runtime-owned; metadata never names one. |
 | **Effect domain** | A named linear resource threaded through mutating operations. |
@@ -86,7 +87,7 @@ The package states **what must be true for execution to be correct**:
 
 - component semantics, typed ports, and declared equivalence classes;
 - workflow structure and control flow;
-- state kinds, geometry, graph ABI constraints, and reuse semantics;
+- typed state bindings, graph-visible constraints and reuse permissions;
 - tokenizer, vocabulary, special-token, and constraint-language facts;
 - adapter target manifests and artifact bindings;
 - generation defaults and the structural override surface;
@@ -184,13 +185,19 @@ workflow. Derive each fact from the applicable contract.
 | logits / hidden outputs | `components.<c>.ports.roles` |
 | encoder-hidden / audio inputs | `components.<c>.ports.roles` |
 | Native opaque state ports | `workflow.slot_groups.<group>.binding.slots.<slot>` per-component bindings |
+
+The following rows apply only to the **explicit tensor decoder ABI**.
+They impose no fields on opaque slots. A workflow may use both paths.
+
+| Resolved tensor fact | Canonical source |
+| --- | --- |
 | Tensor KV input/output pairs, per layer | self-attention `state_service` groups |
-| cross-attention KV pairs | `cross_attention` groups |
+| Explicit cross-attention K/V pairs | `cross_attention` tensor bindings with key/value roles and layer correspondence |
 | fixed loop-carried state pairs | `recurrent` or replace-updated groups |
 | compressed record/carry pairs and cadence | `compressed_attention` groups |
 | Tensor `aliasing` and observable KV layout | the owning tensor binding |
 | fixed-capacity scatter ABI | `StateUpdate::IndexedScatter` |
-| KV ownership | presence of an owning group |
+| Tensor KV ownership | Whether the component advances an owning group or only borrows state |
 
 For recognized tensor decoders, `InferenceMetadata::decoder_io()` derives
 the flattened tensor ABI from the applicable rows above. The optimized
@@ -519,12 +526,16 @@ Per-stream `retract` invalidates named revision lineage; it is not turn abort.
 ```yaml
 components:
   splice:
-    implementation: { kind: onnx, location: splice.onnx }
+    implementation: { kind: onnx, artifact: splice.onnx }
   grammar:
     implementation: { kind: binding }
   overlay:
     implementation: { kind: adapter, abi: onnx-genai.parameter-overlay, version: "1" }
 ```
+
+An in-memory prepared product may bind `implementation: {kind: graph}`
+by component key. A file-only loader without that product must reject it.
+Use `kind: onnx` with an artifact for a packaged ONNX file.
 
 ONNX is preferred where it enables portable composition and graph-level
 optimization. It is not required. Grammar engines, tokenizer parsers, and other
@@ -557,8 +568,9 @@ speculation only when **every component** in the workflow permits automatic
 substitution. Otherwise the caller must ask for it explicitly. See
 [§13](#13-speculative-execution).
 
-There is no capability negotiation and no standardized implementation-selection
-diagnostic. The equivalence class is the whole contract.
+Equivalence determines substitution permission. An implementation still
+has to satisfy the selected entry's port, version, state and effect contracts.
+Registration alone does not establish availability on that path.
 
 ### 7.3 No custom-op admission
 
@@ -593,7 +605,7 @@ batch_layout: { kind: request_aligned, axis: 0 }                # one row per re
 batch_layout: { kind: token_packed, axis: 0,                    # packed items
                 levels: [ { offsets: cu_seqlens,                 # + ownership
                             owner: token_owner } ] }
-batch_layout: { kind: runtime_sequence_state }                  # opaque runtime state handle
+batch_layout: { kind: runtime_sequence_state }                  # runtime-managed tensor batch ownership
 ```
 
 That is the whole vocabulary. It states **where the request axis is**, never
@@ -890,49 +902,67 @@ set.
 
 ## 12. State
 
-### 12.1 Semantic kinds, not storage
+### 12.1 State groups and opaque slots
 
-A group declares what the state means. Management rules such as branch access
-and coordinated recovery apply independently of its binding. For native
-opaque ports, use `workflow.slot_groups` with qualified types, initializers
-and explicit [component bindings](../docs/genai/AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
-Do not supply a tensor axis or physical KV layout for an opaque slot.
-A direct graph caller can pass state values without a workflow document.
+Start with the graph boundary. A value passed from encoder to decoder within
+one invocation can be ordinary SSA. Use a state binding when calls must
+refer to a managed value. A direct graph caller may supply typed state
+without a metadata document.
 
-The following tensor binding is shown relative to `workflow.serving`.
+A group carries management facts such as retention, reuse, coordinated
+recovery, checkpoint and extension requirements. Its `binding` describes
+what crosses the graph boundary. A group has no top-level `kind`, `layout`,
+`update` or `access`. Graph operators define the transition.
+
+For native opaque ports, bind each slot once under `workflow.slot_groups`.
+
+The following document passes metadata validation. Its three `graph`
+components require a prepared product supplying the actual graphs.
+See [binding the sessions](../docs/genai/AUTHORING_GUIDE.md#opaque-slots-shared-by-graph-components).
 
 ```yaml
-state_service:
-  groups:
-    decoder_cache:
-      reuse:
-        prefix_reusable: true
-        evictable_prefix: false
-      recovery:
-        branch_access: allowed
-        coordinate_with: [...]
-      checkpoint:                 # optional; absence means private state
-        adapter: onnx-genai.kv-checkpoint
-        version: "1"
-      binding:
-        kind: full_attention      # full_attention | sliding_attention
-                                  # | multi_latent_attention | compressed_attention
-                                  # | recurrent | cross_attention | encoder
-        sequence_axis: 2
-        layout: bnsh
-        logical_lengths: cache_lengths
-        aliasing: permitted       # forbidden (default) | permitted | required
-        total_length: ...
-        ports:
-          model:
-            cache_0: { input: past_key_values.0.key, output: present.0.key }
+schema_version: v2
+pipeline:
+  workflow:
+    components:
+      populate: {implementation: {kind: graph}}
+      advance: {implementation: {kind: graph}}
+      inspect: {implementation: {kind: graph}}
+    slot_groups:
+      context:
+        recovery: {branch_access: allowed}
+        binding:
+          slots:
+            history:
+              value_type: {domain: pkg.nxrt.state, name: KVCache}
+              initializer: empty
+              bindings:
+                populate: {input: a, successor: a_out}
+                advance: {input: kv_tensor_0, successor: next}
+                inspect: {input: bank}
+    steps:
+    - {kind: invoke, component: populate}
+    - {kind: invoke, component: advance}
+    - {kind: invoke, component: inspect}
 ```
+
+`populate` and `advance` produce candidate successors of the same logical
+slot. `inspect` reads the current version. An omitted successor requires a
+read-only graph use. A read participates in ordering without publishing a
+new version. The graph must prove the qualified type and successor lineage.
+A managed opaque port **MUST NOT** also be wired as an ordinary tensor.
+
+An opaque binding **MUST NOT** declare a tensor state kind, layout, axis,
+update strategy, access flag or cache encoding. Its initializer is `empty`
+when construction is supported, `zero` for a supported fixed tensor bundle,
+or `required` for a caller-supplied value. A provider chooses compatible
+storage and must preserve the graph's observable semantics.
 
 Metadata **MUST NOT** select `paged`, `shared_buffer`, or `separate` storage, a
 slot-allocation algorithm, a device, or an execution provider.
 
 The same rule applies to tiering. Metadata **MUST NOT** name CPU/device/disk
-spill targets, budgets, watermarks, migration thresholds, compression,
+spill targets, budgets, watermarks, migration thresholds, private spill compression,
 prefetch, or load-versus-recompute policy. It declares only semantic state,
 portable checkpoint form, reuse/eviction legality, and bounds. A runtime may
 move eligible storage between tiers only while preserving the exact semantic
@@ -940,10 +970,35 @@ value. Spillability and legal prefix eviction are separate questions: being
 movable does not make state disposable, and being recomputable does not select a
 placement tier.
 
-### 12.2 Retained graph ABI facts
+### 12.2 Explicit tensor bindings
 
-The following facts apply where the graph exposes a tensor ABI. They do
-not prescribe the representation of an opaque state value.
+Sections 12.2 through 12.2d apply only to explicit tensor state.
+`workflow.state` declares tensor cells. When a service manages these cells,
+`workflow.serving.state_service.groups.<group>.binding` describes their
+observable ABI. In v2, this binding requires `kind` and `layout`.
+
+| v2 tensor `kind` | What the consumer must preserve |
+| --- | --- |
+| `full_attention`, `sliding_attention`, `multi_latent_attention` | Sequence coordinates and declared port geometry. A visibility window alone grants no eviction right. |
+| `encoder`, `cross_attention` | Source identity and source coordinates. The decoder ABI also identifies projected cross K/V pairs. Rewinding generated text must not truncate the encoder source. |
+| `recurrent` | Complete replacement of a carry, including its shape recurrence. |
+| `compressed_attention` | Record cadence and the associated replacement carries (§12.2d). |
+
+An attention operator alone never requires a matching group. For example,
+the [Whisper workflow](../examples/inference_metadata/catalogue/04-whisper-encoder-decoder.yaml)
+passes encoder output directly to the decoder. Only a managed tensor ABI
+that exposes separate cross K/V pairs needs the corresponding pair mapping.
+A different source invalidates reuse of projections derived from the old one.
+
+Three fields answer independent questions.
+
+| Field | Meaning |
+| --- | --- |
+| `binding.update.kind` | How a tensor successor relates to its input. Omitting `update` resolves to `append`. Use `replace` for a complete replacement or `indexed_scatter` with explicit destinations for fixed capacity. |
+| `binding.ports.<component>.<alias>.access` | Whether this component advances the value. The default `read_write` requires an output. A `read_only` borrow can omit the output or discard an ABI-required output. |
+| `emit.mode` | How a result is published (§6.4). `append` and `replace` here describe output operations independently of state updates. |
+
+Other tensor facts include the following.
 
 - **`sequence_axis` and `layout`** — where a sequence dimension exists and how
   the tensor is laid out. Fixed-size replacement state has no sequence axis and
@@ -962,62 +1017,30 @@ its aliasing legality is never aliased.
 
 ### 12.2a Fixed-size recurrent state
 
-Linear-attention accumulators, state-space carries, and causal-convolution
-history are all fixed-size recurrent state from the runtime's perspective. They
-therefore use the same generic declaration:
+The [linear attention](../examples/inference_metadata/catalogue/16-linear-attention-recurrent.yaml)
+and [causal convolution](../examples/inference_metadata/catalogue/17-causal-convolution-recurrent.yaml)
+examples use the same replacement discipline. Here is the former's
+`state_service` fragment under `workflow.serving`.
 
 ```yaml
-state:
-  linear_accumulator:
-    contract:
-      dtype: float16
-      shape: [batch, heads, key_feature, value_feature]
-      batch_layout: { kind: request_aligned, axis: 0 }
-    scope: invocation
-    initializer: initializer.linear_accumulator
-    recurrence: { kind: invariant }
-    management: runtime
-    release_boundary: session
-    service_group: linear_recurrence
-  causal_conv_history:
-    contract:
-      dtype: float16
-      shape: [batch, channels, kernel_history]
-      batch_layout: { kind: request_aligned, axis: 0 }
-    scope: invocation
-    initializer: initializer.causal_conv_history
-    recurrence: { kind: invariant }
-    management: runtime
-    release_boundary: session
-    service_group: conv_recurrence
-serving:
-  state_service:
-    groups:
-      linear_recurrence:
-        binding:
-          kind: recurrent
-          layout: bhkv
-          update: { kind: replace }
-          ports:
-            decoder:
-              accumulator:
-                { input: recurrent_state, output: updated_recurrent_state }
-      conv_recurrence:
-        binding:
-          kind: recurrent
-          layout: bct
-          update: { kind: replace }
-          ports:
-            decoder:
-              history: { input: conv_state, output: updated_conv_state }
+state_service:
+  groups:
+    linear_accumulator:
+      binding:
+        kind: recurrent
+        layout: bhfv
+        update:
+          kind: replace
+        ports:
+          model:
+            linear_accumulator:
+              input: accumulator
+              output: next_accumulator
 ```
 
-The groups are separate because their shapes, graph ports, checkpoint
-compatibility, and rollback cascade may differ—not because linear attention and
-causal convolution need different serialized state kinds. `replace` means the
-component emits the complete next fixed-size tensor. Such a group omits
-`sequence_axis`; introducing an algorithm-specific kind would add no runtime
-semantic information.
+The step produces the complete next accumulator. A fixed carry omits
+`sequence_axis`. Recovering an earlier value requires a retained version
+or valid replay. Slicing a history prefix cannot reconstruct it.
 
 ### 12.2b Fixed-capacity state and the write contract
 
@@ -1147,9 +1170,9 @@ compressor carries replace a fixed tensor after every step. They therefore
 
 - `compression.ratio` gives the positive integer number of source tokens per record;
 - `compression.record_format` is `fp8_e4m3_block64` or `f32`;
-- record groups use `update: append`, declare `sequence_axis`, and use
+- record groups use `update: {kind: append}`, declare `sequence_axis`, and use
   `compressed_kv` plus `index_key` when `compression.indexed` is true;
-- carry groups use `update: replace`, omit `sequence_axis`, and use
+- carry groups use `update: {kind: replace}`, omit `sequence_axis`, and use
   `compression_carry` plus `index_carry` when `compression.indexed` is true;
 - the paired groups declare identical `compression` contracts and cascade together.
 
@@ -1217,8 +1240,10 @@ subset.
 ### 12.4 Lifetime and release boundary
 
 - **Ordinary tensors** use SSA liveness. No annotation.
-- **Runtime-managed and external state** has no last reader in the dataflow, so
-  it **MUST** declare a `release_boundary` (`invocation` | `session`).
+- **Runtime-managed and external tensor cells** **MUST** declare a
+  `release_boundary` (`invocation` | `session`).
+- **Opaque slots** live with their caller-owned bundle. They have no
+  `release_boundary` field. In-flight users retain the backing until safe retirement.
 
 The validator enforces the corollaries: a workflow-owned cell **MUST NOT**
 declare a release boundary (it is freed by liveness), a cell that binds a state
@@ -1337,14 +1362,16 @@ execution. A portable checkpoint is not an implicit hot-path conversion.
 
 ### 12.7 State representation and quantization
 
-Graph-visible state representation is **inferred from the graph**: tensor dtype,
-Q/DQ nodes, scale ports, `Attention` attributes, and the declared graph ABI. It
-is not a separate metadata field, because two sources for one fact is one source
-too many.
+The graph establishes visible tensor dtypes, Q/DQ operations, scale ports
+and operator attributes. The v2 explicit tensor binding also accepts an optional
+`binding.quantization` with `dtype`, optional `group_size` and `symmetric`.
+This descriptor is carried into the resolved tensor plan. It cannot override
+a graph contract or authorize lossy conversion. Its presence alone does not
+establish backend support.
 
-The runtime-private cache representation — including whether the runtime
-quantizes its own cache — is **runtime-owned and runtime-validated**. Metadata
-carries no KV quantization mode and no KV quantization tolerance.
+Opaque slots have no quantization field. The provider owns private cache
+encoding subject to the declared semantics. A private format grants no
+additional numerical tolerance.
 
 This does not touch **model-weight** quantization intent, which remains in
 `quantization` and is a published property of the package.
@@ -1966,10 +1993,10 @@ Packages written against the previous contract migrate as follows:
 | `serving.slot_ids: <value>` | delete; runtime owns row identity |
 | `emit.row_ids: <value>` | delete; ragged rows come from the output API |
 | `adapters.selection.slot_ids/request_epochs` | delete; use `segments`/`counts`/`scales`/`active` |
-| `kv_service:` | `state_service:` with semantic `kind` per group |
+| `kv_service:` | For explicit tensors use `serving.state_service.groups.<group>.binding.kind`. For opaque ports use `slot_groups` (§12.1). |
 | `storage: paged` / `shared_buffer: true` | delete; declare `aliasing:` instead |
 | `slot_allocation: <mode>` | delete |
-| KV quant mode/tolerance | delete; runtime-owned |
+| Private KV quantization policy | Omit it. See §12.7 for the explicit tensor descriptor. |
 | implicit effect domains | declare `pipeline.workflow.effects` |
 | native stateful components | add `row_scope` and `cache_affects_state` |
 | contracts | add `equivalence` (defaults to `semantic`) |
@@ -2088,8 +2115,10 @@ sequence
 ```
 
 The decoder may contain dense, MoE, recurrent, sliding-attention, or
-full-attention layers; those are component internals. Graph-visible recurrent
-state is split into semantic state groups:
+full-attention layers. Those are component internals. Native opaque graphs
+bind the slots they expose as in [§12.1](#121-state-groups-and-opaque-slots).
+When a decoder exposes explicit tensors instead, a producer can group them
+as in the following excerpt. The cell and port declarations are omitted.
 
 ```yaml
 serving:
@@ -2159,9 +2188,10 @@ sequence
     emit token row-wise
 ```
 
-The encoder output is a request-aligned, loop-invariant state cell. Decoder
-self-attention state grows or slides; cross-attention state is invariant or is
-materialized once when the graph exposes separate cross K/V ports. Unequal
+Here the encoder output is a request-aligned SSA value outside the loop.
+The decoder can reuse it directly. If the graph also exposes projected
+cross K/V as persistent tensors, bind those separately from the growing
+decoder history. Unequal
 audio lengths and early EOS are represented by per-row lengths and active
 masks, so one row ending cannot truncate another.
 
@@ -2171,28 +2201,18 @@ masks, so one row ending cannot truncate another.
 sequence
   invoke audio_preprocess(encoded_audio -> samples, attention_mask)
   invoke acoustic_encoder(samples, attention_mask -> logits, frame_lengths)
-  invoke ctc_decode(logits, frame_lengths -> token_ids)
-  emit transcript
+  emit logits
+  emit frame_lengths
 ```
 
-There is no generation loop and no carried state. The task profile declares the
-decoding facts needed to interpret logits:
-
-```yaml
-profiles:
-  transcription:
-    task: speech_to_text
-    decoding:
-      kind: ctc
-      blank_id: 0
-      collapse_repeats: true
-      time_axis: 1
-      class_axis: 2
-      lengths: frame_lengths
-```
+The [CTC example](../examples/inference_metadata/catalogue/05-wav2vec2-ctc.yaml)
+has no generation loop or carried state. A `kind: transcription` profile
+at version `"1.0"` supplies CTC decoding rules for these outputs. A workflow
+that already publishes a transcript must not apply this decoding again.
 
 If the workflow `logits` contract pads the dimension selected by `time_axis`,
-its padding entry names the one authoritative frame-count output:
+its padding entry names the authoritative frame-count output. This excerpt
+shows only the fields involved in the length check.
 
 ```yaml
 pipeline:
