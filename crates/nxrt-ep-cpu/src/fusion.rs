@@ -9,6 +9,7 @@ nxrt_optimizer::fusion_rules! {
         OpMatMulBias, OpMatMulBiasRelu,
     ];
     CpuChannelGeluAndGuardedSwishFusion, "CpuChannelGeluAndGuardedSwishFusion", "private";
+    CpuEmbeddingFusion, "CpuEmbeddingFusion", "private";
     CpuPairwiseDistanceFusion, "CpuPairwiseDistanceFusion", "private";
     CpuResidualNormalizationFusion, "CpuResidualNormalizationFusion", "private";
     CpuAttentionLogNormalizerFusion, "CpuAttentionLogNormalizerFusion", "private";

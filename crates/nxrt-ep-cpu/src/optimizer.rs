@@ -1,5 +1,6 @@
 mod activation;
 mod distance;
+mod embedding;
 mod normalizer;
 mod residual;
 
@@ -229,6 +230,7 @@ pub(crate) fn cpu_compute_optimization_passes(standalone: bool) -> Vec<Box<dyn O
     if standalone {
         passes.push(Box::new(activation::Fusion));
         passes.push(Box::new(distance::Fusion));
+        passes.push(Box::new(embedding::Fusion));
         passes.push(Box::new(residual::Fusion));
     }
     // Let compute fusions inspect original edges before moving conversions
@@ -1352,6 +1354,47 @@ fn apply_sibling_merge(graph: &mut Graph, group: &SiblingGroup, ctx: &PassContex
             remove_orphan_initializer(graph, b);
         }
     }
+}
+
+fn rewrite_closed(
+    g: &mut Graph,
+    recognize: impl Fn(&Graph, NodeId) -> Option<(Vec<NodeId>, Node)>,
+) -> OptimizerResult<()> {
+    use nxrt_optimizer::selection::{Candidate, Selection};
+    if g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
+        .is_some_and(|v| v != 1)
+    {
+        return Ok(());
+    }
+    let mut groups = Vec::new();
+    let mut skipped = std::collections::HashSet::new();
+    let mut selection = None;
+    for id in g.nodes().keys() {
+        let Some((ids, node)) = recognize(g, id) else {
+            continue;
+        };
+        if selection.is_none() {
+            let order = g
+                .topological_order()
+                .map_err(|e| OptimizerError::from(vec![e]))?;
+            selection = Some(Selection::new(g, &order));
+        }
+        if selection.as_mut().expect("initialized above").commit(
+            Candidate::new(id, ids.iter().copied()),
+            &mut skipped,
+            || true,
+        ) {
+            let mut region = ids;
+            region.push(id);
+            groups.push((region, node));
+        }
+    }
+    if !groups.is_empty() {
+        g.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
+        g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+        g.validate().map_err(OptimizerError::from)?;
+    }
+    Ok(())
 }
 
 #[cfg(test)]

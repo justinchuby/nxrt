@@ -11345,7 +11345,7 @@ mod weight_cache_accounting {
             | "BlockQuantizedSwiGLU"
             | "BlockQuantizedShortConv"
             | "BlockQuantizedMoE"
-            | "GatherBlockQuantized" => {
+            | "BlockwiseEmbedding" => {
                 NoWeightCache("owns a separately governed packed-weight cache")
             }
 

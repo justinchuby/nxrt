@@ -743,7 +743,7 @@ pub fn supported_dtypes_for_op(op_type: &str, domain: &str) -> &'static [DataTyp
         | ("Attention", "com.microsoft")
         | ("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN)
         | ("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN)
-        | ("GatherBlockQuantized", "com.microsoft") => FLOAT_DTYPES,
+        | ("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN) => FLOAT_DTYPES,
 
         ("ChannelGelu" | "ChannelTanhGelu" | "GuardedSwish", nxrt_ir::RUNTIME_DOMAIN) => F32_ONLY,
         ("SimplifiedLayerNormalization", "") => FLOAT_DTYPES,
@@ -1777,11 +1777,11 @@ pub(crate) fn build_cpu_registry_with_resources(
             Box::new(linear_attention::LinearAttentionFactory),
         );
     }
-    // `com.microsoft::GatherBlockQuantized`: block-quantized embedding gather
+    // `BlockwiseEmbedding`: block-quantized embedding gather
     // (the Qwen3.5 `embed_tokens` table is uint8 with `bits = 8`). Shape-driven,
     // dequantizes on the fly to the graph's activation dtype.
     rec.register(
-        OpKey::new("GatherBlockQuantized", "com.microsoft", 1),
+        OpKey::new("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(gather_block_quantized::GatherBlockQuantizedFactory),
     );
@@ -4361,7 +4361,7 @@ mod tests {
             assert!(reg.lookup(op, "", 29).is_some());
         }
         assert!(
-            reg.lookup("GatherBlockQuantized", "com.microsoft", 1)
+            reg.lookup("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN, 1)
                 .is_some()
         );
         assert!(reg.lookup("SimplifiedLayerNormalization", "", 29).is_some());

@@ -1137,6 +1137,12 @@ pub fn register(reg: &mut InferenceRegistry) {
         1,
         gather_block_quantized,
     );
+    reg.register(
+        nxrt_ir::RUNTIME_DOMAIN,
+        "BlockwiseEmbedding",
+        1,
+        gather_block_quantized,
+    );
     reg.register("com.microsoft", "RotaryEmbedding", 1, rotary_embedding);
     reg.register(
         "com.microsoft",

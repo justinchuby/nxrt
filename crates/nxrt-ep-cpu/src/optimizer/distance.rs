@@ -1,6 +1,5 @@
 //! Stream pairwise distances without allocating the rank-three difference.
 use super::*;
-use nxrt_optimizer::selection::{Candidate, Selection};
 
 pub(super) struct Fusion;
 
@@ -86,39 +85,8 @@ impl OptimizationPass for Fusion {
         "CpuPairwiseDistanceFusion"
     }
     fn run(&self, g: &mut Graph, _: &PassContext) -> OptimizerResult<()> {
-        if g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
-            .is_some_and(|v| v != 1)
-        {
-            return Ok(());
-        }
-        let mut groups = Vec::new();
-        let mut skipped = std::collections::HashSet::new();
-        let mut selection = None;
-        for id in g.nodes().keys() {
-            let Some((ids, node)) = recognize(g, id) else {
-                continue;
-            };
-            if selection.is_none() {
-                let order = g
-                    .topological_order()
-                    .map_err(|e| OptimizerError::from(vec![e]))?;
-                selection = Some(Selection::new(g, &order));
-            }
-            if selection.as_mut().expect("initialized above").commit(
-                Candidate::new(id, ids),
-                &mut skipped,
-                || true,
-            ) {
-                let mut region = ids.to_vec();
-                region.push(id);
-                groups.push((region, node));
-            }
-        }
-        if !groups.is_empty() {
-            g.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-            g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-            g.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
+        rewrite_closed(g, |g, id| {
+            recognize(g, id).map(|(ids, n)| (ids.to_vec(), n))
+        })
     }
 }

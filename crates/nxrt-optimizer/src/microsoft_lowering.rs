@@ -28,6 +28,7 @@ use crate::standard_fusion::{
     OPSET_SWISH, apply_default_opset_bump,
 };
 
+mod packed;
 const MICROSOFT_DOMAIN: &str = "com.microsoft";
 /// Opset 13 covers FP32/FP16/BF16/FP64 `Add`, `Mul`, `MatMul`, `Relu`,
 /// `Transpose`, and `Cast` with modern multidirectional broadcasting.
@@ -148,6 +149,15 @@ impl OptimizationPass for MicrosoftDomainLowering {
                 })?;
             }
             let lowered_opset = match op_type.as_str() {
+                "GatherBlockQuantized" => self.try_lower(
+                    graph,
+                    id,
+                    initial_default_opset,
+                    29,
+                    &captured,
+                    &mut emitted,
+                    packed::gather,
+                ),
                 "CDist" => self.try_lower(
                     graph,
                     id,

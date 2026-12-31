@@ -1229,3 +1229,93 @@ fn residual_rms_exposes_zero_mean_inverse_and_sum_separately() {
     }
     assert_eq!(got.len(), 4);
 }
+
+#[test]
+fn packed_embedding_only_decodes_selected_rows() {
+    use nxrt_ir::graph_rewrite::OptimizationPass;
+    for bits in [2usize, 4, 8] {
+        for explicit in [true, false] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 18);
+            g.set_opset_import(MICROSOFT_DOMAIN, 1);
+            let cols = 36 * bits / 8;
+            let zcols = (3 * bits).div_ceil(8);
+            let data = g.create_named_value("data", DataType::Uint8, static_shape([2, cols]));
+            let indices = g.create_named_value("indices", DataType::Int64, static_shape([2]));
+            let scale = g.create_named_value("scale", DataType::Float32, static_shape([2, 3]));
+            let mut inputs = vec![data, indices, scale];
+            if explicit {
+                inputs.push(g.create_named_value("zp", DataType::Uint8, static_shape([2, zcols])))
+            }
+            for &v in &inputs {
+                g.add_input(v);
+            }
+            let y = g.create_named_value("y", DataType::Float32, static_shape([2, 36]));
+            g.add_output(y);
+            g.insert_node(contrib_node(
+                "GatherBlockQuantized",
+                inputs.into_iter().map(Some).collect(),
+                vec![Some(y)],
+                HashMap::from([
+                    ("bits".into(), Attribute::Int(bits as i64)),
+                    ("block_size".into(), Attribute::Int(16)),
+                ]),
+            ));
+            let mut portable = g.clone();
+            nxrt_optimizer::MicrosoftDomainLowering::new()
+                .run(&mut portable, &PassContext::new())
+                .unwrap();
+            assert!(portable.nodes().values().all(Node::is_default_domain));
+            let codes = portable
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "DequantizeLinear")
+                .unwrap()
+                .inputs()[0]
+                .unwrap();
+            // A visible intermediate must prevent consuming the whole region.
+            portable.add_output(codes);
+            let raw: Vec<_> = (0..2 * cols).map(|j| (j * 23 + 11) as u8).collect();
+            let data = Tensor::from_raw(DataType::Uint8, vec![2, cols], &raw).unwrap();
+            let indices = Tensor::from_i64(&[2], &[-1, 0]).unwrap();
+            let scales = [1., 2., 3., 4., 5., 6.];
+            let scale = Tensor::from_f32(&[2, 3], &scales).unwrap();
+            let zeros: Vec<_> = (0..2 * zcols).map(|j| (j * 31 + 9) as u8).collect();
+            let zp = Tensor::from_raw(DataType::Uint8, vec![2, zcols], &zeros).unwrap();
+            let mut feeds = vec![("data", &data), ("indices", &indices), ("scale", &scale)];
+            if explicit {
+                feeds.push(("zp", &zp))
+            }
+            let extract = |bytes: &[u8], idx: usize| {
+                ((bytes[idx * bits / 8] >> (idx * bits % 8)) as usize & ((1 << bits) - 1)) as f32
+            };
+            let want: Vec<_> = (0..72)
+                .map(|j| {
+                    let row = 1 - j / 36;
+                    let col = j % 36;
+                    let zero = if explicit {
+                        extract(&zeros[row * zcols..], col / 16)
+                    } else {
+                        (1 << (bits - 1)) as f32
+                    };
+                    (extract(&raw[row * cols..], col) - zero) * scales[row * 3 + col / 16]
+                })
+                .collect();
+            for (graph, fused) in [(portable, false), (g, true)] {
+                let mut session = InferenceSession::from_graph(graph).unwrap();
+                let ops: Vec<_> = session
+                    .graph()
+                    .nodes()
+                    .values()
+                    .map(|n| n.op_type.as_str())
+                    .collect();
+                assert_eq!(
+                    ops.contains(&"BlockwiseEmbedding"),
+                    fused,
+                    "{ops:?} bits={bits} explicit={explicit}"
+                );
+                assert_eq!(session.run(&feeds).unwrap()[0].to_vec_f32(), want);
+            }
+        }
+    }
+}

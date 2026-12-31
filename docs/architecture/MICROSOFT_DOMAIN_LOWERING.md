@@ -77,6 +77,7 @@ when `allow_opset_bump = false`):
 
 | Ingress op (`com.microsoft` opset 1) | Lowered target | Required opset | Guards / exactness notes |
 | --- | --- | --- | --- |
+| `GatherBlockQuantized` | Gather selected rows of codes, scales and optional zero points, then Unpack and DequantizeLinear | 29 | UINT8 rows storing 2/4/8-bit codes, axis 0, blocked on the last axis. CPU recovers `BlockwiseEmbedding` only when indices and row geometry agree and no internal result escapes. |
 | `Gelu(X)` | `ai.onnx::Gelu(X, approximate="none")` | `""` @ 20 | 1-to-1 |
 | `FastGelu(X[, bias])` | `[Add(X, bias) →] ai.onnx::Gelu(·, approximate="tanh")` | `""` @ 20 | 1-to-1 for all float dtypes when `bias` is absent; the biased form requires a last-axis vector. FP16 and BF16 add and activate in FP32 before the final cast. If the widths cannot be proven equal statically, `Shape(X, start=-1)` and `Reshape` enforce equality before `Add`. |
 | `BiasGelu(X, bias)` | `Add(X, bias) → ai.onnx::Gelu(·, approximate="none")` | `""` @ 20 | Same bias geometry and dtype guard as `FastGelu`, preserving narrow FP32 intermediate precision and refusing wider ONNX broadcasting; CUDA recovers a single launch for FP32 via `CudaBiasGeluFusion` |
