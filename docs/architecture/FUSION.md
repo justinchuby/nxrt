@@ -1684,8 +1684,7 @@ derive slice, reduction and reshape literals from dimensions with checked
 arithmetic. The `shape_inputs` list maps those roles to input slots in
 first-use order. Multiple roles can reuse one slot when their values agree.
 An unresolved literal still requires byte verification by the Device adapter.
-The separate composed Q8 route still uses a graph-owned plan for packed
-projections and the retained recording boundary.
+The composed Q8 route has its own typed boundary described below.
 
 Run `cargo test --locked -p nxrt-ep-amdgpu --lib` with and without
 `--features fusion-ablation`. On Apple Silicon both variants passed 26 tests.
@@ -1697,3 +1696,27 @@ RMS. It checks the restored specifications and rejects altered constants,
 role indices, head counts and escaping scratch. Diagnostics check two writer
 proposals and three shared mask proposals against exact disable. Applied
 Device changes, ROCm numerical comparison and throughput remain unverified.
+
+### AMDGPU paired Q8 recording
+
+The source matcher emits Q8PairedRecurrentLayer with twelve fixed inputs,
+deduplicated shape operands, a role-to-input map, scale and RMS epsilon.
+The typed decoder in `recurrent_region/proof/paired_q8/wire.rs` derives
+three Q8_0 layouts and two state writer specifications from live ports.
+It checks the standalone graph signature or restores the complete residual
+and FFN boundary. The Device adapter still verifies every original packed
+member and its final binding at compile time. A graph kernel must claim the
+replacement even when the private call carries no Rust artifact.
+
+Run the two AMDGPU test configurations above and
+`cargo test --locked -p nxrt-ep-plugin --lib`. The Apple Silicon runs passed
+27 tests per AMDGPU configuration and 515 plugin tests.
+`paired_q8_survives_reload_and_rechecks_owned_ports` starts from both full
+source graphs, drops them after ONNX encoding and selects the recorder from
+the loaded graph. It covers proposal disabling, truncated weights, mixed-up
+ports, stale literals and incorrect output order.
+`verified_packed_members_require_exact_declarations_and_final_routes`
+checks the independent adapter requirements. Both AMDGPU configurations
+also passed strict Clippy for x86_64 Linux. These checks establish host
+selection and routing only. ROCm execution, applied hits, numerical parity
+and throughput still require a device run.

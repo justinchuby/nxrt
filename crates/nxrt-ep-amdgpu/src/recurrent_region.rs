@@ -16,7 +16,6 @@ use std::{
     num::NonZeroUsize,
     sync::Arc,
 };
-#[cfg(target_os = "linux")]
 pub(crate) mod corridor;
 #[cfg(target_os = "linux")]
 pub(crate) mod paired_recording;

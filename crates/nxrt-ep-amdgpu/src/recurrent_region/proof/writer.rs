@@ -264,33 +264,7 @@ impl nxrt_ir::operator::Operator<'_> for WriterCall {
             None
         };
         let base = RMS_SCALE_INPUT + usize::from(rms.is_some());
-        let slots = n.attr("shape_inputs")?.as_ints()?;
-        if slots.len() != expected.len() {
-            return None;
-        }
-        // Require canonical first-use order and full coverage. Repeated
-        // roles may share a slot only if their required values agree.
-        let mut shape_operands = Vec::<OwnedI64Shape>::new();
-        for (&slot, (_, literal)) in slots.iter().zip(expected) {
-            let input = usize::try_from(slot).ok()?;
-            let index = input.checked_sub(base)?;
-            let value = n.inputs().get(input).copied().flatten()?;
-            if index == shape_operands.len() {
-                if shape_operands.iter().any(|item| item.value == value) {
-                    return None;
-                }
-                shape_operands.push(OwnedI64Shape {
-                    input,
-                    value,
-                    expected: literal,
-                });
-            } else if shape_operands.get(index)?.expected != literal {
-                return None;
-            }
-        }
-        if base + shape_operands.len() != n.inputs().len() {
-            return None;
-        }
+        let shape_operands = decode_roles(n, base, expected.into_iter().map(|(_, v)| v))?;
         Some(Self {
             implementation: Spec::Readout {
                 key_heads: hk,
@@ -303,6 +277,41 @@ impl nxrt_ir::operator::Operator<'_> for WriterCall {
             shape_operands,
         })
     }
+}
+
+pub(super) fn decode_roles(
+    n: &Node,
+    base: usize,
+    expected: impl ExactSizeIterator<Item = Vec<i64>>,
+) -> Option<Vec<OwnedI64Shape>> {
+    let slots = n.attr("shape_inputs")?.as_ints()?;
+    if slots.len() != expected.len() {
+        return None;
+    }
+    // Require canonical first-use order and full coverage. Repeated
+    // roles may share a slot only if their required values agree.
+    let mut shape_operands = Vec::<OwnedI64Shape>::new();
+    for (&slot, literal) in slots.iter().zip(expected) {
+        let input = usize::try_from(slot).ok()?;
+        let index = input.checked_sub(base)?;
+        let value = n.inputs().get(input).copied().flatten()?;
+        if index == shape_operands.len() {
+            if shape_operands.iter().any(|item| item.value == value) {
+                return None;
+            }
+            shape_operands.push(OwnedI64Shape {
+                input,
+                value,
+                expected: literal,
+            });
+        } else if shape_operands.get(index)?.expected != literal {
+            return None;
+        }
+    }
+    if base + shape_operands.len() != n.inputs().len() {
+        return None;
+    }
+    Some(shape_operands)
 }
 
 #[cfg(test)]

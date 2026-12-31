@@ -5,7 +5,7 @@ use nxrt_ir::{
     Attribute, DataType, Dim, Graph, Node, NodeId, ValueId, gguf_functions, pattern::MatchSession,
 };
 
-use crate::{packed_projection::Geometry, residual_rms, rms_norm};
+use crate::{residual_rms, rms_norm};
 
 #[derive(Clone, Debug)]
 pub(crate) struct Boundary {
@@ -76,44 +76,110 @@ fn add(g: &Graph, value: ValueId) -> Option<(&Node, ValueId, ValueId)> {
     .then_some((n, *a, *b))
 }
 
-struct Widths {
-    width: usize,
-    depth: usize,
+#[derive(Clone, Copy)]
+pub(crate) struct Q8Layout {
+    pub(crate) width: usize,
+    pub(crate) depth: usize,
+    pub(crate) bytes: usize,
 }
 
-fn q8(g: &Graph, v: ValueId) -> Option<(&Node, ValueId, ValueId, Widths)> {
+impl Q8Layout {
+    // Value metadata can outlive a changed initializer. Opaque owners still
+    // require the adapter's byte-range check at Device compilation.
+    pub(super) fn accepts(self, g: &Graph, id: ValueId) -> bool {
+        owned(g, id) && g.initializer(id).is_some_and(|weight| {
+            weight.dtype() == DataType::Uint8
+                && weight.dims() == [self.bytes]
+                && !matches!(weight, nxrt_ir::WeightRef::Inline(t) if t.data.len() != self.bytes)
+        })
+    }
+
+    pub(crate) fn new(width: usize, depth: usize) -> Option<Self> {
+        let (elements, block) = nxrt_ir::dequantize_packed::Format::Q8_0.block();
+        if width == 0 || depth == 0 || !depth.is_multiple_of(elements) {
+            return None;
+        }
+        let bytes = (depth / elements).checked_mul(width)?.checked_mul(block)?;
+        (bytes <= isize::MAX as usize).then_some(Self {
+            width,
+            depth,
+            bytes,
+        })
+    }
+}
+
+fn q8(g: &Graph, v: ValueId) -> Option<(&Node, ValueId, ValueId, Q8Layout)> {
     let n = producer(g, v)?;
     let gguf_functions::VerifiedGgufOp::PackedMulMat(spec) = gguf_functions::parse_verified(n)?
     else {
         return None;
     };
-    if spec.format != nxrt_ir::dequantize_packed::Format::Q8_0 {
+    if spec.format != nxrt_ir::dequantize_packed::Format::Q8_0
+        || g.effective_opset(n) != Some(gguf_functions::VERSION as u64)
+        || spec.activation_dtype != DataType::Float32
+        || spec.output_dtype != DataType::Float32
+        || n.outputs() != [Some(v)]
+    {
         return None;
     }
-    Geometry::from_spec(n, g.effective_opset(n)?, gguf_functions::parse_verified(n)).ok()?;
-    let geo = Widths {
-        width: usize::try_from(spec.width).ok()?,
-        depth: usize::try_from(spec.depth).ok()?,
-    };
+    let geo = Q8Layout::new(
+        usize::try_from(spec.width).ok()?,
+        usize::try_from(spec.depth).ok()?,
+    )?;
     let [Some(x), Some(w)] = n.inputs() else {
         return None;
     };
     let packed = g.value(*w);
-    let bytes = geo
-        .width
-        .checked_mul(geo.depth.checked_div(32)?)?
-        .checked_mul(34)?;
-    (geo.depth.is_multiple_of(32)
-        && owned(g, *w)
+    (geo.accepts(g, *w)
         && packed.dtype() == DataType::Uint8
-        && packed.shape() == [Dim::Static(bytes)]
+        && packed.shape() == [Dim::Static(geo.bytes)]
         && packed.layout.strides.is_none()
-        && n.attributes.is_empty()
         && !n.has_runtime_artifact())
     .then_some((n, *x, *w, geo))
 }
 
+// The source has Add then RMS. The recorded partition has one typed
+// residual call. In both cases preserve the exact skip and scale bindings.
+struct Residual {
+    nodes: Vec<NodeId>,
+    inputs: [ValueId; 3],
+    sum: ValueId,
+}
+
+fn residual(g: &Graph, y: ValueId, installed: bool) -> Option<Residual> {
+    if installed {
+        let n = producer(g, y)?;
+        residual_rms::check_node(g, n, g.effective_opset(n)?).ok()?;
+        let [Some(a), Some(b), Some(scale)] = *n.inputs() else {
+            return None;
+        };
+        let [Some(sum), Some(normalized)] = *n.outputs() else {
+            return None;
+        };
+        return (normalized == y && a != b && owned(g, scale)).then_some(Residual {
+            nodes: vec![n.id()],
+            inputs: [a, b, scale],
+            sum,
+        });
+    }
+    let (r, sum, scale, _) = norm(g, y)?;
+    let (plus, a, b) = add(g, sum)?;
+    Some(Residual {
+        nodes: vec![plus.id(), r.id()],
+        inputs: [a, b, scale],
+        sum,
+    })
+}
+
 pub(crate) fn prove(g: &Graph) -> Option<Boundary> {
+    inspect(g, None)
+}
+
+pub(super) fn restore(g: &Graph, pair: &Node) -> Option<Boundary> {
+    inspect(g, Some(pair))
+}
+
+fn inspect(g: &Graph, pair: Option<&Node>) -> Option<Boundary> {
     let [next, skip, history, matrix] = *g.outputs() else {
         return None;
     };
@@ -124,9 +190,9 @@ pub(crate) fn prove(g: &Graph) -> Option<Boundary> {
     let [Dim::Static(1), rows @ Dim::Symbolic(_), Dim::Static(hidden)] = *g.value(x).shape() else {
         return None;
     };
-    let (end, actual_skip, end_scale, _) = norm(g, next)?;
-    let (add2, mid, down) = add(g, skip)?;
-    if skip != actual_skip {
+    let end = residual(g, next, pair.is_some())?;
+    let [mid, down, end_scale] = end.inputs;
+    if skip != end.sum {
         return None;
     }
     let (dn, gated, dw, dg) = q8(g, down)?;
@@ -151,12 +217,12 @@ pub(crate) fn prove(g: &Graph) -> Option<Boundary> {
     {
         return None;
     }
-    let (post_n, actual_mid, post_scale, _) = norm(g, post)?;
-    let (add1, public, projected) = add(g, mid)?;
-    if actual_mid != mid || public != x {
+    let middle = residual(g, post, pair.is_some())?;
+    let [public, projected, post_scale] = middle.inputs;
+    if middle.sum != mid || public != x {
         return None;
     }
-    let (out, _, _, _) = q8(g, projected)?;
+    let out = producer(g, projected)?;
     // Both observed outputs, plus the same original activation feeding the
     // two source projections, must survive the exact inner paired proof.
     let normalization = g
@@ -164,7 +230,9 @@ pub(crate) fn prove(g: &Graph) -> Option<Boundary> {
         .into_iter()
         .filter_map(|(id, slot)| {
             let n = g.node(id);
-            (slot == 0 && plain(g, n, "RMSNormalization")).then(|| n.outputs()[0].unwrap())
+            (slot == 0 && plain(g, n, "RMSNormalization"))
+                .then(|| n.outputs().first().copied().flatten())
+                .flatten()
         })
         .collect::<Vec<_>>();
     let [pre] = *normalization.as_slice() else {
@@ -178,30 +246,50 @@ pub(crate) fn prove(g: &Graph) -> Option<Boundary> {
     {
         return None;
     }
-    let outer = [entry, add1, post_n, gn, un, act, dn, add2, end]
-        .map(Node::id)
-        .to_vec();
-    let packed = g
-        .nodes()
-        .values()
-        .filter(|n| {
-            matches!(
-                gguf_functions::parse_verified(n),
-                Some(gguf_functions::VerifiedGgufOp::PackedMulMat(_))
-            )
-        })
-        .collect::<Vec<_>>();
-    if packed.len() != 6
-        || !packed.iter().any(|n| n.id() == out.id())
-        || packed
-            .iter()
-            .map(|n| n.inputs()[1])
-            .collect::<BTreeSet<_>>()
-            .len()
-            != 6
-        || [gw, uw, dw].into_iter().any(|id| !owned(g, id))
-    {
+    let mut outer = [entry, gn, un, act, dn].map(Node::id).to_vec();
+    outer.extend(middle.nodes);
+    outer.extend(end.nodes);
+    let mut weights = BTreeSet::from([gw, uw, dw]);
+    if weights.len() != 3 {
         return None;
+    }
+    if let Some(pair) = pair {
+        if out.id() != pair.id()
+            || pair.inputs().get(..3)? != [Some(pre), Some(h), Some(s)]
+            || pair.outputs() != [Some(projected), Some(history), Some(matrix)]
+            || pair
+                .inputs()
+                .get(3..6)?
+                .iter()
+                .any(|v| !v.is_some_and(|w| weights.insert(w)))
+            || outer.len() + 1 != g.num_nodes()
+            || outer.iter().copied().collect::<BTreeSet<_>>().len() != outer.len()
+            || outer.contains(&pair.id())
+        {
+            return None;
+        }
+    } else {
+        q8(g, projected)?;
+        let packed = g
+            .nodes()
+            .values()
+            .filter(|n| {
+                matches!(
+                    gguf_functions::parse_verified(n),
+                    Some(gguf_functions::VerifiedGgufOp::PackedMulMat(_))
+                )
+            })
+            .collect::<Vec<_>>();
+        if packed.len() != 6
+            || packed
+                .iter()
+                .filter_map(|n| n.inputs().get(1).copied().flatten())
+                .collect::<BTreeSet<_>>()
+                .len()
+                != 6
+        {
+            return None;
+        }
     }
     Some(Boundary {
         outer,
