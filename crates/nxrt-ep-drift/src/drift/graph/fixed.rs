@@ -536,3 +536,95 @@ impl OptimizationPass for FuseProjectionPair {
         Ok(())
     }
 }
+
+/// Exercise the same generated arithmetic and cache models as the Metal
+/// matrix on hosts without a device. The host check covers only rewrites.
+#[cfg(all(test, feature = "fusion-ablation"))]
+#[test]
+#[ignore = "requires the model directory from scripts/check_drift_ablation.py"]
+fn source_ablation_matrix() -> anyhow::Result<()> {
+    use crate::fusion::Rules;
+    use nxrt_optimizer::ablation::Ablation;
+    let root = std::env::var_os("NXRT_DRIFT_TEST_MODELS").expect("set NXRT_DRIFT_TEST_MODELS");
+    let mut totals = std::collections::BTreeMap::new();
+    for entry in std::fs::read_dir(root)? {
+        let path = entry?.path();
+        if path.extension().is_none_or(|ext| ext != "onnx") {
+            continue;
+        }
+        let name = path
+            .file_stem()
+            .unwrap()
+            .to_str()
+            .unwrap()
+            .split_once('-')
+            .unwrap()
+            .0;
+        let pass: &dyn OptimizationPass = match name {
+            "RoundedProjection" => &FuseRounded,
+            "SplitGLU" | "ProjectedGLU" => &super::FuseSplitGlu,
+            "DenseSwiGLU" => &FuseDense,
+            "ScatterElementsPair" => &FuseElementsPair,
+            "TensorScatterPair" => &FuseTensorPair,
+            _ => anyhow::bail!("unexpected model {path:?}"),
+        };
+        let rule = Rules::RULES
+            .iter()
+            .find(|r| r.key().1 == pass.name())
+            .unwrap();
+        let source = std::fs::read(&path)?;
+        for enabled in [false, true] {
+            let mut graph = nxrt_loader::load_model_ir_bytes(&source, &Default::default())?;
+            let before = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+            let policy = if enabled {
+                Ablation::default()
+            } else {
+                Ablation::default().without_exact([rule.clone()])
+            }
+            .with_registry(Rules::RULES)
+            .observed();
+            policy.run(pass, &mut graph, &PassContext::new())?;
+            graph.validate().unwrap();
+            let counts = policy.snapshot();
+            let count = &counts[rule];
+            assert_eq!(
+                (count.changed, count.skipped),
+                (usize::from(enabled), usize::from(!enabled)),
+                "{path:?}"
+            );
+            let winners = graph
+                .nodes()
+                .values()
+                .filter(|n| n.domain() == crate::drift::DRIFT_DOMAIN && n.op_type == name)
+                .collect::<Vec<_>>();
+            if enabled {
+                assert_eq!(winners.len(), 1, "{path:?}");
+                assert!(select(&graph, winners[0]).is_some(), "{path:?}");
+                let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?;
+                drop(graph);
+                let reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+                assert!(plan::lowered(&reloaded, true)?.is_some(), "{path:?}");
+            } else {
+                assert!(winners.is_empty(), "{path:?}");
+                assert_eq!(
+                    before,
+                    nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?,
+                    "{path:?}"
+                );
+            }
+        }
+        *totals.entry(name.to_owned()).or_insert(0) += 1;
+    }
+    assert_eq!(
+        totals,
+        std::collections::BTreeMap::from([
+            ("RoundedProjection".to_owned(), 4),
+            ("ProjectedGLU".to_owned(), 4),
+            ("SplitGLU".to_owned(), 4),
+            ("DenseSwiGLU".to_owned(), 2),
+            ("ScatterElementsPair".to_owned(), 3),
+            ("TensorScatterPair".to_owned(), 4),
+        ])
+    );
+    Ok(())
+}
