@@ -5,6 +5,20 @@ use serde_yaml::Value;
 /// Both JSON and YAML enter through a parser that rejects duplicate keys. Reject
 /// non-string keys before conversion can silently stringify them.
 pub fn parse(source: &str, limits: Limits) -> Result<CheckedDocument, MetadataError> {
+    decode(read_tree(source, limits)?, limits)
+}
+
+/// Inspect the revision without attempting to interpret unrelated declarations.
+/// A recognized program must pass the full syntax and structural checks.
+pub fn discover(source: &str, limits: Limits) -> Result<Option<CheckedDocument>, MetadataError> {
+    let tree = read_tree(source, limits)?;
+    if tree.get("schema_version").and_then(Value::as_str) != Some("v3") {
+        return Ok(None);
+    }
+    decode(tree, limits).map(Some)
+}
+
+fn read_tree(source: &str, limits: Limits) -> Result<Value, MetadataError> {
     if source.len() > limits.source_bytes {
         return Err(MetadataError::Parse(format!(
             "metadata is {} bytes, limit is {}. Split the package or increase the source budget",
@@ -14,6 +28,10 @@ pub fn parse(source: &str, limits: Limits) -> Result<CheckedDocument, MetadataEr
     }
     let tree: Value = serde_yaml::from_str(source)
         .map_err(|e| MetadataError::Parse(format!("repair inference metadata syntax: {e}")))?;
+    Ok(tree)
+}
+
+fn decode(tree: Value, limits: Limits) -> Result<CheckedDocument, MetadataError> {
     check_tree(&tree, 0)?;
     let json = serde_json::to_value(tree)
         .map_err(|e| MetadataError::Parse(format!("use JSON-compatible scalar values: {e}")))?;

@@ -13,7 +13,7 @@ mod parse;
 pub mod resolve;
 mod scope;
 pub use check::{CheckedDocument, Limits};
-pub use parse::parse;
+pub use parse::{discover, parse};
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Document {
