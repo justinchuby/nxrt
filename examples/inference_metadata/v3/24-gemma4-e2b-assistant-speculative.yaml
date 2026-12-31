@@ -1,96 +1,100 @@
 # Source: examples/inference_metadata/catalogue/24-gemma4-e2b-assistant-speculative.yaml
 schema_version: v3
-default: main
 components:
-  assistant: {graph: gemma4_e2b_assistant/model.onnx.textproto}
+  assistant: {graph: exports/propose_with_embedding.onnx}
   target: {graph: gemma4_e2b/decoder.onnx.textproto}
 programs:
-  main:
+  propose:
     inputs:
-      request.input_ids: {dtype: int64, shape: [batch, sequence]}
-      request.inputs_embeds: {dtype: float16, shape: [batch, sequence, fused_hidden]}
-      request.full_key_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      request.full_value_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      request.full_key_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      request.full_value_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      request.sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
-      request.sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      shared_kv.full_attention.key: {dtype: float16, shape: [batch, full_kv_heads, history, full_head_dim]}
+      shared_kv.full_attention.value: {dtype: float16, shape: [batch, full_kv_heads, history, full_head_dim]}
+      shared_kv.sliding_attention.key: {dtype: float16, shape: [batch, sliding_kv_heads, history, sliding_head_dim]}
+      shared_kv.sliding_attention.value: {dtype: float16, shape: [batch, sliding_kv_heads, history, sliding_head_dim]}
+      token_ids: {dtype: int64, shape: [batch, sequence]}
+      context: {dtype: float16, shape: [batch, sequence, hidden]}
     outputs:
-      logits: {dtype: float16, shape: [batch, sequence, vocab]}
-      next_full_key_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      next_full_value_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      next_full_key_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      next_full_value_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
-      next_sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
-      next_sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      draft_logits: {dtype: float16, shape: [batch, sequence, vocab]}
+      next_projected_state: {dtype: float16, shape: [batch, sequence, hidden]}
     body:
     - invoke:
         component: assistant
         inputs:
-          inputs_embeds: request.inputs_embeds
-          shared_kv.full_attention.key: request.full_key_1
-          shared_kv.full_attention.value: request.full_value_1
-          shared_kv.sliding_attention.key: request.sliding_key_0
-          shared_kv.sliding_attention.value: request.sliding_value_0
-        outputs: {draft_logits: draft.logits, next_projected_state: draft.projected_state}
+          shared_kv.full_attention.key: shared_kv.full_attention.key
+          shared_kv.full_attention.value: shared_kv.full_attention.value
+          shared_kv.sliding_attention.key: shared_kv.sliding_attention.key
+          shared_kv.sliding_attention.value: shared_kv.sliding_attention.value
+          token_ids: token_ids
+          context: context
+        outputs: {draft_logits: result.draft_logits, next_projected_state: result.next_projected_state}
+    - {emit: {output: draft_logits, value: result.draft_logits}}
+    - {emit: {output: next_projected_state, value: result.next_projected_state}}
+  verify:
+    inputs:
+      input_ids: {dtype: int64, shape: [batch, proposal]}
+      full_key_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      full_value_0: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      full_key_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      full_value_1: {dtype: float16, shape: [batch, full_kv_heads, sequence, full_head_dim]}
+      sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+      sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, sequence, sliding_head_dim]}
+    outputs:
+      logits: {dtype: float16, shape: [batch, proposal, vocab]}
+      hidden: {dtype: float16, shape: [batch, proposal, hidden]}
+      next_full_key_0: {dtype: float16, shape: [batch, full_kv_heads, next_history, full_head_dim]}
+      next_full_value_0: {dtype: float16, shape: [batch, full_kv_heads, next_history, full_head_dim]}
+      next_full_key_1: {dtype: float16, shape: [batch, full_kv_heads, next_history, full_head_dim]}
+      next_full_value_1: {dtype: float16, shape: [batch, full_kv_heads, next_history, full_head_dim]}
+      next_sliding_key_0: {dtype: float16, shape: [batch, sliding_kv_heads, next_history, sliding_head_dim]}
+      next_sliding_value_0: {dtype: float16, shape: [batch, sliding_kv_heads, next_history, sliding_head_dim]}
+    body:
     - invoke:
         component: target
         inputs:
-          input_ids: request.input_ids
-          full_key_0: request.full_key_0
-          full_value_0: request.full_value_0
-          full_key_1: request.full_key_1
-          full_value_1: request.full_value_1
-          sliding_key_0: request.sliding_key_0
-          sliding_value_0: request.sliding_value_0
+          input_ids: input_ids
+          full_key_0: full_key_0
+          full_value_0: full_value_0
+          full_key_1: full_key_1
+          full_value_1: full_value_1
+          sliding_key_0: sliding_key_0
+          sliding_value_0: sliding_value_0
         outputs:
-          logits: target.logits
-          hidden: target.hidden
-          next_full_key_0: target.full_key_0
-          next_full_value_0: target.full_value_0
-          next_full_key_1: target.full_key_1
-          next_full_value_1: target.full_value_1
-          next_sliding_key_0: target.sliding_key_0
-          next_sliding_value_0: target.sliding_value_0
-    - {emit: {output: logits, value: target.logits}}
-    - {emit: {output: next_full_key_0, value: target.full_key_0}}
-    - {emit: {output: next_full_value_0, value: target.full_value_0}}
-    - {emit: {output: next_full_key_1, value: target.full_key_1}}
-    - {emit: {output: next_full_value_1, value: target.full_value_1}}
-    - {emit: {output: next_sliding_key_0, value: target.sliding_key_0}}
-    - {emit: {output: next_sliding_value_0, value: target.sliding_value_0}}
+          logits: result.logits
+          hidden: result.hidden
+          next_full_key_0: result.next_full_key_0
+          next_full_value_0: result.next_full_value_0
+          next_full_key_1: result.next_full_key_1
+          next_full_value_1: result.next_full_value_1
+          next_sliding_key_0: result.next_sliding_key_0
+          next_sliding_value_0: result.next_sliding_value_0
+    - {emit: {output: logits, value: result.logits}}
+    - {emit: {output: hidden, value: result.hidden}}
+    - {emit: {output: next_full_key_0, value: result.next_full_key_0}}
+    - {emit: {output: next_full_value_0, value: result.next_full_value_0}}
+    - {emit: {output: next_full_key_1, value: result.next_full_key_1}}
+    - {emit: {output: next_full_value_1, value: result.next_full_value_1}}
+    - {emit: {output: next_sliding_key_0, value: result.next_sliding_key_0}}
+    - {emit: {output: next_sliding_value_0, value: result.next_sliding_value_0}}
 interfaces:
   speculate:
-    program: main
+    programs: {propose: propose, verify: verify}
     contract: pkg.nxrt.speculation@1
     parameters:
-      proposer: assistant
-      target: target
-      proposal_execution:
-        kind: chained
-        token_embedding_input: inputs_embeds
-        logits_output: draft_logits
-        folded_carry_output: next_projected_state
-        folded_carry_seed: {component: target, output: hidden}
-        token_embedding: {component: target, table: model.embed_tokens.weight}
-      port_bindings: {target_hidden_context: inputs_embeds}
-      vocabulary: {kind: identical}
       max_proposal_width: 4
-      distribution_preserving: true
-      verification:
-        target_output: {component: target, output: logits}
-        accepted_path: {kind: runtime, binding: accepted_prefix}
-      candidates:
-        full_key_0: {input: request.full_key_0, output: next_full_key_0}
-        full_value_0: {input: request.full_value_0, output: next_full_value_0}
-        full_key_1: {input: request.full_key_1, output: next_full_key_1}
-        full_value_1: {input: request.full_value_1, output: next_full_value_1}
-        sliding_key_0: {input: request.sliding_key_0, output: next_sliding_key_0}
-        sliding_value_0: {input: request.sliding_value_0, output: next_sliding_value_0}
-      shared_inputs:
-      - request.full_key_0
-      - request.full_value_0
-      - request.full_key_1
-      - request.full_value_1
-      - request.sliding_key_0
-      - request.sliding_value_0
+      vocabulary: {kind: identical}
+      selection: greedy
+      alignment: next_token
+      draft: draft_logits
+      feedback:
+        full_key_0: {role: verify, input: full_key_0, output: next_full_key_0}
+        full_value_0: {role: verify, input: full_value_0, output: next_full_value_0}
+        full_key_1: {role: verify, input: full_key_1, output: next_full_key_1}
+        full_value_1: {role: verify, input: full_value_1, output: next_full_value_1}
+        sliding_key_0: {role: verify, input: sliding_key_0, output: next_sliding_key_0}
+        sliding_value_0: {role: verify, input: sliding_value_0, output: next_sliding_value_0}
+      context: {seed: hidden, input: context, next: next_projected_state}
+      shared_reads:
+        shared_kv.full_attention.key: full_key_1
+        shared_kv.full_attention.value: full_value_1
+        shared_kv.sliding_attention.key: sliding_key_0
+        shared_kv.sliding_attention.value: sliding_value_0
+      shared_weight: model.embed_tokens.weight

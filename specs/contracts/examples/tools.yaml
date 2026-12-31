@@ -1,0 +1,26 @@
+# Target fixture. The graph and tokenizer are package dependencies.
+schema_version: v3
+default: generate
+components:
+  generator: {graph: generate.onnx}
+programs:
+  generate:
+    inputs:
+      prompt_ids: {dtype: int64, shape: [1, prompt]}
+    outputs:
+      reply_ids: {dtype: int64, shape: [1, generated]}
+    body:
+      - invoke:
+          component: generator
+          inputs: {input_ids: prompt_ids}
+          outputs: {tokens: reply}
+      - emit: {output: reply_ids, value: reply}
+interfaces:
+  chat:
+    program: generate
+    contract: pkg.nxrt.chat.tools@1
+    parameters:
+      protocol: tagged-json@v1
+      tokenizer: tokenizer.json
+      prompt: prompt_ids
+      reply: reply_ids

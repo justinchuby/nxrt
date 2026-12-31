@@ -15,7 +15,12 @@ install a provider or grant privileges.
 | Output `protocol` | Delivery of that output | Exclude dependent entries |
 | Top-level `extensions` | Map keyed by identity, each value containing typed `parameters` and optional `requirement` | Required by default across the package. An optional entry may be ignored only if omission preserves the reference behavior. |
 
-Reject duplicate identities within one map. Validate recognized parameter
+Reject duplicate declaration keys. An identity-keyed map such as
+`extensions` can define each identity once. References are reusable.
+Different interface keys may use the same driver revision with different
+bindings and parameters, as in the four audio views of
+[ACE Music](../../examples/inference_metadata/v3/29-ace-music-package.yaml).
+Validate and cache each binding independently. Validate recognized parameter
 schemas even for optional declarations. Unknown optional payloads remain
 inert and unavailable. Do not use their contents to justify an optimization,
 initialize a required value, grant authority or skip validation.

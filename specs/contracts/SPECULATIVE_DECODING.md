@@ -2,34 +2,81 @@
 
 **V3 target · application driver** · `pkg.nxrt.speculation@1`
 
-The typed program exposes one round. The driver coordinates proposal,
-verification and acceptance. A caller of the raw program receives its
-declared results without implicit acceptance or extra rounds.
+Drivers can use only public program inputs and results. Each program
+commits to its immediate caller. A driver can hold private tensor results
+across turns. It cannot reverse a committed opaque write, inspect an SSA
+temporary or invoke an internal component. Use exactly one of these forms.
 
-| Parameters | Admission |
-| --- | --- |
-| `proposer`, `target` | Resolve component identities in the selected program and check the actual invocation bindings |
-| `max_proposal_width` | Positive integer bounded by the verifier, context and available recovery window |
-| `vocabulary` | Prove identical token semantics or validate the complete mapped artifact, direction and reachable IDs |
-| `verification` | Bind the named target output and either a graph-produced accepted path or a trusted runtime selection |
-| `distribution_preserving` | Boolean obligation. A true value needs evidence for the sampler, proposal probabilities, correction and RNG behavior |
-| `candidates` | Map each participating resource to a real input and candidate output. Include the full recovery closure |
-| Chained options | Validate recurrent edges, folded seeds, port bindings, embedding tables and shared inputs or weights before preparing |
+## Graph acceptance
 
-[Graph acceptance](../../examples/inference_metadata/v3/11-speculative-proposer-verifier.yaml)
-can return accepted tokens directly. For
-[hybrid](../../examples/inference_metadata/v3/20-qwen3_5-hybrid-speculative-decoding.yaml)
-and [chained](../../examples/inference_metadata/v3/22-qwen3-chained-speculative-decoding.yaml)
-rounds, keep tensor candidates private to the driver. A rejected suffix
-must not leak into another request. Validate the accepted length per row.
-Recover all participants at a consistent cut using proven truncation,
-snapshots or replay. Include non-token resources such as sampler state.
-A driver cannot undo a committed opaque write. Stage it inside a single
-turn or require isolated branches before the first write.
+[Example 11](../../examples/inference_metadata/v3/11-speculative-proposer-verifier.yaml)
+binds `program`. Proposals flow directly into verification. Consume the
+accepted `tokens` result. The `proposer`, `target` and `verification`
+references are static proof obligations. Trace the specified accepted
+output to the actual public emit. Reject mismatches. Never sample again.
+A distribution-preserving claim requires evidence for acceptance and RNG.
 
-**Checks.** Exercise zero, partial and full acceptance, a vocabulary hole,
-divergent rows and a missing recurrent checkpoint. Compare subsequent
-logits and observable state with ordinary decoding. Include the
-[shared-input assistant](../../examples/inference_metadata/v3/24-gemma4-e2b-assistant-speculative.yaml).
-If only the acceleration is unavailable, preserve ordinary decoding when
-a separately admitted equivalent path exists.
+## Two program roles
+
+```text
+ accepted prefix + last target scores + private feedback
+          |                            |
+       propose                         |
+          |                            |
+    draft IDs or logits                |
+          |                            |
+    select and map IDs -------> verify(input_ids, feedback)
+                                      |
+                    target logits + candidate feedback
+                                      |
+                    accept prefix, discard or replay
+                                      |
+                 replace private baseline and publish
+```
+
+Bind exactly `propose` and `verify` under `programs`. The examples use
+private tensors and no external effects. Reject writable external state
+unless every participating write can be isolated and discarded.
+
+- `max_proposal_width` is a positive cap. `selection: greedy` follows
+  [greedy selection](GENERATION.md). `alignment: next_token` means each
+  row predicts the token after its input. Prime the target with the
+  prompt or a saved cut that includes next-token scores.
+- [Hybrid](../../examples/inference_metadata/v3/20-qwen3_5-hybrid-speculative-decoding.yaml)
+  binds `draft: draft_tokens`. Feed the current accepted input to
+  `propose.input_ids` and read candidate IDs in order.
+- [Chained](../../examples/inference_metadata/v3/22-qwen3-chained-speculative-decoding.yaml)
+  and [shared-input](../../examples/inference_metadata/v3/24-gemma4-e2b-assistant-speculative.yaml)
+  bind `draft: draft_logits`. Start `propose.token_ids` with the last
+  accepted target ID. Select from the last score row and feed the mapped
+  target ID into the next proposal call. Embedding and fusion belong in
+  the exported graph. `shared_weight` identifies an immutable asset
+  dependency for validation only.
+- `context.seed` names a verify output. Bind its last valid row to
+  `context.input` on propose. Carry `context.next` from propose between
+  draft steps if present. Otherwise keep the seed fixed for this round
+  and advance separate recycled feedback. `initial_recycled: zero`
+  initializes that feedback at the first step with checked extents.
+  `shared_reads` maps propose inputs to read-only verify inputs from the
+  accepted cut. Check type, extent and version identity.
+- `feedback` maps each resource to a role and its public input/output
+  pair. Check [feedback compatibility](TENSOR_STATE_BINDING.md).
+  `vocabulary` requires identical token semantics or a complete
+  draft-to-target ID mapping. Reject holes and invalid IDs.
+
+Pass the mapped block to `verify.input_ids` with the accepted baseline.
+Compare position zero with the saved target choice and position i > 0
+with `verify.logits[i-1]` along the proposal axis. Stop at the first
+mismatch, stop ID or request bound. Full acceptance retains the last row
+for the next round. On mismatch select the target correction. It becomes
+consumed only when fed back. Discard scores from rejected suffixes.
+
+Restore or replay all participants to their actual consumed prefix before
+publishing. If any required cut fails, discard candidates and preserve
+the baseline. No stochastic acceptance rule follows from a Boolean flag.
+
+**Golden case.** Saved target choice 8, draft [8, 4, 5] and verifier
+choices [9, 3, 7] yield one accepted token and correction 9. Before feeding
+9 back, history advanced by 8 alone. Compare zero, partial and full
+acceptance and subsequent logits to ordinary decode using only program
+calls. Missing exports or missing proof exclude the driver.

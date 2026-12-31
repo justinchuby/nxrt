@@ -2,6 +2,13 @@
 
 **V3 target · application driver** · [Current protocol definitions](../INFERENCE_METADATA_V2.md#151-versioned-tool-call-protocol)
 
+[V3 binding](examples/tools.yaml) · `pkg.nxrt.chat.tools@1`
+
+Require `protocol` (exact pair encoded as a string), `tokenizer` (local
+asset), `prompt` and `reply` (integer token ports). The fixture uses
+the tagged JSON fallback renderer with no template. Reject a missing
+reply port or unknown protocol before accepting a tool request.
+
 A tool-enabled interface binds the program that consumes rendered input
 and produces text or tokens. Its typed parameters must select an exact
 protocol identity and revision, the renderer and tokenizer assets, and

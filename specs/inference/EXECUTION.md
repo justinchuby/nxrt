@@ -50,7 +50,9 @@ for string data. Input defaults follow the [fill rules](../INFERENCE_METADATA.md
 Reject out-of-range values and unresolved types. Every invocation binds
 all required inputs and every ordinary output exactly once. Every call
 binds all formals, publications and returns, including unused results.
-An unused result may be discarded after validation.
+An unused result may be discarded after validation. The binding rule
+covers authored ports. [Private row selectors](PUBLICATION.md) exist only
+in the lowered plan. No authored operand can bind them.
 
 - `sequence` takes a list directly. Definitions remain visible afterward.
 - Each branch arm is a list in a fresh scope and may be empty. Resolve

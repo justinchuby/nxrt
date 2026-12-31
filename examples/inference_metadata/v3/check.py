@@ -1,5 +1,6 @@
 """Check catalogue coverage, lexical scope and source graph calls. Requires PyYAML."""
 
+from copy import deepcopy
 from pathlib import Path
 
 import yaml
@@ -120,6 +121,109 @@ def check_program(doc, program, original, components):
     assert all(k in published or v.get("optional") for k, v in outputs.items())
 
 
+def check_roles(programs, params):
+    # The driver sees public signatures only, never local values.
+    draft, target = programs["propose"], programs["verify"]
+    assert params["draft"] in draft["outputs"]
+    assert target["inputs"]["input_ids"]["dtype"] == "int64"
+    assert "logits" in target["outputs"]
+    for pair in params["feedback"].values():
+        role = programs[pair["role"]]
+        before = role["inputs"][pair["input"]]
+        after = role["outputs"][pair["output"]]
+        assert before["dtype"] == after["dtype"]
+        assert len(before["shape"]) == len(after["shape"])
+    if ctx := params.get("context"):
+        assert ctx["seed"] in target["outputs"]
+        assert ctx["input"] in draft["inputs"]
+        if "next" in ctx:
+            assert ctx["next"] in draft["outputs"]
+    for dest, src in params.get("shared_reads", {}).items():
+        assert dest in draft["inputs"] and src in target["inputs"]
+
+
+def check_split(doc, source):
+    programs = doc["programs"]
+    driver = doc["interfaces"]["speculate"]
+    assert driver["programs"] == {"propose": "propose", "verify": "verify"}
+    params = driver["parameters"]
+    check_roles(programs, params)
+    for role, original in zip(
+        ("propose", "verify"), source_calls(source["steps"]), strict=True
+    ):
+        program = programs[role]
+        first, *emits = program["body"]
+        call = first["invoke"]
+        key = original["component"]
+        assert call["component"] == key
+        graph = doc["components"][key]["graph"]
+        expected_inputs = set(original["inputs"])
+        expected_outputs = set(original["outputs"])
+        if graph == "exports/propose_with_embedding.onnx":
+            expected_inputs.remove("inputs_embeds")
+            expected_inputs.add("token_ids")
+            if "next" in params["context"]:
+                expected_inputs.add("context")
+        elif graph == "exports/verify_with_hidden.onnx":
+            expected_outputs.add("hidden")
+        else:
+            assert graph == source["components"][key]["implementation"]["artifact"]
+        assert expected_inputs == program["inputs"].keys()
+        assert call["inputs"] == {k: k for k in expected_inputs}
+        assert expected_outputs == program["outputs"].keys() == call["outputs"].keys()
+        assert len(emits) == len(expected_outputs)
+        assert {e["emit"]["output"]: e["emit"]["value"] for e in emits} == call[
+            "outputs"
+        ]
+
+    # A hidden SSA result cannot satisfy an application binding.
+    keys = [("propose", params["draft"]), ("verify", "logits")]
+    if ctx := params.get("context"):
+        keys.append(("verify", ctx["seed"]))
+        if "next" in ctx:
+            keys.append(("propose", ctx["next"]))
+    for role, key in keys:
+        broken = deepcopy(programs)
+        del broken[role]["outputs"][key]
+        try:
+            check_roles(broken, params)
+        except AssertionError:
+            continue
+        raise AssertionError(("accepted hidden output", role, key))
+
+
+def check_contract_examples():
+    fixtures = ROOT / "specs/contracts/examples"
+    for name in ("tools", "decision"):
+        doc = yaml.safe_load((fixtures / f"{name}.yaml").read_text())
+        (interface,) = doc["interfaces"].values()
+        params = interface["parameters"]
+        program = doc["programs"][interface["program"]]
+
+        def valid(bindings, name=name, program=program):
+            if name == "tools":
+                return (
+                    bindings["prompt"] in program["inputs"]
+                    and bindings["reply"] in program["outputs"]
+                    and bindings["protocol"] == "tagged-json@v1"
+                )
+            ports = [bindings["tokens"], *bindings["set"]["inputs"].values()]
+            return (
+                len(ports) == len(set(ports)) == 7
+                and set(ports) == program["inputs"].keys()
+                and set(bindings["results"].values()) == program["outputs"].keys()
+            )
+
+        assert valid(params)
+        broken = deepcopy(params)
+        if name == "tools":
+            broken["reply"] = "reply"  # local SSA value
+        else:
+            check(fixtures / "decision.yaml")
+            broken["set"]["inputs"]["label_mask"] = broken["tokens"]
+        assert not valid(broken)
+
+
 def check(path):
     text = path.read_text()
     source = ROOT / text.splitlines()[0].removeprefix("# Source: ")
@@ -127,21 +231,26 @@ def check(path):
     doc = yaml.safe_load(text)
     assert doc["schema_version"] == "v3"
     programs = doc["programs"]
-    workflows = {
-        doc["default"]: pipeline["workflow"],
-        **pipeline.get("additional_workflows", {}),
-    }
-    assert programs.keys() == workflows.keys()
-    for name, program in programs.items():
-        assert workflows[name]["outputs"].keys() <= program["outputs"].keys()
-        if program.get("publication") == "provisional_revisions":
-            assert all(o.get("protocol") for o in program["outputs"].values())
-            assert {
-                s["emit"]["output"]
-                for s in program["body"]
-                if s.get("emit", {}).get("mode") == "finalize"
-            } == program["outputs"].keys()
-        check_program(doc, program, workflows[name], pipeline["workflow"]["components"])
+    if path.name.startswith(("20-", "22-", "24-")):
+        check_split(doc, pipeline["workflow"])
+    else:
+        workflows = {
+            doc["default"]: pipeline["workflow"],
+            **pipeline.get("additional_workflows", {}),
+        }
+        assert programs.keys() == workflows.keys()
+        for name, program in programs.items():
+            assert workflows[name]["outputs"].keys() <= program["outputs"].keys()
+            if program.get("publication") == "provisional_revisions":
+                assert all(o.get("protocol") for o in program["outputs"].values())
+                assert {
+                    s["emit"]["output"]
+                    for s in program["body"]
+                    if s.get("emit", {}).get("mode") == "finalize"
+                } == program["outputs"].keys()
+            check_program(
+                doc, program, workflows[name], pipeline["workflow"]["components"]
+            )
     for interface in doc.get("interfaces", {}).values():
         roles = interface.get("programs", {"main": interface.get("program")})
         assert set(roles.values()) <= programs.keys()
@@ -183,6 +292,7 @@ def check(path):
 
 
 if __name__ == "__main__":
+    check_contract_examples()
     seen = set()
     count = 0
     for path in sorted(HERE.rglob("*.yaml")):
