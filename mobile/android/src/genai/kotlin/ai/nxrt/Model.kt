@@ -92,6 +92,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return PublicationModel(::live)
     }
 
+    fun prepareEntailment() = EntailmentModel(prepareTensors(contract = "pkg.nxrt.text.entailment"))
+
     fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
 
     fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
@@ -261,5 +263,22 @@ class PreviewModel internal constructor(private val live: () -> Long) {
         } finally {
             StreamNative.close(run, false)
         }
+    }
+}
+
+data class Entailment(val entailmentLogit: Float, val entailment: Float, val neutral: Float, val contradiction: Float)
+
+class EntailmentModel internal constructor(private val tensors: TensorModel) {
+    fun compare(premise: String, hypothesis: String): Entailment {
+        fun text(value: String): Tensor {
+            val bytes = value.encodeToByteArray(throwOnInvalidSequence = true)
+            return Tensor(2, longArrayOf(bytes.size.toLong()), bytes)
+        }
+        val result = tensors.run(mapOf("premise" to text(premise), "hypothesis" to text(hypothesis)),
+            listOf("probabilities", "entailment_logit"))
+        val scores = result.getValue("probabilities").toFloatArray()
+        val logit = result.getValue("entailment_logit").toFloatArray().single()
+        check(scores.size == 3) { "Expected three entailment probabilities. Check the native SDK version." }
+        return Entailment(logit, scores[0], scores[1], scores[2])
     }
 }

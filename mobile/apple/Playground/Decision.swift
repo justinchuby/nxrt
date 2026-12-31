@@ -2,7 +2,7 @@ import PlaygroundKit
 import Foundation
 import NXRT
 import NXRTHub
-import NXRTText
+import NXRTGenAI
 import SwiftUI
 
 let billingTicket = "I was charged twice. Please refund my money today."
@@ -33,50 +33,28 @@ struct Decision: Sendable {
   func analyze(root: URL, admission: HostAdmission, ticket: String, claim: String) async throws -> [String] {
     guard [ticket, claim].allSatisfy({ $0.utf8.count <= 1024 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     else { throw LabError("Enter a ticket and a claim, each up to 1024 bytes.") }
-    let codec = try Tokenizer(json: Data(contentsOf: tokenizer.open(in: root)))
-    let first = [Int64(101)] + (try codec.encode(ticket)) + [102]
     let hypotheses = ["This is about a payment.", "This is about a software problem.", "This is about sales.", claim]
-    var pairs: [[String: Tensor]] = []
-    for text in hypotheses {
-      let second = try codec.encode(text) + [102]
-      let size = first.count + second.count
-      guard size <= 128 else { throw LabError("Shorten the ticket or claim to fit 128 tokens including separators.") }
-      func ids(_ values: [Int64]) throws -> Tensor { try Tensor(int64: values, shape: [1, Int64(size)]) }
-      pairs.append(try [
-        "input_ids": ids(first + second),
-        "attention_mask": ids(Array(repeating: 1, count: size)),
-        "token_type_ids": ids(Array(repeating: 0, count: first.count) + Array(repeating: 1, count: second.count)),
-      ])
-    }
-    try Task.checkCancellation()
-    var rows: [[Double]] = []
-    let session = try await Stage.load("mnli", model.open(in: root), maxLoadBytes: 32_000_000, admission: admission)
-    do {
-      for pair in pairs {
+    let rows = try await Stage.withModel("mnli", model.open(in: root), maxLoadBytes: 32_000_000,
+                                         admission: admission, sidecar: (tokenizer.open(in: root), "pair.json")) { package in
+      let scorer = try await package.prepareEntailment()
+      var rows: [Entailment] = []
+      for text in hypotheses {
         try Task.checkCancellation()
-        let outputs = try await session.run(pair, outputs: ["logits"])
-        guard let output = outputs["logits"], output.shape == [1, 3], let row = try? output.floats(),
-              row.count == 3, row.allSatisfy(\.isFinite) else {
-          throw LabError("Expected three finite MobileBERT logits. Reinstall the catalog model.")
-        }
-        rows.append(row.map(Double.init))
+        rows.append(try await scorer.compare(premise: ticket, hypothesis: text))
       }
-    } catch {
-      await session.close()
-      throw error
+      return rows
     }
-    await session.close()
     try Task.checkCancellation()
     let names = ["Billing", "Technical", "Sales"]
-    let routes = softmax(rows.prefix(3).map { $0[0] })
+    let routes = softmax(rows.prefix(3).map { Double($0.entailmentLogit) })
     let winner = routes.indices.max { routes[$0] < routes[$1] } ?? 0
-    let support = softmax(rows[3]) // Entailment, neutral, contradiction.
+    let support = rows[3]
     func pct(_ p: Double) -> String { String(format: "%.1f%%", p * 100) }
     return [
       "Suggested team · " + names[winner],
       names.indices.map { names[$0] + " " + pct(routes[$0]) }.joined(separator: " · "),
-      "Claim support · " + String(format: "%+.2f", support[0] - support[2]),
-      "Supports \(pct(support[0])) · Neutral \(pct(support[1])) · Contradicts \(pct(support[2]))",
+      "Claim support · " + String(format: "%+.2f", Double(support.entailment - support.contradiction)),
+      "Supports \(pct(Double(support.entailment))) · Neutral \(pct(Double(support.neutral))) · Contradicts \(pct(Double(support.contradiction)))",
     ]
   }
 }

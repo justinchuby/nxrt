@@ -303,13 +303,15 @@ Tap **Analyze ticket**. Expect Billing for the duplicate charge. Tap
 crash. Change the claim to test a different statement about the text.
 The app makes no routing decisions outside the local example.
 
-One CPU session runs four premise/hypothesis pairs, each at most 128 tokens.
-The pinned tokenizer encodes each text without adding special tokens.
-Assemble CLS (101), ticket, SEP (102), hypothesis, SEP (102). Segment IDs
+One prepared [entailment workflow](workflows/mnli/inference_metadata.json)
+runs four premise/hypothesis pairs, each at most 128 tokens. Swift and Kotlin
+call `prepareEntailment()` and `compare`. The Rust driver calls the pinned
+tokenizer with its pair template enabled. The template emits CLS (101),
+ticket, SEP (102), hypothesis, SEP (102). Segment IDs
 switch from zero to one after the first SEP. All attention-mask entries
 are one. No request is silently truncated.
 
-- Routing uses the first logit (entailment) for each of three fixed
+- Routing uses the named entailment logit for each of three fixed
   hypotheses. Softmax across them gives relative team weights. Even an
   unrelated ticket gets a top team.
 - The editable claim uses a separate softmax over the three

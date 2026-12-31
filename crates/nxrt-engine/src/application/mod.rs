@@ -3,6 +3,7 @@
 //! between invocations. The workflow retains its own Loop and Carry semantics.
 pub mod classification;
 mod discovery;
+pub mod entailment;
 pub mod foreground;
 pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
