@@ -1,6 +1,6 @@
 # How little runtime can a deployment need?
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:27:32-08:00`
 
 **Thought experiment.** Suppose an agent can write an excellent program
 for every model and hardware becomes cheap enough to dedicate a chip to
@@ -34,6 +34,35 @@ its declared assumptions remain true. Treat implementation replacement as
 a lifecycle operation. Validate compatibility, keep the old owner alive for
 in-flight requests, switch new work at a safe boundary and retain a known
 good rollback option.
+
+## What would ship on a microcontroller?
+
+**Design target.** Take a fixed audio detector that processes one frame at
+a time. Bound the accepted shapes, state, alignment, arithmetic and target
+instructions. Specialize the graph offline and link only the required
+kernels and constants. A possible firmware boundary is shown below.
+
+```text
+build machine   graph + target limits → verify and specialize → object + memory map
+firmware        init(state) → step(frame, state, scratch, output) → status
+                              reset(state) between independent streams
+```
+
+Firmware owns I/O, timing and storage. Validate the peak overlap of live
+buffers, stack, persistent state and DMA staging against SRAM, and code
+plus constants against flash. A shared arena needs proof that its users
+cannot overlap. An interrupt can invalidate a schedule that was safe in a
+single loop. Either serialize those users or budget independent storage.
+If the bounds cannot be proved, reject this target or explicitly choose a
+deployment with dynamic checks. Never silently drop required behavior.
+
+The [minimal CPU build](../MINIMAL_BUILD.md) prunes operators. A cached EP
+artifact still needs a compatible loader. A standalone linked function
+goes further. Demonstrate one on the target with a linker map, measured
+stack and timing, reference output and state traces, reset and invalid-input
+tests. Check for unintended allocation, graph parsing, discovery and
+scheduler dependencies. Report any required device libraries. The goal is
+to remove general runtime work that the build already settled.
 
 ## What survives another generation of implementations?
 

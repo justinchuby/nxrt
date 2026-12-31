@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:27:32-08:00`
 
 An image generator is midway through a diffusion loop when the user starts
 live captions. The best implementation of a denoising step may already be
@@ -46,6 +46,36 @@ outstanding users. A tensor can die while its mapped workspace stays useful
 and charged. A compiled plan can survive the reclamation of that workspace
 if its binding contract permits rebinding.
 
+## Who owns the last free gigabyte?
+
+A phone has room for two voice models and one large workspace. Each model
+fits when tested alone. The recognizer waits for the next syllable while
+the synthesizer needs that workspace to finish the previous reply. What
+should a call to `transcribe` reserve while the room is silent?
+
+Separate permission to keep a stream open, memory that must stay resident
+and permission to submit the next piece of work. An open microphone
+may need a small ring buffer and committed history for minutes. It can
+yield an accelerator between windows. Closing the synthesizer cannot free
+a weight another model still uses. Only a coordinator that sees both
+claims can make those decisions. The app supplies intent. A shared resource
+scope connects otherwise independent models to the same budgets.
+
+Now change the deployment while keeping the question. **Which decisions
+can we settle before the next input arrives?**
+
+| Deployment | What can be settled early | What still needs an owner |
+| --- | --- | --- |
+| Fixed sound detector on a microcontroller | Kernels, buffer offsets, maximum state and schedule | Firmware supplies samples, storage, timing and reset |
+| Voice assistant on a phone | Reusable plans for recognition, language and speech | Shared admission chooses who runs next and what stays resident |
+| Model spanning four accelerators | Shards, local kernels and communication dependencies | Participants must agree on capacity, completion and a common state transition |
+
+A device can have no graph interpreter in its firmware and still benefit
+from NXRT's optimizer and reference tests. A cluster can compile every
+kernel ahead of time and still need a live coordinator. **How much code
+we can compile and how much coordination we can remove are different
+questions.** These are deployment targets with different evidence requirements.
+
 ## Keep the simple case simple
 
 A stateless classifier may run inline. It needs no streaming queue or state
@@ -71,5 +101,7 @@ separate answers.
 
 [Technical notes · Host cooperation](../architecture/decisions/host.md) ·
 [Multiple devices and offload](../architecture/decisions/placement.md)
+
+[Fixed-target deployment](../architecture/decisions/future.md#what-would-ship-on-a-microcontroller) · [Deployment map](../architecture/RUNTIME_ARCHITECTURE.md#where-deployment-decisions-live)
 
 [Contents](README.md) · [Next — Evidence](09-evidence.md)

@@ -1,6 +1,6 @@
 # Cooperative scheduling on a shared machine
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:27:32-08:00`
 
 **Design target.** An application can run a single graph in-process with
 no host adapter. A browser or OS may know that a tab became hidden, an
@@ -16,6 +16,59 @@ admission and scheduling  <─────  ready workflow calls
     v
 device queues ──► completion ──► progress, reclaim and deadline reports
 ```
+
+## One budget across independent models
+
+A resource scope is the host's choice of shared authorities. Bind it before
+loading any expensive payload. An application may create a local scope.
+A browser or OS can delegate a bounded child scope from a trusted broker.
+Two child scopes cannot spend the same parent capacity independently.
+
+```text
+app / broker    policy, limits and grants
+                         │
+        scope shared by ASR, language model and TTS
+              ┌──────────┴─────────────┐
+       ready work scheduler      memory authorities
+       order and admit steps     resident and transient leases
+              └──────────┬─────────────┘
+                 component / EP → completion → release or retain
+```
+
+**Existing building blocks.** The [engine loader](../../../crates/nxrt-engine/src/engine/load.rs)
+accepts a [MemoryAuthorityProvider](../../../crates/nxrt-engine/src/memory_authority.rs).
+[Serving](../../../crates/nxrt-serving/src/state.rs) implements this interface.
+A common process manager coordinates identities. Share the actual host,
+disk and compatible device authorities as well. Per-model copies of the
+same numeric limit would multiply the budget. The [scheduler](../../../crates/nxrt-scheduler/src/lib.rs)
+provides policy mechanisms. The [SDK call gate](../SDK_DESIGN.md#several-models-in-one-application)
+alone does not connect these facilities into one multi-model scheduler.
+
+**Integration target.** Reuse these owners behind an optional scope.
+Separate three lifetimes.
+
+| Lifetime | Charge | Release |
+| --- | --- | --- |
+| Loaded model or retained state | Weights, packs, persistent caches and private history | After last authorized use and actual reclamation |
+| Open request or stream | Request quota and bounded queued data | On drain, including outstanding payload leases |
+| Ready step | Execution capacity and peak additional workspace, including transfers | After the last dependent device operation completes |
+
+Check the incremental peak against remaining capacity in each physical
+memory domain. Count compatible shared backing once. On unified memory two
+device views can spend the same physical budget. Use bounded reservations,
+unwind partial admission on refusal and propagate an existing grant through
+nested calls to avoid waiting on oneself. Arbitrate or queue outside allocator
+callbacks. A forecast grants no capacity. Release unused compute slots while
+waiting for input where a safe boundary permits. Retain live storage and
+never claim a device has yielded before completion.
+
+**Test the integration.** Load models A and B through different SDK paths.
+Each fits alone. Both sets of weights fit together but their workspaces
+overlap beyond capacity. Admit one step, queue or explicitly refuse the
+other, and verify recovery on completion. Repeat with an idle open stream,
+a cancelled waiter, a lowered limit and a late completion after closing A.
+Check that B still runs, each allocation is charged once, background work
+progresses under the declared policy and no private history crosses scopes.
 
 ## What does a signal authorize?
 

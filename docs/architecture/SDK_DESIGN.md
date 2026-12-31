@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:09:47-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:28:00-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -172,6 +172,58 @@ inspected package (identity + descriptors)
 - Bind history explicitly. Opening two entries, borrowing the same weights
   or reusing a runner never grants access to another invocation's history.
   State sharing, forks and recovery follow the [state contract](STATE_OPERATORS.md).
+
+## Several models in one application
+
+**Available today.** Pass the same optional `HostAdmission` to independent
+[Swift inspections](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
+or [Kotlin inspections](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt).
+Use the same handle for supported direct sessions when appropriate.
+
+```swift
+// Inside an async throwing function with two installed package URLs.
+let calls = try HostAdmission(limit: 2)
+let recognizer = try await Model.inspect(speechURL, admission: calls)
+do {
+    let classifier = try await Model.inspect(imageURL, admission: calls)
+    // Both inspections now share the gate.
+    await classifier.close()
+} catch {
+    await recognizer.close()
+    throw error
+}
+await recognizer.close()
+```
+
+The [shared gate](../../crates/nxrt-capi/src/admission.rs)
+limits concurrent admitted calls. Excess calls fail immediately. Lowering
+the limit leaves admitted calls running. It gives no aggregate byte limit,
+deadline ordering or device reservation. In particular, the
+[stream runner](../../crates/nxrt-engine/src/application/runner.rs) can
+hold its permit through the entire drive loop, including waits for input.
+With a limit of one, a second model may be refused even on an idle device.
+
+**Target API sketch.** Let the host inject the same optional scope before
+preparation charges any weights. Carry the binding through preparation,
+driver creation and internal component calls. Keep task methods simple.
+
+```text
+scope = host.resources(policy)
+asr   = scope.load(speechPackage)
+lm    = scope.load(languagePackage)
+tts   = scope.load(voicePackage)
+text  = asr.transcribe(clip)
+reply = lm.generate(text)
+audio = tts.synthesize(reply)
+```
+
+Independent packages retain separate workflows and histories. The caller
+chooses data flow and interruption policy. The scope can also receive
+overlapping work from other tasks. A caller can request a deadline but
+cannot grant itself more capacity. Expose refusal, queue policy and
+unsupported controls explicitly. A required scope must propagate or fail
+before loading. Never silently fall back to a private budget. No mandatory
+process singleton. See [host arbitration](decisions/host.md#one-budget-across-independent-models).
 
 ## Developer experience
 
