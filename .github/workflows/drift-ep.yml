@@ -242,6 +242,12 @@ jobs:
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
           replay_tests=(
+            attention::indexed::tests::metal_expanded_scalar_rebinds_over_paged_prefixes
+            attention::indexed::tests::metal_packed_visibility_crosses_word_and_vector_boundaries
+            attention::indexed::tests::metal_rebinds_across_invalid_and_negative_tables
+            attention::indexed::tests::metal_row_bounds_clip_signed_limits_on_both_indexed_paths
+            drift::graph::prefix::tests::metal_reloaded_prefix_binds_formal_inputs_by_position
+            drift::graph::tests::metal_group_conv_keeps_per_batch_conditioning
             drift::graph::affine_projection::tests::metal_affine_embedding
             drift::graph::affine_projection::tests::metal_affine_projection
             drift::graph::group::metal_spatial_group_matches_unfused_rounding

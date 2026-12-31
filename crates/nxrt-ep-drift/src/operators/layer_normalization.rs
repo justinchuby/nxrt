@@ -123,7 +123,7 @@ pub(super) struct Spec {
     outputs: Vec<bool>,
 }
 
-const GROUP_SWISH: &str = "GroupNormSwish";
+pub(crate) const GROUP_SWISH: &str = "GroupNormSwish";
 
 pub(super) struct FuseSwish {
     pub tensor_ops: bool,
@@ -136,9 +136,9 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
     fn run(
         &self,
         g: &mut Graph,
-        ctx: &nxrt_ir::graph_rewrite::PassContext,
+        _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        if ctx.requires_serializable_graph() || !g.captured_inputs_by_node().is_empty() {
+        if !g.captured_inputs_by_node().is_empty() {
             return Ok(());
         }
         let groups: Vec<_> = g
@@ -161,7 +161,8 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                     return None;
                 }
                 crate::elementary_contrib::Spec::claim(gate, g, version)?;
-                let mut spec = Spec::claim_channel(norm, g, g.effective_opset(norm)?)?;
+                let version = g.effective_opset(norm)?;
+                let spec = Spec::claim_channel(norm, g, version)?;
                 let mut ids = vec![norm.id(), gate.id()];
                 let mut inputs = norm.inputs().to_vec();
                 let add = if matches!(
@@ -178,19 +179,32 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                 } else {
                     None
                 };
-                spec.swish = Some(Swish {
-                    alpha: alpha.to_bits(),
-                    add,
-                });
                 let mut fused = Node::new(gate.id(), GROUP_SWISH, inputs, vec![gate.outputs()[0]?]);
                 fused.set_domain(crate::drift::DRIFT_DOMAIN);
                 fused.version = Some(1);
-                fused.set_required_runtime_artifact(Arc::new(spec));
+                // Preserve the affine convention of the original GroupNormalization.
+                fused.attributes.clone_from(&norm.attributes);
+                fused.attributes.insert(
+                    "norm_opset".into(),
+                    Attribute::Int(version.try_into().ok()?),
+                );
+                fused
+                    .attributes
+                    .insert("alpha".into(), Attribute::Float(alpha));
+                fused.attributes.insert(
+                    "residual".into(),
+                    Attribute::Int(match add {
+                        None => 0,
+                        Some(Residual::Dense) => 1,
+                        Some(Residual::Channel) => 2,
+                    }),
+                );
+                Spec::claim_channel(&fused, g, 1)?;
                 Some((ids, fused))
             })
             .collect();
         if !groups.is_empty() {
-            g.try_replace_node_groups(groups, Some((crate::drift::DRIFT_DOMAIN, 1)))?;
+            crate::drift::rewrite::install(g, groups)?;
         }
         Ok(())
     }
@@ -931,34 +945,61 @@ MAIN_FUNCTION($0) {{
     }
 
     pub(super) fn claim_channel(node: &Node, graph: &Graph, opset: u64) -> Option<Self> {
-        if node.op_type == GROUP_SWISH
-            && node.domain() == crate::drift::DRIFT_DOMAIN
-            && graph.owns_required_runtime_artifact(node)
-        {
-            let spec = node.runtime_artifact::<Self>()?;
-            let add = spec.swish?.add;
+        if node.op_type == GROUP_SWISH {
+            if opset != 1 || !crate::drift::rewrite::dense_call(graph, node, GROUP_SWISH) {
+                return None;
+            }
+            let mut norm = node.clone();
+            let version = u64::try_from(norm.attributes.remove("norm_opset")?.as_int()?).ok()?;
+            let alpha = norm.attributes.remove("alpha")?.as_float()?;
+            if !(18..=29).contains(&version) || !alpha.is_finite() {
+                return None;
+            }
+            let add = match norm.attributes.remove("residual")?.as_int()? {
+                0 => None,
+                1 if version >= 21 => Some(Residual::Dense),
+                2 if version >= 21 => Some(Residual::Channel),
+                _ => return None,
+            };
             let [Some(x), rest @ ..] = node.inputs() else {
                 return None;
             };
-            if rest.len() != 2 + usize::from(add.is_some()) || rest.iter().any(Option::is_none) {
-                return None;
-            }
-            let x = *x;
-            let [Some(y)] = *node.outputs() else {
+            let [Some(y)] = node.outputs() else {
                 return None;
             };
-            let dtype = graph.value(x).dtype();
-            if !matches!(dtype, DataType::Float16 | DataType::BFloat16)
-                || rest
-                    .iter()
-                    .flatten()
-                    .copied()
-                    .chain([y])
-                    .any(|id| graph.value(id).dtype() != dtype)
+            let lhs = graph.try_value(*x)?;
+            let out = graph.try_value(*y)?;
+            if !matches!(lhs.dtype(), DataType::Float16 | DataType::BFloat16)
+                || lhs.tensor_shape()? != out.tensor_shape()?
+                || rest.len() != 2 + usize::from(add.is_some())
             {
                 return None;
             }
-            return Some(spec.clone());
+            if let Some(mode) = add {
+                let rhs = graph.try_value(rest[0]?)?;
+                if rhs.dtype() != lhs.dtype()
+                    || !mode.matches(
+                        lhs.tensor_shape()?,
+                        rhs.tensor_shape()?,
+                        nxrt_ir::Dim::Static(1),
+                    )
+                {
+                    return None;
+                }
+            }
+            norm.set_domain("");
+            norm.op_type = "GroupNormalization".into();
+            norm.version = None;
+            norm.set_inputs(vec![Some(*x), rest[rest.len() - 2], rest[rest.len() - 1]]);
+            let mut spec = Self::channel(&norm, graph, version)?;
+            if !channel_storage_supported(&spec.kind, storage(lhs.dtype())?) {
+                return None;
+            }
+            spec.swish = Some(Swish {
+                alpha: alpha.to_bits(),
+                add,
+            });
+            return Some(spec);
         }
         let spec = Self::channel(node, graph, opset)?;
         let dtype = graph.value(node.inputs()[0]?).dtype();
@@ -2232,12 +2273,22 @@ fn group_swish_only_replaces_private_supported_edges() {
         for tensor_ops in [false, true] {
             let pass = FuseSwish { tensor_ops };
             let mut candidate = g.clone();
-            pass.run(&mut candidate, &PassContext::new()).unwrap();
             let fused = dtype == DataType::Float16 || tensor_ops && dtype == DataType::BFloat16;
+            if fused {
+                crate::drift::rewrite::controlled(&pass, &mut candidate);
+            } else {
+                pass.run(&mut candidate, &PassContext::new()).unwrap();
+            }
             assert_eq!(candidate.nodes().len(), if fused { 1 } else { 2 });
             if fused {
+                let candidate = crate::drift::rewrite::reload(candidate);
                 let n = candidate.nodes().values().next().unwrap();
-                assert_eq!(n.inputs(), &[Some(x), Some(gamma), Some(beta)]);
+                assert!(n.input_values().eq(candidate.inputs().iter().copied()));
+                let mut invalid = n.clone();
+                invalid
+                    .attributes
+                    .insert("residual".into(), Attribute::Int(1));
+                assert!(Spec::claim_channel(&invalid, &candidate, 1).is_none());
                 assert_eq!(
                     Spec::claim_channel(n, &candidate, 1)
                         .unwrap()

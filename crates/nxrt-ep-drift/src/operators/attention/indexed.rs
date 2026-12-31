@@ -10,7 +10,7 @@ use nxrt_ir::{
 pub(crate) struct Fuse {
     pub(crate) subgroup: bool,
 }
-const OP: &str = "IndexedAttention";
+pub(crate) const OP: &str = "IndexedAttention";
 
 pub(crate) struct Plan {
     inputs: Vec<Vec<usize>>,
@@ -49,14 +49,175 @@ impl MaskStorage {
 }
 
 impl Plan {
-    pub(crate) fn resolve<'a>(g: &Graph, n: &'a Node) -> Option<&'a Self> {
-        if n.domain() != crate::drift::DRIFT_DOMAIN
-            || n.op_type != OP
-            || !g.owns_required_runtime_artifact(n)
+    // A private call carries logical Attention attributes and port roles.
+    // Derive every allocation extent from this graph, never from serialized
+    // shader geometry or a pointer into the original compilation.
+    #[cfg(test)]
+    fn resolve(g: &Graph, n: &Node) -> Option<Self> {
+        Self::decode(g, n, true)
+    }
+
+    pub(crate) fn decode(g: &Graph, n: &Node, subgroup: bool) -> Option<Self> {
+        if !crate::drift::rewrite::dense_call(g, n, OP) {
+            return None;
+        }
+        let mut attn = n.clone();
+        let version = u64::try_from(attn.attributes.remove("attention_opset")?.as_int()?).ok()?;
+        if !(23..=29).contains(&version) {
+            return None;
+        }
+        let mut flag = |name: &str| match attn.attributes.remove(name)?.as_int()? {
+            0 => Some(false),
+            1 => Some(true),
+            _ => None,
+        };
+        let masked = flag("has_mask")?;
+        let bounded = flag("has_bounds")?;
+        let external_cache = flag("has_lengths")?;
+        let repeat = flag("repeat_key")?;
+        let [Some(q), Some(k), Some(v), tail @ .., Some(table)] = n.inputs() else {
+            return None;
+        };
+        if tail.len() != usize::from(masked) + usize::from(bounded) + usize::from(external_cache)
+            || tail.iter().any(Option::is_none)
         {
             return None;
         }
-        n.runtime_artifact()
+        let mut tail = tail.iter().copied().flatten();
+        let mask_id = masked.then(|| tail.next()).flatten();
+        let bound_id = bounded.then(|| tail.next()).flatten();
+        let lengths = tail.next();
+        let [Some(y), rest @ ..] = n.outputs() else {
+            return None;
+        };
+        let log_normalizer = match rest {
+            [] => false,
+            [Some(z)] if z != y => true,
+            _ => return None,
+        };
+        attn.op_type = "Attention".into();
+        attn.set_domain("");
+        attn.version = None;
+        attn.set_inputs(vec![
+            Some(*q),
+            Some(*k),
+            Some(*v),
+            mask_id,
+            None,
+            None,
+            lengths,
+        ]);
+        attn.set_outputs(vec![Some(*y)]);
+        let spec = AttentionSpec::parse(&attn, version)?;
+        let query = shape(g, *q, DataType::Float32)?;
+        let &[batch, heads, rows, _] = query.as_slice() else {
+            return None;
+        };
+        if spec.data_rank()? != 4 || (rows != 1 && !external_cache && !log_normalizer) {
+            return None;
+        }
+        let key = shape(g, *k, DataType::Float32)?;
+        let value = shape(g, *v, DataType::Float32)?;
+        let &[count, size, kv_heads, depth] = key.as_slice() else {
+            return None;
+        };
+        if value.len() != 4 || value[..3] != key[..3] {
+            return None;
+        }
+        let table = shape(g, *table, DataType::Int32)?;
+        let &[b, columns] = table.as_slice() else {
+            return None;
+        };
+        if b != batch {
+            return None;
+        }
+        let time = columns.checked_mul(size)?;
+        let mut inputs = vec![
+            query,
+            vec![batch, kv_heads, time, depth],
+            vec![batch, kv_heads, time, value[3]],
+        ];
+        checked_dims(&inputs[1])?;
+        checked_dims(&inputs[2])?;
+        let mut mask_storage = MaskStorage::Bias;
+        if let Some(id) = mask_id {
+            if g.try_value(id)?.dtype() == DataType::Bool {
+                mask_storage = MaskStorage::Packed;
+            }
+            let dims = shape(g, id, mask_storage.dtype())?;
+            if bounded
+                && (mask_storage != MaskStorage::Packed
+                    || dims.len() != 4
+                    || dims[2] != 1
+                    || dims[3] != time)
+            {
+                return None;
+            }
+            inputs.push(dims);
+        }
+        if repeat && (!masked || bounded || inputs[3].last() != Some(&1)) {
+            return None;
+        }
+        if let Some(id) = lengths {
+            inputs.resize(6, Vec::new());
+            inputs.push(shape(g, id, DataType::Int64)?);
+        }
+        let attention = if !log_normalizer && let Some(a) = spec.geometry(&inputs) {
+            a
+        } else {
+            let a = spec.geometry_with_options(&inputs, false)?;
+            (subgroup && lowering::stream::eligible(a.geometry, log_normalizer)).then_some(a)?
+        };
+        let output = shape(g, *y, DataType::Float32)?;
+        if attention.outputs[0] != output {
+            return None;
+        }
+        if let [Some(z)] = rest
+            && shape(g, *z, DataType::Float32)? != [batch, heads, rows, 1]
+        {
+            return None;
+        }
+        let (mut geometry, mask) = (attention.geometry, attention.mask);
+        if repeat {
+            geometry[11] = 1;
+        }
+        if external_cache {
+            inputs.drain(3 + usize::from(masked)..6);
+        }
+        let bounds = if let Some(id) = bound_id {
+            let dims = shape(g, id, DataType::Int32)?;
+            if dims.len() != 4
+                || !matches!(dims[3], 1 | 2)
+                || nxrt_ir::broadcast_shapes(&dims[..3], &[batch, heads, rows]).ok()?
+                    != [batch, heads, rows]
+            {
+                return None;
+            }
+            let checked = checked_dims(&dims)?.try_into().ok()?;
+            inputs.insert(3 + usize::from(masked), dims);
+            Some(checked)
+        } else {
+            None
+        };
+        inputs[1] = key;
+        inputs[2] = value;
+        inputs.push(table);
+        let pages = Pages {
+            count: count as i32,
+            size: size as i32,
+            columns: columns as i32,
+            mask_storage,
+            log_normalizer,
+            bounds,
+        };
+        Some(Self {
+            inputs,
+            output,
+            geometry,
+            mask,
+            pages,
+            external_cache,
+        })
     }
 
     pub(crate) fn prepare(&self, backend: Arc<Backend>) -> Result<Box<dyn Kernel>> {
@@ -463,7 +624,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     let opset = g.effective_opset(n)?;
     // Only remove the score port once its entire observable use is
     // accounted for. Ordinary Attention still rejects fourth outputs.
-    let (mut spec, reduction) = if let [Some(y), _, _, Some(scores)] = n.outputs() {
+    let (spec, reduction) = if let [Some(y), _, _, Some(scores)] = n.outputs() {
         if !subgroup || n.attr("qk_matmul_output_mode")?.as_int()? != KvScoreMode::Masked as i64 {
             return None;
         }
@@ -523,9 +684,8 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         }
     }
     let mut mask_projection = None;
-    let mut inputs = vec![query, k.logical, v.logical];
-    let mut mask_storage = MaskStorage::Bias;
     let mut limits = None;
+    let mut repeat = false;
     if let Some(&Some(mask)) = n.inputs().get(3) {
         let dtype = g.value(mask).tensor_dtype()?;
         if !matches!(dtype, DataType::Float32 | DataType::Bool) {
@@ -535,7 +695,7 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
             && let Some(proof) = bounded_mask(g, mask, scores)
         {
             mask_projection = Some((mask, proof.nodes));
-            limits = Some((proof.bounds, shape(g, proof.bounds, DataType::Int32)?));
+            limits = Some(proof.bounds);
             proof.padding
         } else if let Some((source, id)) = mask_broadcast(g, mask, dtype, scores) {
             mask_projection = Some((mask, vec![id]));
@@ -543,66 +703,20 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
         } else {
             Some(mask)
         };
-        spec.mask_present = operand.is_some();
         if let Some(source) = operand {
-            if dtype == DataType::Bool {
-                mask_storage = MaskStorage::Packed;
-            }
-            inputs.push(shape(g, source, dtype)?);
+            repeat = mask_projection.is_some()
+                && limits.is_none()
+                && shape(g, source, dtype)?.last() == Some(&1);
             ports.push(source);
         }
     }
-    // Geometry consumes ONNX positions. The kernel binds Q,K,V,
-    // [mask],[bounds],[lengths],table. Bounds never occupy the mask slot.
+    let masked = ports.len() == 4;
+    ports.extend(limits);
     if spec.external_cache {
-        let lengths = n.inputs()[6]?;
-        inputs.resize(6, Vec::new());
-        inputs.push(shape(g, lengths, DataType::Int64)?);
-        ports.push(lengths);
+        ports.push(n.inputs()[6]?);
     }
-    // Only the streaming shader can admit a logical score matrix larger
-    // than a Drift tensor. Every actual port, including masks, passed shape().
-    let log_normalizer = reduction.is_some();
-    let attention = if !log_normalizer && let Some(a) = spec.geometry(&inputs) {
-        a
-    } else {
-        let a = spec.geometry_with_options(&inputs, false)?;
-        (subgroup && lowering::stream::eligible(a.geometry, log_normalizer)).then_some(a)?
-    };
-    let output = n.outputs()[0]?;
-    let result = shape(g, output, DataType::Float32)?;
-    if attention.outputs[0] != result {
-        return None;
-    }
-    let (mut geometry, mask) = (attention.geometry, attention.mask);
-    if mask_projection.is_some() && limits.is_none() && inputs[3].last() == Some(&1) {
-        // The scalar-mask flag selects key zero only. B/H/Q still index the operand.
-        geometry[11] = 1;
-    }
-    let table = shape(g, k.table, DataType::Int32)?;
-    let pages = Pages {
-        count: k.physical[0] as i32,
-        size: k.physical[1] as i32,
-        columns: table[1] as i32,
-        mask_storage,
-        log_normalizer,
-        bounds: match &limits {
-            Some((_, shape)) => Some(checked_dims(shape)?.try_into().ok()?),
-            None => None,
-        },
-    };
-    if spec.external_cache {
-        inputs.drain(3 + usize::from(spec.mask_present)..6);
-    }
-    if let Some((source, shape)) = limits {
-        let slot = 3 + usize::from(spec.mask_present);
-        inputs.insert(slot, shape);
-        ports.insert(slot, source);
-    }
-    inputs[1] = k.physical;
-    inputs[2] = v.physical;
-    inputs.push(table);
     ports.push(k.table);
+    let output = n.outputs()[0]?;
     let mut fused = Node::new(
         n.id(),
         OP,
@@ -613,14 +727,20 @@ fn group(g: &Graph, n: &Node, subgroup: bool) -> Option<Candidate> {
     );
     fused.set_domain(crate::drift::DRIFT_DOMAIN);
     fused.version = Some(1);
-    fused.set_required_runtime_artifact(Arc::new(Plan {
-        inputs,
-        output: result,
-        geometry,
-        mask,
-        pages,
-        external_cache: spec.external_cache,
-    }));
+    fused.attributes.clone_from(&n.attributes);
+    fused.attributes.remove("qk_matmul_output_mode");
+    for (name, value) in [
+        ("attention_opset", i64::try_from(opset).ok()?),
+        ("has_mask", i64::from(masked)),
+        ("has_bounds", i64::from(limits.is_some())),
+        ("has_lengths", i64::from(spec.external_cache)),
+        ("repeat_key", i64::from(repeat)),
+    ] {
+        fused
+            .attributes
+            .insert(name.into(), nxrt_ir::Attribute::Int(value));
+    }
+    Plan::decode(g, &fused, subgroup)?;
     Some(Candidate {
         reduction: reduction.map(|(_, _, id)| id),
         mask_projection,
@@ -870,10 +990,10 @@ mod tests {
     }
 
     #[test]
-    fn private_reads_keep_the_dynamic_table_and_require_local_proof() {
+    fn private_reads_keep_the_dynamic_table_across_reload() {
         let mut g = graph();
         let [q, t, k, v] = *g.inputs() else { panic!() };
-        rewrite(&mut g);
+        crate::drift::rewrite::controlled(&Fuse { subgroup: false }, &mut g);
         assert_eq!(g.num_nodes(), 1);
         let n = g.nodes().values().next().unwrap();
         assert_eq!(n.inputs(), [Some(q), Some(k), Some(v), Some(t)]);
@@ -882,6 +1002,18 @@ mod tests {
         let mut untrusted = Node::new(n.id(), OP, n.inputs().to_vec(), g.outputs().to_vec());
         untrusted.set_domain(crate::drift::DRIFT_DOMAIN);
         assert!(Plan::resolve(&g, &untrusted).is_none());
+        let expected = plan.geometry;
+        drop(plan);
+        let g = crate::drift::rewrite::reload(g);
+        let call = g.nodes().values().next().unwrap();
+        assert_eq!(Plan::resolve(&g, call).unwrap().geometry, expected);
+        let mut bad = call.clone();
+        bad.attributes
+            .insert("has_bounds".into(), nxrt_ir::Attribute::Int(1));
+        assert!(Plan::resolve(&g, &bad).is_none());
+        let mut bad = call.clone();
+        bad.set_input(3, call.inputs()[0]);
+        assert!(Plan::resolve(&g, &bad).is_none());
     }
 
     #[test]
@@ -989,7 +1121,7 @@ mod tests {
             g.set_node_inputs(id, inputs);
             rewrite(&mut g);
             assert_eq!(g.num_nodes(), 1);
-            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            let plan = reloaded_plan(g, &backend);
             let kernel = plan.prepare(backend.clone())?;
             let fp = DataType::Float32;
             let mut out = [f32::NAN; 12];
@@ -1444,7 +1576,7 @@ mod tests {
                 .unwrap();
             g.validate().unwrap();
             assert_eq!(g.num_nodes(), 1);
-            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            let plan = reloaded_plan(g, &backend);
             assert_eq!(
                 plan.pages.bounds,
                 Some([2, 2, 3, if interval { 2 } else { 1 }])
@@ -1478,7 +1610,7 @@ mod tests {
             for _ in 0..2 {
                 let fp = DataType::Float32;
                 let output = stream_tests::run(
-                    plan,
+                    &plan,
                     kernel.as_ref(),
                     &[
                         (q.as_ptr().cast(), fp),
@@ -1701,7 +1833,7 @@ mod tests {
                 .unwrap();
             g.validate().unwrap();
             assert_eq!(g.num_nodes(), 1);
-            let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+            let plan = reloaded_plan(g, &backend);
             assert!(plan.inputs[3].is_empty());
             let kernel = plan.prepare(backend.clone())?;
             for visible in [true, false, true] {
@@ -1713,7 +1845,7 @@ mod tests {
                     std::ptr::from_ref(&keep).cast()
                 };
                 let result = stream_tests::run(
-                    plan,
+                    &plan,
                     kernel.as_ref(),
                     &[
                         (q.as_ptr().cast(), fp),
@@ -1860,6 +1992,17 @@ mod tests {
         check_rebinding(backend, true, 4)
     }
 
+    fn reloaded_plan(graph: Graph, backend: &Backend) -> Plan {
+        let g = crate::drift::rewrite::reload(graph);
+        let call = g.nodes().values().next().unwrap();
+        let Some(crate::registry::GraphOp::Indexed(plan)) =
+            crate::registry::GraphOp::resolve(&g, call, 1, || backend)
+        else {
+            panic!("reloaded indexed call must select the indexed kernel");
+        };
+        *plan
+    }
+
     fn check_rebinding(backend: Arc<Backend>, external: bool, rows: usize) -> Result<()> {
         let mut g = with_rows(rows);
         if external {
@@ -1872,7 +2015,7 @@ mod tests {
             g.set_node_inputs(id, inputs);
         }
         rewrite(&mut g);
-        let plan = Plan::resolve(&g, g.nodes().values().next().unwrap()).unwrap();
+        let plan = reloaded_plan(g, &backend);
         let kernel = plan.prepare(backend)?;
         let q = vec![1_f32; 16 * rows];
         let n = rows as i64;

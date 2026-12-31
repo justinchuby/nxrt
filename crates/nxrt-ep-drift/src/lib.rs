@@ -1597,10 +1597,7 @@ impl ExecutionProvider for DriftProvider {
                     |_| false,
                 )
                 .unwrap_or_else(|| {
-                    registry::GraphOp::resolve(graph, node, opset, || {
-                        self.backend.supports_whole_graph()
-                    })
-                    .is_some()
+                    registry::GraphOp::resolve(graph, node, opset, || &self.backend).is_some()
                 })
             })
             .map(|node| node.id())
@@ -1715,12 +1712,15 @@ impl ExecutionProvider for DriftProvider {
         ) {
             return kernel;
         }
-        let op = registry::GraphOp::resolve(request.graph, request.node, opset,
-            || self.backend.supports_whole_graph(),
-        ).ok_or_else(|| EpError::KernelFailed(format!(
-            "ML Drift has no graph kernel for {}::{} at opset {opset}. Check the node schema and input metadata before compiling the partition",
-            request.node.domain(), request.node.op_type
-        )))?;
+        let Some(op) =
+            registry::GraphOp::resolve(request.graph, request.node, opset, || &self.backend)
+        else {
+            return Err(EpError::KernelFailed(format!(
+                "ML Drift has no graph kernel for {}::{} at opset {opset}. Check the node schema and input metadata before compiling the partition",
+                request.node.domain(),
+                request.node.op_type
+            )));
+        };
         op.prepare(self, request, shapes, opset)
     }
 
