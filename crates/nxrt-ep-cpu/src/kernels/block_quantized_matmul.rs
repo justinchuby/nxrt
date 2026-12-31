@@ -2152,7 +2152,13 @@ pub(super) unsafe fn project_col_strip_serial(
         &mut stack_w[..]
     };
     #[cfg(target_arch = "aarch64")]
-    if rows >= 8 && col_len >= 4 && in_features <= tile.len() / 4 {
+    // Decode four independent Q8_0 outputs together even for one token.
+    // gemm_bt_serial vectorizes across columns and keeps the scalar K order.
+    // This is distinct from standalone SDOT, which reduces within a block.
+    if (rows >= 8 || (rows == 1 && uses_q8_0_f32_neon(format, in_features)))
+        && col_len >= 4
+        && in_features <= tile.len() / 4
+    {
         let window = stack_col.len() / 4;
         let input = &input[..rows * in_features];
         for local in (0..col_len).step_by(4) {
@@ -5040,9 +5046,20 @@ mod tests {
     #[cfg(target_arch = "aarch64")]
     #[test]
     fn neon_multi_column_strips_match_single_columns_with_strided_output() {
-        let format = BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q4_0);
+        let q4 = BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q4_0);
         let bias: Vec<_> = (0..11).map(|i| i as f32 / 13.0).collect();
-        for (rows, k) in [(8, 1024), (65, 93), (379, 896)] {
+        for (format, rows, k) in [
+            (BlockFormat::Q8_0, 1, 256),
+            (
+                BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q8_0),
+                1,
+                1024,
+            ),
+            (BlockFormat::Q8_0, 1, 1056),
+            (q4, 8, 1024),
+            (q4, 65, 93),
+            (q4, 379, 896),
+        ] {
             let packed = packed_for_format(format, 1, 11, k);
             let input: Vec<_> = (0..rows * k)
                 .map(|i| ((i * 37 % 101) as f32 - 50.0) / 17.0)
@@ -5075,7 +5092,19 @@ mod tests {
                     }
                     dst.into_iter().map(f32::to_bits).collect::<Vec<_>>()
                 };
-                assert_eq!(project(7), project(1));
+                let calls = super::super::matmul::serial_neon_calls;
+                let before = calls();
+                let actual = project(7);
+                if rows == 1 && std::arch::is_aarch64_feature_detected!("neon") {
+                    // One full vector and a three-column tail. K=1056
+                    // cannot lend four rows from the existing stack tile.
+                    assert_eq!(calls() - before, usize::from(k <= 1024));
+                }
+                let after = calls();
+                assert_eq!(actual, project(1));
+                if rows == 1 {
+                    assert_eq!(calls(), after);
+                }
             }
         }
     }

@@ -1986,6 +1986,11 @@ mod gemm_bt_neon;
 #[cfg(target_arch = "aarch64")]
 pub(super) use gemm_bt_neon::project_four;
 
+#[cfg(all(test, target_arch = "aarch64"))]
+pub(super) fn serial_neon_calls() -> usize {
+    gemm_bt_neon::block_calls()
+}
+
 /// Portable NT micro-tiles vectorize across independent outputs, not K.
 /// Each output retains the original left-to-right f32 accumulation order.
 /// Four rows/columns provide independent chains without fast-math, heap

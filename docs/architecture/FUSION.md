@@ -4664,3 +4664,64 @@ specific shapes. The latter two are explicitly enabled for the sweep.
 Compare the packed path against the surviving sibling kernel before
 changing defaults. These short fixtures establish neither model-level
 throughput nor universal shape thresholds.
+
+#### Q8 projection strips and Split metadata (#6928 P5)
+
+On AArch64, a single-row FP32 Q8_0 strip may use the existing four-column
+NEON path if K is block aligned, four decoded columns fit and at least
+four columns remain at entry. Each vector lane computes one output. This
+keeps the original sequential K reduction and separate multiply and add.
+Substituting the standalone SDOT path would change the reduction. The
+strip reuses the existing stack tile. Bias and partial tails keep their
+own bounds. The test checks the NEON call counter at K=256 and 1024,
+fallback at 1056, and seven-column strips against single columns with
+strided output and optional bias.
+
+The two opt-in projection passes materialize a Split after merging.
+Split now borrows validated dense aligned Host INT64 parameters, snapshots
+up to four sizes inline and checks each output shape without allocating a
+copy on success. It still copies split *data* to distinct outputs. Other
+parameter layouts keep the dense conversion. Overflow in the size sum
+fails before publication. A test overwrites the size vector with output
+zero, then rebinds a strided INT32 vector on the same kernel.
+
+```sh
+ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort cargo test --locked -p nxrt-ep-cpu --lib -- \
+    kernels::split:: kernels::slice:: kernels::block_quantized_matmul:: kernels::block_quantized_fused::
+```
+
+On the same arm64 host, use the preceding CPU protocol with 2001 calls
+per arm. Compare A (the #7098 release binary) to B (2ced12166 with the
+strip change only), then B to C (also change Split and Slice). Both
+comparisons use the default native task width. Finally set
+`NXRT_CPU_TASK_THREADS=1` and compare A to C. Rayon and BLAS settings
+alone do not limit the native task runtime. Run each pair in both orders.
+The 29 plans and both arms' digests for all 44 outputs agreed across
+these six sweeps. Kernel tests passed 127 with one throughput test ignored.
+
+Each triple is earlier active / later active / later disabled, in µs.
+The disabled SwiGLU paths keep the sibling packed projection. The two
+projection passes are explicitly enabled for their own cases.
+
+| Comparison | Case | Forward | Reverse |
+|---|---|---:|---:|
+| A → B | SwiGLU | 28.458 / 18.437 / 18.625 | 20.625 / 15.500 / 18.541 |
+| A → B | No down | 12.813 / 9.479 / 12.021 | 12.854 / 9.313 / 11.792 |
+| B → C | SwiGLU | 15.062 / 15.042 / 18.292 | 14.979 / 15.020 / 18.084 |
+| B → C | No down | 9.000 / 9.188 / 11.667 | 9.062 / 9.125 / 11.729 |
+| B → C | Projection | 10.938 / 10.750 / 10.708 | 10.833 / 10.812 / 10.771 |
+| B → C | SiblingProjectionMerge | 9.062 / 9.104 / 8.771 | 9.188 / 9.104 / 8.792 |
+| A → C, one worker | SwiGLU | 85.958 / 54.916 / 19.895 | 80.230 / 49.667 / 17.979 |
+| A → C, one worker | No down | 53.729 / 34.687 / 12.479 | 50.770 / 33.125 / 11.854 |
+| A → C, one worker | Projection | 10.834 / 10.479 / 10.416 | 9.354 / 9.292 / 9.250 |
+| A → C, one worker | SiblingProjectionMerge | 9.125 / 9.000 / 8.709 | 7.875 / 7.958 / 7.604 |
+
+Keep both merge passes opt-in. The smaller metadata path improves
+Projection slightly here and has mixed results for SiblingProjectionMerge.
+Neither justifies enabling the pass on these small matrices. The Q8
+strip improves both active cases, but with a single native worker the
+sibling control is still substantially faster. The two implementations
+have different reduction orders. A future selection policy must respect
+the numerical contract and distinguish source fusion from reloading an
+already emitted call. These numbers do not justify changing a serialized
+operator's arithmetic based on thread count.
