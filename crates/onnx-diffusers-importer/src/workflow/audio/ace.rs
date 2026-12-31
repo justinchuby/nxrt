@@ -289,7 +289,7 @@ fn sample_ace(
     output.shape[2] = TensorDimension::Symbol("samples".into());
     let wf = waveform_output(wf, output, decoder.sample_rate, decoder.channels)?
         .state("state", state_cell(state, "initial_noise"))
-        .step(first_order_loop(predict, None, None)?)
+        .step(denoising_loop(predict, None, None, false)?)
         .step(invoke(
             "layout",
             [("sample", "state")],

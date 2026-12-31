@@ -225,7 +225,8 @@ pub(super) fn assemble(
         .step(denoising_loop(
             prediction(),
             o.guidance_scale.map(|_| "guidance_scale"),
-            None, false,
+            None,
+            false,
         )?);
     finish_video(wf, primary, stages, image, dtype, limits, assets)
 }
