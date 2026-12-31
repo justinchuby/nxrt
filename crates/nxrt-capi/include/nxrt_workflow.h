@@ -27,6 +27,10 @@ typedef struct NxrtSpeechOptions {
   const char *language;
   const char *mode;
   int32_t timing;
+  /*
+   Set to one to convert continuous source PCM to the frontend rate.
+   */
+  int32_t resample;
   size_t max_window_samples;
   size_t input_items;
   size_t input_bytes;

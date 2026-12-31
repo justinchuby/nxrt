@@ -738,7 +738,7 @@ extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_prepare(JNIEnv *env,
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_start(
     JNIEnv *env, jobject, jlong model, jlong origin, jint rate, jbyteArray language, jbyteArray mode,
-    jboolean timing, jint samples, jint items, jint input, jint output) {
+    jboolean timing, jboolean resample, jint samples, jint items, jint input, jint output) {
     return guarded<jlong>(env, [&] {
         if (origin < 0 || rate <= 0 || samples <= 0 || items <= 0 || input <= 0 || output <= 0)
             throw std::invalid_argument("Invalid speech sample clock or queue limits");
@@ -746,7 +746,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_SpeechNative_start(
         const auto style = mode ? utf8(env, mode) : std::string();
         const NxrtSpeechOptions options = {
             static_cast<uint64_t>(origin), static_cast<uint32_t>(rate),
-            language ? lang.c_str() : nullptr, mode ? style.c_str() : nullptr, timing,
+            language ? lang.c_str() : nullptr, mode ? style.c_str() : nullptr, timing, resample,
             static_cast<size_t>(samples), static_cast<size_t>(items), static_cast<size_t>(input),
             static_cast<size_t>(items), static_cast<size_t>(output)
         };

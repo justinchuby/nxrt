@@ -931,12 +931,62 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
             language: None,
             mode: None,
             timing: true,
+            resample: false,
             max_window_samples: (model.profile().frontend.max_audio_clip_s
                 * wav.sample_rate as usize)
                 .try_into()?,
         };
         let origin = 12345;
         assert!(model.stream(origin, 0, options).is_err());
+        assert!(model.stream(origin, 48000, options).is_err());
+        if language == "en" {
+            let mut pcm = wav.samples.iter().flat_map(|s| [*s; 3]).collect::<Vec<_>>();
+            pcm.push(0.);
+            let mut previous = None;
+            for width in [pcm.len(), 811] {
+                let mut stream = model.stream(
+                    origin,
+                    48000,
+                    nxrt_engine::transcription::paired::SpeechOptions {
+                        resample: true,
+                        ..options
+                    },
+                )?;
+                for (i, chunk) in pcm.chunks(width).enumerate() {
+                    stream.push(
+                        origin + (i * width) as u64,
+                        chunk,
+                        || Ok(()),
+                        |_| anyhow::bail!("early resampled output"),
+                    )?;
+                }
+                let mut windows = Vec::new();
+                stream.finish(
+                    || Ok(()),
+                    |w| {
+                        windows.push(w);
+                        Ok(())
+                    },
+                )?;
+                assert_eq!(windows.len(), 1);
+                let window = &windows[0];
+                assert_eq!(window.sample_rate, 48000);
+                assert_eq!(window.coverage, origin..origin + pcm.len() as u64);
+                assert!(window.transcript.contains(expected));
+                assert!(
+                    window
+                        .units
+                        .as_ref()
+                        .unwrap()
+                        .iter()
+                        .all(|u| u.samples.start >= origin && u.samples.end <= window.coverage.end)
+                );
+                if let Some(reference) = previous {
+                    assert_eq!(windows, reference);
+                }
+                previous = Some(windows);
+            }
+        }
         assert!(
             model
                 .stream(
@@ -1052,6 +1102,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         language: None,
         mode: None,
         timing: false,
+        resample: false,
         max_window_samples: size.try_into()?,
     };
     let mut stream = model.stream(0, rate, options)?;
@@ -1105,6 +1156,7 @@ fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
         language: None,
         mode: None,
         timing: false,
+        resample: false,
         max_window_samples: options.max_window_samples,
         input: limits,
         output: limits,

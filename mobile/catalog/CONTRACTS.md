@@ -1,0 +1,51 @@
+# Playground execution contracts
+
+Both apps stage [the same documents](workflows). Paths below are relative to
+`workflows/<stage>/inference_metadata.json`. For every stage,
+`pipeline.workflow.inputs.*.source.name` is the application input key,
+`inputs.*.contract` and `outputs.*.contract` describe dtype and dimensions,
+`components.*.implementation.artifact` selects the graph and `steps` maps
+physical ports and emits logical outputs. The catalog pins select files.
+Neither filenames nor UI labels establish capabilities.
+
+The table tracks the nine app scenarios. The middle column identifies
+inference facts still owned by these particular consumers, including proposed
+moves. A generic SDK caller cannot assume them for another package.
+
+| Scenario and current declarations | Inference rules and remaining package facts | Host decisions |
+|---|---|---|
+| Handwriting · [mnist](workflows/mnist/inference_metadata.json) | One 28 × 28 plane in [0,1], light ink on dark background. Ten scores in digit order. Bind polarity, scale and class order with the input and labels. Argmax is a reusable classification operation. | Stroke thickness, canvas size, example strokes and display confidence. |
+| Photo and camera · [normalize](workflows/normalize/inference_metadata.json) → [mobilenet](workflows/mobilenet/inference_metadata.json) | Oriented sRGB, center crop to fill 224². [The input graph](mobilenet_input.onnx.textproto) owns division by 255, channel means, deviations and NHWC to NCHW. Bind crop and the 1,000 ordered [labels](synset.txt) to the classifier. | Source selection, camera cadence, thumbnail memory limits, top results and story prompts. |
+| Foreground · [u2netp](workflows/u2netp/inference_metadata.json) | Fit oriented RGB on a black 320² canvas. Divide by max(1, peak), subtract [0.485, 0.456, 0.406], divide by [0.229, 0.224, 0.225], transpose to NCHW. Bind transform and reverse mapping with the single-channel probability mask. | Overlay color, score threshold 0.5, foreground fraction and view selection. |
+| Pattern generation · [kolam](workflows/kolam/inference_metadata.json) | 100 normal variates and a 64² grayscale plane in [0,1]. Bind distribution and range. For reproducible seed input specify the generator and transform. Current demos use Park–Miller (48271 modulo 2147483647) then Box–Muller cosine. | Seed navigation, display quantization and counting bright pixels. |
+| Ticket decisions · [mnli](workflows/mnli/inference_metadata.json) | Bind tokenizer, pair template (101, first, 102, second, 102), segment 0/1, mask of ones, 128-token ceiling and entailment/neutral/contradiction order. Normalize logits with stable softmax. | 1,024-byte text limits, three team hypotheses and names, cross-team ranking, support minus contradiction. |
+| Story · [tiny](workflows/tiny/inference_metadata.json) | Bind tokenizer, positions, causal history and masks to the decoder. The feedback workflow supplies vocabulary and stop checks. Greedy selection uses the last row. Package generation uses the Rust generation driver separately. | 1,024-byte and 64-token prompt caps, 32 new tokens, display and handoff from other demos. |
+| English speech · [nemoFeatures](workflows/nemoFeatures/inference_metadata.json) → [nemo](workflows/nemo/inference_metadata.json) | Bind mono 16 kHz, [features](nemo_features.onnx.textproto), lengths, [1,025 token entries](nemo_tokens.txt), final blank and space marker. A CTC driver collapses consecutive repeats before removing blanks. | PCM16 WAV reader, 0.1–10 second clip limit, draft cadence, microphone permissions and transcript actions. |
+| Multilingual captions · [paired package](../../crates/nxrt-metadata/src/transcription/paired.rs) or catalog graphs below | The paired extension declares frontend, languages, modes, prompt tokens, encoder/decoder relationship, stop rules and alignment. Rust owns windowing, conversion when requested, token selection and sample offsets. Separate catalog graphs still require their own contracts. | File or microphone, bounded capture, finish versus cancel, draft display rate, retained lines, timeline and performance display. |
+| Synthesis · [mms](workflows/mms/inference_metadata.json) | Bind English normalization, [vocabulary pin](mms_vocab.json), blank 0 at both ends and between characters, all-ones mask and 16 kHz mono waveform. Only committed samples may reach playback. | 100 characters, punctuation guidance, reject inaudible clips and clips over 30 seconds, PCM16 playback and replay. |
+
+## Catalog caption adapters
+
+- Nano Q4 uses [features](workflows/nanoFeatures/inference_metadata.json),
+  [encoder](workflows/nanoEncoder/inference_metadata.json) and
+  [decoder](workflows/nanoDecoder/inference_metadata.json). Its current
+  automatic verbatim prompt is 13764, 7, 4, 5, 221, 21. No-speech token 1,
+  the 192-step ceiling, tokenizer pairing and timing logits belong in the
+  speech contract. The interim segmentation policy uses 100 ms blocks,
+  mean-square silence below 0.00000625, 800 ms quiet or 15 seconds per
+  utterance, minimum 300 ms, up to 150 ms trailing quiet and optional drafts
+  at 2, 5 and 10 seconds. These are driver settings for that experience.
+- Starling uses [features](workflows/starlingFeatures/inference_metadata.json),
+  [encoder](workflows/starlingEncoder/inference_metadata.json),
+  [decoder](workflows/starlingDecoder/inference_metadata.json) and
+  [joiner](workflows/starlingJoiner/inference_metadata.json). Bind the
+  16 kHz source, initial 120 reflected samples, 7,440-sample context,
+  5,120-sample stride, 8 × 512 encoded rows, one second of final padding,
+  two-token prediction seeded by −1 and 0, 16,000 classes, blank/control
+  IDs 0 and 10 and text IDs above 10. Breaking lines after 30 blank steps
+  and keeping the last 1,600 characters are presentation choices.
+
+The app selects load limits, download and storage budgets, permission prompts,
+themes and diagnostics. Package declarations must remain independently
+inspectable and usable offline. Verify a replacement against the exact
+installed assets before deleting a catalog adapter.

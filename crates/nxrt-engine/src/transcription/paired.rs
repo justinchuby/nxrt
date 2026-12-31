@@ -3,6 +3,7 @@
 mod owner;
 pub use owner::{SpeechControl, SpeechOwner, SpeechRequest, SpeechRun};
 mod pump;
+mod source;
 mod timing;
 pub use pump::{PcmPacket, SpeechEndpoints, SpeechOutcome, SpeechStatus};
 mod window;

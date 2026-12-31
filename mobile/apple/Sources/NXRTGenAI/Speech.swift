@@ -66,6 +66,7 @@ public struct SpeechModel: Sendable {
     public var language: String?
     public var mode: String?
     public var timing = false
+    public var resample = false
     public var maxWindowSamples: Int
     public var queueItems = 2
     public var inputBytes = 1024 * 1024
@@ -164,7 +165,7 @@ private final class CaptionRun: @unchecked Sendable {
     var handle: OpaquePointer?, sender: OpaquePointer?, reader: OpaquePointer?
     func start(_ language: UnsafePointer<CChar>?, _ mode: UnsafePointer<CChar>?) throws {
       var config = NxrtSpeechOptions(origin: options.origin, sample_rate: options.sampleRate,
-        language: language, mode: mode, timing: options.timing ? 1 : 0,
+        language: language, mode: mode, timing: options.timing ? 1 : 0, resample: options.resample ? 1 : 0,
         max_window_samples: options.maxWindowSamples, input_items: options.queueItems,
         input_bytes: options.inputBytes, output_items: options.queueItems, output_bytes: options.outputBytes)
       try check(nxrt_start_speech(model, &config, &handle), "Starting speech")

@@ -38,6 +38,25 @@ func speechWindows() async throws {
     #expect(window.stop == .end)
     #expect(window.coverage == options.origin..<(options.origin + UInt64(pcm.count)))
     #expect(window.units?.first?.samples.lowerBound == first)
+    if locale == "en" {
+      let expanded = pcm.flatMap { [$0, $0, $0] } + [Float.zero]
+      let audio = AsyncStream<[Float]> { sink in sink.yield(expanded); sink.finish() }
+      var conversion = options
+      conversion.sampleRate = 48000
+      conversion.inputBytes = expanded.count * MemoryLayout<Float>.size
+      conversion.resample = true
+      let converted = try await speech.withCaptions(audio, options: conversion) { captions in
+        var iterator = captions.makeAsyncIterator()
+        return try await iterator.next()
+      }
+      let result = try #require(converted)
+      #expect(result.sampleRate == 48000)
+      #expect(result.transcript.contains(phrase))
+      #expect(result.coverage == options.origin..<(options.origin + UInt64(expanded.count)))
+      let units = try #require(result.units)
+      #expect(units.allSatisfy { $0.samples.lowerBound >= result.coverage.lowerBound &&
+        $0.samples.upperBound <= result.coverage.upperBound })
+    }
   }
   await model.close()
 }

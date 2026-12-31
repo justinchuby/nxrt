@@ -23,8 +23,13 @@ Each transcript and its optional aligned units describe the **whole context**.
 Display these as separate window results. Concatenating them would repeat
 overlapping speech. Only `coverage` advances the source clock. The terminal
 `published_end` records the last accepted result and does not permit replay.
-This API leaves continuous resampling and reconciliation of overlapping text
-for a higher-level caption driver.
+Set `resample` to accept a different source rate. Both rates must be
+8–192 kHz with at most 16:1 downsampling. The streaming sinc filter retains
+fractional phase across packets and clips overshoot to normalized PCM.
+The window budget counts frontend samples. Context, coverage and aligned
+units use the original source clock. Ranges round to the nearest source
+position, with the final end pinned to the exact number of submitted samples.
+Reconciliation of overlapping text remains a separate caption policy.
 
 The [publication receiver](../../crates/nxrt-engine/src/pipeline/output/receiver.rs)
 keeps committed host tensors separate from a live preview. Create one per
