@@ -19,6 +19,43 @@ tensor editor still handles ordinary tensor graphs only.
 
 See the [universal SDK design](../docs/architecture/SDK_DESIGN.md) and [streaming workflow design](../docs/architecture/STREAMING_WORKFLOW.md) for planned interfaces and acceptance criteria.
 
+## Inspect a local model and run independent calls
+
+In the GenAI distribution, inspect the package before loading its graphs.
+A descriptor with status `needs_preparation` still needs graph, placement
+and memory checks. Inspect the full UTF-8 descriptor document through Swift
+`descriptorData` or Kotlin `descriptorJson` for input and output contracts.
+The following examples use a package with logical ports `pixels` and `scores`.
+
+```swift
+import NXRTGenAI
+let model = try await Model.inspect(directory)
+do {
+  let prepared = try await model.prepareTensors()
+  let scores = try await prepared.run(["pixels": image], outputs: ["scores"])
+  await model.close()
+  return scores["scores"]
+} catch {
+  await model.close()
+  throw error
+}
+```
+
+```kotlin
+import ai.nxrt.Model
+val scores = Model.inspect(directory.absolutePath).use { model ->
+    val prepared = model.prepareTensors()
+    prepared.run(mapOf("pixels" to image), listOf("scores")).getValue("scores")
+}
+```
+
+Use `prepareTensors(entry:)` in Swift or `prepareTensors(entry)` in Kotlin
+to select a named program. Omit the key for a compatible default or sole
+compatible choice. This interface requires `nxrt.tensor` version 1 and
+materialized results. Prepare once per inspection. Each run starts fresh.
+Keep files immutable until close. Reinspect after changing the installation
+or after failed preparation. Keep Kotlin calls on the owning worker thread.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.

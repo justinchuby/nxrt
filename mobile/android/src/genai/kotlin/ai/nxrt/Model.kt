@@ -1,0 +1,74 @@
+package ai.nxrt
+
+import java.io.Closeable
+import org.json.JSONArray
+
+/** Inspect, prepare, run and close on one worker. Each call starts with fresh state. */
+class Model private constructor(private var handle: Long, val descriptorJson: String) : Closeable {
+    private val owner = Thread.currentThread()
+
+    data class Descriptor(val entry: String?, val contract: String, val version: Int,
+                          val status: String, val field: String?, val reason: String?)
+
+    val descriptors: List<Descriptor> = JSONArray(descriptorJson).let { entries ->
+        List(entries.length()) { index ->
+            val d = entries.getJSONObject(index)
+            val availability = d.getJSONObject("availability")
+            Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
+                d.getString("contract"), d.getInt("version"), availability.getString("status"),
+                if (availability.has("field")) availability.getString("field") else null,
+                if (availability.has("reason")) availability.getString("reason") else null)
+        }
+    }
+
+    companion object {
+        fun inspect(path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null): Model {
+            require((maxLoadBytes ?: 1) > 0) { "Choose a positive model load limit." }
+            val ptr = admission.withGrant { grant ->
+                nativeBinding(ModelNative).inspect(path.utf8("Package path"), maxLoadBytes ?: 0, grant)
+            }
+            try {
+                return Model(ptr, ModelNative.descriptors(ptr).decodeToString(throwOnInvalidSequence = true))
+            } catch (error: Throwable) {
+                ModelNative.close(ptr)
+                throw error
+            }
+        }
+    }
+
+    private fun live(): Long {
+        check(owner === Thread.currentThread() && handle != 0L) { "Use a live model on its owner worker." }
+        return handle
+    }
+
+    fun prepareTensors(entry: String? = null): TensorModel {
+        ModelNative.prepare(live(), entry?.utf8("Workflow entry"))
+        return TensorModel(::live)
+    }
+
+    override fun close() {
+        if (handle != 0L) {
+            ModelNative.close(live())
+            handle = 0
+        }
+    }
+}
+
+/** Valid for the lifetime of the inspected Model. */
+class TensorModel internal constructor(private val live: () -> Long) {
+    fun run(inputs: Map<String, Tensor>, outputs: List<String>): Map<String, Tensor> {
+        val pairs = inputs.toList()
+        val names = outputs.toList()
+        val results = ModelNative.run(live(), Array(pairs.size) { pairs[it].first.utf8("Input name") },
+            Array(pairs.size) { pairs[it].second }, Array(names.size) { names[it].utf8("Output name") })
+        return names.zip(results).toMap()
+    }
+}
+
+private object ModelNative {
+    external fun inspect(path: ByteArray, limit: Long, host: Long): Long
+    external fun descriptors(handle: Long): ByteArray
+    external fun prepare(handle: Long, entry: ByteArray?)
+    external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
+    external fun close(handle: Long)
+}
