@@ -155,6 +155,27 @@ pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile, allow_attention:
     if !profile.can_accelerate_group(g, &fused) {
         return;
     }
+    let attention = (allow_attention && gate.is_none())
+        .then(|| context::match_input(g, p.source, &mut fused))
+        .flatten();
+    // Reserve the complete view chain before allocating its new shape.
+    let mut members = vec![id, p.reshape, p.transpose];
+    if let Some(gate) = &gate {
+        members.extend(gate.chain);
+    }
+    if let Some((reader, _)) = attention {
+        members.push(reader);
+    }
+    let mut inputs = fused.inputs().to_vec();
+    inputs[0] = Some(attention.map_or(p.source, |(_, q)| q));
+    if !nxrt_optimizer::selection::can_materialize(
+        g,
+        members,
+        &inputs,
+        &fused.output_values().collect::<Vec<_>>(),
+    ) {
+        return;
+    }
     // Preserve the logical [B,S,K] shape with a view of the original [B,H,S,D]
     // storage. Only this private consumer interprets the head-major bytes.
     let target = g.create_value(DataType::Int64, static_shape([3]));
@@ -169,9 +190,6 @@ pub(super) fn fold(g: &mut Graph, id: NodeId, profile: Profile, allow_attention:
                 .collect(),
         ))),
     );
-    let attention = (allow_attention && gate.is_none())
-        .then(|| context::match_input(g, p.source, &mut fused))
-        .flatten();
     g.replace_input(p.reshape, 0, Some(attention.map_or(p.source, |(_, q)| q)));
     g.replace_input(p.reshape, 1, Some(target));
     g.remove_node(p.transpose);

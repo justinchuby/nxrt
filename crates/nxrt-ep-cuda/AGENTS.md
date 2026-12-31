@@ -52,3 +52,7 @@ Use SiluMul and GateUpQ4 for native SwiGLU. Preserve round_sigmoid across
 both rewrites. Keep gamma at slot 5 and the paired zero points at 6 and 7.
 Check layout and immutable backing before selection. Test dynamic sizing,
 ordinary and narrow rounding, exact disable and downstream RMS folding.
+
+Use the shared storage-attention and NBits bias selectors. Keep physical
+extent, capture safety, group-index and dtype restrictions inside CUDA
+admission. A host rewrite test cannot certify GPU execution.

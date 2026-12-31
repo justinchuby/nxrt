@@ -1,0 +1,388 @@
+"""Check CPU private rewrites through nxrt-bench ablate."""
+
+import argparse
+import json
+import os
+import subprocess
+import tempfile
+from pathlib import Path
+
+import numpy as np
+from onnx import helper as h
+from onnx import numpy_helper, save
+
+DOMAIN = "pkg.nxrt._private"
+MATMUL = "BlockQuantizedMatMul"
+PACKED = {
+    "Bias": MATMUL,
+    "Epilogue": MATMUL,
+    "Sibling": "BlockQuantizedMultiMatMul",
+    "SwiGlu": "BlockQuantizedSwiGLU",
+    "ShortConv": "BlockQuantizedShortConv",
+}
+
+
+OTHER = {
+    "ChannelGeluAndGuardedSwish": ["ChannelGelu"],
+    "ResidualNormalization": ["ResidualRmsNormalization"],
+    "PairwiseDistance": ["PairwiseDistance"],
+    "AttentionLogNormalizer": ["AttentionWithLogNormalizer"],
+    "StorageAttention": ["StorageAttention"],
+    "SegmentedAttention": ["PackedVarlenAttention"],
+    "Embedding": ["BlockwiseEmbedding"],
+    "ConvBatchNormActivation": ["::Conv"],
+    "MatMulNBitsBias": ["pkg.nxrt._private.cpu::MatMulNBitsBias"],
+    "Projection": ["MatMulNBits", "::Split", "::SwiGLU"],
+    "SiblingProjectionMerge": ["::MatMul", "::Split", "::Relu", "::Relu"],
+}
+
+
+def case(kind, root):
+    types = {}
+    rng = np.random.default_rng(73)
+    nodes, weights, facts = [], [], {}
+    width = 32 if kind == "ShortConv" else 256
+    shape = [1, 5, width] if kind == "ShortConv" else [1, width]
+    feeds = {"x": shape}
+
+    def init(name, data):
+        weights.append(numpy_helper.from_array(np.asarray(data), name))
+        return name
+
+    def emit(op, inputs, name, dims, **attrs):
+        nodes.append(h.make_node(op, inputs, [name], **attrs))
+        facts[name] = dims
+        return name
+
+    def project(x, name, n=width):
+        # Q8_0 blocks store an fp16 scale followed by 32 signed bytes.
+        packed = rng.integers(-8, 9, size=(n, width // 32, 34), dtype=np.int8).view(
+            np.uint8
+        )
+        packed[:, :, :2] = np.array([0.015625], dtype="<f2").view(np.uint8)
+        weight = init(name + "_weight", packed)
+        return emit(
+            "BlockQuantizedMatMul",
+            [x, weight],
+            name,
+            shape[:-1] + [n],
+            domain=DOMAIN,
+            K=width,
+            N=n,
+            format="gguf:q8_0",
+            activation_arithmetic="float32",
+            block_layout_version=1,
+        )
+
+    if kind == "ChannelGeluAndGuardedSwish":
+        emit("Add", ["x", init("b", np.ones(width, "<f4"))], "a", shape)
+        outputs = [emit("Gelu", ["a"], "y", shape)]
+    elif kind == "ResidualNormalization":
+        feeds["r"] = shape
+        emit("Add", ["x", "r"], "sum", shape)
+        emit(
+            "RMSNormalization",
+            ["sum", init("scale", np.ones(width, "<f4"))],
+            "y",
+            shape,
+        )
+        outputs = ["y", "sum"]
+    elif kind == "PairwiseDistance":
+        feeds = {"x": [2, 8], "b": [3, 8]}
+        emit("Unsqueeze", ["x", init("i", [1])], "u", [2, 1, 8])
+        emit("Unsqueeze", ["b", init("j", [0])], "v", [1, 3, 8])
+        emit("Sub", ["u", "v"], "delta", [2, 3, 8])
+        outputs = [emit("ReduceL2", ["delta", init("d", [2])], "y", [2, 3], keepdims=0)]
+        types.update(dict.fromkeys([*feeds, *facts], 11))
+    elif kind == "AttentionLogNormalizer":
+        dims = [1, 1, 4, 4]
+        feeds = dict.fromkeys(("q", "k", "v"), dims)
+        nodes.append(
+            h.make_node(
+                "Attention",
+                list(feeds),
+                ["y", "pk", "pv", "scores"],
+                qk_matmul_output_mode=2,
+            )
+        )
+        facts.update(dict.fromkeys(("y", "pk", "pv", "scores"), dims))
+        emit("ReduceLogSumExp", ["scores", init("axes", [3])], "z", [1, 1, 4, 1])
+        outputs = ["z", "y"]
+    elif kind == "StorageAttention":
+        dims = [1, 1, 4, 8]
+        feeds = dict.fromkeys(("q", "k", "v"), dims)
+        types.update(k=10, v=10)
+        for name in ("k", "v"):
+            emit("Cast", [name], name + "32", dims, to=1)
+        outputs = [emit("Attention", ["q", "k32", "v32"], "y", dims)]
+    elif kind == "Embedding":
+        feeds = {"idx": [3]}
+        types.update(idx=7, rows=2, data=2, zero=2)
+        init("table", rng.integers(0, 256, (8, 16), dtype=np.uint8))
+        init("scales", np.full((8, 2), 0.125, "<f4"))
+        emit("Gather", ["table", "idx"], "rows", [3, 16])
+        emit("Unpack", ["rows", init("length", np.int64(32))], "data", [3, 32], bits=4)
+        emit("Gather", ["scales", "idx"], "s", [3, 2])
+        emit("Expand", [init("mid", np.uint8(8)), init("dims", [3, 2])], "zero", [3, 2])
+        outputs = [
+            emit(
+                "DequantizeLinear",
+                ["data", "s", "zero"],
+                "y",
+                [3, 32],
+                axis=-1,
+                block_size=16,
+            )
+        ]
+    elif kind == "SegmentedAttention":
+        feeds = {"q": [4, 8], "k": [4, 8], "v": [4, 8], "cu": [3]}
+        types.update(cu=6, count=6, seq=6, col=6, flags=9, ints=6, seg=6, s=6, mask=9)
+        init("a", [1])
+        init("z", [0])
+        emit("Gather", ["cu", init("last", np.int64(-1))], "count", [])
+        emit(
+            "Range",
+            [init("start", np.int32(0)), "count", init("step", np.int32(1))],
+            "seq",
+            [4],
+        )
+        emit("Unsqueeze", ["seq", "a"], "col", [4, 1])
+        emit("Less", ["col", "cu"], "flags", [4, 3])
+        emit("Cast", ["flags"], "ints", [4, 3], to=6)
+        emit("ReduceSum", ["ints", "a"], "seg", [4], keepdims=0)
+        emit("Unsqueeze", ["seg", "a"], "s", [4, 1])
+        emit("Equal", ["s", "seg"], "mask", [4, 4])
+        for name in ("q", "k", "v"):
+            emit("Unsqueeze", [name, "z"], name + "3", [1, 4, 8])
+        emit(
+            "Attention",
+            ["q3", "k3", "v3", "mask"],
+            "out",
+            [1, 4, 8],
+            q_num_heads=1,
+            kv_num_heads=1,
+        )
+        outputs = [emit("Squeeze", ["out", "z"], "y", [4, 8])]
+    elif kind == "ConvBatchNormActivation":
+        feeds = {"x": [1, 4, 8, 8]}
+        emit(
+            "Conv",
+            ["x", init("w", rng.normal(size=(4, 4, 1, 1)).astype("<f4"))],
+            "c",
+            feeds["x"],
+        )
+        params = [
+            init(f"p{i}", np.full(4, v, "<f4"))
+            for i, v in enumerate((1.0, 0.1, 0.25, 1.0))
+        ]
+        outputs = [emit("BatchNormalization", ["c", *params], "y", feeds["x"])]
+    elif kind == "SiblingProjectionMerge":
+        outputs = []
+        for name in ("a", "b"):
+            weight = init(name + "_w", rng.normal(size=(width, 32)).astype("<f4"))
+            emit("MatMul", ["x", weight], name, [1, 32])
+            outputs.append(emit("Relu", [name], name + "_out", [1, 32]))
+    elif kind in ("Projection", "MatMulNBitsBias"):
+
+        def nbits(name):
+            packed = init(
+                name + "_w", rng.integers(0, 256, (32, 8, 16), dtype=np.uint8)
+            )
+            scale = init(name + "_s", np.full((32, 8), 0.015625, "<f4"))
+            return emit(
+                "MatMulNBits",
+                ["x", packed, scale],
+                name,
+                [1, 32],
+                domain=DOMAIN,
+                K=width,
+                N=32,
+                bits=4,
+                block_size=32,
+            )
+
+        if kind == "Projection":
+            outputs = [emit("SwiGLU", [nbits("a"), nbits("b")], "y", [1, 32])]
+        else:
+            outputs = [
+                emit(
+                    "Add", [nbits("a"), init("bias", np.ones(32, "<f4"))], "y", [1, 32]
+                )
+            ]
+    elif kind == "ShortConv":
+        feeds["past"] = [1, width, 2]
+        project("x", "bcx", 3 * width)
+        for i, name in enumerate(("b", "c", "v")):
+            emit(
+                "Slice",
+                [
+                    "bcx",
+                    init(name + "_start", [i * width]),
+                    init(name + "_end", [(i + 1) * width]),
+                    init(name + "_axis", [-1]),
+                ],
+                name,
+                shape,
+            )
+        emit("Mul", ["b", "v"], "bv", shape)
+        emit("Transpose", ["bv"], "t", [1, width, 5], perm=[0, 2, 1])
+        init("filter", rng.uniform(-0.25, 0.25, (width, 1, 3)).astype("<f4"))
+        nodes.append(
+            h.make_node(
+                "CausalConvWithState",
+                ["t", "filter", "", "past"],
+                ["raw", "present"],
+                dilation=1,
+                activation="none",
+            )
+        )
+        facts.update(raw=[1, width, 5], present=feeds["past"])
+        emit("Transpose", ["raw"], "back", shape, perm=[0, 2, 1])
+        emit("Mul", ["c", "back"], "gated", shape)
+        outputs = [project("gated", "y"), "present"]
+    elif kind == "Sibling":
+        outputs = [project("x", "b"), project("x", "a")][::-1]
+    elif kind == "SwiGlu":
+        emit("SwiGLU", [project("x", "a"), project("x", "b")], "hidden", shape)
+        outputs = [project("hidden", "y")]
+    elif kind == "Bias":
+        bias = init("bias", rng.normal(size=width).astype("<f4"))
+        outputs = [emit("Add", [project("x", "a"), bias], "y", shape)]
+    else:
+        outputs = [emit("Gelu", [project("x", "a")], "y", shape)]
+
+    def tensor(name, dims):
+        return h.make_tensor_value_info(name, types.get(name, 1), dims)
+
+    graph = h.make_graph(
+        nodes,
+        kind,
+        [tensor(k, v) for k, v in feeds.items()],
+        [tensor(k, facts[k]) for k in outputs],
+        weights,
+        value_info=[tensor(k, v) for k, v in facts.items() if k not in outputs],
+    )
+    model = root / f"{kind}.onnx"
+    save(
+        h.make_model(
+            graph,
+            opset_imports=[h.make_opsetid("", 29), h.make_opsetid(DOMAIN, 1)],
+            ir_version=10,
+        ),
+        model,
+    )
+    args = ["--model", str(model)]
+    for name, dims in feeds.items():
+        path = root / name
+        if name == "idx":
+            np.array([2, 1, 5], dtype="<i8").tofile(path)
+        elif name == "cu":
+            np.array([0, 2, 4], dtype="<i4").tofile(path)
+        else:
+            dtype = {10: "<f2", 11: "<f8"}.get(types.get(name), "<f4")
+            rng.uniform(-1, 1, dims).astype(dtype).tofile(path)
+        args.extend(["--input", f"{name}={path}"])
+    return args
+
+
+def rule_key(kind):
+    if kind in PACKED:
+        return f"cpu/CpuBlockQuantized{kind}Fusion"
+    return f"cpu/Cpu{kind}" + ("" if kind == "SiblingProjectionMerge" else "Fusion")
+
+
+def check(args, root, kind):
+    key = rule_key(kind)
+    ops = [PACKED[kind]] if kind in PACKED else OTHER[kind]
+    plan = [op if "::" in op else f"{DOMAIN}::{op}" for op in ops]
+    env = os.environ.copy()
+    env["NXRT_PROJECTION_FUSION"] = str(int(kind == "Projection"))
+    env["ONNX_RT_SIBLING_MERGE"] = str(int(kind == "SiblingProjectionMerge"))
+    # The Q8 SwiGLU fixture differs by 3.08e-5 on the original 2193f8391
+    # kernels. Keep the CLI absolute default for it and zero relative slack.
+    atol = "1e-4" if kind == "SwiGlu" else "1e-5"
+    cmd = [
+        args.bench,
+        "ablate",
+        "--ep",
+        "cpu",
+        "--exact",
+        "--fusion",
+        key,
+        "--atol",
+        atol,
+        "--rtol",
+        "0",
+        *case(kind, root),
+    ]
+    if args.runs:
+        cmd.extend(["--runs", str(args.runs), "--warmup", "15"])
+    else:
+        cmd.append("--verify-only")
+    result = subprocess.run(
+        cmd, env=env, text=True, stdout=subprocess.PIPE, check=False
+    )
+    if result.returncode:
+        raise SystemExit(f"{key} exited {result.returncode}\n{result.stdout}")
+    active, control = map(json.loads, result.stdout.splitlines())
+    counts = [
+        (row["stats"][key]["changed"], row["stats"][key]["skipped"])
+        for row in (active, control)
+    ]
+    if (
+        control["status"] != ("ok" if args.runs else "verified")
+        or active["plan"] != plan
+        or active["plan"] == control["plan"]
+        or counts != [(1, 0), (0, 1)]
+    ):
+        raise SystemExit(
+            f"{key} failed verification {counts} {active['plan']} {control['plan']} {control['status']}"
+        )
+    print(
+        json.dumps(
+            dict(
+                rule=key,
+                plan=active["plan"],
+                control=control["plan"],
+                **{
+                    k: control[k]
+                    for k in (
+                        "max_abs",
+                        "default_startup",
+                        "disabled_startup",
+                        "default_ms",
+                        "disabled_ms",
+                    )
+                    if k in control
+                },
+            )
+        ),
+        flush=True,
+    )
+
+
+if __name__ == "__main__":
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--bench", required=True)
+    parser.add_argument("--runs", type=int, default=0)
+    options = parser.parse_args()
+    listing = subprocess.check_output(
+        [options.bench, "ablate", "--ep", "cpu", "--list"], text=True
+    )
+    registered = {
+        "cpu/" + row["rule"]
+        for row in map(json.loads, listing.splitlines())
+        if row["owner"] == "cpu" and row["group"] == "private"
+    }
+    cases = {rule_key(k) for k in (*PACKED, *OTHER)}
+    if registered != cases:
+        raise SystemExit(f"CPU private fixture mismatch {sorted(registered ^ cases)}")
+    with tempfile.TemporaryDirectory() as directory:
+        failures = []
+        for rule in (*PACKED, *OTHER):
+            try:
+                check(options, Path(directory), rule)
+            except SystemExit as exc:
+                failures.append(str(exc))
+        if failures:
+            raise SystemExit("\n".join(failures))

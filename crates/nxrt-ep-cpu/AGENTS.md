@@ -55,3 +55,9 @@ Exercise source files through Native ingress. Let CPU opt into standard
 pattern recovery and register its private results with `register_native_only`.
 Test observed intermediates as well as the fused case. Preserve cache alias
 checks and lazy weight delivery when replacing a kernel boundary.
+
+Offer closed CPU regions through `selection::rewrite_batch`. Preserve
+schema order for sibling projections, state and auxiliary outputs. Record
+cleanup only for accepted regions. When changing packed projection passes,
+update `scripts/check_cpu_ablation.py` and the reload tests together.
+Verify the actual one-call plan, disabled route, hit counts and all outputs.

@@ -206,6 +206,17 @@ pub(super) fn fold(g: &mut Graph, id: NodeId) {
         let Some(p) = candidate else {
             continue;
         };
+        // Each bank keeps its own result. Rotary side inputs remain
+        // dependencies even if the projection cannot absorb the rotation.
+        let mut members = vec![p.view, p.transpose];
+        let mut inputs = vec![Some(p.raw)];
+        if let Some(rotary) = p.rotary {
+            members.push(rotary);
+            inputs.extend_from_slice(&g.node(rotary).inputs()[1..]);
+        }
+        if !nxrt_optimizer::selection::can_materialize(g, members, &inputs, &[p.result]) {
+            continue;
+        }
         let shape = g.create_value(DataType::Int64, static_shape([4]));
         g.set_initializer(
             shape,

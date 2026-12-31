@@ -88,3 +88,10 @@ global provider list or put ABI pointer handling in the optimizer.
 Use Selection::commit_group for cooperating new dispatches. Check each
 member against earlier reservations and restore the original owners and
 skipped set on rejection. Keep upgrades of existing regions separate.
+
+Use `selection::rewrite_batch` for provider-prepared replacements of
+closed groups with one call each. Prepare on the borrowed source graph.
+Keep the operator schema, literal interpretation and device decisions
+in the provider. Check all published ports, including observable anchor
+outputs, before reserving ownership. A preparation error must leave the
+source graph and imports untouched.

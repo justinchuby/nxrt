@@ -6,7 +6,7 @@ use nxrt_ir::graph_rewrite::{PassContext, Result as PassResult};
 
 use nxrt_ep_api::registry::{KernelSpec, select_typed_node};
 use nxrt_ir::operator::Operator;
-use nxrt_optimizer::selection::{Candidate, Selection};
+use nxrt_optimizer::selection::rewrite_batch;
 
 const DOMAIN: &str = "pkg.nxrt._private.ane";
 const OP: &str = "ActivatedProjectionPair";
@@ -171,45 +171,28 @@ impl OptimizationPass for Fuse {
         {
             return Ok(());
         }
-        if g.opset_import(DOMAIN).is_some_and(|v| v != 1) {
-            return Ok(());
-        }
-        let order = g.topological_order().map_err(|e| vec![e])?;
-        let mut selection = Selection::new(g, &order);
-        let mut skipped = std::collections::HashSet::new();
-        let mut pending = Vec::new();
-        for id in order {
-            let down = g.node(id);
-            if down.op_type != HALF_OP || !self.0.candidate(g, down) || down.has_runtime_artifact()
-            {
-                continue;
+        rewrite_batch(g, DOMAIN, 1, |g, batch| {
+            for id in g.topological_order().map_err(|e| vec![e])? {
+                let down = g.node(id);
+                if down.op_type != HALF_OP
+                    || !self.0.candidate(g, down)
+                    || down.has_runtime_artifact()
+                {
+                    continue;
+                }
+                if let Some((up, fused)) = self.collapse(g, down)
+                    && select(g, &fused, self.0).is_some()
+                {
+                    batch.offer(vec![up, id], fused)?;
+                }
             }
-            let Some((up, mid, fused)) = self.collapse(g, down) else {
-                continue;
-            };
-            if selection.commit(Candidate::new(id, [up]), &mut skipped, || {
-                select(g, &fused, self.0).is_some()
-            }) {
-                pending.push((id, up, mid, fused));
-            }
-        }
-        for (id, up, mid, fused) in pending {
-            g.ensure_opset_import(DOMAIN, 1);
-            g.set_node_outputs(id, vec![]);
-            g.remove_node(id);
-            g.replace_node(up, fused);
-            g.gc_value_if_orphan(mid);
-        }
-        g.validate()?;
+            Ok(())
+        })?;
         Ok(())
     }
 }
 impl Fuse {
-    fn collapse(
-        &self,
-        g: &Graph,
-        down: &Node,
-    ) -> Option<(nxrt_ir::NodeId, nxrt_ir::ValueId, Node)> {
+    fn collapse(&self, g: &Graph, down: &Node) -> Option<(nxrt_ir::NodeId, Node)> {
         let [Some(mid), Some(w)] = down.inputs() else {
             return None;
         };
@@ -248,6 +231,6 @@ impl Fuse {
         fused.op_type = OP.into();
         fused.extend_inputs([Some(*w)]);
         fused.set_outputs(down.outputs().to_vec());
-        Some((up.id(), *mid, fused))
+        Some((up.id(), fused))
     }
 }

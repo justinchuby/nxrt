@@ -39,3 +39,8 @@ FP16 down bank. Check immutable banks, layout, profile and shapes again
 after reload. Keep program handles and device placement outside the graph.
 Test registration and round trips without hardware. Verify execution on
 an ANE separately before making numerical or performance claims.
+
+Use `selection::rewrite_batch` for the activated projection pair. Check
+residual, RMS and head-view materializations with `can_materialize`
+before allocating shapes or modifying edges. Declare post scales and
+rotary cache inputs even when their final binding is delayed.

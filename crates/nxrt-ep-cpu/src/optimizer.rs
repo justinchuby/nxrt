@@ -343,10 +343,10 @@ impl OptimizationPass for MatMulNBitsBiasFusion {
     fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
         rewrite_matmul_nbits_bias(
             PACKED_DOMAIN,
+            Some(CPU_DOMAIN),
             graph,
-            |g, _| g.opset_import(CPU_DOMAIN).is_none_or(|v| v == 1),
+            |_, _| true,
             |n| {
-                n.set_domain(CPU_DOMAIN);
                 n.op_type = POST_BIAS.into();
                 n.version = Some(1);
             },
@@ -522,6 +522,20 @@ impl GateUpCandidate {
         let gate_id = graph.value(gate_output).producer()?;
         let up_id = graph.value(up_output).producer()?;
         if gate_id == up_id {
+            return None;
+        }
+        let activation = graph
+            .try_node(gate_id)?
+            .inputs()
+            .first()
+            .copied()
+            .flatten()?;
+        if !nxrt_optimizer::selection::can_materialize(
+            graph,
+            vec![gate_id, up_id],
+            &[Some(activation)],
+            &[gate_output, up_output],
+        ) {
             return None;
         }
         let mut gate = Projection::parse(graph, gate_id, ctx)?;
@@ -710,9 +724,14 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                 } else {
                     bn_output
                 };
-                if nxrt_ir::pattern::MatchSession::new(graph)?
-                    .first_escaping_use(&region, &[boundary])
-                    .is_some()
+                let input = graph.node(conv_id).inputs().first().copied().flatten();
+                if input.is_none()
+                    || !nxrt_optimizer::selection::can_materialize(
+                        graph,
+                        region,
+                        &[input],
+                        &[boundary],
+                    )
                 {
                     return Ok(None);
                 }
@@ -1232,6 +1251,15 @@ fn select_sibling_group(
         projections.sort_by(|a, b| b.n.cmp(&a.n).then(a.node_id.0.cmp(&b.node_id.0)));
         let node_ids: Vec<NodeId> = projections.iter().map(|p| p.node_id).collect();
 
+        let outputs: Vec<_> = projections.iter().map(|p| p.output).collect();
+        if !nxrt_optimizer::selection::can_materialize(
+            graph,
+            node_ids.clone(),
+            &[Some(activation)],
+            &outputs,
+        ) {
+            continue;
+        }
         return Some(SiblingGroup {
             node_ids,
             activation,
@@ -1383,40 +1411,15 @@ fn rewrite_closed(
     g: &mut Graph,
     recognize: impl Fn(&Graph, NodeId) -> Option<(Vec<NodeId>, Node)>,
 ) -> OptimizerResult<()> {
-    use nxrt_optimizer::selection::{Candidate, Selection};
-    if g.opset_import(nxrt_ir::RUNTIME_DOMAIN)
-        .is_some_and(|v| v != 1)
-    {
-        return Ok(());
-    }
-    let mut groups = Vec::new();
-    let mut skipped = std::collections::HashSet::new();
-    let mut selection = None;
-    for id in g.nodes().keys() {
-        let Some((ids, node)) = recognize(g, id) else {
-            continue;
-        };
-        if selection.is_none() {
-            let order = g
-                .topological_order()
-                .map_err(|e| OptimizerError::from(vec![e]))?;
-            selection = Some(Selection::new(g, &order));
+    nxrt_optimizer::selection::rewrite_batch(g, nxrt_ir::RUNTIME_DOMAIN, 1, |g, batch| {
+        for id in g.nodes().keys() {
+            if let Some((mut ids, node)) = recognize(g, id) {
+                ids.push(id);
+                batch.offer(ids, node)?;
+            }
         }
-        if selection.as_mut().expect("initialized above").commit(
-            Candidate::new(id, ids.iter().copied()),
-            &mut skipped,
-            || true,
-        ) {
-            let mut region = ids;
-            region.push(id);
-            groups.push((region, node));
-        }
-    }
-    if !groups.is_empty() {
-        g.ensure_opset_import(nxrt_ir::RUNTIME_DOMAIN, 1);
-        g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
-        g.validate().map_err(OptimizerError::from)?;
-    }
+        Ok(())
+    })?;
     Ok(())
 }
 

@@ -181,6 +181,22 @@ impl OptimizationPass for Fuse {
                 if let Some((fused, consumer)) = with_residual(g, n, linear, y)
                     && (normalized.is_none() || self.profile.can_accelerate_group(g, &fused))
                 {
+                    // The post scale is appended after layout selection. Include
+                    // it now in the declared boundary so a live input cannot vanish.
+                    let mut members = vec![id, consumer];
+                    let mut inputs = fused.inputs().to_vec();
+                    if let Some((_, pattern)) = &normalized {
+                        members.push(pattern.id);
+                        inputs.push(Some(pattern.scale));
+                    }
+                    if !nxrt_optimizer::selection::can_materialize(
+                        g,
+                        members,
+                        &inputs,
+                        &fused.output_values().collect::<Vec<_>>(),
+                    ) {
+                        continue;
+                    }
                     g.set_node_outputs(consumer, vec![]);
                     g.remove_node(consumer);
                     if let Some((_, pattern)) = normalized {
@@ -198,6 +214,12 @@ impl OptimizationPass for Fuse {
             if self.direct_normalization
                 && let Some((normalized, producer)) = norm::fold(g, n)
                 && (n.op_type == OP || self.profile.can_accelerate_group(g, &normalized))
+                && nxrt_optimizer::selection::can_materialize(
+                    g,
+                    vec![id, producer],
+                    normalized.inputs(),
+                    &normalized.output_values().collect::<Vec<_>>(),
+                )
             {
                 let old = n.inputs()[0];
                 g.replace_node(id, normalized);
