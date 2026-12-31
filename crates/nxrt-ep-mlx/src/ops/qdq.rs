@@ -168,6 +168,7 @@ pub(crate) fn partition_dq_candidate(node: &NodeView, weight: bool) -> Option<bo
 }
 
 pub(crate) fn recognize(
+    #[cfg(feature = "fusion-ablation")] ablation: &nxrt_optimizer::ablation::Ablation,
     nodes: &mut [NodeDesc],
     dtypes: &HashMap<String, ort::ONNXTensorElementDataType>,
 ) {
@@ -194,6 +195,12 @@ pub(crate) fn recognize(
                 node.outputs[0].otype,
             )
         {
+            // Only a certified consumer is an ablation proposal. Keep the
+            // ordinary inputs available for live geometry fallback.
+            #[cfg(feature = "fusion-ablation")]
+            if !ablation.propose(crate::fusion::Rules::MlxQdq) {
+                continue;
+            }
             let mut pattern = w.clone();
             pattern.x = producers.get(&node.inputs[0].name).and_then(|x| {
                 (x.weight_cast.is_none() && !x.weight_transposed).then(|| x.w.clone())
@@ -1191,6 +1198,17 @@ mod tests {
             nodes: vec![hidden],
         });
         let mut nodes = vec![unique, math, branch];
+        let mut pruned = nodes.clone();
+        super::super::lut4::prune_decoders(
+            &mut pruned,
+            &Default::default(),
+            &std::collections::HashSet::from([0, 1]),
+        );
+        assert_eq!(
+            pruned.len(),
+            3,
+            "nested private read keeps its entire producer chain"
+        );
         let schedule = crate::regional::Schedule::build_for_test(&nodes).unwrap();
         assert_eq!(
             schedule.captured_outputs(),
@@ -1551,20 +1569,48 @@ mod tests {
         mm.outputs = vec![output("y")];
         let mut nodes = vec![a, w, mm];
         nodes[1].outputs[0].external = true;
-        recognize(&mut nodes, &HashMap::new());
+        #[cfg(feature = "fusion-ablation")]
+        {
+            use crate::fusion::Rules;
+            let off = nxrt_optimizer::ablation::Ablation::default()
+                .without_exact([Rules::MlxQdq])
+                .observed();
+            recognize(&off, &mut nodes[..2], &HashMap::new());
+            assert!(off.snapshot().is_empty());
+            recognize(&off, &mut nodes, &HashMap::new());
+            assert!(nodes[2].qdq.is_none());
+            let count = &off.snapshot()[&Rules::MlxQdq];
+            assert_eq!((count.proposals, count.skipped, count.changed), (1, 1, 0));
+        }
+        recognize(
+            #[cfg(feature = "fusion-ablation")]
+            &Default::default(),
+            &mut nodes,
+            &HashMap::new(),
+        );
         assert!(nodes[2].qdq.as_ref().unwrap().x.is_some());
         assert_eq!(nodes[1].op_type, "DequantizeLinear");
         assert!(nodes[1].outputs[0].external);
         assert_eq!(nodes[2].inputs[1].name, "wf");
         nodes[2].qdq = None;
         nodes[1].domain = "com.microsoft".into();
-        recognize(&mut nodes, &HashMap::new());
+        recognize(
+            #[cfg(feature = "fusion-ablation")]
+            &Default::default(),
+            &mut nodes,
+            &HashMap::new(),
+        );
         assert!(nodes[2].qdq.is_none());
         nodes[1].domain.clear();
         nodes[2].op_type = "GroupedMatMul".into();
         for version in [28, 30] {
             nodes[2].since_version = version;
-            recognize(&mut nodes, &HashMap::new());
+            recognize(
+                #[cfg(feature = "fusion-ablation")]
+                &Default::default(),
+                &mut nodes,
+                &HashMap::new(),
+            );
             assert!(nodes[2].qdq.is_none());
         }
     }
@@ -1616,7 +1662,12 @@ mod tests {
                     product.outputs = vec![output("y")];
                     product.outputs[0].otype = dtype;
                     nodes.push(product);
-                    recognize(&mut nodes, &HashMap::from([("w".into(), weight_type)]));
+                    recognize(
+                        #[cfg(feature = "fusion-ablation")]
+                        &Default::default(),
+                        &mut nodes,
+                        &HashMap::from([("w".into(), weight_type)]),
+                    );
                     let product = nodes.last().unwrap();
                     let supported =
                         dtype == FLOAT || weight_type == ONNX_TENSOR_ELEMENT_DATA_TYPE_FLOAT8E4M3FN;

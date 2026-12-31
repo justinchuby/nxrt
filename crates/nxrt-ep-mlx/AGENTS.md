@@ -31,6 +31,11 @@ Use optimizer selection proofs for deferred packed edges. Preserve the exact
 input slot, capture and external-output checks and require a common compiled
 span before suppressing any producer.
 
+Count a weight proposal only after proving the consumer signature. Keep
+producer reads through private certificates visible to scheduling, pruning
+and nested capture checks. Use the engine's lexical capture traversal so
+local formals, initializers and body results shadow outer names consistently.
+
 ## Typed lowering
 
 Use the EP API registration table for operator handlers and ordered

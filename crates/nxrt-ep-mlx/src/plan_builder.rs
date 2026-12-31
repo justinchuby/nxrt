@@ -697,24 +697,24 @@ fn build_graph(
                 .map(|dtype| (value.name.clone(), dtype.to_onnx() as u32))
         })
         .collect();
-    #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(crate::fusion::Rules::MlxQdq) {
-        crate::ops::qdq::recognize(&mut nodes, &dtypes);
-    }
-    #[cfg(not(feature = "fusion-ablation"))]
-    crate::ops::qdq::recognize(&mut nodes, &dtypes);
+    crate::ops::qdq::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &dtypes,
+    );
     let graph_outputs = snapshot
         .graph_output_slots
         .iter()
         .flatten()
         .map(|value| snapshot.values[value].name.clone())
         .collect();
-    #[cfg(feature = "fusion-ablation")]
-    if ablation.enter(crate::fusion::Rules::MlxLut4) {
-        crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
-    }
-    #[cfg(not(feature = "fusion-ablation"))]
-    crate::ops::lut4::recognize(&mut nodes, &graph_outputs);
+    crate::ops::lut4::recognize(
+        #[cfg(feature = "fusion-ablation")]
+        ablation,
+        &mut nodes,
+        &graph_outputs,
+    );
     crate::ops::packed::recognize(
         #[cfg(feature = "fusion-ablation")]
         ablation,

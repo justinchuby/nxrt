@@ -1666,6 +1666,32 @@ existing cache. With an isolated directory or disk caching disabled, all
 out of timing results. No cache was deleted and this migration does not
 change the native archive implementation.
 
+### MLX weight selection and producer lifetime
+
+MLX counts a proposal at a proven consumer. A bank shared by two eligible
+products yields two proposals. Scanning an unrelated partition yields none.
+The diagnostic policy runs before installing each certificate. Handler
+receipts from a successful attempt remain the evidence of execution.
+A disabled packed grouped product must decline the region when a dense
+fallback would expand the bank.
+
+| Compiler controls | Verification with `nxrt-ep-mlx` and `fusion-ablation` |
+| --- | --- |
+| MlxQdq | `qdq_recognition_preserves_shared_results_and_domains` checks absent candidates, exact disable and shared outputs |
+| MlxLut4 | `lookup_control_preserves_shared_and_observable_decoders` checks two matched products, disabled source preservation and an exported weight |
+| MlxPackedMatMul, MlxPackedGather, MlxPackedGrouped, MlxPackedConv | `controls_apply_to_certified_consumers_only` checks both policies, including Gemm, transposed Conv filters and mandatory grouped refusal |
+
+[Schedule liveness](../../crates/nxrt-optimizer/src/selection/liveness.rs)
+retains transitive producers from provider-supplied roots. MLX supplies
+ordinary and private reads from the selected descriptors. The same
+[lexical capture walk](../../crates/nxrt-ep-mlx/src/engine.rs) protects
+regional outputs, packed banks and LUT4 decoder pruning.
+`regional_schedule_retains_private_dependencies_inside_nested_bodies`
+checks a private QDQ operand that has no ordinary port in the nested body.
+
+These are selection and pruning checks. They leave independent serialized
+replay, per-kernel dispatch parity and latency measurements open.
+
 ### QNN QDQ region selection and evidence
 
 The QNN matcher returns a typed `QdqPath` and a validated vendor unit.
