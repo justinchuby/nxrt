@@ -298,16 +298,16 @@ mod tests {
     };
     use nxrt_ir::{DataType, DeviceId};
     use nxrt_loader::WeightStore;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::sync::Arc;
     fn fixture() -> (
-        ProcessMemoryManager,
-        Arc<LedgerGovernor>,
+        AllocationRegistry,
+        Arc<MemoryLedger>,
         ResourceDomain,
         ResourceFunding,
     ) {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,

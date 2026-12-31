@@ -297,10 +297,10 @@ fn governed_result_storage_reuses_one_owner_without_warm_issuer_callbacks() {
     use crate::kernels::{fused_gemm::FusedGemmFactory, testutil::RecordingGovernor};
     use nxrt_ep_api::{CapacityRange, ExecutionProvider, KernelFactory};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let books = Arc::new(RecordingGovernor::new_host(16));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())

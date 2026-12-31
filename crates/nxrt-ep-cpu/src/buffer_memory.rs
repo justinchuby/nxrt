@@ -5,8 +5,8 @@ use nxrt_ep_api::{DeviceBuffer, EpError, Result};
 use nxrt_ir::DeviceId;
 use nxrt_memory_api::{DeviceKey, HostAllocator, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    AllocationPublication, AllocationRequest, HostPayloadCache, HostPayloadCachePolicy,
-    MemoryAuthorityId, MemoryGovernor, ProcessMemoryManager, RegisteredMemoryAuthority,
+    AllocationPublication, AllocationRegistry, AllocationRequest, HostPayloadCache,
+    HostPayloadCachePolicy, MemoryAuthority, MemoryAuthorityId, RegisteredMemoryAuthority,
     RegisteredMemoryContext, RegisteredMemoryMechanism, ScopedMemoryBinding,
 };
 
@@ -99,7 +99,7 @@ impl std::fmt::Debug for CpuOwnedBytes {
 }
 
 struct BufferDomain {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     binding: ScopedMemoryBinding,
     cache: HostPayloadCache,
     authority: RegisteredMemoryAuthority,
@@ -108,7 +108,7 @@ struct BufferDomain {
     authority_id: MemoryAuthorityId,
 }
 struct BufferRegistration {
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
     context: RegisteredMemoryContext,
     mechanism: RegisteredMemoryMechanism,
 }
@@ -139,14 +139,14 @@ fn backend(
 impl CpuBufferMemory {
     /// Register ordinary backing over the caller's actual Host books.
     pub fn governed(
-        manager: &ProcessMemoryManager,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        manager: &AllocationRegistry,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
     ) -> Result<Self> {
         Self::governed_with_policy(manager, governor, HostPayloadCachePolicy::default())
     }
     fn governed_with_policy(
-        manager: &ProcessMemoryManager,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        manager: &AllocationRegistry,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
         policy: HostPayloadCachePolicy,
     ) -> Result<Self> {
         let authority = manager
@@ -192,7 +192,7 @@ impl CpuBufferMemory {
             authority_id,
         })))
     }
-    pub(crate) fn registered_funding(&self) -> (&ProcessMemoryManager, &RegisteredMemoryAuthority) {
+    pub(crate) fn registered_funding(&self) -> (&AllocationRegistry, &RegisteredMemoryAuthority) {
         (&self.0.manager, &self.0.authority)
     }
     pub(crate) fn host_payload_funding(&self) -> nxrt_ep_api::HostPayloadFunding {
@@ -201,7 +201,7 @@ impl CpuBufferMemory {
     pub fn authority_id(&self) -> MemoryAuthorityId {
         self.0.authority_id
     }
-    pub fn uses_process_manager(&self, manager: &ProcessMemoryManager) -> bool {
+    pub fn uses_process_manager(&self, manager: &AllocationRegistry) -> bool {
         self.0.manager.is_same_instance(manager)
     }
     pub(crate) fn matches_workspace(&self, pool: &nxrt_memory_governor::HostWorkspacePool) -> bool {
@@ -314,10 +314,10 @@ mod tests {
         CpuExecutionProvider, CpuMemoryResources, CpuWeightCacheLimits, DerivedWeightMemory,
     };
     use nxrt_ep_api::ExecutionProvider;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger};
 
-    fn books(limit: u64) -> Arc<LedgerGovernor> {
-        Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    fn books(limit: u64) -> Arc<MemoryLedger> {
+        Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             limit,
@@ -326,7 +326,7 @@ mod tests {
     }
     #[test]
     fn stable_input_proof_requires_the_original_host_domain_owner() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(512);
         let first = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let second = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
@@ -379,7 +379,7 @@ mod tests {
 
     #[test]
     fn activation_reuses_funded_owner_without_refund_and_exact_layout_only() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(256);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -422,7 +422,7 @@ mod tests {
 
     #[test]
     fn activation_cap_role_bypass_and_domain_drop_settle_actual_backing() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(512);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -456,7 +456,7 @@ mod tests {
 
     #[test]
     fn pressure_reclaims_idle_only_and_keeps_escaped_payload_readable() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(128);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -493,7 +493,7 @@ mod tests {
     fn payload_cache_rejects_foreign_and_borrowed_owners_unchanged() {
         use nxrt_ep_api::BoundBufferOwnership;
         use nxrt_memory_governor::HostPoolError;
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(128);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -538,7 +538,7 @@ mod tests {
 
     #[test]
     fn owned_weight_bytes_are_initialized_role_correct_and_keep_domain_until_release() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(8);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         assert!(domain.owned_bytes(usize::MAX, MemoryRole::Weights).is_err());
@@ -564,7 +564,7 @@ mod tests {
 
     #[test]
     fn ordinary_buffers_contend_across_real_providers_and_refund_after_release() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(16);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let resources = CpuMemoryResources::default()
@@ -599,7 +599,7 @@ mod tests {
     }
     #[test]
     fn empty_buffer_charges_one_physical_byte_and_invalid_alignment_never_publishes() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(1);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let provider = CpuExecutionProvider::initialized_with_resources(
@@ -627,7 +627,7 @@ mod tests {
     #[test]
     fn default_managed_policy_reuses_small_output_admission_and_pressure_releases_idle_only() {
         let bytes = 32 * 1024;
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books((bytes * 4) as u64);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let provider = CpuExecutionProvider::initialized_with_resources(
@@ -690,7 +690,7 @@ mod tests {
 
     #[test]
     fn managed_idle_owner_limit_bounds_small_allocation_metadata() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(1024);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -729,7 +729,7 @@ mod tests {
 
     #[test]
     fn managed_owner_count_stays_exact_across_layout_bucket_replacement_and_pressure() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(128);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -769,7 +769,7 @@ mod tests {
 
     #[test]
     fn zero_idle_owner_limit_disables_managed_retention() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(64);
         let domain = CpuBufferMemory::governed_with_policy(
             &manager,
@@ -785,7 +785,7 @@ mod tests {
 
     #[test]
     fn required_backing_release_bypasses_reuse_without_trimming_unrelated_idle() {
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let governor = books(1024);
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();
         let pool = HostWorkspacePool::governed(&manager, governor.clone()).unwrap();
@@ -860,8 +860,8 @@ mod tests {
 
     #[test]
     fn attachment_orders_require_exact_authority_and_process_manager() {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let other_manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
+        let other_manager = AllocationRegistry::new().unwrap();
         let governor = books(1024);
         let other_governor = books(1024); // Same limit is not the same authority.
         let domain = CpuBufferMemory::governed(&manager, governor.clone()).unwrap();

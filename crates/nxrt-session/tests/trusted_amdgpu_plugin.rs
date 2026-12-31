@@ -400,7 +400,7 @@ fn governed_rocm_cover_provider_on(
 ) -> Result<(nxrt_session::PluginExecutionProvider, Arc<LeaseLedger>), Box<dyn std::error::Error>> {
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_session::PluginExecutionProvider;
     use nxrt_session::plugin_interop::{
         PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
@@ -415,7 +415,7 @@ fn governed_rocm_cover_provider_on(
             "amdgpu_ep",
             DeviceType::Rocm,
             Default::default(),
-            GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+            GovernedDeviceMemory::new(ordinal, Arc::new(MemoryLedger::new(ledger.clone())))?,
             PluginDeviceGeometry::Static,
         )
     }?;
@@ -1928,7 +1928,7 @@ fn check_governed_rocm_pointwise(
     use nxrt_ep_api::abi::GovernedDeviceMemory;
     use nxrt_ep_cpu::CpuExecutionProvider;
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
     use nxrt_session::PluginExecutionProvider;
     use nxrt_session::plugin_interop::{
         PluginDeviceGeometry, StrictDevicePluginSpec, amdgpu::discover_amdgpu_plugin_library,
@@ -2010,7 +2010,7 @@ fn check_governed_rocm_pointwise(
                 "amdgpu_ep",
                 DeviceType::Rocm,
                 Default::default(),
-                GovernedDeviceMemory::new(0, Arc::new(LedgerGovernor::new(ledger.clone())))?,
+                GovernedDeviceMemory::new(0, Arc::new(MemoryLedger::new(ledger.clone())))?,
                 PluginDeviceGeometry::Static,
             )
         }?;

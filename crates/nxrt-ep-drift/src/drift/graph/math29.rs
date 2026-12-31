@@ -365,7 +365,7 @@ fn expression(op: Math, carry: &str, up: &str) -> String {
         ),
         Math::GeGlu { tanh } => {
             let gate = if tanh {
-                "float gate = tanh(0.7978845608f * (v + 0.044715f * v * v * v));"
+                "float gate = tanh(clamp(0.7978845608f * (v + 0.044715f * v * v * v), -10.0f, 10.0f));"
             } else {
                 r#"float z = fabs(v) * 0.7071067812f;
       float t = 1.0f / (1.0f + 0.3275911f * z);
@@ -910,7 +910,6 @@ mod tests {
                     half::bf16::from_bits(v).to_f32()
                 }
             };
-            let data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
             let up = [2., -1., 1.5, 0.5, -2.].map(bits).repeat(9);
             for name in [
                 "Softplus",
@@ -923,6 +922,10 @@ mod tests {
                 "tanh",
             ] {
                 let mut g = graph(if name == "tanh" { "GeGLU" } else { name }, dt, None);
+                let mut data = [-0.5, -0.25, 0., 0.25, 1.].map(bits).repeat(9);
+                if name == "tanh" {
+                    data[..4].copy_from_slice(&[-100., -14., 14., 100.].map(bits));
+                }
                 let mut inputs = vec![data.as_slice()];
                 if g.inputs().len() == 2 {
                     inputs.push(&up);

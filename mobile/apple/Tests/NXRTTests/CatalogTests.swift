@@ -15,19 +15,8 @@ let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponen
   defer { try? FileManager.default.removeItem(at: root) }
   let graph = workflowDocuments.appendingPathComponent("../../native/relu.onnx.textproto").standardizedFileURL
   try FileManager.default.copyItem(at: graph, to: root.appendingPathComponent("model.onnx.textproto"))
-  let document = """
-    {"schema_version":"v2","pipeline":{"workflow":{
-      "publication_mode":"commit_only",
-      "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
-        "contract":{"dtype":"float32","shape":[1,4]}}},
-      "outputs":{"scores":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},
-        "contract":{"dtype":"float32","shape":[1,4]}}},
-      "components":{"activation":{"implementation":{"kind":"onnx","artifact":"model.onnx.textproto"}}},
-      "steps":[{"kind":"invoke","component":"activation","inputs":{"X":"signal"},"outputs":{"Y":"result"}},
-               {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
-    }}}
-    """
-  try Data(document.utf8).write(to: root.appendingPathComponent("inference_metadata.json"))
+  let metadata = workflowDocuments.appendingPathComponent("../../native/tests/workflow/inference_metadata.json").standardizedFileURL
+  try FileManager.default.copyItem(at: metadata, to: root.appendingPathComponent("inference_metadata.json"))
   let model = try await Workflow.load(root)
   let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
   await #expect(throws: (any Error).self) { try await model.run(["X": input], outputs: ["scores"]) }

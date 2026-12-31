@@ -1,6 +1,6 @@
 //! The `commit_shared_prefix` allocator entry point (#777) — the smallest next
 //! increment named by the #793 probe. These tests exercise the **production**
-//! `CudaVmmAllocator` + `LedgerGovernor` (no mock), because the whole point of
+//! `CudaVmmAllocator` + `MemoryLedger` (no mock), because the whole point of
 //! the primitive is that it reuses the #740 authority-scoped pool and the
 //! 0->1 / 1->0 granule-ref attribution the probe already proved (Q2) rather
 //! than inventing a second allocator.
@@ -51,7 +51,7 @@ use cudarc::driver::CudaContext;
 use cudarc::driver::sys as cu;
 use nxrt_cuda_memory::vmm_allocator::{CUDA_PHYSICAL_HANDLE_POOL_BYTES_ENV, CudaVmmAllocator};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole, Tier, VirtualBacking};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(777);
 /// Distinct byte the prefix is filled with, to prove every sharer reads the
@@ -102,7 +102,7 @@ fn granularity(device_ordinal: i32) -> usize {
     granularity
 }
 
-fn allocator(governor: &dyn MemoryGovernor, capacity: usize) -> CudaVmmAllocator {
+fn allocator(governor: &dyn MemoryAuthority, capacity: usize) -> CudaVmmAllocator {
     CudaVmmAllocator::new(
         CudaContext::new(0).expect("CUDA context"),
         DeviceKey::device(0),
@@ -226,7 +226,7 @@ fn n_sequences_share_one_pinned_prefix_charged_once_alive_until_last() {
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 256 << 20);
     let stats = allocator
         .physical_pool_stats()
@@ -366,7 +366,7 @@ fn admitting_a_sharer_costs_only_private_bytes() {
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 64 << 20);
 
     let prefix = allocator
@@ -433,7 +433,7 @@ fn a_write_into_a_shared_prefix_faults_and_the_context_survives() {
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 64 << 20);
 
     let prefix = allocator
@@ -526,7 +526,7 @@ fn unsupported_shared_prefix_requests_error_rather_than_mismap() {
     let device = 0;
     let granule = granularity(device);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 64 << 20);
     let stats = allocator
         .physical_pool_stats()
@@ -664,7 +664,7 @@ fn repeated_precommitted_fallback_reuses_without_leaking() {
     context.bind_to_thread().expect("bind CUDA context");
     let granule = granularity(0);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 64 << 20);
     let stats = allocator
         .physical_pool_stats()
@@ -759,7 +759,7 @@ fn one_and_two_granule_prefix_boundaries_map_and_cleanup() {
     context.bind_to_thread().expect("bind CUDA context");
     let granule = granularity(0);
 
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = allocator(&governor, 64 << 20);
     let stats = allocator
         .physical_pool_stats()
@@ -826,7 +826,7 @@ fn foreign_device_and_authority_prefixes_are_not_free_and_are_rejected() {
     context.bind_to_thread().expect("bind CUDA context");
     let granule = granularity(0);
 
-    let governor_a = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor_a = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator_a = allocator(&governor_a, 64 << 20);
     let stats_a = allocator_a
         .physical_pool_stats()
@@ -840,7 +840,7 @@ fn foreign_device_and_authority_prefixes_are_not_free_and_are_rejected() {
         .commit_shared_prefix(&prefix, healthy, 2 * granule, 0)
         .expect("healthy peer");
 
-    let governor_b = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor_b = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let wrong_device = CudaVmmAllocator::new(
         context,
         DeviceKey::device(1),
@@ -872,7 +872,7 @@ fn foreign_device_and_authority_prefixes_are_not_free_and_are_rejected() {
     assert_eq!(stats_b.snapshot(), before_b);
     assert_eq!(governor_b.used(Tier::Device), 0);
 
-    let governor_c = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor_c = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let wrong_authority = allocator(&governor_c, 64 << 20);
     let stats_c = wrong_authority
         .physical_pool_stats()

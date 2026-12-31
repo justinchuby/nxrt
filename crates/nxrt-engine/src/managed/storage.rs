@@ -1,6 +1,6 @@
 //! Host storage policy for managed generation. An explicit slot binding wins.
 use super::*;
-use crate::{memory_authority::EngineMemoryGovernor, native_decode::PagedKvStore};
+use crate::{memory_authority::DomainBindings, native_decode::PagedKvStore};
 use nxrt_ir::state::KvHistory;
 use nxrt_kv::LayerTensorConfig;
 use nxrt_session::{
@@ -22,7 +22,7 @@ pub enum ManagedKvStorage {
 }
 
 pub(super) fn paged_pool(
-    memory: &EngineMemoryGovernor,
+    memory: &DomainBindings,
     geometry: LayerTensorConfig,
     rows_per_page: NonZeroUsize,
     initial_pages: NonZeroUsize,
@@ -49,7 +49,7 @@ pub(super) fn paged_pool(
 /// Pool lifetime follows the imported root and its descendants. The engine
 /// keeps no high-water allocation after the last branch or snapshot drops.
 pub(super) struct HistoryPages {
-    pub memory: EngineMemoryGovernor,
+    pub memory: DomainBindings,
     pub rows: NonZeroUsize,
 }
 
@@ -154,12 +154,12 @@ impl KvRowStore for HistoryPages {
 mod tests {
     use super::*;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::MemoryGovernor;
+    use nxrt_memory_governor::MemoryAuthority;
 
     #[test]
     fn paged_import_footprint_matches_the_host_grant() -> anyhow::Result<()> {
         let pages = HistoryPages {
-            memory: EngineMemoryGovernor::new(
+            memory: DomainBindings::new(
                 crate::DeviceMemoryAuthority::new(crate::DeviceCompatibilityDomain::Host, 0),
                 144,
                 0,

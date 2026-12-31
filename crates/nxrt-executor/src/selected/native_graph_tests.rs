@@ -2882,9 +2882,9 @@ fn check_whole_packed_moe(
     }
     use nxrt_ep_api::resources::{ExecutionResources, ResourceClass};
     use nxrt_memory_api::DeviceKey;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         256 << 20,

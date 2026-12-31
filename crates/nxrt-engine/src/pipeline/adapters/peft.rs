@@ -1,5 +1,5 @@
 //! Bind saved PEFT facts to authorized model targets and retained cache owners.
-use super::{Holder, JsonTarget, MemoryGovernor, MemoryLease, ScalarFactorStorage};
+use super::{Holder, JsonTarget, MemoryAuthority, MemoryLease, ScalarFactorStorage};
 use anyhow::{Context, ensure};
 use nxrt_metadata::{AdapterArtifact, AdapterWeightArtifact};
 use nxrt_model_io::{DecodedPair, peft_lora};
@@ -7,7 +7,7 @@ use std::{collections::HashMap, io::Read, path::Path};
 
 pub(super) mod inventory;
 
-fn reserve(authority: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
+fn reserve(authority: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
     Ok(authority.reserve(
         nxrt_memory_api::Tier::Host,
         bytes,
@@ -44,7 +44,7 @@ impl OwnedPeftConfiguration {
 pub(super) fn configuration(
     root: &Path,
     weight: &AdapterWeightArtifact,
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<OwnedPeftConfiguration> {
     let location = weight
         .config_location
@@ -118,7 +118,7 @@ pub(super) fn load(
     bindings: super::binding_view::AdapterBindings<'_>,
     geometry: &super::GeometryIndex<'_>,
     bytes: &[u8],
-    authority: &dyn MemoryGovernor,
+    authority: &dyn MemoryAuthority,
 ) -> anyhow::Result<NormalizedPeft> {
     peft_lora::validate_scaling(&weight.scale_encoding)?;
     let storage = ScalarFactorStorage::declared(artifact)?;

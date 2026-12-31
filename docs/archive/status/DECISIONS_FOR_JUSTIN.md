@@ -26,7 +26,7 @@ shape or block B0–B7.
   implementation gate, while keeping the official BF16 reference as the
   production numerical contract. B7 switchover requires official-golden parity
   or prior reconciliation of the CPU oracle.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D1](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L30-L44)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D1](../execution/CUDA_CSA_PHASE_B_PLAN.md#L30-L44)
 
 ### CSA-D2 — FP8/FP4 device quantization strategy
 - **Why blocked:** existing block-quant code exposes reusable device dequant
@@ -36,7 +36,7 @@ shape or block B0–B7.
 - **Impact:** unblocks B0 quant round-trip scaffolding and B2/B3 device caches.
 - **Recommended default:** shared graph-safe NVRTC primitives; do not depend on
   the graph-incompatible matmul kernel path.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D2](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L46-L59)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D2](../execution/CUDA_CSA_PHASE_B_PLAN.md#L46-L59)
 
 ### CSA-D3 — Fixed-capacity cache budget
 - **Why blocked:** graph capture requires stable device addresses, but capacity
@@ -49,7 +49,7 @@ shape or block B0–B7.
   validates metadata and supported bounds; session/runner initialization
   reserves the buffers and fails before execution if the reservation cannot be
   satisfied.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D3](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L61-L73)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D3](../execution/CUDA_CSA_PHASE_B_PLAN.md#L61-L73)
 
 ### CSA-D4 — Ragged batch cursor scope
 - **Why blocked:** v1 currently assumes equal compression/index cursor lengths
@@ -60,7 +60,7 @@ shape or block B0–B7.
 - **Recommended default:** equal-length rows for B0-B7, enforced by validation.
   Fail fast or use a non-captured fallback for ragged rows; keep per-row cursors
   as the immediate fast-follow.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D4](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L75-L81)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D4](../execution/CUDA_CSA_PHASE_B_PLAN.md#L75-L81)
 
 ### CSA-D5 — Top-k staging before capture
 - **Why blocked:** ratio-4 needs deterministic top-k; the current CUDA TopK is
@@ -69,7 +69,7 @@ shape or block B0–B7.
   device/capturable top-k in B6, or require **(b)** full device residency in B4.
 - **Impact:** sets B4 scope and the B6 capture boundary.
 - **Recommended default:** permit bounded index-only readback until B6.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D5](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L83-L91)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D5](../execution/CUDA_CSA_PHASE_B_PLAN.md#L83-L91)
 
 ### CSA-D6 — Checkpoint/restore ownership
 - **Why blocked:** speculative rollback needs a single owner for CSA cursors and
@@ -83,7 +83,7 @@ shape or block B0–B7.
   offset, validates sequence/generation identity, and restores logical lengths
   plus active carry state without recompression. If speculative writes can
   overwrite committed carry, checkpoint the bounded overwritten region.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D6](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L93-L104)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D6](../execution/CUDA_CSA_PHASE_B_PLAN.md#L93-L104)
 
 ### CSA-D7 — Host oracle after switchover
 - **Why blocked:** B7 must define whether Phase A remains available.
@@ -93,7 +93,7 @@ shape or block B0–B7.
 - **Recommended default:** retain it only as an explicit test/diagnostic
   differential oracle. It is never an automatic fallback and never contributes
   to production performance or CUDA Graph eligibility claims.
-- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D7](../../execution/CUDA_CSA_PHASE_B_PLAN.md#L106-L112)
+- **Pointer:** [`CUDA_CSA_PHASE_B_PLAN.md` D7](../execution/CUDA_CSA_PHASE_B_PLAN.md#L106-L112)
 
 ## BlockQuantizedMoE — 8 decisions
 

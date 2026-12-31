@@ -518,6 +518,53 @@ exactly once, including effects, and restore a legal cover before submission on
 a guard miss. After submission keep owners until completion, even on failure
 or cancellation. Never replay a state change as part of a retry.
 
+### CPU projection lifetime evidence (#6928)
+
+Compare 43b309f99 with the benchmark files from c7ec738e3 against
+c7ec738e3 ([#6976](https://github.com/justinchuby/nxrt/pull/6976)).
+Build both with Rust 1.100.1, default features and
+`cargo build --release -p nxrt-session --bench workspace_loan`.
+Save the two executables as A and B. On Apple M5 Ultra (Virtual), macOS
+arm64, run the following script under one default `tq run sh` reservation.
+Use the Session build and first execution fields. Exclude process launch,
+graph generation and the direct-kernel setup between these intervals.
+Each shape starts a new Session. Only the first shape starts a fresh process.
+
+```sh
+set -eu
+export RAYON_NUM_THREADS=1 VECLIB_MAXIMUM_THREADS=1 OPENBLAS_NUM_THREADS=1
+for i in $(seq 1 12); do
+  for binary in ./A ./B ./B ./A; do
+    echo "$binary"
+    "$binary" --projection --smoke
+  done
+done
+```
+
+Each entry is a median over 24 sessions per arm in microseconds.
+Form the sum within each session before taking its median.
+
+| M × K × N | Build A → B | First call A → B | Sum A → B |
+| --- | ---: | ---: | ---: |
+| 1 × 64 × 256 | 7188 → 6819 | 128 → 112 | 7323 → 6924 |
+| 16 × 64 × 256 | 2333 → 2348 | 123 → 96 | 2462 → 2434 |
+| 1 × 512 × 1024 | 2328 → 2502 | 1201 → 1238 | 3535 → 3773 |
+
+The two smaller shapes have no median startup penalty to amortize.
+For the largest case the extra 238 µs divided by the separate warm
+Session median saving of 1.143 µs suggests 209 additional calls.
+The warm ranges overlap and startup totals span 3215–4720 µs for A
+and 3055–6334 µs for B. Do not use this estimate as a dispatch threshold.
+
+For a separate memory diagnostic run one ABBA sequence without
+`--smoke`. Read `ps -o rss= -p PID` after Session windows 2–4 and
+`wait4` at exit. At the largest case all three samples per process
+agreed. Warm resident sizes were 29408 and 29328 KiB for A and 29376
+KiB twice for B. Process peaks in order were 30179328, 30146560,
+30146560 and 30097408 bytes. The process holds both direct and Session
+fixtures. These samples cannot isolate retained allocator bytes or
+establish an RSS saving from removing the intermediate.
+
 ### Implementing a contraction
 
 Use [typed views](../../crates/nxrt-ir/src/operator.rs) for fixed signatures

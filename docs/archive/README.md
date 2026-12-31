@@ -19,6 +19,21 @@ Dated benchmark reports and validation receipts stay with their evidence under
 | [July GLM-5.2 and DeepSeek-V4-Flash readiness audit](model-readiness/GLM_READINESS_GAPS.md) | [Mobius architecture coverage](../genai/MOBIUS_ARCHITECTURE_COVERAGE.md) |
 | [July Kimi K3 readiness assessment](model-readiness/KIMI_K_READINESS.md) | [Mobius architecture coverage](../genai/MOBIUS_ARCHITECTURE_COVERAGE.md) |
 
+## server
+
+| Historical record | Current reading |
+| --- | --- |
+| [llama.cpp implementation milestones](server/LLAMA_CPP_IMPLEMENTATION.md) | [Protocol behavior](../server/LLAMA_CPP_COMPATIBILITY.md) and [behavior matrix](../server/LLAMA_CPP_BEHAVIOR_MATRIX.md) |
+| [Upstream delta from December 2026](server/LLAMA_CPP_UPSTREAM_DELTA.md) | [Pinned route inventory](../server/LLAMA_CPP_ENDPOINT_MATRIX.md) |
+
+## research and testing
+
+| Historical record | Current reading |
+| --- | --- |
+| [CLI and server surface studies](research/cli/README.md) | [CLI](../../crates/nxrt-cli/README.md) and [server](../server/README.md) |
+| [Early speculative capture feasibility](research/speculative-capture-feasibility.md) | [CUDA graph capture](../execution/CUDA_GRAPH_CAPTURE.md) |
+| [ORT workflow comparison and earlier acceptance plan](testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) | [Native workflow harness](../testing/WORKFLOW_PERFORMANCE_CONFORMANCE.md) |
+
 ## architecture
 
 | Earlier work | Current reading |
@@ -49,13 +64,14 @@ Dated benchmark reports and validation receipts stay with their evidence under
 
 | Earlier work | Current reading |
 |---|---|
+| [CUDA compressed sparse attention phase plan](execution/CUDA_CSA_PHASE_B_PLAN.md) | [CUDA coverage](../execution/CUDA_COVERAGE.md) |
 | [`GRAPH_PARTITION_PERF.md`](execution/GRAPH_PARTITION_PERF.md) | [Execution planning](../architecture/decisions/execution.md) |
 
 ## genai
 
 | Earlier work | Current reading |
 |---|---|
-| [`HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md`](genai/HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md) | [Inference metadata](../genai/INFERENCE_METADATA_DECISIONS.md) |
+| [`HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md`](genai/HUGGINGFACE_METADATA_EXAMPLES_OPERATIONAL_AUDIT.md) | [Inference metadata](../../specs/INFERENCE_METADATA.md) |
 | [`NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md`](genai/NATIVE_BATCH_DECODE_2B_IMPL_SCOPING.md) | [Workflow pipeline](../genai/PIPELINE.md) |
 | [`SCHEDULING.md`](genai/SCHEDULING.md) | [Host scheduling](../architecture/decisions/host.md) |
 
@@ -63,6 +79,8 @@ Dated benchmark reports and validation receipts stay with their evidence under
 
 | Earlier work | Current reading |
 |---|---|
+| [Expert telemetry harness](memory/EXPERT_ROUTE_TELEMETRY_SLICE6_DESIGN.md) | [Telemetry ownership](../memory/MEMORY_ARCHITECTURE.md#route-telemetry-uses-one-armed-record-owner) |
+| [Prefix sharing probe](memory/PREFIX_SHARE_INVESTIGATION.md) | [Prefix sharing](../memory/MEMORY_ARCHITECTURE.md#prefix-sharing-is-the-concurrency-scaled-prize) |
 | [`2026-12-03-OUTPUT_BUFFER_REUSE_DESIGN.md`](memory/2026-12-03-OUTPUT_BUFFER_REUSE_DESIGN.md) | [Output buffer reuse](../memory/OUTPUT_BUFFER_REUSE_DESIGN.md) |
 | [`GQA_KV_MATERIALIZATION_DESIGN.md`](memory/GQA_KV_MATERIALIZATION_DESIGN.md) | [Memory architecture](../memory/MEMORY_ARCHITECTURE.md) |
 | [`KV_INSERTION_DESIGN.md`](memory/KV_INSERTION_DESIGN.md) | [State operators](../architecture/STATE_OPERATORS.md) |

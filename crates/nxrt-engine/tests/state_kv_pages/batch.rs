@@ -181,7 +181,7 @@ fn cache(
 ) -> anyhow::Result<PagedKvCache> {
     use nxrt_kv::{KvQuantConfig, LayerTensorConfig, PageTable};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
     let layers = vec![LayerTensorConfig::with_widths(1, 2, value_width)];
     let quant = KvQuantConfig::homogeneous(KvDType::F32, 1);
     let bytes = PageTable::planned_pool_bytes(page_size, pages, &layers, Some(&quant));
@@ -191,7 +191,7 @@ fn cache(
     );
     // Provide headroom for transient COW or growth only where requested.
     let scratch = PageTable::planned_pool_bytes(page_size, extra, &layers, Some(&quant));
-    let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes + scratch, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(0, bytes + scratch, 0));
     Ok(PagedKvCache::new_leased(
         page_size,
         quant,

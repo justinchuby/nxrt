@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 **Any Model, Anywhere.**
 
@@ -408,8 +408,18 @@ Keep preferences in deployment configuration. A required device restriction
 must be honored or rejected. A preference can yield to a cheaper legal plan.
 A transfer is explicit in the lowered execution plan. Never serialize the
 current machine's transfers, memory budget, page geometry or queue order as
-portable workflow semantics. See [metadata](../genai/MODEL_METADATA.md) and
-[workflow policy components](../WORKFLOW_POLICY_COMPONENTS.md).
+portable workflow semantics. See [inference metadata and workflow design](INFERENCE_METADATA.md) and
+[workflow policy components](../genai/WORKFLOW_POLICY_COMPONENTS.md).
+
+### A reusable loop can be an optimization boundary
+
+In the [target workflow design](INFERENCE_METADATA.md), a program can
+call a [Workflow Function](../../specs/inference/FUNCTIONS.md). Preserve the
+call and its executable body through preparation. A compatible runtime
+can specialize a loop, optimize selected children or expand it completely.
+An unfamiliar selector need not cost the decoder its optimized kernel.
+The scheduler still admits work under current budgets. A function call
+creates no implicit session, transaction or resource reservation.
 
 ## How much compiler does a provider need?
 
@@ -540,7 +550,7 @@ successors. Managed slots relate calls, groups coordinate recovery and a
 transaction publishes the authorized updates together. Check store support
 for the actual cut, including coupled convolution, recurrent and RNG state.
 A shared weight or component identity alone cannot authorize handoff.
-See [state operations](STATE_OPERATORS.md) and [stateful inference](../STATEFUL_INFERENCE.md).
+See [state operations](STATE_OPERATORS.md) and [stateful inference](../state/STATEFUL_INFERENCE.md).
 
 ## Dynamic scheduling and resource ownership
 
@@ -591,6 +601,41 @@ and guards before reuse. Rebuild on a miss where permitted. Explain the
 incompatibility if deployment requires a specific artifact. Never distribute
 live request state, addresses or ownership grants as compiled code.
 
+### When the next resource is uncertain
+
+A diffusion workflow can expose the next decoder before its inputs are
+ready. In a mixture-of-experts layer, the next weight demand becomes
+certain only when the router runs. Both cases can use optional preparation
+under the same resource budget. Required work must retain a path to progress.
+
+```text
+Preparation       prove legal regions, kernels and weight ranges
+                                 │
+Between windows   admit residency and replica changes ◄── measured stalls
+                                 │                             ▲
+Per dispatch      resolve actual routes → compute → combine ───┘
+```
+
+In the [MoE design](decisions/moe.md), prediction can start a transfer.
+Only the model's route authorizes a contribution. An execution provider
+can keep a fully resident layer fused or use a prepared dispatch table
+without involving a host scheduler on every token. A model that benefits
+from neither prediction nor adaptation needs no predictor or history.
+
+### Which scheduling choices must always be safe?
+
+[Executable protocol models](../../specs/tla/README.md) let the scheduler
+choose any eligible device. A device can have free lanes yet lack a replica.
+Two individually affordable grants can leave no device able to finish a
+request. A new placement can accept work while old readers still own
+buffers. Check these cases before comparing latency or throughput.
+
+The implementation must expose the action at which authority changes.
+For instance, after a partition, a coordinator may reject old results and
+retry against separate storage. Old memory stays charged until completion
+or isolation. A timeout alone cannot return it to the pool. See the
+[trace mappings and proof boundary](../../specs/tla/REFINEMENT.md).
+
 ## Questions for a design review
 
 - Would a direct stateless classifier have to pay for this capability?
@@ -607,7 +652,7 @@ live request state, addresses or ownership grants as compiled code.
 | [Component contracts](../genai/AUTHORING_GUIDE.md), [Native execution](NATIVE_ONLY.md) | Compare a direct call with the same component inside a package. Check bindings, state and outputs at every observable boundary. |
 | [EP preparation](EP_GRAPH_PREPARATION.md), [fusion](FUSION.md), [placement](../execution/HETEROGENEOUS_PLACEMENT.md) | Preserve source ports and compare optional rewrites on/off. Joint component compilation and live placement changes require separate proofs. |
 | [Node plans](../../crates/nxrt-executor/src/selected/mod.rs), [dispatch](../../crates/nxrt-executor/src/selected/dispatch.rs), [CPU workers](../../crates/nxrt-ep-cpu/src/decode_spmd.rs) | Compare current execution, prebound steps, planned scratch and worker reuse separately. Check guard misses, changed addresses, cancellation and concurrent owners. |
-| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
+| [Resource limits](RESOURCE_LIMITS.md), [parallel serving](../server/PARALLEL_SERVING.md), [CUDA capture](../execution/CUDA_GRAPH_CAPTURE.md) | Exercise tight budgets, interleaved models, graph invalidation and safe fallback. Report cold preparation, warm latency, tail latency under contention, throughput and retained bytes. |
 
 Use real workloads alongside small dispatch tests. Compare identical kernels
 and precision to isolate scheduling overhead. Check the next invocation

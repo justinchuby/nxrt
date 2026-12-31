@@ -59,10 +59,11 @@ jobs:
         -w {dest_dir} -v {wheel}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       # Keep wheel publishing on Rust stable deliberately: this follows Rust's
@@ -86,7 +87,7 @@ jobs:
           exit 1
 
       - name: Build and smoke-test CPU wheel
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: crates/nxrt-python
           output-dir: wheelhouse
@@ -103,7 +104,7 @@ jobs:
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload CPU wheel
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cpu-wheels-${{ matrix.os }}-${{ matrix.archs }}
           path: wheelhouse/*.whl
@@ -135,10 +136,11 @@ jobs:
       CIBW_CONFIG_SETTINGS: "build-args=--features build-args=cuda,pyo3/abi3-py310,pyo3/extension-module"
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       # Keep wheel publishing on Rust stable deliberately: this follows Rust's
@@ -153,7 +155,7 @@ jobs:
       # promotion still requires CUDA-enabled self-hosted runners to verify the
       # driver/toolkit and nvidia-*-cu13 dependency set end to end.
       - name: Build and import-test CUDA wheel
-        uses: pypa/cibuildwheel@v4.3.5
+        uses: pypa/cibuildwheel@f9b966cfadf4109556cadc5bb39ddb72d0ce664e # v4.3.5
         with:
           package-dir: crates/nxrt-python
           output-dir: wheelhouse
@@ -178,7 +180,7 @@ jobs:
           python crates/nxrt-minijinja-contrib/verify_distribution.py --source-root . --directory wheelhouse
 
       - name: Upload CUDA wheel candidate
-        uses: actions/upload-artifact@v7
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: cuda-wheels-${{ matrix.os }}-${{ matrix.archs }}
           path: wheelhouse/*.whl

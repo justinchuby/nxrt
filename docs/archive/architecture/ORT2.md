@@ -10,7 +10,7 @@ oneDNN describe the original design; the backend was removed.
 
 Start with [nxrt inference architecture](../../architecture/DESIGN.md) for the end-to-end stack,
 [crate boundaries](../../architecture/CRATE_BOUNDARIES.md) for current ownership, and
-[build features](../../build-features.md) for supported build paths. The
+[build features](../../architecture/build-features.md) for supported build paths. The
 [documentation index](../../README.md) lists more focused contracts and validation.
 
 ---
@@ -44,14 +44,14 @@ Start with [nxrt inference architecture](../../architecture/DESIGN.md) for the e
 25. [Platform Support](#25-platform-support)
 26. [Safety and Failure Handling](#26-safety-and-failure-handling)
 27. [Testing Strategy](#27-testing-strategy)
-28. [Open Questions](#28-open-questions)
-29. [Phased Roadmap](#29-phased-roadmap)
+28. [Resolved Decisions](#28-resolved-decisions)
+29. [Open Questions](#29-open-questions)
 
 <!-- NOTE: entries 1–29 above predate later sections; the body currently runs to §58.
      Full TOC reconciliation is tracked separately. New sections are appended below. -->
 
-55. [EPContext Node — On-Disk Compiled-EP Interchange](#55-epcontext-node--on-disk-compiled-ep-interchange)
-56. [Phased Roadmap](#56-phased-roadmap)
+57. [EPContext Node — On-Disk Compiled-EP Interchange](#57-epcontext-node--on-disk-compiled-ep-interchange)
+58. [Phased Roadmap](#58-phased-roadmap)
 
 ---
 

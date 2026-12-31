@@ -3,13 +3,13 @@
 Status: **metadata implemented; generalized runtime grouping not implemented**.
 
 This is the design of record for batching independent encoder/media work through
-workflow components. The v1.1 schema, parser migrations, semantic validation,
+workflow components. The v2 schema, semantic validation,
 and metadata tests are shipped on `main`. The workflow interpreter,
 preprocessors, scheduler, and backend-readiness work needed to assemble and run
 groups are not shipped.
 
 The normative schema rules also appear in
-[`INFERENCE_METADATA_DECISIONS.md`](INFERENCE_METADATA_DECISIONS.md), especially
+the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md), especially
 §8 and §10. [`PIPELINE.md`](PIPELINE.md) summarizes the runtime boundary.
 
 ## 1. Compact conceptual model
@@ -282,7 +282,6 @@ the inner extent and preserves the outer request ownership.
 
 The metadata crate currently rejects:
 
-- a batching field used below schema v1.1;
 - the retired flat `token_packed` `{ offsets, owner }` spelling;
 - unknown or duplicated capacity symbols and footprint paths;
 - a budget whose first symbol is not a group count;
@@ -310,7 +309,7 @@ tensor extents require invocation-time runtime code and are not implemented.
 
 | Layer | Current on `main` |
 | --- | --- |
-| Schema and JSON schema | Implemented: v1.1 `batch_capacity`, `padding`, ownership levels, `extent`, and vision/audio companion roles |
+| Schema and JSON schema | Implemented: v2 `batch_capacity`, `padding`, ownership levels, `extent`, and vision/audio companion roles |
 | Parser and migrations | Implemented: version gate, flat packed migration, and retired batching-hint errors |
 | Semantic validator | Implemented: structural rules listed above, including exact padded-CTC length binding |
 | Metadata tests | Implemented for dense padding, one/two-level packing, video declarations, budgets, extents, serving companions, padded and unpadded CTC decoding, and modality-neutral audio/text renamings |

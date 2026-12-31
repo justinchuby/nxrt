@@ -6,8 +6,9 @@ generic interpreter for typed SSA values and recursive `invoke`, `sequence`, `lo
 implementation. `transfer` is internal lowered IR the planner introduces when it
 assigns placement; it is never serialized in metadata.
 
-The normative contract is
-[INFERENCE_METADATA_DECISIONS.md](INFERENCE_METADATA_DECISIONS.md).
+See [inference metadata and workflow design](../architecture/INFERENCE_METADATA.md) for the target architecture. This guide covers the v2 implementation.
+
+See the [inference metadata specification](../../specs/INFERENCE_METADATA_V2.md).
 
 Components perform tensor and policy math. A component may be ONNX, native, or a
 runtime binding; each contract declares an equivalence class
@@ -29,7 +30,7 @@ bounds; it never selects a storage mode, an allocator, or a device.
 
 ## Encoder and media batching
 
-The v1.1 workflow schema can describe generalized image, video, audio, and text
+The v2 workflow schema can describe generalized image, video, audio, and text
 encoder batches. `batch_capacity` is the component's sole authored claim that a
 valid group is equivalent to per-item execution. Dense rows use
 `request_aligned`; right-padded dimensions name `valid_lengths`; ragged item

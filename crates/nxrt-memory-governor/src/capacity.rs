@@ -101,7 +101,7 @@ mod tests {
 #[cfg(test)]
 mod admission_tests {
     use super::*;
-    use crate::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor, PressureResponder};
+    use crate::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger, PressureResponder};
     use nxrt_memory_api::{MemoryError, MemoryRole, Tier};
     use std::sync::{
         Arc, Barrier,
@@ -120,7 +120,7 @@ mod admission_tests {
 
     #[test]
     fn optional_range_admission_never_reclaims_for_either_bound() {
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 128, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 128, 0));
         let observed = Arc::new(PressureCount::default());
         let responder: Arc<dyn PressureResponder> = observed.clone();
         let _registration = books
@@ -159,7 +159,7 @@ mod admission_tests {
 
     #[test]
     fn concurrent_range_claims_do_not_sell_the_same_optional_capacity() {
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new(0, 128, 0)));
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new(0, 128, 0)));
         let held = Arc::new(Barrier::new(9));
         let workers: Vec<_> = (0..8)
             .map(|id| {
@@ -195,7 +195,7 @@ mod admission_tests {
 
     #[test]
     fn preferred_overflow_is_capped_but_required_overflow_preserves_the_error() {
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 128, 0));
+        let books = MemoryLedger::new(LeaseLedger::new(0, 128, 0));
         let live = books
             .reserve(Tier::Host, 1, ROLE, HolderId::new(1))
             .unwrap();
@@ -226,7 +226,7 @@ mod admission_tests {
     #[test]
     fn range_admission_preserves_capacity_reserved_for_mapped_growth() {
         let ledger = LeaseLedger::new(128, 0, 0);
-        let books = LedgerGovernor::new(ledger.clone());
+        let books = MemoryLedger::new(ledger.clone());
         // Model an already admitted mapped-growth transaction. Range claims
         // must not sell that same capacity to an ordinary physical lease.
         ledger.mapped_growth_reserved[Tier::Device.index()].store(40, Ordering::Release);

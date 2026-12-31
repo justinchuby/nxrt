@@ -7,7 +7,7 @@ use nxrt_decode::recurrent_head::MtpStepOutput;
 use nxrt_decode::{ProposalSession, recurrent_head::RecurrentHead};
 use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use nxrt_metadata::ProposalCacheMode;
 use nxrt_mobius::proposal::mtp::MtpDecodeOptions;
 use std::{collections::BTreeMap, sync::Arc};
@@ -51,8 +51,8 @@ fn external_rows(
 
 struct Fixture {
     root: tempfile::TempDir,
-    books: Arc<LedgerGovernor>,
-    manager: ProcessMemoryManager,
+    books: Arc<MemoryLedger>,
+    manager: AllocationRegistry,
     resources: CpuMemoryResources,
     scope: ProcessorAllocationScope,
 }
@@ -63,13 +63,13 @@ struct Output {
 impl Fixture {
     fn new() -> anyhow::Result<Self> {
         let root = tempfile::tempdir()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             LIMIT,
             0,
         )));
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let resources = CpuMemoryResources::default()
             .with_buffer_memory(CpuBufferMemory::governed(&manager, books.clone())?)?;
         let scope = ProcessorAllocationScope::external_host(books.clone(), &manager)?;
@@ -1432,7 +1432,7 @@ fn native_mtp_proposal_second_step_real_pressure_automatically_restores_original
     use std::sync::atomic::{AtomicUsize, Ordering};
     struct BudgetGateEmbedder {
         inner: LinearEmbedder,
-        manager: ProcessMemoryManager,
+        manager: AllocationRegistry,
         calls: Arc<AtomicUsize>,
         fail_at: Arc<AtomicUsize>,
     }

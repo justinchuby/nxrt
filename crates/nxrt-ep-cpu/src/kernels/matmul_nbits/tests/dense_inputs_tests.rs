@@ -240,10 +240,10 @@ fn governed_cache_hits_reuse_one_owner_without_snapshot_reads_or_warm_issuer_cal
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     let _probe = lock_dispatch_probe();
     let books = Arc::new(RecordingGovernor::new_host(452));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         books.weight_memory(HolderId::new(13)),

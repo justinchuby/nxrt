@@ -18,18 +18,18 @@
 use cudarc::driver::CudaContext;
 use nxrt_cuda_memory::vmm_allocator::{CudaVmmAllocator, global_vmm_stats, reset_global_vmm_stats};
 use nxrt_memory_api::{DeviceAllocator, DeviceKey, MemoryRole};
-use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
+use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
 
 const HOLDER: HolderId = HolderId::new(22);
 
-fn allocator(capacity: usize) -> (CudaVmmAllocator, LedgerGovernor) {
+fn allocator(capacity: usize) -> (CudaVmmAllocator, MemoryLedger) {
     let context = match CudaContext::new(0) {
         Ok(context) => context,
         Err(error) => panic!(
             "VMM stats test requires a CUDA driver; CPU-only runs must leave this test ignored: {error}"
         ),
     };
-    let governor = LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0));
+    let governor = MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0));
     let allocator = CudaVmmAllocator::new(
         context,
         DeviceKey::device(0),

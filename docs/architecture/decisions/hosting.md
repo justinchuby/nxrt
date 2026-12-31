@@ -1,12 +1,13 @@
 # Model hosting without a server
 
-Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-31T06:57:18-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 **Decision · [#6973](https://github.com/justinchuby/nxrt/issues/6973).**
 Evolve `nxrt-serving` in place. Model Host names the job of its existing
-Rust `Runtime`. The public chat client and shared server memory provider
-exist today. General managed SDK entry points, externally supplied managers
-across all paths and the offline voice test below are targets.
+Rust `Runtime`. The chat client and [package API](../../../crates/nxrt-serving/src/host.rs)
+share the host's resource scope and shutdown. See the
+[offline assistant](../../../crates/nxrt-serving/tests/support/assistant.rs)
+for an executable example using independent model workers.
 
 ## Two paths through one model contract
 
@@ -126,11 +127,9 @@ on a failed shared grant.
 
 ## Breaking changes and preserved contracts
 
-These are target responsibilities. The left column names implementation
-starting points. Remove redundant ownership paths and compatibility aliases.
-Keep independently useful mechanisms behind the smallest applicable contract.
+The following migration retires the old names without aliases.
 
-| Existing code | Target |
+| Retired API | Responsibility |
 | --- | --- |
 | `ResourceGovernor` | Delete the controller. Derive a `ResourcePlan` from limits and measurements. Recompute on change. Apply actual limit changes through the resource owner. |
 | `EngineResourceGovernor`, `EngineMemoryGovernor` | Collapse into `EngineResources`, holding the plan, domain bindings and model leases. Engines consume delegated capacity. |
@@ -208,4 +207,4 @@ A later shared process would add authenticated IPC, isolation, client
 disconnect and crash recovery. Split a crate only when a real consumer
 demonstrates a cost that feature selection cannot remove.
 
-[Host scheduling](host.md) · [SDK](../SDK_DESIGN.md#several-models-in-one-application) · [Rust serving today](../../RUST_SERVING.md)
+[Host scheduling](host.md) · [SDK](../SDK_DESIGN.md#several-models-in-one-application) · [Rust serving today](../../server/RUST_SERVING.md)

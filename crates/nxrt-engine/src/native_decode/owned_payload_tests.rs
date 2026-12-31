@@ -1,15 +1,15 @@
 use super::*;
 use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::sync::Arc;
 
 fn resources(
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
 ) {
     let (cpu, manager, books, _) = resources_with_memory(limit);
     (cpu, manager, books)
@@ -18,12 +18,12 @@ fn resources_with_memory(
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     CpuBufferMemory,
 ) {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         limit,
@@ -40,13 +40,7 @@ fn resources_with_memory(
     );
     (cpu, manager, books, memory)
 }
-fn managed_tiny(
-    limit: u64,
-) -> (
-    NativeDecodeSession,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
-) {
+fn managed_tiny(limit: u64) -> (NativeDecodeSession, AllocationRegistry, Arc<MemoryLedger>) {
     let (native, manager, books, _) = managed_tiny_with_memory(limit);
     (native, manager, books)
 }
@@ -54,8 +48,8 @@ fn managed_tiny_with_memory(
     limit: u64,
 ) -> (
     NativeDecodeSession,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     CpuBufferMemory,
 ) {
     let (cpu, manager, books, memory) = resources_with_memory(limit);

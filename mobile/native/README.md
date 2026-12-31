@@ -162,7 +162,7 @@ The first bridge uses Native CPU, opaque KV with graph-proven empty geometry
 and named Host fields for [tensor bundles](accumulator.onnx.textproto).
 It exposes ordinary dense tensor outputs and opaque successors. It does
 not manage slots, choose a feedback mapping, export checkpoints or execute
-a package workflow. See [state semantics](../../docs/STATEFUL_INFERENCE.md).
+a package workflow. See [state semantics](../../docs/state/STATEFUL_INFERENCE.md).
 
 ## Optional host admission
 

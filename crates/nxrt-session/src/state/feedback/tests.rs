@@ -23,16 +23,16 @@ fn without_workspace(group: &SharedWeightGroup) -> SessionBuilder {
     use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
     use nxrt_memory_api::DeviceKey;
     use nxrt_memory_governor::{
-        HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
+        AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger,
     };
 
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         0,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(1)).unwrap(),

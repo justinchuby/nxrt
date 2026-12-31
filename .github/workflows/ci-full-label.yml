@@ -27,8 +27,10 @@ jobs:
       actions: write
       contents: read
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          # Run only the trusted base implementation with actions: write.
+          ref: ${{ github.event.pull_request.base.sha }}
           sparse-checkout: .github/scripts
           persist-credentials: false
       - name: Re-run heavy workflows for the head commit
@@ -36,4 +38,4 @@ jobs:
           GH_TOKEN: ${{ github.token }}
           HEAD_SHA: ${{ github.event.pull_request.head.sha }}
           PR_NUMBER: ${{ github.event.pull_request.number }}
-        run: python3 .github/scripts/heavy_ci.py rerun
+        run: python3 -I .github/scripts/heavy_ci.py rerun

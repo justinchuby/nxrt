@@ -2370,7 +2370,7 @@ mod tests {
         let mut engine = engine()?;
         let (_directory, mut decoder) =
             crate::native_decode::resident::fixture_decoder_with_registration(
-                engine.governor(),
+                engine.resources(),
                 false,
                 "decoder-disposable",
             )?;

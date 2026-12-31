@@ -68,7 +68,7 @@ use nxrt_memory_api::{
     SharedMapping, SharedPrefixCommitInfo, Tier, VirtualBacking as MemoryVirtualBacking,
 };
 use nxrt_memory_governor::{
-    HolderId, MappedPhysicalCapacityToken, MemoryAuthorityId, MemoryGovernor, MemoryLease,
+    HolderId, MappedPhysicalCapacityToken, MemoryAuthority, MemoryAuthorityId, MemoryLease,
 };
 use nxrt_virtual_memory::{PhysicalMemoryAccounting, ReservationBacking};
 
@@ -547,7 +547,7 @@ impl Spans {
     fn adopt_nonpooled_lease(
         &self,
         lease: &mut MemoryLease,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
     ) -> VmmAdoption {
         let owned = lease.bytes();
@@ -1048,7 +1048,7 @@ impl Drop for SharedPrefixCaptureGuard<'_> {
 }
 
 /// Device memory carved out of one reserved address range, with physical
-/// granules mapped on demand and charged to a [`MemoryGovernor`].
+/// granules mapped on demand and charged to a [`MemoryAuthority`].
 pub struct CudaVmmAllocator {
     backing: CudaVirtualBacking,
     arena: Mutex<Arena>,
@@ -1080,7 +1080,7 @@ struct VmmConstruction {
     reservation_queue: Option<Arc<dyn crate::virtual_memory::DeferredReservationQueue>>,
 }
 
-// `MemoryGovernor` is a replaceable contract and does not require `Debug`, so
+// `MemoryAuthority` is a replaceable contract and does not require `Debug`, so
 // the derive cannot see through it. Reporting what the arena is doing is more
 // useful in a log than the governor's identity would be anyway.
 impl std::fmt::Debug for CudaVmmAllocator {
@@ -1126,7 +1126,7 @@ impl CudaVmmAllocator {
         // Sized to the reservation rather than to the device: this ledger is
         // bookkeeping until the real one arrives, and a limit it could refuse
         // at would refuse allocations `cuMemAlloc` would have served.
-        let private = nxrt_memory_governor::LedgerGovernor::new(
+        let private = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(u64::MAX, 0, 0),
         );
         Self::build(
@@ -1159,7 +1159,7 @@ impl CudaVmmAllocator {
         holder: HolderId,
         role: MemoryRole,
     ) -> Result<Self, MemoryError> {
-        let private = nxrt_memory_governor::LedgerGovernor::new(
+        let private = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new_for_device(device, u64::MAX, 0, 0),
         );
         Self::build(
@@ -1190,7 +1190,7 @@ impl CudaVmmAllocator {
         teardown_synchronizer: crate::virtual_memory::TeardownSynchronizer,
         default_pool_bytes: Option<usize>,
     ) -> Result<Self, MemoryError> {
-        let private = nxrt_memory_governor::LedgerGovernor::new(
+        let private = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new_for_device(device, u64::MAX, 0, 0),
         );
         Self::build(
@@ -1228,7 +1228,7 @@ impl CudaVmmAllocator {
         reservation_queue: Arc<dyn crate::virtual_memory::DeferredReservationQueue>,
         default_pool_bytes: Option<usize>,
     ) -> Result<Self, MemoryError> {
-        let private = nxrt_memory_governor::LedgerGovernor::new(
+        let private = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new_for_device(device, u64::MAX, 0, 0),
         );
         Self::build(
@@ -1255,7 +1255,7 @@ impl CudaVmmAllocator {
     /// governor keeps the compatibility default and refuses, the arena keeps
     /// its private claim and records a visible accounting fault instead of
     /// failing a load that can otherwise run.
-    pub fn adopt_governor(&self, governor: &dyn MemoryGovernor, holder: HolderId) -> VmmAdoption {
+    pub fn adopt_governor(&self, governor: &dyn MemoryAuthority, holder: HolderId) -> VmmAdoption {
         if let Some(pool) = self.backing.physical_pool() {
             let owned = pool.stats().snapshot().total_owned_bytes;
             return if pool.authority() == governor.authority_id(Tier::Device) {
@@ -1291,7 +1291,7 @@ impl CudaVmmAllocator {
         device: DeviceKey,
         device_ordinal: i32,
         capacity: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
     ) -> Result<Self, MemoryError> {
@@ -1318,7 +1318,7 @@ impl CudaVmmAllocator {
         device: DeviceKey,
         device_ordinal: i32,
         capacity: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
         teardown_synchronizer: crate::virtual_memory::TeardownSynchronizer,
@@ -1349,7 +1349,7 @@ impl CudaVmmAllocator {
         device: DeviceKey,
         device_ordinal: i32,
         capacity: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
         reservation_queue: Arc<dyn crate::virtual_memory::DeferredReservationQueue>,
@@ -1380,7 +1380,7 @@ impl CudaVmmAllocator {
         device: DeviceKey,
         device_ordinal: i32,
         capacity: usize,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
         holder: HolderId,
         role: MemoryRole,
         physical_pool: Arc<PhysicalHandlePool>,
@@ -1405,7 +1405,7 @@ impl CudaVmmAllocator {
 
     fn build(
         construction: VmmConstruction,
-        governor: &dyn MemoryGovernor,
+        governor: &dyn MemoryAuthority,
     ) -> Result<Self, MemoryError> {
         let VmmConstruction {
             context,
@@ -3440,7 +3440,7 @@ mod tests {
             panic!("fixture must have a matching mapping under a different arena");
         };
         assert_retry_refused(&mut spans, &foreign);
-        let governor = nxrt_memory_governor::LedgerGovernor::new(
+        let governor = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(2 * granule as u64, 0, 0),
         );
         let mut lease = governor
@@ -3542,7 +3542,7 @@ mod tests {
         else {
             panic!("fixture must start with a known rollback residual");
         };
-        let governor = nxrt_memory_governor::LedgerGovernor::new(
+        let governor = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(2 * granule as u64, 0, 0),
         );
         let mut lease = governor
@@ -3607,7 +3607,7 @@ mod tests {
     fn range_commit_adoption_keeps_unmapped_and_unknown_charges() {
         let granule = 4096;
         let create_authority = || {
-            nxrt_memory_governor::LedgerGovernor::new(nxrt_memory_governor::LeaseLedger::new(
+            nxrt_memory_governor::MemoryLedger::new(nxrt_memory_governor::LeaseLedger::new(
                 2 * granule as u64,
                 0,
                 0,
@@ -3646,7 +3646,7 @@ mod tests {
         let live_mapping = MappedBlock::new(0, granule, 10);
         let handle_only = MappedBlock::new(granule, granule, 11);
         let driver = ScriptedDriver::new(vec![live_mapping], Arc::new(DriverFaultPlan::new()));
-        let pool_governor = nxrt_memory_governor::LedgerGovernor::new(
+        let pool_governor = nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new(2 * granule as u64, 0, 0),
         );
         let _pool_lease = pool_governor

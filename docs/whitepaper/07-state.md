@@ -1,6 +1,6 @@
 # 7 · State outlives a call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 A coding assistant has read a repository. It generates a tool call and
 waits. The tool returns a long log. The user then asks to explore two
@@ -77,7 +77,7 @@ conditioning → token generator → audio codes → codec decoder ─┐
 conditioning → latent refinement ───────────→ audio decoder ─┘
 ```
 
-Try the [streaming sum](../STATEFUL_INFERENCE.md#run-a-streaming-sum).
+Try the [streaming sum](../state/STATEFUL_INFERENCE.md#run-a-streaming-sum).
 For the exact limits of each store, see [functional state operators](../architecture/STATE_OPERATORS.md).
 
 ## Did the second caption commit?

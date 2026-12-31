@@ -1,16 +1,8 @@
 use nxrt_engine::response_template;
-use std::{
-    collections::HashMap,
-    path::Path,
-    sync::{Arc, Mutex},
-};
+use std::{path::Path, sync::Arc};
 
 use anyhow::Context;
-use nxrt_engine::{
-    DeviceCompatibilityDomain, DeviceMemoryAuthority, KvDType, MappedGrowthMetrics,
-    MemoryAuthorityProvider, ProcessMemoryManager, ResourceLimit,
-};
-use nxrt_engine::{Engine, EngineConfig};
+use nxrt_engine::{Engine, EngineConfig, KvDType, ResourceManager};
 use nxrt_model_io::ChatTemplate;
 use nxrt_model_io::{ModelDirectory, PipelineModelDirectory};
 
@@ -72,180 +64,6 @@ impl serde::Serialize for ParallelWorkerCount {
             Self::Auto => serializer.serialize_str("auto"),
             Self::Fixed(count) => serializer.serialize_u64(count.get() as u64),
         }
-    }
-}
-
-#[derive(Debug)]
-pub struct ServerMemoryAuthorities {
-    effective_limit: Mutex<ResourceLimit>,
-    host_authority: Mutex<Option<nxrt_engine::HostMemoryAuthority>>,
-    authorities: Mutex<HashMap<DeviceCompatibilityDomain, DeviceMemoryAuthority>>,
-    process_memory_manager: ProcessMemoryManager,
-}
-
-impl ServerMemoryAuthorities {
-    pub fn new(configured_limit: ResourceLimit) -> Self {
-        Self {
-            effective_limit: Mutex::new(configured_limit),
-            host_authority: Mutex::new(None),
-            authorities: Mutex::new(HashMap::new()),
-            process_memory_manager: ProcessMemoryManager::new()
-                .expect("process memory manager identity is available"),
-        }
-    }
-
-    pub(crate) fn configured_limit(&self) -> anyhow::Result<ResourceLimit> {
-        self.effective_limit
-            .lock()
-            .map(|limit| *limit)
-            .map_err(|_| anyhow::anyhow!("server device-limit lock poisoned"))
-    }
-
-    pub(crate) fn aggregate_vram(&self) -> anyhow::Result<Option<(u64, u64, u64)>> {
-        let authorities = self
-            .authorities
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-authority registry lock poisoned"))?;
-        if authorities.is_empty() {
-            return Ok(None);
-        }
-        let used = authorities.values().fold(0_u64, |total, authority| {
-            total.saturating_add(authority.used_bytes())
-        });
-        let limit = authorities.values().fold(0_u64, |total, authority| {
-            total.saturating_add(authority.limit_bytes())
-        });
-        Ok(Some((used, limit, limit.saturating_sub(used))))
-    }
-
-    pub(crate) fn aggregate_growth_metrics(&self) -> anyhow::Result<Option<MappedGrowthMetrics>> {
-        let authorities = self
-            .authorities
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-authority registry lock poisoned"))?;
-        if authorities.is_empty() {
-            return Ok(None);
-        }
-        let mut total = MappedGrowthMetrics::default();
-        for authority in authorities.values() {
-            let metrics = authority.growth_metrics();
-            total.attempts = total.attempts.saturating_add(metrics.attempts);
-            total.bytes_transferred = total
-                .bytes_transferred
-                .saturating_add(metrics.bytes_transferred);
-            total.failures = total.failures.saturating_add(metrics.failures);
-            total.rollbacks = total.rollbacks.saturating_add(metrics.rollbacks);
-            total.weight_mapped = total.weight_mapped.saturating_add(metrics.weight_mapped);
-            total.kv_mapped = total.kv_mapped.saturating_add(metrics.kv_mapped);
-            total.workspace_mapped = total
-                .workspace_mapped
-                .saturating_add(metrics.workspace_mapped);
-            total.total_owned = total.total_owned.saturating_add(metrics.total_owned);
-            total.live_holders = total.live_holders.saturating_add(metrics.live_holders);
-            total.mapped_bytes = total.mapped_bytes.saturating_add(metrics.mapped_bytes);
-            total.total_allowance_bytes = total
-                .total_allowance_bytes
-                .saturating_add(metrics.total_allowance_bytes);
-        }
-        Ok(Some(total))
-    }
-
-    /// Atomically apply one operator policy to every device authority.
-    ///
-    /// The server flag is process-wide, so the scope is deliberately all
-    /// devices. Validation completes for every ledger before any mutation.
-    pub(crate) fn reconfigure_limit(&self, limit: ResourceLimit) -> anyhow::Result<()> {
-        let mut effective = self
-            .effective_limit
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-limit lock poisoned"))?;
-        let authorities = self
-            .authorities
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-authority registry lock poisoned"))?;
-        DeviceMemoryAuthority::reconfigure_all(authorities.values(), limit)?;
-        *effective = limit;
-        Ok(())
-    }
-}
-
-impl MemoryAuthorityProvider for ServerMemoryAuthorities {
-    fn host_authority(
-        &self,
-        host_bytes: u64,
-        disk_bytes: u64,
-    ) -> anyhow::Result<nxrt_engine::HostMemoryAuthority> {
-        let mut authority=self.host_authority.lock().map_err(|_|anyhow::anyhow!("server Host/Disk authority lock is poisoned; restart the server to rebuild its canonical memory policy"))?;
-        if let Some(existing) = authority.as_ref() {
-            anyhow::ensure!(
-                existing.host_limit() == host_bytes && existing.disk_limit() == disk_bytes,
-                "model Host/Disk limits ({host_bytes}/{disk_bytes} bytes) conflict with the canonical server limits ({}/{} bytes); configure --host-ram-limit and --disk-spill-limit once at server launch",
-                existing.host_limit(),
-                existing.disk_limit()
-            );
-            return Ok(existing.clone());
-        }
-        let resolved = nxrt_engine::HostMemoryAuthority::new(host_bytes, disk_bytes);
-        *authority = Some(resolved.clone());
-        Ok(resolved)
-    }
-
-    fn process_memory_manager(&self) -> ProcessMemoryManager {
-        self.process_memory_manager.clone()
-    }
-
-    fn validate_limit(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        requested: ResourceLimit,
-    ) -> anyhow::Result<()> {
-        let effective = self
-            .effective_limit
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-limit lock poisoned"))?;
-        if requested != *effective {
-            anyhow::bail!(
-                "model device limit {} conflicts with server device-authority limit {} for {}; \
-                 configure --vram-limit once at server launch instead of per model",
-                describe_limit(requested),
-                describe_limit(*effective),
-                domain
-            );
-        }
-        Ok(())
-    }
-
-    fn authority(
-        &self,
-        domain: &DeviceCompatibilityDomain,
-        resolved_limit_bytes: u64,
-    ) -> anyhow::Result<DeviceMemoryAuthority> {
-        let mut authorities = self
-            .authorities
-            .lock()
-            .map_err(|_| anyhow::anyhow!("server device-authority registry lock poisoned"))?;
-        if let Some(authority) = authorities.get(domain) {
-            if authority.limit_bytes() != resolved_limit_bytes {
-                anyhow::bail!(
-                    "resolved model device limit {resolved_limit_bytes} bytes conflicts with \
-                     existing server device-authority limit {} bytes for {}",
-                    authority.limit_bytes(),
-                    domain
-                );
-            }
-            return Ok(authority.clone());
-        }
-        let authority = DeviceMemoryAuthority::new(domain.clone(), resolved_limit_bytes);
-        authorities.insert(domain.clone(), authority.clone());
-        Ok(authority)
-    }
-}
-
-fn describe_limit(limit: ResourceLimit) -> String {
-    match limit {
-        ResourceLimit::Auto => "auto".to_string(),
-        ResourceLimit::Bytes(bytes) => format!("{bytes} bytes"),
-        ResourceLimit::Fraction(fraction) => format!("{fraction} of detected capacity"),
     }
 }
 
@@ -551,7 +369,9 @@ impl Runtime {
         config: RuntimeConfig,
     ) -> anyhow::Result<Self> {
         anyhow::ensure!(
-            !specs.is_empty() || config.model_cache_dir.is_some(),
+            !specs.is_empty()
+                || config.model_cache_dir.is_some()
+                || config.engine_config.resources.is_some(),
             "at least one model spec or --model-cache-dir is required; configure a model or start a managed download catalog"
         );
         let config = config.validate()?;
@@ -850,7 +670,7 @@ pub fn enforce_requested_max_batch(
 pub fn build_handle_with_authorities(
     spec: &ModelSpec,
     config: &RuntimeConfig,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
 ) -> anyhow::Result<ModelHandle> {
     build_handle_with_authorities_and_control(
         spec,
@@ -863,7 +683,7 @@ pub fn build_handle_with_authorities(
 pub(crate) fn build_handle_with_authorities_and_control(
     spec: &ModelSpec,
     config: &RuntimeConfig,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
     control: nxrt_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
     let handle =
@@ -875,7 +695,7 @@ pub(crate) fn build_handle_with_authorities_and_control(
 fn build_handle_with_authorities_and_control_inner(
     spec: &ModelSpec,
     config: &RuntimeConfig,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
     control: nxrt_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
     let selected_config = selected_model_config(spec, config)?;
@@ -1018,7 +838,7 @@ fn build_managed_handle(
     spec: &ModelSpec,
     config: &RuntimeConfig,
     package: nxrt_engine::managed::PreparedWorkflowPackage,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
     control: nxrt_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
     use crate::driver::OwnerEngineWorkerFactory;
@@ -1100,7 +920,7 @@ fn build_managed_handle(
 fn build_selected_handle(
     spec: &ModelSpec,
     config: &RuntimeConfig,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
     control: nxrt_engine::ModelLoadControl,
 ) -> anyhow::Result<ModelHandle> {
     let mut selected_config = config.clone();
@@ -1134,14 +954,14 @@ fn build_selected_handle(
         Some(Engine::prepare_gguf_source(
             source,
             &config.engine_config,
-            Some(Arc::clone(&authorities) as Arc<dyn nxrt_engine::MemoryAuthorityProvider>),
+            Some(Arc::clone(&authorities)),
             control.clone(),
         )?)
     } else if model_dir.is_file() {
         Some(Engine::prepare_model_source(
             model_dir,
             &config.engine_config,
-            Some(Arc::clone(&authorities) as Arc<dyn nxrt_engine::MemoryAuthorityProvider>),
+            Some(Arc::clone(&authorities)),
             control.clone(),
         )?)
     } else {
@@ -1308,12 +1128,10 @@ fn build_selected_handle(
             move || {
                 control.check(nxrt_engine::ModelLoadPhase::LoadSession)?;
                 let mut engine = match prepared {
-                    Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
-                        prepared,
-                        engine_config,
-                        authorities,
-                    )?,
-                    None => Engine::from_dir_with_memory_authority_provider(
+                    Some(prepared) => {
+                        Engine::from_prepared_with_resources(prepared, engine_config, authorities)?
+                    }
+                    None => Engine::from_dir_with_resources(
                         &engine_model_dir,
                         engine_config,
                         authorities,
@@ -1337,15 +1155,15 @@ fn build_selected_handle(
             move || {
                 control.check(nxrt_engine::ModelLoadPhase::LoadSession)?;
                 let mut engine = match prepared {
-                    Some(prepared) => Engine::from_prepared_with_memory_authority_provider(
+                    Some(prepared) => Engine::from_prepared_with_resources(
                         prepared,
                         engine_config.clone(),
-                        Arc::clone(&authorities) as Arc<dyn nxrt_engine::MemoryAuthorityProvider>,
+                        Arc::clone(&authorities),
                     )?,
-                    None => Engine::from_dir_with_memory_authority_provider(
+                    None => Engine::from_dir_with_resources(
                         &engine_model_dir,
                         engine_config.clone(),
-                        Arc::clone(&authorities) as Arc<dyn nxrt_engine::MemoryAuthorityProvider>,
+                        Arc::clone(&authorities),
                     )?,
                 };
                 control.check(nxrt_engine::ModelLoadPhase::PublishModel)?;
@@ -1411,7 +1229,7 @@ fn build_pipeline_handle(
     model_max_context: Option<usize>,
     prompt_contracts: LoadedPromptContracts,
     directory: PipelineModelDirectory,
-    authorities: Arc<ServerMemoryAuthorities>,
+    authorities: Arc<ResourceManager>,
 ) -> anyhow::Result<ModelHandle> {
     let model_dir = spec.path.as_ref();
 
@@ -1491,7 +1309,7 @@ fn build_pipeline_handle(
     let worker_policy = config.parallel;
     let (engine_driver, ()) = EngineDriver::start_workers(
         move || {
-            let engine = Engine::from_dir_with_memory_authority_provider(
+            let engine = Engine::from_dir_with_resources(
                 &engine_model_dir,
                 engine_config.clone(),
                 authorities.clone(),
@@ -1549,10 +1367,11 @@ fn build_pipeline_handle(
 #[cfg(test)]
 mod authority_tests {
     use super::*;
+    use nxrt_engine::{DeviceCompatibilityDomain, ResourceLimit};
 
     #[test]
     fn concurrent_requests_create_one_authority() {
-        let provider = Arc::new(ServerMemoryAuthorities::new(ResourceLimit::Bytes(100)));
+        let provider = Arc::new(ResourceManager::new(ResourceLimit::Bytes(100)));
         let threads = (0..8)
             .map(|_| {
                 let provider = Arc::clone(&provider);
@@ -1573,7 +1392,7 @@ mod authority_tests {
 
     #[test]
     fn conflicting_model_limit_names_both_values() {
-        let provider = ServerMemoryAuthorities::new(ResourceLimit::Bytes(100));
+        let provider = ResourceManager::new(ResourceLimit::Bytes(100));
         let error = provider
             .validate_limit(
                 &DeviceCompatibilityDomain::Cuda(0),
@@ -1587,7 +1406,7 @@ mod authority_tests {
 
     #[test]
     fn auto_policy_cannot_be_replaced_by_model_metadata() {
-        let provider = ServerMemoryAuthorities::new(ResourceLimit::Auto);
+        let provider = ResourceManager::new(ResourceLimit::Auto);
         provider
             .validate_limit(&DeviceCompatibilityDomain::Cuda(0), ResourceLimit::Auto)
             .unwrap();
@@ -1602,7 +1421,7 @@ mod authority_tests {
 
     #[test]
     fn different_device_keys_create_different_authorities() {
-        let provider = ServerMemoryAuthorities::new(ResourceLimit::Bytes(100));
+        let provider = ResourceManager::new(ResourceLimit::Bytes(100));
         let first = provider
             .authority(&DeviceCompatibilityDomain::Cuda(0), 100)
             .unwrap();
@@ -1615,9 +1434,9 @@ mod authority_tests {
     #[test]
     fn multi_device_limit_failure_leaves_every_limit_and_policy_unchanged() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
 
-        let provider = ServerMemoryAuthorities::new(ResourceLimit::Bytes(100));
+        let provider = ResourceManager::new(ResourceLimit::Bytes(100));
         let first = provider
             .authority(&DeviceCompatibilityDomain::Cuda(0), 100)
             .unwrap();
@@ -1648,7 +1467,7 @@ mod authority_tests {
 
     #[test]
     fn multi_device_limit_success_updates_every_authority_and_policy() {
-        let provider = ServerMemoryAuthorities::new(ResourceLimit::Bytes(100));
+        let provider = ResourceManager::new(ResourceLimit::Bytes(100));
         let first = provider
             .authority(&DeviceCompatibilityDomain::Cuda(0), 100)
             .unwrap();

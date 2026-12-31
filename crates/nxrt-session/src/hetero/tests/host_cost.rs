@@ -1822,7 +1822,7 @@ fn host_cover_search_skips_mixed_offers_from_an_exclusive_provider() {
 #[test]
 fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
     use nxrt_ep_api::resources::{ExecutionResources, ResourceDomain};
-    use nxrt_memory_governor::ProcessMemoryManager;
+    use nxrt_memory_governor::AllocationRegistry;
 
     let mut graph = Graph::new();
     graph.set_opset_import("", 29);
@@ -1856,7 +1856,7 @@ fn forwarding_only_host_cover_has_no_scoped_allocation_owner() {
         select().into_session().unwrap().run(&[("x", &x)]).unwrap()[0].to_vec_f32(),
         [3.],
     );
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let resources =
         Arc::new(ExecutionResources::new(ResourceDomain::new(&manager), vec![]).unwrap());
     let Err(error) = select().into_session_with_resources(resources) else {

@@ -6,7 +6,7 @@ credentials. It connects directly to the native `/v1/realtime` WebSocket.
 ## Run
 
 1. Start a speech-capable native server. For original LFM3-Omni GGUF sources,
-   follow [source setup](../../docs/BARE_GGUF_IMPORT.md#realtime-audio-companion).
+   follow [source setup](../../docs/genai/BARE_GGUF_IMPORT.md#realtime-audio-companion).
    For example, in PowerShell after building the server:
 
    ```powershell

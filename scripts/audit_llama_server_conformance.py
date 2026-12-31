@@ -22,7 +22,7 @@ from audit_llama_server_routes import EXTERNAL_HARNESS, contracts
 
 ROOT = Path(__file__).resolve().parents[1]
 INVENTORY = Path("tests/fixtures/llama-server-conformance.json")
-REPORT = Path("docs/LLAMA_CPP_BEHAVIOR_MATRIX.md")
+REPORT = Path("docs/server/LLAMA_CPP_BEHAVIOR_MATRIX.md")
 ACCEPTANCE = {
     "frontend_cli",
     "discovery_templates_token_counts",
@@ -256,7 +256,8 @@ def validate(root: Path, inventory: dict) -> dict:
 
 
 def link(case: dict) -> str:
-    return f"[{case.get('test', case['source'])}]({case['source'] if case['source'].startswith('../') else '../' + case['source']})"
+    source = os.path.relpath(case["source"], REPORT.parent)
+    return f"[{case.get('test', case['source'])}]({Path(source).as_posix()})"
 
 
 def render(inventory: dict) -> str:

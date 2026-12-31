@@ -4037,11 +4037,11 @@ mod tests {
 
         use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
         use nxrt_memory_api::DeviceKey;
-        use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
         const K: usize = 128;
-        let manager = ProcessMemoryManager::new().unwrap();
-        let ledger = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let ledger = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16 << 20,

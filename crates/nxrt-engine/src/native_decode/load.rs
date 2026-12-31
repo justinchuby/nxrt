@@ -111,9 +111,9 @@ pub(crate) struct NativeDecodeLoadOptions<'a> {
     #[cfg(feature = "native-cuda")]
     pub(crate) cuda_offload_policy: Option<nxrt_ep_api::offload::DeviceOffloadPolicy>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
+    pub(crate) cuda_memory_governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
     #[cfg(feature = "native-cuda")]
-    pub(crate) process_memory_manager: nxrt_memory_governor::ProcessMemoryManager,
+    pub(crate) process_memory_manager: nxrt_memory_governor::AllocationRegistry,
     pub(crate) io: Option<&'a DecoderAbi>,
     pub(crate) metadata_max_len: Option<usize>,
     pub(crate) key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,
@@ -130,8 +130,8 @@ pub(super) struct CudaOwnerLoadRecipe {
     state_scope: crate::ProcessorAllocationScope,
     cpu_resources: nxrt_ep_cpu::CpuMemoryResources,
     policy: nxrt_ep_api::offload::DeviceOffloadPolicy,
-    governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync>,
-    manager: nxrt_memory_governor::ProcessMemoryManager,
+    governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync>,
+    manager: nxrt_memory_governor::AllocationRegistry,
     io: Option<DecoderAbi>,
     metadata_max_len: Option<usize>,
     key_sequence_lengths_policy: crate::decode::KeySequenceLengthsPolicy,

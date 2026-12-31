@@ -1234,7 +1234,7 @@ fn exclusive_host_budget_checks_closed_offers_before_compilation() {
 #[test]
 fn fixed_host_cover_ignores_only_the_excluded_cpu_modeled_ceiling() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let graph = build_chain(&["Neg", "Relu"]);
     let mut owner = AcceleratorEp::new(vec!["Neg", "Relu"]);
@@ -1281,8 +1281,8 @@ fn fixed_host_cover_ignores_only_the_excluded_cpu_modeled_ceiling() {
     );
     assert!(discovery.lock().unwrap().is_empty());
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         1 << 20,
@@ -1474,9 +1474,7 @@ fn exclusive_host_placement_checks_pins_before_trying_an_incomplete_cover() {
 
 #[test]
 fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy() {
-    use nxrt_memory_governor::{
-        HostWorkspacePool, LeaseLedger, LedgerGovernor, ProcessMemoryManager,
-    };
+    use nxrt_memory_governor::{AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryLedger};
 
     let graph = build_chain(&["Neg", "Relu"]);
     let nodes = graph.topological_order().unwrap();
@@ -1551,14 +1549,14 @@ fn fully_pinned_mixed_host_placement_uses_closed_offers_and_prices_the_real_copy
             Arc::get_mut(&mut second).unwrap().host_retained_offers = Some(vec![relu.clone()]);
         }
         let owner: Arc<dyn ExecutionProvider> = if governed_owner {
-            let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
                 1 << 20,
                 0,
             )));
-            let pool = HostWorkspacePool::governed(&ProcessMemoryManager::new().unwrap(), governor)
-                .unwrap();
+            let pool =
+                HostWorkspacePool::governed(&AllocationRegistry::new().unwrap(), governor).unwrap();
             let memory = nxrt_ep_cpu::CpuMemoryResources::default()
                 .with_workspace_pool(pool)
                 .unwrap();

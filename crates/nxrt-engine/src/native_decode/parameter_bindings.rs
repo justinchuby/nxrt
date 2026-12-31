@@ -1,6 +1,6 @@
 //! Owner-bound factor geometry and direct governed low-rank packing.
 use super::*;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use nxrt_metadata::{AdapterSourceParameterIdentity, AdapterSourceParameterStorage};
 
 use nxrt_ir::parameter_overlay::MatrixAxes;
@@ -88,7 +88,7 @@ impl NativeDecodeSession {
     pub(crate) fn parameter_resolver<'a>(
         &'a self,
         policy: &'a AdapterSourceParameterIdentity,
-        authority: &dyn MemoryGovernor,
+        authority: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeParameterResolver<'a>> {
         let property = match policy {
             AdapterSourceParameterIdentity::ExactInitializerNames => None,

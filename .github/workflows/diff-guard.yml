@@ -31,8 +31,9 @@ jobs:
     name: Deletion ratio
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           fetch-depth: 0
 
       - name: Fail on repository-scale deletions
@@ -127,7 +128,9 @@ jobs:
     name: Root file allowlist
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Fail on root-level entries that are not on the allowlist
         run: |

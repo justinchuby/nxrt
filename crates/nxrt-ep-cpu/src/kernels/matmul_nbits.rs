@@ -9124,7 +9124,7 @@ mod tests {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority,
         };
         let _probe = lock_dispatch_probe();
         let node = governed_dense_node(16, 2, 4, 16);
@@ -9165,7 +9165,7 @@ mod tests {
         assert!(budget > 0, "activation conversion must require a real lane");
         drop(probe);
         let books = Arc::new(RecordingGovernor::new_host(budget));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let providers = [true, false].map(|retention| {
             let resources =
@@ -9745,11 +9745,11 @@ mod tests {
         bytes: usize,
         retention: usize,
     ) -> (
-        nxrt_memory_governor::LedgerGovernor,
+        nxrt_memory_governor::MemoryLedger,
         crate::CpuMemoryResources,
     ) {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, bytes as u64, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let governor = MemoryLedger::new(LeaseLedger::new(0, bytes as u64, 0));
         let memory = crate::DerivedWeightMemory::governed(&governor, HolderId::new(13)).unwrap();
         let resources = crate::CpuMemoryResources::new(
             memory,
@@ -9775,7 +9775,7 @@ mod tests {
     fn dense_nbits_grants_compete_with_host_kv_and_live_arcs_outlast_the_kernel() {
         use nxrt_ep_api::ExecutionProvider;
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let _probe = lock_dispatch_probe();
         let (k, n, block) = (67, 5, 16);
         let bytes = k * n * 4;
@@ -9850,7 +9850,7 @@ mod tests {
     #[test]
     fn dense_nbits_refusal_matches_the_grouped_affine_oracle_for_all_bit_widths() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let _probe = lock_dispatch_probe();
         let (k, n, block) = (67usize, 5usize, 16usize);
         let blocks = k.div_ceil(block);
@@ -10115,7 +10115,7 @@ mod tests {
         let scale = Owned::f32(&[n, blocks], &vec![0.0625; n * blocks]);
         let a = Owned::f32(&[1, k], &vec![0.25; k]);
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for capacity in [k * n * 4, 0] {
             let (governor, resources) = governed_dense_resources(capacity, k * n * 4);
             let mut kernel =
@@ -10313,7 +10313,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         use std::hint::black_box;
         use std::time::Instant;
         assert_eq!(
@@ -10509,7 +10509,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         assert_eq!(
             crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
@@ -10560,7 +10560,7 @@ mod tests {
         let _probe = lock_dispatch_probe();
 
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         assert_eq!(
             crate::backend::CpuBackend::from_env().unwrap(),
             crate::backend::CpuBackend::Accelerate
@@ -10609,7 +10609,7 @@ mod tests {
     #[test]
     fn dense_weight_shared_shapes_preserve_readers_reclaim_and_rebuild() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (books, resources) = governed_dense_resources(396, 396);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10704,7 +10704,7 @@ mod tests {
     #[test]
     fn dense_weight_shared_shapes_serialize_distinct_cold_builders() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(64, 64);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10771,7 +10771,7 @@ mod tests {
     fn dense_weight_shared_shapes_preserve_dynamic_metadata_and_denied_retention() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         for constant_group in [false, true] {
             let (books, resources) =
                 governed_dense_resources(132, if constant_group { 0 } else { 132 });
@@ -10817,7 +10817,7 @@ mod tests {
     #[test]
     fn native_pack_shared_shapes_keep_all_layouts_alive_and_reclaimable() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             bits: usize,
             slot: impl Fn(&MatMulNBitsKernel) -> &NativeWeightCache<T>,
@@ -10906,7 +10906,7 @@ mod tests {
     #[test]
     fn native_pack_shared_shapes_serialize_distinct_cold_builders() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(12, 0);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -10968,9 +10968,9 @@ mod tests {
 
     #[test]
     fn native_pack_shared_state_rejects_foreign_sources_and_parameters() {
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor};
-        let books = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
-        let foreign = LedgerGovernor::new(LeaseLedger::new(0, 1024, 0));
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryLedger};
+        let books = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
+        let foreign = MemoryLedger::new(LeaseLedger::new(0, 1024, 0));
         let memory = DerivedWeightMemory::governed(&books, HolderId::new(13)).unwrap();
         let mut producer = test_kernel(16, 1, 16);
         producer.weight_memory = memory.clone();
@@ -11058,7 +11058,7 @@ mod tests {
     fn native_pack_shared_shapes_keep_dynamic_metadata_uncached() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (books, resources) = governed_dense_resources(11, 0);
         let factory =
             MatMulNBitsFactory::new(resources, crate::backend::CpuBackend::from_env().unwrap());
@@ -11095,7 +11095,7 @@ mod tests {
     #[test]
     fn native_pack_pressure_preserves_readers_reclaims_idle_and_rebuilds() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             bits: usize,
             slot: impl Fn(&MatMulNBitsKernel) -> &NativeWeightCache<T>,
@@ -11183,7 +11183,7 @@ mod tests {
     #[test]
     fn native_pack_grants_match_real_payloads_and_bound_transformation_peaks() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         fn check<T: NativePackedWeight>(
             kernel: &mut MatMulNBitsKernel,
             packed: &TensorView,
@@ -11345,7 +11345,7 @@ mod tests {
     fn native_pack_governed_u8_decode_charges_and_reuses_the_actual_selected_cache() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (k, n, block) = (33usize, 3usize, 16usize);
         let b = Owned::u8(&[n, 3, block], &[0x39; 144]);
         let scales = Owned::f16(&[n, 3], &[0.125; 9]);
@@ -11426,7 +11426,7 @@ mod tests {
     #[test]
     fn native_pack_preparation_never_builds_before_grant_and_refunds_builder_failure() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         static BUILDS: AtomicUsize = AtomicUsize::new(0);
         struct Broken;
         impl NativePackedWeight for Broken {
@@ -11488,7 +11488,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_grants_cover_owned_payloads_and_conversion_peak() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::{HolderId, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, MemoryAuthority};
         let (k, n, block) = (33usize, 3usize, 16usize);
         let blocks = k.div_ceil(block);
         let b = Owned::u8(&[n, blocks, block / 4], &vec![0x39; n * blocks * block / 4]);
@@ -11562,7 +11562,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_serializes_cold_fills_under_one_payload_budget() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let b = Owned::u8(&[3, 3, 4], &[0x39; 36]);
         let scales = Owned::f16(&[3, 3], &[0.125; 9]);
         let (bytes, peak) =
@@ -11601,7 +11601,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_sizes_placement_and_rejects_invalid_dtype_before_grants() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let b = Owned::u8(&[3, 3, 4], &[0x39; 36]);
         let scales = Owned::f16(&[3, 3], &[0.125; 9]);
         let (bytes, peak) = nbits_preparation_bytes(&b.view(), &scales.view(), None, true).unwrap();
@@ -11653,7 +11653,7 @@ mod tests {
     #[test]
     fn compact_nbits_preparation_refusals_keep_cache_empty_and_borrowing_unfunded() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (k, n, block) = (33usize, 3usize, 16usize);
         let b = Owned::u8(&[n, 3, block / 4], &[0x39; 36]);
         let half = Owned::f16(&[n, 3], &[0.125; 9]);
@@ -11689,7 +11689,7 @@ mod tests {
     fn compact_nbits_governed_execution_funds_constant_and_dynamic_half_scale_weights() {
         let _probe = lock_dispatch_probe();
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor;
+        use nxrt_memory_governor::MemoryAuthority;
         let (k, n, block) = (33usize, 3usize, 16usize);
         let packed = vec![0x39; 36];
         let scale_values = vec![0.125; 9];
@@ -11789,7 +11789,7 @@ mod tests {
             zv.strides = &strides[2];
             zv.byte_offset = 1;
             use nxrt_memory_api::Tier;
-            use nxrt_memory_governor::MemoryGovernor;
+            use nxrt_memory_governor::MemoryAuthority;
             let bytes = values.len() + scales.len() * 4 + points.len();
             let (governor, resources) = governed_dense_resources(bytes, 0);
             let mut kernel = test_kernel(k, n, block);
@@ -11981,9 +11981,9 @@ mod tests {
         use nxrt_ep_api::{ExecutionProvider, ImmutableConstantOwner, KernelConstantInput};
         use nxrt_ir::{Attribute, DataType, NodeId};
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+        use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
-        let governor = LedgerGovernor::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
+        let governor = MemoryLedger::new(LeaseLedger::new(0, 16 * 1024 * 1024, 0));
         let derived =
             DerivedWeightMemory::governed(&governor, HolderId::new(19)).expect("derived memory");
         let primary_resources = crate::CpuMemoryResources::new(

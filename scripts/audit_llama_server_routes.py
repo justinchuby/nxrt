@@ -12,7 +12,7 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[1]
 UPSTREAM_COMMIT = "c8abb2d842ab729f9a5fb819f6348fd0d62518ef"
 FIXTURE = ROOT / "tests/fixtures/llama-server-routes.json"
-REPORT = ROOT / "docs/LLAMA_CPP_ENDPOINT_MATRIX.md"
+REPORT = ROOT / "docs/server/LLAMA_CPP_ENDPOINT_MATRIX.md"
 # Tool execution and MCP transport belong to the external harness. Keep their
 # upstream contracts visible without counting this deliberate boundary as a gap.
 EXTERNAL_HARNESS = {
@@ -178,7 +178,7 @@ def render(fixture: dict, rows: list[dict]) -> str:
         "Vertex AI path rewrites are outside this static registration inventory.",
         "",
         "See [compatibility behavior and remaining gaps](LLAMA_CPP_COMPATIBILITY.md) and",
-        "[implementation/validation notes](LLAMA_CPP_IMPLEMENTATION.md) for semantic evidence.",
+        "[behavioral acceptance matrix](LLAMA_CPP_BEHAVIOR_MATRIX.md) for assertion coverage.",
         "",
         "| Method | Path | Registration | Local handler | Upstream source |",
         "| --- | --- | --- | --- | --- |",

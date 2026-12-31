@@ -10,7 +10,7 @@ use nxrt_loader::{AdmittedWeightSource, KeyedWeightFile, OpenedWeightSource, ggu
 use nxrt_memory_api::source_mapping::{ExternalMappingAdmission, ExternalMappingLease};
 use nxrt_memory_api::{DeviceKey, MemoryError, Tier};
 use nxrt_memory_governor::{
-    HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use nxrt_mobius::{
     builder::{GraphBuilder, Limits, Module, Parameter},
@@ -170,18 +170,18 @@ fn graph(source: &AdmittedWeightSource) -> Graph {
     graph
 }
 struct Resources {
-    books: Arc<LedgerGovernor>,
-    _manager: ProcessMemoryManager,
+    books: Arc<MemoryLedger>,
+    _manager: AllocationRegistry,
     provider: Arc<CpuExecutionProvider>,
 }
 fn resources() -> Resources {
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         CAP,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let buffers = CpuBufferMemory::governed(&manager, books.clone()).unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let cpu = CpuMemoryResources::default()

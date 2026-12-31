@@ -1,10 +1,31 @@
 # 9 · What would convince us?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:01:32-08:00`
 
 NXRT faces two separate tests. Can it run a workload well? Does the proposed
 development method help people and agents improve it? A fast runtime can
 answer the first question while leaving the second open.
+
+## Could we ship a new workflow to an unchanged runtime?
+
+**Proposed portability test.** Freeze the runtime, task drivers and
+provider set. Give a separate author the [workflow contract](05-portability.md#who-writes-the-inference-loop).
+Ask for a previously unseen composition of supported operations, with
+an independent reference for the expected outputs and state transitions.
+
+Load the package offline through public interfaces. Discover its entry,
+execute it and compare intermediate decisions, published results and final
+state with the reference. Rename the package and repeat. Then change
+one declared dependency in a way that changes the expected result.
+For example, swap the positive and negative inputs to guidance in a
+fixture with distinct predictions. Renaming catches a name-based dispatch.
+Rewiring catches a hardcoded loop that survives the rename.
+
+Finally, require an unsupported effect. The host should explain the
+missing requirement before making any effect visible. Record every
+model-specific code change needed to pass. A new family switch for an
+already expressible workflow is evidence against the design. A genuinely
+new primitive identifies the present limit of the contract.
 
 ## A speedup with the wrong explanation
 

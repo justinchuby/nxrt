@@ -105,6 +105,7 @@ struct PairedConfig {
 /// composite checkpoint. The caller validates the outer model identity,
 /// projection width and every explicitly listed sibling tensor. No new
 /// files are opened and all parameter names retain their original prefix.
+/// The dtype describes homogeneous storage. Nested vision computes in FP32.
 pub fn bind_nested_clip_vision(
     config: &serde_json::Value,
     dtype: DataType,
@@ -122,11 +123,11 @@ pub fn bind_nested_clip_vision(
     let config: VisionConfig =
         serde_json::from_value(config.clone()).context("read nested CLIP vision configuration")?;
     let profile = TowerProfile {
-        geometry: geometry(config, Some(dtype), "nested CLIP vision")?,
+        geometry: geometry(config, Some(DataType::Float32), "nested CLIP vision")?,
         projected_width: Some(projected_width),
         paired: false,
     };
-    profile.bind_at(source, "vision_model.vision_model.", siblings)
+    profile.bind_at(source, "vision_model.vision_model.", siblings, dtype)
 }
 
 pub(crate) struct TowerProfile {
@@ -222,7 +223,7 @@ impl TowerProfile {
                 "CLIP vision must contain one original vision namespace; projected checkpoints require vision_model. keys"
             ),
         };
-        self.bind_at(source, prefix, &[])
+        self.bind_at(source, prefix, &[], DataType::Float32)
     }
 
     fn bind_at(
@@ -230,9 +231,10 @@ impl TowerProfile {
         source: &AdmittedSafeTensors,
         prefix: &str,
         siblings: &[&str],
+        storage: DataType,
     ) -> Result<PooledVisionTower> {
         let g = &self.geometry;
-        let (mut definition, mut roles) = backbone(g, source, prefix)?;
+        let (mut definition, mut roles) = backbone(g, source, prefix, storage)?;
         let scale = roles.take_parameter(&format!("{prefix}{CLS_NORM}.weight"), &[g.hidden])?;
         let bias = roles.take_parameter(&format!("{prefix}{CLS_NORM}.bias"), &[g.hidden])?;
         let norm = LayerNorm::new(scale, Some(bias), g.epsilon, DataType::Float32)?;
@@ -402,7 +404,7 @@ pub(crate) fn prepare(bytes: &[u8], kind: VisionKind) -> Result<PreparedVision> 
         c.label2id.as_ref(),
     )?;
     Ok(Box::new(move |source| {
-        let (mut definition, mut roles) = backbone(&g, source, "vision_model.")?;
+        let (mut definition, mut roles) = backbone(&g, source, "vision_model.", DataType::Float32)?;
         // Classification reads patch tokens, not the normalized CLS pooler.
         for key in [
             "vision_model.post_layernorm.weight",
@@ -529,14 +531,15 @@ fn backbone<'a>(
     g: &Geometry,
     source: &'a AdmittedSafeTensors,
     prefix: &str,
+    storage: DataType,
 ) -> Result<(ClipDefinition, Roles<'a>)> {
     ensure!(
         source.tensors().count() <= 16_384,
         "CLIP checkpoint exceeds the 16384-tensor construction limit; select a smaller original model"
     );
     let name = |role: &str| format!("{prefix}{role}");
-    let mut roles = Roles::new(source, &name(PATCH), Some(DataType::Float32))
-        .context("bind CLIP vision patch convolution and original float32 storage")?;
+    let mut roles = Roles::new(source, &name(PATCH), Some(storage))
+        .context("bind CLIP vision patch convolution and original storage")?;
     let patch_weight = roles.take(&name(PATCH), &[g.hidden, 3, g.patch, g.patch])?;
     let class_token = roles.take(&name("embeddings.class_embedding"), &[g.hidden])?;
     let positions = roles.take(

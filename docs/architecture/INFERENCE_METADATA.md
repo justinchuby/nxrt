@@ -1,0 +1,226 @@
+# Inference metadata and workflow design
+
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:51:25-08:00`
+
+**Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
+
+For the running reader, use the [v2 reference](../../specs/INFERENCE_METADATA_V2.md)
+and [authoring guide](../genai/AUTHORING_GUIDE.md). The design below defines
+the next contract. It does not imply current reader or provider support.
+
+Give a host a text encoder, a denoiser and an image decoder. It can load
+all three and still have no idea how many times to invoke the denoiser,
+which estimate to carry forward, or whether to return a latent, an image
+or both. These decisions change the result. They must survive a move from
+a laptop to a server, even when every kernel and memory allocation changes.
+
+Inference metadata lets the author ship those decisions with the graphs.
+A compatible host can inspect a previously unseen composition, bind its
+inputs and run it using components it supports. A developer can also call
+a bare graph and own the loop in code. That path needs no metadata.
+
+## What travels with the model?
+
+```mermaid
+flowchart TD
+  A["Application or server"] --> I["Optional interface or driver"]
+  I --> P["Named program"]
+  A -->|direct typed call| P
+  P --> F["Calls with packaged function bodies"]
+  P --> W["Sequence, invoke, branch, loop, emit"]
+  F -->|expand or specialize| W
+  W --> G["Graph components"]
+  W --> H["Trusted host capabilities"]
+  G --> E["Execution providers"]
+  W --> T["Candidate state and publications"]
+  T --> C["Commit or abort one turn"]
+```
+
+A program describes how values become a result. Every entry is a peer.
+The package declares its components once. A host can prepare a subset,
+share immutable weights and choose different placements for different
+calls. Sharing a component does not share a conversation. The caller
+selects the state bundle. The scheduler and Resource Manager retain
+authority over execution and memory.
+
+| Change | Where it belongs |
+| --- | --- |
+| New model architecture or solver equation | Graph supplied by the author or importer |
+| Reusable control flow | Package-local function with typed parameters and a body |
+| New public method over existing tensor ports | Declarative application interface |
+| New interaction or external protocol | Independently versioned application driver |
+| A step needing a trusted service | Host component with explicit effects |
+| Better kernels, residency or replay | Provider and runtime plans |
+
+The boundaries follow what needs to change. A new task can use a familiar
+graph. A new graph can serve an existing task. Neither requires a central
+list of architectures or a plugin per model.
+
+## What does a known function buy us?
+
+A decoder loop contains useful information even before we know how to
+accelerate it. Its identity suggests a candidate. Its packaged body gives
+a compatible reader an executable reference. A template in Mobius can
+generate this definition, then disappear. No template engine is required
+at deployment.
+
+```mermaid
+flowchart TD
+  A["Resolve function, slots and component arguments"] --> B["Validate executable body and effects"]
+  B --> C{"Can a candidate preserve the whole call?"}
+  C -->|yes| D["Prepared loop executor"]
+  C -->|no| E{"Can it specialize a child region?"}
+  E -->|yes| F["Fast decoder and authored selector"]
+  E -->|no| G["Expand into primitive steps"]
+  D --> R["Recheck guards and resource grants"]
+  F --> R
+  G --> R
+  R --> T["Run inside the caller's turn"]
+```
+
+Consider the [worked generation loop](../../specs/inference/examples/generate.yaml).
+It takes a decoder and selector as component arguments. A GPU can replay
+the decoder while the caller's custom selector runs as a graph. If the
+selector adds a stop condition, a whole-loop executor must preserve it
+or decline the match. The same rule applies to an extra publication,
+a change in random draws or an unconsumed last token.
+
+The planner can also recognize a hand-authored region after proving the
+same semantics. Keep the original call boundary and the expanded view
+available during planning. Avoid making authors reverse-engineer a fusion
+pattern just to reach an optimized kernel.
+
+The [existing decoder builder](../../crates/nxrt-metadata/src/decoder_workflow.rs)
+already supports several iteration policies. These are candidates for
+specialization when their preconditions hold. The target reader has no
+required list of generation algorithms. A draft verifier needs its own
+proof of equivalent selection, state, delivery and effects. Batching
+requires row independence and a reversible mapping back to callers.
+
+## Why keep explicit control flow?
+
+Consider a speech model that produces a partial transcript, revises it and
+then finishes. The same tensor could be an internal hypothesis, a replacement
+for the visible transcript, or a new event. Knowing when the tensor becomes
+available does not tell a client which of those things happened.
+
+The [cyclic reactive dataflow proposal](https://github.com/justinchuby/nxrt/issues/2337)
+explored expressing recurrence through feedback edges. It was closed without
+adoption. For review, an author should be able to point to the exact
+initial value, stopping rule and publication site. With feedback alone,
+the reader would also need to reconstruct firing, termination and visibility
+rules. We keep those decisions explicit and let the compiler derive internal
+dependencies. There is one authored language.
+
+A function can group these choices without hiding them. A reader expands
+the call to inspect the exact steps. For a one-pass classifier, the
+[entire program](../../specs/inference/examples/classify.yaml) needs just
+`invoke` and `emit`.
+
+```text
+graph output        program value       published result      application
+     y ──invoke──► predictions ──emit──► scores ──mapping──► confidence
+```
+
+The application name creates no new numerical guarantee. If a score must
+be normalized, express the transformation in the graph or bind a contract
+that actually performs it.
+
+### Follow a value across iterations
+
+The existing [v2 image workflow](../../tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml#L582-L700)
+calls one denoiser with two different conditioning inputs. Guidance combines
+the predictions. The solver produces a fresh `latent.body`. A carry gives
+that value the role of `latent_state` on the next trip and at loop exit.
+
+```mermaid
+flowchart TD
+  S["Initialize latent and loop condition"] --> Q{"Active and within bound?"}
+  Q -->|yes| N["Denoise with both conditioning inputs"]
+  N --> G["Combine estimates and run solver"]
+  G --> C["Carry latent.body and loop.continue"]
+  C --> Q
+  Q -->|no| D["Decode latent_state"]
+  D --> E["Emit image and final latent"]
+```
+
+The [v3 forecast example](../../specs/inference/examples/forecast.yaml)
+uses the same idea. Its function forwards frame events and returns a final
+frame privately to a summary graph. The caller sees the series and score.
+Expanding the function must preserve both paths, including when paused.
+
+A zero-trip loop keeps the initial carried value. A component implements
+the solver equation. The interpreter needs no diffusion-specific step.
+The same structure can advance [weather forecasts](../../examples/inference_metadata/catalogue/14-weathernext-rollout.yaml).
+A scheduler may anticipate the final decoder and prepare its weights early.
+It must still respect the selected branch, state dependencies and output order.
+
+## What persists across calls?
+
+```text
+inside a program        value ───────────► one or many readers
+across iterations       initial ──► carry ──► next
+across invocations      slot v7 ──► graph ──► candidate v8
+                         │                       │
+                         └── abort keeps v7      └── commit publishes v8
+```
+
+Use the shortest lifetime that expresses the dependency. A speech decoder
+can use the encoder result throughout a loop without allocating a permanent
+slot. If a later turn must reuse a projection, bind it explicitly and
+retain its source identity. A new recording invalidates cached projections
+even when it has the same length. Rewinding generated text must preserve
+the original recording.
+
+Graph types and operators establish the transition. An input port without
+a successor is a reader. The same slot may have differently named ports
+on two graphs. The provider chooses a physical representation. A visibility
+rule alone grants no permission to discard history needed by another reader.
+A caller can initialize an opaque value directly or ask a compatible host
+to construct one. Ordinary tensor feedback remains expressible through
+typed values and carries.
+
+Groups declare management relationships. Permission to fork does not
+establish that a particular cut is available. Check all dependencies
+before moving a single member. A turn can publish changes across several
+groups. Output operations have their own semantics. A read and an event
+can happen together without advancing the state version. See
+[state and transactions](../../specs/INFERENCE_METADATA.md#state-and-transactions).
+
+## How does an application discover the model?
+
+```mermaid
+flowchart TD
+  A["Inspect program signatures"] --> B["Direct typed invocation"]
+  A --> C["Resolve declared public port mappings"]
+  A --> D["Match versioned interface contracts"]
+  H["Trusted application drivers"] --> D
+  B --> I["Describe each entry and its availability"]
+  C --> I
+  D --> I
+  I --> P["Prepare the selected program and check resources"]
+```
+
+In the generation package, a generic client can exchange token IDs.
+A text client needs a tokenizer and the declared completion contract.
+An optional driver can be absent without taking away the token program.
+A microphone, a network socket or an authenticated service still needs
+host approval. A package cannot grant itself authority.
+
+Keep three decisions separate. A driver interprets a task. A component
+provider resolves an executable step. An execution provider runs a graph
+region. Each can use the same identity and diagnostic conventions without
+sharing privileges. Bind actual calls once during preparation. A registered
+name that cannot run on the requested path should produce a reason before
+the turn begins.
+
+## What demonstrates portability?
+
+Freeze a reader and its providers. Give another author the core
+specification. Load a novel composition offline and compare it to a direct
+reference. Disable every specialized function executor and repeat. Then
+substitute one component, change a termination rule and remove an optional
+driver. The results should follow the new definitions, with only the
+dependent interface unavailable. Compare the next turn as well as the first
+output. See the [function cases](../../specs/inference/FUNCTIONS.md#conformance)
+and [application cases](../../specs/inference/INTERFACES.md#conformance).

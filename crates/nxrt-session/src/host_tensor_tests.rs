@@ -7,7 +7,7 @@ use nxrt_ir::{
     static_shape,
 };
 use nxrt_memory_api::{DeviceKey, Tier};
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
 use std::sync::{
     Arc,
     atomic::{AtomicBool, Ordering},
@@ -17,12 +17,12 @@ pub(crate) fn fixture(
     limit: u64,
 ) -> (
     Arc<CpuExecutionProvider>,
-    ProcessMemoryManager,
-    Arc<LedgerGovernor>,
+    AllocationRegistry,
+    Arc<MemoryLedger>,
     CpuBufferMemory,
 ) {
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         limit,

@@ -3,7 +3,7 @@
 use super::*;
 use crate::native_decode::{NativePastPortableLayout, NativeStateFileLimits};
 use crate::pipeline::{NativeGraphPortableLayout, WorkflowStateValue};
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::{
     io::{Read, Write},
@@ -173,7 +173,7 @@ fn scalar_bytes(n: usize) -> anyhow::Result<u64> {
         .checked_mul(4)
         .context("Native MTP scalar payload overflows")
 }
-fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
+fn reserve(memory: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
     memory.reserve(nxrt_memory_api::Tier::Host,bytes,crate::engine::Holder::NativeSessionSnapshot.role(),crate::engine::Holder::NativeSessionSnapshot.id())
         .context("admit complete Native MTP portable descriptors before allocating; release Host headroom")
 }
@@ -234,7 +234,7 @@ impl state::NativeMtpState {
         &self,
         model: &crate::engine::MtpModel,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeMtpPortableLayout> {
         limits.validate()?;
         model.validate_native_state(self)?;
@@ -590,7 +590,7 @@ pub(crate) fn validate<'a>(
     target: &'a NativeDecodeSession,
     layout: NativeMtpPortableLayout,
     limits: NativeStateFileLimits,
-    memory: &dyn MemoryGovernor,
+    memory: &dyn MemoryAuthority,
 ) -> anyhow::Result<ValidatedNativeMtpPortableLayout<'a>> {
     limits.validate()?;
     model.native_target_contract()?.validate(target)?;
@@ -710,7 +710,7 @@ pub(crate) fn read(
     target: &NativeDecodeSession,
     proof: ValidatedNativeMtpPortableLayout<'_>,
     reader: &mut impl Read,
-    memory: &dyn MemoryGovernor,
+    memory: &dyn MemoryAuthority,
     raw: Arc<MemoryLease>,
     publication: crate::native_file_publication::NativeFileReadLease,
 ) -> anyhow::Result<state::NativeMtpState> {

@@ -6,7 +6,7 @@ use std::{path::Path, sync::Arc};
 use nxrt_ep_api::{resources::ResourceDomain, sources::ResourceMappingAdmission};
 use nxrt_memory_api::DeviceKey;
 use nxrt_memory_api::source_mapping::ExternalMappingAdmission;
-use nxrt_memory_governor::{MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, MemoryAuthority};
 
 /// A best-effort planning result keeps the canonical store while predictions
 /// borrow its graph. Unsupported graph analysis remains nonfatal; external
@@ -80,8 +80,8 @@ pub(crate) struct NativeHostSources {
 }
 impl NativeHostSources {
     pub(crate) fn new(
-        manager: &ProcessMemoryManager,
-        governor: Arc<dyn MemoryGovernor + Send + Sync>,
+        manager: &AllocationRegistry,
+        governor: Arc<dyn MemoryAuthority + Send + Sync>,
     ) -> anyhow::Result<Self> {
         let authority = manager.register_authority(
             DeviceKey::HOST,
@@ -107,7 +107,7 @@ mod tests {
     use super::*;
     use nxrt_loader::WeightStore;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryLimits};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger, ProcessMemoryLimits};
 
     #[test]
     fn cpu_planning_retains_real_graph_error_for_final_ep_validation() -> anyhow::Result<()> {
@@ -170,8 +170,8 @@ mod tests {
             ),
             "{baseline}"
         );
-        let manager = ProcessMemoryManager::new()?;
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new()?;
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             8,
@@ -201,13 +201,13 @@ mod tests {
         let root = tempfile::tempdir().unwrap();
         let path = root.path().join("payload.bin");
         std::fs::write(&path, [7_u8; 16]).unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16,
             0,
         )));
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: 15,
             ..ProcessMemoryLimits::UNLIMITED
         })
@@ -249,7 +249,7 @@ mod worker_tests {
     use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
     use nxrt_loader::proto::onnx;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{HolderId, HostWorkspacePool, LeaseLedger, MemoryLedger};
     use nxrt_session::{InferenceSession, Tensor};
     use prost::Message;
 
@@ -262,13 +262,13 @@ mod worker_tests {
             .flat_map(f32::to_le_bytes)
             .collect::<Vec<_>>();
         std::fs::write(&path, payload).unwrap();
-        let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024 * 1024,
             0,
         )));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let policy = NativeHostSources::new(&manager, governor.clone())
             .unwrap()
             .mapping_admission();

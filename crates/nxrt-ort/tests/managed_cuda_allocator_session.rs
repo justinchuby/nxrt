@@ -5,9 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, OnceLock};
 
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{
-    LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
-};
+use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger, ProcessMemoryLimits};
 use nxrt_model_io::DataType;
 use nxrt_model_io::Value;
 use nxrt_ort::{
@@ -37,9 +35,9 @@ fn cuda_ready() -> bool {
 
 fn managed_cuda_config_with_manager(
     device_id: i32,
-    manager: ProcessMemoryManager,
+    manager: AllocationRegistry,
 ) -> ManagedCudaAllocatorConfig {
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::device(device_id as u32),
         1 << 33,
         0,
@@ -113,7 +111,7 @@ fn a_cuda_session_can_route_internal_and_external_allocations_through_the_manage
         return;
     }
 
-    let manager = ProcessMemoryManager::new().expect("process memory manager");
+    let manager = AllocationRegistry::new().expect("process memory manager");
     let env = Environment::new("managed-cuda-allocator-session").expect("env");
     let mut options = SessionOptions::with_execution_provider(ep_selection("cuda"));
     options.use_managed_cuda_allocator(managed_cuda_config_with_manager(0, manager.clone()));
@@ -188,7 +186,7 @@ fn a_cuda_session_can_route_internal_and_external_allocations_through_the_manage
 }
 
 #[test]
-fn registration_requires_the_exact_process_memory_manager() {
+fn registration_requires_the_exact_allocation_registry() {
     let _guard = ort_test_lock()
         .lock()
         .unwrap_or_else(|poisoned| poisoned.into_inner());
@@ -198,13 +196,13 @@ fn registration_requires_the_exact_process_memory_manager() {
     }
 
     let env = Environment::new("managed-cuda-manager-identity").expect("env");
-    let first_manager = ProcessMemoryManager::new().expect("first manager");
+    let first_manager = AllocationRegistry::new().expect("first manager");
     let first = managed_cuda_config_with_manager(0, first_manager);
     let mut options = SessionOptions::with_execution_provider(ep_selection("cuda"));
     options.use_managed_cuda_allocator(first);
     let session = Session::new(&env, &model, options).expect("first CUDA session");
 
-    let second_manager = ProcessMemoryManager::new().expect("second manager");
+    let second_manager = AllocationRegistry::new().expect("second manager");
     let second = managed_cuda_config_with_manager(0, second_manager);
     let mut incompatible = SessionOptions::with_execution_provider(ep_selection("cuda"));
     incompatible.use_managed_cuda_allocator(second);
@@ -230,7 +228,7 @@ fn failed_registration_rolls_back_manager_records() {
         return;
     }
 
-    let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+    let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
         device_bytes: 0,
         host_bytes: u64::MAX,
         disk_bytes: u64::MAX,
@@ -260,7 +258,7 @@ fn device_loss_listener_remains_registered_strongly() {
         return;
     }
 
-    let manager = ProcessMemoryManager::new().expect("manager");
+    let manager = AllocationRegistry::new().expect("manager");
     let config = managed_cuda_config_with_manager(0, manager.clone());
     let env = Environment::new("managed-cuda-listener-retention").expect("env");
     let mut options = SessionOptions::with_execution_provider(ep_selection("cuda"));

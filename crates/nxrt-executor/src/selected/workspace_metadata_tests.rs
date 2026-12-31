@@ -1169,7 +1169,7 @@ fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
     for case in 0..9 {
         let mut fixture = RebindFixture::new();
         if case == 8 {
-            let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
+            let manager = nxrt_memory_governor::AllocationRegistry::new().unwrap();
             fixture.resources = Some(Arc::new(
                 nxrt_ep_api::resources::ExecutionResources::new(
                     nxrt_ep_api::resources::ResourceDomain::new(&manager),
@@ -1208,7 +1208,7 @@ fn graph_kernel_rekey_refuses_changed_cold_context_facts_and_constant_mask() {
                     crate::SelectedGraph::new(graph, Arc::clone(fixture.graph.weights()));
             }
             6 => {
-                let manager = nxrt_memory_governor::ProcessMemoryManager::new().unwrap();
+                let manager = nxrt_memory_governor::AllocationRegistry::new().unwrap();
                 fixture.resources = Some(Arc::new(
                     nxrt_ep_api::resources::ExecutionResources::new(
                         nxrt_ep_api::resources::ResourceDomain::new(&manager),

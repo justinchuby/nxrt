@@ -12,7 +12,14 @@ if [[ ! -f "$SCOPED_PATCH" ]]; then
 fi
 SCOPED_PATCH_SHA256="$(shasum -a 256 "$SCOPED_PATCH" | cut -d ' ' -f 1)"
 PREFIX="${1:-$PWD/.deps/mlx-scoped}"
-BUILD_ROOT="${MLX_BUILD_ROOT:-${TMPDIR:-/tmp}/onnxruntime-mlx-${MLX_COMMIT}-${MLXC_COMMIT}-${SCOPED_PATCH_SHA256:0:16}}"
+# Commit overrides require the matching archive digest. Never reuse a source
+# tree or CMake cache from an earlier invocation.
+MLX_SHA256="${MLX_SHA256:-391b1e41414cddebe7a4fb5c55bf193ea5edd70e26adcfb0e1d6a5e5e86ec34a}"
+MLXC_SHA256="${MLXC_SHA256:-55014245c4ba580c44a1e98a59c514c5e51732ad8f2485fb7ccc7781a17bac6f}"
+[[ "$MLX_COMMIT" =~ ^[0-9a-f]{40}$ && "$MLXC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
+  echo "MLX source revisions must be full commit IDs" >&2
+  exit 1
+}
 STAMP="$PREFIX/.onnxruntime-mlx-deps"
 
 verify_install() {
@@ -30,6 +37,8 @@ verify_install() {
     grep -qx "MLX_VERSION=${MLX_VERSION}" "$STAMP" &&
     grep -qx "MLX_COMMIT=${MLX_COMMIT}" "$STAMP" &&
     grep -qx "MLXC_COMMIT=${MLXC_COMMIT}" "$STAMP" &&
+    grep -Fxq "MLX_SHA256=$MLX_SHA256" "$STAMP" &&
+    grep -Fxq "MLXC_SHA256=$MLXC_SHA256" "$STAMP" &&
     grep -qx "SCOPED_PATCH_SHA256=${SCOPED_PATCH_SHA256}" "$STAMP" &&
     grep -q "class MLX_API ScopedAllocator" "$PREFIX/include/mlx/allocator.h" &&
     [[ -f "$PREFIX/lib/libmlx.dylib" ]] &&
@@ -41,9 +50,13 @@ fetch_github_archive() {
   local repo="$1"
   local commit="$2"
   local destination="$3"
-  mkdir -p "$destination"
-  curl -fsSL "https://github.com/${repo}/archive/${commit}.tar.gz" \
-    | tar xz -C "$destination" --strip-components=1
+  local digest="$4"
+  [[ "$digest" =~ ^[0-9a-f]{64}$ ]] || { echo "Invalid SHA-256 for $repo" >&2; exit 1; }
+  local archive="$destination.tar.gz"
+  curl -qfsSL --proto '=https' --retry 3 "https://codeload.github.com/${repo}/tar.gz/${commit}" -o "$archive"
+  echo "$digest  $archive" | shasum -a 256 -c -
+  mkdir "$destination"
+  tar xzf "$archive" -C "$destination" --strip-components=1
 }
 
 if verify_install; then
@@ -55,6 +68,10 @@ if [[ -d "$PREFIX" ]] && [[ -n "$(find "$PREFIX" -mindepth 1 -print -quit)" ]]; 
   exit 1
 fi
 
+parent="${MLX_BUILD_ROOT:-${TMPDIR:-/tmp}}"
+mkdir -p "$parent"
+BUILD_ROOT="$(mktemp -d "$parent/nxrt-mlx.XXXXXXXX")"
+trap 'rm -rf -- "$BUILD_ROOT"' EXIT
 SOURCE="$BUILD_ROOT/source"
 MLX_SOURCE="$BUILD_ROOT/mlx-source"
 FMT_SOURCE="$BUILD_ROOT/fmt-source"
@@ -63,20 +80,20 @@ GGUFLIB_SOURCE="$BUILD_ROOT/gguflib-source"
 METAL_CPP_ROOT="$BUILD_ROOT/metal-cpp-source"
 METAL_CPP_SOURCE="$METAL_CPP_ROOT/metal-cpp"
 BUILD="$BUILD_ROOT/build"
-fetch_github_archive "ml-explore/mlx-c" "$MLXC_COMMIT" "$SOURCE"
-fetch_github_archive "ml-explore/mlx" "$MLX_COMMIT" "$MLX_SOURCE"
+fetch_github_archive "ml-explore/mlx-c" "$MLXC_COMMIT" "$SOURCE" "$MLXC_SHA256"
+fetch_github_archive "ml-explore/mlx" "$MLX_COMMIT" "$MLX_SOURCE" "$MLX_SHA256"
 # Apply only the reviewed downstream patch to this fresh immutable source pin.
 # Never mutate an upstream checkout or accept a partially applied patch.
 export GIT_CEILING_DIRECTORIES="$(cd "$BUILD_ROOT" && pwd -P)"
 git -C "$MLX_SOURCE" apply --check "$SCOPED_PATCH"
 git -C "$MLX_SOURCE" apply "$SCOPED_PATCH"
 grep -q "class MLX_API ScopedAllocator" "$MLX_SOURCE/mlx/allocator.h"
-fetch_github_archive "fmtlib/fmt" "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f" "$FMT_SOURCE"
-fetch_github_archive "nlohmann/json" "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03" "$JSON_SOURCE"
-fetch_github_archive "antirez/gguf-tools" "8fa6eb65236618e28fd7710a0fba565f7faa1848" "$GGUFLIB_SOURCE"
+fetch_github_archive "fmtlib/fmt" "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f" "$FMT_SOURCE" "2bc1fe4a5b6d5d6a614239b4ca1d520e66e152a02d3d262684d26dfd6ab3438a"
+fetch_github_archive "nlohmann/json" "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03" "$JSON_SOURCE" "0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a"
+fetch_github_archive "antirez/gguf-tools" "8fa6eb65236618e28fd7710a0fba565f7faa1848" "$GGUFLIB_SOURCE" "9e30bc1eb82cc2231150d39ce37dcdd6f844d6994fba18da83fc537a487ba86f"
 
 metal_cpp_archive="$BUILD_ROOT/metal-cpp_26.zip"
-curl -fsSL "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip" \
+curl -qfsSL --proto '=https' "https://developer.apple.com/metal/cpp/files/metal-cpp_26.zip" \
   -o "$metal_cpp_archive"
 echo "4df3c078b9aadcb516212e9cb03004cbc5ce9a3e9c068fa3144d021db585a3a4  $metal_cpp_archive" \
   | shasum -a 256 -c -
@@ -101,6 +118,8 @@ cmake --install "$BUILD"
   echo "MLX_VERSION=${MLX_VERSION}"
   echo "MLX_COMMIT=${MLX_COMMIT}"
   echo "MLXC_COMMIT=${MLXC_COMMIT}"
+  echo "MLX_SHA256=$MLX_SHA256"
+  echo "MLXC_SHA256=$MLXC_SHA256"
   echo "SCOPED_PATCH_SHA256=${SCOPED_PATCH_SHA256}"
 } > "$STAMP"
 verify_install

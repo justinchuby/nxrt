@@ -1,11 +1,9 @@
 # Pressure Protocol Implementation (Phase-1 slice 1a)
 
-> [Resource ownership target](../architecture/decisions/hosting.md#breaking-changes-and-preserved-contracts)
-> supersedes the controller names below. They identify existing mechanisms
-> and protocol mappings. Keep pressure, cancellation and release guarantees
-> when consolidating memory grants under the Resource Manager.
+The optional `pressure` feature of `nxrt-memory-governor` owns host tickets.
+See [resource ownership](../architecture/decisions/hosting.md#breaking-changes-and-preserved-contracts).
 
-Implements the **Ticketed Non-Blocking Pressure Protocol** (`HostGovernor`,
+Implements the **Ticketed Non-Blocking Pressure Protocol** (`HostLedger`,
 `docs/memory/MEMORY_ARCHITECTURE.md` §5.3.1/§5.3.2) plus a reusable, protocol-agnostic
 conformance-trace framework. Conforms to `specs/tla/PressureProtocol.tla` and the
 `specs/tla/REFINEMENT.md` contract, **revision 2**.
@@ -31,14 +29,13 @@ The **envelope + identity types are normal public API**; only the checker harnes
 is feature-gated so downstream production code links the envelope cheaply while
 test crates opt into `features = ["conformance"]`.
 
-### Deliverable B — `crates/nxrt-scheduler` (extended, not rewritten)
+### Host memory implementation in `crates/nxrt-memory-governor`
 
-| File | Change |
+| File | Responsibility |
 |------|--------|
-| `src/pressure.rs` | **New.** Full `HostGovernor`, `Ledger`, `PressureTicket`, `CancelMailbox`, arbitration, trace emission, `snapshot()`. |
-| `src/governor.rs` | Added 5 `ResourceError` variants (`InvalidHostRequest`, `HostQuotaDenied`, `HostPressureTimeout`, `HostReconfigurationInvalidated`, `HostLedgerInvariant`). `DeviceGovernor` untouched. |
-| `src/lib.rs` | `pub mod pressure;` + re-exports. |
-| `tests/pressure_conformance.rs` | **New.** Independent `PressureProtocol` reducer + seeded campaigns + checker self-tests + blocking-wait smoke test. |
+| `src/pressure.rs` | HostLedger, PressureError, tickets, cancellation, arbitration, trace emission and snapshots |
+| `src/pressure/account.rs` | HostAccount implements MemoryAuthority with whole-allocation returns |
+| `src/pressure/conformance.rs` | Independent reducer, seeded campaigns, checker self-tests and blocking waits |
 
 ## Concurrency substrate
 
@@ -82,7 +79,7 @@ delegates to the governor's `try_claim`.
 
 Ledger mutations use checked arithmetic (`checked_add`/`checked_sub`); any
 overflow / negative-headroom / duplicate-identity / snapshot-mismatch is a hard
-`ResourceError::HostLedgerInvariant`.
+`PressureError::HostLedgerInvariant`.
 
 ## Invariants enforced
 
@@ -112,7 +109,7 @@ steal bytes already reserved for an older ticket.
 
 | Gate (REFINEMENT.md §Verification Gates) | Status |
 |------|--------|
-| 1. **Model gate** (exhaustive TLC on `.cfg`) | **Deferred to CI.** No `tla2tools.jar` present and `TLA2TOOLS_JAR` unset in this environment; per task constraints TLA/Java tooling must not be installed. `specs/tla/check.sh` must run in CI. Rust conformance campaigns are the implementation-side gate meanwhile. |
+| 1. **Model gate** (exhaustive TLC on `.cfg`) | [Protocol CI](../../.github/workflows/protocol-models.yml) checks `PressureProtocol` and the missing-charge mutation. |
 | 2. **Mapping gate** | **Pass** — table above. |
 | 3. **Conformance gate** | **Pass** — deterministic seeded campaigns emit lossless traces accepted by the independent `ReplayChecker`; invariants re-checked after every transition; leftover active tickets rejected at trace end. |
 | 4. **Invariant gate** | **Pass** — `snapshot()` independently recomputes ledger invariants. |
@@ -121,7 +118,7 @@ steal bytes already reserved for an older ticket.
 
 ## Conformance campaigns (tests ARE the deliverable)
 
-`tests/pressure_conformance.rs` contains an **independent** `PressureProtocol`
+`src/pressure/conformance.rs` contains an **independent** `PressureProtocol`
 reducer (does NOT reuse the implementation's transition code — shares only the
 identity/event type definitions from Deliverable A) plugged into the generic
 `ReplayChecker` harness. Campaigns are deterministic and seeded (`SplitMix64`

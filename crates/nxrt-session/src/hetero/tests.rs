@@ -341,13 +341,13 @@ fn mlx_governed_device_cuts_survive_pressure_and_session_teardown() {
     };
     use nxrt_ep_api::abi::{GovernedDeviceMemory, PluginDeviceIo};
     use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
-    use nxrt_memory_governor::{HolderId, LeaseLedger, LedgerGovernor, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, LeaseLedger, MemoryAuthority, MemoryLedger};
 
     let path = std::env::var_os("NXRT_MLX_PLUGIN_PATH").expect("set the trusted MLX plugin path");
     let weights = weights();
     let cpu = linked_compile_only_cpu(&weights, OnnxLoadLimits::default());
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 1 << 20, 0, 0);
-    let governor = Arc::new(LedgerGovernor::new(ledger.clone()));
+    let governor = Arc::new(MemoryLedger::new(ledger.clone()));
     let graph = build_chain(&["Neg", "Relu", "Neg"]);
     let [head, bridge, tail] = graph.topological_order().unwrap().try_into().unwrap();
     let mixed = PlacementControl::new()
@@ -358,7 +358,7 @@ fn mlx_governed_device_cuts_survive_pressure_and_session_teardown() {
             GovernedDeviceMemory::new(0, governor.clone()).unwrap()
         } else {
             let other = LeaseLedger::new_for_device(DeviceKey::device(ordinal), 1 << 20, 0, 0);
-            GovernedDeviceMemory::new(ordinal, Arc::new(LedgerGovernor::new(other))).unwrap()
+            GovernedDeviceMemory::new(ordinal, Arc::new(MemoryLedger::new(other))).unwrap()
         };
         // SAFETY: the hardware runner supplies the trusted first-party MLX
         // image with fenced device tensors and independent compiled plans.

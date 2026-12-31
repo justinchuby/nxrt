@@ -17,7 +17,7 @@ use nxrt_ir::{Attribute, DataType, Graph, Node, NodeId, ValueId, WeightRef, stat
 
 use nxrt_ir::weight_layout::{ExpertStorageOrder, ExpertTensorLayout, WeightRegionCatalog};
 use nxrt_memory_api::DeviceKey;
-use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor};
+use nxrt_memory_governor::{LeaseLedger, MemoryAuthority, MemoryLedger};
 
 const EXPERTS: usize = 4;
 const EXPERT_BYTES: usize = 2 << 20;
@@ -97,7 +97,7 @@ impl Drop for GateGuard {
 
 fn provider_or_skip(label: &str) -> Option<CudaExecutionProvider> {
     let ledger = LeaseLedger::new_for_device(DeviceKey::device(0), 1 << 30, 1 << 30, 0);
-    let governor: Arc<dyn MemoryGovernor + Send + Sync> = Arc::new(LedgerGovernor::new(ledger));
+    let governor: Arc<dyn MemoryAuthority + Send + Sync> = Arc::new(MemoryLedger::new(ledger));
     let policy = DeviceOffloadPolicy {
         enabled: true,
         device_budget_bytes: Some(64 << 20),

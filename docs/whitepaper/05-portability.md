@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 Part II follows **NXRT**, an inference runtime that loads models and
 executes them on CPUs, GPUs and specialized accelerators. It has two roles
@@ -30,6 +30,11 @@ required capabilities. When a requirement cannot be met, the useful answer
 names it and explains what the caller can change. Portability includes the
 ability to find out where a model will fail before committing a request.
 
+What exactly does the author describe? A graph can say how to compute
+one prediction. **Inference metadata** can say how to turn predictions
+into a result. A host can discover the entry points, follow the declared
+workflow and choose a local execution plan for each component.
+
 ## Two moments of optimization
 
 During development, agents search over programs. During inference,
@@ -50,6 +55,112 @@ to repeat that search. The developer can ship the kernel with a precise
 eligibility rule. At invocation time the device checks the few facts that
 determine whether it can safely use the result.
 
+## Who writes the inference loop?
+
+Imagine receiving three perfectly valid graphs for a text encoder, a
+denoiser and an image decoder. You can execute each one. Can you generate
+the image the author intended? Which graph runs twice per step? Which
+value survives the iteration? When is an image ready to return?
+
+Someone has to supply those answers. An application can own the loop.
+A specialized engine can ship one. NXRT also lets the **model package
+carry the procedure** so that a compatible runtime can orchestrate it
+without a new model-family handler. This is what we mean by a
+**self-describing model**.
+
+[Inference metadata](../architecture/INFERENCE_METADATA.md) gives the
+model a contract beyond any individual graph. A program describes
+typed inputs and outputs, component calls,
+control flow, state carried between steps and the values to publish.
+The [interpreter](../genai/PIPELINE.md) understands a small vocabulary.
+It can invoke a component, sequence calls, branch, loop and emit results.
+Components supply the math, including policy decisions such as how to
+update a latent or test a stopping condition.
+
+### Can a runtime optimize a loop it has never seen?
+
+Suppose a researcher ships a new way to select the next token. A runtime
+knows how to run the decoder efficiently but has no built-in support for
+the new selection rule. Should the researcher wait for the next release?
+
+The proposed [Workflow Function](../../specs/inference/FUNCTIONS.md) ships
+the procedure with the model. One host expands it. Another accelerates the
+decoder and runs the unfamiliar selector as written. A third may replace
+the entire loop after checking the definition and its observable behavior.
+Changing the body without changing its name must never bypass that check.
+
+The body also gives an agent a reference against which to test a new plan.
+Two implementations may return identical text yet disagree about which
+token the history has consumed. Continue the conversation for one more
+turn and that hidden difference becomes visible.
+
+### Read one iteration
+
+Follow the [converted ComfyUI fixture](../../examples/comfyui-import/README.md).
+Its importer understands the source format. Once imported, the following
+choices are visible in the [workflow itself](../../tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml#L582-L700).
+
+```mermaid
+flowchart TD
+  A["Set up schedule, noise and both text encodings"] --> L{"Continue within the step limit?"}
+  L -->|yes| S["Prepare the current sample and step"]
+  S --> U["Denoiser with negative conditioning"]
+  S --> C["Denoiser with positive conditioning"]
+  U --> G["Combine both estimates using guidance"]
+  C --> G
+  G --> P["Solver computes the next latent"]
+  P --> T["Carry latent and continuation decision"]
+  T --> L
+  L -->|no| D["Decode the final latent"]
+  D --> O["Emit image and latent"]
+```
+
+The two denoiser boxes are calls to the same component. The arrows show
+dependencies. They imply neither parallel execution nor two copies of the
+weights. Here is the loop's actual state binding, excerpted from the fixture.
+
+```yaml
+continue_when: loop_0_active
+max_iterations: request.max_iterations
+carried:
+- cell: latent_state
+  next: latent.body
+- cell: loop_0_active
+  next: loop.continue
+```
+
+The solver produces `latent.body`. On the next iteration it becomes
+`latent_state`. On exit the decoder reads that same logical state. The
+package specifies the dependency. The runtime can choose buffers, fuse
+eligible work and place components on different devices while preserving
+the result. The fixture uses tiny graphs to make the wiring inspectable.
+
+### Change the task without changing the interpreter
+
+| Example declaration | What repeats? | What leaves the workflow? |
+| --- | --- | --- |
+| [Protein encoder](../../examples/inference_metadata/catalogue/12-esm2-protein-encoder.yaml) | Nothing. Invoke the encoder once. | Residue embeddings |
+| [Speech encoder and decoder](../../examples/inference_metadata/catalogue/04-whisper-encoder-decoder.yaml) | Nothing in this entry. Decoder inputs come from the caller. | Logits, with no promise of live captions |
+| [Image generation](../../tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml) | Denoising and solver updates | Decoded image and final latent |
+| [Weather rollout](../../examples/inference_metadata/catalogue/14-weathernext-rollout.yaml) | Advance atmospheric state under a step bound | Forecast |
+
+These are examples of expressible procedures. Each deployment must still
+supply compatible components and satisfy their requirements. A new solver
+that fits the existing contracts can travel as a component. A new effect
+that the interpreter cannot represent requires a contract change. That
+is the distinction between the two development loops in [chapter 4](04-evolution.md).
+
+### Where other designs put the loop
+
+[ONNX Runtime GenAI](https://onnxruntime.ai/docs/genai/reference/config.html)
+already describes decoder pipelines, submodels and port mappings.
+[GGUF](https://github.com/ggml-org/ggml/blob/master/docs/gguf.md) carries
+structured metadata too. In the [llama.cpp simple client](https://github.com/ggml-org/llama.cpp/blob/master/examples/simple/simple.cpp),
+the caller drives decoding, sampling and the end-of-generation check.
+The useful comparison is which decisions an author can change by shipping
+a different package. NXRT aims to make even the loop, its carried values
+and its publication points portable across tasks.
+
 ## What travels with the model
 
 An importer knows how to read a source format. Reusable model code in
@@ -60,9 +171,10 @@ knowing which importer produced it.
 
 A developer can invoke a graph directly and own the loop. A distributor can
 supply a self-contained package with graph components, weights, workflow,
-tokenizer, templates and other required assets. A packaged entrypoint tells
-a compatible host how to run the model without custom application code.
-Both routes should reach the same underlying computation.
+tokenizer, templates and other required assets. That makes the package
+**self-contained**. Every byte could be present and the caller could still
+be left guessing which graph runs next. The entry contract and workflow
+make it **self-describing**. Both routes should reach the same computation.
 
 Consider a text-only request to a multimodal package. A seekable
 `.nxrtpackage` archive can expose a stored weight range without unpacking

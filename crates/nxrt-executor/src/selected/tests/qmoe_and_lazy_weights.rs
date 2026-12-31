@@ -5042,10 +5042,10 @@ fn static_qmoe_with_optional_decline_tail(include_decline_tail: bool) -> Graph {
 fn strict_cuda_failed_build_rolls_back_real_qmoe_producer_and_preserves_sibling() {
     use nxrt_ep_api::executor_artifacts::ExecutorRouteResidencyConfig;
     use nxrt_ep_cuda::weight_paging::DeviceOffloadPolicy;
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor};
+    use nxrt_memory_governor::{LeaseLedger, MemoryLedger};
 
-    let governor: Arc<dyn nxrt_memory_governor::MemoryGovernor + Send + Sync> =
-        Arc::new(LedgerGovernor::new(LeaseLedger::new(8 << 30, 0, 0)));
+    let governor: Arc<dyn nxrt_memory_governor::MemoryAuthority + Send + Sync> =
+        Arc::new(MemoryLedger::new(LeaseLedger::new(8 << 30, 0, 0)));
     let policy = DeviceOffloadPolicy {
         enabled: true,
         device_budget_bytes: Some(8 << 30),

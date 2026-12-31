@@ -180,7 +180,7 @@ pub(super) fn eviction_made_committed_progress(
 
 pub(super) fn vmm_committed_authority_matches(
     allocator: &crate::vmm_allocator::CudaVmmAllocator,
-    governor: &dyn nxrt_memory_governor::MemoryGovernor,
+    governor: &dyn nxrt_memory_governor::MemoryAuthority,
 ) -> bool {
     allocator.committed_byte_authority() == Some(governor.authority_id(Tier::Device))
 }

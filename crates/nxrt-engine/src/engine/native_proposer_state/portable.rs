@@ -1,7 +1,7 @@
 //! Portable codecs for exactly the independently loaded Native proposer.
 use super::*;
 use crate::native_decode::NativeStateFileLimits;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 use std::sync::Arc;
@@ -88,7 +88,7 @@ impl NativeProposerState {
         &self,
         model: Option<&NativeProposerModel>,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativeProposerPortableLayout> {
         self.validate(model)?;
         match (self, model) {
@@ -133,7 +133,7 @@ impl NativeProposerState {
         target: &'a crate::native_decode::NativeDecodeSession,
         layout: NativeProposerPortableLayout,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<ValidatedNativeProposerPortableLayout<'a>> {
         match (model, layout) {
             (
@@ -168,7 +168,7 @@ impl NativeProposerState {
         target: &crate::native_decode::NativeDecodeSession,
         proof: ValidatedNativeProposerPortableLayout<'_>,
         reader: &mut impl Read,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         raw_metadata: Arc<MemoryLease>,
         publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<Self> {

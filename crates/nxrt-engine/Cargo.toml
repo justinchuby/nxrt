@@ -57,6 +57,7 @@ name = "native_cuda_default_off_state_capture_gpu"
 required-features = ["native-cuda"]
 
 [features]
+host-pressure = ["nxrt-memory-governor/pressure"]
 # Deterministic observation of actual interpreted/speculative selection; no output substitution.
 workflow-test-support = []
 default = ["cuda-13000"]

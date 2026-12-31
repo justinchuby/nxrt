@@ -2,7 +2,7 @@
 use super::node_state::NativeNodeStateLayout;
 use super::*;
 use nxrt_memory_api::Tier;
-use nxrt_memory_governor::{MemoryGovernor, MemoryLease};
+use nxrt_memory_governor::{MemoryAuthority, MemoryLease};
 use serde::{Deserialize, Serialize};
 use std::io::{Read, Write};
 
@@ -71,7 +71,7 @@ struct CpuSpec {
     shape: Vec<usize>,
 }
 
-fn reserve(memory: &dyn MemoryGovernor, bytes: u64) -> anyhow::Result<MemoryLease> {
+fn reserve(memory: &dyn MemoryAuthority, bytes: u64) -> anyhow::Result<MemoryLease> {
     memory.reserve(Tier::Host, bytes, crate::engine::Holder::NativeSessionSnapshot.role(),
         crate::engine::Holder::NativeSessionSnapshot.id())
         .context("reserve bounded Native state file buffers; increase the host memory budget or use a smaller state file")
@@ -106,7 +106,7 @@ impl NativePastSnapshot {
     pub(crate) fn portable_layout(
         &self,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<NativePastPortableLayout> {
         limits.validate()?;
         anyhow::ensure!(
@@ -278,7 +278,7 @@ impl NativeDecodeSession {
         &self,
         validated: ValidatedNativePastPortableLayout<'_>,
         reader: &mut impl Read,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
         raw_metadata: Arc<MemoryLease>,
         publication: crate::native_file_publication::NativeFileReadLease,
     ) -> anyhow::Result<NativePastSnapshot> {
@@ -590,7 +590,7 @@ impl NativeDecodeSession {
         &self,
         layout: NativePastPortableLayout,
         limits: NativeStateFileLimits,
-        memory: &dyn MemoryGovernor,
+        memory: &dyn MemoryAuthority,
     ) -> anyhow::Result<ValidatedNativePastPortableLayout<'_>> {
         limits.validate()?;
         anyhow::ensure!(

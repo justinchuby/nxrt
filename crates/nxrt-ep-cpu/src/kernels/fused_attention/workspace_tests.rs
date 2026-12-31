@@ -169,7 +169,7 @@ fn attention_scores_and_result_share_one_governed_owner_without_warm_issuer_call
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::{CapacityRange, ExecutionProvider};
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     use std::sync::Arc;
     let kernel = FusedAttentionKernel {
         backend: crate::backend::CpuBackend::from_env().unwrap(),
@@ -192,7 +192,7 @@ fn attention_scores_and_result_share_one_governed_owner_without_warm_issuer_call
         .unwrap();
     assert_eq!(req.capacity.minimum(), 32);
     let books = Arc::new(RecordingGovernor::new_host(32));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         crate::CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())

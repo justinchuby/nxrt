@@ -1,6 +1,6 @@
 # Usage validators for public contracts
 
-Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-31T07:33:42-08:00`
+Created `2026-12-30T23:43:19-08:00` · Last updated `2026-12-31T07:57:07-08:00`
 
 **Decision.** Exercise reusable contracts through real consumers. A usage
 validator is a workload and a caller with a goal, such as an existing client
@@ -24,7 +24,7 @@ Playground      CLI / embedded app           external clients
 ```
 
 Choose the appropriate public layer. A server may call the
-[serving API](../../RUST_SERVING.md) directly. A graph client can bypass
+[serving API](../../server/RUST_SERVING.md) directly. A graph client can bypass
 the engine. Neither needs to simulate a mobile application.
 
 - **Protocol adapter.** Authenticate, decode requests, translate wire

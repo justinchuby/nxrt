@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -62,7 +62,13 @@ Keep bare graph Session and InvocationSession usable without inference metadata 
 
 ## Three views of one contract
 
-1. **Authored facts.** The importer declares graph components, application inputs, defaults, typed constraints, assets, control flow, state, publication and outputs in [inference metadata](../../crates/nxrt-metadata/src/schema/ir.rs). Existing [task profiles and extensions](../../crates/nxrt-metadata/src/schema/package.rs) give those facts domain meaning. A profile can bind several programs, such as an acoustic encoder and text decoder. Never infer their relationship from names.
+The target [Application Interface Contract](../../specs/inference/INTERFACES.md)
+supports direct program calls, declarative port mappings and independently
+versioned drivers. New tasks should compose these mechanisms. A driver can
+bind several program roles, such as an acoustic encoder and text decoder.
+The current reader uses [v2 profiles](../../crates/nxrt-metadata/src/schema/package.rs).
+
+1. **Authored facts.** A program owns its inputs, defaults, control flow, state and publication. An interface maps its public ports or declares typed driver roles. Never infer their relationship from names.
 2. **Resolved interface.** Rust projects immutable descriptors from those facts and registered drivers. A descriptor answers what the caller can send and receive. Its logical keys need not be tensor names. A driver can expose one PCM input for a pair of tensor programs. Keep the underlying tensor interface independently discoverable when valid. Do not serialize a second copy of the workflow schema.
 3. **Availability now.** Intersect the contract with installed features, EP capabilities, resource policy and requested options. Report supported choices and structured reasons for excluded choices. Inspection can report unknown until preparation. Admission is rechecked at prepare and relevant run boundaries. An estimate reserves no memory.
 
@@ -175,7 +181,7 @@ inspected package (identity + descriptors)
 
 ## Several models in one application
 
-**Target.** A simple application uses direct execution or sets a host
+**Rust.** A simple application uses direct execution or sets a host
 memory limit. Advanced callers can bind the same `ResourceManager` to
 multiple hosts and direct loads before preparation. Cloning the handle
 shares capacity accounting. Payload access and state sharing require
@@ -218,21 +224,18 @@ client releases its interest. Unloading an entry drains its runs. Closing
 a host leaves an externally owned budget available to other users.
 Both paths inspect the same local package and expose the same supported
 tasks, stream events and commit semantics. Downloading from Hugging Face
-is optional. The managed API below is a proposal for bindings.
+is optional. See the [Rust guide](../server/RUST_SERVING.md#host-local-packages)
+for the runnable assistant. The managed host currently lives in Rust.
+Mobile callers can share the concurrency limiter.
 
-**Target API sketch.** Let the host inject the same manager before
-preparation charges any weights. Carry the binding through preparation,
-driver creation and internal component calls. Keep task methods simple.
-
-```text
-resources = ResourceManager.builder().hostMemory(ram).build()
-host  = Runtime.builder().resources(resources).build()
-asr   = host.load(speechPackage)
-lm    = host.load(languagePackage)
-tts   = host.load(voicePackage)
-text  = asr.transcribe(clip)
-reply = lm.generate(text)
-audio = tts.synthesize(reply)
+```rust
+let resources = ResourceManager::host_memory(ram)?;
+let host = Runtime::builder().resources(resources.clone()).build().await?;
+let asr = host.inspect_package(speech_path, &registry)?
+    .resolve(None, (acoustic::ID, 1))?.finite().await?;
+let text = asr.transcribe(clip, 8000).await?;
+asr.unload().await?;
+host.shutdown().await?;
 ```
 
 Independent packages retain separate workflows and histories. The caller

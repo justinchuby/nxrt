@@ -62,7 +62,7 @@ jobs:
     outputs:
       heavy: ${{ steps.heavy.outputs.heavy }}
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           sparse-checkout: .github/scripts
           persist-credentials: false
@@ -93,10 +93,11 @@ jobs:
           || '[{"os":"ubuntu-24.04","backend":"opencl","library":"libnxrt_drift_opencl.so"},{"os":"windows-2025","backend":"opencl","library":"nxrt_drift_opencl.dll"},{"os":"macos-15","backend":"metal","library":"libnxrt_drift_metal.dylib"}]') }}
 
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google-ai-edge/ml-drift
           ref: ${{ env.DRIFT_REVISION }}
@@ -131,7 +132,7 @@ jobs:
         run: |
           "$DRIFT_CRATE/native/build-backend.sh" "$DRIFT_CHECKOUT" opengl_es \
             drift-runtime/libnxrt_drift_opengl_es.so -- --jobs=4
-      - uses: actions/setup-python@v7
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7
         with:
           python-version: "3.12"
       - name: Build relocatable Drift plugin and install the platform wheel
@@ -230,13 +231,28 @@ jobs:
             drift::graph::math29::tests::metal_math29
             drift::graph::math29::tests::metal_math29_half
             drift::graph::math29::tests::metal_projected_gate_preserves_both_rounding_points
-            drift::graph::metal_batched_attention_keeps_query_pairs_and_kv_groups
-            drift::graph::metal_flat_float_filter_preserves_padded_edges_and_channel_tiles
-            drift::graph::metal_packed_add_broadcasts_without_widened_buffers
-            drift::graph::metal_matrix_right_operand_preserves_dense_rows_and_tails
-            drift::graph::metal_matrix_profile_keeps_only_aligned_imports
+            drift::graph::tests::metal_batched_attention_keeps_query_pairs_and_kv_groups
+            drift::graph::tests::metal_flat_float_filter_preserves_padded_edges_and_channel_tiles
+            drift::graph::tests::metal_packed_add_broadcasts_without_widened_buffers
+            drift::graph::tests::metal_matrix_right_operand_preserves_dense_rows_and_tails
+            drift::graph::tests::metal_matrix_profile_keeps_only_aligned_imports
             drift::tests::decoder_block::metal_matrix_input_rebinds_shared_rows
             drift::tests::decoder_block::metal_v5_whole_graph_onnx_attention
+            drift::graph::group::metal_long_group_uses_global_center_across_tiles
+            drift::graph::half_layout::tests::metal_preselected_half_rotary_uses_each_batch_and_token
+            drift::graph::overlap::metal_overlap_projection_handles_halos_and_partial_windows
+            drift::graph::tests::metal_coalesced_prefill_preserves_kv_heads_and_partial_stripes
+            drift::graph::tests::metal_dilated_filters_preserve_sparse_taps_and_padded_edges
+            drift::graph::tests::metal_gelu_tanh_saturates_without_overflow
+            drift::graph::tests::metal_grouped_resize_preserves_batches_and_affine_channels
+            drift::graph::tests::metal_long_temporal_transpose_keeps_tail_bias_and_overlap
+            drift::graph::tests::metal_matrix_transposed_rhs_preserves_rows_and_tails
+            drift::graph::tests::metal_native_glu_matches_ordered_gate_and_up
+            drift::graph::tests::metal_packed_conv_reads_last_input_half
+            drift::graph::tests::metal_padded_temporal_filter_skips_nonfinite_border_taps
+            drift::tests::decoder_block::metal_dense_attention_keeps_last_query_and_key
+            drift::tests::decoder_block::metal_local_prefill_clips_asymmetric_window_at_both_ends
+            drift::tests::decoder_block::metal_v5_half_prefill_gemm_matches_reference
           )
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
@@ -375,7 +391,7 @@ jobs:
           if (!($symbols -match 'Name: nxrt_plugin_retain_model_function$')) {
             throw 'The nxrt Drift plugin DLL must export nxrt_plugin_retain_model_function.'
           }
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: drift-${{ matrix.os }}
           path: drift-artifacts
@@ -386,10 +402,11 @@ jobs:
     runs-on: macos-15
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google-ai-edge/ml-drift
           ref: ${{ env.DRIFT_REVISION }}
@@ -420,7 +437,7 @@ jobs:
             test "$(xcrun lipo -archs "$artifact")" = arm64
             xcrun vtool -show-build "$artifact" | grep -E '^[[:space:]]*platform IOS$'
           done
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: drift-ios-arm64
           path: drift-artifacts
@@ -432,10 +449,11 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google-ai-edge/ml-drift
           ref: ${{ env.DRIFT_REVISION }}
@@ -446,10 +464,10 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y clang libclang-dev
           ndk_archive="$RUNNER_TEMP/android-ndk-r27c-linux.zip"
-          curl --fail --location --silent --show-error --retry 3 \
+          curl -q --proto '=https' --fail --location --silent --show-error --retry 3 \
             https://dl.google.com/android/repository/android-ndk-r27c-linux.zip \
             --output "$ndk_archive"
-          echo "090e8083a715fdb1a3e402d0763c388abb03fb4e  $ndk_archive" | sha1sum --check
+          echo "59c2f6dc96743b5daf5d1626684640b20a6bd2b1d85b13156b90333741bad5cc  $ndk_archive" | sha256sum --check
           unzip -q "$ndk_archive" -d "$RUNNER_TEMP"
           rm "$ndk_archive"
           echo "ANDROID_NDK_HOME=$RUNNER_TEMP/android-ndk-r27c" >> "$GITHUB_ENV"
@@ -483,7 +501,7 @@ jobs:
             drift-android-artifacts.jsonl strict_session drift-artifacts/strict_session
           python3 mobile/android/android_elf.py drift-artifacts/*
           test -x drift-artifacts/strict_session
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: drift-android-arm64
           path: drift-artifacts
@@ -495,16 +513,17 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
+          persist-credentials: false
           submodules: recursive
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: google-ai-edge/ml-drift
           ref: ${{ env.DRIFT_REVISION }}
           path: ${{ env.DRIFT_CHECKOUT }}
           persist-credentials: false
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           repository: emscripten-core/emsdk
           ref: 6f5f24bb9f054458008a460357f4c012f5808513
@@ -546,7 +565,7 @@ jobs:
             throw Error(`Unexpected Drift Wasm backend exports: ${driftExports.join(', ')}`);
           }
           JS
-      - uses: actions/upload-artifact@v7
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: drift-browser-webgpu
           path: drift-artifacts

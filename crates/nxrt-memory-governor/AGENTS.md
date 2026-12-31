@@ -3,6 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
+- Optional ticketed Host pressure arbitration and whole-allocation returns. Protocol traces are emitted through nxrt-protocol-trace.
 - Tiered VRAM/RAM/disk memory authority: capacity budgets, holder leases, pressure signals, and eviction/offloading governance.
 
 ## Does not own

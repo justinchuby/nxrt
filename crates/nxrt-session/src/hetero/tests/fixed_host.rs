@@ -556,7 +556,7 @@ fn fixed_host_placement_does_not_retry_a_selected_compile_failure() {
 #[test]
 pub(super) fn default_explicit_placement_keeps_single_owner_closed_regions() {
     use nxrt_ep_cpu::{CpuBufferMemory, CpuMemoryResources};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
 
     let weights = weights();
     let limits = OnnxLoadLimits::default();
@@ -662,8 +662,8 @@ pub(super) fn default_explicit_placement_keeps_single_owner_closed_regions() {
             .is_compiled_host_cover()
     );
 
-    let manager = ProcessMemoryManager::new().unwrap();
-    let governor = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let manager = AllocationRegistry::new().unwrap();
+    let governor = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         nxrt_memory_api::DeviceKey::HOST,
         0,
         1 << 20,

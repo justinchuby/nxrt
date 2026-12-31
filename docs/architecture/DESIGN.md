@@ -126,7 +126,7 @@ Linear effect tokens order state and output effects.
 Each ONNX artifact declares its own operator imports. The metadata revision
 versions the workflow. The manifest carries additional requirements such as
 adapter ABI versions. Validate the selected program against the available
-capabilities. See [metadata versioning](../genai/INFERENCE_METADATA_DECISIONS.md#43-versioning-and-forward-evolution).
+capabilities. See [metadata versioning](../../specs/INFERENCE_METADATA_V2.md#43-versioning-and-forward-evolution).
 Policy graphs use only standard ONNX operators. Wide last-axis `ArgMax`/`ArgMin`
 nodes run directly when the loaded CUDA runtime includes the upstream parallel
 reduction capability; older or unknown runtimes receive an equivalent tiled
@@ -145,7 +145,7 @@ can describe from what the runtime groups today.
 Session handles, execution owners and mutable request state have distinct
 sharing rules. Keep thread-affine resources on their owner. Worker count and
 concurrent admission depend on the backend and profile. Consult the
-[current serving limits](../PARALLEL_SERVING.md) before relying on multiple
+[current serving limits](../server/PARALLEL_SERVING.md) before relying on multiple
 owners. [Session concurrency](SESSION_CONCURRENCY.md) records the ownership
 rationale and migration history.
 
@@ -158,4 +158,4 @@ new combinations with existing contracts. Add runtime machinery only for a
 missing general capability. Check support for the selected path separately.
 
 See [MODEL_METADATA.md](../genai/MODEL_METADATA.md) and
-[WORKFLOW_POLICY_COMPONENTS.md](../WORKFLOW_POLICY_COMPONENTS.md).
+[WORKFLOW_POLICY_COMPONENTS.md](../genai/WORKFLOW_POLICY_COMPONENTS.md).

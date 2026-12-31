@@ -1129,7 +1129,7 @@ mod tests {
     use crate::resources::{ExecutionResources, NativeResourceLease, ResourceGrant};
     use nxrt_ir::DataType;
     use nxrt_memory_api::{DeviceKey, Tier};
-    use nxrt_memory_governor::{LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger};
     use std::{ptr::NonNull, sync::Arc};
     struct Native {
         bytes: Vec<u8>,
@@ -1171,8 +1171,8 @@ mod tests {
             DevicePtr, ExternalMmapRegion, TensorBacking, TensorView,
             sources::ResourceMappingAdmission,
         };
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             1024,
@@ -1387,8 +1387,8 @@ mod tests {
         ignore = "requires OS file mappings or the native dynamic loader; exercised by native unit and callback tests"
     )]
     fn negotiated_scope_views_survive_context_and_model_drop_without_another_grant() {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             128,
@@ -1716,8 +1716,8 @@ mod tests {
 
     #[test]
     fn provider_accessor_panic_is_status_and_oversized_output_preserves_tail() {
-        let manager = ProcessMemoryManager::new().unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let manager = AllocationRegistry::new().unwrap();
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16,

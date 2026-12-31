@@ -4,7 +4,7 @@ use nxrt_ep_api::ExecutionProvider;
 use nxrt_ep_cpu::{CpuExecutionProvider, CpuMemoryResources, DerivedWeightMemory};
 use nxrt_memory_api::{DeviceKey, MemoryRole, Tier};
 use nxrt_memory_governor::{
-    HolderId, HostWorkspacePool, LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+    AllocationRegistry, HolderId, HostWorkspacePool, LeaseLedger, MemoryAuthority, MemoryLedger,
 };
 use std::alloc::{GlobalAlloc, Layout, System};
 use std::cell::Cell;
@@ -68,13 +68,13 @@ fn warm_cpu_workspace_borrow_return_preserves_owner_without_heap_calls() {
         positive.0 > 0 && positive.1 > 0,
         "both allocation and free probes must observe their positive control: {positive:?}"
     );
-    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
         DeviceKey::HOST,
         0,
         64,
         0,
     )));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),

@@ -38,6 +38,7 @@ struct Discrete {
     _threshold_ratio: Option<f64>,
     thresholding: Option<bool>,
     rescale_betas_zero_snr: Option<bool>,
+    snr_shift_scale: Option<f64>,
     interpolation_type: Option<String>,
     use_karras_sigmas: Option<bool>,
     use_exponential_sigmas: Option<bool>,
@@ -130,14 +131,84 @@ impl Inventory {
     }
 }
 
+pub(super) const DPM: &str = "DPMSolverMultistepScheduler";
+
+/// Python writes the default unbounded lambda cutoff as a bare -Infinity.
+/// Accept just that field of the selected built-in scheduler. Never modify
+/// the snapshot or relax JSON parsing for other components.
+pub(super) fn read_midpoint_config(path: &Path, limits: Limits) -> Result<Value> {
+    let bytes = read_bytes(path, limits)?;
+    if let Ok(config) = serde_json::from_slice(&bytes) {
+        return Ok(config);
+    }
+    let text = std::str::from_utf8(&bytes)?;
+    let (prefix, suffix) = text
+        .split_once("-Infinity")
+        .context("invalid DPM scheduler JSON")?;
+    ensure!(
+        prefix
+            .trim_end()
+            .strip_suffix(':')
+            .is_some_and(|s| s.trim_end().ends_with(r#""lambda_min_clipped""#)),
+        "only lambda_min_clipped may be -Infinity"
+    );
+    let mut config: Value = serde_json::from_str(&format!("{prefix}null{suffix}"))?;
+    ensure!(
+        config.get("lambda_min_clipped") == Some(&Value::Null),
+        "invalid lambda_min_clipped"
+    );
+    config
+        .as_object_mut()
+        .context("expected scheduler object")?
+        .remove("lambda_min_clipped");
+    Ok(config)
+}
+
 impl Component {
+    pub(super) fn midpoint_grid(&self, steps: usize) -> Result<Grid> {
+        let mut config = self.config.clone();
+        let fields = config
+            .as_object_mut()
+            .context("expected scheduler object")?;
+        for (name, expected) in [
+            ("algorithm_type", Value::from("dpmsolver++")),
+            ("solver_order", Value::from(2)),
+            ("solver_type", Value::from("midpoint")),
+            ("euler_at_final", Value::from(false)),
+            ("lower_order_final", Value::from(true)),
+            ("use_lu_lambdas", Value::from(false)),
+            ("use_flow_sigmas", Value::from(false)),
+            ("variance_type", Value::Null),
+        ] {
+            ensure!(
+                fields.remove(name).is_none_or(|value| value == expected),
+                "unsupported DPM {name}, expected {expected}"
+            );
+        }
+        let mut cfg: Discrete =
+            serde_json::from_value(config).context("DPM scheduler_config.json")?;
+        ensure!(
+            (1..cfg.num_train_timesteps).contains(&steps)
+                && steps <= 10000
+                && cfg.steps_offset.unwrap_or(0) == 0
+                && cfg.timestep_spacing.as_deref().unwrap_or("linspace") == "linspace"
+                && cfg.prediction_type.as_deref().unwrap_or("epsilon") == "epsilon",
+            "DPM midpoint requires epsilon, linspace and fewer steps than training coordinates"
+        );
+        cfg.clip_sample.get_or_insert(false);
+        cfg.grid(steps, false, false)
+    }
+
     pub(super) fn sampling_grid(&self, steps: usize) -> Result<Grid> {
         ensure!(
             (1..=10000).contains(&steps),
             "expected 1 to 10000 inference steps, got {steps}"
         );
         match self.class.as_str() {
-            "PNDMScheduler" | "DDIMScheduler" | "EulerDiscreteScheduler" => {
+            "PNDMScheduler"
+            | "DDIMScheduler"
+            | "CogVideoXDDIMScheduler"
+            | "EulerDiscreteScheduler" => {
                 let mut cfg: Discrete = serde_json::from_value(self.config.clone())
                     .context("scheduler/scheduler_config.json")?;
                 let retry = self.class == "PNDMScheduler";
@@ -202,10 +273,9 @@ impl Discrete {
         };
         ensure!(
             self.trained_betas.is_none()
-                && !self.rescale_betas_zero_snr.unwrap_or(false)
                 && !self.thresholding.unwrap_or(false)
                 && !self.clip_sample.unwrap_or(!euler),
-            "expected unclipped schedule without trained betas, thresholding or SNR rescaling"
+            "expected unclipped schedule without trained betas or thresholding"
         );
         ensure!(
             self.sigma_min.is_none()
@@ -232,7 +302,7 @@ impl Discrete {
         let a = endpoint(self.beta_start);
         let b = endpoint(self.beta_end);
         let mut product = 1f64;
-        let alpha: Vec<f64> = (0..n)
+        let mut alpha: Vec<f64> = (0..n)
             .map(|i| {
                 let v = a + (b - a) * i as f64 / (n - 1).max(1) as f64;
                 let beta = if scaled { v * v } else { v };
@@ -240,12 +310,57 @@ impl Discrete {
                 product
             })
             .collect();
+        let shift = if self._class_name == "CogVideoXDDIMScheduler" {
+            self.snr_shift_scale.unwrap_or(3.)
+        } else {
+            ensure!(
+                self.snr_shift_scale.is_none(),
+                "remove snr_shift_scale from {}",
+                self._class_name
+            );
+            1.
+        };
+        ensure!(
+            shift.is_finite() && shift > 0.,
+            "expected positive finite snr_shift_scale, got {shift}"
+        );
+        if shift != 1. {
+            for a in &mut alpha {
+                *a /= *a + shift * (1. - *a);
+            }
+        }
         ensure!(
             alpha
                 .iter()
                 .all(|&a| a > 0. && (a.sqrt().recip() as f32).is_finite()),
             "nonfinite training coefficients, check scheduler_config.json"
         );
+        if self.rescale_betas_zero_snr.unwrap_or(false) {
+            ensure!(
+                !euler && !retry && prediction == Prediction::Velocity,
+                "zero terminal SNR requires DDIM with v_prediction; disable rescale_betas_zero_snr for {}",
+                self._class_name
+            );
+            // Preserve the first signal amplitude and map the last to zero.
+            // The grid consumes cumulative alphas directly, so no beta round trip.
+            let first = alpha[0].sqrt();
+            let last = alpha[n - 1].sqrt();
+            ensure!(
+                first > last,
+                "zero terminal SNR needs distinct signal endpoints; check num_train_timesteps and beta interval"
+            );
+            let scale = first / (first - last);
+            for a in &mut alpha[1..] {
+                *a = ((a.sqrt() - last) * scale).powi(2);
+            }
+            ensure!(
+                alpha[n - 2] > 0.,
+                "zero terminal SNR collapsed multiple timesteps; check beta interval and shift"
+            );
+        }
+        if self._class_name == DPM {
+            return Ok(Grid::DpmMidpoint { alpha });
+        }
         let terminal_one = self.set_alpha_to_one.unwrap_or(true);
         let solver = if euler {
             Solver::Euler { prediction }
@@ -266,10 +381,25 @@ impl Discrete {
 }
 
 impl Component {
+    // Explicit sigmas already include the shift. The scheduler must
+    // consume them unchanged and use normalized time for the transformer.
+    pub(super) fn explicit_flow(&self, shift: f64) -> Result<Grid> {
+        let cfg: Flow = serde_json::from_value(self.config.clone())
+            .context("scheduler/scheduler_config.json")?;
+        cfg.validate(1)?;
+        ensure!(
+            cfg.shift == 1. && !cfg.use_dynamic_shifting,
+            "explicit sigmas require a neutral scheduler, use shift=1 and disable dynamic shifting"
+        );
+        let shift = FlowShift::Fixed(shift);
+        shift.at(None)?;
+        Ok(Grid::Flow { shift })
+    }
+
     pub(super) fn training_flow(&self, normalized: bool) -> Result<Grid> {
         let cfg: Flow = serde_json::from_value(self.config.clone())
             .context("scheduler/scheduler_config.json")?;
-        cfg.validate()?;
+        cfg.validate(1000)?;
         ensure!(
             !cfg.use_dynamic_shifting,
             "training-endpoint flow requires a fixed shift"
@@ -288,7 +418,7 @@ impl Component {
 }
 
 impl Flow {
-    fn validate(&self) -> Result<()> {
+    fn validate(&self, training: usize) -> Result<()> {
         ensure!(
             !self.invert_sigmas
                 && self.shift_terminal.is_none()
@@ -300,14 +430,14 @@ impl Flow {
             "unsupported flow shift, sigma conversion or stochastic sampling"
         );
         ensure!(
-            self.num_train_timesteps == 1000,
-            "expected 1000 flow training timesteps"
+            self.num_train_timesteps == training,
+            "expected {training} flow training timesteps"
         );
         Ok(())
     }
 
     fn grid(&self) -> Result<Grid> {
-        self.validate()?;
+        self.validate(1000)?;
 
         let shift = if self.use_dynamic_shifting {
             let lo = self
@@ -334,6 +464,9 @@ impl Flow {
 impl Schedule {
     fn inspect(grid: Grid, steps: usize, packed: Option<usize>) -> Result<Self> {
         let result = match grid {
+            Grid::DpmMidpoint { .. } => bail!(
+                "midpoint requires the workflow history and cannot be inspected as four gains"
+            ),
             Grid::Flow { shift } => Self::flow(shift.at(packed)?, steps, None, 1.),
             Grid::FlowLinspace {
                 shift,
@@ -835,9 +968,69 @@ mod request_tests {
         }
     }
 
+    fn zero_snr(name: &str) -> Component {
+        let mut source = discrete_source(name, "trailing", "v_prediction");
+        source.config["rescale_betas_zero_snr"] = true.into();
+        source.config["set_alpha_to_one"] = true.into();
+        source.config["steps_offset"] = 0.into();
+        source
+    }
+
+    #[test]
+    fn velocity_ddim_preserves_shift_before_zero_terminal_snr() -> Result<()> {
+        // Diffusers 0.44.0 step on the sample and velocity basis vectors.
+        for (name, expected) in [
+            (
+                "CogVideoXDDIMScheduler",
+                [
+                    [0.9988345, -0.048266366],
+                    [0.9879282, -0.1549124],
+                    [0.81836605, -0.5746973],
+                ],
+            ),
+            (
+                "DDIMScheduler",
+                [
+                    [0.9963696, -0.08513255],
+                    [0.97550255, -0.21998778],
+                    [0.92155117, -0.38825694],
+                ],
+            ),
+        ] {
+            let mut src = zero_snr(name);
+            if name == "CogVideoXDDIMScheduler" {
+                src.config["snr_shift_scale"] = 3.into();
+            }
+            let schedule = Schedule::inspect(src.sampling_grid(7)?, 7, None)?;
+            assert_eq!(schedule.source_noise[0], [0., 1.]);
+            for (i, pair) in [0, 3, 6].into_iter().zip(expected) {
+                for (actual, want) in schedule.rows[i][2..].iter().zip(pair) {
+                    assert!(
+                        (actual - want).abs() < 2e-6,
+                        "{name} row {i}: {actual} vs {want}"
+                    );
+                }
+            }
+            src.config["prediction_type"] = "epsilon".into();
+            assert!(src.sampling_grid(7).is_err());
+        }
+        let mut src = zero_snr("CogVideoXDDIMScheduler");
+        src.config["snr_shift_scale"] = 1.into();
+        assert_eq!(
+            Schedule::inspect(src.sampling_grid(7)?, 7, None)?.rows,
+            Schedule::inspect(zero_snr("DDIMScheduler").sampling_grid(7)?, 7, None)?.rows
+        );
+        src.config["snr_shift_scale"] = 0.into();
+        assert!(src.sampling_grid(7).is_err());
+        assert!(zero_snr("EulerDiscreteScheduler").sampling_grid(7).is_err());
+        Ok(())
+    }
+
     #[test]
     fn dynamic_rows_match_each_complete_schedule() -> Result<()> {
         let mut sources = vec![
+            zero_snr("DDIMScheduler"),
+            zero_snr("CogVideoXDDIMScheduler"),
             discrete_source("PNDMScheduler", "leading", "epsilon"),
             Component {
                 class: "FlowMatchEulerDiscreteScheduler".into(),

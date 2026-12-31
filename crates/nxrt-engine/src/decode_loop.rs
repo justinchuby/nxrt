@@ -1019,12 +1019,12 @@ mod tests {
         use nxrt_ir::{DataType, Graph, static_shape};
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger,
         };
         use std::sync::Arc;
         for available in [11, 23, 39] {
-            let manager = ProcessMemoryManager::new()?;
-            let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+            let manager = AllocationRegistry::new()?;
+            let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                 DeviceKey::HOST,
                 0,
                 64,
@@ -1426,7 +1426,7 @@ mod tests {
         use nxrt_ir::{DataType, Graph, static_shape};
         use nxrt_memory_api::{DeviceKey, Tier};
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, MemoryGovernor, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryAuthority, MemoryLedger,
         };
         use std::sync::{
             Arc,
@@ -1467,8 +1467,8 @@ mod tests {
         for preview in [false, true] {
             for custom_sampler in [false, true] {
                 for admit_numeric in [false, true] {
-                    let manager = ProcessMemoryManager::new()?;
-                    let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+                    let manager = AllocationRegistry::new()?;
+                    let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
                         DeviceKey::HOST,
                         0,
                         65536,

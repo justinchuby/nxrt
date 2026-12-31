@@ -691,18 +691,18 @@ mod tests {
         limit: u64,
     ) -> (
         crate::ProcessorAllocationScope,
-        nxrt_memory_governor::ProcessMemoryManager,
-        Arc<nxrt_memory_governor::LedgerGovernor>,
+        nxrt_memory_governor::AllocationRegistry,
+        Arc<nxrt_memory_governor::MemoryLedger>,
     ) {
         use nxrt_memory_governor::{
-            LeaseLedger, LedgerGovernor, ProcessMemoryLimits, ProcessMemoryManager,
+            AllocationRegistry, LeaseLedger, MemoryLedger, ProcessMemoryLimits,
         };
-        let manager = ProcessMemoryManager::with_limits(ProcessMemoryLimits {
+        let manager = AllocationRegistry::with_limits(ProcessMemoryLimits {
             host_bytes: limit,
             ..ProcessMemoryLimits::UNLIMITED
         })
         .unwrap();
-        let books = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let books = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             nxrt_memory_api::DeviceKey::HOST,
             0,
             1024,
@@ -725,7 +725,7 @@ mod tests {
     #[test]
     fn actual_node_object_admission_refuses_before_range_fill_and_retries_on_same_process_scope() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let nodes = node_bytes(4);
         let (scope, manager, books) = process_scope(nodes + 16);
         let blocker = scope
@@ -754,7 +754,7 @@ mod tests {
     #[test]
     fn partial_typed_node_prefix_drops_each_initialized_arc_and_refunds_count_mismatch() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let (scope, manager, books) = process_scope(node_bytes(3) + 8);
         let witness = Arc::new(
             scope
@@ -792,14 +792,14 @@ mod tests {
     #[test]
     fn typed_object_unwind_drops_remaining_initialized_values_before_storage_admission_refund() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::{LedgerGovernor, MemoryGovernor as _, ProcessMemoryManager};
+        use nxrt_memory_governor::{AllocationRegistry, MemoryAuthority as _, MemoryLedger};
         use std::sync::atomic::{AtomicUsize, Ordering};
         struct Probe {
             id: usize,
             counts: Arc<[AtomicUsize; 3]>,
             funded: Arc<AtomicUsize>,
-            books: Arc<LedgerGovernor>,
-            manager: ProcessMemoryManager,
+            books: Arc<MemoryLedger>,
+            manager: AllocationRegistry,
             expected: u64,
         }
         impl Drop for Probe {
@@ -967,7 +967,7 @@ mod tests {
     #[test]
     fn compiled_sequence_indices_enforce_real_process_quota_and_retain_exact_shared_backing() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let index_bytes = 5 * std::mem::size_of::<NodeId>() as u64;
         let nodes = node_bytes(9); // placeholder + 5 scalars + literal/outer sequence + choice
         let (scope, manager, books) = process_scope(nodes + index_bytes + 1);
@@ -1021,7 +1021,7 @@ mod tests {
     #[test]
     fn failed_later_sequence_index_admission_refunds_all_earlier_edge_owners_before_retry() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
         let (scope, manager, books) = process_scope(node_bytes(9) + 3 * edge_bytes - 1);
         let failure = GbnfReplay::compile("root ::= \"ab\" \"cd\"", 4096, |_| unreachable!(), &scope).err().expect("outer two-item sequence and first two-scalar literal must leave no room for the second literal");
@@ -1125,7 +1125,7 @@ mod tests {
     #[test]
     fn compiled_unicode_bounds_enforce_actual_process_quota_and_share_last_owner_lifetime() {
         use nxrt_memory_api::{MemoryRole, Tier};
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let nodes = node_bytes(4); // placeholder, scalar, sequence, choice
         let (scope, manager, books) = process_scope(nodes + 24);
         let blocker = scope
@@ -1187,7 +1187,7 @@ mod tests {
     #[test]
     fn failed_later_unicode_class_compile_refunds_partial_program_and_preserves_retry() {
         use nxrt_memory_api::Tier;
-        use nxrt_memory_governor::MemoryGovernor as _;
+        use nxrt_memory_governor::MemoryAuthority as _;
         let edge_bytes = 2 * std::mem::size_of::<NodeId>() as u64;
         let (scope, manager, books) = process_scope(node_bytes(5) + edge_bytes + 24);
         let failure = GbnfReplay::compile(

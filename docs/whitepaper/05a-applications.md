@@ -1,6 +1,6 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T08:46:52-08:00`
 
 A developer ships live captions. Six months later a better recognizer comes
 along. The old model uses an encoder and a decoder. Its replacement uses a
@@ -23,6 +23,50 @@ every phone and still force every app to reimplement resampling, tokenization
 and the rules for turning overlapping windows into text. Moving those rules
 to a reusable driver lets the app keep the decisions it actually owns,
 such as microphone access and when a subtitle should fade.
+
+## How much application code does a new model need?
+
+In the proposed [Application Interface Contract](../../specs/inference/INTERFACES.md),
+a classifier can expose `classify(sample)` by mapping two ports on a
+prediction program. A generic client already understands the tensors.
+Speech transcription may also need a vocabulary, decoding rules and an
+interaction protocol. A versioned driver supplies that interpretation.
+Removing an optional driver should leave independently usable programs
+available. This gives a new task an entry point before it has a dedicated SDK.
+
+## What can this package do here?
+
+A speech decoder that returns logits and a recognizer that streams
+captions might use the same acoustic graph. An app must discover the
+promise made at the package boundary. The filename, a dynamic time axis
+and a successful graph load cannot answer that question.
+
+```mermaid
+flowchart TD
+  A["Inspect inference metadata and declared entries"] --> B["Match typed ports and effects"]
+  D["Trusted drivers installed on this host"] --> B
+  B --> C["Describe available interfaces and exclusions"]
+  C --> Q{"Required contract and delivery supported?"}
+  Q -->|no| F["Explain the missing capability"]
+  Q -->|yes| P["Prepare selected entry on this device"]
+  R["Provider capabilities and resource limits"] --> P
+  P -->|admitted| W["Drive the declared workflow"]
+  P -->|unavailable| F
+  W --> O["Deliver outputs under the publication contract"]
+```
+
+**Declared, resolved and runnable are different claims.** The package
+declares what its programs do. A compatible trusted driver can project
+those programs into an application interface. Hardware, installed providers
+and current budgets determine whether that interface can run here. A package
+cannot install its own trusted code or grant itself device access.
+
+In the [Rust discovery implementation](../../crates/nxrt-engine/src/application/discovery.rs),
+a descriptor identifies the entry, contract and version. It can report
+`Unavailable` with a field and reason, or `NeedsPreparation` when the
+interface matches but graph, placement and memory checks remain. A host
+can therefore reject a clip-only entry early. A positive match still
+leaves the latency question open.
 
 ## A verb is a useful interface
 

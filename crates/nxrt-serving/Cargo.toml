@@ -15,12 +15,13 @@ workflow-test-support = ["nxrt-engine/workflow-test-support"]
 default = []
 
 [dependencies]
+nxrt-memory-governor = { workspace = true, features = ["pressure"] }
 nxrt-hub.workspace = true
 nxrt-tracer = { workspace = true }
 nxrt-model-io = { workspace = true }
 cap-std = "4.0.3"
 nxrt-memory-api = { workspace = true }
-nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }
+nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false, features = ["host-pressure"] }
 nxrt-metadata = { workspace = true }
 nxrt-scheduler = { workspace = true }
 onnx-model-package = { workspace = true }
@@ -49,6 +50,7 @@ image = { workspace = true, features = ["png", "jpeg"] }
 libc = "0.2"
 
 [dev-dependencies]
+nxrt-session = { workspace = true }
 nxrt-ort = { path = "../nxrt-ort", version = "=0.1.0-dev.9", default-features = false }
 tokio-stream.workspace = true
 futures-util = "0.3"
@@ -58,7 +60,6 @@ half = { workspace = true }
 nxrt-loader = { workspace = true }
 prost = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false, features = ["test-output-staging", "workflow-test-support"] }
-nxrt-memory-governor = { workspace = true }
 tower = { workspace = true }
 
 [lints]

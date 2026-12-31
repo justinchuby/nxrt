@@ -327,10 +327,10 @@ fn composite_float_workspace_reuses_one_governed_owner_without_warm_issuer_calls
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     let _probe = lock_dispatch_probe();
     let books = Arc::new(RecordingGovernor::new_host(176 + prefill_bytes()));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources =
         CpuMemoryResources::new(books.weight_memory(HolderId::new(13)), Default::default())
@@ -523,7 +523,7 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+    use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
     let _probe = lock_dispatch_probe();
     let rayon = rayon::ThreadPoolBuilder::new()
         .num_threads(3)
@@ -535,7 +535,7 @@ fn prefill_workspace_and_retained_weights_compete_in_the_same_governed_budget() 
         let phase_bytes = 252u64;
         for weight_room in [0u64, 320] {
             let books = Arc::new(RecordingGovernor::new_host(phase_bytes + weight_room));
-            let manager = ProcessMemoryManager::new().unwrap();
+            let manager = AllocationRegistry::new().unwrap();
             let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
             let resources = CpuMemoryResources::new(
                 books.weight_memory(HolderId::new(13)),
@@ -859,7 +859,7 @@ fn optional_nn_uses_only_the_current_offer_after_nt_admission_refusal() {
     use crate::kernels::testutil::RecordingGovernor;
     use nxrt_ep_api::ExecutionProvider;
     use nxrt_memory_api::Tier;
-    use nxrt_memory_governor::{HolderId, MemoryGovernor};
+    use nxrt_memory_governor::{HolderId, MemoryAuthority};
     // Both expanded B matrices fit, but optional packed-A padding or the
     // aggregate phase plus activation staging cannot fit. Baseline must survive.
     assert_optional_dense_capacity_baseline(1, (isize::MAX as usize / 16) & !15, false);

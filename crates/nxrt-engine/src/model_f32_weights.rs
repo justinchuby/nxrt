@@ -330,11 +330,11 @@ mod tests {
         use crate::speculative::{LinearEmbedder, LinearLmHead, LmHead, TokenEmbedder};
         use nxrt_memory_api::{DeviceKey, MemoryError, MemoryRole, Tier};
         use nxrt_memory_governor::{
-            HolderId, LeaseLedger, LedgerGovernor, MemoryAuthorityId, MemoryGovernor, MemoryLease,
-            ProcessMemoryManager,
+            AllocationRegistry, HolderId, LeaseLedger, MemoryAuthority, MemoryAuthorityId,
+            MemoryLease, MemoryLedger,
         };
         use std::sync::Mutex;
-        // A real LedgerGovernor with one deterministic post-grant action. If
+        // A real MemoryLedger with one deterministic post-grant action. If
         // payload open preceded admission, the read would retain the old inode
         // and see zeros rather than the newly published independent wire data.
         enum Action {
@@ -342,10 +342,10 @@ mod tests {
             Remove(PathBuf),
         }
         struct ActAfterGrant {
-            inner: Arc<LedgerGovernor>,
+            inner: Arc<MemoryLedger>,
             action: Mutex<Option<Action>>,
         }
-        impl MemoryGovernor for ActAfterGrant {
+        impl MemoryAuthority for ActAfterGrant {
             fn authority_id(&self, tier: Tier) -> MemoryAuthorityId {
                 self.inner.authority_id(tier)
             }
@@ -387,7 +387,7 @@ mod tests {
         let directory = tempfile::tempdir()?;
         let path = directory.path().join("matrix.f32");
         std::fs::write(&path, [0; 16])?;
-        let inner = Arc::new(LedgerGovernor::new(LeaseLedger::new_for_device(
+        let inner = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
             DeviceKey::HOST,
             0,
             16,
@@ -397,7 +397,7 @@ mod tests {
             inner: Arc::clone(&inner),
             action: Mutex::new(Some(Action::Replace(path.clone()))),
         });
-        let manager = ProcessMemoryManager::new()?;
+        let manager = AllocationRegistry::new()?;
         let domain = nxrt_ep_cpu::CpuBufferMemory::governed(&manager, governor.clone())?;
         let resources =
             nxrt_ep_cpu::CpuMemoryResources::default().with_buffer_memory(domain.clone())?;

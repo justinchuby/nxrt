@@ -14,7 +14,7 @@ use nxrt_ep_plugin::{
     factory,
 };
 use nxrt_memory_api::{MemoryRole, Tier};
-use nxrt_memory_governor::{HolderId, HostWorkspacePool, MemoryGovernor, ProcessMemoryManager};
+use nxrt_memory_governor::{AllocationRegistry, HolderId, HostWorkspacePool, MemoryAuthority};
 use std::{
     ptr,
     sync::{
@@ -633,7 +633,7 @@ impl Drop for Fixture {
 #[test]
 fn persistent_workspace_registered_factory_reuses_governed_backing_without_warm_issuer_calls() {
     let books = Arc::new(RecordingGovernor::new_host(256));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -690,7 +690,7 @@ fn persistent_workspace_registered_factory_reuses_governed_backing_without_warm_
 #[test]
 fn deferred_workspace_ort_refines_cached_geometry_before_admission_and_skips_warm_quota_calls() {
     let books = Arc::new(RecordingGovernor::new_host(512));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -784,14 +784,14 @@ fn persistent_workspace_unknown_ordering_is_rejected_before_kernel_or_allocation
 pub struct RecordingGovernor(std::sync::Arc<RecordingBooks>);
 #[derive(Debug)]
 struct RecordingBooks {
-    governor: nxrt_memory_governor::LedgerGovernor,
+    governor: nxrt_memory_governor::MemoryLedger,
     claims: std::sync::atomic::AtomicUsize,
     releases: std::sync::atomic::AtomicUsize,
 }
 impl RecordingGovernor {
     pub fn new_host(host_bytes: u64) -> Self {
         Self(std::sync::Arc::new(RecordingBooks {
-            governor: nxrt_memory_governor::LedgerGovernor::new(
+            governor: nxrt_memory_governor::MemoryLedger::new(
                 nxrt_memory_governor::LeaseLedger::new_for_device(
                     nxrt_memory_api::DeviceKey::HOST,
                     0,
@@ -821,7 +821,7 @@ impl RecordingGovernor {
 }
 impl nxrt_memory_governor::LeaseAccounting for RecordingBooks {
     fn authority_id(&self) -> Option<nxrt_memory_governor::MemoryAuthorityId> {
-        Some(nxrt_memory_governor::MemoryGovernor::authority_id(
+        Some(nxrt_memory_governor::MemoryAuthority::authority_id(
             &self.governor,
             nxrt_memory_api::Tier::Host,
         ))
@@ -846,7 +846,7 @@ impl nxrt_memory_governor::LeaseAccounting for RecordingBooks {
         );
     }
 }
-impl nxrt_memory_governor::MemoryGovernor for RecordingGovernor {
+impl nxrt_memory_governor::MemoryAuthority for RecordingGovernor {
     fn authority_id(&self, tier: nxrt_memory_api::Tier) -> nxrt_memory_governor::MemoryAuthorityId {
         self.0.governor.authority_id(tier)
     }
@@ -928,7 +928,7 @@ fn persistent_workspace_serial_nodes_share_peak_capacity_and_one_preflight_per_c
         ),
     ] {
         let books = Arc::new(RecordingGovernor::new_host(512));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1090,7 +1090,7 @@ fn persistent_workspace_kernel_panic_rejects_other_states_of_same_compiled_info(
 #[test]
 fn bound_workspace_ort_retires_failed_state_then_warms_replacement_without_quota() {
     let books = Arc::new(RecordingGovernor::new_host(512));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1138,7 +1138,7 @@ fn bound_workspace_ort_retires_failed_state_then_warms_replacement_without_quota
 #[test]
 fn bound_workspace_ort_final_admission_failure_never_launches_and_retires_prefix() {
     let books = Arc::new(RecordingGovernor::new_host(32));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1179,7 +1179,7 @@ fn invalid_input_suffix_returns_status_before_kernel_and_new_state_recovers() {
     }
     let _reset = Reset;
     let books = Arc::new(RecordingGovernor::new_host(256));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1259,7 +1259,7 @@ fn absent_output_scratch_overflow_fails_before_kernel_submission_in_both_compute
 fn synchronous_step_compute_returns_to_pool_on_success_error_and_unwind() {
     for failure in ["success", "error", "panic"] {
         let books = Arc::new(RecordingGovernor::new_host(256));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1311,7 +1311,7 @@ fn synchronous_step_compute_returns_to_pool_on_success_error_and_unwind() {
 #[test]
 fn synchronous_step_compute_receives_funded_preference_and_returns_exact_charge() {
     for budget in [64, 128, 192] {
-        let books = Arc::new(nxrt_memory_governor::LedgerGovernor::new(
+        let books = Arc::new(nxrt_memory_governor::MemoryLedger::new(
             nxrt_memory_governor::LeaseLedger::new_for_device(
                 nxrt_memory_api::DeviceKey::HOST,
                 0,
@@ -1319,7 +1319,7 @@ fn synchronous_step_compute_receives_funded_preference_and_returns_exact_charge(
                 0,
             ),
         ));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1396,7 +1396,7 @@ fn step_return_error_or_panic_preserves_execution_status_and_never_retries() {
 #[test]
 fn step_bound_planner_failure_returns_its_prefix_before_state_release() {
     let books = Arc::new(RecordingGovernor::new_host(256));
-    let manager = ProcessMemoryManager::new().unwrap();
+    let manager = AllocationRegistry::new().unwrap();
     let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
     let resources = CpuMemoryResources::new(
         DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1429,7 +1429,7 @@ fn optional_only_compute_caches_zero_partial_and_full_offers_and_returns_on_fail
             WorkspaceLifetime::SessionPersistent,
         ] {
             for budget in [0, 32, 192] {
-                let books = Arc::new(nxrt_memory_governor::LedgerGovernor::new(
+                let books = Arc::new(nxrt_memory_governor::MemoryLedger::new(
                     nxrt_memory_governor::LeaseLedger::new_for_device(
                         nxrt_memory_api::DeviceKey::HOST,
                         0,
@@ -1437,7 +1437,7 @@ fn optional_only_compute_caches_zero_partial_and_full_offers_and_returns_on_fail
                         0,
                     ),
                 ));
-                let manager = ProcessMemoryManager::new().unwrap();
+                let manager = AllocationRegistry::new().unwrap();
                 let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
                 let resources = CpuMemoryResources::new(
                     DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
@@ -1490,7 +1490,7 @@ fn optional_only_unsupported_range_keeps_zero_owner_without_warm_issuer_calls() 
         WorkspaceLifetime::SessionPersistent,
     ] {
         let books = Arc::new(RecordingGovernor::new_host(0));
-        let manager = ProcessMemoryManager::new().unwrap();
+        let manager = AllocationRegistry::new().unwrap();
         let pool = HostWorkspacePool::governed(&manager, books.clone()).unwrap();
         let resources = CpuMemoryResources::new(
             DerivedWeightMemory::governed(books.as_ref(), HolderId::new(13)).unwrap(),
