@@ -28,6 +28,12 @@ pub struct Args {
     /// Compare both arms with named ONNX TensorProto files (inline raw_data, model output order).
     #[arg(long)]
     reference_output: Vec<PathBuf>,
+    /// Override only the independent reference absolute tolerance.
+    #[arg(long, requires = "reference_output")]
+    reference_atol: Option<f64>,
+    /// Also accept one adjacent finite FP16/BF16 value against the independent reference only.
+    #[arg(long, requires = "reference_output")]
+    reference_adjacent: bool,
     /// Include exact qualification output fingerprints for paired timing comparisons.
     #[arg(long, conflicts_with = "verify_only")]
     output_digest: bool,
@@ -273,6 +279,7 @@ impl Args {
         }
         ensure!(
             self.runs > 0
+                && self.reference_atol.is_none_or(|v| v.is_finite() && v >= 0.)
                 && self.atol.is_finite()
                 && self.rtol.is_finite()
                 && self.atol >= 0.
@@ -429,6 +436,7 @@ impl Args {
             let mut result = json!({"rules":names,"status":"verified","observed_rules":observed_rules,"max_abs":max_error,"stats":report(&off),"plan":other});
             if let (Some(enabled), Some(disabled)) = (active_error, control_error) {
                 result["reference_max_abs"] = json!({"default": enabled, "disabled": disabled});
+                result["reference_tolerance"] = json!({"atol":self.reference_atol.unwrap_or(self.atol), "rtol":self.rtol, "adjacent_narrow":self.reference_adjacent});
             }
             if self.verify_only {
                 println!("{result}");

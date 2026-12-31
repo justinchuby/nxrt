@@ -11,7 +11,7 @@ import subprocess
 import tempfile
 from pathlib import Path
 
-from ablation_outputs import paired_timings
+from ablation_outputs import paired_timings, reference_args
 
 import numpy as np
 from onnx import TensorProto as T, helper as h, save
@@ -114,7 +114,9 @@ class Case:
         if self.source is None:
             imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
         # export-precision: Synthetic ablations require the exact typed ports of each kernel.
-        save(h.make_model(graph, opset_imports=imports, ir_version=12), path)
+        model = h.make_model(graph, opset_imports=imports, ir_version=12)
+        save(model, path)
+        return model
 
 
 def source_calls():
@@ -507,12 +509,76 @@ def indices():
     yield c
 
 
+def expand_private(node):
+    """Express fixture-only private calls as public ONNX for the oracle."""
+    inputs = list(node.input)
+    if node.op_type == "SumSquares":
+        yield h.make_node("ReduceSumSquare", inputs, node.output, keepdims=1)
+    elif node.op_type == "PermutedGate":
+        source, data, target, *flat = inputs
+        yield h.make_node("Transpose", [source], ["swapped"], perm=[0, 1, 3, 2, 4])
+        view = "swapped"
+        if flat and flat[0]:
+            yield h.make_node("Reshape", [view, flat[0]], ["flat"])
+            view = "flat"
+        yield h.make_node("Reshape", [view, target], ["shaped"])
+        yield h.make_node("Sigmoid", ["shaped"], ["sigmoid"])
+        yield h.make_node("Mul", ["sigmoid", data], node.output)
+    elif node.op_type == "Snake":
+        x, alpha, gain = inputs
+        yield h.make_node("Mul", [x, alpha], ["angle"])
+        yield h.make_node("Sin", ["angle"], ["sine"])
+        yield h.make_node("Mul", ["sine", "sine"], ["square"])
+        yield h.make_node("Mul", ["square", gain], ["scaled"])
+        yield h.make_node("Add", [x, "scaled"], node.output)
+    else:
+        raise ValueError(f"missing independent reference for {node.op_type}")
+
+
+def reference_model(case, model):
+    # ReferenceEvaluator otherwise computes exp in FP16, overflowing for
+    # finite negative gates. Widen only arithmetic internal to one operator.
+    # Keep each ONNX result at its declared precision before its consumers.
+    if case.source is not None and case.op not in {"SplitGLU", "ProjectedGLU", "RoundedProjection", "ProjectionPair"}:
+        return model
+    reference = type(model)()
+    reference.CopyFrom(model)
+    graph = reference.graph
+    del graph.node[:]
+    dtype = case.inputs[0].type.tensor_type.elem_type
+    for node in model.graph.node:
+        if node.domain == "pkg.nxrt._private.drift":
+            graph.node.extend(expand_private(node))
+            continue
+        if node.op_type not in {"GeGLU", "SwiGLU", "MatMul", "Gemm"}:
+            graph.node.append(node)
+            continue
+        wide = T.DOUBLE if dtype == T.FLOAT else T.FLOAT
+        result, = node.output
+        args = [f"{result}_wide_{i}" for i in range(len(node.input))]
+        for source, target in zip(node.input, args):
+            graph.node.append(h.make_node("Cast", [source], [target], to=wide))
+        product = graph.node.add()
+        product.CopyFrom(node)
+        product.input[:] = args
+        product.output[0] = result + "_wide"
+        graph.node.append(h.make_node("Cast", product.output, [result], to=dtype))
+    return reference
+
+
 def measure(args, case, path, route):
     source, physical = case.source, case.physical
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
            "--atol", "0" if case.op in {"PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
     verify = route == "rewrite" or case.source is None
+    cmd.extend(case.references)
+    if case.op in {"RoundedProjection", "SplitGLU", "ProjectedGLU"}:
+        cmd.append("--reference-adjacent")
+        # The polynomial erf approximation has a small absolute tail
+        # near zero, where relative error is not a useful bound.
+        if case.op == "ProjectedGLU" and case.name.endswith("-GeGLU"):
+            cmd.extend(["--reference-atol", "4e-6"])
     if verify:
         cmd.append("--verify-reload")
     if route == "plugin":
@@ -580,6 +646,8 @@ def measure(args, case, path, route):
               **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
                                          "default_startup", "disabled_startup",
                                          "default_output_sha256", "disabled_output_sha256") if k in control}}
+    result["reference_max_abs"] = control["reference_max_abs"]
+    result["reference_tolerance"] = control["reference_tolerance"]
     if args.runs and not all(math.isfinite(result[k]) and result[k] > 0
                              for k in ("default_ms", "disabled_ms")):
         raise RuntimeError(f"invalid measured durations: {result}")
@@ -603,7 +671,7 @@ def check(args, case, path, route):
                 raise RuntimeError(f"trial {index} ({sequence[index]}) changed the build profile, plan, "
                                    "rule counts or maximum absolute error")
         result = {k: v for k, v in reference.items() if k in
-                  ("model", "route", "rule", "max_abs", "reloaded_outputs")}
+                  ("model", "route", "rule", "max_abs", "reloaded_outputs", "reference_max_abs", "reference_tolerance")}
         result.update(paired_timings((row for row, _ in trials), sequence, len(case.outputs)))
     print(json.dumps(result), flush=True)
 
@@ -625,7 +693,13 @@ def run_suite(args, root):
     failures = []
     for case in cases:
         path = root / (case.name + ".onnx")
-        case.write(path)
+        model = case.write(path)
+        # The wire fixture stores bfloat16 as unsigned words. Reinterpret
+        # those exact bytes before evaluating the public ONNX graph.
+        arrays = {v.name: case.data[v.name].view(h.tensor_dtype_to_np_dtype(v.type.tensor_type.elem_type))
+                  for v in case.inputs}
+        case.references = reference_args(reference_model(case, model), arrays,
+                                         None if args.fixtures else root)
         if args.fixtures:
             continue
         routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")

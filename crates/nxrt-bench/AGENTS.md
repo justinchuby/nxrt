@@ -74,3 +74,9 @@ and disabled outputs against the authored model before timing. Supply
 all named TensorProto references in output order. Keep the evaluator
 outside the benchmark process and distinguish public graph recompilation
 from direct reload of private calls.
+
+Keep reference arithmetic independent of EP kernels. For packed fixtures
+decode the authored bytes, including per-block scales. Preserve every
+declared output rounding boundary when widening a reference intermediate.
+Report reference-only tolerances separately and never apply them to
+enabled versus disabled comparisons, replay or cross-build digests.
