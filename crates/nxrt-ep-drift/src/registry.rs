@@ -632,7 +632,7 @@ impl<'a> MetadataOp<'a> {
         })
     }
 
-    fn check(&self, target: Target, rank: Option<usize>) -> Result<()> {
+    pub(super) fn check(&self, target: Target, rank: Option<usize>) -> Result<()> {
         self.registration.device.check(target, &self.node)?;
         require(
             !self.canonical_expert || rank == Some(2),

@@ -5169,6 +5169,22 @@ fn terminal_projection_replay_checks_all_ports_and_preserves_selection() -> anyh
         )
         .with_domain(RUNTIME_DOMAIN),
     );
+    assert!(admits_source(&g));
+    assert!(!admits_source_on_target(&g, || false, |_| true));
+    assert!(!admits_source_on_target(&g, || true, |_| false));
+    let mut consumed = g.clone();
+    let copy = consumed.create_value(DataType::Int32, static_shape([sample_logits::RESULT_LEN]));
+    consumed.insert_node(Node::new(
+        NodeId(3),
+        "Identity",
+        vec![Some(token)],
+        vec![copy],
+    ));
+    assert!(!admits_source(&consumed));
+    let mut input = g.clone();
+    let ids = input.create_value(DataType::Int32, static_shape([2]));
+    input.add_input(ids);
+    assert!(!admits_source(&input));
     assert_eq!(plan::lowered(&g, true)?.unwrap().steps.len(), 3);
     assert!(plan::lowered(&g, false)?.is_none());
     for (id, dims) in [

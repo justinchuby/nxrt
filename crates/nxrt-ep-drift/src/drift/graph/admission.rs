@@ -452,6 +452,13 @@ pub(super) fn bool_word(byte: u8) -> [u8; 4] {
 
 fn admits_source_port(graph: &Graph, id: ValueId) -> bool {
     let value = graph.value(id);
+    // Only the terminal token/status pair has an Int32 whole-graph ABI.
+    if value.dtype() == DataType::Int32 {
+        return !graph.inputs().contains(&id)
+            && value
+                .producer()
+                .is_some_and(|p| terminal_sampler(graph, graph.node(p)));
+    }
     if value.dtype() == DataType::Bool {
         return value.tensor_shape().is_some() && !value.is_graph_output();
     }
@@ -1234,12 +1241,29 @@ pub(crate) fn backend_supports_whole_graph(api: &Api) -> bool {
 
 #[cfg(test)]
 pub(crate) fn admits_source(graph: &Graph) -> bool {
-    admits_source_on_backend(graph, || true)
+    admits_source_on_target(graph, || true, |_| true)
 }
 
 pub(crate) fn admits_source_on_backend(
     graph: &Graph,
     supports_whole_graph: impl Fn() -> bool,
+) -> bool {
+    // Subregion builders do not carry the concrete sampler target.
+    admits_source_on_target(graph, supports_whole_graph, |_| false)
+}
+
+fn terminal_sampler(graph: &Graph, node: &Node) -> bool {
+    node.domain() == nxrt_ir::RUNTIME_DOMAIN
+        && crate::sample_logits::accepts_graph(graph, node)
+        && node
+            .output_values()
+            .all(|id| graph.value(id).is_graph_output() && graph.consumers(id).is_empty())
+}
+
+pub(crate) fn admits_source_on_target(
+    graph: &Graph,
+    supports_whole_graph: impl Fn() -> bool,
+    supports_sampler: impl Fn(&Node) -> bool,
 ) -> bool {
     if graph.validate().is_err() {
         return false;
@@ -1256,6 +1280,9 @@ pub(crate) fn admits_source_on_backend(
         && graph.nodes().values().all(|node| {
             affine.skip.contains(&node.id())
                 || affine.embeddings.contains_key(&node.id())
+                || (terminal_sampler(graph, node)
+                    && supports_whole_graph()
+                    && supports_sampler(node))
                 || admits_source_node(graph, node, &grouped_matcher, &supports_whole_graph)
         })
 }

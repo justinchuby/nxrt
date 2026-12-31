@@ -1317,7 +1317,18 @@ impl DriftProvider {
         if !whole_partition_enabled() {
             return false;
         }
-        if !drift::graph::admits_source_on_backend(graph, || self.backend.supports_whole_graph()) {
+        if !drift::graph::admits_source_on_target(
+            graph,
+            || self.backend.supports_whole_graph(),
+            |node| {
+                registry::MetadataOp::resolve(node, graph.effective_opset(node).unwrap_or_default())
+                    .is_some_and(|entry| {
+                        entry
+                            .check(registry::Target::from(self.backend.as_ref()), None)
+                            .is_ok()
+                    })
+            },
+        ) {
             if trace && graph.nodes().len() > 20 {
                 eprintln!(
                     "drift-admits-whole-rejected stage=admits_source nodes={} detail={}",
