@@ -606,3 +606,27 @@ runs passed 3007 CPU tests (34 ignored), 953 CUDA host tests (67 ignored)
 and 215 optimizer tests. The first run caught the missing CPU cache
 classification and CUDA coverage entry. The counts are from the reruns
 after fixing each issue.
+
+### AMDGPU residual RMS and Swish product
+
+[Closed selection](../../crates/nxrt-ep-amdgpu/src/closed.rs) reserves
+multi-node regions with explicit result ports. The plugin validates the
+partition again. The two revision 1 calls no longer carry a Rust artifact.
+
+- [ResidualRms](../../crates/nxrt-ep-amdgpu/src/residual_rms.rs) fixes
+  last-axis FP32 normalization. The wire test drops the original graph,
+  restores both live results in the correct order, reads a nondefault
+  epsilon and rejects malformed epsilon, shapes and revisions.
+- [SwishMul](../../crates/nxrt-ep-amdgpu/src/swiglu.rs) decodes the
+  ordered gate and multiplier for both source Mul orders. A stale replay
+  binding with swapped operands is rejected. Standard single-node SwiGLU
+  has a direct replay path. The adapter requires at least two members,
+  so the pass no longer reports a one-node proposal it cannot apply.
+
+On Apple Silicon, `cargo test --locked -p nxrt-ep-amdgpu --lib` and the
+same command with `--features fusion-ablation` each passed eight tests.
+The diagnostic cases observe one Device proposal or one skip per rule,
+with zero applied changes during proposal generation. The Linux path
+passed `cargo clippy --locked -p nxrt-ep-amdgpu --tests --features fusion-ablation --target x86_64-unknown-linux-gnu -- -D warnings`.
+These checks leave HIP execution, actual captured launches, numerical
+agreement and performance open.

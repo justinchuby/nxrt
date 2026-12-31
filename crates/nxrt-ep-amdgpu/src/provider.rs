@@ -866,7 +866,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         {
             let width = if self.masked_flash_aggregate {
                 Some(
-                    swiglu::replay_width(request.graph, request.node, opset)
+                    swiglu::bind_replay(request.graph, request.node, opset, request.inputs)
                         .map_err(|why| fp32_pair::unsupported(swiglu::OP, why))?,
                 )
             } else {

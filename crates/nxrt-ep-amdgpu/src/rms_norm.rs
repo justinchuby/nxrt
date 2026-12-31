@@ -1,15 +1,20 @@
-use std::{ffi::c_void, sync::Arc};
-
+#[cfg(target_os = "linux")]
+use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
+use nxrt_ep_api::{EpError, Result};
+#[cfg(target_os = "linux")]
 use nxrt_ep_api::{
-    EpError, Kernel, Result, TensorMetadata, TensorMut, TensorView,
+    Kernel, TensorMetadata, TensorMut, TensorView,
     device_recording::{DeviceRecording, DeviceRecordingKernel},
 };
-use nxrt_ir::{Attribute, DataType, DeviceId, Graph, Node, Shape, TensorLayout};
-
-use crate::hip::{GraphApi, HipKernel, InvocationGraph, overlaps, ptr_arg};
-
+#[cfg(target_os = "linux")]
+use nxrt_ir::DeviceId;
+use nxrt_ir::{Attribute, DataType, Graph, Node, Shape, TensorLayout};
+#[cfg(target_os = "linux")]
+use std::{ffi::c_void, sync::Arc};
 pub(crate) const THREADS: u32 = 128;
+#[cfg(target_os = "linux")]
 const SHARED_BYTES: u32 = THREADS * size_of::<f32>() as u32;
+#[cfg(target_os = "linux")]
 pub(crate) const SOURCE: &str = concat!(include_str!("rms_norm.hip"), "\0");
 
 pub(crate) fn matches(node: &Node) -> bool {
@@ -27,6 +32,10 @@ pub(crate) struct Spec {
 }
 
 impl Spec {
+    // The fused operator always normalizes the final axis in FP32.
+    pub(crate) fn final_axis(epsilon: f32) -> Self {
+        Self { axis: -1, epsilon }
+    }
     pub(crate) fn parse(node: &Node, opset: u64) -> Result<Self> {
         if !matches(node)
             || opset != crate::ONNX_OPSET
@@ -138,6 +147,7 @@ impl Spec {
     }
 }
 
+#[cfg(target_os = "linux")]
 pub(crate) struct RmsNorm {
     pub(crate) spec: Spec,
     pub(crate) kernel: Arc<HipKernel>,
@@ -178,6 +188,7 @@ pub(crate) fn replay_spec(graph: &Graph, node: &Node, opset: u64) -> Result<Spec
     Ok(spec)
 }
 
+#[cfg(target_os = "linux")]
 impl Kernel for RmsNorm {
     fn supports_metadata_output_shapes(&self) -> bool {
         self.graph_api.is_some()
@@ -223,6 +234,7 @@ impl Kernel for RmsNorm {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl DeviceRecordingKernel for RmsNorm {
     fn begin_recording(&self, stream: std::num::NonZeroUsize) -> Result<Box<dyn DeviceRecording>> {
         let api = self
@@ -247,6 +259,7 @@ impl DeviceRecordingKernel for RmsNorm {
     }
 }
 
+#[cfg(target_os = "linux")]
 impl RmsNorm {
     fn execute_bound(
         &self,
@@ -340,6 +353,7 @@ impl RmsNorm {
 /// The caller must bind the checked dense rows and immutable scale on the graph's
 /// device. X and Y must be disjoint or exactly equal; scale never aliases Y.
 /// The graph must own and fence all bindings, and order the producer of X first.
+#[cfg(target_os = "linux")]
 pub(crate) unsafe fn record_rms(
     kernel: &Arc<HipKernel>,
     graph: &mut InvocationGraph,
