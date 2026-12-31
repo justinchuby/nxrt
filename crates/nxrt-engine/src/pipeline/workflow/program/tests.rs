@@ -537,6 +537,12 @@ mod grid_tests {
         let folder = tempfile::tempdir()?;
         let file = folder.path().join("grid.nxrtpackage");
         program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
+        let mut model = crate::application::ApplicationModel::open(&file, Default::default())?;
+        assert!(model.io().inputs.contains_key("ensemble"));
+        assert_eq!(
+            model.run(fields()?)?["field"].to_vec_f32(),
+            [6., 6., 12., 12.]
+        );
         let opened = program::open(&file, "graph", Limits::default(), &Default::default())?;
         let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::new()?,

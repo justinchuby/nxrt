@@ -55,9 +55,22 @@ pub type Inputs = BTreeMap<String, Argument>;
 /// A prepared engine with package-defined input bindings. Each call to [Self::run]
 /// starts a fresh workflow invocation.
 pub struct ApplicationModel {
-    engine: Engine,
-    io: ApplicationIo,
-    program: Option<ApplicationProgram>,
+    backend: Backend,
+}
+
+enum Backend {
+    Workflow {
+        engine: Box<Engine>,
+        io: ApplicationIo,
+        program: Option<Box<ApplicationProgram>>,
+    },
+    Forecast(Box<ForecastOwner>),
+}
+
+struct ForecastOwner {
+    runtime: crate::pipeline::program::ProgramRuntime,
+    plan: forecast::ForecastPlan,
+    resources: crate::EngineResources,
 }
 
 impl ApplicationModel {
@@ -65,6 +78,43 @@ impl ApplicationModel {
     /// `EngineConfig::context_limit` if the package does not bound the history.
     /// Each `run` starts a fresh invocation, including its private state.
     pub fn open(path: &Path, config: EngineConfig) -> Result<Self> {
+        if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+            path,
+            Default::default(),
+            &config.onnx_load_limits,
+        )? {
+            let doc = inspection.declaration().document();
+            let mut candidates = doc.interfaces.iter().filter(|(_, view)| {
+                view.contract.as_deref() == Some(nxrt_metadata::application::REGULAR_GRID)
+                    && view.program == doc.default
+            });
+            let (name, _) = candidates.next().context(
+                "no grid interface on the default entry, use ProgramRuntime for tensor programs",
+            )?;
+            ensure!(
+                candidates.next().is_none(),
+                "multiple grid interfaces match the default program, select one with GridForecast::bind"
+            );
+            let name = name.clone();
+            let (options, resources) =
+                crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+            let product = inspection.prepare(None, &[], 0, options.mapping_admission)?;
+            let runtime = crate::pipeline::program::ProgramRuntime::from_product(
+                &product,
+                &options.resources,
+                &Default::default(),
+                Default::default(),
+                options.allocator,
+            )?;
+            let plan = forecast::ForecastPlan::bind(&runtime, &name)?;
+            return Ok(Self {
+                backend: Backend::Forecast(Box::new(ForecastOwner {
+                    runtime,
+                    plan,
+                    resources,
+                })),
+            });
+        }
         let engine = match PreparedWorkflowPackage::discover(path, None, &config)? {
             Some(package) => package.into_application_engine()?,
             None => Engine::from_dir(path, config)?,
@@ -93,13 +143,18 @@ impl ApplicationModel {
             .context("expected a package with a workflow")?;
         let io = interface(workflow, program.as_ref())?;
         Ok(Self {
-            engine,
-            io,
-            program,
+            backend: Backend::Workflow {
+                engine: Box::new(engine),
+                io,
+                program: program.map(Box::new),
+            },
         })
     }
     pub fn io(&self) -> &ApplicationIo {
-        &self.io
+        match &self.backend {
+            Backend::Workflow { io, .. } => io,
+            Backend::Forecast(owner) => owner.plan.io(),
+        }
     }
     pub fn describe_json(&self) -> Result<String> {
         #[derive(serde::Serialize)]
@@ -110,21 +165,49 @@ impl ApplicationModel {
             transform: Option<&'a Transform>,
         }
         Ok(serde_json::to_string(&Description {
-            io: &self.io,
-            transform: self.program.as_ref().map(|p| &p.transform),
+            io: self.io(),
+            transform: match &self.backend {
+                Backend::Workflow { program, .. } => program.as_ref().map(|p| &p.transform),
+                Backend::Forecast(owner) => Some(owner.plan.transform()),
+            },
         })?)
     }
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
-        validate_args(&self.io, &args)?;
-        match &self.program {
-            None => run_tensors(&mut self.engine, &self.io, args),
+        let (engine, io, program) = match &mut self.backend {
+            Backend::Workflow {
+                engine,
+                io,
+                program,
+            } => (engine, io, program),
+            Backend::Forecast(owner) => {
+                // The finite convenience API caps request counts. A caller
+                // supplying its own bounds uses GridForecast directly.
+                let bytes =
+                    usize::try_from(owner.resources.snapshot().resolved_limits.host_ram_bytes)
+                        .unwrap_or(usize::MAX);
+                let limits = ForecastLimits {
+                    steps: 4096,
+                    rows: 4096,
+                    output_bytes: bytes,
+                    step: crate::pipeline::program::Budget {
+                        instructions: 65536,
+                        events: 0,
+                        bytes,
+                    },
+                };
+                return owner.plan.run(&mut owner.runtime, args, limits, &|| false);
+            }
+        };
+        validate_args(io, &args)?;
+        match program {
+            None => run_tensors(engine, io, args),
             Some(program) => {
                 let bound = BoundInputs::new(program, &args)?;
                 let steps = bound.count(Usage::Iterations)?;
                 match &program.transform {
                     Transform::RegularGrid(spec) => {
                         let adapter = grid::bind(spec, &bound, steps, None)?;
-                        iterate(&mut self.engine, steps, adapter)
+                        iterate(engine, steps, adapter)
                     }
                 }
             }

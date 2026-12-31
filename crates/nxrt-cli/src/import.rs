@@ -279,6 +279,21 @@ fn is_gguf(path: &std::path::Path) -> bool {
         .is_some_and(|ext| ext.eq_ignore_ascii_case("gguf"))
 }
 
+fn write_sidecar(sidecar: &std::path::Path, json: &str) -> anyhow::Result<()> {
+    use anyhow::Context;
+    use std::io::Write;
+    std::fs::File::create_new(sidecar)
+        .with_context(|| {
+            format!(
+                "choose an unused metadata filename at {}",
+                sidecar.display()
+            )
+        })?
+        .write_all(json.as_bytes())?;
+    println!("Wrote InferenceMetadata to {}", sidecar.display());
+    Ok(())
+}
+
 fn checkpoint(
     source: &std::path::Path,
     name: &str,
@@ -289,7 +304,6 @@ fn checkpoint(
     mode: WeightExport,
 ) -> anyhow::Result<()> {
     use anyhow::Context;
-    use std::io::Write;
     let budget = mapping_budget();
     let workflow = always || sidecar.is_some() || package.is_some();
     let (graph, weights, metadata) = if source.is_dir() {
@@ -304,6 +318,25 @@ fn checkpoint(
         let imported = onnx_transformers_importer::import_for_export(source, budget, target)
             .with_context(|| format!("import Transformers checkpoint {}", source.display()))?;
         match imported {
+            onnx_transformers_importer::CheckpointExport::Programs(product) => {
+                if let Some(dir) = package {
+                    nxrt_model_io::program::write(
+                        &product,
+                        &dir,
+                        ModelFormat::for_path(std::path::Path::new(name)),
+                        mode,
+                    )?;
+                    println!("Wrote ONNX package to {}", dir.display());
+                } else {
+                    let path = output.context("choose an ONNX output file or a package")?;
+                    let json = nxrt_model_io::program::write_loose(&product, &path, mode)?;
+                    println!("Wrote ONNX model to {}", path.display());
+                    if let Some(sidecar) = sidecar {
+                        write_sidecar(&sidecar, &json)?;
+                    }
+                }
+                return Ok(());
+            }
             onnx_transformers_importer::CheckpointExport::Single(single) => {
                 (single.graph, single.weights, single.metadata)
             }
@@ -348,15 +381,7 @@ fn checkpoint(
                 .find(|(key, _)| key == "nxrt.inference_metadata")
                 .map(|(_, json)| json)
                 .context("missing workflow metadata")?;
-            std::fs::File::create_new(&sidecar)
-                .with_context(|| {
-                    format!(
-                        "choose an unused metadata filename at {}",
-                        sidecar.display()
-                    )
-                })?
-                .write_all(json.as_bytes())?;
-            println!("Wrote InferenceMetadata to {}", sidecar.display());
+            write_sidecar(&sidecar, json)?;
         }
     }
     Ok(())
