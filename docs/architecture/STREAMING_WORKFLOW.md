@@ -127,6 +127,22 @@ the declared silence and drops any remaining incomplete window. Cancellation
 discards private state without flushing. Callers choose a maximum window and
 optional blank gap for line breaks and own any transcript retention.
 
+For a decoder directory or a managed text package, call
+[`open_decoder`](../../crates/nxrt-engine/src/application/decoder.rs) inside
+`StreamRunner::prepare`. Reuse that engine for independent turns. Start a
+`DecoderStream` with a `GenerateRequest` and positive item and byte limits.
+For chat, use `runner.call` to render the messages with
+`engine.text_chat_prompt` before starting the request.
+
+Append the UTF-8 fragment of each `DecoderToken` in order. A fragment can
+be empty. Release each lease after copying to return queue credit. Read
+through the terminal `DecoderOutcome` for the finish reason, cancellation
+or failure. The limits cover queued and leased fragments. Engine scratch
+space and the collected generation result have separate costs. A native
+decoder can commit prefixes before delivery. A managed workflow can commit
+the entire turn before delivering its first token. Stopping a blocked
+reader interrupts delivery and leaves committed work intact.
+
 [V3 token generation](../../crates/nxrt-engine/src/application/generation.rs)
 uses `StreamRunner<ApplicationModel>` for direct calls. Prepare the application
 inside the runner closure. For inspected models, select the owning program,

@@ -4,6 +4,7 @@
 mod canvas;
 pub mod classification;
 pub mod completion;
+pub mod decoder;
 mod discovery;
 mod execution;
 pub use execution::Execution;

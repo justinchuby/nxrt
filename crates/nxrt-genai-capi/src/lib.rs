@@ -258,19 +258,6 @@ pub unsafe extern "C" fn oge_sampler_free(sampler: *mut OgeSampler) {
 /// Opaque handle to a loaded generation engine.
 pub struct OgeEngine(Engine);
 
-fn open_engine(path: &Path) -> anyhow::Result<Engine> {
-    let config = EngineConfig::default();
-    if let Some(package) =
-        nxrt_engine::managed::PreparedWorkflowPackage::discover(path, None, &config)?
-    {
-        package.check_text_generation()?;
-        let capacity = package.generation_capacity()?;
-        package.into_engine(capacity, None)
-    } else {
-        Engine::from_dir(path, config)
-    }
-}
-
 /// Load a model directory or managed .nxrtpackage default text workflow.
 /// Returns null on failure (see
 /// [`oge_last_error`]). Free with `oge_engine_free`.
@@ -294,7 +281,10 @@ pub unsafe extern "C" fn oge_engine_load(model_dir: *const c_char) -> *mut OgeEn
                 return ptr::null_mut();
             }
         };
-        match open_engine(Path::new(dir)) {
+        match nxrt_engine::application::decoder::open_decoder(
+            Path::new(dir),
+            EngineConfig::default(),
+        ) {
             Ok(engine) => Box::into_raw(Box::new(OgeEngine(engine))),
             Err(err) => {
                 set_last_error(format!("oge_engine_load: {err:#}"));
