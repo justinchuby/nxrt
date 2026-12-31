@@ -1,12 +1,13 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T12:00:19-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T12:02:11-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
-For the running reader, use the [v2 reference](../../specs/INFERENCE_METADATA_V2.md)
-and [authoring guide](../genai/AUTHORING_GUIDE.md). The design below defines
-the next contract. It does not imply current reader or provider support.
+Check [producer and consumer coverage](INFERENCE_PRODUCERS.md) for the
+v3 paths exercised through Native. The [v2 reference](../../specs/INFERENCE_METADATA_V2.md)
+and [authoring guide](../genai/AUTHORING_GUIDE.md) describe paths awaiting
+migration. The design below includes capabilities still under development.
 
 Give a host a text encoder, a denoiser and an image decoder. It can load
 all three and still have no idea how many times to invoke the denoiser,

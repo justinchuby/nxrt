@@ -134,7 +134,41 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
-        let doc = inspection.declaration().document();
+        let (options, resources) =
+            crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+        let product = inspection.prepare_in(
+            None,
+            &[],
+            config.onnx_load_limits.text_bytes.get(),
+            options.mapping_admission.clone(),
+            &crate::pipeline::program::NativeDrivers,
+        )?;
+        Self::bind_product(&product, options, resources, selected)
+    }
+
+    /// Bind an in-memory checked assembly without publishing or reparsing it.
+    /// The caller owns admission for source weight mappings. Execution uses
+    /// the configured host governor just as it does for reopened packages.
+    pub fn from_product(
+        product: &nxrt_model_io::program::Product,
+        config: EngineConfig,
+        selected: Option<TensorEntry>,
+    ) -> Result<Self> {
+        let (options, resources) =
+            crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+        Self::bind_product(product, options, resources, selected)
+    }
+
+    fn bind_product(
+        product: &nxrt_model_io::program::Product,
+        options: crate::managed::ManagedLoadOptions,
+        resources: crate::EngineResources,
+        selected: Option<TensorEntry>,
+    ) -> Result<Self> {
+        let metadata = product
+            .metadata()
+            .context("package needs a checked declaration")?;
+        let doc = metadata.declaration().document();
         let (entry, grid) = if let Some(entry) = selected {
             (entry, None)
         } else {
@@ -153,20 +187,9 @@ impl ApplicationModel {
             );
             (TensorEntry::Program(entry), grid)
         };
-        let (options, resources) =
-            crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let product = inspection.prepare_in(
-            None,
-            &[],
-            config.onnx_load_limits.text_bytes.get(),
-            options.mapping_admission,
-            &crate::pipeline::program::NativeDrivers,
-        )?;
         let selected = match &entry {
             TensorEntry::Program(name) => name,
-            TensorEntry::Projection(key) => product
-                .metadata()
-                .context("package needs a checked declaration")?
+            TensorEntry::Projection(key) => metadata
                 .projection(key)?
                 .0
                 .program
@@ -174,7 +197,7 @@ impl ApplicationModel {
                 .context("select a direct projection of one program")?,
         };
         let runtime = crate::pipeline::program::ProgramRuntime::from_product(
-            &product,
+            product,
             &[selected],
             &options.resources,
             &Default::default(),
