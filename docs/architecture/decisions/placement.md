@@ -1,6 +1,6 @@
 # Topology and residency
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:33:42-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
 **Design target.** Keep three questions independent. Where is the operation
 executed? Which part of a logical value is available there? Where are the
@@ -199,6 +199,11 @@ denoiser                  [ step 1 ... step N ] release
 latent state              [ update .......... ] ---> decode
 VAE                                     prefetch [ decode ]
 ```
+
+For a worked comparison of weight and activation traffic, see
+[adaptive MoE execution](moe.md#move-the-weights-or-the-token). Its
+[replica example](moe.md#expert-parallelism-and-replicas) extends the
+exchange below when one expert has several legal destinations.
 
 ## Make failure and cost inspectable
 

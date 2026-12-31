@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:01:32-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
 *A white paper on agent-driven software engineering and inference runtime design*
 
@@ -62,7 +62,8 @@ connects that question to the contracts in Part I.
 7. [State outlives a call](07-state.md) — What must remain true when a
    request branches, moves or fails?
 8. [Scheduling a changing machine](08-scheduling.md) — Who decides what
-   happens next when several models share a device?
+   happens next when several models share a device? What can a runtime
+   learn from past expert selections?
 9. [What would convince us?](09-evidence.md) — What do two engineering
    investigations establish, and how could the development thesis fail?
 

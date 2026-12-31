@@ -30,6 +30,7 @@ cited build and measurement date separately when assessing performance.
 | What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
 | How SDKs discover and run packaged models | [Universal SDK design](architecture/SDK_DESIGN.md) |
+| How to choose between expert prefetch, remote execution and replication | [Adaptive MoE execution](architecture/decisions/moe.md) |
 | How streaming inputs, backpressure and cancellation interact with state | [Streaming workflow design](architecture/STREAMING_WORKFLOW.md) |
 | How to pass, branch and save model state | [Stateful inference quickstart](state/STATEFUL_INFERENCE.md) |
 | What sessions promise about threads, and why | [`architecture/SESSION_CONCURRENCY.md`](architecture/SESSION_CONCURRENCY.md) |
