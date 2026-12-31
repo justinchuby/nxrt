@@ -900,12 +900,17 @@ mod tests {
         let provider = crate::CpuExecutionProvider::with_resources(Default::default()).unwrap();
         for op in ["MatMul", "Gemm", "FusedMatMulBias", "FusedGemm"] {
             let (context, collector) = TraceContext::in_memory();
-            let mut node = Node::new(NodeId(0), op, vec![], vec![]);
+            let mut node =
+                crate::kernels::test_call(NodeId(0), op, if op == "MatMul" { 2 } else { 3 });
             if matches!(op, "FusedMatMulBias" | "FusedGemm") {
                 node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
             }
             let kernel = provider
-                .get_kernel(&node, &[vec![1, 2], vec![2, 1], vec![1]], 29)
+                .get_kernel(
+                    &node,
+                    &[vec![1, 2], vec![2, 1], vec![1]],
+                    if node.is_default_domain() { 29 } else { 1 },
+                )
                 .unwrap();
             let a = Owned::f64(&[1, 2], &[1e-200, 2e-200]);
             let b = Owned::f64(&[2, 1], &[1e200, 3e200]);
@@ -964,10 +969,14 @@ mod tests {
             .unwrap();
         relu.execute(&[biased.view()], &mut [unfused.view_mut()])
             .unwrap();
-        let mut node = Node::new(NodeId(3), "FusedGemm", vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(3), "FusedGemm", 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         let fused = provider
-            .get_kernel(&node, &[vec![1, 1], vec![1, 4], vec![4]], 29)
+            .get_kernel(
+                &node,
+                &[vec![1, 1], vec![1, 4], vec![4]],
+                if node.is_default_domain() { 29 } else { 1 },
+            )
             .unwrap();
         let mut output = Owned::zeros(DataType::Float64, &[1, 4]);
         fused

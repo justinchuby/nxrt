@@ -2309,6 +2309,29 @@ in the session executor tests to compare native reload, portable reload
 and direct execution at two dynamic lengths. Hardware parity, applied
 ablation hits and timings are still pending.
 
+### CPU leaf dispatch after selection
+
+CPU registers private calls through `OpRegistry::register_exact`. The
+registration owns the schema revision, input and output slot contract,
+visibility, workspace policy and original kernel factory. The common
+packed family derives its contract from `nxrt_ep_ops::ops::PrivateOp`.
+Standard operators keep their existing version ranges.
+
+The CPU provider uses `lookup_node` at claim, preparation, metadata and
+creation. It rejects mismatched local revisions and overloads. For example,
+a multi-projection call has one input activation and a weight/bias pair for
+each output. Intermediate missing biases occupy explicit holes. Only the
+last bias may be omitted. A missing weight invalidates the whole call.
+Factories retain their dtype, attribute, geometry, stride, alias and device
+checks. A detached node cannot establish graph membership or value liveness.
+Graph rewrites still require selection before publication.
+
+Run `cargo test -p nxrt-ep-cpu private_registrations_pin_revision_and_validate_calls`
+to audit the full private inventory. Run `scripts/check_cpu_ablation.py`
+against a fusion-ablation build of nxrt-bench to compare the selected,
+disabled and reloaded plans. These checks cover CPU registrations and the
+16 rule fixtures. They do not measure model throughput.
+
 ### CPU selection boundaries
 
 All 16 private entries in `nxrt-ep-cpu/src/fusion.rs` use optimizer

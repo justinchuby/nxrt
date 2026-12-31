@@ -1671,7 +1671,7 @@ impl CudaExecutionProvider {
         self.validate_execution_surface(op, opset)?;
         let factory = self
             .registry
-            .lookup(&op.op_type, op.domain(), opset)
+            .lookup_node(op, opset)
             .ok_or_else(|| EpError::NoEpForOp {
                 domain: if op.domain().is_empty() {
                     "ai.onnx".to_string()

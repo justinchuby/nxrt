@@ -879,7 +879,7 @@ fn check_grouped_pool_routes(provider: &crate::CpuExecutionProvider, expect_spmd
     let bank = Owned::u8(&[packed.len()], &packed);
     let routes = Owned::i64(&[TOKENS, SELECTIONS], &[5, 0, 3, 1, 4, 2]);
     for (per_route, staged) in [(false, false), (true, false), (true, true)] {
-        let mut node = Node::new(NodeId(0), PACKED_OP, vec![], vec![]);
+        let mut node = crate::kernels::test_call(NodeId(0), PACKED_OP, 3);
         node.set_domain(nxrt_ir::RUNTIME_DOMAIN);
         node.attributes.insert(
             "format".into(),
