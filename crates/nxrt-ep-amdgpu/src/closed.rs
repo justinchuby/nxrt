@@ -111,34 +111,67 @@ pub(crate) fn select(
     Ok(replacements)
 }
 
-#[cfg(all(test, feature = "fusion-ablation"))]
-pub(crate) fn check_ablation(
-    graph: &Graph,
-    rule: nxrt_optimizer::ablation::Fusion,
-    make: impl Fn() -> Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>,
-) {
-    use nxrt_optimizer::ablation::Ablation;
-    let expected = make().closed_device_replacements(graph).unwrap().len();
-    assert!(expected > 0);
-    for enabled in [true, false] {
-        let mut policy = Ablation::default()
-            .observed()
-            .with_registry(crate::fusion::Rules::RULES);
-        if !enabled {
-            policy = policy.without_exact([rule.clone()]);
+/// Keep registration order and mode precedence identical in the Linux
+/// provider and the host-only proposal / wire tests.
+#[cfg(any(target_os = "linux", feature = "fusion-ablation"))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Profile {
+    Disabled,
+    HipRtc,
+    Masked,
+    Aggregate,
+}
+
+#[cfg(any(target_os = "linux", feature = "fusion-ablation"))]
+impl Profile {
+    pub(crate) fn select(governed: bool, aggregate: bool, masked: bool, hiprtc: bool) -> Self {
+        if governed {
+            Self::Disabled
+        } else if aggregate {
+            Self::Aggregate
+        } else if masked {
+            Self::Masked
+        } else if hiprtc {
+            Self::HipRtc
+        } else {
+            Self::Disabled
         }
-        let mut passes = vec![make()];
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    pub(crate) fn controlled(
+        self,
+        policy: &nxrt_optimizer::ablation::Ablation,
+    ) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        let mut passes = self.passes();
         policy.register(&mut passes);
-        for pass in passes {
-            assert_eq!(
-                pass.closed_device_replacements(graph).unwrap().len(),
-                expected
-            );
+        passes
+    }
+
+    pub(crate) fn passes(self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
+        use crate::{cache_attention, recurrent_region, residual_rms, rotary_phase, swiglu};
+        match self {
+            Self::Disabled => vec![],
+            Self::HipRtc => vec![
+                Box::new(rotary_phase::Fuse),
+                Box::new(swiglu::Fuse),
+                Box::new(residual_rms::Fuse),
+                Box::new(cache_attention::Fuse),
+            ],
+            Self::Masked => vec![Box::new(cache_attention::MaskedFuse)],
+            Self::Aggregate => vec![
+                Box::new(rotary_phase::Fuse),
+                Box::new(cache_attention::MaskedFuse),
+                Box::new(residual_rms::Fuse),
+                Box::new(swiglu::Fuse),
+                Box::new(recurrent_region::paired_q8::Fuse),
+                Box::new(recurrent_region::Fuse),
+            ],
         }
-        let counts = &policy.snapshot()[&rule];
-        assert_eq!(
-            (counts.proposals, counts.changed, counts.skipped),
-            (expected * usize::from(enabled), 0, usize::from(!enabled))
-        );
     }
 }
+
+#[cfg(all(test, feature = "fusion-ablation"))]
+mod controls;
+#[cfg(all(test, feature = "fusion-ablation"))]
+pub(crate) use controls::check_ablation;

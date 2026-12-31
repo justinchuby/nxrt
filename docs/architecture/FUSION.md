@@ -2088,12 +2088,20 @@ the actual partition and reports applied changes separately.
 Run `cargo test -p nxrt-optimizer -p nxrt-ep-amdgpu --lib --features fusion-ablation`.
 The optimizer test `cooperating_dispatches_rollback_only_the_current_group`
 covers overlap with a previous anchor, an earlier member and a skipped node.
-The Apple Silicon host subset exercises ResidualRms, SwishMul and RotaryPhase.
-The rotary wire test drops the source graph, loads ONNX, validates the
-reversed public order and rejects detached, wrong-version and malformed calls.
-Linux CI also selects cache attention and recurrent host tests. Linux type checks alone do
-not establish successful compilation of a real region, GPU parity, ablation
-hits or throughput on ROCm.
+On Apple Silicon and Linux, [the host matrix](../../crates/nxrt-ep-amdgpu/src/closed/controls.rs)
+uses the provider's ordered pass lists. Governed sessions disable this
+path. Aggregate takes precedence over masked-only, then HIPRTC.
+The catalog must match the union of private passes across these modes.
+For each rule, compare the active list with that exact rule disabled.
+Check sibling order, source membership, ordered ports, proposal counts
+and skips. Reconstruct the disjoint calls together before ONNX reload.
+The paired Q8 FFN route needs the preceding residual calls, and shared
+mask conversion needs both readers. Recheck the live revision and
+operator contracts without runtime artifacts.
+
+These fixtures count zero applied changes. Strict Device partition
+admission, owned packed routing, HIP execution parity and steady-state
+performance require separate evidence on ROCm.
 
 ### AMDGPU cache and recurrent wire contracts
 

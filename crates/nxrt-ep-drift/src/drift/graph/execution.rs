@@ -1292,7 +1292,7 @@ const _: fn() = || {
 // and their Device references are confined to one owner under the execution mutex.
 unsafe impl Send for GraphExecution {}
 
-#[cfg(test)]
+#[cfg(all(test, target_os = "macos"))]
 pub(in crate::drift) fn import_input<'a>(
     device: &Device,
     backing: &'a [u8],

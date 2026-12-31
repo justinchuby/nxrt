@@ -265,9 +265,7 @@ fn rotary_phase_rejects_unaddressable_shapes_without_rejecting_empty_sequence() 
 fn rotary_phase_reloads_ordered_outputs_without_the_source_graph() {
     let Fixture { mut graph, .. } = fixture(-1, false);
     #[cfg(feature = "fusion-ablation")]
-    crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseRotaryPhase, || {
-        Box::new(Fuse)
-    });
+    crate::closed::check_ablation(&graph, crate::fusion::Rules::AmdgpuFuseRotaryPhase, 1);
     bind_plugin_replacement(&mut graph, &Fuse);
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph)).unwrap();
     drop(graph);

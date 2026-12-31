@@ -129,11 +129,7 @@ fn paired_q8_survives_reload_and_rechecks_owned_ports() {
         let mut candidates = paired_q8::Fuse.closed_device_replacements(&g).unwrap();
         assert_eq!(candidates.len(), 1, "ffn={ffn}");
         #[cfg(feature = "fusion-ablation")]
-        crate::closed::check_ablation(
-            &g,
-            crate::fusion::Rules::AmdgpuFusePairedRecurrentQ8,
-            || Box::new(paired_q8::Fuse),
-        );
+        crate::closed::check_ablation(&g, crate::fusion::Rules::AmdgpuFusePairedRecurrentQ8, 1);
         let pair = candidates.pop().unwrap();
         assert_eq!(
             pair.packed_members
