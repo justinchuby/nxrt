@@ -63,3 +63,9 @@ explicit. Check the 256-element tree limit both on reload and at launch.
 Keep portable export unfused. ORT compilation uses transient arithmetic
 artifacts on its advertised shapes. Never read fusion markers from
 attributes on a standard Reciprocal or LpNormalization.
+
+Use FixedPairRecordedAttention v1 for the configured Native recording
+profiles. Derive geometry from the ports on every claim. Keep the CUDA
+profile, resource ownership and launch handles out of the serialized call.
+Exercise the strict Device adapter with the source pass removed. Require
+the owned INT64 zero check before upload on both paths.

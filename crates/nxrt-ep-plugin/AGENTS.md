@@ -26,3 +26,8 @@ Require a private replacement and an unscoped graph kernel for packed
 Device rewrites, including self-contained ONNX calls. Verify every source
 overload, owned byte range and final operand route independently of any
 Rust runtime artifact.
+
+Rebind an already lowered owned Device call only on explicit EP opt-in.
+Require the whole single-call boundary, original initializer routing and
+an unscoped graph kernel. Keep staged partitions and source contractions
+on their existing admission paths.

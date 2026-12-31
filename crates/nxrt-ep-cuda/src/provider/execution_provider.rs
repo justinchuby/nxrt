@@ -1105,6 +1105,11 @@ impl ExecutionProvider for CudaExecutionProvider {
         self.create_registered_kernel(op, shapes, opset)
     }
 
+    fn accepts_owned_device_call(&self, graph: &Graph, node: &Node) -> bool {
+        self.fixed_pair_replay
+            .is_some_and(|profile| crate::fixed_pair_replay::claims(graph, node, profile))
+    }
+
     fn claim_graph(&self, graph: &Graph) -> Result<Vec<NodeId>> {
         if let Some(profile) = self.fixed_pair_replay {
             return Ok(graph

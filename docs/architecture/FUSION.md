@@ -1986,3 +1986,44 @@ selection after reload. For device execution run
 on CUDA. Check the rounded reciprocal against the two launches and
 the BF16 normalization result against the independent golden. GPU
 execution, timing and end-to-end model parity remain unverified here.
+
+### CUDA fixed-pair recorded attention
+
+[FixedPairRecordedAttention v1](../../crates/nxrt-ep-cuda/src/fixed_pair_replay.rs)
+in `pkg.nxrt._private.cuda` represents two linear axis-2 cache updates
+followed by FP32 attention. Gather the first position as the start for
+both updates. Query row i sees columns up to and including position i.
+The two present caches are independently observable. The closed source
+requires default attention scaling and an explicit position mask.
+
+| Ports in order | Required tensors |
+| --- | --- |
+| Inputs 0–1 | FP16 past K and V, each [1,H,C,D] |
+| Inputs 2–3 | FP16 new K and V, each [1,H,T,D] |
+| Input 4 | FP32 query [1,Q,T,D], Q divisible by H |
+| Inputs 5–6 | INT64 positions [1,T] and an immutable INT64 scalar zero |
+| Outputs 0–2 | FP16 present K, FP16 present V and FP32 attention matching query shape |
+
+The configured factory chooses the implementation. A static singleton
+can use the ordinary or singleton Flash profile. Prefill checks its own
+kernel limits. The transition profile requires a shared symbolic T and
+checks 1 or 2 rows at invocation. No profile, source IDs or captured
+CUDA resources are part of the wire format. Recording still validates
+live addresses, device, layout, storage ranges and context.
+
+The [Device adapter](../../crates/nxrt-ep-plugin/src/compile_optimizer.rs)
+accepts a lowered call only when the EP opts in, owns the exact initializer
+bindings and supplies a graph kernel through normal admission. Compile
+checks the scalar value before upload. This is a Rust provider hook with
+no change to the C ABI. The feature stays behind the configured Native
+factory. It is a required execution route and has no optional fusion switch.
+
+Run `cargo test --locked -p nxrt-ep-cuda -p nxrt-ep-plugin -p nxrt-ep-api --lib --features nxrt-ep-cuda/fusion-ablation`.
+`recorded_profiles_select_from_wire_and_recheck_ports` serializes the
+winning call, drops its source and checks every port, aliasing, layout
+and version. The [driverless adapter test](../../crates/nxrt-ep-cuda/src/fixed_pair_replay/adapter_tests.rs)
+exercises GetCapability and Compile without the source pass, including
+the transition shape resolver. It checks five initializers for the original
+graph and only the zero scalar on reload. This uses a stand-in kernel.
+Actual CUDA graph capture, numerical comparison and timings on device
+remain open.
