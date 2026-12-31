@@ -145,4 +145,4 @@ Marlin is **SM-version-specific**: `cp.async`/`LOP3` dequant is SM80+, and the t
 - GQA M>1 flash-prefill / reference-scores workspace + one-token capture signature: `crates/nxrt-ep-cuda/src/kernels/group_query_attention.rs:842-1063, 3099-3110`.
 - SkipSimplifiedLayerNorm structurally capturable, `num_groups==1` policy "left conservative by design": `crates/nxrt-ep-cuda/src/kernels/normalization.rs:2280-2331`.
 - Selective KV-commit / near-tie guard / EAGLE-3-MTP share `decode_verify`: `decode-remaining-levers-feasibility.md` §4; #935.
-- Portability (Rule 11): `RULES.md` §11; `docs/portability/2026-07-25-cuda-consumer-gpu-audit.md`.
+- Portability (Rule 11): `RULES.md` §11; `docs/archive/portability/2026-07-25-cuda-consumer-gpu-audit.md`.

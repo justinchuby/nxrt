@@ -1,8 +1,9 @@
 # Distributed Runtime: Communicator Abstraction & Multi-Device Inference
 
-> Companion to [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md),
+> For current placement decisions, see [placement and residency](../architecture/decisions/placement.md).
+> This proposal builds on earlier work in [MOE_EXPERT_PARALLELISM.md](../archive/quantization/MOE_EXPERT_PARALLELISM.md),
 > [HETEROGENEOUS_PLACEMENT.md](../execution/HETEROGENEOUS_PLACEMENT.md),
-> [SCHEDULING.md](../genai/SCHEDULING.md), and [DESIGN.md](../architecture/DESIGN.md).
+> [SCHEDULING.md](../archive/genai/SCHEDULING.md), and [DESIGN.md](../architecture/DESIGN.md).
 >
 > Generalizes the MoE-specific `DispatchTransport` trait into a runtime-level
 > `Communicator` abstraction that enables arbitrary distributed inference
@@ -992,7 +993,7 @@ impl HybridStrategy {
 
 ### 7.1 Extending the ILP for Distributed Placement
 
-The existing graph partitioner (SCHEDULING.md §8, DESIGN.md) uses ILP to assign
+The proposed graph partitioner (SCHEDULING.md §8, DESIGN.md) uses ILP to assign
 nodes to EPs on a single device. For distributed inference, the ILP extends with:
 
 1. **Device set** — placement candidates are (EP, device) pairs, not just EPs.
@@ -1112,7 +1113,7 @@ pub struct PlacementConstraints {
 ### 8.1 Compilation — One FrozenPlan
 
 Distributed compilation preserves the graph/partition ownership model from
-[GRAPHVIEW_LENS_DESIGN.md](../architecture/GRAPHVIEW_LENS_DESIGN.md), but does not bolt on a
+[GRAPHVIEW_LENS_DESIGN.md](../archive/architecture/GRAPHVIEW_LENS_DESIGN.md), but does not bolt on a
 second dependency graph. **This section is canonical for `FrozenPlan` execution
 fields and supersedes the earlier `execution_order: Vec<PlanStep>` sketch in
 that document.** The common `PlanStep` enum admits compute and communication
@@ -1492,7 +1493,7 @@ transport execution.
 
 ### 9.1 DispatchTransport → Communicator
 
-The `DispatchTransport` trait from [MOE_EXPERT_PARALLELISM.md §8](../quantization/MOE_EXPERT_PARALLELISM.md#8-communication-primitives)
+The `DispatchTransport` trait from [MOE_EXPERT_PARALLELISM.md §8](../archive/quantization/MOE_EXPERT_PARALLELISM.md#8-communication-primitives)
 is a specialization of the `Communicator`:
 
 ```rust
@@ -1822,9 +1823,9 @@ phase acceptance target merely by being copied into this appendix.
 ## 15. References
 
 - [WEIGHT_OFFLOAD.md](../memory/WEIGHT_OFFLOAD.md) — Three-tier weight residency, `ExpertStore`, `ResourceGovernor`
-- [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture, `DispatchTransport` trait
+- [MOE_EXPERT_PARALLELISM.md](../archive/quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture, `DispatchTransport` trait
 - [HETEROGENEOUS_PLACEMENT.md](../execution/HETEROGENEOUS_PLACEMENT.md) — CPU+CUDA fallback placement (ON HOLD)
-- [SCHEDULING.md](../genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol (§8)
+- [SCHEDULING.md](../archive/genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol (§8)
 - [DESIGN.md](../architecture/DESIGN.md) — Project architecture, KV cache manager (§3.2), paged memory
 - [NCCL Documentation](https://docs.nvidia.com/deeplearning/nccl/) — NVIDIA Collective Communications Library
 - [Gloo](https://github.com/facebookincubator/gloo) — Facebook collective communications library

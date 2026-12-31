@@ -11,7 +11,7 @@ Execution Providers (see [`RULES.md`](../../RULES.md) §2 and
    `com.microsoft` exists solely to accept existing ONNX Runtime contrib models
    at model ingress, with `com.microsoft::EPContext` retained as the ONNX
    Runtime precompiled-context interchange container (see
-   [`ORT2.md`](ORT2.md) §55).
+   [`ORT2.md`](../archive/architecture/ORT2.md) §55).
    - Never add new operators to `com.microsoft`.
    - Never extend existing `com.microsoft` operator schemas.
    - Never emit `com.microsoft` nodes from importers (`onnx-torch-importer`,

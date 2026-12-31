@@ -1,10 +1,11 @@
 # Memory Architecture: Unified Design
 
-> Consolidates memory management design from
+> For current ownership and placement, start with the [memory guide](MEMORY_MANAGEMENT_MODEL_DESIGN.md).
+> This design draws on
 > [WEIGHT_OFFLOAD.md](WEIGHT_OFFLOAD.md),
 > [runtime resource ownership](../architecture/RUNTIME_ARCHITECTURE.md#dynamic-scheduling-and-resource-ownership),
 > [MOE_SUPPORT.md](../quantization/MOE_SUPPORT.md) §7,
-> [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md) §8, and
+> [MOE_EXPERT_PARALLELISM.md](../archive/quantization/MOE_EXPERT_PARALLELISM.md) §8, and
 > [DISTRIBUTED_RUNTIME.md](../distributed/DISTRIBUTED_RUNTIME.md) §3, §5, §12.
 
 **Status:** Design — Consolidated
@@ -23,8 +24,8 @@ measurement recorded elsewhere, and a reader with no map has no way to tell.
 |---|---|---|
 | **MEMORY_ARCHITECTURE.md** (this file) | **Authoritative for measured behaviour.** The single source for KV geometry, the §2.1 raw-allocation audit, residency-policy facts (§3.5), and the failure-mode lessons | What the code *does*, with the measurement behind it |
 | [WEIGHT_OFFLOAD.md](WEIGHT_OFFLOAD.md) | The offload design plus its **north-star scorecard** (does it degrade into latency, present one number, beat the OS, keep one authority) | Whether offload is meeting its goals, and the WDDM comparison |
-| [KV_INSERTION_DESIGN.md](KV_INSERTION_DESIGN.md) | KV insertion/commit design | The insertion contract; geometry lives here |
-| [TOKEN_MAJOR_KV_INVESTIGATION.md](TOKEN_MAJOR_KV_INVESTIGATION.md), [SEQ_MAJOR_KV_INVESTIGATION.md](SEQ_MAJOR_KV_INVESTIGATION.md), [VMM_KV_CONTIGUOUS_VA.md](VMM_KV_CONTIGUOUS_VA.md), [GQA_KV_MATERIALIZATION_DESIGN.md](GQA_KV_MATERIALIZATION_DESIGN.md) | **Historical investigations.** Snapshots of what was believed when they were written | The reasoning and the falsifiers, **not** current numbers |
+| [State operators](../architecture/STATE_OPERATORS.md) | State transitions | Graph semantics and publication rules |
+| [TOKEN_MAJOR_KV_INVESTIGATION.md](../archive/memory/TOKEN_MAJOR_KV_INVESTIGATION.md), [SEQ_MAJOR_KV_INVESTIGATION.md](../archive/memory/SEQ_MAJOR_KV_INVESTIGATION.md), [VMM_KV_CONTIGUOUS_VA.md](../archive/memory/VMM_KV_CONTIGUOUS_VA.md), [GQA_KV_MATERIALIZATION_DESIGN.md](../archive/memory/GQA_KV_MATERIALIZATION_DESIGN.md) | **Historical investigations.** Snapshots of what was believed when they were written | The reasoning and the falsifiers, **not** current numbers |
 | `docs/research/*` | Sweep reports and feasibility probes | The protocol and the raw table for one experiment |
 
 **Two standing rules, learned the hard way:**
@@ -81,7 +82,7 @@ physical bytes. Pending or quarantined releases retain ownership and cannot
 refund physical capacity early. These distinctions and existing lifetime guards
 must survive simplification.
 
-The [cleanup plan](MEMORY_CLEANUP_PLAN.md) separates host-verifiable interface,
+The archived [cleanup plan](../archive/memory/MEMORY_CLEANUP_PLAN.md) separates host-verifiable interface,
 configuration and documentation cleanup from GPU-dependent changes. Compilation
 and host tests do not validate CUDA mapping, stream ordering, capture/replay or
 throughput. Adoption, pooling, lending and release behavior remain unchanged in
@@ -6500,7 +6501,7 @@ From the memory architecture's perspective:
 ### 7.3 Communicator Supersedes DispatchTransport
 
 > **DEPRECATED:** The `DispatchTransport` trait from
-> [MOE_EXPERT_PARALLELISM.md §8](../quantization/MOE_EXPERT_PARALLELISM.md) is superseded by
+> [MOE_EXPERT_PARALLELISM.md §8](../archive/quantization/MOE_EXPERT_PARALLELISM.md) is superseded by
 > `Communicator`. `DispatchTransport` was MoE-specific (send/recv/all_reduce/all_to_all
 > scoped to expert dispatch). `Communicator` generalizes this to support tensor
 > parallelism, pipeline parallelism, and expert parallelism through a single interface.
@@ -7366,9 +7367,9 @@ All questions consolidated from source documents, with decisions.
 - [DESIGN.md §43.2](../architecture/DESIGN.md) — MoE Expert Weights: "not KV cache" declaration
 - [WEIGHT_OFFLOAD.md](WEIGHT_OFFLOAD.md) — Three-tier weight residency (redirects here for §4)
 - [MOE_SUPPORT.md](../quantization/MOE_SUPPORT.md) — First-class MoE support (redirects here for §7)
-- [MOE_EXPERT_PARALLELISM.md](../quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture (DispatchTransport deprecated)
+- [MOE_EXPERT_PARALLELISM.md](../archive/quantization/MOE_EXPERT_PARALLELISM.md) — Session-per-GPU MoE architecture (DispatchTransport deprecated)
 - [DISTRIBUTED_RUNTIME.md](../distributed/DISTRIBUTED_RUNTIME.md) — Communicator abstraction & multi-device inference
-- [SCHEDULING.md](../genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol
+- [SCHEDULING.md](../archive/genai/SCHEDULING.md) — Adaptive scheduling, EP negotiation protocol
 - `crates/nxrt-ep-api/src/provider.rs` — ExecutionProvider trait
 - `crates/nxrt-scheduler/src/governor.rs` — DeviceGovernor implementation (originally ResourceGovernor)
 

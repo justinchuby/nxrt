@@ -272,10 +272,10 @@ The engine's paged KV system already provides page allocation, prefix sharing,
 checkpoint/rewind, and dense sliding-window retention
 ([KV overview lines 1-18](../../crates/nxrt-kv/src/lib.rs#L1-L18)).
 The decode backend exposes `decode(tokens, past_len)` and `rewind(target_len)`
-([decode lines 43-59](../../crates/nxrt-engine/src/decode.rs#L43-L59)).
+([decode lines 43-59](https://github.com/justinchuby/nxrt/blob/bca068c3c406b46adb684d51cbab588ec72a9a2a/crates/onnx-genai-engine/src/decode.rs#L43-L59)).
 Native CUDA decode also distinguishes logical length from fixed physical
 capacity and can rewind without copying accepted cache prefixes
-([native decode lines 590-620](../../crates/nxrt-engine/src/native_decode.rs#L590-L620)).
+([native decode lines 590-620](https://github.com/justinchuby/nxrt/blob/bca068c3c406b46adb684d51cbab588ec72a9a2a/crates/onnx-genai-engine/src/native_decode.rs#L590-L620)).
 
 CSA needs more state than dense K/V:
 
@@ -292,7 +292,7 @@ current `past_key_values.*` naming convention.
 
 The engine's existing `sink_tokens` feature is unrelated. It retains leading
 token pages for sliding-window attention
-([decode lines 26-40](../../crates/nxrt-engine/src/decode.rs#L26-L40));
+([decode lines 26-40](https://github.com/justinchuby/nxrt/blob/bca068c3c406b46adb684d51cbab588ec72a9a2a/crates/onnx-genai-engine/src/decode.rs#L26-L40));
 DeepSeek's `attn_sink` is an extra learned softmax logit with no value vector.
 
 ### 3.4 MTP integration
@@ -707,7 +707,7 @@ proposal width         = 1 + num_speculative_tokens
 ```
 
 This preserves the current engine interpretation
-([speculative lines 765-777](../../crates/nxrt-engine/src/speculative.rs#L765-L777)).
+([speculative lines 765-777](https://github.com/justinchuby/nxrt/blob/bca068c3c406b46adb684d51cbab588ec72a9a2a/crates/onnx-genai-engine/src/speculative.rs#L765-L777)).
 
 At draft iteration `j`:
 
@@ -736,7 +736,7 @@ Target verification remains authoritative:
 
 The MTP path initially remains greedy/temperature-zero only, matching
 `should_use_speculative`
-([speculative lines 724-747](../../crates/nxrt-engine/src/speculative.rs#L724-L747)).
+([speculative lines 724-747](https://github.com/justinchuby/nxrt/blob/bca068c3c406b46adb684d51cbab588ec72a9a2a/crates/onnx-genai-engine/src/speculative.rs#L724-L747)).
 Sampling-speculation acceptance is a separate design.
 
 ### 6.6 KV and auxiliary-state rollback

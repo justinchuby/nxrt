@@ -34,7 +34,7 @@ expansion. Independent Native CPU owner factories now provide the narrower
 serving contract described above.
 
 Related: [`DESIGN.md`](DESIGN.md) for the execution architecture,
-[`../genai/SCHEDULING.md`](../genai/SCHEDULING.md) for inter-session scheduling
+[host scheduling](decisions/host.md) for inter-session scheduling
 policy, [`../genai/PIPELINE.md`](../genai/PIPELINE.md) for the workflow
 interpreter, [`../genai/INFERENCE_METADATA_DECISIONS.md`](../genai/INFERENCE_METADATA_DECISIONS.md)
 §12.5a for the normative session-lease contract, and
