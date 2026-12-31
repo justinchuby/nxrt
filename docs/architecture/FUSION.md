@@ -532,3 +532,25 @@ zero discovery calls and the four-row control exercises standard discovery.
 Both check the compiled plan, diagnostic counts and output values. The
 119-test hardware selection above passed again, as did the 215 optimizer
 and 315 Drift host tests. No latency conclusion follows from these checks.
+
+### ANE activated projection pair
+
+[The private schema and selector](../../crates/nxrt-ep-ane/src/prefill/chain.rs)
+retain the packed attributes, optional bias and FP16 down bank. Revision 1
+requires static contiguous tensors and constant banks. Selection checks
+the closed region before mutation. The graph does not carry a Rust Region.
+[Admission tests](../../crates/nxrt-ep-ane/src/prefill/admission.rs)
+exercise enabled and disabled registration, encode and reload, claim and
+typed selection. They reject exposed intermediates, missing activation,
+insufficient program budget, incompatible versions, overridable weights
+and strided down banks.
+
+- `tq run cargo test --locked -p nxrt-ep-ane --lib --features fusion-ablation -- --test-threads=2`
+  passed 280 tests with 126 ignored on macOS. The local run queued the
+  prebuilt test executable. The enabled pass recorded one change and the
+  disabled pass one skip.
+- `tq run cargo test --locked -p nxrt-ep-ane --lib --features fusion-ablation reloaded_pair_matches_unfused_ane -- --ignored`
+  requires a physical ANE. Both this test and the existing
+  `half_prefill_uses_transposed_initializer_with_blockwise_enabled`
+  control failed device detection on the virtual Mac. Numerical agreement,
+  device dispatch counts and latency remain unverified.

@@ -32,3 +32,10 @@ ANE proposal is declined.
 Check private chain edges through optimizer selection before contracting
 prefill regions. Keep mask probe precedence local and preserve a normal
 decline when no implementation matches.
+
+Encode activated projection pairs as revision 1 calls in
+`pkg.nxrt._private.ane`. Preserve the packed attributes and explicit
+FP16 down bank. Check immutable banks, layout, profile and shapes again
+after reload. Keep program handles and device placement outside the graph.
+Test registration and round trips without hardware. Verify execution on
+an ANE separately before making numerical or performance claims.

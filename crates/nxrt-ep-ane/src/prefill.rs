@@ -125,8 +125,8 @@ impl Profile {
         }
     }
     fn candidate(self, g: &Graph, n: &Node) -> bool {
-        if n.runtime_artifact::<chain::Pair>().is_some() {
-            return g.owns_required_runtime_artifact(n);
+        if chain::matches(n) {
+            return chain::select(g, n, self).is_some();
         }
         if n.attr(norm::POST).is_some()
             && !matches!(n.inputs().last(),Some(Some(id)) if g.is_constant_initializer(*id) && g.value(*id).dtype()==DataType::Float32)
@@ -592,6 +592,9 @@ impl MixedPrecisionProvider {
         Ok(self)
     }
     fn projection_candidate(&self, g: &Graph, n: &Node) -> bool {
+        if chain::matches(n) && self.admission.is_some() {
+            return false;
+        }
         self.profile.candidate(g, n)
             || (self.peer_prefill.is_some()
                 && (packed::prefill_candidate(g, n) || multi::candidate(g, n)))
@@ -732,8 +735,8 @@ impl Region {
     }
 
     fn parse(node: &Node, shapes: &[Vec<usize>]) -> Option<Self> {
-        if let Some(pair) = node.runtime_artifact::<chain::Pair>() {
-            return pair.region(shapes);
+        if chain::matches(node) {
+            return chain::parse(node, shapes);
         }
         if let Some(bias) = dense_projection(node) {
             let [x, w, rest @ ..] = shapes else {
@@ -2486,7 +2489,10 @@ impl ExecutionProvider for MixedPrecisionProvider {
         d: &[DataType],
         l: &[TensorLayout],
     ) -> KernelMatch {
-        if n.runtime_artifact::<chain::Pair>().is_some() {
+        if chain::matches(n) {
+            if v != 1 || self.admission.is_some() || !chain::supports(n, self.profile, s, d, l) {
+                return KernelMatch::unsupported("invalid ANE projection pair");
+            }
             return KernelMatch::Supported {
                 cost: ep::Cost::ZERO,
                 workspace_planning: ep::WorkspacePlanning::None,
@@ -2613,6 +2619,15 @@ impl ExecutionProvider for MixedPrecisionProvider {
         shapes: &[Vec<usize>],
         v: u64,
     ) -> Result<Box<dyn Kernel>> {
+        if chain::matches(req.node)
+            && (v != 1
+                || self.admission.is_some()
+                || req.inputs != req.node.inputs()
+                || chain::select(req.graph, req.node, self.profile)
+                    .is_none_or(|pair| pair.shapes != shapes))
+        {
+            return Err(error("invalid ANE projection pair bindings"));
+        }
         if self.profile.linear_prefill
             && self.admission.is_none()
             && req.inputs == req.node.inputs()

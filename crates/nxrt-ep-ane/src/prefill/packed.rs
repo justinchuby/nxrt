@@ -325,13 +325,22 @@ fn geometry(node: &Node, shapes: &[Vec<usize>]) -> Option<Bank> {
 }
 
 pub(super) fn matrix(node: &Node, shapes: &[Vec<usize>]) -> Option<(usize, usize, usize, Format)> {
+    if node.inputs().len() != shapes.len() {
+        return None;
+    }
+    matrix_geometry(node, shapes)
+}
+
+// Shared by a single projection and the packed prefix of a pair.
+pub(super) fn matrix_geometry(
+    node: &Node,
+    shapes: &[Vec<usize>],
+) -> Option<(usize, usize, usize, Format)> {
     let [x, w, rest @ ..] = shapes else {
         return None;
     };
     let Bank { k, n, format, .. } = bank(node, w)?;
-    if node.inputs().len() != shapes.len()
-        || !(rest.is_empty() || matches!(rest, [bias] if bias.as_slice()==[n]))
-    {
+    if !(rest.is_empty() || matches!(rest, [bias] if bias.as_slice()==[n])) {
         return None;
     }
     Some((activation_rows(x, k)?, k, n, format))
