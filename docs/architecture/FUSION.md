@@ -502,3 +502,18 @@ uses the same batch API.
   test executable with these filters under tq.
 - This evidence covers source ownership and the existing fallback. Direct
   reload without semantic discovery remains open.
+
+### Drift TransposeMatMulFusion evidence
+
+[The rewrite and tests](../../crates/nxrt-ep-drift/src/drift/transpose_matmul.rs)
+use the same [typed dense kernel](../../crates/nxrt-ep-drift/src/operators/fused_matmul.rs)
+as graph admission. The input graph may still have a MatMul at the proposed
+call ID. Probe the proposed node itself before committing. The host test
+rejects a strided RHS both before and after rewriting. The existing graph
+dispatch control also checks wrong dtype and incompatible inner dimensions.
+
+Run `tq run cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation metal_reloaded_projection_dispatches_without_discovery -- --ignored`
+with the native Metal backend selected. On Apple Silicon the test passed
+with output [1, 5, 7] for the reloaded fixed-schema operator. A whole-graph
+probe would panic. This is independent of the compiler's DirectMatMul body
+path, which still needs its own execution proof and ablation measurements.

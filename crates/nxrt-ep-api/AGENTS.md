@@ -36,3 +36,6 @@ types, a fusion registry, observers or diagnostic callbacks.
 Keep ordered implementation probes in `registry`. Use `KernelSpec` for
 typed IR families. Decode once, in provider order probe capabilities without
 side effects, then construct the winner. Propagate construction failures.
+Resolve detached rewrite proposals with `select_typed_node`. The provisional
+ID may still point to the old operator. Use `select_typed` for an installed
+call. Keep the implementation that passed admission through preparation.

@@ -34,30 +34,61 @@ nxrt_ir::define_operator!(pub(crate) TransposedProduct,crate::drift::DRIFT_DOMAI
     inputs [left,right], optional [], outputs [output], optional [],
     attributes [trans_b:i64="transB"=>0]);
 
-fn is_private(node: &Node, opset: u64) -> bool {
-    TransposedProduct::parse(node, opset).is_some_and(|op| op.trans_b == 1)
+/// The private schema fixes the RHS transpose. Keep the wider Microsoft
+/// attribute decoder out of this path, including during preparation.
+pub(super) struct DenseProduct;
+
+impl nxrt_ep_api::registry::KernelSpec for DenseProduct {
+    type Op<'g> = TransposedProduct;
+    type Context = Graph;
+
+    fn admits(&self, op: &TransposedProduct, graph: &Graph) -> bool {
+        if op.trans_b != 1 {
+            return false;
+        }
+        let layouts = nxrt_optimizer::layout::LayoutAnalysis::new(graph);
+        if [op.left, op.right, op.output].into_iter().any(|v| {
+            graph
+                .try_value(v)
+                .is_none_or(|x| x.dtype() != DataType::Float32)
+                || layouts
+                    .select(v, &[nxrt_ir::LayoutConstraint::Contiguous])
+                    .is_none()
+        }) {
+            return false;
+        }
+        let [left, right, output] = [op.left, op.right, op.output].map(|v| graph.value(v).shape());
+        if left.len() < 2 || right.len() < 2 || output.len() != left.len().max(right.len()) {
+            return false;
+        }
+        let compatible = |a: nxrt_ir::Dim, b: nxrt_ir::Dim| !matches!((a,b),(nxrt_ir::Dim::Static(x),nxrt_ir::Dim::Static(y)) if x!=y);
+        if !compatible(left[left.len() - 1], right[right.len() - 1])
+            || !compatible(left[left.len() - 2], output[output.len() - 2])
+            || !compatible(right[right.len() - 2], output[output.len() - 1])
+        {
+            return false;
+        }
+        if let (Some(a), Some(b)) = (as_static_shape(left), as_static_shape(right)) {
+            return Plan::new(&Spec::TRANSPOSED, [&a, &b], DataType::Float32).is_ok_and(|plan| {
+                output
+                    .iter()
+                    .zip(plan.shape)
+                    .all(|(d, n)| d.as_static().is_none_or(|v| v == n))
+            });
+        }
+        true
+    }
 }
 
-pub(super) fn claims_private(graph: &Graph, node: &Node) -> bool {
-    if !is_private(node, graph.effective_opset(node).unwrap_or(0)) {
-        return false;
+impl DenseProduct {
+    pub(super) fn prepare(self, backend: Arc<Backend>) -> Box<dyn Kernel> {
+        prepare_matrix(Spec::TRANSPOSED, backend)
     }
-    let ([Some(a), Some(b)], [Some(y)]) = (node.inputs(), node.outputs()) else {
-        return false;
-    };
-    let (a, b, y) = (graph.value(*a), graph.value(*b), graph.value(*y));
-    let (Some(left), Some(right)) = (a.tensor_shape(), b.tensor_shape()) else {
-        return false;
-    };
-    let dtype = y.dtype();
-    dtype == DataType::Float32
-        && a.dtype() == dtype
-        && b.dtype() == dtype
-        && left.len() >= 2
-        && right.len() >= 2
-        && Spec::parse(node)
-            .and_then(|spec| admit_spec(&spec, [left, right], [dtype; 2]))
-            .is_ok()
+}
+
+pub(super) fn private_kernel(graph: &Graph, node: &Node) -> Option<DenseProduct> {
+    nxrt_ep_api::registry::select_typed_node(&[DenseProduct], graph, node, graph)
+        .map(|_| DenseProduct)
 }
 
 struct Spec {
@@ -67,6 +98,10 @@ struct Spec {
 }
 
 impl Spec {
+    const TRANSPOSED: Self = Self {
+        transpose: [false, true],
+        ..Self::ONNX
+    };
     const ONNX: Self = Self {
         transpose: [false; 2],
         transpose_batch: [false; 2],
