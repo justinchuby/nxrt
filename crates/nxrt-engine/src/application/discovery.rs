@@ -6,6 +6,7 @@ use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationSession, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
+use crate::transcription::transducer::{self, Profile, Transducer};
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_metadata::transcription::paired;
 use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
@@ -26,6 +27,7 @@ pub enum Interface {
     },
     Speech(SpeechInterface),
     Acoustic(AcousticInterface),
+    Transducer(Box<Profile>),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
     Synthesis(SynthesisInterface),
@@ -171,6 +173,9 @@ impl InspectedModel {
         }
         type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
         let drivers: &[(&str, Project)] = &[
+            (transducer::ID, |m, _| {
+                Profile::read(m).map(Box::new).map(Interface::Transducer)
+            }),
             (acoustic::ID, |m, io| {
                 AcousticInterface::read(m, io).map(Interface::Acoustic)
             }),
@@ -373,6 +378,20 @@ impl Selection {
         }
     }
 
+    pub fn prepare_transducer(mut self) -> Result<Transducer> {
+        let Availability::NeedsPreparation {
+            io: Interface::Transducer(profile),
+        } = self.model.descriptors.remove(self.index).availability
+        else {
+            bail!("select a streaming transducer contract before preparation")
+        };
+        let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
+            &self.model.config,
+            std::num::NonZeroUsize::MIN,
+        )?;
+        profile.bind(self.model.package, options)
+    }
+
     pub fn prepare_acoustic(mut self) -> Result<AcousticModel> {
         let Availability::NeedsPreparation {
             io: Interface::Acoustic(io),
@@ -560,6 +579,11 @@ impl InspectedModel {
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
         self.resolve(None, Some((paired::ID, 1)))?.prepare_speech()
+    }
+
+    pub fn prepare_transducer(self) -> Result<Transducer> {
+        self.resolve(None, Some((transducer::ID, 1)))?
+            .prepare_transducer()
     }
 
     pub fn prepare_acoustic(self) -> Result<AcousticModel> {

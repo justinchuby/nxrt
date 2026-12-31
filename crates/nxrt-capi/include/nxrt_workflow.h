@@ -23,6 +23,8 @@ typedef struct NxrtStreamRun NxrtStreamRun;
 
 typedef struct NxrtStreamWait NxrtStreamWait;
 
+typedef struct NxrtTransducerStep NxrtTransducerStep;
+
 typedef struct NxrtUtterances NxrtUtterances;
 
 typedef struct NxrtWorkflow NxrtWorkflow;
@@ -103,6 +105,20 @@ typedef struct NxrtCaptionInfo {
   size_t units;
 } NxrtCaptionInfo;
 
+typedef struct NxrtStreamLimits {
+  size_t input_items;
+  size_t input_bytes;
+  size_t output_items;
+  size_t output_bytes;
+} NxrtStreamLimits;
+
+typedef struct NxrtStepInfo {
+  const uint8_t *text;
+  size_t text_len;
+  uint64_t elapsed_ns;
+  int32_t flushing;
+} NxrtStepInfo;
+
 /*
  Peaks include leased payloads. Blocked counts measure attempts, including
  retries. Times are nanoseconds, or -1 when the interval was not observed.
@@ -119,13 +135,6 @@ typedef struct NxrtStreamMetrics {
   int64_t first_publication_ns;
   int64_t cancellation_to_outcome_ns;
 } NxrtStreamMetrics;
-
-typedef struct NxrtStreamLimits {
-  size_t input_items;
-  size_t input_bytes;
-  size_t output_items;
-  size_t output_bytes;
-} NxrtStreamLimits;
 
 typedef struct NxrtUtterance {
   const float *samples;
@@ -397,6 +406,43 @@ struct NxrtStatus *nxrt_caption_unit(const struct NxrtCaption *caption,
  Release one owned caption exactly once after reading its borrowed data.
  */
 void nxrt_release_caption(struct NxrtCaption *caption);
+
+/*
+ Prepare all declared transducer programs on one owner.
+ # Safety
+ Exclusively borrow an inspected model on the owner thread.
+ */
+struct NxrtStatus *nxrt_prepare_transducer(struct NxrtModel *model);
+
+/*
+ Start fresh at sample zero. A zero blank gap disables line breaks.
+ Send contiguous PCM with nxrt_speech_send and finish with nxrt_stream_finish.
+ # Safety
+ Exclusively borrow the prepared model and supply live limits and a writable output.
+ */
+struct NxrtStatus *nxrt_start_transducer(struct NxrtModel *model,
+                                         uint32_t rate,
+                                         size_t max_window,
+                                         size_t blank_gap,
+                                         const struct NxrtStreamLimits *limits,
+                                         struct NxrtStreamRun **out);
+
+/*
+ Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
+ UTF-8 is valid until nxrt_release_transducer_step returns its queue credit.
+ # Safety
+ Borrow a live run with one reader and independent writable output slots.
+ */
+struct NxrtStatus *nxrt_transducer_next(const struct NxrtStreamRun *run,
+                                        struct NxrtTransducerStep **out,
+                                        struct NxrtStepInfo *info,
+                                        int32_t *status);
+
+/*
+ # Safety
+ Pass null or an owned step exactly once after copying the text.
+ */
+void nxrt_release_transducer_step(struct NxrtTransducerStep *step);
 
 /*
  Finish input once all packets have been sent. Repeated finish is safe.

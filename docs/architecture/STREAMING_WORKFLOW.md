@@ -108,6 +108,22 @@ To consume an already committed journal, pass it whole to `deliver_committed`.
 This bounds only the receiver projection. A failed delivery cannot undo
 the commit and must not trigger another invocation.
 
+The [frame-synchronous transducer](../../crates/nxrt-engine/src/transcription/transducer.rs)
+binds one encoder, predictor and joiner from a single inspected source.
+Version 1 of `pkg.nxrt.speech.transducer` declares the sample clock, context,
+hop, initial reflection, EOF silence and prediction seed. The encoder
+receives normalized mono PCM. Its other application ports use zero-initialized
+feedback with matching logical names. The predictor advances once per
+non-skipped frame, including silent control tokens. A new run starts with
+fresh history and all three private execution states.
+
+Send `PcmPacket` values starting at sample zero to `Session<transducer::Request>`.
+Each complete window publishes one append-only text delta with compute
+duration and a flush flag. Empty deltas still count as steps. EOF adds only
+the declared silence and drops any remaining incomplete window. Cancellation
+discards private state without flushing. Callers choose a maximum window and
+optional blank gap for line breaks and own any transcript retention.
+
 ## Start with a microphone
 
 A recorder sends 20 ms buffers. A recognizer needs context spanning many buffers. It may revise a phrase several times before assigning word times. A slow view updates twice per second. A user stops speaking, then closes the screen. Which data must survive?

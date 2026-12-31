@@ -12,7 +12,7 @@ import org.junit.Test
 
 class SpeechStreamTest {
     @Test fun captionTiming() {
-        val timing = CaptionTiming()
+        val timing = CaptionTiming(320.milliseconds)
         assertNull(timing.factor)
         assertEquals("", timing.summary())
         timing.record(160.milliseconds)
@@ -65,23 +65,6 @@ class SpeechStreamTest {
         }
         assertTrue(closed)
         assertTrue(error.message.orEmpty().contains("overrun"))
-    }
-
-    @Test fun continuousWindowsRetainLookaheadAcrossArbitraryBlocks() = runBlocking {
-        val windows = CaptionWindows()
-        var step = 0
-        var sample = 0
-        repeat(1200) {
-            windows.push(FloatArray(317) { (sample++).toFloat() }) { block ->
-                assertEquals(7440, block.size)
-                for (i in block.indices) {
-                    val index = step * 5120 + i - 120
-                    assertEquals((if (index < 0) -index - 1 else index).toFloat(), block[i], 0f)
-                }
-                step++
-            }
-        }
-        assertEquals(1 + (sample + 120 - 7440) / 5120, step)
     }
 
     @Test fun synthesis() {

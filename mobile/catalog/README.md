@@ -36,12 +36,12 @@ Each finite stage inspects and prepares once. Repeated calls reuse the model
 with fresh request state. Both simulator suites check this with black and white
 RGB inputs through the same normalizer and compare channels after transposition.
 
-TinyStories and the Starling encoder use the stateful `Workflow`
+TinyStories uses the stateful `Workflow`
 interface with explicit tensor feedback. A matching application input and logical output identifies a carry.
 Fixed dimensions start with zeros, symbolic history starts empty. Only the
 requested results cross the ABI. Reset starts a fresh utterance. Ordinary
 workflows default to no implicit feedback. The apps still own interaction,
-media capture, token selection, prompt construction and rendering.
+media capture, story token selection, prompt construction and rendering.
 The generic Lab intentionally offers direct ONNX tensor inspection.
 
 | Demo | Declared stages |
@@ -168,7 +168,11 @@ ends the run with an error.
 
 [Starling.swift](../apple/Playground/Starling.swift) and
 [Starling.kt](../android/playground/src/main/kotlin/ai/nxrt/playground/Starling.kt)
-keep four workflow handles open per stream. At 16 kHz the [feature graph](starling_features.py)
+prepare a single [transducer](workflows/starlingEncoder/transducer.json)
+from the four graphs and indexed token list. Rust retains the encoder state,
+prediction and lookahead. Swift reads `withSteps` and Kotlin collects `steps`
+to append UTF-8 deltas, retaining recent text for display. At 16 kHz the
+[feature graph](starling_features.py)
 reads 7,440 samples and advances 5,120 per step. The 320 ms hop is not an
 end-to-end latency claim. The encoder carries 116 cache tensors between calls.
 The greedy transducer reuses the decoder prediction until a token is emitted.
@@ -189,7 +193,7 @@ An RTF of 0.5 means the recognizer averaged 160 ms of work per step. Check
 the number of steps over 320 ms and the slowest step to spot stalls that the
 average can hide. A slow step can be absorbed by the queue.
 
-Both apps use a monotonic clock from the feature input tensor through greedy
+Rust measures each step using a monotonic clock from the feature input tensor through greedy
 decoding, including the first inference. The measurement excludes model
 loading, capture, resampling, waiting for audio, UI updates and the synthetic
 end-of-stream drain. It does not measure microphone-to-screen latency. The

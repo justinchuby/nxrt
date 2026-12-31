@@ -67,6 +67,51 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testTransducer() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("transducer")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned transducer and WAVs on the simulator.")
+    let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { root.appendingPathComponent($0) }
+    let folder = try Starling.stage(files)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: HostAdmission(limit: 1))
+    do {
+      let recognizer = try await model.prepareTransducer()
+      XCTAssertEqual(model.descriptors.compactMap(\.transducer).first?.hop, 5120)
+      let samples = try ["zh", "en", "ja"].flatMap {
+        try Speech.waveform(root.appendingPathComponent($0 + ".wav"), maxFrames: 240000).floats()
+          + [Float](repeating: 0, count: 32000)
+      }
+      var reference: [String]?
+      for size in [1600, 4093] {
+        let source = AsyncStream<[Float]> { writer in
+          for i in stride(from: 0, to: samples.count, by: size) {
+            writer.yield(Array(samples[i..<min(i + size, samples.count)]))
+          }
+          writer.finish()
+        }
+        let deltas = try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
+                                                    lineBreakAfter: 30, queueItems: 1) { output in
+          var deltas: [String] = []
+          var steps = 0
+          for try await step in output {
+            if !step.flushing { steps += 1 }
+            deltas.append(step.delta)
+          }
+          XCTAssertEqual(steps, 100)
+          return deltas
+        }
+        if let reference { XCTAssertEqual(deltas, reference) }
+        for word in ["研究", "LIGHT", "看板"] { XCTAssertTrue(deltas.joined().contains(word), deltas.joined()) }
+        reference = deltas
+      }
+    } catch {
+      await model.close()
+      throw error
+    }
+    await model.close()
+  }
+
+  @MainActor
   func testAcousticWorkflow() async throws {
     let graph = URL.cachesDirectory.appendingPathComponent("catalog/nemo.onnx")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: graph.path), "Stage the pinned acoustic graph in the simulator cache.")

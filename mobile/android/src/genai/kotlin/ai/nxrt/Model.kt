@@ -13,6 +13,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
     val speech: SpeechCapability?
+    data class TransducerCapability(val sampleRate: Int, val hop: Int, val window: Int, val flush: Int)
+    val transducer: TransducerCapability?
 
     init {
         val entries = JSONArray(descriptorJson)
@@ -23,6 +25,12 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 d.getString("contract"), d.getInt("version"), availability.getString("status"),
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null)
+        }
+        transducer = descriptors.indexOfFirst {
+            it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
+        }.takeIf { it >= 0 }?.let { index ->
+            val io = entries.getJSONObject(index).getJSONObject("availability").getJSONObject("io")
+            TransducerCapability(io.getInt("sample_rate"), io.getInt("hop"), io.getInt("window"), io.getInt("flush"))
         }
         speech = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.encoder_decoder" && it.version == 1 && it.status == "needs_preparation"
@@ -67,6 +75,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     fun prepareTensorStream(entry: String? = null): TensorStreamModel {
         StreamNative.prepareTensor(live(), entry?.utf8("Entry"), 1)
         return TensorStreamModel(::live)
+    }
+
+    fun prepareTransducer(): TransducerModel {
+        StreamNative.prepareTransducer(live())
+        return TransducerModel(::live)
     }
 
     fun prepareSpeech(): SpeechModel {

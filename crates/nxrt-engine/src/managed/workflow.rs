@@ -1066,6 +1066,10 @@ impl ManagedWorkflow {
         Ok(shared)
     }
 
+    pub(crate) fn initial_feedback(&self) -> Result<pipeline::PipelineTensors> {
+        host::initial_feedback(&self.assets().directory.spec.workflow, &self.allocator)
+    }
+
     pub(crate) fn start_program(&self) -> Result<ProgramState> {
         Ok(ProgramState(if self.graphs.slots.is_empty() {
             ProgramStorage::Tensors {

@@ -38,10 +38,10 @@ moves. A generic SDK caller cannot assume them for another package.
   utterance, minimum 300 ms, up to 150 ms trailing quiet and optional drafts
   at 2, 5 and 10 seconds. The Rust segmenter returns absolute sample
   positions to both apps. The host caps each utterance at 240,000 samples.
-- Starling uses [features](workflows/starlingFeatures/inference_metadata.json),
+- The [Starling transducer](workflows/starlingEncoder/transducer.json) combines [features](workflows/starlingFeatures/inference_metadata.json),
   [encoder](workflows/starlingEncoder/inference_metadata.json),
   [decoder](workflows/starlingDecoder/inference_metadata.json) and
-  [joiner](workflows/starlingJoiner/inference_metadata.json). Bind the
+  [joiner](workflows/starlingJoiner/inference_metadata.json). The Rust driver reads the
   16 kHz source, initial 120 reflected samples, 7,440-sample context,
   5,120-sample stride, 8 × 512 encoded rows, one second of final padding,
   two-token prediction seeded by −1 and 0, 16,000 classes, blank/control

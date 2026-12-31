@@ -98,7 +98,7 @@ impl AcousticInterface {
     }
 }
 
-fn table(text: &str, classes: u32) -> Result<ResolvedVocabulary> {
+pub(super) fn table(text: &str, classes: u32) -> Result<ResolvedVocabulary> {
     let mut tokens = Vec::new();
     for (index, line) in text.lines().enumerate() {
         let (token, id) = line.rsplit_once(' ').with_context(|| {

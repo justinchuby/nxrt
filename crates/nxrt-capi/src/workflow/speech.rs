@@ -1,12 +1,16 @@
 //! Duplex transport for a prepared paired speech owner. No graph decisions
 //! or decoding rules cross the boundary.
-use super::stream::{NxrtStreamRun, Ports, Stream};
+use super::stream::{NxrtStreamLimits, NxrtStreamRun, Ports, Stream};
 use super::{ModelState, NxrtModel, OrtStatus, admission, create, failed, guard, invalid, text};
 use nxrt_engine::{
     application::transport::{Delivery, Lease, Limits, Rejected},
     transcription::paired::{
         CaptionWindow, PcmPacket, SpeechOwner, SpeechRequest, SpeechStatus, Stop,
     },
+};
+use nxrt_engine::{
+    application::{Session, StreamOutcome, StreamRequest},
+    transcription::transducer::{Request, Step},
 };
 use std::{ffi::c_char, num::NonZeroUsize, ptr};
 
@@ -153,41 +157,51 @@ pub unsafe extern "C" fn nxrt_speech_send(
         let (r, status) = unsafe { (run.as_ref(), status.as_mut()) };
         let r = r.ok_or_else(|| invalid("start a speech run before sending"))?;
         let status = status.ok_or_else(|| invalid("provide a send status slot"))?;
-        let Stream::Speech(r) = &r.0 else {
-            return Err(invalid("expected a speech stream, start speech first"));
-        };
-        if samples.is_null()
-            || count == 0
-            || count > r.input_limit.min(isize::MAX as usize) / size_of::<f32>()
-        {
-            return Err(invalid(format!(
-                "provide a nonempty PCM packet within {} bytes, received {count} samples",
-                r.input_limit
-            )));
+        // SAFETY: both variants borrow the caller-provided PCM through return.
+        match &r.0 {
+            Stream::Speech(r) => unsafe { send(r, samples, count, offset, status) },
+            Stream::Transducer(r) => unsafe { send(r, samples, count, offset, status) },
+            _ => Err(invalid("start a PCM speech stream before sending samples")),
         }
-        let mut sender = r
-            .sender
-            .try_lock()
-            .map_err(|_| invalid("serialize sends and finish on one speech producer"))?;
-        // SAFETY: non-null, bounded input borrowed only while copying.
-        let samples = unsafe { std::slice::from_raw_parts(samples, count) };
-        *status = match sender.try_send(PcmPacket {
-            offset,
-            samples: samples.into(),
-        }) {
-            Ok(()) => 1,
-            Err(Rejected::WouldBlock(_)) => 0,
-            Err(Rejected::Closed(_)) => 2,
-            Err(Rejected::Oversized { bytes, limit, .. }) => {
-                return Err(invalid(format!(
-                    "PCM packet uses {bytes} bytes, split to fit {limit} bytes"
-                )));
-            }
-        };
-        Ok(())
     })
 }
-
+unsafe fn send<R: StreamRequest<Input = PcmPacket>>(
+    r: &Ports<R>,
+    samples: *const f32,
+    count: usize,
+    offset: u64,
+    status: &mut i32,
+) -> Result<(), super::Error> {
+    if samples.is_null()
+        || count == 0
+        || count > r.input_limit.min(isize::MAX as usize) / size_of::<f32>()
+    {
+        return Err(invalid(format!(
+            "provide a nonempty PCM packet within {} bytes, received {count} samples",
+            r.input_limit
+        )));
+    }
+    let mut sender = r
+        .sender
+        .try_lock()
+        .map_err(|_| invalid("serialize sends and finish on one speech producer"))?;
+    // SAFETY: non-null, bounded input borrowed only while copying.
+    let samples = unsafe { std::slice::from_raw_parts(samples, count) };
+    *status = match sender.try_send(PcmPacket {
+        offset,
+        samples: samples.into(),
+    }) {
+        Ok(()) => 1,
+        Err(Rejected::WouldBlock(_)) => 0,
+        Err(Rejected::Closed(_)) => 2,
+        Err(Rejected::Oversized { bytes, limit, .. }) => {
+            return Err(invalid(format!(
+                "PCM packet uses {bytes} bytes, split to fit {limit} bytes"
+            )));
+        }
+    };
+    Ok(())
+}
 /// Status 0 would block, 1 returns an owned caption, 2 completed,
 /// 3 cancelled, 4 end after terminal. Failure returns an error after draining.
 /// # Safety
@@ -316,5 +330,153 @@ pub unsafe extern "C" fn nxrt_release_caption(caption: *mut NxrtCaption) {
     if !caption.is_null() {
         // SAFETY: ownership returns exactly once.
         drop(unsafe { Box::from_raw(caption) });
+    }
+}
+
+/// Prepare all declared transducer programs on one owner.
+/// # Safety
+/// Exclusively borrow an inspected model on the owner thread.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_prepare_transducer(model: *mut NxrtModel) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: owner grants exclusive access for preparation.
+        let m = unsafe { model.as_mut() }
+            .ok_or_else(|| invalid("inspect a transducer package first"))?;
+        let _permit = admission::enter(m.host.as_ref())?;
+        if !matches!(m.state, ModelState::Inspected(_)) {
+            return Err(invalid(
+                "consumed inspection, inspect a new transducer package",
+            ));
+        }
+        if let ModelState::Inspected(inspection) =
+            std::mem::replace(&mut m.state, ModelState::Failed)
+        {
+            m.state = ModelState::Transducer(Box::new(
+                Session::prepare(move || inspection.prepare_transducer(), m.host.clone())
+                    .map_err(failed)?,
+            ));
+        }
+        Ok(())
+    })
+}
+
+/// Start fresh at sample zero. A zero blank gap disables line breaks.
+/// Send contiguous PCM with nxrt_speech_send and finish with nxrt_stream_finish.
+/// # Safety
+/// Exclusively borrow the prepared model and supply live limits and a writable output.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_start_transducer(
+    model: *mut NxrtModel,
+    rate: u32,
+    max_window: usize,
+    blank_gap: usize,
+    limits: *const NxrtStreamLimits,
+    out: *mut *mut NxrtStreamRun,
+) -> *mut OrtStatus {
+    // SAFETY: all pointers borrowed through return.
+    unsafe {
+        create(out, || {
+            let m = model
+                .as_mut()
+                .ok_or_else(|| invalid("provide a prepared transducer model"))?;
+            let ModelState::Transducer(owner) = &mut m.state else {
+                return Err(invalid("call nxrt_prepare_transducer before starting"));
+            };
+            let l = limits
+                .as_ref()
+                .ok_or_else(|| invalid("supply transducer queue limits"))?;
+            let positive = |n, field: &str| {
+                NonZeroUsize::new(n)
+                    .ok_or_else(|| invalid(format!("transducer {field} must be positive")))
+            };
+            let run = owner
+                .start(Request {
+                    sample_rate: rate,
+                    max_window_samples: positive(max_window, "max_window")?,
+                    line_break_after: NonZeroUsize::new(blank_gap),
+                    input: Limits {
+                        items: positive(l.input_items, "input_items")?,
+                        bytes: positive(l.input_bytes, "input_bytes")?,
+                    },
+                    output: Limits {
+                        items: positive(l.output_items, "output_items")?,
+                        bytes: positive(l.output_bytes, "output_bytes")?,
+                    },
+                })
+                .map_err(failed)?;
+            Ok(NxrtStreamRun(Stream::Transducer(Ports::new(
+                run,
+                l.input_bytes,
+            ))))
+        })
+    }
+}
+pub struct NxrtTransducerStep(Lease<Step>);
+#[repr(C)]
+pub struct NxrtStepInfo {
+    pub text: *const u8,
+    pub text_len: usize,
+    pub elapsed_ns: u64,
+    pub flushing: i32,
+}
+/// Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
+/// UTF-8 is valid until nxrt_release_transducer_step returns its queue credit.
+/// # Safety
+/// Borrow a live run with one reader and independent writable output slots.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_transducer_next(
+    run: *const NxrtStreamRun,
+    out: *mut *mut NxrtTransducerStep,
+    info: *mut NxrtStepInfo,
+    status: *mut i32,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: independent live slots are borrowed for this call.
+        let (Some(r), Some(out), Some(info), Some(status)) =
+            (unsafe { (run.as_ref(), out.as_mut(), info.as_mut(), status.as_mut()) })
+        else {
+            return Err(invalid(
+                "provide a live transducer run, step, info and status slots",
+            ));
+        };
+        *out = ptr::null_mut();
+        let Stream::Transducer(r) = &r.0 else {
+            return Err(invalid("start a transducer before reading steps"));
+        };
+        let mut reader = r
+            .reader
+            .try_lock()
+            .map_err(|_| invalid("use one transducer reader"))?;
+        *status = match reader.try_next() {
+            Delivery::Pending => 0,
+            Delivery::End => 4,
+            Delivery::Terminal(s) => match &*s {
+                StreamOutcome::Completed => 2,
+                StreamOutcome::Cancelled => 3,
+                StreamOutcome::Failed(e) => return Err(failed(e)),
+            },
+            Delivery::Publication(step) => {
+                let lease = Box::new(NxrtTransducerStep(step));
+                let v = &lease.0;
+                *info = NxrtStepInfo {
+                    text: v.delta.as_ptr(),
+                    text_len: v.delta.len(),
+                    elapsed_ns: v.elapsed.as_nanos().try_into().unwrap_or(u64::MAX),
+                    flushing: i32::from(v.flushing),
+                };
+                *out = Box::into_raw(lease);
+                1
+            }
+        };
+        Ok(())
+    })
+}
+/// # Safety
+/// Pass null or an owned step exactly once after copying the text.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_release_transducer_step(step: *mut NxrtTransducerStep) {
+    if !step.is_null() {
+        // SAFETY: ownership returns exactly once.
+        drop(unsafe { Box::from_raw(step) });
     }
 }

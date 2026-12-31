@@ -64,41 +64,7 @@ impl HostWorkflow {
             .workflow
             .package_workflow()
             .context("missing workflow")?;
-        let mut values = pipeline::PipelineTensors::new();
-        for input in spec.inputs.values() {
-            let WorkflowInputSource::Application { name } = &input.source else {
-                continue;
-            };
-            let Some(output) = spec.outputs.get(name) else {
-                continue;
-            };
-            ensure!(
-                input.contract.dtype == output.contract.dtype
-                    && input.contract.shape.len() == output.contract.shape.len(),
-                "incompatible feedback {name}"
-            );
-            let dtype = nxrt_model_io::dtype::workflow_value_dtype(name, &input.contract.dtype)?;
-            let shape = input
-                .contract
-                .shape
-                .iter()
-                .map(|d| match d {
-                    TensorDimension::Fixed(n) => {
-                        usize::try_from(*n).context("negative feedback dimension")
-                    }
-                    TensorDimension::Symbol(_) => Ok(0),
-                    TensorDimension::Any => {
-                        anyhow::bail!("ambiguous feedback dimension for {name}")
-                    }
-                })
-                .collect::<Result<Vec<_>>>()?;
-            let tensor = self.allocator.zeros(dtype, shape)?;
-            values.insert(
-                name.clone(),
-                pipeline::native_tensor_to_value("feedback", name, tensor)?,
-            );
-        }
-        Ok(values)
+        initial_feedback(spec, &self.allocator)
     }
 
     pub fn reset(&mut self) -> Result<()> {
@@ -196,4 +162,45 @@ impl HostWorkflow {
         self.failed = false;
         Ok(selected)
     }
+}
+
+pub(super) fn initial_feedback(
+    spec: &nxrt_metadata::WorkflowSpec,
+    allocator: &nxrt_session::HostTensorAllocator,
+) -> Result<pipeline::PipelineTensors> {
+    let mut values = pipeline::PipelineTensors::new();
+    for input in spec.inputs.values() {
+        let WorkflowInputSource::Application { name } = &input.source else {
+            continue;
+        };
+        let Some(output) = spec.outputs.get(name) else {
+            continue;
+        };
+        ensure!(
+            input.contract.dtype == output.contract.dtype
+                && input.contract.shape.len() == output.contract.shape.len(),
+            "incompatible feedback {name}"
+        );
+        let dtype = nxrt_model_io::dtype::workflow_value_dtype(name, &input.contract.dtype)?;
+        let shape = input
+            .contract
+            .shape
+            .iter()
+            .map(|d| match d {
+                TensorDimension::Fixed(n) => {
+                    usize::try_from(*n).context("negative feedback dimension")
+                }
+                TensorDimension::Symbol(_) => Ok(0),
+                TensorDimension::Any => {
+                    anyhow::bail!("ambiguous feedback dimension for {name}")
+                }
+            })
+            .collect::<Result<Vec<_>>>()?;
+        let tensor = allocator.zeros(dtype, shape)?;
+        values.insert(
+            name.clone(),
+            pipeline::native_tensor_to_value("feedback", name, tensor)?,
+        );
+    }
+    Ok(values)
 }

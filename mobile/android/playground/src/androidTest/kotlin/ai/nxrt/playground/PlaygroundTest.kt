@@ -104,6 +104,41 @@ class PlaygroundTest {
         check("00:" in lines && "lamps" in lines) { lines }
     }
 
+    @Test fun transducer() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "transducer")
+        val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt").map { File(root, it) }
+        ai.nxrt.HostAdmission(1).use { host ->
+            context.withTransducer(files, host) { model ->
+                val recognizer = model.prepareTransducer()
+                assertEquals(5120, model.transducer?.hop)
+                runBlocking {
+                    var reference: List<String>? = null
+                    for (size in listOf(1600, 4093)) {
+                        val source = kotlinx.coroutines.flow.flow {
+                            for (name in listOf("zh", "en", "ja")) {
+                                val pcm = context.waveform(null, File(root, "$name.wav")).toFloatArray() + FloatArray(32000)
+                                for (i in pcm.indices step size) emit(pcm.copyOfRange(i, minOf(i + size, pcm.size)))
+                            }
+                        }
+                        val deltas = mutableListOf<String>()
+                        var count = 0
+                        recognizer.steps(source, 16000, 32000, lineBreakAfter = 30, queueItems = 1).collect {
+                            if (!it.flushing) count++
+                            deltas.add(it.delta)
+                        }
+                        assertEquals(100, count)
+                        if (reference != null) assertEquals(reference, deltas)
+                        val text = deltas.joinToString("")
+                        for (word in listOf("研究", "LIGHT", "看板")) assertTrue(text, text.contains(word))
+                        reference = deltas
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun acousticWorkflow() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

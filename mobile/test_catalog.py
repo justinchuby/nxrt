@@ -7,6 +7,29 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
+    def test_transducer_programs(self):
+        root = CATALOG / "workflows"
+        doc = json.loads((root / "starlingEncoder/transducer.json").read_text())
+        profile = doc["extensions"]["pkg.nxrt.speech.transducer"]["config"]
+        encoder = doc["pipeline"]["workflow"]
+        programs = doc["pipeline"]["additional_workflows"]
+        self.assertEqual(set(programs), {profile["predictor"], profile["joiner"]})
+        pins = [json.loads(p) for p in json.loads((CATALOG / "starling.json").read_text())]
+        for index, name in enumerate(["starlingEncoder", "starlingDecoder", "starlingJoiner"]):
+            expected = json.loads((root / name / "inference_metadata.json").read_text())["pipeline"]["workflow"]
+            artifact = encoder["components"][name]["implementation"]["artifact"]
+            self.assertEqual(artifact.split(".")[0], Path(pins[index]["filename"]).name.split("-")[0].split(".")[0])
+            if index:
+                program = programs[profile["predictor" if index == 1 else "joiner"]]
+                self.assertEqual(program, dict(expected, components={}))
+            else:
+                self.assertEqual(encoder["steps"][2:], expected["steps"][1:])
+                self.assertEqual(encoder["steps"][0]["outputs"]["x"], encoder["steps"][1]["inputs"]["x"])
+                self.assertEqual(encoder["inputs"].keys() - {profile["pcm"]},
+                                 encoder["outputs"].keys() - {profile["frames"]})
+        scores = programs[profile["joiner"]]["outputs"][profile["scores"]]
+        self.assertEqual(scores["contract"]["shape"], [1, profile["classes"]])
+
     def test_ctc_pipeline(self):
         doc = json.loads((CATALOG / "workflows/nemo/ctc.json").read_text())
         config = doc["extensions"]["pkg.nxrt.speech.ctc"]["config"]
