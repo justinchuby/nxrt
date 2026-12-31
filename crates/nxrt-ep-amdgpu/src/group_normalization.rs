@@ -138,11 +138,11 @@ impl Spec {
                 "scale and bias must be rank-one affine vectors with expected extent {affine:?}"
             )));
         }
-        if shapes.iter().zip(layouts).any(|(shape, layout)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape)
-                    .is_some_and(|shape| layout.is_contiguous(&shape))
-        }) {
+        if shapes
+            .iter()
+            .zip(layouts)
+            .any(|(shape, layout)| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
+        {
             return Err(invalid(
                 "materialize noncontiguous X, scale and bias before binding",
             ));

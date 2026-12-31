@@ -50,3 +50,7 @@ Use `Graph::try_replace_node_groups` for fallible batch installation.
 Preserve arena reuse order, repeated input slots, nested bodies and
 artifact ownership on rollback. Keep the journal local to the edit.
 Do not clone unrelated graphs or initializer data for recovery.
+
+For explicit row-major strides, prove each stored suffix product without
+allocating a concrete shape. A leading symbol does not affect a stride.
+Keep element count, bounds and empty-tensor policy separate.

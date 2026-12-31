@@ -451,7 +451,7 @@ pub(crate) fn lowered_unary_work(
     let shape = input.tensor_shape()?;
     if [input, output].iter().any(|value| {
         value.tensor_dtype() != Some(storage)
-            || value.layout.strides.is_some()
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
             || value.tensor_shape() != Some(shape)
     }) {
         return None;

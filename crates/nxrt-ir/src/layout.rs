@@ -138,13 +138,30 @@ pub fn is_contiguous(shape: &[usize], strides: &[i64]) -> bool {
 /// density rule below deliberately preserves its distinct empty-layout answers.
 #[inline]
 fn contiguous_relations<const NONEMPTY: bool>(shape: &[usize], strides: &[i64]) -> bool {
+    walk_row_major(
+        shape.len(),
+        |axis| Some(shape[axis]),
+        |axis, stride| {
+            (!NONEMPTY || shape[axis] != 0) && u64::try_from(strides[axis]) == Ok(stride)
+        },
+    )
+}
+
+// Stride i depends only on axes strictly to its right. An unknown batch
+// extent never enters the proof. No element or allocation size is implied.
+#[inline]
+fn walk_row_major(
+    rank: usize,
+    extent: impl Fn(usize) -> Option<usize>,
+    mut visit: impl FnMut(usize, u64) -> bool,
+) -> bool {
     let mut expected = 1u64;
-    for i in (0..shape.len()).rev() {
-        if (NONEMPTY && shape[i] == 0) || u64::try_from(strides[i]) != Ok(expected) {
+    for axis in (0..rank).rev() {
+        if !visit(axis, expected) {
             return false;
         }
-        if i != 0 {
-            let Some(next) = expected.checked_mul(shape[i] as u64) else {
+        if axis != 0 {
+            let Some(next) = extent(axis).and_then(|n| expected.checked_mul(n as u64)) else {
                 return false;
             };
             expected = next;
@@ -323,10 +340,13 @@ impl LayoutConstraint {
             return false;
         }
         match self {
-            Self::Contiguous => {
-                layout.strides.is_none()
-                    || crate::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
-            }
+            Self::Contiguous => layout.strides.as_ref().is_none_or(|strides| {
+                walk_row_major(
+                    shape.len(),
+                    |axis| shape[axis].as_static(),
+                    |axis, stride| u64::try_from(strides[axis]) == Ok(stride),
+                )
+            }),
             Self::UnitStride(axis) => {
                 axis < shape.len()
                     && match &layout.strides {
@@ -473,14 +493,51 @@ impl TensorLayout {
         }
     }
 
-    /// Reorder axes without copying data (a lazy transpose).
-    pub fn transpose(&self, shape: &[usize], perm: &[usize]) -> Result<Self, IrError> {
-        if perm.len() != shape.len()
-            || perm
+    fn valid_permutation(rank: usize, perm: &[usize]) -> bool {
+        perm.len() == rank
+            && perm
                 .iter()
                 .enumerate()
-                .any(|(i, &p)| p >= shape.len() || perm[..i].contains(&p))
-        {
+                .all(|(i, &axis)| axis < rank && !perm[..i].contains(&axis))
+    }
+
+    /// Infer a view from declared dimensions. Explicit strides can be
+    /// permuted even for dynamic extents. Implicit strides must all be known.
+    pub fn transpose_declared(&self, shape: &[crate::Dim], perm: &[usize]) -> Option<Self> {
+        if !Self::valid_permutation(shape.len(), perm) {
+            return None;
+        }
+        let strides = match &self.strides {
+            Some(s) if s.len() == shape.len() => perm.iter().map(|&axis| s[axis]).collect(),
+            Some(_) => return None,
+            None => {
+                let mut strides = vec![0; shape.len()];
+                if !walk_row_major(
+                    shape.len(),
+                    |axis| shape[axis].as_static(),
+                    |axis, stride| {
+                        let Ok(stride) = i64::try_from(stride) else {
+                            return false;
+                        };
+                        strides[axis] = stride;
+                        true
+                    },
+                ) {
+                    return None;
+                }
+                perm.iter().map(|&axis| strides[axis]).collect()
+            }
+        };
+        Some(Self {
+            strides: Some(strides),
+            format: MemoryFormat::Custom,
+            alignment: self.alignment,
+        })
+    }
+
+    /// Reorder axes without copying data (a lazy transpose).
+    pub fn transpose(&self, shape: &[usize], perm: &[usize]) -> Result<Self, IrError> {
+        if !Self::valid_permutation(shape.len(), perm) {
             return Err(IrError::InvalidLayout {
                 shape: shape.to_vec(),
                 reason: format!("axis permutation {perm:?} must contain every axis exactly once"),
@@ -499,6 +556,44 @@ impl TensorLayout {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn declared_contiguity_checks_only_stored_suffix_products() {
+        use crate::{Dim, SymbolId};
+        let dynamic = Dim::Symbolic(SymbolId(0));
+        let dense = LayoutConstraint::Contiguous;
+        let shape = [dynamic, 7.into(), 3.into()];
+        let layout = TensorLayout::strided(vec![21, 3, 1]);
+        assert!(dense.accepts(&layout, &shape));
+        assert!(!dense.accepts(&layout, &[7.into(), dynamic, 3.into()]));
+        for strides in [
+            vec![21, 3],
+            vec![21, 3, 0],
+            vec![21, -3, 1],
+            vec![22, 3, 1],
+            vec![0, 3, 1],
+        ] {
+            assert!(!dense.accepts(&TensorLayout::strided(strides), &shape));
+        }
+        assert!(dense.accepts(
+            &TensorLayout::strided(vec![0, 3, 1]),
+            &[dynamic, 0.into(), 3.into()]
+        ));
+        for first in [0, 1, 7, usize::MAX] {
+            let concrete = [first, 7, 3];
+            assert_eq!(
+                dense.accepts(&layout, &shape),
+                layout.is_contiguous(&concrete)
+            );
+        }
+        let overflow = [dynamic, usize::MAX.into(), 3.into()];
+        assert!(!dense.accepts(&layout, &overflow));
+        assert!(
+            TensorLayout::contiguous()
+                .transpose_declared(&overflow, &[0, 1, 2])
+                .is_none()
+        );
+    }
 
     /// The pre-optimisation `is_contiguous`, verbatim, as a differential
     /// oracle -- it materialised the full stride vector and compared slices.

@@ -74,11 +74,11 @@ impl Spec {
         };
         self.axis(data.len())?;
         Self::check_dtypes(*data_dtype, *index_dtype)?;
-        if shapes.iter().zip(layouts).any(|(shape, layout)| {
-            layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape)
-                    .is_some_and(|shape| layout.is_contiguous(&shape))
-        }) {
+        if shapes
+            .iter()
+            .zip(layouts)
+            .any(|(shape, layout)| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
+        {
             return Err(invalid(
                 "materialize noncontiguous data and indices before binding",
             ));

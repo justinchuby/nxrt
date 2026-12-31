@@ -669,7 +669,7 @@ pub(crate) fn unsupported_reason(
         }
         if input_layouts
             .first()
-            .is_some_and(|layout| !layout.is_contiguous(&static_shape))
+            .is_some_and(|layout| !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape))
         {
             return Err("input layout must be contiguous".into());
         }

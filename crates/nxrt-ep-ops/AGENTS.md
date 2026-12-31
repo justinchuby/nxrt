@@ -40,3 +40,6 @@ alignment checks and the order of competing implementations to the provider.
 Keep exact shared private port contracts on `PrivateOp`. Both registration
 helpers must bind the same revision and signature. Preserve the provider's
 choice of plugin visibility.
+
+Use the IR layout constraint for declared dense device inputs. Preserve
+separate index bounds, data type and feature width checks.

@@ -1166,8 +1166,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 ));
             }
             if let ([shape], [layout]) = (shapes, layouts)
-                && layout.strides.is_some()
-                && !nxrt_ir::as_static_shape(shape).is_some_and(|s| layout.is_contiguous(&s))
+                && !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
             {
                 return KernelMatch::unsupported(
                     "AMD GPU TreeEnsemble requires dense row-major inputs; materialize noncontiguous input before binding",

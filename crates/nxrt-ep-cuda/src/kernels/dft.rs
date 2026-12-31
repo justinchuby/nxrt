@@ -806,8 +806,7 @@ pub(crate) fn unsupported_reason(
             ));
         }
         if let Some(layout) = input_layouts.first()
-            && let Some(concrete) = nxrt_ir::as_static_shape(shape)
-            && !layout.is_contiguous(&concrete)
+            && !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, shape)
         {
             return Err("data input layout must be contiguous".into());
         }
@@ -832,6 +831,25 @@ pub(crate) fn unsupported_reason(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn symbolic_dft_checks_explicit_strides_before_device_access() {
+        use nxrt_ir::{Dim, NodeId, SymbolId, ValueId};
+        let node = Node::new(NodeId(0), "DFT", vec![Some(ValueId(0))], vec![ValueId(1)]);
+        let shape = vec![Dim::Symbolic(SymbolId(0)), 8.into(), 2.into()];
+        let check = |s| {
+            unsupported_reason(
+                &node,
+                20,
+                std::slice::from_ref(&shape),
+                &[DataType::Float32],
+                &[TensorLayout::strided(s)],
+            )
+        };
+        assert_eq!(check(vec![16, 2, 1]), None);
+        assert!(check(vec![15, 2, 1]).unwrap().contains("contiguous"));
+        assert!(check(vec![16, 2]).unwrap().contains("contiguous"));
+    }
 
     #[test]
     fn opset17_real_inverse_still_declines_before_runtime_access() {

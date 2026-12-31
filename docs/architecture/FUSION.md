@@ -540,8 +540,11 @@ private name inventory. Hardware unavailable on the test host remains unverified
 tensor or all present ports of a proposed node. The graph supplies live
 value metadata. Use the supplied node even when its provisional ID still
 identifies a source operator. Row-major accepts implicit strides and
-explicit contiguous static strides. A symbolic extent with explicit
-strides needs a separate proof. A layout predicate grants no authority
+explicit strides equal to the checked product of trailing dimensions.
+For example, strides `[21,3,1]` prove contiguity for `[B,7,3]` even with
+an unknown batch. For `[7,B,3]`, the outer stride depends on B, so
+selection declines. This proof establishes neither the total byte count
+nor the shape required to launch a kernel. A layout predicate grants no authority
 to write an alias or dereference a device pointer.
 
 [LayoutAnalysis](../../crates/nxrt-optimizer/src/layout.rs) filters malformed
@@ -554,6 +557,27 @@ can still be selected. Offering a layout cannot change a declared binding.
 | Drift | [Single dense kernel](../../crates/nxrt-ep-api/src/registry.rs) after typed Sparse, Expert, Conv, State and Spatial decoding. Stream operations check the same port constraint before their geometry checks | [Post-binding replay](../../crates/nxrt-ep-drift/src/drift/graph/replay.rs) corrupts each port in turn, requires rejection and restores the layout before compilation. `replay_checks_the_wire_contract` covers the four stream and visibility signatures on the host |
 | CUDA | [Recorded profiles](../../crates/nxrt-ep-cuda/src/fixed_pair_replay.rs) check live candidate ports, including the scalar initializer, independently of source intermediates. Native arithmetic calls use the same constraint | `recorded_profiles_select_from_wire_and_recheck_ports` changes every port's dtype and strides separately |
 | AMDGPU | Cache attention, rotary phases and recurrent writer roles share the contiguous predicate. Immutable literal ownership and packed formats retain their own checks | Host recurrent reload, cache attention and rotary tests in nxrt-ep-amdgpu |
+
+The tests `declared_contiguity_checks_only_stored_suffix_products` and
+`transpose_uses_known_strides_without_specializing_symbols` cover the IR
+and optimizer contracts. Explicit views may be permuted even when a
+dimension is unknown. Implicit views need every resulting stride to fit
+in i64. The optimizer only offers such views for later binding.
+
+The same dense check applies to AMDGPU declared operands, CUDA DFT,
+STFT, NMS and Unique, shared device Gather and ML kernels, and ANE
+prefill chains. See `dense_batch_strides_are_checked_on_both_residual_inputs`
+and `symbolic_dft_checks_explicit_strides_before_device_access`. Static
+MatMul geometry and CPU work estimates already have concrete extents
+and use the same stride walk through `TensorLayout::is_contiguous`.
+
+The follow-up based on 905deb782 added nxrt-ep-ops, nxrt-ep-ane and
+nxrt-ep-cpu to the six-crate command below. It passed 5,541 tests with
+451 ignored. The separate Metal run passed 215 of those ignored cases.
+The CPU script reproduced all 16 control records. The Drift script
+compared 21 models on three routes, verified 28 reloaded outputs and
+reported maximum absolute error 1.50e-8 or less. These are correctness
+checks. ANE device execution and CUDA and HIP measurements remain open.
 
 The batch based on 80f182526 used `cargo test --locked --lib` with
 `--features fusion-ablation` and `-p` for nxrt-ir, nxrt-optimizer,

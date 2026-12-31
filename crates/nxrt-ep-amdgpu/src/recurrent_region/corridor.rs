@@ -35,7 +35,9 @@ fn owned(g: &Graph, id: ValueId) -> bool {
 
 fn dense(g: &Graph, v: ValueId, dims: &[Dim]) -> bool {
     let value = g.value(v);
-    value.dtype() == DataType::Float32 && value.shape() == dims && value.layout.strides.is_none()
+    value.dtype() == DataType::Float32
+        && value.shape() == dims
+        && nxrt_ir::LayoutConstraint::Contiguous.accepts_value(value)
 }
 
 fn norm(g: &Graph, value: ValueId) -> Option<(&Node, ValueId, ValueId, rms_norm::Spec)> {
@@ -133,7 +135,7 @@ fn q8(g: &Graph, v: ValueId) -> Option<(&Node, ValueId, ValueId, Q8Layout)> {
     (geo.accepts(g, *w)
         && packed.dtype() == DataType::Uint8
         && packed.shape() == [Dim::Static(geo.bytes)]
-        && packed.layout.strides.is_none()
+        && nxrt_ir::LayoutConstraint::Contiguous.accepts_value(packed)
         && !n.has_runtime_artifact())
     .then_some((n, *x, *w, geo))
 }

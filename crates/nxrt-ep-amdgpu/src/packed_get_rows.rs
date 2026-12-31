@@ -78,9 +78,7 @@ pub(crate) fn replay_geometry(
     if output.dtype() != DataType::Float32
         || !matches!(output.shape().split_last(), Some((width, prefix))
             if width.as_static() == Some(geometry.0.shape()[1]) && prefix == indices.shape())
-        || !(output.layout.strides.is_none()
-            || nxrt_ir::as_static_shape(output.shape())
-                .is_some_and(|shape| output.layout.is_contiguous(&shape)))
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_value(output)
     {
         return Err(invalid(
             "bind a dense FP32 output with the compiled index shape followed by the exact packed row width",
@@ -155,10 +153,8 @@ impl Geometry {
             return Err(invalid("bind a UINT8 packed table and INT32 or INT64 ids"));
         };
         if !matches!(table.as_slice(), [bytes] if bytes.as_static() == Some(self.0.packed_bytes()))
-            || !table_layout.is_contiguous(&[self.0.packed_bytes()])
-            || !(ids_layout.strides.is_none()
-                || nxrt_ir::as_static_shape(ids)
-                    .is_some_and(|shape| ids_layout.is_contiguous(&shape)))
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts(table_layout, table)
+            || !nxrt_ir::LayoutConstraint::Contiguous.accepts(ids_layout, ids)
         {
             return Err(invalid(format!(
                 "expected dense ids and a contiguous table of {} packed bytes, got {table:?} and ids {ids:?}; preserve the original GGUF blocks",

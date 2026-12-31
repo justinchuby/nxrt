@@ -44,3 +44,6 @@ Use `selection::rewrite_batch` for the activated projection pair. Check
 residual, RMS and head-view materializations with `can_materialize`
 before allocating shapes or modifying edges. Declare post scales and
 rotary cache inputs even when their final binding is delayed.
+
+Check dense prefill ports with the IR layout constraint. Require concrete
+bucket geometry separately before planning a surface.
