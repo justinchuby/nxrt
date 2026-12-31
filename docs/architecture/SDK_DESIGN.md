@@ -1,6 +1,6 @@
 # One SDK for packaged inference
 
-Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:28:00-08:00`
+Created `2026-12-30T15:48:26-08:00` · Last updated `2026-12-30T23:44:15-08:00`
 
 **Any Model, Anywhere. Keep the core small. Make capabilities composable. Pay only for what you use.**
 
@@ -323,6 +323,7 @@ These are design tests, not claims of shipping model support. A new architecture
 
 ## Delivery gates
 
+See [usage validators](decisions/usage.md) for equivalent checks at the serving boundary.
 Every first-party product should exercise public contracts available to
 third parties. Reproduce a Playground scenario in an external app with only
 distributed artifacts. A private inference shortcut identifies a missing

@@ -62,6 +62,47 @@ EP, no private rule identifiers and no provider switch. The EP contract
 layer needs no optimizer dependency. Keep registration data local even
 when a benchmark links multiple EPs into one binary.
 
+## Choose how to execute a region
+
+**A region is a unit of optimization and execution. A private operator is
+one possible representation of that region.** Choose independently per
+region. These alternatives describe the architectural contract. They do
+not require every EP to offer every path.
+
+```text
+source MatMul → Add → SiLU     shared recognition and legality checks
+    ├─ direct dispatch         ordinary calls for the original operations
+    ├─ typed private call      rewrite a private graph, then select kernels
+    ├─ direct region binding   preserve source, bind covered work in the plan
+    └─ compiled partition      provider compiler produces an executable
+```
+
+A direct binding can call one handwritten fused kernel or a short sequence.
+Keep the original subgraph as the semantic definition. Associate the plan
+with the exact source revision, covered operations, ordered ports, captures,
+effects and guards. Reserve the region before suppressing individual
+dispatches. An intermediate read outside the region must still get the
+promised value and rounding. Publish it, shrink the region or decline.
+A graph mutation invalidates the old binding. Rebuild from source.
+
+Use a typed call when a rewritten graph needs to carry the contraction
+independently. An emitted private node still needs a self-contained
+definition under the roadmap below. A direct binding cannot excuse missing
+semantics in a serialized replacement. A compiled artifact separately needs
+compatible target and binding evidence. No shared region IR is required.
+
+### Prove the path that ran
+
+For a direct binding, compare the unchanged graph with an execution trace.
+Verify exactly one execution of the covered work, including side effects.
+Disable the binding and verify ordinary dispatch or another declared legal
+cover. Test a second reader, overlap, stale revision and failed pre-submit
+guard. Recover a legal cover before effects. Never repeat a submitted state
+write to recover from a failure. For private calls, discard matcher state
+and test reload. For compiled artifacts test invalidation. Keep all paths
+subject to parity, attribution and release measurement. See [execution
+lifecycle](decisions/execution.md) and [#6928](https://github.com/justinchuby/nxrt/issues/6928).
+
 ## Where a rule belongs
 
 1. **Standard ONNX expression.** If a standard operator preserves the

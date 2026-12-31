@@ -1,6 +1,6 @@
 # Runtime design decisions
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:44:15-08:00`
 
 Read these notes after the [architecture overview](../RUNTIME_ARCHITECTURE.md)
 or alongside [Part II of the white paper](../../whitepaper/05-portability.md).
@@ -12,7 +12,8 @@ API and backend coverage.
 | Question | Read | Original discussions |
 | --- | --- | --- |
 | Which facts survive import, packaging and serving? | [Building a portable model](authoring.md) | #4194, #4197, #4788, #4899, #3588 |
-| When can a provider specialize or replay work? | [From a region to a reusable call](execution.md) | #4363, #4476, #6098, #4164, #5787, #6836 |
+| Can independent clients use the same public contracts? | [Usage validators](usage.md) | #6381, #6926 |
+| When can a provider specialize or replay work? | [From a region to a reusable call](execution.md) | #6928, #4363, #4476, #6098, #4164, #5787, #6836 |
 | What can two sessions share, publish or undo? | [Ownership and recovery](state.md) | #4186, #3326, #4779, #4200, #4783 |
 | How can a host yield resources without violating an active call? | [Cooperative scheduling](host.md) | #4204, #4186 |
 | Should we move the weights, the work or the state? | [Topology and residency](placement.md) | #4559, #4563 |
@@ -24,7 +25,7 @@ and validation on the named route. Research has a higher bar still. It
 should have a falsifiable benefit before any public interface depends on it.
 The issue numbers identify the original discussions for readers who want the history.
 
-## One request across all six decisions
+## One request across the decisions
 
 A coding assistant ships an archive with a decoder, a tokenizer and optional
 image components. A text request selects only the assets it needs. The runtime
@@ -43,3 +44,9 @@ coding-agent object to the runtime.
 A dedicated appliance can make most of these choices before shipping.
 A shared service can defer them until the next request. Both must preserve
 the same observable computation.
+
+
+Now resume the same request through a public serving client. Compare the
+committed turn and requested outputs with the embedded path under matching
+options. A private endpoint needed just to restore history would expose a
+gap in the public contract. See [usage validators](usage.md).

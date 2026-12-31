@@ -16,6 +16,7 @@ cited build and measurement date separately when assessing performance.
 | Why architecture matters for agent-driven development | [White paper · Designing for continuous optimization](whitepaper/README.md) |
 | How NXRT handles concrete design trade-offs and failures | [Runtime design decisions](architecture/decisions/README.md) |
 | How computation, workflows, scheduling and resources fit together | [Runtime architecture and design principles](architecture/RUNTIME_ARCHITECTURE.md) |
+| How real apps and compatible servers test public APIs | [Usage validators](architecture/decisions/usage.md) |
 | How providers share fusion rules and expose optional diagnostics | [Fusion target architecture](architecture/FUSION.md) |
 | What Native inference and state management support | [`architecture/DESIGN.md`](architecture/DESIGN.md) |
 | Why crates are separate, and which components are not integrated | [`architecture/CRATE_BOUNDARIES.md`](architecture/CRATE_BOUNDARIES.md) |
@@ -116,7 +117,7 @@ Quantized formats and MoE: [`SUB4BIT_QUANT.md`](quantization/SUB4BIT_QUANT.md),
 [`BLOCKQUANTIZEDMOE_DESIGN.md`](quantization/BLOCKQUANTIZEDMOE_DESIGN.md),
 [`CPU_QUANT_HALF_GEMM_SCOPING.md`](quantization/CPU_QUANT_HALF_GEMM_SCOPING.md),
 [`MOE_SUPPORT.md`](quantization/MOE_SUPPORT.md),
-and [legacy CPU gate/up fusion](architecture/MICROSOFT_DOMAIN_LOWERING.md#legacy-cpu-gateup-projection-fusion).
+and [CPU gate/up fusion](architecture/MICROSOFT_DOMAIN_LOWERING.md#cpu-gateup-projection-fusion).
 
 ### `models/`
 See [DeepSeek CSA and MTP](models/DEEPSEEK_CSA_MTP_RUNTIME.md) and

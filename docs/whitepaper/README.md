@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:08:44-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:44:15-08:00`
 
 *A white paper on agent-driven software engineering and the architecture of NXRT*
 
@@ -42,7 +42,7 @@ choices we can afford to settle early.
 2. [Contracts define the limits of autonomy](02-contracts.md) — Which
    obligations are absolute, and how does architecture constrain complexity?
 3. [What counts as an improvement?](03-evaluation.md) — How do we compare
-   candidates, catch overfitting and evaluate the evaluator?
+   candidates, test real usage and catch overfitting?
 4. [Designing the optimizer](04-evolution.md) — How does an agent learn from a
    failed change, and when should it question the architecture?
 
@@ -62,7 +62,7 @@ choices we can afford to settle early.
    investigations establish, and how could the development thesis fail?
 
 For a worked example that connects the product chapters, follow
-[a coding assistant from package selection to a resumed call](../architecture/decisions/README.md#one-request-across-all-six-decisions).
+[a coding assistant from package selection to a resumed call](../architecture/decisions/README.md#one-request-across-the-decisions).
 The [technical notes](../architecture/decisions/README.md) explain the
 alternatives, failure paths and evidence behind each decision.
 

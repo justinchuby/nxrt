@@ -1,6 +1,6 @@
 # 6 · The cost of a prepared call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T23:43:19-08:00`
 
 Imagine hand-writing the inner loop of a model. The weights are already
 packed. The buffer offsets are known. The loop calls a handful of tuned
@@ -32,6 +32,17 @@ An operator describes computation. A kernel implements it. A configuration
 selects a packing strategy, tile size or worker count. A different vector
 instruction rarely justifies a new operator. Likewise, an EP can compile
 a whole region without naming every possible fusion in the shared graph.
+
+Consider `MatMul → Add → SiLU`. One provider dispatches the three operations
+separately. A second writes a typed fused call into its private graph. A
+third keeps the same graph and binds the three-node region directly to a
+handwritten kernel. A fourth compiles a partition. All four owe a second
+reader of the sum its original value. An implementation that cannot produce
+it must choose a smaller region or decline.
+
+**The region is the unit we optimize. A private operator is one way to
+represent it.** Inspect the [actual dispatch](../architecture/FUSION.md#choose-how-to-execute-a-region)
+before counting a fusion as a win.
 
 We borrow three ideas from compiler design. Lower progressively. Check that
 the final implementation is legal even when optional rewrites decline.
