@@ -688,4 +688,76 @@ mod tests {
         assert_eq!(*control.outcome().unwrap(), "failed");
         drop(reader);
     }
+    #[test]
+    fn fixed_gain_and_finite_sum_match_all_four_delivery_shapes() {
+        // A fake executor binds the gain once. Each packet contributes a
+        // delta. Only this contract declares summation a lossless fold.
+        #[derive(Debug, Clone, Copy)]
+        struct Sample(i32);
+        impl Payload for Sample {
+            fn retained_bytes(&self) -> usize {
+                size_of::<i32>()
+            }
+        }
+        let gain = 3;
+        let source = [4, -2, 7];
+        let direct = |xs: &[i32]| xs.iter().sum::<i32>() * gain;
+        let expected = direct(&source); // direct once -> once, no endpoints
+        for (stream_input, stream_output) in [(false, true), (true, false), (true, true)] {
+            let Endpoints {
+                mut sender,
+                mut worker,
+                mut reader,
+                control,
+            } = open::<Sample, Sample, _>(limits(1), limits(1), "abandoned");
+            let mut folded = 0;
+            let mut sum = 0;
+            for fixed in source {
+                let value = if stream_input {
+                    sender.try_send(Sample(fixed)).unwrap();
+                    let Input::Packet(item) = worker.try_input() else {
+                        panic!()
+                    };
+                    item.0
+                } else {
+                    // The fixed input is already available to the executor.
+                    fixed
+                };
+                let delta = direct(&[value]);
+                if stream_output {
+                    worker.try_publish(Sample(delta)).unwrap();
+                    let Delivery::Publication(item) = reader.try_next() else {
+                        panic!()
+                    };
+                    folded += item.0;
+                } else {
+                    sum += delta;
+                    assert!(matches!(reader.try_next(), Delivery::Pending));
+                }
+            }
+            sender.finish();
+            assert!(matches!(worker.try_input(), Input::Finished));
+            if !stream_output {
+                worker.try_publish(Sample(sum)).unwrap();
+            }
+            worker.complete("committed");
+            if !stream_output {
+                let Delivery::Publication(item) = reader.try_next() else {
+                    panic!()
+                };
+                folded = item.0;
+            }
+            assert_eq!(folded, expected);
+            assert!(matches!(reader.try_next(),Delivery::Terminal(s) if *s=="committed"));
+            assert!(matches!(reader.try_next(), Delivery::End));
+            assert_eq!(
+                control.metrics().input.accepted,
+                if stream_input { 3 } else { 0 }
+            );
+            assert_eq!(
+                control.metrics().output.accepted,
+                if stream_output { 3 } else { 1 }
+            );
+        }
+    }
 }

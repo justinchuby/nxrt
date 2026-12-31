@@ -949,6 +949,50 @@ extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_run(
     });
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ModelNative_publish(
+    JNIEnv *env, jobject, jlong ptr, jobjectArray names, jobjectArray values, jint items, jint limit) {
+    return guarded<jlong>(env, [&] {
+        if (items <= 0 || limit <= 0) throw std::length_error("Use positive journal limits");
+        TensorBindings inputs(env, names, values);
+        NxrtJournal *journal = nullptr;
+        check(env, nxrt_run_publications(reinterpret_cast<NxrtModel *>(ptr), inputs.feeds.data(),
+                                         inputs.feeds.size(), items, limit, &journal));
+        return reinterpret_cast<jlong>(journal);
+    });
+}
+
+extern "C" JNIEXPORT jobjectArray JNICALL Java_ai_nxrt_ModelNative_next(
+    JNIEnv *env, jobject, jlong ptr, jlongArray header) {
+    return guarded<jobjectArray>(env, [&]() -> jobjectArray {
+        Outputs payload(1);
+        NxrtPublication row{};
+        check(env, nxrt_next_publication(reinterpret_cast<NxrtJournal *>(ptr), &row));
+        payload.values[0] = row.payload;
+        if (row.kind == 0) return nullptr;
+        const jlong fields[] = {row.kind, row.operation, row.provisional,
+            static_cast<jlong>(row.sequence), static_cast<jlong>(row.revision),
+            static_cast<jlong>(row.lineage), static_cast<jlong>(row.base),
+            static_cast<jlong>(row.transaction), static_cast<jlong>(row.baseline)};
+        env->SetLongArrayRegion(required(header), 0, sizeof(fields) / sizeof(jlong), fields);
+        checked(env);
+        auto result = required(env->NewObjectArray(3, required(env->FindClass("java/lang/Object")), nullptr));
+        env->SetObjectArrayElement(result, 0, bytes(env, row.output, row.output_len));
+        checked(env);
+        env->SetObjectArrayElement(result, 1, bytes(env, row.stream, row.stream_len));
+        checked(env);
+        if (row.payload) {
+            auto tensor = required(env->GetObjectArrayElement(copyOutputs(env, payload), 0));
+            env->SetObjectArrayElement(result, 2, tensor);
+            checked(env);
+        }
+        return result;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_releaseJournal(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_journal(reinterpret_cast<NxrtJournal *>(ptr));
+}
+
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ModelNative_close(JNIEnv *, jobject, jlong ptr) {
     nxrt_release_workflow_model(reinterpret_cast<NxrtModel *>(ptr));
 }

@@ -70,6 +70,36 @@ and copy it as `catalog/vocab.json`. Run `DownloadTests/testCatalogTensors` on t
 `-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
 on the Android emulator. The tests validate waveform samples without playback.
 
+## Read one committed journal
+
+The [example workflow](native/tests/publications.json) emits scores, an event
+and a revision from the same activation. Inspect the `nxrt.publications` v1
+descriptor for input ports and output families. Prepare once on the model worker.
+
+```swift
+let journal = try await model.preparePublications()
+let records = try await journal.run(["pixels": pixels], maxItems: 5, maxBytes: 48)
+```
+
+```kotlin
+val journal = model.preparePublications()
+val records = journal.run(mapOf("pixels" to pixels), maxItems = 5, maxBytes = 48)
+```
+
+This finite API admits direct tensor inputs without external effects.
+In [revision mode](native/tests/revisions.json), records retain their original
+provisional flags followed by a commit for the same transaction. That commit
+uses a separate control slot. No previews escape during execution.
+Each call returns copies in authored order after the transaction commits.
+The limits bound record count and cumulative logical tensor bytes, including
+replacements. Allow space for finalization even when it has no payload.
+The reduced view has a separate budget of the same size. Plan additional
+memory for graph execution, the aggregate outputs and binding copies.
+The example needs three 16-byte tensors and four records. At 47 bytes the
+engine rejects the turn before committing. After success the records survive
+model close. Apply revisions by output, stream, base and lineage in order.
+A finalize operation closes a stream. It is not a new tensor.
+
 ## Classify one example
 
 [Handwriting](catalog/workflows/mnist/inference_metadata.json) and

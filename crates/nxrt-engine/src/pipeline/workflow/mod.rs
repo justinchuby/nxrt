@@ -981,6 +981,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
         };
         let control = control.unwrap_or_default();
         let mut controlled = ControlledWorkflowHost {
+            buffered: self.receiver.is_some() && host.is_none(),
             inner: host,
             control: &control,
             invocations: graphs.as_mut().map(|g| g as &mut dyn WorkflowNodeHost),
@@ -1050,6 +1051,7 @@ impl<'a> WorkflowExecutionPlan<'a> {
             workflow.publication_mode,
             nxrt_metadata::WorkflowPublicationMode::ProvisionalRevisions
         ) && let Some(host) = host.as_deref()
+            && !host.buffers_journal_until_commit()
             && !host.supports_provisional_output_publications()
         {
             anyhow::bail!(
@@ -1838,6 +1840,11 @@ pub(crate) trait WorkflowNodeHost {
     /// staged and committed.
     fn before_turn_commit(&mut self, _turn: &TurnTransaction) -> anyhow::Result<()> {
         Ok(())
+    }
+
+    /// The execution plan owns a bounded receiver and has no preview sink.
+    fn buffers_journal_until_commit(&self) -> bool {
+        false
     }
 
     /// Whether this host can preserve revision envelopes and typed terminal

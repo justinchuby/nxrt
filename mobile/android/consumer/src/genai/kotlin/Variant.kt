@@ -2,6 +2,8 @@ package ai.nxrt.consumer
 
 import ai.nxrt.ChatMessage
 import ai.nxrt.Model
+import ai.nxrt.Publication.Kind
+import ai.nxrt.Publication.Operation
 import ai.nxrt.ModelStore
 import ai.nxrt.Tensor
 import ai.nxrt.Workflow
@@ -51,6 +53,39 @@ private fun checkInspectedTensors(context: Context) {
             val result = dynamic.run(mapOf("input" to pixels), listOf("probabilities"))
             check(result.getValue("probabilities").toFloatArray().contentEquals(ranking.probabilities))
         }
+        context.assets.open("publications.json").use { input ->
+            root.resolve("inference_metadata.json").outputStream().use { input.copyTo(it) }
+        }
+        val records = Model.inspect(root.path).use { model ->
+            check(model.descriptors.single().contract == "nxrt.publications")
+            val journal = model.preparePublications()
+            val feeds = mapOf("pixels" to pixels)
+            try {
+                journal.run(feeds, 5, 47)
+                error("Oversized journal committed")
+            } catch (error: NxrtException) {
+                check(error.message.orEmpty().contains("before commit"))
+            }
+            journal.run(feeds, 5, 48)
+        }
+        check(records.map { it.kind } == listOf(Kind.MATERIALIZED, Kind.EVENT, Kind.REVISION, Kind.REVISION))
+        check(records.map { it.output } == listOf("scores", "pulse", "draft", "draft"))
+        check(records.map { it.operation } == listOf(Operation.REPLACE, Operation.NONE, Operation.APPEND, Operation.FINALIZE))
+        check(records.none { it.provisional })
+        check(records[1].sequence == 1uL && records[1].stream == "pulse")
+        check(records[2].lineage == records[3].base && records[3].revision == 2uL)
+        check(records[2].transaction == records[3].transaction && records[3].payload == null)
+        records.take(3).forEach { check(it.payload!!.toFloatArray().contentEquals(floatArrayOf(0f, 2f, 0f, 3f))) }
+        context.assets.open("revisions.json").use { input ->
+            root.resolve("inference_metadata.json").outputStream().use { input.copyTo(it) }
+        }
+        val trace = Model.inspect(root.path).use { model ->
+            model.preparePublications().run(mapOf("pixels" to pixels), 2, 16)
+        }
+        check(trace.map { it.kind } == listOf(Kind.REVISION, Kind.REVISION, Kind.COMMIT))
+        check(trace.map { it.provisional } == listOf(true, true, false))
+        check(trace.all { it.transaction == trace[2].transaction })
+        check(trace[1].operation == Operation.FINALIZE && trace[2].payload == null)
     } finally {
         root.deleteRecursively()
     }

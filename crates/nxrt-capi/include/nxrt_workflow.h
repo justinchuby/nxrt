@@ -10,6 +10,8 @@ extern "C" {
 
 typedef struct NxrtCaption NxrtCaption;
 
+typedef struct NxrtJournal NxrtJournal;
+
 /*
  One owner-thread handle. Preparation consumes the inspection in place.
  */
@@ -22,6 +24,30 @@ typedef struct NxrtSpeechWait NxrtSpeechWait;
 typedef struct NxrtUtterances NxrtUtterances;
 
 typedef struct NxrtWorkflow NxrtWorkflow;
+
+/*
+ kind: 0 end, 1 materialized, 2 event, 3 revision v1, 4 commit.
+ operation: 0 none, 1 append, 2 replace, 3 retract, 4 finalize.
+ Sequence applies to events and revisions. Revision, lineage and base apply
+ to revisions. Transaction applies to revisions and commits, baseline to commits.
+ A provisional record is confirmed by the later commit in this same journal.
+ */
+typedef struct NxrtPublication {
+  int32_t kind;
+  int32_t operation;
+  int32_t provisional;
+  const uint8_t *output;
+  size_t output_len;
+  const uint8_t *stream;
+  size_t stream_len;
+  uint64_t sequence;
+  uint64_t revision;
+  uint64_t lineage;
+  uint64_t base;
+  uint64_t transaction;
+  uint64_t baseline;
+  struct NxrtValue *payload;
+} NxrtPublication;
 
 typedef struct NxrtSpeechOptions {
   uint64_t origin;
@@ -156,8 +182,8 @@ struct NxrtStatus *nxrt_workflow_model_descriptors(const struct NxrtModel *model
                                                    size_t *size);
 
 /*
- Prepare a finite tensor contract once. A null entry selects the compatible default.
- Select nxrt.tensor or a finite task contract advertised during inspection.
+ Prepare a tensor input contract once. A null entry selects the compatible default.
+ Select nxrt.tensor, nxrt.publications or a finite task contract advertised during inspection.
  On failure release the model and inspect again.
  # Safety
  Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
@@ -186,6 +212,35 @@ struct NxrtStatus *nxrt_run_tensor_model(struct NxrtModel *workflow,
  Release a live model once on the owner thread after all calls finish, or pass null.
  */
 void nxrt_release_workflow_model(struct NxrtModel *model);
+
+/*
+ Run one independent nxrt.publications call with positive item and logical
+ tensor byte limits. Success returns the committed journal in emitted order.
+ # Safety
+ Exclusively borrow a prepared model, readable inputs with UTF-8 names and
+ live tensors and a writable out slot. Use and release on the owner thread.
+ */
+struct NxrtStatus *nxrt_run_publications(struct NxrtModel *model,
+                                         const struct NxrtTensorInput *feeds,
+                                         size_t count,
+                                         size_t items,
+                                         size_t bytes,
+                                         struct NxrtJournal **out);
+
+/*
+ Read one record. Output and stream are UTF-8 borrowed until journal release.
+ Each non-null payload is independently owned. Release it with nxrt_release_value.
+ At end, subsequent reads also return kind zero.
+ # Safety
+ Exclusively borrow a live journal and provide a disjoint writable record.
+ */
+struct NxrtStatus *nxrt_next_publication(struct NxrtJournal *journal, struct NxrtPublication *out);
+
+/*
+ # Safety
+ Transfer a live journal exactly once on its owner thread, or pass null.
+ */
+void nxrt_release_journal(struct NxrtJournal *journal);
 
 /*
  Consume the inspection and load a reusable paired speech owner.

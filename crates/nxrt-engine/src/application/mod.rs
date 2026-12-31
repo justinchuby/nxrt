@@ -5,8 +5,8 @@ pub mod classification;
 mod discovery;
 pub mod foreground;
 pub use discovery::{
-    Availability, Descriptor, FiniteModel, InspectedModel, Interface, Selection, SpeechInterface,
-    TensorModel,
+    Availability, Descriptor, FiniteModel, InspectedModel, Interface, PublicationModel, Selection,
+    SpeechInterface, TensorModel,
 };
 mod grid;
 pub mod synthesis;

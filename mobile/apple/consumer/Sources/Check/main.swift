@@ -506,6 +506,40 @@ func checkClassifier(_ native: URL) async throws {
   let probabilities = try result["probabilities"]?.floats()
   precondition(probabilities == ranking.probabilities)
   await reopened.close()
+
+  let manifest = root.appendingPathComponent("inference_metadata.json")
+  try Data(contentsOf: native.appendingPathComponent("tests/publications.json")).write(to: manifest)
+  let owner = try await Model.inspect(root)
+  precondition(owner.descriptors.first?.contract == "nxrt.publications")
+  let journal = try await owner.preparePublications()
+  do {
+    _ = try await journal.run(["pixels": input], maxItems: 5, maxBytes: 47)
+    preconditionFailure("Oversized journal committed")
+  } catch {
+    precondition(String(describing: error).contains("before commit"))
+  }
+  let rows = try await journal.run(["pixels": input], maxItems: 5, maxBytes: 48)
+  await journal.close()
+  precondition(rows.map { $0.kind } == [.materialized, .event, .revision, .revision])
+  precondition(rows.map { $0.output } == ["scores", "pulse", "draft", "draft"])
+  precondition(rows.map { $0.operation } == [.replace, .none, .append, .finalize])
+  precondition(rows.allSatisfy { !$0.provisional })
+  precondition(rows[1].sequence == 1 && rows[1].stream == "pulse")
+  precondition(rows[2].lineage == rows[3].base && rows[3].revision == 2)
+  precondition(rows[2].transaction == rows[3].transaction && rows[3].payload == nil)
+  for row in rows.prefix(3) {
+    let data = try row.payload?.floats()
+    precondition(data == [0, 2, 0, 3])
+  }
+  try Data(contentsOf: native.appendingPathComponent("tests/revisions.json")).write(to: manifest)
+  let revisions = try await Model.inspect(root).preparePublications()
+  let trace = try await revisions.run(["pixels": input], maxItems: 2, maxBytes: 16)
+  await revisions.close()
+  precondition(trace.map { $0.kind } == [.revision, .revision, .commit])
+  precondition(trace.map { $0.provisional } == [true, true, false])
+  precondition(trace.allSatisfy { $0.transaction == trace[2].transaction })
+  precondition(trace[1].operation == .finalize && trace[2].payload == nil)
+  print("NXRT publications passed")
 }
 try await checkClassifier(file.deletingLastPathComponent())
 print("NXRT classification passed")

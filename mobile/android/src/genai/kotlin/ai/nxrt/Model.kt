@@ -59,6 +59,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return SpeechModel(::live)
     }
 
+    fun preparePublications(entry: String? = null): PublicationModel {
+        ModelNative.prepare(live(), entry?.utf8("Workflow entry"), "nxrt.publications".utf8("Contract"), 1)
+        return PublicationModel(::live)
+    }
+
     fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
 
     fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
@@ -95,6 +100,9 @@ private object ModelNative {
     external fun descriptors(handle: Long): ByteArray
     external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
     external fun run(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>
+    external fun publish(handle: Long, names: Array<ByteArray>, values: Array<Tensor>, items: Int, bytes: Int): Long
+    external fun next(journal: Long, header: LongArray): Array<Any?>?
+    external fun releaseJournal(journal: Long)
     external fun close(handle: Long)
 }
 
@@ -129,5 +137,44 @@ class Synthesizer internal constructor(private val tensors: TensorModel) {
         val rate = result.getValue("sample_rate").toLongArray().single()
         check(rate in 1..Int.MAX_VALUE.toLong()) { "Unsupported waveform sample rate." }
         return Waveform(result.getValue("samples"), rate.toInt())
+    }
+}
+
+/** Original envelope inside a committed journal. Zero denotes an inapplicable counter. */
+class Publication internal constructor(header: LongArray, row: Array<Any?>) {
+    enum class Kind { MATERIALIZED, EVENT, REVISION, COMMIT }
+    enum class Operation { NONE, APPEND, REPLACE, RETRACT, FINALIZE }
+
+    val kind = Kind.entries[header[0].toInt() - 1]
+    val operation = Operation.entries[header[1].toInt()]
+    val provisional = header[2] != 0L
+    val sequence = header[3].toULong()
+    val revision = header[4].toULong()
+    val lineage = header[5].toULong()
+    val base = header[6].toULong()
+    val transaction = header[7].toULong()
+    val baseline = header[8].toULong()
+    val output = (row[0] as ByteArray).decodeToString(throwOnInvalidSequence = true)
+    val stream = (row[1] as ByteArray).decodeToString(throwOnInvalidSequence = true)
+    val payload = row[2] as Tensor?
+}
+
+/** Finite, committed records. Copy on the model worker before crossing coroutine boundaries. */
+class PublicationModel internal constructor(private val live: () -> Long) {
+    fun run(inputs: Map<String, Tensor>, maxItems: Int, maxBytes: Int): List<Publication> {
+        require(maxItems > 0 && maxBytes > 0) { "Use positive publication item and byte limits." }
+        val pairs = inputs.toList()
+        val journal = ModelNative.publish(live(), Array(pairs.size) { pairs[it].first.utf8("Input name") },
+            Array(pairs.size) { pairs[it].second }, maxItems, maxBytes)
+        try {
+            val header = LongArray(9)
+            val records = mutableListOf<Publication>()
+            while (true) {
+                val row = ModelNative.next(journal, header) ?: return records
+                records.add(Publication(header, row))
+            }
+        } finally {
+            ModelNative.releaseJournal(journal)
+        }
     }
 }

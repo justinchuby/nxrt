@@ -62,6 +62,15 @@ before the engine commits. Neither budget covers model workspace, backing
 allocations of tensor views or the aggregate results. Each append preserves
 a chunk. Respect the declared tensor axis when folding them.
 
+For workflows with events or revisions, select `nxrt.publications` v1 and
+call `Selection::prepare_publications`. The managed journal accepts workflows
+with no external effects. It buffers provisional revisions until the
+transaction commits and preserves their typed resolution. Direct managed
+calls still require `commit_only`. The [mobile consumers](../../mobile/README.md#read-one-committed-journal)
+copy the finite batch from an owner-thread C cursor. Each payload is owned
+independently. An empty journal is a valid result. This path does not deliver
+live previews or synthesize a fold for revision streams.
+
 To consume an already committed journal, pass it whole to `deliver_committed`.
 This bounds only the receiver projection. A failed delivery cannot undo
 the commit and must not trigger another invocation.
