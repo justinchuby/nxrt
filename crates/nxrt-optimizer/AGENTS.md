@@ -108,3 +108,7 @@ Do not use an offered view as evidence of an existing physical binding.
 
 Infer transpose candidates through `TensorLayout::transpose_declared`.
 Check constraints in destination axis order. Leave symbols unresolved.
+
+Use `Replacements::offer_at` only for an existing member whose placement
+the provider proves remains valid. Preserve closure checks and rerun
+analysis after committing even when a node ID stays the same.

@@ -20,6 +20,8 @@ mod parallel;
 pub use parallel::ProjectionBudget;
 mod pipeline;
 pub use pipeline::PipelineTiming;
+#[cfg(all(test, feature = "fusion-ablation"))]
+mod replay;
 mod residual;
 mod rotary;
 mod tiles;
@@ -2489,6 +2491,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
         ) {
             return matched;
         }
+        if residual::is_boundary(n)
+            && (v != 1
+                || n.version.is_some_and(|rev| rev != 1)
+                || !n.overload.is_empty()
+                || n.has_runtime_artifact()
+                || residual::projection_inputs(n).is_none()
+                || n.inputs().iter().enumerate().any(|(i, slot)| {
+                    slot.is_some()
+                        && l.get(i).is_some_and(|layout| {
+                            s.get(i).is_none_or(|dims| {
+                                !nxrt_ir::LayoutConstraint::Contiguous.accepts(layout, dims)
+                            })
+                        })
+                }))
+        {
+            return KernelMatch::unsupported(
+                "invalid ANE projection boundary or noncontiguous port",
+            );
+        }
         if let Some(count) = residual::projection_inputs(n) {
             if d.get(count..n.inputs().len()).is_none_or(|suffix| {
                 if n.attr(context::OPSET).is_some() {
@@ -2599,6 +2620,25 @@ impl ExecutionProvider for MixedPrecisionProvider {
         shapes: &[Vec<usize>],
         v: u64,
     ) -> Result<Box<dyn Kernel>> {
+        let boundary = residual::is_boundary(req.node);
+        if boundary
+            && (v != 1
+                || req.inputs != req.node.inputs()
+                || !residual::select(req.graph, req.node, self.profile)
+                || shapes.len() != req.inputs.len()
+                || req.inputs.iter().zip(shapes).any(|(&id, shape)| {
+                    id.is_some_and(|id| {
+                        let dims = req.graph.value(id).shape();
+                        dims.len() != shape.len()
+                            || dims
+                                .iter()
+                                .zip(shape)
+                                .any(|(d, &n)| d.as_static().is_some_and(|k| k != n))
+                    })
+                }))
+        {
+            return Err(error("invalid ANE projection boundary bindings"));
+        }
         if chain::matches(req.node)
             && (v != 1
                 || self.admission.is_some()
@@ -2646,7 +2686,9 @@ impl ExecutionProvider for MixedPrecisionProvider {
                 return self.host.get_kernel(req.node, shapes, v);
             }
         }
-        if self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs() {
+        if boundary
+            || (self.projection_candidate(req.graph, req.node) && req.inputs == req.node.inputs())
+        {
             let residual = residual::projection_inputs(req.node);
             let heads = heads::Heads::compile(req.node, shapes)?;
             let attention = || context::Attention::compile(self.host.as_ref(), req.node, shapes);
