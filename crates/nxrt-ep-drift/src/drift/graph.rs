@@ -44,6 +44,7 @@ pub(crate) use half_attention::dense_float_source;
 use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
+pub(crate) use fixed::FuseDense;
 pub(crate) use fixed::FuseIndex;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
@@ -517,7 +518,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
-        "NgramIndex"
+        "DenseSwiGLU"
+        | "NgramIndex"
         | "ConditionedNgramGate"
         | "FlatStreamRMS"
         | "ResidualAddRMS"

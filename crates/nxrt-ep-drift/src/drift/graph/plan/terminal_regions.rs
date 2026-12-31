@@ -9,7 +9,7 @@ pub(super) struct Candidates {
     pub(super) scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
     pub(super) tensor_scatter_pairs: HashMap<NodeId, (NodeId, NodeId)>,
     pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
-    pub(super) flat_pairs: HashMap<NodeId, flat_swiglu::Pair>,
+    pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
     pub(super) split_gates: HashMap<NodeId, math29::split::Gate>,
     pub(super) biased_projections: HashMap<NodeId, half_projection::Biased>,
 }
@@ -252,20 +252,17 @@ impl Discovery<'_> {
                     graph,
                     &self.layout.matcher,
                     graph.node(id),
-                    &self.layout.ordered_weight_layouts,
+                    Some(&self.layout.ordered_weight_layouts),
                     &self.layout.skipped_views,
                 ) {
-                    if !admit!(
-                        DriftFlatPair,
-                        api,
-                        self.layout.selection,
-                        self.layout.skipped_views,
-                        id,
-                        pair.private.into_iter().chain(pair.swish)
+                    if !self.layout.selection.commit(
+                        selection::Candidate::new(id, pair.private.into_iter().chain(pair.swish)),
+                        &mut self.layout.skipped_views,
+                        || enabled!(DriftFlatPair, api),
                     ) {
                         continue;
                     }
-                    self.terminal.flat_pairs.insert(id, pair);
+                    self.terminal.flat_pairs.insert(id, pair.op);
                 }
             }
             if graph_timer().is_some() && !self.terminal.flat_pairs.is_empty() {

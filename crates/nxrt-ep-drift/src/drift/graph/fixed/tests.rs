@@ -58,6 +58,9 @@ pub(in crate::drift) fn check_replay(
 ) -> anyhow::Result<Graph> {
     use crate::fusion::Rules;
     match name {
+        "DenseSwiGLU" => check_provider(&source, Rules::DriftDenseSwiGluFusion, name, |ops| {
+            assert!(!ops.contains(&name))
+        })?,
         "NgramIndex" => check_provider(&source, Rules::DriftNgramIndexFusion, name, |ops| {
             assert!(!ops.contains(&name))
         })?,

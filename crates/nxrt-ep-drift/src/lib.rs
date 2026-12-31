@@ -1487,6 +1487,7 @@ impl ExecutionProvider for DriftProvider {
                     passes.push(Box::new(drift::graph::FuseRouter));
                 }
                 passes.push(Box::new(drift::graph::FuseGatedRms));
+                passes.push(Box::new(drift::graph::FuseDense));
                 passes.push(Box::new(drift::graph::FuseIndex));
                 passes.push(Box::new(drift::graph::FuseNgram));
                 passes.push(Box::new(drift::graph::FuseStreamRms));

@@ -204,8 +204,13 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn flat_pair(&mut self, id: NodeId, pair: flat_swiglu::Pair) -> Result<()> {
-        let graph = self.plan.graph;
+    pub(super) fn flat_pair(
+        &mut self,
+        id: NodeId,
+        pair: fixed::Dense,
+        selected: bool,
+    ) -> Result<()> {
+        let graph = self.revision.graph();
         let node = graph.node(id);
         let x = bind_value(
             graph,
@@ -213,18 +218,44 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             pair.activation,
         )?;
-        let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, pair.gate)?
-            .storage_view()?;
-        let up = bind_value(graph, &mut self.builder, &mut self.inputs.values, pair.up)?
-            .storage_view()?;
-        let out = flat_swiglu::emit(
-            &mut self.builder,
-            &x,
-            &gate,
-            &up,
-            tensor(graph, pair.output)?,
-        )
-        .map_err(|error| unsupported(node, error))?;
+        let gate = bind_value(graph, &mut self.builder, &mut self.inputs.values, pair.gate)?;
+        let up = bind_value(graph, &mut self.builder, &mut self.inputs.values, pair.up)?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let implementation = flat_swiglu::Implementation::select(
+            self.plan.subgroup,
+            crate::drift::builder::supports_x(self.device_info, 32),
+            || selected || enabled!(DriftFlatPair, api),
+        );
+        let out = if implementation == flat_swiglu::Implementation::PairedTiles {
+            let flat = pair
+                .bank(graph)
+                .ok_or_else(|| {
+                    unsupported(
+                        node,
+                        "expected single-row FP32 activation with matching K × N banks",
+                    )
+                })?
+                .shape();
+            let gate = self.builder.reshape(&gate, flat)?;
+            let up = self.builder.reshape(&up, flat)?;
+            let out = flat_swiglu::emit(
+                &mut self.builder,
+                &x,
+                &gate,
+                &up,
+                tensor(graph, pair.output)?,
+            )
+            .map_err(|error| unsupported(node, error))?;
+            committed!(DriftFlatPair, api);
+            out
+        } else {
+            let gate = self.builder.matmul(&x, &gate)?;
+            let up = self.builder.matmul(&x, &up)?;
+            let sigmoid = self.builder.unary(Unary::Sigmoid, &gate)?;
+            let swish = self.builder.binary(Binary::Mul, &gate, &sigmoid)?;
+            self.builder.binary(Binary::Mul, &swish, &up)?
+        };
         self.inputs.values.insert(pair.output, out);
         Ok(())
     }

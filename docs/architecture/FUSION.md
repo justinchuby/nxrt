@@ -1269,3 +1269,44 @@ gave median default / disabled times of 269.94 / 1067.29 µs for graph
 specialization and 272.38 / 274.96 µs for combining dispatches.
 Graph-off includes runtime scheduling. The small kernel difference
 does not establish a model-level speedup.
+
+### Drift dense SwiGLU projections
+
+`DriftDenseSwiGluFusion` uses the same closed match and Selection
+ownership checks as direct graph compilation. The v1 call
+`pkg.nxrt._private.drift::DenseSwiGLU(x, gate, up)` computes
+`Swish(x @ gate) * (x @ up)` with unit alpha. Both FP32 weights
+have logical trailing dimensions [K, N]. The single-row implementation
+requires K ≥ 256 divisible by 64 and N ≥ 128 divisible by 128.
+The serialized call contains no MatMul IDs, tile choices or shader
+bodies. Drift reconstructs flat bank bindings for single-use inputs.
+`DriftFlatPair` selects paired tiles on a 32-lane capable subgroup.
+Separate products implement the same call when that choice is disabled
+or unavailable. A failed shader build propagates the error.
+
+Run `only_closed_flat_unit_swish_pairs_fuse` for closure, shape and
+device rejection. With the Metal backend and fusion-ablation, run the
+ignored `metal_flat_swiglu_matches_dense_reference` to exercise both
+provider controls and replay against a dense reference. For release
+`nxrt-bench ablate --ep drift --exact`, use its input sequences and
+disable each rule separately. The first fixture uses ONNX SwiGLU.
+The second multiplies the up projection by Swish of the gate projection.
+
+| K × N | Base default µs | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: | ---: |
+| 320 × 384 | 547.75 | 282.00 / 541.50 | 290.52 / 335.21 |
+| 2112 × 128 | 844.98 | 300.44 / 844.92 | 307.02 / 444.19 |
+
+Each cell reports the median of four release processes, 15 warmups and
+151 runs per arm under the default tq queue on Apple Silicon. Alternate
+base and candidate order. The b78440247 default used Region and did not
+hit DriftFlatPair. Its plans matched graph-off exactly in every round.
+Each candidate control changed the plan with one hit and one skip.
+Maximum absolute difference was 1.50e-8 or less. The kernel control
+retains the private call and changes only its implementation.
+
+In a separate `NXRT_DRIFT_METAL_TIMING=1` verification run the four
+default calls took 0.070–0.093 ms to lower and 2.034–2.460 ms in
+builder compilation. Separate products took 0.196–0.204 ms and
+2.303–2.440 ms respectively. These are individual partition timings.
+They do not measure session startup, cold-cache costs or model throughput.
