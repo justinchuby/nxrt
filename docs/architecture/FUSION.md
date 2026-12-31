@@ -1606,3 +1606,32 @@ existing cache. With an isolated directory or disk caching disabled, all
 42 controls passed (maximum absolute error 1.49e-8). Keep failed processes
 out of timing results. No cache was deleted and this migration does not
 change the native archive implementation.
+
+### QNN QDQ region selection and evidence
+
+The QNN matcher returns a typed `QdqPath` and a validated vendor unit.
+The same source rule can produce different packed implementations. Conversely,
+both weight and activation rules can emit a vendor MatMul. The compiler
+therefore carries the source rule through partitioning in diagnostic builds.
+
+`lower_graph_candidates_in_order` reserves the full unit with optimizer
+`Selection` at its last consumed node, where both partition builders emit it.
+It publishes every ONNX result in the lowered outputs. Split must decline if
+a reader of one result precedes the last quantizer. A disabled or illegal
+proposal leaves its producers available. A change counts once per successful
+partition compilation after finalization and kernel construction. Execution
+and device performance require separate evidence.
+
+Run `cargo test -p nxrt-ep-qnn --features fusion-ablation` for mock coverage.
+
+| Local control | Evidence |
+| --- | --- |
+| QnnQdqMatMul | `qdq_int4_block32_fuses_directly_on_htp_and_falls_back_to_dq_matmul_on_gpu` checks finalized counts and quantized dot products |
+| QnnQdqActivationMatMul | `runtime_qdq_matmul_preserves_physical_rhs_in_both_layouts` checks both layouts. `ablation_declines_qdq_without_claiming_its_producers` disables the parent |
+| QnnQdqSplit | `qdq_regions_report_only_finalized_units` checks both results and rejects an interleaved reader |
+| QnnQdqBinary, QnnQdqBias | Same matrix distinguishes two dequantized operands from a static bias |
+| QnnQdqConcat, QnnQdqReshape, QnnQdqUnary | Same matrix covers axis-zero concatenation, constant shape and Relu |
+
+The six matrix cases check exact disable, failed preflight and successful
+retry. Mock compilation does not verify QAIRT numerical parity or latency on
+HTP or Adreno. Vendor-internal rewrites remain opaque.

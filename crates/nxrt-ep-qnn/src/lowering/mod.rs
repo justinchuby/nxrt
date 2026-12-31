@@ -863,7 +863,43 @@ pub fn lower_graph_candidates(
     let topo = graph
         .topological_order_with_captured_inputs(&captures)
         .unwrap_or_else(|_| graph.nodes().keys().collect());
-    lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures)
+    lower_graph_candidates_in_order(runtime, graph, resolver, &topo, &captures).units
+}
+
+/// The source match determines the control, even when multiple matches
+/// lower to the same vendor operation or a packed alternative wins.
+#[derive(Clone, Copy, Debug)]
+enum QdqPath {
+    MatMul,
+    Split,
+    ActivationMatMul,
+    Binary,
+    Bias,
+    Concat,
+    Reshape,
+    Unary,
+}
+
+#[cfg(feature = "fusion-ablation")]
+impl QdqPath {
+    fn rule(self) -> nxrt_optimizer::ablation::Fusion {
+        match self {
+            Self::MatMul => crate::fusion::Rules::QnnQdqMatMul,
+            Self::Split => crate::fusion::Rules::QnnQdqSplit,
+            Self::ActivationMatMul => crate::fusion::Rules::QnnQdqActivationMatMul,
+            Self::Binary => crate::fusion::Rules::QnnQdqBinary,
+            Self::Bias => crate::fusion::Rules::QnnQdqBias,
+            Self::Concat => crate::fusion::Rules::QnnQdqConcat,
+            Self::Reshape => crate::fusion::Rules::QnnQdqReshape,
+            Self::Unary => crate::fusion::Rules::QnnQdqUnary,
+        }
+    }
+}
+
+pub(crate) struct Candidates {
+    pub units: HashMap<NodeId, Result<LoweredUnit>>,
+    #[cfg(feature = "fusion-ablation")]
+    pub selected: HashMap<NodeId, nxrt_optimizer::ablation::Fusion>,
 }
 
 pub(crate) fn lower_graph_candidates_in_order(
@@ -872,7 +908,9 @@ pub(crate) fn lower_graph_candidates_in_order(
     resolver: Option<&dyn InitializerResolver>,
     topo: &[NodeId],
     captures: &HashMap<NodeId, Vec<ValueId>>,
-) -> HashMap<NodeId, Result<LoweredUnit>> {
+) -> Candidates {
+    #[cfg(feature = "fusion-ablation")]
+    let mut selected = HashMap::new();
     let mut results: HashMap<NodeId, Result<LoweredUnit>> = HashMap::new();
     let mut claimed_by_fusion: HashSet<NodeId> = HashSet::new();
 
@@ -882,6 +920,58 @@ pub(crate) fn lower_graph_candidates_in_order(
         let qdq_map = qdq_fusion::analyze_qdq_value_encodings(graph, &session, resolver);
         let captured: HashSet<ValueId> = captures.values().flatten().copied().collect();
 
+        // A QNN unit can publish a later quantizer (MatMul) or several
+        // independent results (Split). Never infer its boundary from the
+        // anchor alone. Reserve only after SDK validation and legality.
+        let mut selection = None;
+        let mut admit = |_path: QdqPath, unit: &LoweredUnit, claimed: &mut HashSet<NodeId>| {
+            if unit.consumed_nodes.iter().any(|&id| {
+                let node = graph.node(id);
+                node.has_runtime_artifact() || !node.overload.is_empty()
+            }) {
+                return false;
+            }
+            // partition_graph emits each unit at its LAST consumed node.
+            // In particular a reader of Split's first quantized output
+            // can run before its sibling quantizer. Decline that schedule.
+            let selection = selection
+                .get_or_insert_with(|| nxrt_optimizer::selection::Selection::new(graph, topo));
+            let order = selection.schedule();
+            let Some(&dispatch) = unit.consumed_nodes.iter().max_by_key(|id| order.get(id)) else {
+                return false;
+            };
+            let published = unit
+                .ops
+                .iter()
+                .flat_map(|op| &op.outputs)
+                .filter_map(|output| match output {
+                    LoweredTensor::OnnxValue { value_id, .. } => Some(*value_id),
+                    _ => None,
+                });
+            let region = nxrt_optimizer::selection::Candidate::new(
+                dispatch,
+                unit.consumed_nodes.iter().copied(),
+            )
+            .publish(published);
+            if !selection.commit(region, claimed, || {
+                #[cfg(feature = "fusion-ablation")]
+                {
+                    runtime.config().ablation.propose(_path.rule())
+                }
+                #[cfg(not(feature = "fusion-ablation"))]
+                {
+                    true
+                }
+            }) {
+                return false;
+            }
+            // Selection skips producers, while partitioning also tracks
+            // anchors for the shared-DQ pruning pass.
+            claimed.insert(dispatch);
+            #[cfg(feature = "fusion-ablation")]
+            selected.insert(dispatch, _path.rule());
+            true
+        };
         // Pass 1A: EP-internal standard ONNX opset 21 QDQ MatMul fusion (`AffineMatMul` +
         // declarative `WEIGHT_QDQ_MATMUL_PATTERN` / `WEIGHT_QDQ_TRANSPOSE_MATMUL_PATTERN`).
         for &node_id in topo {
@@ -901,17 +991,8 @@ pub(crate) fn lower_graph_candidates_in_order(
             {
                 match fused {
                     Ok(unit) => {
-                        #[cfg(feature = "fusion-ablation")]
-                        if !runtime
-                            .config()
-                            .ablation
-                            .select(crate::fusion::Rules::QnnQdqMatMul)
-                        {
+                        if !admit(QdqPath::MatMul, &unit, &mut claimed_by_fusion) {
                             continue;
-                        }
-
-                        for &cid in &unit.consumed_nodes {
-                            claimed_by_fusion.insert(cid);
                         }
                         results.insert(node_id, Ok(unit));
                     }
@@ -932,6 +1013,7 @@ pub(crate) fn lower_graph_candidates_in_order(
             let node = graph.node(node_id);
             let fused_unit = if node.op_type == "Split" {
                 qdq_fusion::try_lower_qdq_split(runtime, graph, node, resolver, &claimed_by_fusion)
+                    .map(|result| result.map(|unit| (QdqPath::Split, unit)))
             } else {
                 qdq_fusion::try_lower_qdq_residual_at_quantize(
                     runtime,
@@ -942,19 +1024,9 @@ pub(crate) fn lower_graph_candidates_in_order(
                     &claimed_by_fusion,
                 )
             };
-            if let Some(Ok(unit)) = fused_unit {
-                #[cfg(feature = "fusion-ablation")]
-                if node.op_type == "Split"
-                    && !runtime
-                        .config()
-                        .ablation
-                        .select(crate::fusion::Rules::QnnQdqSplit)
-                {
-                    continue;
-                }
-                for &cid in &unit.consumed_nodes {
-                    claimed_by_fusion.insert(cid);
-                }
+            if let Some(Ok((path, unit))) = fused_unit
+                && admit(path, &unit, &mut claimed_by_fusion)
+            {
                 results.insert(node_id, Ok(unit));
             }
         }
@@ -1035,7 +1107,11 @@ pub(crate) fn lower_graph_candidates_in_order(
         results.insert(node_id, validated);
     }
 
-    results
+    Candidates {
+        units: results,
+        #[cfg(feature = "fusion-ablation")]
+        selected,
+    }
 }
 
 /// Lower one standalone standard ONNX opset 21/23 node to `qti.aisw` QNN operation(s).

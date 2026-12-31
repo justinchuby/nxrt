@@ -7441,10 +7441,22 @@ mod tests {
         let parts_htp = partition_graph(&ctx_htp, &g, None, false).unwrap();
         assert_eq!(parts_htp.len(), 1);
         #[cfg(feature = "fusion-ablation")]
-        assert!(report.partitions().is_empty());
+        {
+            assert!(report.partitions().is_empty());
+            assert_eq!(
+                report.snapshot()[&crate::fusion::Rules::QnnQdqMatMul].changed,
+                0
+            );
+        }
         let k_htp = compile_partition(&ctx_htp, &g, None, &parts_htp[0], "htp_qdq".into()).unwrap();
         #[cfg(feature = "fusion-ablation")]
-        assert_eq!(report.partitions(), vec![vec!["MatMul".to_string()]]);
+        {
+            assert_eq!(report.partitions(), vec![vec!["MatMul".to_string()]]);
+            assert_eq!(
+                report.snapshot()[&crate::fusion::Rules::QnnQdqMatMul].changed,
+                1
+            );
+        }
         assert_eq!(tel_htp.lock().unwrap().ops_added, vec!["MatMul"]);
 
         // Execute and verify exact dequantized dot product!
@@ -7473,6 +7485,171 @@ mod tests {
             tel_gpu.lock().unwrap().ops_added,
             vec!["Dequantize", "MatMul"]
         );
+    }
+
+    #[cfg(feature = "fusion-ablation")]
+    #[test]
+    fn qdq_regions_report_only_finalized_units() {
+        use crate::fusion::Rules as R;
+        for (op, rule) in [
+            ("Split", R::QnnQdqSplit),
+            ("Add", R::QnnQdqBinary),
+            ("Bias", R::QnnQdqBias),
+            ("Concat", R::QnnQdqConcat),
+            ("Reshape", R::QnnQdqReshape),
+            ("Relu", R::QnnQdqUnary),
+        ] {
+            let mut g = Graph::new();
+            g.ensure_opset_import("", 21);
+            let scale = add_f32_initializer(&mut g, "s", &[], &[0.25]);
+            let zp = add_val(&mut g, "zp", DataType::Uint16, &[]);
+            set_inline_init(
+                &mut g,
+                zp,
+                DataType::Uint16,
+                vec![],
+                128u16.to_le_bytes().to_vec(),
+            );
+            let mut inputs = Vec::new();
+            let mut args = Vec::new();
+            for name in if matches!(op, "Add" | "Concat") {
+                &["a", "b"][..]
+            } else {
+                &["a"][..]
+            } {
+                let x = add_val(&mut g, name, DataType::Uint16, &[2, 2]);
+                let f = add_val(&mut g, &format!("{name}_fp"), DataType::Float32, &[2, 2]);
+                add_op(
+                    &mut g,
+                    "DequantizeLinear",
+                    vec![Some(x), Some(scale), Some(zp)],
+                    vec![Some(f)],
+                );
+                inputs.push(x);
+                args.push(Some(f));
+            }
+            let dims = match op {
+                "Reshape" => {
+                    let shape = add_val(&mut g, "shape", DataType::Int64, &[2]);
+                    set_inline_init(
+                        &mut g,
+                        shape,
+                        DataType::Int64,
+                        vec![2],
+                        [1i64, 4].into_iter().flat_map(i64::to_le_bytes).collect(),
+                    );
+                    args.push(Some(shape));
+                    [1, 4]
+                }
+                "Bias" => {
+                    args.push(Some(add_f32_initializer(&mut g, "bias", &[2], &[0.5, 1.0])));
+                    [2, 2]
+                }
+                "Split" => [1, 2],
+                "Concat" => [4, 2],
+                _ => [2, 2],
+            };
+            let count = if op == "Split" { 2 } else { 1 };
+            let floats: Vec<_> = (0..count)
+                .map(|i| add_val(&mut g, &format!("f{i}"), DataType::Float32, &dims))
+                .collect();
+            let id = add_op(
+                &mut g,
+                if op == "Bias" { "Add" } else { op },
+                args,
+                floats.iter().copied().map(Some).collect(),
+            );
+            if op == "Concat" {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("axis".into(), Attribute::Int(0));
+            }
+            if op == "Split" {
+                g.node_mut(id)
+                    .attributes_mut()
+                    .insert("num_outputs".into(), Attribute::Int(2));
+            }
+            let mut outputs = Vec::new();
+            for (i, f) in floats.into_iter().enumerate() {
+                let y = add_val(&mut g, &format!("y{i}"), DataType::Uint16, &dims);
+                add_op(
+                    &mut g,
+                    "QuantizeLinear",
+                    vec![Some(f), Some(scale), Some(zp)],
+                    vec![Some(y)],
+                );
+                outputs.push(y);
+            }
+            g.set_inputs(inputs);
+            g.set_outputs(outputs);
+            for disabled in [false, true] {
+                let mut config = QnnConfig::htp();
+                if disabled {
+                    config.ablation = config.ablation.without_exact([rule.clone()]);
+                }
+                let report = config.ablation.observed();
+                config.ablation = report.clone();
+                let (rt, _) = mock_runtime(config, false, false, false);
+                let ctx = QnnSharedContext::new(rt).unwrap();
+                let parts = partition_graph(&ctx, &g, None, true).unwrap();
+                let snapshot = report.snapshot();
+                let counts = snapshot
+                    .get(&rule)
+                    .unwrap_or_else(|| panic!("missing {op}: {snapshot:?}"));
+                assert_eq!(
+                    (counts.proposals, counts.skipped, counts.changed),
+                    (1, usize::from(disabled), 0),
+                    "{op}"
+                );
+                if disabled {
+                    assert!(
+                        parts
+                            .iter()
+                            .flat_map(|p| &p.units)
+                            .all(|u| u.consumed_nodes.len() == 1),
+                        "{op}"
+                    );
+                    continue;
+                }
+                assert_eq!(parts.len(), 1, "{op}");
+                let part = &parts[0];
+                assert_eq!(part.units.len(), 1, "{op}");
+                assert_eq!(part.output_values, g.outputs());
+                let mut bad = part.clone();
+                let mut conflict = bad.units[0].ops[0].inputs[0].clone();
+                let crate::lowering::LoweredTensor::OnnxValue { quant, .. } = &mut conflict else {
+                    unreachable!()
+                };
+                *quant = crate::shared_context::QuantEncoding::ScaleOffset {
+                    scale: 0.125,
+                    offset: 0,
+                };
+                bad.units[0].ops[0].inputs.push(conflict);
+                assert!(compile_partition(&ctx, &g, None, &bad, "bad".into()).is_err());
+                assert_eq!(report.snapshot()[&rule].changed, 0);
+                compile_partition(&ctx, &g, None, part, "ok".into()).unwrap();
+                assert_eq!(report.snapshot()[&rule].changed, 1);
+            }
+            if op == "Split" {
+                let first = g.outputs()[0];
+                let second = g.outputs()[1];
+                let read = add_val(&mut g, "read", DataType::Uint16, &dims);
+                let reader = add_op(&mut g, "Identity", vec![Some(first)], vec![Some(read)]);
+                let captures = g.captured_inputs_by_node();
+                let mut order = g.topological_order_with_captured_inputs(&captures).unwrap();
+                let last = g.value(second).producer().unwrap();
+                order.retain(|n| *n != reader && *n != last);
+                order.extend([reader, last]);
+                let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+                let plan = crate::lowering::lower_graph_candidates_in_order(
+                    &rt, &g, None, &order, &captures,
+                );
+                assert!(
+                    plan.selected.is_empty(),
+                    "Split cannot publish its first output after its reader"
+                );
+            }
+        }
     }
 
     #[test]
