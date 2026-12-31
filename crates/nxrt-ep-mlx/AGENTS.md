@@ -3,6 +3,7 @@
 Follow the repository [rules](../../RULES.md) and the [Metal verification instructions](README.md).
 
 ## Owns
+- Check the exact domain and schema version of Native expert projections. Exercise the private call through the loaded plugin with full claims and numerical checks.
 - Apple Silicon MLX capability checks, private partition conversion to opset 29 and optimization, regional lowering, compilation, Metal kernels and execution. Implement only opset 29.
 - The MLX side of Native arena, backing, synchronization and semantic-state contracts. Keep each claim valid for every execution path that can serve it.
 

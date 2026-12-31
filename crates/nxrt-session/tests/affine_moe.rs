@@ -610,10 +610,14 @@ mod softmax_first {
                         .unwrap(),
                     )
                     .unwrap();
-                    for t in [0, 1, 4, 7, 2, 0] {
+                    let mut previous_rows = None;
+                    for t in [0, 1, 4, 4, 7, 2, 0] {
                         let mut tensors = encoded_inputs(t, 32, 32, formats);
-                        tensors[0].1 =
-                            Tensor::from_f32(&[t, 32], &tensors[0].1.to_vec_f32()).unwrap();
+                        let mut activation = tensors[0].1.to_vec_f32();
+                        if previous_rows == Some(t) {
+                            activation.reverse();
+                        }
+                        tensors[0].1 = Tensor::from_f32(&[t, 32], &activation).unwrap();
                         let mut shape = vec![t, 3];
                         if let Some(axis) = unit_axis {
                             shape.insert(axis, 1);
@@ -629,7 +633,14 @@ mod softmax_first {
                         let expected = want[0].to_vec_f32();
                         assert_eq!(expected.len(), t * 32);
                         for session in [&mut fused, &mut reloaded] {
+                            let before = session.cache_stats();
                             let got = session.run(&inputs).unwrap();
+                            if previous_rows == Some(t) {
+                                let after = session.cache_stats();
+                                assert_eq!(after.misses, before.misses);
+                                assert_eq!(after.workspace_probes, before.workspace_probes);
+                                assert!(after.prebind_hits > before.prebind_hits);
+                            }
                             assert_eq!(got[0].shape, [t, 32]);
                             let values = got[0].to_vec_f32();
                             assert_eq!(values.len(), expected.len());
@@ -640,6 +651,7 @@ mod softmax_first {
                                 );
                             }
                         }
+                        previous_rows = Some(t);
                     }
                 }
             }

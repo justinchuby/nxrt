@@ -3816,6 +3816,61 @@ counts with zero full-key hits, misses, rebinds, workspace probes and
 evictions. Each arm had three dispatch prebind hits per live entry
 (2,577 total). This checks attribution on those fixed fixtures only.
 
+#### Dynamic expert programs and private projections (#6928 P7–P8)
+
+The IR [expert body producer](../../crates/nxrt-ir/src/routed_moe/expert_body.rs)
+exports affine weights as `pkg.nxrt._private::MatMulNBits` v1. The
+[MLX registry](../../crates/nxrt-ep-mlx/src/ops/quant.rs) and
+[Drift parser](../../crates/nxrt-ep-drift/src/operators/matmul_nbits.rs)
+accept this revision under their existing packed geometry checks. Retain
+the independent upstream domain. Do not remap unrelated domains by op name.
+
+On Apple Silicon five of eight MLX cache fixtures originally failed to
+claim all nodes. Dense and Q4_K controls worked. All eight passed with
+the private registration, including external mapped weights, empty batches
+and CPU misses. The selected and dense cases hold the number of live
+Native entries constant across changes to rows or selection count. Each
+change rebinds one kernel. The two-projection case rebinds two and leaves
+ordinary shape specialization independent. The target compile counter
+in the single-program cases stays at three (prototype plus two experts).
+The repeated shape tests replace route weights or activations and compare
+against source execution. Ordinary CPU fusion and independent private
+reload only require stable reuse at identical shapes.
+
+Run `cargo test -p nxrt-session --test affine_moe` and
+`cargo test -p nxrt-executor --lib cache_selection::`. For Metal use
+the following from the repository with the scoped MLX SDK and Drift
+backend installed. Set the plugin paths to the corresponding built images.
+
+```sh
+export NXRT_HYBRID_MOE_TEST_PROVIDER=mlx NXRT_HYBRID_MOE_TEST_DEVICE=mlx
+export NXRT_HYBRID_MOE_TEST_PLUGIN="$NXRT_MLX_PLUGIN_PATH"
+tq run cargo test -p nxrt-executor --lib cache_selection:: -- --ignored --test-threads=1
+for case in choose_cpu_without_body_compute choose_target_and_match_source cross_at_group_rows; do
+  tq run env ONNXRUNTIME_EP_MLX_TRACE="$PWD/$case.trace" cargo test -p nxrt-executor --lib "funded_mlx_dynamic_costs_$case" -- --ignored --test-threads=1
+done
+tq run cargo test -p nxrt-ep-drift --test strict_session -- --ignored --test-threads=1 strict_private_matmul_nbits strict_rebind_gemm strict_projection_after_variable_slice_rebinds_rows
+```
+
+The three independent debug traces recorded 0, 4 and 2 MLX compute and
+evaluation pairs respectively. The crossing case selected CPU, MLX, MLX,
+CPU with fresh inputs. Drift Metal verified 2/4/8-bit projections with
+a partial last block plus dynamic GEMM and slice-driven row changes.
+This does not verify cached expert placement on Drift or other devices.
+
+For existing MLX paths compare 241d6d8c0 and the registration change.
+Build both plugins with `cargo build --locked --release -p nxrt-ep-mlx --features fusion-ablation`
+and one `cargo build --locked --release -p nxrt-bench --features ablate-drift --bin nxrt-bench`.
+Use `tq run python3 scripts/check_mlx_ablation.py --bench "$BENCH" --baseline-library "$A" --library "$B" --runs 201`
+and swap A/B, keeping Rayon, OMP and Accelerate at one thread. All
+19 cases passed their plan and output checks. Four were verification
+only. For each timed case take the median of four process medians per
+build across both orders. Over 15 cases the median candidate/base ratio
+was 0.996 enabled (0.972–1.026) and 0.997 disabled (0.986–1.036).
+MatMul was the slowest ratio in both. A preliminary 51-run MatMul
+ratio of 1.142 reversed to 0.957 at 201 runs in reverse order.
+These are short fixture timings, with no application speedup claim.
+
 #### Projection worker sensitivity
 
 Use the projection protocol above and the

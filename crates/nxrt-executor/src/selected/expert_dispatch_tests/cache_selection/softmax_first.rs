@@ -274,7 +274,7 @@ fn dynamic_source(hardware: bool, private: bool) {
             .values()
             .any(|node| node.op_type == nxrt_ir::routed_moe::softmax_first::OP)
     );
-    for rows in [0, 1, 2, 0, 3, 9, 1] {
+    for (step, rows) in [0, 1, 2, 0, 3, 9, 1].into_iter().enumerate() {
         let logits: Vec<_> = [3., 2., 1., 1., 3., 2., -1000., 0., -2000.]
             .into_iter()
             .cycle()
@@ -282,6 +282,9 @@ fn dynamic_source(hardware: bool, private: bool) {
             .collect();
         let before = observation.calls.load(Ordering::Relaxed);
         compare(&mut session, &mut reference, rows, &logits);
+        // Both projection programs move to the new key. Surrounding
+        // ordinary nodes can still specialize independently.
+        assert_eq!(session.cache_stats().rebinds, 2 * step as u64);
         let calls = observation.calls.load(Ordering::Relaxed) - before;
         if rows == 0 {
             assert_eq!(calls, 0);

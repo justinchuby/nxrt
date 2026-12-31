@@ -713,9 +713,12 @@ fn row_shape_rebinding(hardware: bool) {
         );
         // More than four shapes, plus empty and bypassed batches, must not
         // multiply original-bank caches or recompile the prototype body.
+        let mut previous = None;
         for (rows, lanes) in [
             (1, 2),
             (2, 3),
+            (2, 2),
+            (2, 2),
             (5, 2),
             (3, 2),
             (7, 3),
@@ -729,7 +732,15 @@ fn row_shape_rebinding(hardware: bool) {
                 .map(|slot| (slot % 2) as i64)
                 .collect::<Vec<_>>();
             let before = observation.calls.load(Ordering::Relaxed);
+            let cache = session.cache_stats();
             compare(&mut session, &source, rows, lanes, &ids, None, None);
+            if let Some(old) = previous.replace((rows, lanes)) {
+                super::check_one_retained_program(
+                    cache,
+                    session.cache_stats(),
+                    old != (rows, lanes),
+                );
+            }
             assert_eq!(
                 observation.compiles.load(Ordering::Relaxed),
                 3,

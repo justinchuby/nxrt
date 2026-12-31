@@ -769,6 +769,23 @@ mod softmax_first;
 #[path = "cache_selection/dense_projection.rs"]
 mod dense_projection;
 
+// These fixtures change only the signature of one retained graph kernel.
+// Keep the target compile/call assertions independent of Native cache hits.
+fn check_one_retained_program(
+    before: nxrt_session::CacheStats,
+    after: nxrt_session::CacheStats,
+    changed: bool,
+) {
+    assert_eq!(after.entries, before.entries);
+    assert_eq!(after.evictions, before.evictions);
+    assert_eq!(after.misses - before.misses, u64::from(changed));
+    assert_eq!(after.rebinds - before.rebinds, u64::from(changed));
+    if !changed {
+        assert_eq!(after.workspace_probes, before.workspace_probes);
+        assert!(after.prebind_hits > before.prebind_hits);
+    }
+}
+
 fn selected_row_shape_rebinding(hardware: bool) {
     use nxrt_ir::Dim;
     let (mut graph, mut original, _, bytes) = fixture(5);
@@ -792,9 +809,21 @@ fn selected_row_shape_rebinding(hardware: bool) {
     }
     let mut reference = crate::InferenceSession::from_graph(original).unwrap();
     let (mut session, observation) = configured_impl(graph, bytes * 2, 1., 7, hardware);
-    for rows in [1, 2, 5, 3, 7, 0, 9, 1, 4, 1] {
+    let mut previous = None;
+    for rows in [1, 2, 5, 5, 3, 7, 0, 9, 1, 4, 1] {
         let before = observation.calls.load(Ordering::Relaxed);
-        compare(&mut session, &mut reference, rows, [4., 3., -2.]);
+        let cache = session.cache_stats();
+        // Swap the top two expert weights on the same shape. A stale route
+        // would reuse the same programs but disagree with the source graph.
+        let router = if previous == Some(rows) {
+            [3., 4., -2.]
+        } else {
+            [4., 3., -2.]
+        };
+        compare(&mut session, &mut reference, rows, router);
+        if let Some(old) = previous.replace(rows) {
+            check_one_retained_program(cache, session.cache_stats(), old != rows);
+        }
         assert_eq!(
             observation.compiles.load(Ordering::Relaxed),
             3,

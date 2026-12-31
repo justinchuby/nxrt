@@ -2125,6 +2125,22 @@ mod tests {
     }
 
     #[test]
+    fn expert_projection_uses_only_the_certified_private_version() {
+        let domain = nxrt_ir::RUNTIME_DOMAIN;
+        assert!(matches!(
+            compile_shape_rule(domain, "MatMulNBits", 1),
+            CompileShapeRule::Classified(_)
+        ));
+        for (other, version) in [(domain, 2), ("", 29), ("third.party", 1)] {
+            assert!(
+                registry()
+                    .find_entry_index(other, "MatMulNBits", version)
+                    .is_none()
+            );
+        }
+    }
+
+    #[test]
     fn every_shape_keyed_registration_carries_a_reason() {
         for registered in registry().table.entries() {
             if let CompileShapeRule::Always(CompileShapeSafety::ShapeKeyedOnly { reason }) =
