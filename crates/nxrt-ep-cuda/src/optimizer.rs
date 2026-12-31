@@ -292,16 +292,16 @@ use crate::runtime::CudaDeviceCapabilities;
 pub(crate) const SILU_MUL_FUSION_ATTR: &str = "_cuda_silu_mul";
 pub(crate) const DECOMPOSED_SILU_ATTR: &str = "_cuda_decomposed_silu";
 
-/// Private marker set by [`CudaRsqrtFusion`] on a `Reciprocal` node whose input
-/// was a single-consumer `Sqrt`. The fusion rewires the `Reciprocal` to read the
-/// pre-`Sqrt` value and deletes the `Sqrt`; the CUDA unary-math factory
-/// ([`crate::kernels::pointwise::UnaryMathFactory`]) sees this marker and
-/// dispatches the single-kernel `rsqrt_{dtype}` (byte-identical double-round)
-/// instead of the plain `reciprocal_{dtype}`. The node keeps op_type
-/// `Reciprocal` in the default domain so standard unary shape inference and
-/// registry dispatch are unchanged, and the session restores the pre-pass graph
-/// before any non-CUDA fallback so no other EP observes the rewired node.
-pub(crate) const CUDA_RSQRT_ATTR: &str = "_cuda_rsqrt";
+pub(crate) const RSQRT_OP: &str = "RoundedRsqrt";
+pub(crate) const L2_OP: &str = "RoundedL2";
+
+/// ORT requires advertised standard shape rules inside its compilation
+/// checkpoint. Keep its nonstandard arithmetic out of serialized models.
+pub(crate) struct OrtRsqrt;
+pub(crate) struct OrtL2 {
+    pub square_rounded: bool,
+    pub epsilon: Option<f32>,
+}
 
 /// Private marker set on a `MatMulNBits` node whose trailing bias input came
 /// from folding a *separate* elementwise `Add(MatMulNBits(x), bias)`.
@@ -432,14 +432,14 @@ pub(crate) fn cuda_optimization_passes(
         // glue into a single byte-identical `rsqrt` kernel (drops the standalone
         // reciprocal kernel + its fp16 intermediate round-trip, ~1.2% of decode
         // GPU-kernel time on qwen3.5-0.8b-hybrid; see the profiling drop).
-        Box::new(CudaRsqrtFusion),
+        Box::new(CudaRsqrtFusion(target)),
         // Collapse the Gated-DeltaNet Q/K L2-normalize glue
         // `Div(x, Sqrt(ReduceSumSquare(x, axis)))` into a single fused
         // `LpNormalization` (p=2) kernel — one pass over HBM instead of three
         // launches (ReduceSumSquare + Sqrt + Div) per site, 96 sites/token on
         // Qwen3.8-27B. The fused node runs a byte-faithful kernel that replays the
         // chain's intermediate rounding, so greedy decode stays token-identical.
-        Box::new(CudaL2NormalizeFusion),
+        Box::new(CudaL2NormalizeFusion(target)),
         // Fold the gated-delta `LinearAttention` beta-`Sigmoid` and decay
         // `Softplus` gate chains into the kernel while they are still in their
         // pristine exported form (before the cast-dropping passes run). Drops a
@@ -833,110 +833,206 @@ impl OptimizationPass for CudaSiluFusion {
 ///
 /// ## The rewrite
 ///
-/// For every `Sqrt` whose single output is consumed *only* by one `Reciprocal`
-/// (and is not a graph output), this pass rewires the `Reciprocal` to read the
-/// `Sqrt`'s input directly, tags it with [`CUDA_RSQRT_ATTR`], and deletes the
-/// `Sqrt`. The node keeps op_type `Reciprocal` in the default domain, so
-/// standard unary shape inference and kernel-registry dispatch are unchanged;
-/// the CUDA unary-math factory reads the marker and launches the fused
-/// `rsqrt_{dtype}` kernel, which reproduces the exact two-kernel rounding
-/// (`Sqrt` rounds `sqrtf(x)` to the storage dtype, then `Reciprocal` reads that
-/// back) so greedy tokens stay byte-identical while the intermediate tensor's
-/// global round-trip and one kernel launch are eliminated.
-///
-/// This is model-agnostic: it matches the structural `Sqrt → Reciprocal` glue
-/// on any shape/dtype the unary kernels support (f32/f16/bf16), not a single
-/// architecture. The single-consumer / no-escape guard guarantees the fusion
-/// never removes a `Sqrt` value another node still observes.
-#[derive(Clone, Copy, Debug, Default)]
-pub(crate) struct CudaRsqrtFusion;
+/// The reciprocal reads the rounded square root, even when both arithmetic
+/// operations share a launch. Only the standard ORT checkpoint uses a tag.
+pub(crate) struct CudaRsqrtFusion(CudaRewriteTarget);
+pub(crate) struct CudaL2NormalizeFusion(CudaRewriteTarget);
+
+#[derive(Clone, Copy)]
+enum RoundingChain {
+    Rsqrt,
+    SumSquare,
+    SquareSum,
+    SquareSumEpsilon,
+}
+
+impl RoundingChain {
+    fn rule(self) -> &'static RecognitionRule {
+        match self {
+            Self::Rsqrt => &RSQRT,
+            Self::SumSquare => &L2_NORMALIZE,
+            Self::SquareSum => &L2_NORMALIZE_SQUARE,
+            Self::SquareSumEpsilon => &L2_NORMALIZE_SQUARE_EPS,
+        }
+    }
+
+    fn prepare(
+        self,
+        graph: &Graph,
+        matched: &nxrt_ir::pattern::Match<'_>,
+        target: CudaRewriteTarget,
+    ) -> OptimizerResult<Option<(Vec<NodeId>, Node)>> {
+        let x = capture_value(matched, "x")?;
+        let dtype = graph.value(x).dtype();
+        if !matches!(
+            dtype,
+            DataType::Float32 | DataType::Float16 | DataType::BFloat16
+        ) {
+            return Ok(None);
+        }
+        let root = capture_node(matched, "out")?;
+        let mut call = graph.node(root).clone();
+        let mut members = vec![root];
+        call.set_inputs(vec![Some(x)]);
+        call.attributes.clear();
+        call.version = None;
+        if matches!(self, Self::Rsqrt) {
+            members.push(capture_node(matched, "sqrt")?);
+            match target {
+                CudaRewriteTarget::Standalone => StandaloneCudaRewrite::stamp(&mut call, RSQRT_OP),
+                CudaRewriteTarget::OrtPlugin => call.set_runtime_artifact(Arc::new(OrtRsqrt)),
+            }
+        } else {
+            let square_rounded = !matches!(self, Self::SumSquare);
+            let reduce = capture_node(matched, if square_rounded { "sum" } else { "sq" })?;
+            members.extend([capture_node(matched, "nrm")?, reduce]);
+            let Some(axis) = CudaL2NormalizeFusion::reduce_axis(graph, graph.node(reduce)) else {
+                return Ok(None);
+            };
+            let shape = graph.value(x).shape();
+            if !private::valid_l2_axis(shape, axis, square_rounded) {
+                return Ok(None);
+            }
+            if square_rounded {
+                members.push(capture_node(matched, "sq")?);
+            }
+            let epsilon = if matches!(self, Self::SquareSumEpsilon) {
+                members.push(capture_node(matched, "biased")?);
+                let eps = capture_value(matched, "eps")?;
+                let Some(WeightRef::Inline(t)) = graph.initializers().get(&eps) else {
+                    return Ok(None);
+                };
+                if !graph.is_constant_initializer(eps)
+                    || t.dims.len().max(graph.value(eps).shape().len()) > shape.len()
+                {
+                    return Ok(None);
+                }
+                let Some(value) = scalar_float(graph, eps, dtype) else {
+                    return Ok(None);
+                };
+                Some(value)
+            } else {
+                None
+            };
+            call.attributes.insert("axis".into(), Attribute::Int(axis));
+            match target {
+                CudaRewriteTarget::Standalone => {
+                    StandaloneCudaRewrite::stamp(&mut call, L2_OP);
+                    call.attributes.insert(
+                        "round_square".into(),
+                        Attribute::Int(i64::from(square_rounded)),
+                    );
+                    if let Some(eps) = epsilon {
+                        call.attributes
+                            .insert("epsilon".into(), Attribute::Float(eps));
+                    }
+                }
+                CudaRewriteTarget::OrtPlugin => {
+                    call.op_type = "LpNormalization".into();
+                    call.set_domain("");
+                    call.attributes.insert("p".into(), Attribute::Int(2));
+                    call.set_runtime_artifact(Arc::new(OrtL2 {
+                        square_rounded,
+                        epsilon,
+                    }));
+                }
+            }
+        }
+        // A widened intermediate changes the storage rounding points.
+        if members.iter().any(|&id| {
+            let n = graph.node(id);
+            !n.overload.is_empty()
+                || n.has_runtime_artifact()
+                || (!matches!(n.op_type.as_str(), "ReduceSum" | "ReduceSumSquare")
+                    && !n.attributes.is_empty())
+                || n.outputs().len() != 1
+                || n.output_values().any(|v| graph.value(v).dtype() != dtype)
+        }) || call
+            .output_values()
+            .any(|v| graph.value(v).shape() != graph.value(x).shape())
+        {
+            return Ok(None);
+        }
+        Ok(Some((members, call)))
+    }
+}
+
+fn rewrite_rounding_chains(
+    graph: &mut Graph,
+    target: CudaRewriteTarget,
+    rules: &[RoundingChain],
+) -> OptimizerResult<()> {
+    if matches!(target, CudaRewriteTarget::Standalone) {
+        nxrt_optimizer::selection::rewrite_batch(graph, CUDA_DOMAIN, 1, |g, batch| {
+            let session = MatchSession::new(g)?;
+            for &chain in rules {
+                for (_, m) in chain.rule().candidates(&session)? {
+                    if let Some((ids, node)) = chain.prepare(g, &m, target)? {
+                        batch.offer(ids, node)?;
+                    }
+                }
+            }
+            Ok(())
+        })?;
+    } else {
+        // ORT keeps the original node ID for its compiled shape plan.
+        for &chain in rules {
+            chain.rule().rewrite(
+                graph,
+                |g, m| {
+                    Ok(chain.prepare(g, m, target)?.filter(|(ids, n)| {
+                        nxrt_optimizer::selection::can_materialize(
+                            g,
+                            ids.clone(),
+                            n.inputs(),
+                            &n.output_values().collect::<Vec<_>>(),
+                        )
+                    }))
+                },
+                |g, (ids, n)| {
+                    g.replace_node(ids[0], n);
+                    for &id in &ids[1..] {
+                        g.remove_node(id);
+                    }
+                },
+            )?;
+        }
+        graph.validate().map_err(OptimizerError::from)?;
+    }
+    Ok(())
+}
 
 impl OptimizationPass for CudaRsqrtFusion {
     fn name(&self) -> &str {
         "CudaRsqrtFusion"
     }
-
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = RSQRT.rewrite(
-            graph,
-            |graph, matched| {
-                let sqrt_id = capture_node(matched, "sqrt")?;
-                let sqrt_output = capture_value(matched, "sqrt")?;
-                let recip_id = capture_node(matched, "out")?;
-                let x = capture_value(matched, "x")?;
-                // The fused `rsqrt` kernel exists for f32/f16/bf16 and reproduces the
-                // two-op rounding exactly, so restrict the fusion to those dtypes.
-                if !matches!(
-                    graph.value(x).dtype(),
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                let recip = graph.node(recip_id);
-                Ok(
-                    (nxrt_optimizer::selection::private_reader(graph, sqrt_output)
-                        == Some(recip_id)
-                        && recip.attr(CUDA_RSQRT_ATTR).is_none())
-                    .then_some((sqrt_id, recip_id, x)),
-                )
-            },
-            |graph, (sqrt_id, recip_id, x)| {
-                let recip = graph.node(recip_id);
-                let mut rsqrt = recip.clone();
-                rsqrt.set_inputs(vec![Some(x)]);
-                rsqrt
-                    .attributes
-                    .insert(CUDA_RSQRT_ATTR.into(), Attribute::Int(1));
-                graph.replace_node(recip_id, rsqrt);
-                graph.remove_node(sqrt_id);
-            },
-        )?;
-
-        if changed {
-            graph.validate().map_err(OptimizerError::from)?;
+    fn run(&self, g: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
         }
-        Ok(())
+        rewrite_rounding_chains(g, self.0, &[RoundingChain::Rsqrt])
     }
 }
 
-/// Collapse the Gated-DeltaNet query/key **L2 normalization** glue
-/// `Div(x, Sqrt(ReduceSumSquare(x, axis)))` into a single fused
-/// `LpNormalization` (`p = 2`) node.
-///
-/// ## The pattern (Qwen3.8 / Qwen3-Next Gated-DeltaNet, exported by mobius)
-///
-/// Each linear-attention sublayer L2-normalizes its query and key head vectors
-/// along the last (`head_dim`) axis:
-///
-/// ```text
-///   sq  = ReduceSumSquare(x, axes=[axis], keepdims=1)   // Σ x²
-///   nrm = Sqrt(sq)                                        // ‖x‖₂
-///   y   = Div(x, nrm)                                     // x / ‖x‖₂
-/// ```
-///
-/// That is exactly `LpNormalization(x, p=2, axis)`, for which the CUDA EP
-/// already has a single fused NVRTC kernel (`global_reduction::lp_normalization`)
-/// that does the sum-of-squares reduction, the `sqrt`, and the divide in **one**
-/// pass over a single HBM read — replacing three separate kernel launches (and
-/// two intermediate tensor round-trips) per site. On Qwen3.8-27B there are 96
-/// such sites per decode step (48 linear-attention layers × {query, key}), so the
-/// fold removes ~192 tiny launches from the captured decode graph.
-///
-/// ## Numerics
-///
-/// The fused node is tagged so the CUDA EP runs a **byte-faithful** L2-normalize
-/// kernel (`global_reduction::l2_normalize_faithful`) that reproduces the exported
-/// chain's arithmetic *exactly*: it accumulates `Σ x²` in fp32 with the same
-/// 256-way shared-memory tree reduce the EP already uses to lower
-/// `ReduceSumSquare`, then rounds the sum to the activation dtype, takes the fp32
-/// `sqrt` and rounds again, and finally divides in fp32 and rounds the result —
-/// matching the intermediate rounds of the separate `ReduceSumSquare`, `Sqrt`,
-/// and `Div` ops. The output is therefore **bit-identical** to the unfused graph
-/// (greedy decode stays token-identical on the validated 27B models), while
-/// collapsing three launches into one. The fold is refused unless the activation
-/// dtype is one the kernel serves (f32/f16/bf16) and the reduce is a single-axis
-/// `keepdims=1` reduction.
-pub(crate) struct CudaL2NormalizeFusion;
+impl OptimizationPass for CudaL2NormalizeFusion {
+    fn name(&self) -> &str {
+        "CudaL2NormalizeFusion"
+    }
+    fn run(&self, g: &mut Graph, ctx: &PassContext) -> OptimizerResult<()> {
+        if ctx.requires_serializable_graph() {
+            return Ok(());
+        }
+        rewrite_rounding_chains(
+            g,
+            self.0,
+            &[
+                RoundingChain::SumSquare,
+                RoundingChain::SquareSum,
+                RoundingChain::SquareSumEpsilon,
+            ],
+        )
+    }
+}
 
 impl CudaL2NormalizeFusion {
     /// The single reduced axis of a `ReduceSumSquare`, if it reduces exactly one
@@ -959,15 +1055,20 @@ impl CudaL2NormalizeFusion {
         let noop_with_empty_axes =
             rss.attr("noop_with_empty_axes").and_then(Attribute::as_int) == Some(1);
         // opset < 18: axes attribute.
-        if let Some(axes) = rss.attr("axes").and_then(Attribute::as_ints) {
+        if let Some(attr) = rss.attr("axes") {
+            if rss.inputs().get(1).is_some_and(Option::is_some) {
+                return None;
+            }
+            let axes = attr.as_ints()?;
             return (axes.len() == 1).then(|| axes[0]);
         }
         // opset >= 18: axes is the second (optional) input, an int64 initializer.
         if let Some(Some(axes_val)) = rss.inputs().get(1) {
-            if let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
+            if graph.is_constant_initializer(*axes_val)
+                && let Some(WeightRef::Inline(t)) = graph.initializers().get(axes_val)
                 && t.dtype == DataType::Int64
-                && t.numel() == 1
-                && t.data.len() >= 8
+                && t.dims == [1]
+                && t.data.len() == 8
             {
                 let mut bytes = [0u8; 8];
                 bytes.copy_from_slice(&t.data[..8]);
@@ -992,195 +1093,19 @@ impl CudaL2NormalizeFusion {
             let (Some(a), Some(b)) = (a.as_static(), b.as_static()) else {
                 return None;
             };
+            // Without axes the reduction spans every dimension. A single
+            // axis is equivalent only when all remaining extents are one.
+            if b != 1 {
+                return None;
+            }
             if a != b {
-                if b != 1 || axis.is_some() {
+                if axis.is_some() {
                     return None;
                 }
                 axis = Some(index as i64);
             }
         }
         axis
-    }
-}
-
-impl OptimizationPass for CudaL2NormalizeFusion {
-    fn name(&self) -> &str {
-        "CudaL2NormalizeFusion"
-    }
-
-    fn run(&self, graph: &mut Graph, _ctx: &PassContext) -> OptimizerResult<()> {
-        let changed = L2_NORMALIZE.rewrite(
-            graph,
-            |graph, matched| {
-                let div_id = capture_node(matched, "out")?;
-                let sqrt_id = capture_node(matched, "nrm")?;
-                let rss_id = capture_node(matched, "sq")?;
-                let x = capture_value(matched, "x")?;
-                let nrm = capture_value(matched, "nrm")?;
-                let sq = capture_value(matched, "sq")?;
-                // The activation dtype must be one the LpNormalization kernel serves.
-                if !matches!(
-                    graph.value(x).dtype(),
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                if nxrt_optimizer::selection::private_reader(graph, nrm).is_none() {
-                    return Ok(None);
-                }
-                let rss = graph.node(rss_id);
-                if nxrt_optimizer::selection::private_reader(graph, sq).is_none() {
-                    return Ok(None);
-                }
-                let Some(axis) = Self::reduce_axis(graph, rss) else {
-                    return Ok(None);
-                };
-                Ok(Some((div_id, sqrt_id, rss_id, x, axis)))
-            },
-            |graph, (div_id, sqrt_id, rss_id, x, axis)| {
-                let div = graph.node(div_id);
-                // Rewrite the Div into a single fused LpNormalization(p=2) that reads
-                // `x` directly and keeps the Div's output value (downstream untouched);
-                // then drop the now-dead Sqrt and ReduceSumSquare.
-                let mut lpnorm = div.clone();
-                lpnorm.op_type = "LpNormalization".to_string();
-                lpnorm.set_domain(String::new());
-                lpnorm.version = None;
-                lpnorm.set_inputs(vec![Some(x)]);
-                lpnorm.attributes.clear();
-                lpnorm.attributes.insert("p".into(), Attribute::Int(2));
-                lpnorm
-                    .attributes
-                    .insert("axis".into(), Attribute::Int(axis));
-                // Private marker: route to the byte-faithful L2-normalize kernel that
-                // reproduces the exported chain's intermediate rounding, so greedy
-                // decode stays token-identical to the unfused graph.
-                lpnorm
-                    .attributes
-                    .insert("fused_reduce_chain".into(), Attribute::Int(1));
-                graph.replace_node(div_id, lpnorm);
-                graph.remove_node(sqrt_id);
-                graph.remove_node(rss_id);
-            },
-        )?;
-        let squared = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE, false)?;
-        let squared_eps = Self::fuse_square_form(graph, &L2_NORMALIZE_SQUARE_EPS, true)?;
-
-        if changed || squared || squared_eps {
-            graph.validate().map_err(OptimizerError::from)?;
-        }
-        Ok(())
-    }
-}
-
-impl CudaL2NormalizeFusion {
-    /// Fold `Div(x, Sqrt([Add(]ReduceSum(Mul(x, x))[, eps)]))` into the
-    /// byte-faithful kernel. The unfused `ReduceSum` is faithful to the
-    /// kernel's 256-lane tree only on its NVRTC block route, which every group
-    /// of at most 256 elements takes, so the reduced axis must be static and
-    /// at most that long.
-    fn fuse_square_form(
-        graph: &mut Graph,
-        rule: &RecognitionRule,
-        with_epsilon: bool,
-    ) -> OptimizerResult<bool> {
-        rule.rewrite(
-            graph,
-            |graph, matched| {
-                let x = capture_value(matched, "x")?;
-                let dtype = graph.value(x).dtype();
-                if !matches!(
-                    dtype,
-                    DataType::Float32 | DataType::Float16 | DataType::BFloat16
-                ) {
-                    return Ok(None);
-                }
-                let mut removed = vec![
-                    capture_node(matched, "nrm")?,
-                    capture_node(matched, "sum")?,
-                    capture_node(matched, "sq")?,
-                ];
-                let mut private = vec![
-                    capture_value(matched, "nrm")?,
-                    capture_value(matched, "sum")?,
-                    capture_value(matched, "sq")?,
-                ];
-                let epsilon = if with_epsilon {
-                    removed.push(capture_node(matched, "biased")?);
-                    private.push(capture_value(matched, "biased")?);
-                    let Some(epsilon) = scalar_float(graph, capture_value(matched, "eps")?, dtype)
-                    else {
-                        return Ok(None);
-                    };
-                    // A one-element epsilon of higher rank broadcasts the
-                    // output to more dimensions than `x` has.
-                    let eps = capture_value(matched, "eps")?;
-                    let eps_rank = match graph.initializers().get(&eps) {
-                        Some(WeightRef::Inline(tensor)) => tensor.dims.len(),
-                        _ => return Ok(None),
-                    }
-                    .max(graph.value(eps).shape().len());
-                    if eps_rank > graph.value(x).shape().len() {
-                        return Ok(None);
-                    }
-                    Some(epsilon)
-                } else {
-                    None
-                };
-                if private
-                    .iter()
-                    .any(|&value| nxrt_optimizer::selection::private_reader(graph, value).is_none())
-                {
-                    return Ok(None);
-                }
-                let Some(axis) = Self::reduce_axis(graph, graph.node(removed[1])) else {
-                    return Ok(None);
-                };
-                let shape = graph.value(x).shape();
-                let rank = shape.len() as i64;
-                let length = (-rank..rank)
-                    .contains(&axis)
-                    .then(|| shape[axis.rem_euclid(rank.max(1)) as usize].as_static())
-                    .flatten();
-                if !length.is_some_and(|length| (1..=256).contains(&length)) {
-                    return Ok(None);
-                }
-                Ok(Some((
-                    capture_node(matched, "out")?,
-                    removed,
-                    x,
-                    axis,
-                    epsilon,
-                )))
-            },
-            |graph, (div_id, removed, x, axis, epsilon)| {
-                let mut lpnorm = graph.node(div_id).clone();
-                lpnorm.op_type = "LpNormalization".to_string();
-                lpnorm.set_domain(String::new());
-                lpnorm.version = None;
-                lpnorm.set_inputs(vec![Some(x)]);
-                lpnorm.attributes.clear();
-                lpnorm.attributes.insert("p".into(), Attribute::Int(2));
-                lpnorm
-                    .attributes
-                    .insert("axis".into(), Attribute::Int(axis));
-                lpnorm
-                    .attributes
-                    .insert("fused_reduce_chain".into(), Attribute::Int(1));
-                lpnorm
-                    .attributes
-                    .insert("fused_square_rounded".into(), Attribute::Int(1));
-                if let Some(epsilon) = epsilon {
-                    lpnorm
-                        .attributes
-                        .insert("fused_epsilon".into(), Attribute::Float(epsilon));
-                }
-                graph.replace_node(div_id, lpnorm);
-                for node in removed {
-                    graph.remove_node(node);
-                }
-            },
-        )
     }
 }
 
@@ -5631,7 +5556,7 @@ mod tests {
     #[test]
     fn fuses_fp16_reciprocal_of_sqrt() {
         let (mut graph, denom, _root) = rsqrt_glue_graph(DataType::Float16);
-        CudaRsqrtFusion
+        CudaRsqrtFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5650,11 +5575,7 @@ mod tests {
             recip.is_default_domain(),
             "node stays a standard Reciprocal"
         );
-        assert_eq!(
-            recip.attr(CUDA_RSQRT_ATTR).and_then(Attribute::as_int),
-            Some(1),
-            "fused Reciprocal must carry the rsqrt marker"
-        );
+        assert!(recip.runtime_artifact::<OrtRsqrt>().is_some());
         // Reciprocal now reads the pre-Sqrt value ("denom"), not the Sqrt output.
         assert_eq!(recip.inputs()[0], Some(denom));
         assert!(graph.validate().is_ok());
@@ -5669,7 +5590,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(root)], vec![sink]));
         graph.add_output(sink);
 
-        CudaRsqrtFusion
+        CudaRsqrtFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -5681,7 +5602,7 @@ mod tests {
                 .nodes()
                 .values()
                 .filter(|n| n.op_type == "Reciprocal")
-                .all(|n| n.attr(CUDA_RSQRT_ATTR).is_none()),
+                .all(|n| n.runtime_artifact::<OrtRsqrt>().is_none()),
             "Reciprocal must not be retagged when Sqrt escapes"
         );
     }
@@ -5721,7 +5642,7 @@ mod tests {
         let (mut graph, _sq, _nrm) = l2_norm_glue_graph(DataType::BFloat16, 8);
         let x = value_id_by_name(&graph, "x");
         let output = value_id_by_name(&graph, "output");
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
 
@@ -5771,11 +5692,8 @@ mod tests {
             Some(-1),
             "axis carried over from the ReduceSumSquare axes"
         );
-        assert_eq!(
-            lp.attr("fused_reduce_chain").and_then(Attribute::as_int),
-            Some(1),
-            "fused node is marked to run the byte-faithful L2-normalize kernel"
-        );
+        let artifact = lp.runtime_artifact::<OrtL2>().unwrap();
+        assert!(!artifact.square_rounded && artifact.epsilon.is_none());
         assert!(graph.validate().is_ok());
     }
 
@@ -5858,13 +5776,138 @@ mod tests {
     }
 
     #[test]
+    fn rounding_chains_reload_without_source_or_checkpoint() {
+        for (mut graph, op, square, eps) in [
+            (rsqrt_glue_graph(DataType::Float16).0, RSQRT_OP, None, None),
+            (
+                l2_norm_glue_graph(DataType::BFloat16, 512).0,
+                L2_OP,
+                Some(0),
+                None,
+            ),
+            (l2_square_glue_graph(256, None).0, L2_OP, Some(1), None),
+            (
+                l2_square_glue_graph(64, Some((0f32.to_le_bytes().to_vec(), true))).0,
+                L2_OP,
+                Some(1),
+                Some(0.),
+            ),
+            (
+                l2_square_glue_graph(128, Some((1e-6f32.to_le_bytes().to_vec(), false))).0,
+                L2_OP,
+                Some(1),
+                Some(1e-6),
+            ),
+        ] {
+            let target = CudaRewriteTarget::Standalone;
+            CudaRsqrtFusion(target)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            CudaL2NormalizeFusion(target)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            let graph = reload(graph);
+            let n = graph
+                .nodes()
+                .values()
+                .find(|n| n.domain() == CUDA_DOMAIN)
+                .unwrap();
+            assert_eq!(n.op_type, op);
+            assert_eq!(n.attr("round_square").and_then(Attribute::as_int), square);
+            assert_eq!(n.attr("epsilon").and_then(Attribute::as_float), eps);
+            assert!(StandaloneCudaRewrite::selected(&graph, n));
+            if op == L2_OP {
+                let mut bad = n.clone();
+                bad.attributes.insert("axis".into(), Attribute::Int(2));
+                assert!(!StandaloneCudaRewrite::accepts(
+                    &bad,
+                    &[static_shape([1, 128])],
+                    &[DataType::Float32]
+                ));
+                if square == Some(1) {
+                    assert!(!StandaloneCudaRewrite::accepts(
+                        n,
+                        &[static_shape([1, 257])],
+                        &[DataType::Float32]
+                    ));
+                }
+                bad.attributes
+                    .insert("epsilon".into(), Attribute::Float(f32::NAN));
+                assert!(StandaloneCudaRewrite::validate(&bad).is_err());
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_chains_preserve_portable_export_and_size_symbolic_rows() {
+        for target in [CudaRewriteTarget::Standalone, CudaRewriteTarget::OrtPlugin] {
+            for (mut graph, pass) in [
+                (
+                    rsqrt_glue_graph(DataType::BFloat16).0,
+                    Box::new(CudaRsqrtFusion(target)) as Box<dyn OptimizationPass>,
+                ),
+                (
+                    l2_square_glue_graph(128, None).0,
+                    Box::new(CudaL2NormalizeFusion(target)),
+                ),
+            ] {
+                let before = graph.num_nodes();
+                pass.run(&mut graph, &PassContext::new().with_serializable_graph())
+                    .unwrap();
+                assert_eq!(reload(graph.clone()).num_nodes(), before);
+                let batch = graph.create_symbol(Some("batch".into()));
+                let ids: Vec<_> = graph.values().keys().collect();
+                for id in ids {
+                    let mut shape = graph.value(id).shape().to_vec();
+                    if shape.len() == 2 {
+                        shape[0] = Dim::Symbolic(batch);
+                        graph.value_mut(id).set_shape(shape);
+                    }
+                }
+                pass.run(&mut graph, &PassContext::new()).unwrap();
+                assert!(graph.num_nodes() < before);
+                if matches!(target, CudaRewriteTarget::Standalone) {
+                    let loaded = reload(graph);
+                    let call = loaded
+                        .nodes()
+                        .values()
+                        .find(|n| n.domain() == CUDA_DOMAIN)
+                        .unwrap();
+                    assert!(StandaloneCudaRewrite::needs_sizing(&loaded, call).unwrap());
+                } else {
+                    assert!(graph.nodes().values().any(|n| n.has_runtime_artifact()));
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn rounding_chains_keep_overridable_literals_and_escaping_values() {
+        for name in ["eps", "axes", "sum"] {
+            let (mut graph, _) =
+                l2_square_glue_graph(128, Some((1e-6f32.to_le_bytes().to_vec(), false)));
+            let v = value_id_by_name(&graph, name);
+            if name == "sum" {
+                graph.add_output(v);
+            } else {
+                graph.add_input(v);
+            }
+            let before = graph.num_nodes();
+            CudaL2NormalizeFusion(CudaRewriteTarget::Standalone)
+                .run(&mut graph, &PassContext::new())
+                .unwrap();
+            assert_eq!(graph.num_nodes(), before, "{name}");
+            assert!(graph.opset_import(CUDA_DOMAIN).is_none());
+        }
+    }
+    #[test]
     fn fuses_mul_square_l2_normalize_with_and_without_epsilon() {
         let eps = 1.0e-6f32.to_le_bytes().to_vec();
         for epsilon in [None, Some((eps.clone(), false)), Some((eps.clone(), true))] {
             let with_eps = epsilon.is_some();
             let (mut graph, _) = l2_square_glue_graph(128, epsilon);
             let x = value_id_by_name(&graph, "x");
-            CudaL2NormalizeFusion
+            CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(
@@ -5876,18 +5919,9 @@ mod tests {
             assert_eq!(lp.op_type, "LpNormalization");
             assert_eq!(lp.inputs(), vec![Some(x)]);
             assert_eq!(lp.attr("axis").and_then(Attribute::as_int), Some(-1));
-            assert_eq!(
-                lp.attr("fused_reduce_chain").and_then(Attribute::as_int),
-                Some(1)
-            );
-            assert_eq!(
-                lp.attr("fused_square_rounded").and_then(Attribute::as_int),
-                Some(1)
-            );
-            assert_eq!(
-                lp.attr("fused_epsilon").and_then(Attribute::as_float),
-                with_eps.then_some(1.0e-6)
-            );
+            let artifact = lp.runtime_artifact::<OrtL2>().unwrap();
+            assert!(artifact.square_rounded);
+            assert_eq!(artifact.epsilon, with_eps.then_some(1.0e-6));
             assert!(graph.validate().is_ok());
         }
     }
@@ -5936,7 +5970,7 @@ mod tests {
             ("identity reduce", identity),
         ] {
             let before = graph.num_nodes();
-            CudaL2NormalizeFusion
+            CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
                 .run(&mut graph, &PassContext::new())
                 .unwrap();
             assert_eq!(graph.num_nodes(), before, "{label} must stay unfused");
@@ -5966,7 +6000,7 @@ mod tests {
         rss.attributes.remove("axes");
         graph.replace_node(rss_id, rss);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         let lp = graph
@@ -5990,7 +6024,7 @@ mod tests {
         graph.insert_node(Node::new(NodeId(0), "Neg", vec![Some(nrm)], vec![sink]));
         graph.add_output(sink);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -6028,7 +6062,7 @@ mod tests {
         div.set_input(0, Some(other)); // divide a *different* tensor by ‖x‖₂
         graph.replace_node(div_id, div);
 
-        CudaL2NormalizeFusion
+        CudaL2NormalizeFusion(CudaRewriteTarget::OrtPlugin)
             .run(&mut graph, &PassContext::new())
             .unwrap();
         assert!(
@@ -7227,9 +7261,14 @@ mod tests {
 
     #[cfg(feature = "fusion-ablation")]
     #[test]
-    fn native_swiglu_controls_report_only_committed_rewrites() {
+    fn native_swiglu_and_rounding_chains_report_only_committed_rewrites() {
         use nxrt_optimizer::ablation::Ablation;
         for (name, rule) in [
+            ("CudaRsqrtFusion", crate::fusion::Rules::CudaRsqrtFusion),
+            (
+                "CudaL2NormalizeFusion",
+                crate::fusion::Rules::CudaL2NormalizeFusion,
+            ),
             ("CudaSwiGluFusion", crate::fusion::Rules::CudaSwiGluFusion),
             (
                 "CudaGateUpSwiGluFusion",
@@ -7237,7 +7276,11 @@ mod tests {
             ),
         ] {
             for enabled in [true, false] {
-                let mut graph = if name == "CudaSwiGluFusion" {
+                let mut graph = if name == "CudaRsqrtFusion" {
+                    rsqrt_glue_graph(DataType::Float16).0
+                } else if name == "CudaL2NormalizeFusion" {
+                    l2_square_glue_graph(128, None).0
+                } else if name == "CudaSwiGluFusion" {
                     swish_swiglu_graph(None)
                 } else {
                     standard_gate_up(64, 16, DataType::Float16)

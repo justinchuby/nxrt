@@ -1764,7 +1764,7 @@ CUDA factories and sizes dynamic outputs from runtime input metadata.
 dtypes, symbolic rows and malformed weights. `gate_up_pass_chains_after_swiglu_fusion`
 checks the full native pass list and reload. The RMS tests exercise both
 sides of the existing reduction threshold. Under fusion-ablation,
-`native_swiglu_controls_report_only_committed_rewrites` checks independent
+`native_swiglu_and_rounding_chains_report_only_committed_rewrites` checks independent
 change and skip counts and reloaded operator selection. These are host
 rewrite observations. GPU dispatch and latency remain unverified.
 
@@ -1868,3 +1868,36 @@ The host cases cover private residuals, reload versus the disabled host
 path, bank layout and sibling-dependent rotary cache rejection. Device
 parity and performance require a separate ANE run, including the ignored
 `reloaded_pair_matches_unfused_ane` test.
+
+### CUDA rounded unary and reduction chains
+
+The standalone registry admits these revision 1 calls in
+`pkg.nxrt._private.cuda`. Each has one activation and one result with
+identical dtype and shape (FP16, BF16 or FP32). Dynamic rows use input
+metadata. Selection checks the loaded call, including its layout,
+without matching a source subgraph.
+
+| Source expression | Call | Arithmetic contract |
+| --- | --- | --- |
+| Reciprocal(Sqrt(x)) | RoundedRsqrt | Round the square root to storage precision before reciprocal |
+| Div(x, Sqrt(ReduceSumSquare(x))) | RoundedL2, round_square = 0 | Preserve the reduction and square-root rounding points |
+| Div(x, Sqrt(ReduceSum(Mul(x,x)))) | RoundedL2, round_square = 1 | Round the products before the reduction |
+| Same with Add before Sqrt | RoundedL2, round_square = 1, epsilon present | Round the sum plus epsilon, including an explicit zero |
+
+RoundedL2 stores a signed axis. A separately stored square requires a
+static axis length of 1 to 256 to match the reduction tree. A finite
+epsilon is valid only in that form. Overridable axes and epsilon values
+stay outside the rewrite. Native passes share the immutable selection
+batch. Portable export keeps the original expressions. ORT compilation
+retains advertised unary shapes with in-memory arithmetic artifacts.
+The standard factories no longer interpret private attributes on input
+models.
+
+Run `cargo test --locked -p nxrt-ep-cuda --features fusion-ablation --lib rounding_chains`
+for reload, symbolic rows, observed intermediates, mutable literals,
+portable export and exact pass controls. The controls verify host
+selection after reload. For device execution run
+`cargo test --locked -p nxrt-ep-cuda --features gpu-tests --test pointwise_gpu --test cuda_parity_batch10_gpu`
+on CUDA. Check the rounded reciprocal against the two launches and
+the BF16 normalization result against the independent golden. GPU
+execution, timing and end-to-end model parity remain unverified here.

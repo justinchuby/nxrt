@@ -56,3 +56,10 @@ ordinary and narrow rounding, exact disable and downstream RMS folding.
 Use the shared storage-attention and NBits bias selectors. Keep physical
 extent, capture safety, group-index and dtype restrictions inside CUDA
 admission. A host rewrite test cannot certify GPU execution.
+
+Emit RoundedRsqrt and RoundedL2 only in the native CUDA partition. Keep
+the intermediate square rounding and the presence of an epsilon Add
+explicit. Check the 256-element tree limit both on reload and at launch.
+Keep portable export unfused. ORT compilation uses transient arithmetic
+artifacts on its advertised shapes. Never read fusion markers from
+attributes on a standard Reciprocal or LpNormalization.

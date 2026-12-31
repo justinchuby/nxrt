@@ -38,7 +38,7 @@ use cudarc::driver::{LaunchConfig, PushKernelArg};
 use nxrt_ep_api::{
     DeviceGraphResource, EpError, Kernel, KernelFactory, Result, TensorMut, TensorView,
 };
-use nxrt_ir::{Attribute, DataType, Node};
+use nxrt_ir::{DataType, Node};
 
 use super::elementwise::{
     BroadcastMetadataCache, BroadcastMetadataKey, capture_shape_eligible,
@@ -265,9 +265,7 @@ pub enum UnaryMathOp {
     Asinh,
     Acosh,
     Atanh,
-    /// Fused `Reciprocal(Sqrt(x))`. Not a standard ONNX op — only produced by
-    /// [`crate::optimizer::CudaRsqrtFusion`], which retags a `Reciprocal` node
-    /// whose input is a single-consumer `Sqrt`.
+    /// Reciprocal of a storage-rounded square root.
     Rsqrt,
 }
 
@@ -330,9 +328,7 @@ impl UnaryMathOp {
             UnaryMathOp::Asinh => "Asinh",
             UnaryMathOp::Acosh => "Acosh",
             UnaryMathOp::Atanh => "Atanh",
-            // Reported in errors as the source op; the fused node keeps op_type
-            // `Reciprocal`.
-            UnaryMathOp::Rsqrt => "Reciprocal",
+            UnaryMathOp::Rsqrt => crate::optimizer::RSQRT_OP,
         }
     }
 }
@@ -345,14 +341,11 @@ pub struct UnaryMathFactory {
 
 impl KernelFactory for UnaryMathFactory {
     fn create(&self, node: &Node, _input_shapes: &[Vec<usize>]) -> Result<Box<dyn Kernel>> {
-        // `CudaRsqrtFusion` retags a `Reciprocal` whose input is a
-        // single-consumer `Sqrt` with the `_cuda_rsqrt` marker and rewires it to
-        // the pre-`sqrt` value, so this node computes `1/sqrt(x)` in one kernel.
+        crate::optimizer::StandaloneCudaRewrite::validate(node)?;
         let op = if self.op == UnaryMathOp::Reciprocal
             && node
-                .attr(crate::optimizer::CUDA_RSQRT_ATTR)
-                .and_then(Attribute::as_int)
-                == Some(1)
+                .runtime_artifact::<crate::optimizer::OrtRsqrt>()
+                .is_some()
         {
             UnaryMathOp::Rsqrt
         } else {
@@ -444,6 +437,19 @@ impl UnaryMathKernel {
 }
 
 impl Kernel for UnaryMathKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        self.op == UnaryMathOp::Rsqrt
+    }
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[nxrt_ep_api::TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        if !self.supports_metadata_output_shapes() {
+            return Ok(None);
+        }
+        super::unary_output_shape(inputs)
+    }
+
     fn execute(&self, inputs: &[TensorView], outputs: &mut [TensorMut]) -> Result<()> {
         self.run(inputs, outputs)
     }
