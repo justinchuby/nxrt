@@ -1,10 +1,46 @@
 # 4 · Designing the optimizer
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-30T22:46:36-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:39:33-08:00`
 
 Suppose we give a hundred agents the same profiler trace. If all of them
 rewrite the hottest loop, we have bought a hundred attempts at one idea.
 Who is looking for a way to stop calling that loop?
+
+## Two loops of development
+
+A stable contract lets many agents work independently. It can also rule
+out the best solution. The question connecting the two loops is whether
+the cost comes from the implementation or from a promise every implementation
+must keep.
+
+```mermaid
+flowchart TB
+  G["Product goals and observable behavior"] --> A
+  subgraph Outer["Outer loop · Evolve the architecture"]
+    A["Define boundaries, contracts and invariants"]
+    subgraph Inner["Inner loop · Improve the implementation"]
+      B["Observe the integrated baseline"] --> H["Identify a bottleneck and form a hypothesis"]
+      H --> C["Implement a candidate"]
+      C --> V["Check invariants and evaluate the system"]
+      V --> D{"Adopt the change?"}
+      D -->|yes| P["Update the baseline"]
+      D -->|no| R["Keep the baseline and record why"]
+      P --> B
+      R --> H
+    end
+    A --> B
+    V -. repeated structural limit .-> L["Identify the obligation that forces the cost"]
+    L --> Q["Review proposed boundary,<br/>consumer evidence and migration"]
+    Q --> J{"Change the contract?"}
+    J -->|approved| A
+    J -->|declined| H
+  end
+  style Inner fill:#dcecff,fill-opacity:0.35,stroke:#5986b7
+```
+
+A failed experiment can send the agent back to its hypothesis. Repeated
+failures for the same structural reason can justify a design review.
+Only an approved change alters what the next round may assume.
 
 ## The development process is a search policy
 
@@ -46,6 +82,32 @@ merges fifty optimizations. A team that writes a decisive test today may
 only win next month. **The time horizon we choose determines whether the
 optimizer gets credit for making future work easier.**
 
+### Improving the optimizer itself
+
+What if the next experiment changes how agents work together? Compare
+two teams from the same baseline under the same budget. One spends every
+attempt on a faster kernel. The other reserves an agent to look for inputs
+that break the fastest candidate.
+
+```mermaid
+flowchart TD
+  G["Fixed product goals, evaluation protocol and budget"] --> A["Development policy"]
+  A --> P["Plan experiments"]
+  P --> I["Implement alternatives"]
+  I --> E["Verify and measure"]
+  E --> S["Review the integrated program"]
+  S --> U["Product outcome<br/>Ship the accepted improvements"]
+  S --> M["Search outcome<br/>Compare improvement at equal cost"]
+  E -. failures and resource costs .-> M
+  M --> D["Revise task allocation, tools or review policy"]
+  D --> A
+```
+
+The second team may merge fewer changes and still win by finding a
+regression before release. Count the cost of that investigation and score
+both teams on the integrated result. The evaluator stays fixed during the
+comparison.
+
 Consider where to spend the next hour of work.
 
 Suppose every attention implementation must expose its entire history as a
@@ -60,12 +122,6 @@ The architect has to decide which of those obligations the interface should impo
 
 ## The inner loop changes the implementation
 
-```text
-fixed contract → hypothesis → candidate → local checks → system evaluation
-                       ↑                                      |
-                       └──── evidence, rejection or adoption ──┘
-```
-
 For example, hold the dense interface fixed and give one agent the job of
 reducing temporary allocations. Give another the job of constructing a
 workload where retaining the new buffer hurts a concurrent model. Give
@@ -77,12 +133,6 @@ changes against the current baseline. Two agents may independently remove
 the same bottleneck or compete for the same worker threads.
 
 ## The outer loop changes the search space
-
-```text
-repeated limitation → identify the obligation → propose a new boundary
-         ↑                                                |
-         └──── review workloads, migration and evidence ───┘
-```
 
 Escalate when multiple implementations work around the same restriction,
 when a correctness rule cannot be stated locally, or when a plausible design

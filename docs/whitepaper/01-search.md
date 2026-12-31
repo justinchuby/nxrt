@@ -1,6 +1,6 @@
 # 1 · What are we optimizing?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:39:33-08:00`
 
 On Friday evening, you ask three agents to make the same model run faster
 on a laptop. By Monday, one has rewritten a matrix kernel,
@@ -18,6 +18,31 @@ As the cost of producing candidates falls, the ability to answer this
 question becomes a larger part of the work.
 
 ## Software engineering as a constrained optimization problem
+
+**Three proposals, one shipping decision.** The architect defines what
+must hold and which trade-offs matter. The agents can explore independently.
+The evaluator tests the program people would actually run, including
+interactions between changes. Measure speed and memory alongside
+compatibility, complexity and performance on unfamiliar workloads.
+
+```mermaid
+flowchart TD
+  H["Human architect and product goals"] --> F["Architecture, contracts and invariants"]
+  F --> M["Workloads and metrics"]
+  M --> O["Agent system as optimizer"]
+  O --> K["Agent A<br/>Kernel algorithm"]
+  O --> B["Agent B<br/>Memory reuse"]
+  O --> S["Agent C<br/>Model loading"]
+  K --> P["Candidate program"]
+  B --> P
+  S --> P
+  P --> V["Check contracts and correctness"]
+  V -->|passes| E["Measure cost and test<br/>generalization"]
+  V -->|counterexample| T["Evidence for the next experiment"]
+  E -->|findings| T
+  T --> O
+  E -->|reviewed improvement| R["New integrated baseline"]
+```
 
 Imagine a slider for every decision we could revisit. One chooses a tile
 size. Another swaps a dense array for a page table. A third deletes a
