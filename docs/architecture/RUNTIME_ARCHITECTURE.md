@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:08:44-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-30T23:27:32-08:00`
 
 **Any Model, Anywhere.**
 
@@ -257,6 +257,46 @@ conversation policy. A voice application decides what an interruption means.
 The runtime supplies cancellation, scheduling and safe state boundaries.
 Sharing a device or immutable weights grants no access to another request's
 mutable state.
+
+### Connect independent loads to the same authority
+
+**Target.** An app or embedding host creates a resource scope and passes it
+to each model load or preparation, including optional generation paths.
+The scope identifies the authorities that govern this work. It need not
+own the models or implement a new scheduler. Independently loaded models
+participate only when connected to those authorities. The diagram above
+assumes that connection. Sharing a process alone cannot establish it.
+
+[SDK entry points](SDK_DESIGN.md#several-models-in-one-application) and
+[host arbitration](decisions/host.md#one-budget-across-independent-models)
+separate today's concurrency control from the broader target.
+
+## Where deployment decisions live
+
+```text
+model semantics + target constraints → legal plans and resource needs
+                    │
+  fixed firmware    ├─ build validates a static fit → linked call + arena
+  shared machine    ├─ host delegates budgets → local runtime admits work
+  distributed group └─ coordinator proposes a step → each participant admits
+                                                    → execute and resolve
+```
+
+These are independent choices about **when to specialize** and **who
+coordinates live work**. A cluster may run AOT binaries. Firmware with two
+concurrent models still needs an owner for overlapping scratch. A direct
+local call should need neither a broker nor a communication group.
+
+| Boundary | What to prove before claiming support |
+| --- | --- |
+| [Fixed target](decisions/future.md#what-would-ship-on-a-microcontroller) | Link a bounded implementation and measure the actual target image, memory and timing. A minimal operator build alone proves less. |
+| [Shared host](decisions/host.md#one-budget-across-independent-models) | Competing independently loaded models respect a common budget, make progress and stay isolated. |
+| [Several devices or hosts](decisions/placement.md#who-admits-a-distributed-step) | All required participants admit a compatible step. Transfers complete and failure cannot publish a partial state update. |
+
+Keep this choice outside the task API. Deployment tooling or host policy
+selects a compatible target. A fixed firmware entry can expose a smaller
+interface than the desktop SDK. Preserve the declared outputs, numerical
+bounds and state transitions on the supported input domain.
 
 ## Three meanings of scheduling
 

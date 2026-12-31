@@ -1,6 +1,6 @@
 # Topology and residency
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T22:35:26-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-30T23:28:00-08:00`
 
 **Design target.** Keep three questions independent. Where is the operation
 executed? Which part of a logical value is available there? Where are the
@@ -30,6 +30,37 @@ configuration against real endpoints. The planner still needs operation
 rules, legal transfers and the order of collectives. A local EP owns local
 kernels and layouts. The transport owns movement and completion. The
 scheduler decides which ready batch or microbatch proceeds.
+
+## Who admits a distributed step?
+
+**Deployment target.** Keep a replica serving independent requests distinct
+from a group of ranks required for one request. Replicas can be selected
+individually. A sharded step succeeds only as a group.
+
+```text
+request → group coordinator → plan epoch + step + required participants
+                  │
+                  ├─ rank 0 → local admission → local EP ─┐
+                  └─ rank 1 → local admission → local EP ─┴─ data exchange
+                  ↑                                            │
+                  └──────── completion and state decision ─────┘
+```
+
+The coordinator proposes placement and an ordered communication plan.
+Each participant validates the target and reserves local resources under
+its host authority. Include communication buffers and local state shards.
+If a participant refuses, release provisional grants and replan or fail
+before launching a collective. Bound the wait and use a consistent
+reservation order. On success, communicate directly between participants.
+Track one group epoch and step through execution and publication. Apply
+the failure rules below if membership changes or completion is uncertain.
+
+Compare a local baseline, two GPUs on one host and two networked hosts.
+Add ranks only after measuring time to first output, per-step latency,
+throughput, link traffic and per-domain peaks. Test an admission refusal
+and a rank loss after submission. The [communication primitives](../../../crates/nxrt-comm/src/lib.rs)
+and [fleet planning](../../../crates/nxrt-scheduler/src/fleet.rs) address
+pieces of this design. Neither establishes an end-to-end cluster launcher.
 
 ## Why shapes are insufficient
 
