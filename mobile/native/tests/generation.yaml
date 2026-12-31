@@ -12,6 +12,7 @@ programs:
       - invoke: {component: head, inputs: {X: ids}, outputs: {Y: scores}}
       - emit: {value: scores, output: logits}
 interfaces:
+  raw: {program: step, inputs: {tokens: ids}, outputs: {scores: logits}}
   reply:
     program: step
     contract: pkg.nxrt.text.generate@1

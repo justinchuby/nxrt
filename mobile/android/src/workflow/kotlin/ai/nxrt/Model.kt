@@ -102,11 +102,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     companion object {
         fun inspect(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
-                    placement: PlacementPolicy = PlacementPolicy.Automatic): Model {
+                    placement: PlacementPolicy = PlacementPolicy.Automatic,
+                    disabledDrivers: Set<String> = emptySet()): Model {
             require((maxLoadBytes ?: 1) > 0) { "Choose a positive model load limit." }
             val ptr = admission.withGrant { grant ->
                 nativeBinding(ModelNative).inspect(path.utf8("Package path"), maxLoadBytes ?: 0, grant,
-                    placement.target?.encodeToByteArray(), placement is PlacementPolicy.Prefer)
+                    placement.target?.encodeToByteArray(), placement is PlacementPolicy.Prefer,
+                    disabledDrivers.map { it.utf8("Driver contract") }.toTypedArray())
             }
             try {
                 return Model(ptr, ModelNative.descriptors(ptr).decodeToString(throwOnInvalidSequence = true))
@@ -201,7 +203,7 @@ class TensorModel internal constructor(private val live: () -> Long) {
 }
 
 private object ModelNative {
-    external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean): Long
+    external fun inspect(path: ByteArray, limit: Long, host: Long, device: ByteArray?, fallback: Boolean, disabledDrivers: Array<ByteArray>): Long
     external fun descriptors(handle: Long): ByteArray
     external fun prepare(handle: Long, entry: ByteArray?, contract: ByteArray, version: Int)
     external fun run(handle: Long, projection: ByteArray?, names: Array<ByteArray>, values: Array<Tensor>, outputs: Array<ByteArray>): Array<Tensor>

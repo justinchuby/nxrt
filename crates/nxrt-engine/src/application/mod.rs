@@ -120,6 +120,14 @@ impl ProgramOwner {
     }
 }
 
+fn validate_drivers(config: &EngineConfig) -> Result<()> {
+    for driver in &config.disabled_workflow_drivers {
+        nxrt_metadata::program::validate_contract(driver)
+            .with_context(|| format!("invalid disabled workflow driver {driver:?}"))?;
+    }
+    Ok(())
+}
+
 impl ApplicationModel {
     /// Open the root workflow. For an initially empty KV history, set
     /// `EngineConfig::context_limit` if the package does not bound the history.
@@ -171,6 +179,7 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
+        validate_drivers(&config)?;
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
         let steps = config
@@ -195,6 +204,7 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
+        validate_drivers(&config)?;
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
         let steps = config

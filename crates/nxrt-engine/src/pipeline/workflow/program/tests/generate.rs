@@ -258,6 +258,19 @@ fn disabled_generation_keeps_direct_and_projected_calls_on_one_model() -> Result
         ModelFormat::Binary,
         WeightExport::External,
     )?;
+    let invalid = || crate::EngineConfig {
+        disabled_workflow_drivers: ["pkg.nxrt.text.generate".into()].into(),
+        ..Default::default()
+    };
+    for error in [
+        InspectedModel::inspect(&archive, invalid()).err(),
+        ApplicationModel::from_product(&optional, invalid(), None).err(),
+        ApplicationModel::open_tensors(&archive, invalid(), TensorEntry::Program("step".into()))
+            .err(),
+    ] {
+        let message = format!("{:#}", error.expect("reject an unversioned driver"));
+        assert!(message.contains("pkg.nxrt.text.generate") && message.contains("@revision"));
+    }
     let inspection = InspectedModel::inspect(&archive, disabled())?;
     let selected = inspection.resolve(None, None)?;
     assert!(

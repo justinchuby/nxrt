@@ -125,8 +125,10 @@ public final class Model: Sendable {
     speech = descriptors.lazy.compactMap(\.speech).first
   }
 
+  /// Omit exact v3 application contracts such as pkg.nxrt.text.generate@1.
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
-                             admission: ConcurrencyLimiter? = nil, placement: PlacementPolicy = .automatic) async throws -> Model {
+                             admission: ConcurrencyLimiter? = nil, placement: PlacementPolicy = .automatic,
+                             disabledDrivers: Set<String> = []) async throws -> Model {
     try Task.checkCancellation()
     let path = root.path(percentEncoded: false)
     guard root.isFileURL, !path.isEmpty, !path.utf8.contains(0), (maxLoadBytes ?? 1) > 0 else {
@@ -145,7 +147,18 @@ public final class Model: Sendable {
         try check(nxrt_limit_model_load_bytes(options, maxLoadBytes), "Limiting model load")
       }
       var handle: OpaquePointer?
-      try check(nxrt_inspect_workflow_model(path, options, &handle), "Inspecting workflow model")
+      var bytes = [CChar]()
+      var offsets = [Int]()
+      for driver in disabledDrivers {
+        guard !driver.utf8.contains(0) else { throw NXRTError("Remove NUL from the driver contract.") }
+        offsets.append(bytes.count)
+        bytes.append(contentsOf: driver.utf8CString)
+      }
+      try bytes.withUnsafeBufferPointer { buffer in
+        let names = offsets.map { buffer.baseAddress?.advanced(by: $0) }
+        try check(nxrt_inspect_workflow_model(path, options, names, names.count, &handle),
+                  "Inspecting workflow model")
+      }
       guard let handle else { throw NXRTError("Missing inspected model handle.") }
       return handle
     }

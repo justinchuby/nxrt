@@ -110,6 +110,12 @@ pub unsafe extern "C" fn nxrt_start_completion(
                     };
                     Stream::Tokens(Ports::new(runner.start_tokens(request).map_err(failed)?, 0))
                 }
+                ModelState::Prepared { unavailable, .. } if !interface_name.is_null() => {
+                    let key = super::text(interface_name)?;
+                    return Err(invalid(unavailable.get(key).cloned().unwrap_or_else(|| {
+                        format!("generation interface {key:?} is not declared on this entry, select its owning logits program")
+                    })));
+                }
                 ModelState::Completion(runner) if interface_name.is_null() => {
                     let request = Completion {
                         selection,
