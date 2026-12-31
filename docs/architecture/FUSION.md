@@ -637,8 +637,8 @@ MLX produced 74 and 86 with maximum errors 2.771761 and 2.491521.
 Before the reader fix below, both Drift builds rejected overlapping dispatch buffers before completing
 prefill with FP32 KV. With default storage and `--fixed-attention` instead,
 both MLX rows matched the original MLX bytes, including the first token
-disagreement. The causes remain open. Do not infer model throughput or
-reference parity from the within-provider comparison.
+disagreement. See the [arithmetic controls](#packed-arithmetic-and-qwen4-reference-parity)
+below for the separate activation and KV comparisons.
 
 ### Drift fixed-cache reader contract
 
@@ -686,6 +686,111 @@ With FP32 KV and `--rollback-check`, accepting zero or one of two draft
 tokens gave the same cursor as clean execution (5 and 6 respectively).
 For each case, both continuation rows matched clean replay bitwise across
 496,640 finite logits.
+
+### Packed arithmetic and Qwen4 reference parity
+
+The FP32 reference holds both activation arithmetic and KV storage at
+FP32. The engine's default Q8 preference and FP16 KV are different
+conditions. Use the same checkpoint, plugin setup and comparison above
+with a fresh output directory per case. Insert both flags before
+`--plugin` and omit the plugin arguments entirely for CPU.
+
+```sh
+tq run "$B/examples/native_checkpoint_probe" --packed-activation-arithmetic float32 \
+    --kv-storage float32 --plugin "$LIB" mlx none "$MODEL" "$OUT/run" \
+    51539607552 16 100 200 300 >"$OUT/stdout"
+```
+
+Repeat with context 32, the 17 IDs and the
+[second reference](../validation/2026-12-05-qwen4-full-native/README.md#compare-a-fresh-native-execution).
+Read `gguf_packed_activation_preference` and `gguf_kv_storage` from the
+receipt. Inspect `packed_operators[].attributes.activation_arithmetic`
+in the plan, including multi-projection nodes. The preference belongs
+to the import policy. It cannot certify a GPU kernel or its arithmetic.
+
+On the short input, MLX compiled 324 partitions. With FP32 KV and the
+default `q8_k,q8_0` preference, 120 packed Q8_K and 242 Q8_0 nodes
+remained outside those partitions. Varying only the preference on the
+previous implementation gave these maximum absolute errors.
+
+| Preference | Prefill | Decode | Greedy IDs |
+| --- | ---: | ---: | --- |
+| q8_k,q8_0 | 2.771761 | 2.491521 | 74, 86 |
+| q8_k | 1.766648 | 2.879853 | 74, 220 |
+| q8_0 | 2.257792 | 1.828163 | 74, 220 |
+| float32 | 0.001183 | 0.001983 | 74, 220 |
+
+The remaining FP32 error also reproduced on CPU alone (0.001098 and
+0.001657). The Arm Q8_0 projection and grouped Q4_K projection had
+independent split-byte packers that rounded activations under the FP32
+contract. Their [shared encoder](../../crates/nxrt-ep-cpu/src/kernels/exact_split.rs)
+requires lossless reconstruction at a power-of-two scale. A rejected row
+retains its original floats. Explicit Q8 arithmetic is unchanged. The
+two Q8-preference rows with FP32 KV matched the prior build byte for byte.
+
+After the fix both FP32 histories passed at the unchanged tolerance.
+Each cell below covers a full 248,320-element vocabulary row.
+
+| Provider | Prompt | Maximum prefill error | Maximum decode error | Greedy IDs |
+| --- | --- | ---: | ---: | --- |
+| Native CPU | 3 | 0.0000270 | 0.0000434 | 74, 220 |
+| Native + MLX | 3 | 0.0000310 | 0.0000265 | 74, 220 |
+| Native CPU | 17 with EOS | 0.0000262 | 0.0000205 | 2, 258 |
+| Native + MLX | 17 with EOS | 0.0000278 | 0.0000238 | 2, 258 |
+
+The MLX comparison used the same plugin binary before and after this
+CPU change. FP32 activations with FP16 KV still exceeded the FP32
+reference tolerance (maximum errors 0.000793 and 0.001518). The FP32
+reference does not qualify numerical accuracy at reduced precision.
+
+For the short input, add `--benchmark 1 2 8` before the other flags.
+Use the same MLX binary and fresh processes. A is 681615d99 plus the probe
+flag only. B adds reversible packing with a per-row floating fallback.
+Run ABBA, alternating default then FP32 within each build. C is the final
+shared-column implementation. Run two subsequent pairs, FP32 then default.
+Each build and mode contributes four measured prefills and 32 decode steps.
+Compare all 27 raw rows per process including warmup before interpreting
+any timing. The short prompt and sequential C measurements limit inference.
+
+| Mode | A prefill / decode ms | B prefill / decode ms | C prefill / decode ms |
+| --- | --- | --- | --- |
+| Default | 536.54 / 389.66 | 510.04 / 385.22 | 528.56 / 389.51 |
+| Explicit FP32 | 388.82 / 381.14 | 631.45 / 390.35 | 450.95 / 396.16 |
+
+These are medians, with decode reported per token. The default rows
+matched A byte for byte throughout. The corrected FP32 rows matched
+between B and C. A failed the independent FP32 comparison, so its
+lower latency is not a valid equal-accuracy baseline. C reuses each
+four-column weight group across tokens in one parallel dispatch for
+floating-point prefill. Mixed batches keep the per-row selector to
+preserve the arithmetic of a standalone row. Measured FP32 prefill fell
+29% from B to C but still took 16% longer than A. Decode increased 3.9%
+relative to A. There is no demonstrated speedup on the default path.
+
+### Small dense Engine checkpoints
+
+[The dense check](../../scripts/check_dense_checkpoint.py) verifies the
+Qwen3 and Gemma fixture hashes before adding an aligned seven-token
+vocabulary to temporary copies. The original tensor table and payload
+are unchanged. Tokenization is outside this check. For each model, run
+the three complete prefixes from the golden file through the public
+Engine with explicit token IDs. Compare the final prefill row to the
+independent reference. The probe repeats the last ID on continuation,
+so compare that output to Native CPU on the same history. Require
+nonempty compiled partitions on each requested plugin and check every
+logit and the selected token. The CPU arm runs in the registry workflow.
+
+```sh
+tq run python3 scripts/check_dense_checkpoint.py \
+    --probe "$B/examples/native_checkpoint_probe" \
+    --plugin "$B/libnxrt_ep_drift.dylib" ml_drift mapped \
+    --plugin "$B/libnxrt_ep_mlx.dylib" mlx none
+```
+
+On Apple Silicon all 18 model, prefix and provider combinations passed.
+The maximum absolute error was 2.325e-6 against independent prefill
+and 1.431e-6 against CPU continuation. Drift compiled one partition
+per case and MLX compiled one or three.
 
 ### Drift terminal math and Native admission (P2–P5)
 

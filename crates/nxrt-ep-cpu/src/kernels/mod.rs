@@ -863,6 +863,8 @@ pub mod dropout;
 pub mod dsa_index_select;
 pub mod einsum;
 pub mod elementwise;
+#[cfg(any(test, target_arch = "aarch64"))]
+mod exact_split;
 pub mod expand;
 pub mod eye_like;
 pub(crate) mod flops;

@@ -58,3 +58,8 @@ actual compiled partition count separately. Preserve the plan for inspection.
 A nonempty claim alone cannot establish full-device execution. Compare every
 logit on identical histories and record cross-reference failures even when
 the selected tokens agree.
+
+For a GGUF FP32 reference, explicitly request both FP32 packed activation
+arithmetic and FP32 KV storage. Record the requested policy separately
+from the compiled projection attributes. A plugin may leave packed CPU
+projections outside its partitions.

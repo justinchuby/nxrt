@@ -125,6 +125,8 @@ def run(reference_dir, native_prefix, native_stdout, atol, rtol):
         results.append(result)
     return {"native_scope": native["scope"], "requested_plugin": native.get("requested_plugin"),
             "compiled_plugin_partitions": native.get("compiled_plugin_partitions"),
+            "gguf_kv_storage": native.get("gguf_kv_storage"),
+            "gguf_packed_activation_preference": native.get("gguf_packed_activation_preference"),
             "status": "passed complete same-history F32 row comparison" if all(row["failed_values"] == 0 for row in results) else "failed complete F32 row comparison", "scope": "Numerical/history checks only; model/source/build identity must be established separately", "atol": atol, "rtol": rtol, "reference_receipt_sha256": receipt_digest, "reference_raw_sha256": reference_digest, "native_stdout_sha256": stdout_digest, "consumed_ids": histories, "context_lengths": lengths, "rows": results}
 
 

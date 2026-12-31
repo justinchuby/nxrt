@@ -76,3 +76,9 @@ several standard operators.
 Derive fixed GGML normalization and reduction arity from the IR wire
 operands. Exercise the valid slots and missing operands in the registry
 test. A blank call alone cannot detect a missing required weight.
+
+Keep activation arithmetic independent of packed weight storage. For an
+FP32 projection, permit split-byte SDOT only after exact reconstruction of
+every activation. Otherwise retain the original input for the FP32 kernel.
+Test small lanes next to large outliers in both single-row and tiled paths.
+Keep explicit Q8 activation policies separate.
