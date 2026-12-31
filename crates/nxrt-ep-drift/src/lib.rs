@@ -146,6 +146,8 @@ mod packed_shader;
 mod packed_ssm;
 #[path = "operators/paged_attention.rs"]
 mod paged_attention;
+#[path = "operators/pairwise_distance.rs"]
+mod pairwise_distance;
 #[path = "operators/qmoe.rs"]
 mod qmoe;
 #[path = "operators/quantized_conv.rs"]
@@ -1375,6 +1377,8 @@ impl ProjectionPasses {
     fn build(self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
         let mut passes: Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> = Vec::new();
         let is_metal = self.metal;
+        passes.push(Box::new(pairwise_distance::PairwiseDistance));
+        passes.push(Box::new(packed_rows::PackedRows));
         passes.push(Box::new(
             nxrt_ep_ops::gguf::SpecializeGgufFunctions::selecting_with_dtypes(
                 move |node, dtypes| accepts_specialized_gguf(is_metal, node, dtypes),
@@ -1389,7 +1393,6 @@ impl ProjectionPasses {
             nxrt_optimizer::linear_attention_readout::LinearAttentionReadoutFusion,
         ));
         if is_metal {
-            passes.push(Box::new(packed_rows::PackedRows));
             passes.push(Box::new(nxrt_optimizer::standard_fusion::ChannelBiasFusion));
             // Keep sibling projections eligible for one parallel kernel.
             passes.push(Box::new(nxrt_optimizer::packed_matmul::PackedBiasEpilogue(
@@ -2206,7 +2209,7 @@ impl ExecutionProvider for DriftProvider {
         } else if slice::is_slice(node, opset) {
             Some((
                 slice::supports(node, shapes, dtypes),
-                "ML Drift Slice needs nonscalar FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
+                "ML Drift Slice needs nonscalar UINT8, INT32, FP16, BF16, FP32 or INT64 data and equally sized INT64 bound vectors",
             ))
         } else if gather_elements::is_gather_elements(node, opset) {
             Some((

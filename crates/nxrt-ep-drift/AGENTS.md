@@ -235,3 +235,9 @@ can retain the original ONNX nodes. For packed rows keep table, scales
 and zero points as separate ports. Test a runtime table and changing
 indices as well as initializer residency. Reject a private rewrite if a
 row escapes, scalar counts disagree or replay cannot validate the layout.
+
+For externally supplied Attention lengths guard the current vector against
+the physical key extent before graph submission. A cached shape does not
+certify the next request's lengths. Keep observable score stages separate.
+Test masked scores, empty rows and nonfinite gradients with verified model
+functions through the selected Host compilation path.

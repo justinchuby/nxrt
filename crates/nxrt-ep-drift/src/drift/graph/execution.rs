@@ -1097,6 +1097,39 @@ pub(super) fn prepare_with_filters(
             active_outputs = (0..output_shapes.len()).collect();
             (graph, aliased_outputs)
         };
+    // A graph specialization fixes physical K capacity, never the live
+    // per-batch lengths. Check each external vector once before submission,
+    // even when many layers share it, and use the tightest capacity.
+    let mut length_limits = std::collections::BTreeMap::<usize, usize>::new();
+    for node in compile_target
+        .nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == "Attention")
+    {
+        let Some(lengths) = node.inputs().get(6).copied().flatten() else {
+            continue;
+        };
+        let Some(slot) = compile_target.inputs().iter().position(|&v| v == lengths) else {
+            continue;
+        };
+        let key = node
+            .inputs()
+            .get(1)
+            .copied()
+            .flatten()
+            .ok_or_else(|| invalid("missing Attention key"))?;
+        let capacity = match logical_shape(compile_target, key)?.as_slice() {
+            [_, time, _] | [_, _, time, _] => *time,
+            _ => return Err(invalid("Attention key must have rank 3 or 4")),
+        };
+        if compile_target.value(lengths).dtype() != DataType::Int64 {
+            return Err(invalid("Attention lengths must be INT64"));
+        }
+        length_limits
+            .entry(slot)
+            .and_modify(|n| *n = (*n).min(capacity))
+            .or_insert(capacity);
+    }
     let (executable, index_status, bindings, row_bindings) = compile_graph(
         shifted_filters,
         &device,
@@ -1278,6 +1311,7 @@ pub(super) fn prepare_with_filters(
         weight_inputs,
         state_pairs,
         index_status,
+        length_limits: length_limits.into_iter().collect(),
         execution: Mutex::new(GraphExecution {
             history: HashMap::new(),
             device,
@@ -1338,6 +1372,7 @@ pub(super) struct GraphKernel {
     pub(super) weight_inputs: Vec<bool>,
     pub(super) state_pairs: Vec<StatePair>,
     pub(super) index_status: GraphIndexStatus,
+    length_limits: Vec<(usize, usize)>,
     pub(super) execution: Mutex<GraphExecution>,
 }
 
@@ -1619,6 +1654,17 @@ impl Kernel for GraphKernel {
                         || (input.data.0 as usize).checked_add(bytes).is_none()))
             {
                 input.validate()?;
+            }
+        }
+        for &(slot, limit) in &self.length_limits {
+            let bytes = nxrt_ep_api::tensor::host::dense_bytes(&inputs[slot])?;
+            for (index, word) in bytes.as_chunks::<8>().0.iter().enumerate() {
+                let length = i64::from_ne_bytes(*word);
+                if !matches!(usize::try_from(length),Ok(n) if n<=limit) {
+                    return Err(invalid(format!(
+                        "ML Drift Attention nonpad_kv_seqlen[{index}]={length} must be in 0..={limit}"
+                    )));
+                }
             }
         }
         for (slot, ((output, (dtype, shape)), &bytes)) in outputs

@@ -19,7 +19,7 @@ pub(super) use elements_pair::ElementsPair;
 pub(crate) use tensor_pair::FuseElementsPair;
 mod tensor_pair;
 pub(crate) use tensor_pair::FuseTensorPair;
-pub(super) use tensor_pair::{TensorPair, standalone as narrow_tensor_scatter};
+pub(super) use tensor_pair::{TensorPair, standalone as standalone_tensor_scatter};
 mod dense_swiglu;
 pub(super) use dense_swiglu::Dense;
 pub(crate) use dense_swiglu::FuseDense;
