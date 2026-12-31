@@ -2505,9 +2505,14 @@ On Apple Silicon run
 The host cases cover private residuals, reload versus the disabled host
 path, bank layout and sibling-dependent rotary cache rejection. Device
 parity and performance require a separate ANE run, including the ignored
-`reloaded_pair_matches_unfused_ane` test. On the validation host the
-framework reported no Neural Engine for all 15 device-dependent prefill
-tests at 1e69f3fc8. None count as hardware parity.
+`reloaded_pair_matches_unfused_ane` test. At 1e69f3fc8 the masked context fixture
+failed before device compilation because it requested Attention-24
+directly from a current-only host. The [context compiler](../../crates/nxrt-ep-ane/src/prefill/context.rs)
+now restores the recorded revision through the shared single-node
+converter. `host_attention_replays_masked_rows_for_each_saved_revision`
+checks alternating mask rows in four heads for every opset from 23 to 29.
+The device rerun returned seven absent-engine probe errors and eight
+hardware-unavailable compilation errors. Device parity remains open.
 
 For the one-row Host path run
 
@@ -2522,7 +2527,7 @@ batches of 256 calls, discard one warmup round and take the median of
 16 batch means per path. Timing excludes startup and includes the session
 call and output allocation. Both paths require zero ANE dispatches.
 
-Three Apple Silicon runs on the batch based on 1e69f3fc8 produced
+Three Apple Silicon runs at 1abeba4cc produced
 the following medians of the three per-run results. Both arms use the
 same new binary. These timings measure one-row Host fusion only.
 

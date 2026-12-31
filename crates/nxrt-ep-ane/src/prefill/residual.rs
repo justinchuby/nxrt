@@ -20,8 +20,11 @@ pub(super) fn projection_inputs(n: &Node) -> Option<usize> {
         || n.attr(norm::POST).is_some_and(|a| a.as_float().is_none())
         || n.attr(heads::HEADS)
             .is_some_and(|a| n.op_type != LINEAR || !matches!(a.as_int(), Some(1..)))
-        || n.attr(context::OPSET)
-            .is_some_and(|a| !matches!(a.as_int(), Some(23..=29)))
+        || n.attr(context::OPSET).is_some_and(|a| {
+            a.as_int()
+                .and_then(|v| u64::try_from(v).ok())
+                .is_none_or(|v| !(23..=nxrt_ir::TARGET_ONNX_OPSET).contains(&v))
+        })
         || n.attr(output_heads::ATTR).is_some_and(|a| {
             !multi
                 || a.as_ints()

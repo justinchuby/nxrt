@@ -51,3 +51,7 @@ Check dense ports at proposal and reload. Validate concrete shapes at
 binding. Extend `prefill/replay.rs` when adding a projection signature.
 Use a fresh provider with both passes disabled for replay. Keep Host
 measurements separate from actual device dispatch.
+
+Route reconstructed standard nodes through the shared single-node converter
+before calling a current-only Host kernel. Test masked Attention on Host
+independently of device availability.
