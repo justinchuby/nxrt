@@ -215,7 +215,11 @@ and decode with optional masks and external KV lengths.
 Validate terminal math chains one edge at a time. Only a data input
 may consume an intermediate. Keep both the direct fan-out and shared
 prefix in the Metal and ablation matrices. Retain a negative test for
-arithmetic producers that could still fuse with a reduction.
+arithmetic producers that could still fuse with a reduction. Preserve
+computed matrix banks and specialized projection opportunities for source
+planning. Test the direct compiler and the Native wire inventory separately
+when a provider pass wraps a standard call in a Region. Check the effective
+domain revision because ONNX reload drops local node version hints.
 
 When adding a post-binding fixture, declare each expected source control
 and count in graph/replay/controls.rs. Keep required decoders invariant.

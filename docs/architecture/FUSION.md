@@ -1124,7 +1124,7 @@ admits chains of reductions, scans, Softmax and normalization rooted at
 private results or graph boundaries. An intermediate may also be public.
 Every reader must use it as the primary data operand only. Each node
 checks adjacent edges without walking the whole chain, and direct planning
-requires all nodes to qualify. An ordinary product feeding ReduceSum
+requires all nodes to qualify. An ordinary elementwise square feeding ReduceSum
 still goes through discovery so the square and reduction can fuse. Replay and
 emission use the same reduction axis planner, channel Softmax predicate,
 LayerNormalization parameters and RMS decoder. Axes are immutable INT64
@@ -1134,12 +1134,21 @@ whose readers all use parameter slots may be omitted.
 [Host and Metal checks](../../crates/nxrt-ep-drift/src/drift/graph/fixed/terminal_tests.rs)
 cover ReduceSum, ReduceProd, ReduceMean, ReduceMin, ReduceMax,
 ReduceSumSquare, ReduceL2, GlobalAveragePool, CumSum, CumProd, Softmax,
-LayerNormalization and RMSNormalization. The Metal test compares all
-13 public FP32 results with an independent reference after source
+LayerNormalization, RMSNormalization, MatMul and Gemm. The Metal test compares all
+15 public FP32 results with an independent reference after source
 destruction, both directly and after a shared Softmax and CumSum prefix. It requires zero discovery invocations on reload and
 distinct partitions with the Snake kernel enabled and disabled.
 The additional FP16 and BF16 normalization and INT64 extrema and CumSum
 port checks are host admission evidence only.
+
+The product cases use FP32 banks available at entry. Gemm covers transposed
+B, non-unit alpha and beta and a vector bias. Computed banks, computed bias
+and projection forms eligible for specialized planning remain in discovery.
+The direct compiler test exercises both standard calls. Native instead
+wraps the singleton MatMul in a private Region v1 and retains Gemm.
+Both ablation arms require that exact wire inventory. Region dispatch reads
+the effective domain opset after reload and checks the attribute schema
+before handing the program to the existing region compiler.
 
 Use the Drift release bench and plugin from the family layout procedure
 below. With the same Metal backend, run
@@ -1163,6 +1172,17 @@ and the shared Softmax and CumSum prefix took 4.187 / 4.162 ms (Snake
 enabled / disabled). Both retained all 13 outputs on reload with zero
 maximum absolute error between arms. The different graphs do different
 work. These timings measure the Snake toggle, not a chain replay speedup.
+
+The 15-output extension passed on Apple Silicon Metal with a fresh
+`NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR`. The direct test exited cleanly
+cold and warm. A prior run with the existing archive passed assertions
+then crashed in Metal binary archive teardown. That failure remains open.
+With a debug bench and 51 runs per arm, the two Native graphs each
+reloaded 15 results with zero error between arms. Maximum absolute
+errors against the independent reference were 4.77e-7 and 7.16e-7 or
+less. Direct and chained medians were respectively 7.082 / 7.161 ms
+and 7.646 / 7.573 ms enabled / disabled. These debug observations do
+not establish release performance or a consistent gain.
 
 Use `--partitioned-only` to repeat the 51 shared fixtures with the saved 0246b3321 release as A.
 All 1,224 trials matched plans, target counters and within-build errors.

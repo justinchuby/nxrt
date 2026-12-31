@@ -1,4 +1,4 @@
-//! Exercise reductions, scans and normalizations as observable consumers
+//! Exercise products, reductions, scans and normalizations as observable consumers
 //! of the same private result. No matcher can remove their output ports.
 use super::*;
 use nxrt_ir::{Attribute, TensorData, static_shape};
@@ -17,6 +17,8 @@ const OPS: &[&str] = &[
     "Softmax",
     "LayerNormalization",
     "RMSNormalization",
+    "MatMul",
+    "Gemm",
 ];
 
 fn literal(g: &mut Graph, ty: DataType, dims: Vec<usize>, raw: Vec<u8>) -> ValueId {
@@ -31,7 +33,34 @@ fn literal(g: &mut Graph, ty: DataType, dims: Vec<usize>, raw: Vec<u8>) -> Value
 fn append(g: &mut Graph, x: ValueId, op: &str) -> NodeId {
     let mut inputs = vec![Some(x)];
     let mut shape = [1, 2, 3, 5];
-    if op.starts_with("Reduce") || op.starts_with("Cum") {
+    if matches!(op, "MatMul" | "Gemm") {
+        shape[3] = 2;
+        let (dims, weights) = if op == "MatMul" {
+            (
+                vec![5, 2],
+                (0..5).flat_map(|i| [i as f32, 1.]).collect::<Vec<_>>(),
+            )
+        } else {
+            (vec![2, 5], vec![0., 1., 2., 3., 4., 1., 1., 1., 1., 1.])
+        };
+        inputs.push(Some(literal(
+            g,
+            DataType::Float32,
+            dims,
+            weights.into_iter().flat_map(f32::to_le_bytes).collect(),
+        )));
+        if op == "Gemm" {
+            inputs.push(Some(literal(
+                g,
+                DataType::Float32,
+                vec![2],
+                [0.25f32, -0.5]
+                    .into_iter()
+                    .flat_map(f32::to_le_bytes)
+                    .collect(),
+            )));
+        }
+    } else if op.starts_with("Reduce") || op.starts_with("Cum") {
         let dims = if op.starts_with("Reduce") {
             shape[3] = 1;
             vec![1]
@@ -64,7 +93,14 @@ fn append(g: &mut Graph, x: ValueId, op: &str) -> NodeId {
     }
     let out = g.create_value(DataType::Float32, static_shape(shape));
     g.add_output(out);
-    g.insert_node(Node::new(NodeId(0), op, inputs, vec![out]))
+    let mut node = Node::new(NodeId(0), op, inputs, vec![out]);
+    if op == "Gemm" {
+        node.attributes.insert("transB".into(), Attribute::Int(1));
+        node.attributes
+            .insert("alpha".into(), Attribute::Float(0.5));
+        node.attributes.insert("beta".into(), Attribute::Float(2.));
+    }
+    g.insert_node(node)
 }
 
 fn chain(g: &mut Graph, y: ValueId) -> ValueId {
@@ -111,6 +147,43 @@ fn terminal_math_checks_all_ports_and_preserves_unlowered_regions() -> anyhow::R
         let restored = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
         assert!(plan::lowered(&restored, true)?.is_some(), "{op}");
         let mut n = g.node(id).clone();
+        if matches!(op, "MatMul" | "Gemm") {
+            let bank = n.inputs()[1].unwrap();
+            for (ty, shape) in [
+                (DataType::Float16, g.value(bank).shape().to_vec()),
+                (DataType::Float32, static_shape([3, 3])),
+            ] {
+                let rhs = g.create_value(ty, shape);
+                g.add_input(rhs);
+                let mut bad = n.clone();
+                bad.set_input(1, Some(rhs));
+                assert!(plan::replay_standard(&g, &bad).is_none(), "{op}");
+            }
+            if op == "Gemm" {
+                let mut projection = n.clone();
+                projection.set_inputs(n.inputs()[..2].to_vec());
+                projection.attributes.retain(|k, _| k == "transB");
+                assert!(plan::replay_standard(&g, &projection).is_none());
+                let bias = g.create_value(DataType::Float32, static_shape([3]));
+                g.add_input(bias);
+                let mut bad = n.clone();
+                bad.set_input(2, Some(bias));
+                assert!(plan::replay_standard(&g, &bad).is_none());
+            } else {
+                let mut computed = g.clone();
+                let source = computed.create_value(DataType::Float32, static_shape([2, 5]));
+                computed.add_input(source);
+                let rhs = computed.create_value(DataType::Float32, static_shape([5, 2]));
+                computed.insert_node(Node::new(
+                    NodeId(0),
+                    "Transpose",
+                    vec![Some(source)],
+                    vec![rhs],
+                ));
+                computed.replace_input(id, 1, Some(rhs));
+                assert!(plan::lowered(&computed, true)?.is_none());
+            }
+        }
         let mut invalid = n.clone();
         invalid.attributes.insert("axis".into(), Attribute::Int(4));
         assert!(plan::replay_standard(&g, &invalid).is_none(), "{op}");
@@ -216,6 +289,18 @@ fn run_terminal_math(chained: bool) -> anyhow::Result<()> {
             let ss = row.iter().map(|a| a * a).sum::<f32>();
             let mean = sum / 5.;
             match op {
+                "MatMul" | "Gemm" => {
+                    let dot = row
+                        .iter()
+                        .enumerate()
+                        .map(|(i, x)| i as f32 * x)
+                        .sum::<f32>();
+                    result.extend(if op == "MatMul" {
+                        [dot, sum]
+                    } else {
+                        [dot * 0.5 + 0.5, sum * 0.5 - 1.]
+                    });
+                }
                 "ReduceSum" => result.push(sum),
                 "ReduceMean" => result.push(mean),
                 "ReduceProd" => result.push(row.iter().product()),
