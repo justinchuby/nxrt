@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T10:15:30-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T11:22:35-08:00`
 
 **Target architecture · v3** · [Specification](../../specs/INFERENCE_METADATA.md) · [Workflow Functions](../../specs/inference/FUNCTIONS.md) · [Application Interface Contract](../../specs/inference/INTERFACES.md)
 
@@ -60,6 +60,10 @@ semantics require a host capability.
 | nxrt-metadata | Supply general builders, the wire types and shared validation. Keep source parsing and family-specific recipes outside the schema. |
 | nxrt-model-io | Bind portable artifacts and verify the selected declaration and assets. Delegate container mechanics to onnx-model-package. |
 | Engine | Initiate import, resolve capabilities and prepare calls. Preserve the same semantics across direct and packaged execution. |
+
+The [Program Builder design](INFERENCE_PROGRAM_BUILDER.md) follows one classifier
+from declared ports to a checked product. Build ordinary v3 values in
+metadata. Let Mobius prove the graph bindings after the last rewrite.
 
 Share helpers where consumers actually overlap. A task-specific helper can
 live beside its producer until it needs a common lower module. Keep it

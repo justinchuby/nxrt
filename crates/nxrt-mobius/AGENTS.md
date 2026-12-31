@@ -3,11 +3,11 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- Bind checked v3 programs to final component graphs and their initializer owners. Derive ordinary port facts and opaque transition proofs from the same graphs. Keep file relocation and runtime admission with their owners.
+- Adapt final graph signatures and defaults to the [v3 Program Builder](../../docs/architecture/INFERENCE_PROGRAM_BUILDER.md). Reuse its scope and name handling in graph helpers. Keep the dependency directed from Mobius to metadata.
 - Construct paired encoder and decoder graphs from typed layers. Keep state reads and projected row publication separate when eager rounding prevents a direct append.
 - Audit graphs before optimization using `nxrt_optimizer::expression` as a test-only dependency. Keep source-specific parameter naming and comparison-output scope here. Never rewrite a graph to make the audit pass.
 - Build conditioned grid and mesh transfers and block-local attention from typed geometry bindings.
-- For [v3 assembly](../../specs/inference/AUTHORING.md), expose typed component contracts and check authored programs against final graph ports, state lineage and initializer owners. Share decoder helpers across direct import and export using supplied token facts. Leave source parsing and artifact paths to ingress and publication.
+- For [v3 assembly](../../specs/inference/AUTHORING.md), verify actual graph ports, opaque lineage and initializer owners after rewrites. Preserve checked products across unchanged direct and export paths. Share decoder helpers across direct import and export using supplied token facts. Leave source parsing and artifact paths to ingress and publication.
 - Carry explicit recovery dependencies and branch authorization through assembly. Leave snapshot mechanisms and feasible cuts to the runtime.
 - Author functional state transitions with explicit SSA dependencies. Keep ordinary ONNX at opset 29 and native state on typed ports. Leave schema validation and tensor lowering to nxrt-ir.
 - Proposal head graph options and default port names. Signature inspection consumes graph I/O directly. Keep executor state in nxrt-decode.

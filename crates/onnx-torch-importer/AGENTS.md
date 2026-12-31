@@ -3,7 +3,7 @@
 Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separation of Responsibility).
 
 ## Owns
-- For [v3 export](../../specs/inference/AUTHORING.md), supply the final graph and optional declaration to the shared publication path. Preserve mutations and initializers even for bare export. Delegate destination rebinding to the writer.
+- For [v3 export](../../specs/inference/AUTHORING.md), use the Mobius graph adapter to the [v3 Program Builder](../../docs/architecture/INFERENCE_PROGRAM_BUILDER.md). Preserve a checked product for publication and derive JSON from its typed declaration. Preserve mutations and initializers even for bare export. Delegate destination rebinding to the writer.
 - Pure-Rust (`#![forbid(unsafe_code)]`) PyTorch `.pt2` archive importer lowering ExportedProgram graphs into opset-29 `nxrt-ir::Graph`, keyed weights, and optional metadata.
 - Source arguments, compute casts and diagnostics for `aten.linear.default`; delegate dense projection geometry and emission to Mobius.
 - Source defaults, casts, unit scale and Float64 decomposition for `aten.rms_norm.default`; delegate the standard RMS node and its geometry to Mobius.
