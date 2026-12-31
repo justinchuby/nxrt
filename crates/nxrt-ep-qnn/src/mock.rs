@@ -1186,8 +1186,10 @@ unsafe extern "C" fn mock_graph_execute(
                 shapes.insert(output.clone(), dims.clone());
             }
             "Concat"
-                if g.tensors[&op.output_names[0]].data_type == QNN_DATATYPE_FLOAT_32
-                    && op.input_names.iter().all(|name| values.contains_key(name)) =>
+                if matches!(
+                    g.tensors[&op.output_names[0]].data_type,
+                    QNN_DATATYPE_FLOAT_32 | QNN_DATATYPE_UFIXED_POINT_16
+                ) && op.input_names.iter().all(|name| values.contains_key(name)) =>
             {
                 let output = &op.output_names[0];
                 let dims = &g.tensors[output].dims;
@@ -7475,6 +7477,24 @@ mod tests {
         assert!((y_vals[0] - 16.0).abs() < 1e-4, "col0={}", y_vals[0]);
         assert!((y_vals[1] - 32.0).abs() < 1e-4, "col1={}", y_vals[1]);
 
+        let model = {
+            let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            assert_eq!(crate::lowering::rewrite_qdq(&rt, &mut g, None).unwrap(), 1);
+            assert_eq!(
+                g.nodes().values().next().unwrap().op_type,
+                "QdqWeightMatMul"
+            );
+            nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap()
+        };
+        drop(g);
+        let g = nxrt_loader::load_model_ir_bytes(&model, &Default::default()).unwrap();
+        let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+        let ctx = QnnSharedContext::new(rt).unwrap();
+        let parts = partition_graph(&ctx, &g, None, false).unwrap();
+        let kernel = compile_partition(&ctx, &g, None, &parts[0], "reloaded".into()).unwrap();
+        let mut replay = vec![0u8; n * 4];
+        kernel.execute_raw(&[&x_bytes], &mut [&mut replay]).unwrap();
+        assert_eq!(y_bytes, replay);
         // 2. GPU mock rejecting direct INT4 MatMul -> dynamic fallback to `Dequantize -> MatMul`!
         let (rt_gpu, tel_gpu) = mock_runtime(QnnConfig::gpu(), true, false, false);
         let ctx_gpu = QnnSharedContext::new(rt_gpu).unwrap();
@@ -7494,6 +7514,13 @@ mod tests {
         for (op, rule) in [
             ("Split", R::QnnQdqSplit),
             ("Add", R::QnnQdqBinary),
+            ("Sub", R::QnnQdqBinary),
+            ("Mul", R::QnnQdqBinary),
+            ("MatMul", R::QnnQdqActivationMatMul),
+            ("Sigmoid", R::QnnQdqUnary),
+            ("Gelu", R::QnnQdqUnary),
+            ("Softmax", R::QnnQdqUnary),
+            ("Transpose", R::QnnQdqUnary),
             ("Bias", R::QnnQdqBias),
             ("Concat", R::QnnQdqConcat),
             ("Reshape", R::QnnQdqReshape),
@@ -7512,7 +7539,7 @@ mod tests {
             );
             let mut inputs = Vec::new();
             let mut args = Vec::new();
-            for name in if matches!(op, "Add" | "Concat") {
+            for name in if matches!(op, "Add" | "Sub" | "Mul" | "MatMul" | "Concat") {
                 &["a", "b"][..]
             } else {
                 &["a"][..]
@@ -7630,6 +7657,160 @@ mod tests {
                 compile_partition(&ctx, &g, None, part, "ok".into()).unwrap();
                 assert_eq!(report.snapshot()[&rule].changed, 1);
             }
+            // Encode from a separate arena and reload with a fresh context
+            // and the corresponding source rewrite disabled.
+            let bytes = {
+                let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+                let mut lowered = g.clone();
+                assert_eq!(
+                    crate::lowering::rewrite_qdq(&rt, &mut lowered, None).unwrap(),
+                    1,
+                    "{op}"
+                );
+                assert_eq!(lowered.nodes().len(), 1, "{op}");
+                let n = lowered.nodes().values().next().unwrap();
+                assert_eq!(n.domain(), "pkg.nxrt._private.qnn");
+                assert!(!n.has_runtime_artifact());
+                assert_eq!(n.op_type, format!("Qdq{op}"));
+                nxrt_loader::encode_model(&nxrt_loader::Model::new(&lowered)).unwrap()
+            };
+            let mut replay = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
+            let mut config = QnnConfig::htp();
+            config.ablation = config.ablation.without_exact([rule.clone()]).observed();
+            let report = config.ablation.clone();
+            let (rt, _) = mock_runtime(config, false, false, false);
+            let ctx = QnnSharedContext::new(rt).unwrap();
+            let parts = partition_graph(&ctx, &replay, None, false).unwrap();
+            assert_eq!(parts.len(), 1);
+            assert_eq!(parts[0].units.len(), 1);
+            assert_eq!(parts[0].output_values, replay.outputs());
+            let kernel =
+                compile_partition(&ctx, &replay, None, &parts[0], "reload".into()).unwrap();
+            // Compare actual encoded output against hand-computed codes for
+            // [[1,-1],[2,0]] and [[2,1],[0,1]], scale 1/4 and zero point 128.
+            // The mock has no numerical implementation for three operations.
+            let expected: &[u16] = match op {
+                "Add" => &[140, 128, 136, 132],
+                "Sub" => &[124, 120, 136, 124],
+                "Mul" => &[136, 124, 128, 128],
+                "MatMul" => &[136, 128, 144, 136],
+                "Relu" => &[132, 128, 136, 128],
+                "Sigmoid" => &[131, 129, 132, 130],
+                "Softmax" => &[132, 128, 132, 128],
+                "Bias" => &[134, 128, 138, 132],
+                "Concat" => &[132, 124, 136, 128, 136, 132, 128, 132],
+                "Reshape" => &[132, 124, 136, 128],
+                "Transpose" | "Split" | "Gelu" => &[],
+                _ => unreachable!(),
+            };
+            if !expected.is_empty() {
+                let encode = |a: &[u16]| a.iter().flat_map(|v| v.to_le_bytes()).collect::<Vec<_>>();
+                let x = encode(&[132, 124, 136, 128]);
+                let b = encode(&[136, 132, 128, 132]);
+                let args = kernel
+                    .input_specs()
+                    .iter()
+                    .map(|s| match s.onnx_name.as_str() {
+                        "a" => x.as_slice(),
+                        "b" => b.as_slice(),
+                        _ => panic!("unexpected runtime input"),
+                    })
+                    .collect::<Vec<_>>();
+                let mut actual = vec![0xee; expected.len() * 2];
+                kernel.execute_raw(&args, &mut [&mut actual]).unwrap();
+                assert_eq!(actual, encode(expected), "{op}");
+            }
+            assert!(
+                report
+                    .snapshot()
+                    .get(&rule)
+                    .is_none_or(|s| s.proposals == 0 && s.changed == 0)
+            );
+            // Check the actual vendor signature, independent of arena IDs
+            // and backend-generated tensor names.
+            let (rt, _) = mock_runtime(QnnConfig::htp(), false, false, false);
+            let source = QnnSharedContext::new(rt).unwrap();
+            let original = partition_graph(&source, &g, None, false).unwrap();
+            let signature = |unit: &crate::lowering::LoweredUnit| {
+                unit.ops
+                    .iter()
+                    .map(|op| {
+                        let describe = |t: &crate::lowering::LoweredTensor| {
+                            (t.data_type(), t.dims().to_vec(), t.quant().clone())
+                        };
+                        (
+                            op.qnn_op_type,
+                            op.params.clone(),
+                            op.inputs.iter().map(describe).collect::<Vec<_>>(),
+                            op.outputs.iter().map(describe).collect::<Vec<_>>(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+            };
+            assert_eq!(
+                signature(&original[0].units[0]),
+                signature(&parts[0].units[0]),
+                "{op}"
+            );
+            let mut bad_scale = replay.clone();
+            let node = bad_scale.nodes().values().next().unwrap();
+            let scale_id = node.inputs()[1].unwrap();
+            set_inline_init(
+                &mut bad_scale,
+                scale_id,
+                DataType::Float32,
+                vec![],
+                f32::NAN.to_le_bytes().to_vec(),
+            );
+            assert!(partition_graph(&ctx, &bad_scale, None, false).is_err());
+            if op == "Reshape" {
+                let mut dynamic = g.clone();
+                let shape = g.node(id).inputs()[1].unwrap();
+                dynamic.remove_initializer(shape);
+                dynamic.add_input(shape);
+                assert_eq!(
+                    crate::lowering::rewrite_qdq(source.runtime(), &mut dynamic, None).unwrap(),
+                    0
+                );
+            }
+            if op == "Relu" {
+                let mut fanout = g.clone();
+                let input = g.node(id).inputs()[0].unwrap();
+                let f = add_val(&mut fanout, "other_fp", DataType::Float32, &dims);
+                let y = add_val(&mut fanout, "other_y", DataType::Uint16, &dims);
+                add_op(&mut fanout, "Sigmoid", vec![Some(input)], vec![Some(f)]);
+                add_op(
+                    &mut fanout,
+                    "QuantizeLinear",
+                    vec![Some(f), Some(scale), Some(zp)],
+                    vec![Some(y)],
+                );
+                fanout.add_output(y);
+                let mut exposed = fanout.clone();
+                exposed.add_output(input);
+                for (mut graph, expected) in [(fanout, 2), (exposed, 3)] {
+                    assert_eq!(
+                        crate::lowering::rewrite_qdq(source.runtime(), &mut graph, None).unwrap(),
+                        2
+                    );
+                    assert_eq!(graph.nodes().len(), expected);
+                    graph.validate().unwrap();
+                }
+            }
+            let id = replay.nodes().keys().next().unwrap();
+            let data = replay.node(id).inputs()[0].unwrap();
+            replay
+                .value_mut(data)
+                .set_layout(nxrt_ir::TensorLayout::strided(vec![0, 0]));
+            assert!(partition_graph(&ctx, &replay, None, false).is_err());
+            replay
+                .value_mut(data)
+                .set_layout(nxrt_ir::TensorLayout::contiguous());
+            replay
+                .node_mut(id)
+                .attributes_mut()
+                .insert("axes".into(), Attribute::Ints(vec![]));
+            assert!(partition_graph(&ctx, &replay, None, false).is_err());
             if op == "Split" {
                 let first = g.outputs()[0];
                 let second = g.outputs()[1];
