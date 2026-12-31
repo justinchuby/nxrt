@@ -353,6 +353,8 @@ impl<'a> Selection<'a> {
     /// calls. Check both sets together so neither can consume the other's
     /// nodes. Fixed schemas may reorder or repeat inputs, but must preserve
     /// the selected boundary and declare the same private domain and opset.
+    /// Output slots follow the fixed schema, independent of producer order.
+    /// Each visible ValueId must still have exactly one defining slot.
     pub fn rewrite_mixed<
         K: nxrt_ir::operator::BodyKind,
         I: IntoIterator<Item = (NodeId, nxrt_ir::Node)>,
@@ -396,7 +398,11 @@ impl<'a> Selection<'a> {
                     .inputs
                     .iter()
                     .any(|v| !node.input_values().any(|slot| slot == *v))
-                || !node.output_values().eq(boundary.outputs)
+                || node.output_values().count() != boundary.outputs.len()
+                || boundary
+                    .outputs
+                    .iter()
+                    .any(|v| !node.output_values().any(|slot| slot == *v))
             {
                 return Err(fail(anchor, "fixed signature changed the interface"));
             }
@@ -676,6 +682,51 @@ pub fn combine<A, B>(
 mod tests {
     use super::*;
     use nxrt_ir::{DataType, Node, static_shape};
+    #[test]
+    fn fixed_ports_preserve_value_identity_in_schema_order() {
+        #[derive(Clone, Copy, PartialEq, Eq)]
+        struct Family;
+        impl nxrt_ir::operator::BodyKind for Family {
+            const DOMAIN: &'static str = "test.provider";
+            const VERSION: i64 = 1;
+            fn name(self) -> &'static str {
+                "Pair"
+            }
+            fn parse(name: &str) -> Option<Self> {
+                (name == "Pair").then_some(Self)
+            }
+        }
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let [x, a, b] = [2, 1, 1].map(|len| g.create_value(DataType::Float32, static_shape([len])));
+        g.add_input(x);
+        let mut split = Node::new(NodeId(0), "Split", vec![Some(x)], vec![a, b]);
+        split
+            .attributes
+            .insert("num_outputs".into(), nxrt_ir::Attribute::Int(2));
+        let id = g.insert_node(split);
+        g.add_output(a);
+        g.add_output(b);
+        let sel = Selection::new(&g, &[id]);
+        let rewrite = |outputs| {
+            sel.rewrite_mixed::<Family, _>([], |_| {
+                let mut n = Node::new(NodeId(0), "Pair", vec![Some(x)], outputs);
+                n.set_domain("test.provider");
+                n.version = Some(1);
+                [(id, n)]
+            })
+        };
+        for invalid in [vec![b, b], vec![a], vec![a, x], vec![b, a, b]] {
+            assert!(rewrite(invalid).is_err());
+        }
+        let next = rewrite(vec![b, a]).unwrap();
+        assert_eq!(next.graph().outputs(), &[a, b]);
+        assert_eq!(
+            next.graph().nodes().values().next().unwrap().outputs(),
+            &[Some(b), Some(a)]
+        );
+    }
+
     #[test]
     fn repeated_slots_have_one_reader_but_no_exclusive_edge() {
         let mut g = Graph::new();

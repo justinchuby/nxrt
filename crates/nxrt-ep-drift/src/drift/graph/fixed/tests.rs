@@ -161,3 +161,117 @@ fn metal_reloaded_sum_squares_preserves_normalization() -> anyhow::Result<()> {
     assert!(plan::lowered(&g, true)?.is_none());
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_projection_pair_keeps_both_outputs() -> anyhow::Result<()> {
+    for (rows, k, n, column) in [(1, 32, 4, true), (3, 8, 5, false), (2, 8, 4, false)] {
+        let mut g = Graph::new();
+        g.set_opset_import("", 29);
+        let mut v = |shape| g.create_value(DataType::Float32, static_shape(shape));
+        let x = v([rows, k]);
+        let w = v([n, k]);
+        let gate = v(if column { [k, 1] } else { [1, k] });
+        let raw = v([rows, 1]);
+        let probability = v([rows, 1]);
+        let wt = v([k, n]);
+        let scores = v([rows, n]);
+        let bank = if rows == 2 {
+            let flat = v([1, n * k]);
+            let shape = g.create_value(DataType::Int64, static_shape([2]));
+            g.set_initializer(
+                shape,
+                WeightRef::Inline(
+                    TensorData::from_raw(
+                        DataType::Int64,
+                        vec![2],
+                        [n as i64, -1]
+                            .into_iter()
+                            .flat_map(i64::to_le_bytes)
+                            .collect(),
+                    )
+                    .into(),
+                ),
+            );
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Reshape",
+                vec![Some(flat), Some(shape)],
+                vec![w],
+            ));
+            flat
+        } else {
+            w
+        };
+        for input in [x, bank, gate] {
+            g.add_input(input);
+        }
+        // Publish the gate first, independently of private output order.
+        g.add_output(probability);
+        g.add_output(scores);
+        let gate_rhs = if column {
+            gate
+        } else {
+            let gt = g.create_value(DataType::Float32, static_shape([k, 1]));
+            g.insert_node(Node::new(
+                NodeId(0),
+                "Transpose",
+                vec![Some(gate)],
+                vec![gt],
+            ));
+            gt
+        };
+        for (name, ins, out) in [
+            ("MatMul", vec![x, gate_rhs], raw),
+            ("Sigmoid", vec![raw], probability),
+            ("Transpose", vec![w], wt),
+            ("MatMul", vec![x, wt], scores),
+        ] {
+            g.insert_node(Node::new(
+                NodeId(0),
+                name,
+                ins.into_iter().map(Some).collect(),
+                vec![out],
+            ));
+        }
+        let graph = check_replay(
+            g,
+            crate::fusion::Rules::DriftOrderedMatMuls,
+            "ProjectionPair",
+            |exe| {
+                let data = |len: usize, offset: usize| {
+                    (0..len)
+                        .map(|i| ((i + offset) % 13) as f32 / 8. - 0.75)
+                        .collect()
+                };
+                let mut values = vec![
+                    data(rows * k, 0),
+                    data(n * k, 4),
+                    data(k, 7),
+                    vec![f32::NAN; rows],
+                    vec![f32::NAN; rows * n],
+                ];
+                host_run(exe, &mut values, &[0, 1, 2], &[3, 4])?;
+                for (r, row) in values[0].chunks_exact(k).enumerate() {
+                    let dot = |w: &[f32]| row.iter().zip(w).map(|(a, b)| a * b).sum::<f32>();
+                    let p = 1. / (1. + (-dot(&values[2])).exp());
+                    assert!((p - values[3][r]).abs() < 2e-6);
+                    for (c, weight) in values[1].chunks_exact(k).enumerate() {
+                        assert!((dot(weight) - values[4][r * n + c]).abs() < 1e-6);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let call = graph
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "ProjectionPair")
+            .unwrap();
+        assert_eq!(
+            call.outputs(),
+            &[Some(graph.outputs()[1]), Some(graph.outputs()[0])]
+        );
+    }
+    Ok(())
+}

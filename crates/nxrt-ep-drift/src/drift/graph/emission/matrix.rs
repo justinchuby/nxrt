@@ -3,11 +3,13 @@ impl Emitter<'_, '_> {
     pub(super) fn paired_projection(
         &mut self,
         id: NodeId,
-        [wide, gate]: [ProjectionPort; 2],
+        op: fixed::ProjectionPair,
+        selected: bool,
     ) -> Result<()> {
-        let graph = self.plan.graph;
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let left = node.inputs()[0].expect("validated MatMul left input");
+        let [wide, gate] = op.ports(graph)?;
+        let left = op.x;
         let left = bind_value(graph, &mut self.builder, &mut self.inputs.values, left)?;
         let right = bind_value(
             graph,
@@ -21,6 +23,23 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             gate.weights,
         )?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || dispatch!(DriftOrderedMatMuls, api))
+        {
+            let right = self.builder.reshape(&right, wide.layout.shape())?;
+            let transposed = self.builder.transpose(&right, [0, 1, 3, 2])?;
+            let scores = self.builder.matmul(&left, &transposed)?;
+            let scalar = self.builder.reshape(&scalar, gate.layout.shape())?;
+            let column = self.builder.transpose(&scalar, [0, 1, 3, 2])?;
+            let logits = self.builder.matmul(&left, &column)?;
+            let probability = self.builder.unary(Unary::Sigmoid, &logits)?;
+            self.inputs.values.insert(op.scores, scores);
+            self.inputs.values.insert(op.gate, probability);
+            return Ok(());
+        }
         let flat = self.plan.ordered_weight_layouts.contains_key(&wide.weights);
         let right = if flat {
             right.storage_view()?

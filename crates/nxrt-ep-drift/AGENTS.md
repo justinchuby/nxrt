@@ -64,3 +64,6 @@ Register fixed calls in `drift/graph/fixed.rs` and schedule their full ONNX
 signatures with `Schedule::fixed`. Recheck typed admission at dispatch.
 Ablating a serialized call must execute its semantics without running source
 discovery again. Test the actual serialized winner under both policies.
+Keep logical projection operands in the signature, including the result of
+any external view. Derive physical bank bindings from the executing graph.
+Test both outputs even when the gate precedes the router in the source.

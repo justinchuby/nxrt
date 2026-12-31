@@ -275,6 +275,14 @@ impl Discovery<'_> {
             .collect();
         self.projection.paired_matmuls = pair_ordered_matmuls(
             |first, second, sigmoid, wide, gate, skipped| {
+                // A fixed pair defines both outputs. Avoid contracting a
+                // dead branch which is absent from the visible boundary.
+                if [wide, gate]
+                    .into_iter()
+                    .any(|v| !self.layout.selection.exposed(v) && graph.consumers(v).is_empty())
+                {
+                    return false;
+                }
                 let transposes = [first, second].into_iter().filter_map(|id| {
                     let rhs = graph.node(id).inputs()[1]?;
                     graph
@@ -370,31 +378,42 @@ impl Discovery<'_> {
                 }
             }
         }
-        for [wide, gate] in self.projection.paired_matmuls.values() {
-            // A direct column is private by construction. Bind its backing as a
-            // single channel row so the shader needs no physical reshape.
-            if matches!(gate.rhs, ProjectionRhs::Column) {
-                self.layout
-                    .ordered_weight_layouts
-                    .insert(gate.weights, gate.layout);
-            }
-            let [1, 1, _, inner] = wide.layout.shape() else {
-                continue;
-            };
-            // The SIMD kernel can read a flat bank when each weight row is
-            // vector-aligned and the transpose is its only logical consumer.
-            if inner % 4 == 0
-                && !graph.outputs().contains(&wide.weights)
-                && let ProjectionRhs::Transposed(rhs) = wide.rhs
-                && !graph.outputs().contains(&rhs)
-                && graph.uses(wide.weights).len() == 1
-                && graph.uses(rhs).len() == 1
-                && let Ok(words) = i32::try_from(wide.layout.bytes / 4)
-            {
-                self.layout
-                    .ordered_weight_layouts
-                    .insert(wide.weights, Tensor::new([1, 1, 1, words], Scalar::F32)?);
-            }
+        for &ports in self.projection.paired_matmuls.values() {
+            self.layout.pair_layout(ports)?;
+        }
+        Ok(())
+    }
+}
+
+impl Layout<'_> {
+    pub(super) fn pair_layout(&mut self, [wide, gate]: [ProjectionPort; 2]) -> Result<()> {
+        let graph = self.graph;
+        // A direct column is private by construction. Bind its backing as a
+        // single channel row so the shader needs no physical reshape.
+        if matches!(gate.rhs, ProjectionRhs::Column)
+            && graph.inputs().contains(&gate.weights)
+            && graph.uses(gate.weights).len() == 1
+            && !graph.outputs().contains(&gate.weights)
+        {
+            self.ordered_weight_layouts
+                .insert(gate.weights, gate.layout);
+        }
+        let [1, 1, _, inner] = wide.layout.shape() else {
+            return Ok(());
+        };
+        // The SIMD kernel can read a flat bank when each weight row is
+        // vector-aligned and the transpose is its only logical consumer.
+        if graph.inputs().contains(&wide.weights)
+            && inner % 4 == 0
+            && !graph.outputs().contains(&wide.weights)
+            && let ProjectionRhs::Transposed(rhs) = wide.rhs
+            && !graph.outputs().contains(&rhs)
+            && graph.uses(wide.weights).len() == 1
+            && graph.uses(rhs).len() == 1
+            && let Ok(words) = i32::try_from(wide.layout.bytes / 4)
+        {
+            self.ordered_weight_layouts
+                .insert(wide.weights, Tensor::new([1, 1, 1, words], Scalar::F32)?);
         }
 
         Ok(())

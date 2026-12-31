@@ -134,9 +134,12 @@ impl<'g> Layout<'g> {
 }
 
 // A decoded graph can contain malformed standard nodes even if every
-// private call is valid. Verify the remaining arithmetic before planning.
-fn replay_arithmetic(graph: &Graph, n: &Node) -> Option<()> {
-    if !n.attributes.is_empty()
+// private call is valid. Verify the remaining views and arithmetic before planning.
+fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+    if (!n.attributes.is_empty()
+        && !(n.op_type == "Reshape"
+            && n.attributes.len() == 1
+            && matches!(n.attr("allowzero")?.as_int()?, 0 | 1)))
         || !n.overload.is_empty()
         || n.has_runtime_artifact()
         || graph.effective_opset(n)? < 14
@@ -151,6 +154,20 @@ fn replay_arithmetic(graph: &Graph, n: &Node) -> Option<()> {
         return None;
     };
     let expected = match (n.op_type.as_str(), n.inputs()) {
+        ("Reshape", [Some(x), Some(target)]) if graph.is_constant_initializer(*target) => {
+            let dims = constant_i64(graph, n, 1).ok()?;
+            if graph.try_value(*target)?.dtype() != DataType::Int64
+                || logical_shape(graph, *target).ok()? != [dims.len()]
+            {
+                return None;
+            }
+            nxrt_ir::shape_transform::reshape(
+                &shape(*x)?,
+                &dims,
+                n.attr("allowzero").and_then(|a| a.as_int()) == Some(1),
+            )
+            .ok()?
+        }
         ("Sqrt", [Some(x)]) => shape(*x)?,
         ("Add" | "Div", [Some(x), Some(y)]) => {
             nxrt_ir::broadcast_shapes(&shape(*x)?, &shape(*y)?).ok()?
@@ -171,19 +188,27 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
     {
         return Ok(None);
     }
+    let mut pairs = Vec::new();
     for n in graph.nodes().values() {
         if n.is_default_domain() {
-            if replay_arithmetic(graph, n).is_none() {
+            if replay_standard(graph, n).is_none() {
                 return Ok(None);
             }
-        } else if fixed::select(graph, n).is_none() {
-            return Ok(None);
+        } else {
+            match fixed::select(graph, n) {
+                Some(fixed::Kernel::Pair(op)) => pairs.push(op),
+                Some(_) => {}
+                None => return Ok(None),
+            }
         }
     }
     let order = graph
         .topological_order()
         .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
-    let layout = Layout::new(graph, &order, subgroup)?;
+    let mut layout = Layout::new(graph, &order, subgroup)?;
+    for op in pairs {
+        layout.pair_layout(op.ports(graph)?)?;
+    }
     let steps = order
         .into_iter()
         .map(|anchor| Step {
@@ -487,9 +512,16 @@ impl<'g> Discovery<'g> {
         );
         schedule.place(&mut self.projection.direct_filters, Proof::Filter);
         schedule.place(&mut self.gate.permuted_gates, Proof::PermutedGate);
-        schedule.place(&mut self.projection.paired_matmuls, Proof::PairedProjection);
-        schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
         let mut signatures = HashMap::new();
+        for (&id, &ports) in &self.projection.paired_matmuls {
+            let x = self.layout.graph.node(id).inputs()[0].expect("validated projection input");
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::ProjectionPair::from_ports(x, ports).into_node(),
+            );
+        }
+        schedule.place(&mut self.projection.packed_rhs_matmuls, Proof::PackedRhs);
         for (&id, &right) in &self.projection.direct_matmuls {
             let n = self.layout.graph.node(id);
             schedule.fixed(

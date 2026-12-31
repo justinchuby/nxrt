@@ -6,6 +6,7 @@ use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
 pub(super) enum Kernel {
     Product(TransposedProduct),
+    Pair(ProjectionPair),
     Snake(snake::Snake),
     SumSquares(SumSquares),
 }
@@ -16,6 +17,9 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
+        }
+        "ProjectionPair" => {
+            select_typed_node(&[PairedProduct], graph, n, graph).map(|k| Kernel::Pair(k.op))
         }
         "Snake" => {
             select_typed_node(&[snake::Broadcast], graph, n, graph).map(|k| Kernel::Snake(k.op))
@@ -110,4 +114,112 @@ fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
     g.node_mut(bad).set_op_type("Sqrt");
     assert!(plan::lowered(&g, true)?.is_none());
     Ok(())
+}
+
+// The gate is sigmoid(x @ gate_weights.T). A dense [K,1] gate bank
+// represents the same vector as [1,K] and needs no transpose.
+nxrt_ir::define_operator!(pub(super) ProjectionPair,crate::drift::DRIFT_DOMAIN,"ProjectionPair",1,
+    inputs [x,router,gate_weights], optional [], outputs [scores,gate], optional [], attributes []);
+
+impl ProjectionPair {
+    pub(super) fn from_ports(x: ValueId, [wide, gate]: [ProjectionPort; 2]) -> Self {
+        let logical = |port: ProjectionPort| match port.rhs {
+            ProjectionRhs::Transposed(rhs) => rhs,
+            ProjectionRhs::Column => port.weights,
+        };
+        Self {
+            x,
+            router: logical(wide),
+            gate_weights: logical(gate),
+            scores: wide.output,
+            gate: gate.output,
+        }
+    }
+
+    // Reconstruct physical ports from the logical matrices. A static
+    // Reshape may remain outside the contracted region. Its backing is
+    // already bound even when its view is scheduled after the first use.
+    pub(super) fn ports(&self, g: &Graph) -> Result<[ProjectionPort; 2]> {
+        let port = |rhs, output, column| -> Result<ProjectionPort> {
+            let layout = tensor(g, rhs)?;
+            if column {
+                let [_, _, k, _] = layout.shape();
+                return Ok(ProjectionPort {
+                    weights: rhs,
+                    rhs: ProjectionRhs::Column,
+                    layout: Tensor::new([1, 1, 1, k], Scalar::F32)?,
+                    output,
+                });
+            }
+            let weights = projection_input(g, rhs).unwrap_or(rhs);
+            Ok(ProjectionPort {
+                weights,
+                rhs: ProjectionRhs::Transposed(rhs),
+                layout,
+                output,
+            })
+        };
+        Ok([
+            port(self.router, self.scores, false)?,
+            port(self.gate_weights, self.gate, self.column(g))?,
+        ])
+    }
+
+    fn column(&self, g: &Graph) -> bool {
+        matches!(
+            g.value(self.gate_weights).shape(),
+            [_, nxrt_ir::Dim::Static(1)]
+        ) && g.value(self.gate_weights).shape()[0] != nxrt_ir::Dim::Static(1)
+    }
+
+    pub(super) fn admitted(&self, g: &Graph) -> bool {
+        nxrt_ep_api::registry::KernelSpec::admits(&PairedProduct, self, g)
+    }
+}
+
+struct PairedProduct;
+impl nxrt_ep_api::registry::KernelSpec for PairedProduct {
+    type Op<'g> = ProjectionPair;
+    type Context = Graph;
+    fn admits(&self, op: &ProjectionPair, g: &Graph) -> bool {
+        let layout = nxrt_optimizer::layout::LayoutAnalysis::new(g);
+        if [op.x, op.router, op.gate_weights, op.scores, op.gate]
+            .into_iter()
+            .any(|id| {
+                g.try_value(id)
+                    .is_none_or(|v| v.dtype() != DataType::Float32)
+                    || layout
+                        .select(id, &[nxrt_ir::LayoutConstraint::Contiguous])
+                        .is_none()
+                    || tensor(g, id).is_err()
+            })
+        {
+            return false;
+        }
+        let [Ok(mut x), Ok(router), Ok(weights), Ok(scores), Ok(gate)] =
+            [op.x, op.router, op.gate_weights, op.scores, op.gate].map(|id| logical_shape(g, id))
+        else {
+            return false;
+        };
+        let [columns, inner] = *router.as_slice() else {
+            return false;
+        };
+        let [batch @ .., rows, k] = x.as_slice() else {
+            return false;
+        };
+        if batch.iter().any(|&d| d != 1)
+            || !(1..=16).contains(rows)
+            || *k != inner
+            || inner == 0
+            || inner > i32::MAX as usize - 128
+            || columns < 4
+            || !(weights == [1, inner]
+                || (weights == [inner, 1] && *rows == 1 && inner % 32 == 0 && columns % 4 == 0))
+        {
+            return false;
+        }
+        x.pop();
+        scores.strip_suffix(&[columns]) == Some(x.as_slice())
+            && gate.strip_suffix(&[1]) == Some(x.as_slice())
+    }
 }

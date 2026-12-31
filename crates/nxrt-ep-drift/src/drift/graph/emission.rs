@@ -83,6 +83,7 @@ impl Emitter<'_, '_> {
                     unsupported(node, "invalid fixed signature or unsupported tensor layout")
                 })? {
                     fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
+                    fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
                     fixed::Kernel::Snake(op) => self.snake(op, selected),
                     fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
                 }

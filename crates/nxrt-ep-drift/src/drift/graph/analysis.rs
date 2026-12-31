@@ -309,6 +309,32 @@ fn column_projection(graph: &Graph, node: &Node) -> Option<(ValueId, ProjectionP
     ))
 }
 
+// Static matrix views can share the original binding. Shape inference
+// supplies the logical matrix shape and the backing must cover it exactly.
+pub(super) fn projection_input(g: &Graph, rhs: ValueId) -> Option<ValueId> {
+    let input = if let Some(id) = g.value(rhs).producer() {
+        let n = g.node(id);
+        let [Some(data), Some(shape)] = n.inputs() else {
+            return None;
+        };
+        if !n.is_default_domain()
+            || n.op_type != "Reshape"
+            || !n.overload.is_empty()
+            || n.has_runtime_artifact()
+            || !g.is_constant_initializer(*shape)
+        {
+            return None;
+        }
+        *data
+    } else {
+        rhs
+    };
+    (g.inputs().contains(&input)
+        && g.value(input).dtype() == DataType::Float32
+        && tensor(g, input).ok()?.bytes == tensor(g, rhs).ok()?.bytes)
+        .then_some(input)
+}
+
 pub(super) fn pair_ordered_matmuls(
     mut accept: impl FnMut(
         NodeId,
@@ -339,32 +365,11 @@ pub(super) fn pair_ordered_matmuls(
         };
         let left = node.inputs()[0].expect("validated MatMul input");
         let output = node.outputs()[0].expect("validated MatMul output");
-        // Both matrices must be ready at the first projection. A static
-        // reshape of a graph input preserves its dense storage order.
-        let weights = if let Some(producer) = graph.value(right).producer() {
-            let reshape = graph.node(producer);
-            let [Some(data), Some(shape)] = reshape.inputs() else {
-                continue;
-            };
-            if !reshape.is_default_domain()
-                || reshape.op_type != "Reshape"
-                || !reshape.overload.is_empty()
-                || reshape.has_runtime_artifact()
-                || !graph.is_constant_initializer(*shape)
-            {
-                continue;
-            }
-            *data
-        } else {
-            right
+        // Both banks must be available before the first projection.
+        let Some(weights) = projection_input(graph, right) else {
+            continue;
         };
-        if !graph.inputs().contains(&weights) || graph.value(weights).dtype() != DataType::Float32 {
-            continue;
-        }
         let layout = tensor(graph, right)?;
-        if tensor(graph, weights)?.bytes != layout.bytes {
-            continue;
-        }
         by_activation.entry(left).or_default().push((
             id,
             ProjectionPort {
@@ -416,19 +421,20 @@ pub(super) fn pair_ordered_matmuls(
         {
             continue;
         }
-        if !accept(*first, *second, *sigmoid, wide.output, *output, skipped) {
+        let ports = [
+            *wide,
+            ProjectionPort {
+                output: *output,
+                ..*gate
+            },
+        ];
+        let x = graph.node(*first).inputs()[0].expect("validated projection");
+        if !fixed::ProjectionPair::from_ports(x, ports).admitted(graph)
+            || !accept(*first, *second, *sigmoid, wide.output, *output, skipped)
+        {
             continue;
         }
-        paired.insert(
-            *first,
-            [
-                *wide,
-                ProjectionPort {
-                    output: *output,
-                    ..*gate
-                },
-            ],
-        );
+        paired.insert(*first, ports);
         separate.remove(first);
         separate.remove(second);
     }

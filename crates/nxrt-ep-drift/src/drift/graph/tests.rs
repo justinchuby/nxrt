@@ -271,6 +271,23 @@ fn paired_projection_reuses_only_a_private_column() {
         .unwrap()
     };
     let [router, scalar] = pairs(&graph)[&NodeId(0)];
+    let op = fixed::ProjectionPair::from_ports(x, [router, scalar]);
+    assert!(op.admitted(&graph));
+    assert!(
+        !fixed::ProjectionPair {
+            gate: scores,
+            scores: gate,
+            ..op
+        }
+        .admitted(&graph)
+    );
+    assert!(
+        !fixed::ProjectionPair {
+            gate_weights: wide,
+            ..op
+        }
+        .admitted(&graph)
+    );
     assert_eq!(router.output, scores);
     assert_eq!(scalar.output, gate);
     assert_eq!(scalar.weights, column);

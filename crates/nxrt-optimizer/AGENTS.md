@@ -59,3 +59,7 @@ Keep source-domain expansion independent of provider registration. Test the
 portable graph without recovery. Provider-selected recovery must prove the
 actual standard operators, attributes, constant values and exposed results
 even when a graph was authored without the source operator.
+
+For fixed multi-output signatures, preserve every visible ValueId exactly once
+in schema order. Keep graph output order independent of private port order.
+Test reordered producers and reject missing, duplicated or foreign outputs.

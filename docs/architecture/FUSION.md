@@ -666,3 +666,27 @@ Metal test reloads the selected program, checks enabled and disabled plans
 without discovery and compares three heads (including an all-zero head)
 to an FP32 reference within 1e-6. These checks cover this specific
 geometry and do not measure latency.
+
+### Drift ProjectionPair
+
+`pkg.nxrt._private.drift::ProjectionPair(x, router, gate_weights) -> (scores, gate)`
+computes the product with the transposed router and a sigmoid of the dot
+product with the gate vector. The router has shape [N, K]. A [1, K] gate
+row supports 1–16 activation rows. The direct [K, 1] variant requires one
+activation row, K divisible by 32 and N divisible by four. Both paths
+require contiguous FP32 values and at least four router columns.
+
+Selection preserves the graph interface by ValueId even when producer
+order and schema order differ. A static Reshape remains a logical operand.
+The executing graph supplies the physical backing and the shader can read
+flat aligned rows. Without the subgroup kernel, two products and a sigmoid
+implement the same signature.
+
+Run `cargo test -p nxrt-optimizer --lib fixed_ports_preserve` and the
+Drift host test `paired_projection_reuses_only_a_private_column`. On Metal
+use the fusion-ablation build with
+`-- --ignored --test-threads=1 metal_reloaded_projection_pair metal_v5_paired_projection`.
+The wire fixture publishes the gate first and checks both results against
+scalar references in three cases, covering a column, a row with five
+router outputs, and a reshaped bank. The same serialized winner runs with
+and without the fused kernel. Neither execution may rediscover the source.
