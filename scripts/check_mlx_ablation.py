@@ -4,15 +4,16 @@ import json
 import math
 import os
 import subprocess
-import tempfile
 import sys
+import tempfile
 from pathlib import Path
-
-from ablation_outputs import paired_timings, reference_args
 
 import numpy as np
 import onnx
-from onnx import TensorProto as T, helper as h, numpy_helper
+from ablation_outputs import paired_timings, reference_args
+from onnx import TensorProto as T
+from onnx import helper as h
+from onnx import numpy_helper
 
 
 def fixture(kind, root):
@@ -129,8 +130,19 @@ def source_cases(args, root):
     # CPU oracle before exporting its standard source graph and identical feed.
     env = dict(os.environ, NXRT_MLX_PLUGIN_PATH=str(Path(args.library).resolve()),
                NXRT_MLX_ABLATION_FIXTURES=str(root))
-    subprocess.run([args.strict_session, "--exact", "encoded_consumers_reload_without_weight_producers",
-                    "--ignored", "--test-threads=1"], check=True, env=env, stdout=sys.stderr)
+    tests = [
+        "encoded_consumers_reload_without_weight_producers",
+        "encoded_consumers_decline_invalid_private_contracts",
+        "lookup4_reloads_without_decoder_or_source_graph",
+        "private_projection_does_not_drop_extra_rounding",
+    ]
+    cmd = [args.strict_session, "--ignored", "--exact", *tests]
+    # libtest exits successfully even when an exact filter matched nothing.
+    listing = subprocess.check_output([*cmd, "--list"], env=env, text=True).splitlines()
+    missing = [name for name in tests if f"{name}: test" not in listing]
+    if missing:
+        raise RuntimeError(f"Missing MLX private contract tests: {missing}")
+    subprocess.run([*cmd, "--test-threads=1"], check=True, env=env, stdout=sys.stderr)
     yield from bank_cases(root)
 
 
@@ -216,33 +228,66 @@ def check_host(directory):
     print(f"Validated {count} weight references and {len(CASES) + 3} base graph signatures")
 
 
+def expected_plans(path, kind, rule, kernel):
+    # The session serializes public ONNX. Compiler markers and private
+    # rewrites live inside the plugin partition, not in that model.
+    source = [f"{n.domain}::{n.op_type}" for n in onnx.load(path).graph.node]
+
+    def plan(ops, *dispatch):
+        partition = ["path/eager", *dispatch, *ops]
+        return [*source, "partition " + json.dumps(partition)]
+
+    if kind == "regional":
+        return plan(source, kernel), plan(source, "MlxPackedMatMul/mlx_packed_matvec")
+    ops = ["pkg.nxrt._private.mlx::Lookup4MatMul"] if rule == "MlxLut4" else source
+    active = plan(ops) if kind.startswith("empty_") else plan(ops, f"{rule}/{kernel}")
+    return active, None if kind == "grouped" else plan(source)
+
+
 def measure(args, kind, rule, kernel, library, label, path, feeds):
     key = "mlx/" + rule
     cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
            "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
     cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
+    # Rejected and empty controls end the CLI before the reload phase.
+    replayable = kind != "grouped" and not kind.startswith("empty_")
+    if replayable:
+        cmd.append("--verify-reload")
     if args.baseline_library:
         cmd.append("--output-digest")
     env = os.environ.copy()
     # Opaque regions prove capture but cannot attest to individual kernel dispatches.
     env["ONNXRUNTIME_EP_MLX_NO_COMPILE"] = "0" if kind == "regional" else "1"
     env.pop("ONNXRUNTIME_EP_MLX_NO_GENERAL_COMPILE", None)
-    run = subprocess.run(cmd, text=True, capture_output=True, env=env)
+    run = subprocess.run(cmd, check=False, text=True, capture_output=True, env=env)
     try:
-        active, off = map(json.loads, run.stdout.splitlines())
+        active, off, *extra = map(json.loads, run.stdout.splitlines())
     except ValueError as exc:
         raise RuntimeError(run.stdout + run.stderr) from exc
+    expected, control = expected_plans(path, kind, rule, kernel)
+    if active.get("plan") != expected or off.get("plan") != control:
+        raise RuntimeError(f"{label}: expected {expected} / {control}, "
+                           f"got {active.get('plan')} / {off.get('plan')}")
+    if args.runs and active.get("profile") != "release":
+        raise RuntimeError(f"{label}: timed MLX evidence requires a release bench")
+    if len(extra) != int(replayable):
+        raise RuntimeError(f"{label}: unexpected reload count {len(extra)}")
+    if replayable:
+        replay, = extra
+        if (replay["status"] != "reloaded" or replay["plan"] != expected
+                or replay["outputs"] != feeds.count("--reference-output") or replay["bytes"] <= 0
+                or replay["stats"][key] != active["stats"][key]):
+            raise RuntimeError(f"{label}: public graph did not recompile identically: {replay}")
     if active.get("reference_max_abs") != 0:
         raise RuntimeError(f"{label}: enabled output lacks exact independent parity: {run.stderr}")
     evidence = [(row.get("plan"), row.get("stats", {}).get(key)) for row in (active, off)]
     if kind.startswith("empty_"):
         stat = active["stats"][key]
         if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
-                or stat["proposals"] != 1 or stat["changed"] or rule + "/" in str(active["plan"])):
+                or stat["proposals"] != 1 or stat["changed"]):
             raise RuntimeError(run.stdout + run.stderr)
         return {"case": label, "rule": key, "dispatch": False, "reference_max_abs": {"default": 0}}, evidence
-    marker = kernel if kind == "regional" else rule + "/" + kernel
-    if marker not in str(active["plan"]) or active["stats"][key]["changed"] != 1:
+    if active["stats"][key]["changed"] != 1:
         raise RuntimeError(run.stdout + run.stderr)
     if kind == "grouped":
         # Never expand the whole expert bank just to manufacture a timing control.
@@ -258,12 +303,12 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
             or off["rules"] != [key] or off["observed_rules"] != [key]
             or off.get("reference_max_abs") != {"default": 0, "disabled": 0}
             or off["max_abs"] != 0
-            or ("capture/" if kind == "regional" else rule + "/") in str(off["plan"])
             or [(s["proposals"], s["changed"], s["skipped"])
                 for s in (active["stats"][key], off["stats"][key])] != [(1, 1, 0), (1, 0, 1)]):
         raise RuntimeError(run.stdout)
     row = {"case": label, "rule": key, "kernel": kernel, "max_abs": off["max_abs"],
-           "reference_max_abs": off["reference_max_abs"]}
+           "reference_max_abs": off["reference_max_abs"], "public_recompile": True,
+           "plan": expected, "control": control}
     if args.runs:
         if "kernel_cache" in off:
             row["kernel_cache"] = off["kernel_cache"]

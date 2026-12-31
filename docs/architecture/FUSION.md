@@ -4785,3 +4785,64 @@ Exact rule counters, independent ONNX reference checks (maximum absolute
 error 1.20e-6 or less) and active reload passed across all 22 cases.
 The ordinary 29-case sweep also passed. These are projection timings.
 Application latency and other CPUs require separate measurements.
+
+#### MLX public recompilation and private reload (#6928 P3–P5)
+
+The [MLX sweep](../../scripts/check_mlx_ablation.py) derives the public
+operator sequence from each authored model. It checks that sequence and
+the entire ordered plugin partition in each arm. A regional capture must
+fall back to packed matvec when capture is disabled. Disabling LUT4 must
+restore the decoder chain. Empty LUT4 can still lower to Lookup4MatMul
+but cannot report a dispatch. An unsupported grouped control has no
+execution plan and receives no timing.
+
+For comparable pairs, `--verify-reload` serializes the public model,
+drops the original session and requires a
+fresh compilation to reproduce the partition, target rule counts and
+output bytes. MLX compiler selectors may run again. This check proves
+public recompilation only.
+
+The separate `--strict-session` step checks that all four named tests
+exist before running them. It directly loads independently authored
+private packed and QDQ calls without weight producers, exercises padded
+LUT4 in both orientations with three rounding modes, rejects malformed
+private contracts and checks extra affine rounding. The strict tests
+and the source sweep exercise distinct graphs. Neither proves persistence
+of an opaque Metal executable.
+
+Build the release bench with `fusion-ablation`, the release MLX plugin
+with the same feature and the `nxrt-ep-mlx` strict_session integration
+test with `cargo test --locked -p nxrt-ep-mlx --test strict_session --no-run`.
+Use the emitted test binary as `STRICT` and the release directory as `B`.
+
+```sh
+export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort VECLIB_MAXIMUM_THREADS=1
+export RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+tq run python scripts/check_mlx_ablation.py --bench "$B/nxrt-bench" \
+  --library "$B/libnxrt_ep_mlx.dylib" --strict-session "$STRICT" --runs 51
+```
+
+On macOS arm64 M5 Ultra, the release bench from #7106 and release
+plugin from 164320249 ran 375 distinct cases under the shared queue.
+All 343 comparable cases had zero maximum absolute error against the
+independent reference in both arms, exact plans and byte-identical
+public recompilation results. All 29 refused grouped controls and three
+empty cases passed the enabled reference check only. The four strict
+tests also passed separately and exported 356 distinct weight fixtures.
+
+Five warmups preceded 51 samples per case. Each time below is the median
+of case medians in microseconds. The final column counts cases where the
+active median was lower than the disabled median.
+
+| MLX rule | Pairs | Active | Disabled | Faster |
+| --- | ---: | ---: | ---: | ---: |
+| Regional | 1 | 829.79 | 893.62 | 1 |
+| PackedMatMul | 58 | 802.58 | 803.15 | 38 |
+| PackedConv | 29 | 815.17 | 870.37 | 22 |
+| PackedGather | 29 | 742.62 | 795.25 | 27 |
+| Qdq | 220 | 636.62 | 691.48 | 199 |
+| Lut4 | 6 | 660.67 | 1449.04 | 6 |
+
+This single-build comparison measures rule ablation. The 50 cases with
+no observed improvement need repeated measurements before changing
+selection. These data cannot establish cross-build regression bounds.
