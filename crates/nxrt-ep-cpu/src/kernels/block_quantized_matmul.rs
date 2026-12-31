@@ -767,14 +767,7 @@ impl Kernel for BlockQuantizedMatMulKernel {
             {
                 rows > 0
                     && self.arithmetic == ActivationArithmetic::Float32
-                    && matches!(
-                        self.format,
-                        BlockFormat::Q8_0
-                            | BlockFormat::Onnx(nxrt_ir::dequantize_packed::Format::Q8_0)
-                    )
-                    && self.k.is_multiple_of(Q8_0_QK)
-                    && self.k.saturating_mul(self.n) >= 16 * 1024
-                    && std::arch::is_aarch64_feature_detected!("neon")
+                    && direct_q8_bank(self.format, self.k, self.n)
             }
             #[cfg(not(target_arch = "aarch64"))]
             {
@@ -3392,6 +3385,13 @@ unsafe fn dot_q8_0_4rows_neon_sdot_fp16(
         }
         vst1q_f32(out.as_mut_ptr(), vaddq_f32(acc0, acc1));
     }
+}
+
+/// Constant FP32 Q8 banks of this size bypass dense expansion. Keep
+/// source fusion preference and both projection executors in agreement.
+#[cfg(target_arch = "aarch64")]
+pub(crate) fn direct_q8_bank(format: BlockFormat, k: usize, n: usize) -> bool {
+    k.saturating_mul(n) >= 16 * 1024 && uses_q8_0_f32_neon(format, k)
 }
 
 #[cfg(target_arch = "aarch64")]
@@ -6234,7 +6234,15 @@ mod tests {
         });
         let after = crate::task_runtime::testing::counters();
         assert_eq!(actual_native, expected);
-        assert_eq!(native_obs.tiles_claimed(), 4);
+        // Serial execution bypasses the tile dispatcher.
+        assert_eq!(
+            native_obs.tiles_claimed(),
+            if crate::task_runtime::width() > 1 {
+                4
+            } else {
+                0
+            }
+        );
         if crate::task_runtime::width() > 1 {
             assert!(
                 (after.dispatches - before.dispatches)

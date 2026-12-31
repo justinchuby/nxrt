@@ -3,12 +3,13 @@
 import argparse
 import json
 import os
+import platform
 import subprocess
 import tempfile
 from pathlib import Path
 
 import numpy as np
-from ablation_outputs import paired_timings, reference_args
+from ablation_outputs import paired_outputs, paired_timings, reference_args
 from onnx import TensorProto, load, numpy_helper, save
 from onnx import helper as h
 
@@ -101,12 +102,12 @@ def reference_model(model):
     return reference
 
 
-def case(kind, root, projection_pairs=2):
+def case(kind, root, projection_pairs=2, *, width=256, rows=1):
     types = {}
     rng = np.random.default_rng(73)
     nodes, weights, facts = [], [], {}
-    width = 32 if kind == "ShortConv" else 256
-    shape = [1, 5, width] if kind == "ShortConv" else [1, width]
+    width = 32 if kind == "ShortConv" else width
+    shape = [1, 5, width] if kind == "ShortConv" else [rows, width]
     feeds = {"x": shape}
 
     def init(name, data):
@@ -422,7 +423,7 @@ def disabled_plan(kind, inputs):
     return ops
 
 
-def measure(args, inputs, kind, bench):
+def measure(args, inputs, kind, bench, *, siblings=False, workers=None):
     key = rule_key(kind)
     if kind in VARIANTS:
         ops = [VARIANTS[kind][1]]
@@ -433,7 +434,16 @@ def measure(args, inputs, kind, bench):
     plan = [op if "::" in op else f"{DOMAIN}::{op}" for op in ops]
     if kind == "Projection":
         plan *= args.projection_pairs
+    expected_control = disabled_plan(kind, inputs)
+    if siblings:
+        # At a short-row Q8 boundary the original disabled arm becomes
+        # the active program. Disable its own rule to check the next tier.
+        key = rule_key("Sibling")
+        plan = expected_control
+        expected_control = [f"{DOMAIN}::{MATMUL}"] * 2 + plan[1:]
     env = os.environ.copy()
+    if workers is not None:
+        env["NXRT_CPU_TASK_THREADS"] = str(workers)
     env["NXRT_PROJECTION_FUSION"] = str(int(kind == "Projection"))
     env["ONNX_RT_SIBLING_MERGE"] = str(int(kind == "SiblingProjectionMerge"))
     # The Q8 SwiGLU fixture differs by 3.08e-5 on the original 2193f8391
@@ -468,7 +478,6 @@ def measure(args, inputs, kind, bench):
     active, control, replay = map(json.loads, result.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise ValueError("timed CPU evidence requires a release nxrt-bench")
-    expected_control = disabled_plan(kind, inputs)
     counts = [
         (row["stats"][key]["changed"], row["stats"][key]["skipped"])
         for row in (active, control)
@@ -498,12 +507,20 @@ def measure(args, inputs, kind, bench):
 def check(args, root, kind):
     order = "ABBA" if args.baseline_bench else "B"
     inputs = case(kind, root, args.projection_pairs)
-    trials = [measure(args, inputs, kind, args.baseline_bench if arm == "A" else args.bench)
+    # Exercise the long rule even on small ARM runners. The separate
+    # selection sweep covers the worker-dependent choice of program.
+    workers = None
+    if kind in ("SwiGlu", "SwiGluNoDown") and platform.machine().lower() in ("arm64", "aarch64"):
+        workers = 8
+    trials = [measure(args, inputs, kind, args.baseline_bench if arm == "A" else args.bench,
+                      workers=workers)
               for arm in order]
     control, evidence = trials[0]
     plan, disabled, outputs, _, _, error, profile = evidence
     row = {"case": kind, "rule": rule_key(kind), "profile": profile, "plan": plan, "control": disabled,
                "reloaded_outputs": outputs, "max_abs": error}
+    if workers is not None:
+        row["workers"] = workers
     row["reference_max_abs"] = control["reference_max_abs"]
     if args.baseline_bench:
         if any(trace != evidence for _, trace in trials[1:]):
@@ -517,6 +534,48 @@ def check(args, root, kind):
         for key in ("default_startup", "disabled_startup", "default_ms", "disabled_ms"):
             row[key] = control[key]
     print(json.dumps(row), flush=True)
+
+
+def check_q8_selection(args, root):
+    # Never send a plan change through the same-plan speedup calculator.
+    # Compare each arm to its own repeat, then bridge the shared program.
+    for kind in ("SwiGlu", "SwiGluNoDown"):
+        for width, rows, workers in [
+            (96, 1, 1), (128, 1, 1), (256, 1, 1), (512, 1, 1),
+            (256, 2, 1), (256, 1, 2), (256, 7, 2), (256, 8, 2),
+            (256, 2, 4), (128, 4, 4), (256, 1, 8),
+        ]:
+            inputs = case(kind, root, width=width, rows=rows)
+            prefer = width >= 128 and ((workers <= 2 and rows < 8) or (workers <= 4 and rows <= 2))
+            order = "ABBABAAB" if args.baseline_bench else "B"
+            trials = {"A": [], "B": []}
+            evidence = {}
+            for arm in order:
+                result, trace = measure(
+                    args, inputs, kind, args.baseline_bench if arm == "A" else args.bench,
+                    siblings=prefer and arm == "B", workers=workers,
+                )
+                if trace != evidence.setdefault(arm, trace):
+                    raise RuntimeError(f"{kind} changed plans or counters within arm {arm}")
+                trials[arm].append(result)
+            report = {
+                "case": kind, "width": width, "rows": rows, "workers": workers,
+                "order": order, "plans": {k: v[:2] for k, v in evidence.items()},
+                "reference_max_abs": {k: v[0]["reference_max_abs"] for k, v in trials.items() if v},
+            }
+            if args.baseline_bench:
+                before, after = (paired_outputs(trials[k], 1) for k in "AB")
+                if prefer:
+                    if before["disabled_output_sha256"] != after["default_output_sha256"]:
+                        raise RuntimeError("selected output differs from prior sibling control")
+                elif before != after or evidence["A"] != evidence["B"]:
+                    raise RuntimeError("a non-selected plan or output changed")
+            if args.runs:
+                report["warm_us"] = {
+                    k: [[t["default_ms"] * 1000, t["disabled_ms"] * 1000] for t in v]
+                    for k, v in trials.items() if v
+                }
+            print(json.dumps(report), flush=True)
 
 
 def reject_bad_references(bench, root):
@@ -553,6 +612,8 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-bench", help="compare baseline A to --bench B in ABBA order")
     parser.add_argument("--projection-pairs", type=int, default=2,
                         help="independent packed gate/up pairs in the Projection fixture")
+    parser.add_argument("--q8-selection", action="store_true",
+                        help="check AArch64 FP16+dotprod worker selection against a pre-policy baseline")
     options = parser.parse_args()
     if options.runs < 0:
         parser.error("--runs must be nonnegative")
@@ -560,6 +621,10 @@ if __name__ == "__main__":
         parser.error("--projection-pairs must be positive")
     if options.baseline_bench and options.runs <= 0:
         parser.error("paired timings require positive --runs")
+    if options.q8_selection:
+        with tempfile.TemporaryDirectory() as directory:
+            check_q8_selection(options, Path(directory))
+        raise SystemExit(0)
     listing = subprocess.check_output(
         [options.bench, "ablate", "--ep", "cpu", "--list"], text=True
     )

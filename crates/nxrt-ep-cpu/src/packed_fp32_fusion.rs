@@ -186,6 +186,8 @@ struct ParsedFp32Bqmm {
     x_dtype: DataType,
     k: usize,
     n: usize,
+    #[cfg(target_arch = "aarch64")]
+    format: BlockFormat,
     format_bytes: Vec<u8>,
     stream_decoded_rows: bool,
     arithmetic: ActivationArithmetic,
@@ -292,6 +294,8 @@ impl ParsedFp32Bqmm {
             x_dtype,
             k,
             n,
+            #[cfg(target_arch = "aarch64")]
+            format: fmt,
             format_bytes: format_bytes.clone(),
             stream_decoded_rows,
             arithmetic,
@@ -1049,6 +1053,45 @@ impl OptimizationPass for CpuBlockQuantizedSwiGluFusion {
     }
 }
 
+#[cfg(target_arch = "aarch64")]
+fn prefer_q8_siblings(
+    graph: &Graph,
+    gate: &ParsedFp32Bqmm,
+    up: &ParsedFp32Bqmm,
+    down: Option<&ParsedFp32Bqmm>,
+) -> bool {
+    let Some((last, prefix)) = graph
+        .value(gate.x)
+        .tensor_shape()
+        .and_then(|s| s.split_last())
+    else {
+        return false;
+    };
+    let Some(rows) = prefix.iter().try_fold(1usize, |acc, d| match d {
+        Dim::Static(n) => acc.checked_mul(*n),
+        _ => None,
+    }) else {
+        return false;
+    };
+    *last == Dim::Static(gate.k)
+        && matches!(
+            (crate::task_runtime::planning_width(), rows),
+            (1..=2, 1..=7) | (3..=4, 1..=2)
+        )
+        && [gate, up].into_iter().chain(down).all(|bank| {
+            bank.arithmetic == ActivationArithmetic::Float32
+                && bank.k >= 128
+                && bank.n >= 128
+                && bank.n.is_multiple_of(8)
+                && crate::kernels::block_quantized_matmul::direct_q8_bank(
+                    bank.format,
+                    bank.k,
+                    bank.n,
+                )
+        })
+        && crate::isa::neon_fp16_dotprod()
+}
+
 impl CpuBlockQuantizedSwiGluFusion {
     fn prepare(graph: &Graph, batch: &mut Replacements<'_>) -> OptimizerResult<()> {
         let protected = collect_protected_values(graph);
@@ -1158,6 +1201,15 @@ impl CpuBlockQuantizedSwiGluFusion {
                         folded_down = Some(down);
                     }
                 }
+            }
+
+            // For short inputs on small pools the direct Q8 projection wins
+            // over the serial K reduction inside fused SwiGLU. Leave this
+            // source pair available to the sibling pass. Never reinterpret a
+            // previously emitted private call when the worker budget changes.
+            #[cfg(target_arch = "aarch64")]
+            if activation.is_none() && prefer_q8_siblings(graph, &gate, &up, folded_down.as_ref()) {
+                continue;
             }
 
             let (has_down, n_out, final_out, formats, stream_rows, w_down, b_down) =
@@ -1537,6 +1589,58 @@ mod tests {
         }
         graph.insert_node(node);
         y
+    }
+
+    #[cfg(target_arch = "aarch64")]
+    #[test]
+    fn q8_worker_preference_requires_static_short_rows_and_direct_banks() {
+        let workers = crate::task_runtime::planning_width();
+        let prefer = crate::isa::neon_fp16_dotprod() && workers <= 4;
+        for (rows, width, mixed, siblings) in [
+            (Some(1), 128, false, prefer),
+            (Some(1), 96, false, false),
+            (Some(2), 128, false, prefer),
+            (Some(7), 128, false, prefer && workers <= 2),
+            (Some(8), 128, false, false),
+            (None, 128, false, false),
+            (Some(1), 256, true, false),
+        ] {
+            let mut g = Graph::new();
+            g.set_opset_import("", 29);
+            g.set_opset_import(RUNTIME_DOMAIN, 1);
+            let dim = rows
+                .map(Dim::Static)
+                .unwrap_or_else(|| Dim::Symbolic(g.intern_symbol("rows")));
+            let shape = vec![dim, Dim::Static(width)];
+            let x = g.create_named_value("x", DataType::Float32, shape.clone());
+            g.add_input(x);
+            let project = |g: &mut Graph, x, fmt: &[u8]| {
+                let w = add_packed_init(g, width, width, fmt);
+                emit_bqmm(g, x, w, width, width, fmt, Some(b"float32"), shape.clone())
+            };
+            let gate = project(&mut g, x, b"gguf:q8_0");
+            let up = project(&mut g, x, b"gguf:q8_0");
+            let hidden = g.create_value(DataType::Float32, shape.clone());
+            g.insert_node(Node::new(
+                NodeId(0),
+                "SwiGLU",
+                vec![Some(gate), Some(up)],
+                vec![hidden],
+            ));
+            let y = project(
+                &mut g,
+                hidden,
+                if mixed { b"gguf:q4_k" } else { b"gguf:q8_0" },
+            );
+            g.add_output(y);
+            let ctx = PassContext::new();
+            CpuBlockQuantizedSwiGluFusion.run(&mut g, &ctx).unwrap();
+            CpuBlockQuantizedSiblingFusion.run(&mut g, &ctx).unwrap();
+            let has = |op: &str| g.nodes().values().any(|n| n.op_type == op);
+            assert_eq!(has(OP_SWIGLU), !siblings, "{rows:?} {width} {mixed}");
+            assert_eq!(has(OP_MULTI), siblings);
+            assert_eq!(g.outputs(), &[y]);
+        }
     }
 
     #[cfg(feature = "fusion-ablation")]

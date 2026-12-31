@@ -120,3 +120,10 @@ columns at the stack capacity boundary. Keep the K accumulation order and
 prove SIMD dispatch in addition to output parity. Snapshot Split sizes
 before any destination write, including when an output aliases the input
 that provides sizes.
+
+When a worker budget changes source fusion, test both sides of the row
+and worker cutoffs with and without down projection. Keep the arithmetic
+of emitted calls independent of the loading pool. Use
+`scripts/check_cpu_ablation.py --q8-selection` on AArch64 FP16+dotprod
+to compare the chosen program with the previous sibling control. Keep
+plan-changing comparisons separate from same-plan kernel timings.

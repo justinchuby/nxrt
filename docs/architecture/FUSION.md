@@ -4725,3 +4725,63 @@ have different reduction orders. A future selection policy must respect
 the numerical contract and distinguish source fusion from reloading an
 already emitted call. These numbers do not justify changing a serialized
 operator's arithmetic based on thread count.
+
+#### Q8 source selection by worker budget (#6928 P5)
+
+On AArch64 with NEON FP16 and dot product, the CPU source pass leaves
+standard unit SwiGLU to the sibling pass for 1–7 static rows with 1–2
+native workers or 1–2 rows with 3–4 workers. The gate, up and any
+foldable down projection must all use direct Q8_0 banks with FP32
+arithmetic, K and N at least 128, K divisible by 32 and N divisible by 8.
+The input must end in K. An unknown or overflowing row product keeps the
+previous decision. Planning reads the native budget without starting the
+pool. The policy is a heuristic derived from square fixtures. Wider pools
+gave mixed results and the eight-row path benefited from the long kernel.
+
+The new active plan runs BlockQuantizedMultiMatMul, standard SwiGLU and
+the optional down projection. Disabling Sibling leaves two projections
+in place of the first call. Outside the preference region, disabling the
+long fusion exposes the sibling control. Reloading an emitted
+BlockQuantizedSwiGLU always retains its original reduction order.
+Different source plans can differ in FP32 rounding.
+
+Build A at f371cc652 and B with the new policy using
+`cargo build --locked --release -p nxrt-bench --no-default-features --features fusion-ablation --bin nxrt-bench`.
+Save each executable separately. In a Python environment with ONNX and
+NumPy run
+
+```sh
+export ORT_DYLIB_PATH=/nonexistent/nxrt-no-ort VECLIB_MAXIMUM_THREADS=1
+export RAYON_NUM_THREADS=1 OPENBLAS_NUM_THREADS=1 OMP_NUM_THREADS=1
+tq run python scripts/check_cpu_ablation.py --q8-selection \
+  --baseline-bench "$A" --bench "$B" --runs 1001
+```
+
+The ordinary ARM registry sweep sets eight native workers for the two
+long SwiGLU fixtures and reports this override. Use the separate sweep
+above for explicit worker budgets.
+
+On the M5 Ultra macOS VM, each case ran in ABBABAAB order, 15 warmups
+and 1,001 runs per process. Values below are the median of four process
+medians per active build in microseconds. Each cell shows A → B.
+
+| Width | Rows | Workers | With down | Without down | Selected in B |
+| ---: | ---: | ---: | ---: | ---: | --- |
+| 96 | 1 | 1 | 10.92 → 10.58 | 8.42 → 7.38 | long |
+| 128 | 1 | 1 | 15.33 → 8.60 | 11.31 → 5.35 | sibling |
+| 256 | 1 | 1 | 46.38 → 16.88 | 32.56 → 11.54 | sibling |
+| 512 | 1 | 1 | 174.06 → 53.02 | 116.56 → 38.40 | sibling |
+| 256 | 2 | 1 | 135.42 → 29.54 | 88.06 → 19.21 | sibling |
+| 256 | 1 | 2 | 35.92 → 20.21 | 22.02 → 10.65 | sibling |
+| 256 | 7 | 2 | 212.48 → 70.38 | 128.69 → 37.27 | sibling |
+| 256 | 8 | 2 | 55.88 → 53.38 | 40.33 → 39.02 | long |
+| 256 | 2 | 4 | 58.08 → 20.83 | 44.77 → 15.75 | sibling |
+| 128 | 4 | 4 | 21.54 → 18.71 | 14.10 → 14.79 | long |
+| 256 | 1 | 8 | 17.92 → 17.83 | 12.06 → 11.69 | long |
+
+All 14 changed cases matched the previous disabled output digest.
+The eight unchanged cases preserved both plans and both digests.
+Exact rule counters, independent ONNX reference checks (maximum absolute
+error 1.20e-6 or less) and active reload passed across all 22 cases.
+The ordinary 29-case sweep also passed. These are projection timings.
+Application latency and other CPUs require separate measurements.
