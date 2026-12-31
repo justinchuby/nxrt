@@ -12,6 +12,26 @@ use nxrt_ir::Node;
 
 use super::to_dense_i64;
 
+/// Borrow dense Slice or Split parameters only until the first output write.
+#[inline]
+pub(super) fn try_i64_slice<'a>(t: &'a TensorView<'_>) -> Option<&'a [i64]> {
+    if t.dtype == nxrt_ir::DataType::Int64
+        && crate::strided::validate_host_storage::<i64>("index", "param", t).is_ok()
+        && t.is_contiguous()
+        && t.data_ptr::<i64>().is_aligned()
+    {
+        let n = t.numel();
+        // SAFETY: validated host-accessible contiguous aligned Int64 slice.
+        Some(if n == 0 {
+            &[]
+        } else {
+            unsafe { std::slice::from_raw_parts(t.data_ptr::<i64>(), n) }
+        })
+    } else {
+        None
+    }
+}
+
 /// Stateless Slice kernel.
 pub struct SliceKernel;
 
@@ -81,26 +101,6 @@ impl Kernel for SliceKernel {
             return None;
         }
 
-        // Fast zero-alloc stack path for contiguous aligned Int64 slice params
-        // (rank <= 8, which covers every standard decode Slice without heap churn).
-        #[inline]
-        fn try_i64_slice<'a>(t: &'a TensorView<'a>) -> Option<&'a [i64]> {
-            if t.dtype == nxrt_ir::DataType::Int64
-                && t.is_contiguous()
-                && t.data_ptr::<i64>().is_aligned()
-                && crate::strided::validate_host_storage::<i64>("Slice", "param", t).is_ok()
-            {
-                let n = t.numel();
-                // SAFETY: validated host-accessible contiguous aligned Int64 slice.
-                Some(if n == 0 {
-                    &[]
-                } else {
-                    unsafe { std::slice::from_raw_parts(t.data_ptr::<i64>(), n) }
-                })
-            } else {
-                None
-            }
-        }
         let starts_vec;
         let starts: &[i64] = if let Some(s) = try_i64_slice(&inputs[1]) {
             s

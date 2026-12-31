@@ -114,3 +114,9 @@ For projection epilogues, preserve both MatMul and Add rounding boundaries.
 Test strided channel bias, staged broadcasts and overlap on rebinding.
 Compare the [classifier](../nxrt-session/benches/README.md#cpu-classifier-application)
 at all three batch sizes against both the prior binary and exact ablation.
+
+For small packed projections, compare the four-column strip with separate
+columns at the stack capacity boundary. Keep the K accumulation order and
+prove SIMD dispatch in addition to output parity. Snapshot Split sizes
+before any destination write, including when an output aliases the input
+that provides sizes.

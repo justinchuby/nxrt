@@ -10,6 +10,7 @@
 
 use nxrt_ep_api::{EpError, Kernel, KernelFactory, Result, TensorMut, TensorView};
 use nxrt_ir::{Attribute, Node};
+use smallvec::SmallVec;
 
 use super::{elem_size, to_dense_i64, write_dense_bytes};
 
@@ -43,7 +44,7 @@ impl KernelFactory for SplitFactory {
 /// Even division of `dim` into `n` parts (ONNX opset-18 `num_outputs`): equal
 /// chunks when divisible, otherwise `ceil(dim/n)` for every chunk but the last,
 /// which takes the (smaller) remainder.
-fn even_split(dim: usize, n: usize) -> Result<Vec<usize>> {
+fn even_split(dim: usize, n: usize) -> Result<SmallVec<usize, 4>> {
     if n == 0 {
         return Err(EpError::KernelFailed(
             "Split: WHAT: zero outputs requested. WHY: Split needs at least one output. \
@@ -52,7 +53,7 @@ fn even_split(dim: usize, n: usize) -> Result<Vec<usize>> {
         ));
     }
     if dim.is_multiple_of(n) {
-        return Ok(vec![dim / n; n]);
+        return Ok(std::iter::repeat_n(dim / n, n).collect());
     }
     let chunk = dim / n + 1;
     let leading_total = chunk
@@ -65,7 +66,8 @@ fn even_split(dim: usize, n: usize) -> Result<Vec<usize>> {
              HOW: reduce `num_outputs` to at most the axis extent {dim}."
         )));
     }
-    let mut sizes = vec![chunk; n - 1];
+    let mut sizes = SmallVec::new();
+    sizes.resize(n - 1, chunk);
     sizes.push(dim - leading_total);
     Ok(sizes)
 }
@@ -89,7 +91,7 @@ impl Kernel for SplitKernel {
         }
 
         let esize = elem_size(inputs[0].dtype)?;
-        let in_shape = inputs[0].shape.to_vec();
+        let in_shape = inputs[0].shape;
         let rank = in_shape.len();
         if rank == 0 {
             return Err(EpError::KernelFailed(
@@ -121,43 +123,37 @@ impl Kernel for SplitKernel {
 
         // Resolve split sizes in ONNX precedence: `split` input, then legacy
         // `split` attribute, then an even division (opset-18 `num_outputs`).
-        let sizes: Vec<usize> = if inputs.len() == 2 && !inputs[1].is_absent() {
+        // Snapshot sizes before publication even when the parameter aliases
+        // an output. Projection splits usually have only two or three ports.
+        let dense;
+        let explicit = if inputs.len() == 2 && !inputs[1].is_absent() {
             if !inputs[1].device.is_host_accessible() {
                 return Err(EpError::KernelFailed(format!(
                     "Split: split sizes input is on non-host-accessible device {:?}; transfer to host before running CPU Split",
                     inputs[1].device
                 )));
             }
-            to_dense_i64(&inputs[1])?
-                .into_iter()
-                .map(|v| {
-                    usize::try_from(v).map_err(|_| {
-                        EpError::KernelFailed(format!(
-                            "Split: WHAT: `split` entry {v} is negative. \
-                             WHY: split sizes must be non-negative. \
-                             HOW: provide non-negative split sizes."
-                        ))
-                    })
-                })
-                .collect::<Result<_>>()?
-        } else if let Some(attr) = &self.split_attr {
-            attr.iter()
-                .map(|&v| {
-                    usize::try_from(v).map_err(|_| {
-                        EpError::KernelFailed(format!(
-                            "Split: WHAT: `split` attribute entry {v} is negative. \
-                             WHY: split sizes must be non-negative. \
-                             HOW: provide non-negative split sizes."
-                        ))
-                    })
-                })
-                .collect::<Result<_>>()?
+            Some(
+                if let Some(values) = super::slice::try_i64_slice(&inputs[1]) {
+                    values
+                } else {
+                    dense = to_dense_i64(&inputs[1])?;
+                    dense.as_slice()
+                },
+            )
         } else {
-            let n = self
-                .num_outputs
-                .and_then(|v| usize::try_from(v).ok())
-                .unwrap_or(n_out);
-            even_split(axis_dim, n)?
+            self.split_attr.as_deref()
+        };
+        let sizes: SmallVec<usize, 4> = if let Some(values) = explicit {
+            values.iter().map(|&v| {
+                usize::try_from(v).map_err(|_| {
+                    EpError::KernelFailed(format!(
+                        "Split: invalid split size {v}. Supply non-negative sizes fitting the Host address space."
+                    ))
+                })
+            }).collect::<Result<_>>()?
+        } else {
+            even_split(axis_dim, n_out)?
         };
 
         if sizes.len() != n_out {
@@ -168,7 +164,10 @@ impl Kernel for SplitKernel {
                 sizes.len()
             )));
         }
-        let total: usize = sizes.iter().sum();
+        let total = sizes
+            .iter()
+            .try_fold(0usize, |acc, &sz| acc.checked_add(sz))
+            .ok_or_else(|| EpError::KernelFailed("Split: sum of split sizes overflowed".into()))?;
         if total != axis_dim {
             return Err(EpError::KernelFailed(format!(
                 "Split: WHAT: split sizes {sizes:?} sum to {total}, but axis {axis} has extent \
@@ -196,9 +195,15 @@ impl Kernel for SplitKernel {
                     outputs[k].device
                 )));
             }
-            let mut expected_shape = in_shape.clone();
-            expected_shape[axis] = sz;
-            if outputs[k].dtype != src_view.dtype || outputs[k].shape != expected_shape {
+            let actual = outputs[k].shape;
+            if outputs[k].dtype != src_view.dtype
+                || actual.len() != rank
+                || actual[axis] != sz
+                || actual[..axis] != in_shape[..axis]
+                || actual[axis + 1..] != in_shape[axis + 1..]
+            {
+                let mut expected_shape = in_shape.to_vec();
+                expected_shape[axis] = sz;
                 return Err(EpError::KernelFailed(format!(
                     "Split: output {k} must have dtype {:?} and shape {expected_shape:?}, got \
                      {:?}{:?}",
@@ -459,6 +464,56 @@ mod tests {
             .unwrap();
         assert_eq!(o0.to_i64(), vec![10, 20, 30]);
         assert_eq!(o1.to_i64(), vec![40, 50]);
+    }
+
+    #[test]
+    fn split_snapshots_parameters_before_writing_and_rechecks_layout() {
+        let split = kernel(-1, None, None);
+        let x = Owned::i64(&[5], &[10, 20, 30, 40, 50]);
+        // The first output overwrites the entire size vector. The second
+        // output must still use the original length, including on replay.
+        let mut first = Owned::i64(&[2], &[2, 3]);
+        let mut last = Owned::zeros(DataType::Int64, &[3]);
+        let dst = first.view_mut();
+        let sizes = TensorView::new(
+            nxrt_ep_api::DevicePtr(dst.data.0),
+            DataType::Int64,
+            &[2],
+            &[1],
+            nxrt_ep_api::DeviceId::cpu(),
+        );
+        split
+            .execute(&[x.view(), sizes], &mut [dst, last.view_mut()])
+            .unwrap();
+        assert_eq!(first.to_i64(), [10, 20]);
+        assert_eq!(last.to_i64(), [30, 40, 50]);
+
+        let fallback = Owned::i32(&[3], &[3, 99, 2]).with_view(&[2], &[2]);
+        split
+            .execute(
+                &[x.view(), fallback.view()],
+                &mut [last.view_mut(), first.view_mut()],
+            )
+            .unwrap();
+        assert_eq!(last.to_i64(), [10, 20, 30]);
+        assert_eq!(first.to_i64(), [40, 50]);
+    }
+
+    #[test]
+    fn split_rejects_overflow_before_any_output_is_written() {
+        let x = Owned::f32(&[1], &[1.]);
+        let sizes = Owned::i64(&[3], &[i64::MAX, i64::MAX, 3]);
+        let mut a = Owned::f32(&[1], &[42.]);
+        let mut b = Owned::zeros_f32(&[1]);
+        let mut c = Owned::zeros_f32(&[1]);
+        let error = kernel(0, None, None)
+            .execute(
+                &[x.view(), sizes.view()],
+                &mut [a.view_mut(), b.view_mut(), c.view_mut()],
+            )
+            .unwrap_err();
+        assert!(error.to_string().contains("split size"), "{error}");
+        assert_eq!(a.to_f32(), [42.]);
     }
 
     #[test]
