@@ -1377,3 +1377,57 @@ Median session build time across the 16 graph comparisons was 2.761 ms
 default and 2.554 ms disabled. Sessions share process caches. Graph-off
 includes scheduling and any separate Cast work. The smaller kernel
 differences do not establish a stable throughput gain.
+
+### Drift ScatterElements pairs
+
+`pkg.nxrt._private.drift::ScatterElementsPair` v1 consumes past A,
+FP32 updates A, past B, FP32 updates B and shared INT64 positions.
+It returns present A and B in order. Each position selects one complete
+row on the normalized axis. All other position dimensions must be one.
+Negative indices count from the end. The operation overwrites elements
+and checks bounds, including the upper 32 bits. Cache storage may be
+FP32, FP16 or E4M3FN. Narrow storage requires the corresponding Cast
+semantics, including saturation for E4M3FN.
+
+The graph pass contracts terminal static writers. The compiler also
+checks reader order, shared view ownership and binding-dependent
+specializations. A shared Expand remains available to other readers.
+Selection checks the immutable shape input on the bypassed edge.
+Two independent writers cannot consume one another's output.
+The wire carries no permission to overwrite a binding. For a multi-row
+call reloaded without donation, the paired shader scans the update
+positions per output slice. This replay path trades throughput for
+independent outputs. Live donated writes still visit only update rows.
+
+On Apple Silicon, use the built Metal library and the Drift
+`fusion-ablation` feature. Run the ignored
+`metal_reloaded_elements_pair_checks_signed_positions`,
+`metal_v5_scatter_in_place_host_alias_single_and_multi_row_matches_reference`
+and `metal_scatter_packed_lanes_preserve_untouched_bits` tests under
+the default tq queue. The first reloads both single and multi-row calls
+and requires independent plans and correct results with pairing disabled.
+The standalone overwrite kernel addresses each packed element separately
+and requires whole words at both tensor boundaries.
+
+For release ablation use opset 29, axis -2, two [2,2,128,64] caches
+filled with -1 and -2, FP32 [2,2,1,64] updates with element i set to
+(i mod 79)/16 plus 0 or 100, and INT64 [1,1,1,1] position -1.
+Expand to update shape once or independently per writer. For FP16,
+Cast each update to FP16 before scattering. Run `nxrt-bench ablate`
+with `--ep drift --exact --warmup 15 --runs 151` and each of
+`--fusion drift/DriftScatterElementsFusion` (graph) and
+`--fusion drift/DriftScatterPair` (kernel). Each cell reports the
+median across four processes with Metal disk caching disabled on both
+arms. All comparisons changed plans with one hit, one skip and zero
+maximum absolute error. All six default-cache verification reruns
+also passed.
+
+| Case | Default / graph off µs | Default / kernel off µs |
+| --- | ---: | ---: |
+| FP32 shared Expand | 313.27 / 537.15 | 311.75 / 314.58 |
+| FP32 separate Expand | 310.75 / 536.06 | 316.15 / 317.65 |
+| FP16 shared Expand | 288.10 / 1053.46 | 284.08 / 287.69 |
+
+Graph-off includes partition scheduling, expansion and standalone
+index processing. These measurements do not establish a stable
+kernel-only improvement or a model-level speedup.

@@ -46,10 +46,10 @@ mod admission;
 mod fixed;
 pub(crate) use fixed::FuseDense;
 pub(crate) use fixed::FuseIndex;
-pub(crate) use fixed::FuseTensorPair;
 use fixed::Q8KvPair;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use fixed::check_replay;
+pub(crate) use fixed::{FuseElementsPair, FuseTensorPair};
 pub(crate) use fixed::{
     FuseJoint, FuseMixed, FusePacked, FuseProjectionPair, FuseQ8Gate, FuseQ8Pair, FuseRouter,
     FuseSplit,
@@ -520,7 +520,8 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
         "TensorScatter" => fixed::narrow_tensor_scatter(graph, node),
-        "TensorScatterPair"
+        "ScatterElementsPair"
+        | "TensorScatterPair"
         | "DenseSwiGLU"
         | "NgramIndex"
         | "ConditionedNgramGate"

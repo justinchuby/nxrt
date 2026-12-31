@@ -90,6 +90,7 @@ impl Emitter<'_, '_> {
                         let (q, kv) = op.parts();
                         self.kv_pair(kv, Some(q), selected)
                     }
+                    fixed::Kernel::ElementsPair(op) => self.scatter_pair(call, op, selected),
                     fixed::Kernel::TensorPair(op) => self.tensor_scatter_pair(call, op, selected),
                     fixed::Kernel::Dense(op) => self.flat_pair(call, op, selected),
                     fixed::Kernel::Index(op) => self.ngram_hash(op, selected),

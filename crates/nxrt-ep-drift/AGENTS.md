@@ -30,7 +30,11 @@ larger packed, attention and recurrent matches.
 Finish private graph mutation in `drift/graph/prepare.rs` before indexing.
 Use `selection::Candidate` and `admit!` for closed regions. Include every
 non-anchor result the dispatch publishes. Discover paired state writers in
-`scatter_pairs.rs`. Upgrade competing plans atomically with `selection::combine`.
+`scatter_pairs.rs`. Use typed signatures for paired scatters. Preserve
+shared index expansions and verify the logical broadcast axis before
+donating storage. Replay with fresh outputs must work even for calls
+discovered with aliases. Test graph and kernel controls independently.
+Upgrade competing plans atomically with `selection::combine`.
 Recheck contracted dependencies with `upgrade!`. Reserve `dispatch!` for
 terminal emission or the final callback of a validated candidate. Stage
 observations until compilation succeeds. A declined kernel cannot contribute

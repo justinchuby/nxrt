@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod elements_pair;
+pub(super) use elements_pair::ElementsPair;
+pub(crate) use tensor_pair::FuseElementsPair;
 mod tensor_pair;
 pub(crate) use tensor_pair::FuseTensorPair;
 pub(super) use tensor_pair::{TensorPair, standalone as narrow_tensor_scatter};
@@ -66,6 +69,9 @@ fn unique_inputs(n: &Node) -> bool {
 // The source matcher verified each view and slice. Only their shape
 // parameters are represented by the serialized head mapping and range.
 pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
+    if call.op_type == "ScatterElementsPair" {
+        return source.is_default_domain() && source.op_type == "Expand" && slot == 1;
+    }
     if call.op_type == "NgramIndex" {
         return index_parameter(source, slot);
     }
@@ -96,6 +102,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    ElementsPair(ElementsPair),
     TensorPair(TensorPair),
     Dense(Dense),
     Index(NgramIndex),
@@ -130,6 +137,8 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
         }
+        "ScatterElementsPair" => select_typed_node(&[elements_pair::Kernel], graph, n, graph)
+            .map(|k| Kernel::ElementsPair(k.op)),
         "TensorScatterPair" => select_typed_node(&[tensor_pair::Kernel], graph, n, graph)
             .map(|k| Kernel::TensorPair(k.op)),
         "DenseSwiGLU" => {

@@ -426,7 +426,9 @@ pub(super) fn discover<'g>(
             let Ok(idx_shape) = logical_shape(graph, idx_src) else {
                 continue;
             };
-            upd_rows >= 1 && nxrt_ir::checked_numel(&idx_shape) == Some(upd_rows)
+            upd_rows >= 1
+                && logical_shape(graph, indices).ok().as_ref() == Some(&upd_shape)
+                && shared_scatter_rows(&idx_shape, &upd_shape, axis)
         };
         let direct_metal_unified = cfg!(all(target_os = "macos", target_arch = "aarch64"))
             && device_info.capabilities
@@ -673,7 +675,9 @@ impl<'g> Discovery<'g> {
         for (id, op) in self.quantized.q8_half_pairs.drain() {
             schedule.fixed(&mut signatures, id, op.call());
         }
-        schedule.place(&mut self.terminal.scatter_pairs, Proof::ScatterPair);
+        for (id, op) in self.terminal.scatter_pairs.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (id, op) in self.terminal.tensor_scatter_pairs.drain() {
             schedule.fixed(&mut signatures, id, op.call());
         }

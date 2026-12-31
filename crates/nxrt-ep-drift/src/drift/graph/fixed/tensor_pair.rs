@@ -204,56 +204,82 @@ impl OptimizationPass for FuseTensorPair {
         "DriftTensorScatterFusion"
     }
     fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
-        if g.nodes()
-            .values()
-            .filter(|n| n.is_default_domain() && n.op_type == "TensorScatter")
-            .take(2)
-            .count()
-            < 2
-        {
-            return Ok(());
-        }
-        // Symbolic partitions negotiate aliasing before specialization.
-        if has_symbolic_shapes(g) {
-            return Ok(());
-        }
-        let Ok(order) = g.topological_order() else {
-            return Ok(());
-        };
-        let casts = packed_scatter_casts(g, &[]);
-        let mut selection = selection::Selection::new(g, &order);
-        let mut skipped = std::collections::HashSet::new();
-        let mut calls = Vec::new();
-        for p in scatter_pairs::discover(g, &order, &skipped, &casts, &Default::default()) {
-            if !matches!(p.kind, scatter_pairs::Kind::Tensor) {
-                continue;
-            }
-            let Some((op, region)) = TensorPair::candidate(g, p.first, p.anchor, &casts) else {
-                continue;
-            };
-            // Readers such as Attention may require a flat output binding.
-            // Leave their layout decisions to whole-partition compilation.
-            if [op.present_a, op.present_b]
-                .into_iter()
-                .any(|v| !g.outputs().contains(&v) || !g.consumers(v).is_empty())
-            {
-                continue;
-            }
-            let call = op.call();
-            if unique_inputs(&call) && selection.commit(region, &mut skipped, || true) {
-                calls.push((p.anchor, call));
-            }
-        }
-        if !calls.is_empty() {
-            *g = selection
-                .rewrite_mixed::<emission::private::Kind, _>([], |_| calls.into_iter())?
-                .finish()?
-                .into_owned();
-        }
-        Ok(())
+        rewrite_pairs(g, scatter_pairs::Kind::Tensor, "TensorScatter")
     }
 }
+pub(crate) struct FuseElementsPair;
+impl OptimizationPass for FuseElementsPair {
+    fn name(&self) -> &str {
+        "DriftScatterElementsFusion"
+    }
+    fn run(&self, g: &mut Graph, _: &PassContext) -> nxrt_ir::graph_rewrite::Result<()> {
+        rewrite_pairs(g, scatter_pairs::Kind::Elements, "ScatterElements")
+    }
+}
+fn rewrite_pairs(
+    g: &mut Graph,
+    kind: scatter_pairs::Kind,
+    standard: &str,
+) -> nxrt_ir::graph_rewrite::Result<()> {
+    if g.nodes()
+        .values()
+        .filter(|n| n.is_default_domain() && n.op_type == standard)
+        .take(2)
+        .count()
+        < 2
+    {
+        return Ok(());
+    }
+    // Symbolic partitions negotiate aliasing before specialization.
+    if has_symbolic_shapes(g) {
+        return Ok(());
+    }
+    let Ok(order) = g.topological_order() else {
+        return Ok(());
+    };
+    let casts = packed_scatter_casts(g, &[]);
+    let mut selection = selection::Selection::new(g, &order);
+    let mut skipped = std::collections::HashSet::new();
+    let mut calls = Vec::new();
+    for p in scatter_pairs::discover(g, &order, &skipped, &casts, &Default::default()) {
+        if p.kind != kind {
+            continue;
+        }
+        let proposal = match kind {
+            scatter_pairs::Kind::Tensor => {
+                TensorPair::candidate(g, p.first, p.anchor, &casts).map(|(op, r)| (op.call(), r))
+            }
+            scatter_pairs::Kind::Elements => ElementsPair::candidate(g, p.first, p.anchor, &casts)
+                .map(|(op, r)| (op.into_node(), r)),
+        };
+        let Some((call, region)) = proposal else {
+            continue;
+        };
+        // Readers such as Attention may require a flat output binding.
+        // Leave their layout decisions to whole-partition compilation.
+        if call
+            .output_values()
+            .any(|v| !g.outputs().contains(&v) || !g.consumers(v).is_empty())
+        {
+            continue;
+        }
 
+        if unique_inputs(&call) && selection.commit(region, &mut skipped, || true) {
+            calls.push((p.anchor, call));
+        }
+    }
+    if !calls.is_empty() {
+        *g = selection
+            .rewrite_specialized::<emission::private::Kind, _>(
+                [],
+                |_| calls.into_iter(),
+                encoded_parameter,
+            )?
+            .finish()?
+            .into_owned();
+    }
+    Ok(())
+}
 #[cfg(test)]
 mod tests {
     use super::*;

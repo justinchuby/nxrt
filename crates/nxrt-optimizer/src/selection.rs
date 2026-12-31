@@ -426,7 +426,14 @@ impl<'a> Selection<'a> {
                 }
                 let mut found = false;
                 for &(user, slot) in &self.graph.uses(v) {
-                    if boundary.body.contains(&user) {
+                    // A shared view stays in the parent, but its inputs also
+                    // cross the replacement boundary on each bypassed edge.
+                    if boundary.body.contains(&user)
+                        || self
+                            .regions
+                            .get(&anchor)
+                            .is_some_and(|r| r.bypassed.iter().any(|&(_, p)| p == user))
+                    {
                         if !encoded(&node, self.graph.node(user), slot as usize) {
                             return false;
                         }
