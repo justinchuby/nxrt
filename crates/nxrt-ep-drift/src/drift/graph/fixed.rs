@@ -322,6 +322,97 @@ mod tests;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) use tests::check_replay;
 
+#[cfg(test)]
+const POINTWISE: &[(&str, bool)] = &[
+    ("Tanh", false),
+    ("Log", false),
+    ("Exp", false),
+    ("Abs", false),
+    ("Sign", false),
+    ("Neg", false),
+    ("Sqrt", false),
+    ("Sigmoid", false),
+    ("Reciprocal", false),
+    ("Relu", false),
+    ("Softplus", false),
+    ("Cos", false),
+    ("Sin", false),
+    ("Pow", true),
+    ("Add", true),
+    ("Mul", true),
+    ("Sub", true),
+    ("Div", true),
+    ("Min", true),
+    ("Max", true),
+    ("Swish", false),
+    ("Gelu", false),
+    ("Expm1", false),
+    ("Log1p", false),
+    ("LogCumSumExp", false),
+    ("SwiGLU", true),
+    ("GeGLU", true),
+];
+
+#[test]
+fn replay_checks_pointwise_ports_and_keeps_source_candidates() -> anyhow::Result<()> {
+    use nxrt_ir::static_shape;
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    g.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+    let [x, alpha, gain, y, z] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 2, 3, 5])));
+    for v in [x, alpha, gain] {
+        g.add_input(v);
+    }
+    g.insert_node(
+        snake::Snake {
+            x,
+            alpha,
+            gain,
+            output: y,
+        }
+        .into_node(),
+    );
+    g.add_output(z);
+    let wrong_shape = g.create_value(DataType::Float32, static_shape([1, 2, 3, 6]));
+    let wrong_type = g.create_value(DataType::Int32, static_shape([1, 2, 3, 5]));
+    for &(name, binary) in POINTWISE {
+        let args = if binary {
+            vec![Some(y), Some(x)]
+        } else {
+            vec![Some(y)]
+        };
+        let mut n = Node::new(NodeId(0), name, args, vec![z]);
+        let mut candidate = g.clone();
+        candidate.insert_node(n.clone());
+        assert!(plan::lowered(&candidate, true)?.is_some(), "{name}");
+        for output in [wrong_shape, wrong_type] {
+            n.set_output(0, Some(output));
+            assert!(plan::replay_standard(&g, &n).is_none(), "{name}");
+        }
+        n.set_output(0, Some(z));
+        n.set_input(0, None);
+        assert!(plan::replay_standard(&g, &n).is_none(), "{name}");
+        n.set_input(0, Some(y));
+        n.overload = "other".into();
+        assert!(plan::replay_standard(&g, &n).is_none(), "{name}");
+    }
+    for (op, rhs) in [("Sin", z), ("Sigmoid", y)] {
+        let mut candidate = g.clone();
+        candidate.insert_node(Node::new(NodeId(0), op, vec![Some(y)], vec![z]));
+        let w = candidate.create_value(DataType::Float32, static_shape([1, 2, 3, 5]));
+        candidate.insert_node(Node::new(
+            NodeId(0),
+            "Mul",
+            vec![Some(z), Some(rhs)],
+            vec![w],
+        ));
+        candidate.set_outputs(vec![w]);
+        assert!(plan::lowered(&candidate, true)?.is_none(), "{op}");
+    }
+    Ok(())
+}
+
 #[test]
 fn replay_checks_reduction_axis_and_arithmetic_ports() -> anyhow::Result<()> {
     use nxrt_ir::{TensorData, static_shape};

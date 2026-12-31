@@ -662,14 +662,7 @@ fn admits_float_operator(graph: &Graph, node: &Node, version: u64) -> bool {
         }
         "MaxPool" | "AveragePool" | "LpPool" => is_window_pool(node, version),
         "Dropout" => crate::dropout::Dropout::legacy_identity(node, version),
-        "Pow" => {
-            version >= 7
-                && node.attributes.is_empty()
-                && matches!(node.inputs(), [Some(_), Some(_)])
-        }
-        "Log" | "Exp" | "Tanh" => {
-            version >= 6 && node.attributes.is_empty() && matches!(node.inputs(), [Some(_)])
-        }
+        _ if pointwise(node, version).is_some() => true,
         _ if crate::region::Activation::piecewise_code(node, version).is_some() => {
             node.inputs().len() == if node.op_type == "PRelu" { 2 } else { 1 }
                 && node.inputs().iter().all(Option::is_some)

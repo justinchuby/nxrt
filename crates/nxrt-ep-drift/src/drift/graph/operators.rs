@@ -1,5 +1,57 @@
 //! Terminal operator dispatch after compound lowering.
 use super::*;
+/// Terminal FP32 primitives use the same name, version and arity checks
+/// when qualifying a reloaded graph and when emitting an ordinary graph.
+pub(super) enum Pointwise {
+    Unary(Unary),
+    Shader(u32),
+    Binary(Binary),
+}
+
+pub(super) fn pointwise(node: &Node, version: u64) -> Option<Pointwise> {
+    if !node.is_default_domain()
+        || !node.attributes.is_empty()
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !matches!(node.outputs(), [Some(_)])
+    {
+        return None;
+    }
+    let name = node.op_type.as_str();
+    match node.inputs() {
+        [Some(_)] => Some(Pointwise::Unary(match name {
+            "Tanh" if version >= 6 => Unary::Tanh,
+            "Log" if version >= 6 => Unary::Log,
+            "Exp" if version >= 6 => Unary::Exp,
+            "Abs" if version >= 6 => Unary::Abs,
+            "Sign" if version >= 9 => Unary::Sign,
+            "Neg" if version >= 6 => Unary::Neg,
+            "Sqrt" if version >= 6 => Unary::Sqrt,
+            "Sigmoid" if version >= 6 => Unary::Sigmoid,
+            "Reciprocal" | "Relu" | "Softplus" | "Cos" | "Sin" => {
+                let crate::Lowering::Elementwise { code, inputs: 1 } =
+                    crate::opcode(node, version)?
+                else {
+                    return None;
+                };
+                return Some(Pointwise::Shader(code));
+            }
+            _ => return None,
+        })),
+        [Some(_), Some(_)] if version >= 7 => Some(Pointwise::Binary(match name {
+            "Pow" => Binary::Pow,
+            "Add" => Binary::Add,
+            "Mul" => Binary::Mul,
+            "Sub" => Binary::Sub,
+            "Min" if version >= 8 => Binary::Min,
+            "Max" if version >= 8 => Binary::Max,
+            "Div" => Binary::Div,
+            _ => return None,
+        })),
+        _ => None,
+    }
+}
+
 fn emit_gemm(
     graph: &Graph,
     builder: &mut Builder,
@@ -856,6 +908,53 @@ pub(super) fn emit(
             ));
         }
     }
+    if let Some(primitive) = pointwise(node, version) {
+        return match (primitive, inputs) {
+            (Pointwise::Unary(op), [x]) => builder.unary(op, x),
+            (Pointwise::Shader(opcode), [x]) => {
+                let shader = crate::unary_shader::shader_source(opcode)?;
+                // SAFETY: this shared unary shader reads and writes the same checked geometry.
+                let result = unsafe {
+                    builder.shader(
+                        &shader,
+                        &[(c"input", x)],
+                        &[(c"output", tensor(graph, output)?)],
+                        None,
+                        None,
+                    )
+                }?;
+                Ok(result[0].clone())
+            }
+            (Pointwise::Binary(op), [a, b]) => {
+                let rhs = logical_shape(graph, node.input_values().nth(1).unwrap())?;
+                let shape = nxrt_ir::broadcast_shapes(&first, &rhs)
+                    .map_err(|error| unsupported(node, error))?;
+                if shape != logical_shape(graph, output)? {
+                    return Err(unsupported(
+                        node,
+                        "binary broadcast shape differs from the declaration",
+                    ));
+                }
+                if shape.len() > 4 {
+                    let (_, ports, _) =
+                        crate::folded_broadcast(&[&first, &rhs]).ok_or_else(|| {
+                            unsupported(node, "broadcast stride groups exceed device layout")
+                        })?;
+                    let left = builder.reshape(a, ports[0])?;
+                    let right = builder.reshape(b, ports[1])?;
+                    let result = broadcast_binary(builder, node, op, &left, &right)?;
+                    builder.reshape(&result, tensor(graph, output)?.shape())
+                } else {
+                    broadcast_binary(builder, node, op, a, b)
+                }
+            }
+            _ => Err(unsupported(
+                node,
+                "primitive input bindings differ from its declared ports",
+            )),
+        }
+        .map_err(|error| unsupported(node, error));
+    }
     let value = match (node.op_type.as_str(), inputs) {
         ("MatMul", [a, b]) if rank > 4 && attributes.is_empty() && version >= 1 => {
             let [left, right] = folded_product(graph, node)
@@ -994,40 +1093,6 @@ MAIN_FUNCTION($0) {{
                 .map(|mut outs| outs.pop().expect("matmul output"))
             } else {
                 builder.matmul(a, b)
-            }
-        }
-        (op @ ("Add" | "Mul" | "Sub" | "Div" | "Min" | "Max" | "Pow"), [a, b])
-            if attributes.is_empty()
-                && version >= if matches!(op, "Min" | "Max") { 8 } else { 7 } =>
-        {
-            let op = match node.op_type.as_str() {
-                "Pow" => Binary::Pow,
-                "Add" => Binary::Add,
-                "Mul" => Binary::Mul,
-                "Sub" => Binary::Sub,
-                "Min" => Binary::Min,
-                "Max" => Binary::Max,
-                _ => Binary::Div,
-            };
-            let rhs = logical_shape(graph, node.input_values().nth(1).unwrap())?;
-            let shape = nxrt_ir::broadcast_shapes(&first, &rhs)
-                .map_err(|error| unsupported(node, error))?;
-            if shape != logical_shape(graph, output)? {
-                return Err(unsupported(
-                    node,
-                    "binary broadcast shape differs from the declaration",
-                ));
-            }
-            if shape.len() > 4 {
-                let (_, ports, _) = crate::folded_broadcast(&[&first, &rhs]).ok_or_else(|| {
-                    unsupported(node, "broadcast stride groups exceed device layout")
-                })?;
-                let left = builder.reshape(a, ports[0])?;
-                let right = builder.reshape(b, ports[1])?;
-                let result = broadcast_binary(builder, node, op, &left, &right)?;
-                builder.reshape(&result, tensor(graph, output)?.shape())
-            } else {
-                broadcast_binary(builder, node, op, a, b)
             }
         }
         ("Gelu", [x]) | ("GeGLU", [x, _])
@@ -1199,36 +1264,6 @@ MAIN_FUNCTION($0) {{
                 )
             }?;
             Ok(result[0].clone())
-        }
-        ("Reciprocal" | "Relu" | "Softplus" | "Cos" | "Sin", [x])
-            if attributes.is_empty()
-                && let Some(crate::Lowering::Elementwise {
-                    code: opcode,
-                    inputs: 1,
-                }) = crate::opcode(node, version) =>
-        {
-            let shader = crate::unary_shader::shader_source(opcode)?;
-            // SAFETY: this shared unary shader reads and writes the same checked geometry.
-            let result = unsafe {
-                builder.shader(
-                    &shader,
-                    &[(c"input", x)],
-                    &[(c"output", tensor(graph, output)?)],
-                    None,
-                    None,
-                )
-            }?;
-            Ok(result[0].clone())
-        }
-        ("Tanh", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Tanh, x),
-        ("Log", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Log, x),
-        ("Exp", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Exp, x),
-        ("Abs", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Abs, x),
-        ("Sign", [x]) if attributes.is_empty() && version >= 9 => builder.unary(Unary::Sign, x),
-        ("Neg", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Neg, x),
-        ("Sqrt", [x]) if attributes.is_empty() && version >= 6 => builder.unary(Unary::Sqrt, x),
-        ("Sigmoid", [x]) if attributes.is_empty() && version >= 6 => {
-            builder.unary(Unary::Sigmoid, x)
         }
         ("Softmax", [x])
             if version >= 13

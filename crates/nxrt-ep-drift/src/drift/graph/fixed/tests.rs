@@ -583,3 +583,84 @@ fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<(
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_snake_with_standard_pointwise_consumers() -> anyhow::Result<()> {
+    // Fan out a real private winner. Every consumer is observable, so an
+    // omitted dispatch or a port-order change is visible after ONNX reload.
+    let mut g = snake_graph(1);
+    let x = g.inputs()[0];
+    let y = g.remove_output(0);
+    for &(name, binary) in POINTWISE {
+        let args = if binary {
+            vec![Some(y), Some(x)]
+        } else {
+            vec![Some(y)]
+        };
+        let z = g.create_value(DataType::Float32, static_shape([1, 2, 3, 5]));
+        g.insert_node(Node::new(NodeId(0), name, args, vec![z]));
+        g.add_output(z);
+    }
+    check_replay(g, crate::fusion::Rules::DriftSnake, "Snake", |exe| {
+        // With alpha = pi/2 and unit gain, Snake maps 0.5 to 1 and
+        // 1 to 2. These exact targets also give independent GELU references.
+        let mut data = vec![
+            (0..30).map(|i| if i % 2 == 0 { 0.5 } else { 1. }).collect(),
+            vec![std::f32::consts::FRAC_PI_2; 5],
+            vec![1.; 5],
+        ];
+        data.extend(POINTWISE.iter().map(|_| vec![f32::NAN; 30]));
+        host_run(
+            exe,
+            &mut data,
+            &[0, 1, 2],
+            &(3..3 + POINTWISE.len()).collect::<Vec<_>>(),
+        )?;
+        for ((name, _), values) in POINTWISE.iter().zip(&data[3..]) {
+            for (index, &actual) in values.iter().enumerate() {
+                let x = data[0][index];
+                let y = 2. * x;
+                let sigmoid = 1. / (1. + (-y).exp());
+                let gelu = if index % 2 == 0 {
+                    0.841_344_8
+                } else {
+                    1.954_499_7
+                };
+                let want = match *name {
+                    "Tanh" => y.tanh(),
+                    "Log" => y.ln(),
+                    "Sub" => y - x,
+                    "Exp" => y.exp(),
+                    "Abs" | "Relu" | "Max" | "LogCumSumExp" => y,
+                    "Min" => x,
+                    "Sign" => 1.,
+                    "Sqrt" => y.sqrt(),
+                    "Reciprocal" => y.recip(),
+                    "Pow" => y.powf(x),
+                    "Mul" => y * x,
+                    "Div" => y / x,
+                    "Neg" => -y,
+                    "Sigmoid" => sigmoid,
+                    "Swish" => y * sigmoid,
+                    "SwiGLU" => y * sigmoid * x,
+                    "Softplus" => y.exp().ln_1p(),
+                    "Cos" => y.cos(),
+                    "Sin" => y.sin(),
+                    "Add" => y + x,
+                    "Gelu" => gelu,
+                    "GeGLU" => gelu * x,
+                    "Expm1" => y.exp_m1(),
+                    "Log1p" => y.ln_1p(),
+                    _ => unreachable!(),
+                };
+                assert!(
+                    (actual - want).abs() < 2e-5,
+                    "{name}[{index}] got {actual}, expected {want}"
+                );
+            }
+        }
+        Ok(())
+    })?;
+    Ok(())
+}

@@ -151,7 +151,8 @@ jobs:
           LIBGL_ALWAYS_SOFTWARE: "true"
           NXRT_ML_DRIFT_TEST_DEVICE: opengl_es
         run: |
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          export NXRT_ML_DRIFT_TEST_PLUGIN
+          NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           for test in strict_matrix_admission strict_cdist_and_inverse strict_matrix_cpu_fallback strict_tensor_scatter strict_rms_admission strict_projection_accounting strict_recurrent_admission strict_narrow_swish strict_range strict_session strict_numeric_cast; do
             log="drift-artifacts/${test//_/-}.log"
             cargo test --locked --release -p nxrt-ep-drift \
@@ -240,10 +241,25 @@ jobs:
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
+          replay_tests=(
+            drift::graph::fixed::elements_pair::tests::metal_reloaded_elements_pair_checks_signed_positions
+            drift::graph::fixed::streams::tests::metal_stream_and_visibility_replay
+            drift::graph::fixed::tensor_pair::tests::metal_reloaded_tensor_pair_checks_both_caches
+            drift::graph::fixed::tests::metal_reloaded_gated_rms_preserves_head_order_and_range
+            drift::graph::fixed::tests::metal_reloaded_permuted_gate_checks_both_views
+            drift::graph::fixed::tests::metal_reloaded_projection_pair_keeps_both_outputs
+            drift::graph::fixed::tests::metal_reloaded_snake_runs_both_kernels_without_discovery
+            drift::graph::fixed::tests::metal_reloaded_snake_with_standard_pointwise_consumers
+            drift::graph::fixed::tests::metal_reloaded_sum_squares_preserves_normalization
+          )
+          cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
+            --ignored --exact --test-threads=1 "${replay_tests[@]}" | tee drift-artifacts/replay-metal.log
+          grep -F "test result: ok. ${#replay_tests[@]} passed; 0 failed" drift-artifacts/replay-metal.log
           python3 .github/scripts/check_drift_metal_archive.py \
             cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
-          export NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
+          export NXRT_ML_DRIFT_TEST_PLUGIN
+          NXRT_ML_DRIFT_TEST_PLUGIN="$(python -c 'import nxrt_ep_drift as ep; print(ep.get_library_path())')"
           for test in strict_rms_admission strict_half_filter_keeps_fp32_activation_bits strict_high_rank_constant_pad strict_packed_spatial_convolutions strict_residual_group_swish; do
             cargo test --locked --release -p nxrt-ep-drift --test strict_session -- \
               "$test" --exact --ignored --nocapture | tee "drift-artifacts/$test.log"

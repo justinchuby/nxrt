@@ -168,3 +168,9 @@ the restored graph. Keep physical filter packing in the binding stage.
 Install disjoint calls and their opset with the checked graph transaction
 when editing the caller's graph. Keep multi-stage binding edits on the
 isolated compiler revision until final validation.
+
+Use the same terminal primitive decoder for ordinary emission and private
+graph replay. Verify residual operand and result shapes on the decoded graph.
+Preserve source opportunities when only part of a graph has been lowered.
+Extend the pointwise host matrix, the Metal numerical reference and the
+exact replay test list in drift-ep.yml together.
