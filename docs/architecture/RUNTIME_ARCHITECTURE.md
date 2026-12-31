@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:09:45-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T08:13:27-08:00`
 
 **Any Model, Anywhere.**
 
@@ -590,6 +590,27 @@ constant identity, target, compiler/ABI compatibility, numerical options
 and guards before reuse. Rebuild on a miss where permitted. Explain the
 incompatibility if deployment requires a specific artifact. Never distribute
 live request state, addresses or ownership grants as compiled code.
+
+### When the next resource is uncertain
+
+A diffusion workflow can expose the next decoder before its inputs are
+ready. In a mixture-of-experts layer, the next weight demand becomes
+certain only when the router runs. Both cases can use optional preparation
+under the same resource budget. Required work must retain a path to progress.
+
+```text
+Preparation       prove legal regions, kernels and weight ranges
+                                 │
+Between windows   admit residency and replica changes ◄── measured stalls
+                                 │                             ▲
+Per dispatch      resolve actual routes → compute → combine ───┘
+```
+
+In the [MoE design](decisions/moe.md), prediction can start a transfer.
+Only the model's route authorizes a contribution. An execution provider
+can keep a fully resident layer fused or use a prepared dispatch table
+without involving a host scheduler on every token. A model that benefits
+from neither prediction nor adaptation needs no predictor or history.
 
 ## Questions for a design review
 
