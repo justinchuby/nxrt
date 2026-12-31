@@ -1496,7 +1496,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         );
     }
     for name in ["PairwiseDistance", "PairwiseSquaredDistance"] {
-        rec.register(
+        rec.register_native_only(
             OpKey::new(name, nxrt_ir::RUNTIME_DOMAIN, 1),
             nxrt_ep_api::WorkspacePlanning::None,
             Box::new(matrix_ops::Factory),
@@ -1562,7 +1562,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         OpKey::new("MatMulNBits", nxrt_ir::RUNTIME_DOMAIN, 1),
         OpKey::new(crate::optimizer::POST_BIAS, crate::optimizer::CPU_DOMAIN, 1),
     ] {
-        rec.register(
+        rec.register_native_only(
             key,
             nxrt_ep_api::WorkspacePlanning::Metadata,
             Box::new(matmul_nbits::MatMulNBitsFactory::new(
@@ -1686,7 +1686,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // The optimizer's `MatMul + Add(bias)` fusion emits `FusedMatMulBias` in the
     // CPU domain; bind its kernel there so dispatch resolves the fused op by
     // (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add.
-    rec.register(
+    rec.register_native_only(
         OpKey::new("FusedMatMulBias", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_matmul_bias::FusedMatMulBiasFactory::new(
@@ -1698,7 +1698,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // the CPU domain; bind its kernel there so dispatch resolves the fused
     // op by (domain, op_type). It reuses the shared MatMul GEMM + broadcast-Add
     // + elementwise Relu.
-    rec.register(
+    rec.register_native_only(
         OpKey::new("FusedGemm", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_gemm::FusedGemmFactory::new(
@@ -1711,7 +1711,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // kernel there so dispatch resolves the fused op by (domain, op_type). It
     // reuses the shared MatMul GEMM (twice), broadcast-Add (mask) and the
     // extracted last-axis softmax helper.
-    rec.register(
+    rec.register_native_only(
         OpKey::new("FusedAttention", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(fused_attention::FusedAttentionFactory::new(backend)),
@@ -1780,7 +1780,7 @@ pub(crate) fn build_cpu_registry_with_resources(
     // `BlockwiseEmbedding`: block-quantized embedding gather
     // (the Qwen3.5 `embed_tokens` table is uint8 with `bits = 8`). Shape-driven,
     // dequantizes on the fly to the graph's activation dtype.
-    rec.register(
+    rec.register_native_only(
         OpKey::new("BlockwiseEmbedding", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(gather_block_quantized::GatherBlockQuantizedFactory),
@@ -1813,22 +1813,22 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(attention::StorageAttentionFactory),
     );
-    rec.register(
+    rec.register_native_only(
         OpKey::new("ChannelGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(contrib_fused::ChannelGeluFactory),
     );
-    rec.register(
+    rec.register_native_only(
         OpKey::new("ChannelTanhGelu", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(contrib_fused::ChannelTanhGeluFactory),
     );
-    rec.register(
+    rec.register_native_only(
         OpKey::new("GuardedSwish", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(contrib_fused::GuardedSwishFactory),
     );
-    rec.register(
+    rec.register_native_only(
         OpKey::new("ResidualLayerNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(contrib_fused::SkipLayerNormFactory),
@@ -1838,7 +1838,7 @@ pub(crate) fn build_cpu_registry_with_resources(
         nxrt_ep_api::WorkspacePlanning::Metadata,
         Box::new(contrib_fused::SimplifiedLayerNormFactory),
     );
-    rec.register(
+    rec.register_native_only(
         OpKey::new("ResidualRmsNormalization", nxrt_ir::RUNTIME_DOMAIN, 1),
         nxrt_ep_api::WorkspacePlanning::None,
         Box::new(skip_simplified_layernorm::SkipSimplifiedLayerNormFactory),
