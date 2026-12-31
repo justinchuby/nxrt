@@ -354,9 +354,8 @@ fn empty_output_retains_host_and_descriptor_validation_without_reading_weights()
 
 #[test]
 fn zero_contraction_retains_bias_and_relu_without_a_matrix_lane() {
-    let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
-    node.attributes
-        .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
+    let node = Node::new(NodeId(0), crate::optimizer::CONV_RELU, vec![], vec![])
+        .with_domain(crate::optimizer::CPU_DOMAIN);
     let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
         .create(&node, &[vec![2, 0, 3, 3], vec![2, 0, 1, 1]])
         .unwrap();

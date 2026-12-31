@@ -22,6 +22,66 @@ fn default_registry_keeps_its_native_conv() {
     );
 }
 
+#[test]
+fn private_relu_checks_geometry_ports_revision_and_plugin_visibility() {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, ValueId, static_shape};
+    let registry = nxrt_ep_cpu::kernels::build_cpu_registry().unwrap();
+    let domain = "pkg.nxrt._private.cpu";
+    let mut node = Node::new(
+        NodeId(0),
+        "ConvRelu",
+        vec![Some(ValueId(0)), Some(ValueId(1))],
+        vec![ValueId(3)],
+    )
+    .with_domain(domain);
+    assert!(
+        !registry
+            .plugin_keys()
+            .any(|k| k.domain == domain && k.op_type == "ConvRelu")
+    );
+    assert!(registry.lookup_node(&node, 2).is_none());
+    let factory = registry.lookup_node(&node, 1).unwrap();
+    let shapes = [static_shape([1, 2, 4, 4]), static_shape([4, 2, 1, 1])];
+    assert!(
+        factory
+            .unsupported_reason(&node, 1, &shapes, &[DataType::Float32; 2])
+            .is_none()
+    );
+    assert!(
+        factory
+            .unsupported_reason(&node, 1, &shapes, &[DataType::Float16; 2])
+            .is_some()
+    );
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2]));
+    assert!(
+        factory
+            .unsupported_reason(&node, 1, &shapes, &[DataType::Float32; 2])
+            .is_some()
+    );
+    assert!(
+        factory
+            .create(&node, &[vec![1, 2, 4, 4], vec![4, 2, 1, 1]])
+            .is_err()
+    );
+    node.attributes.clear();
+    node.set_input(1, None);
+    assert!(registry.lookup_node(&node, 1).is_none());
+    node.set_input(1, Some(ValueId(1)));
+    node.attributes
+        .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
+    assert!(registry.lookup_node(&node, 1).is_none());
+    node.set_domain("");
+    node.op_type = "Conv".into();
+    assert!(
+        registry
+            .lookup("Conv", "", 29)
+            .unwrap()
+            .create(&node, &[vec![1, 2, 4, 4], vec![4, 2, 1, 1]])
+            .is_err()
+    );
+}
+
 mod numeric {
     use nxrt_ep_api::{DeviceId, DevicePtr, DevicePtrMut, KernelFactory, TensorMut, TensorView};
     use nxrt_ep_cpu::kernels::conv::ConvFactory;
@@ -78,8 +138,9 @@ mod numeric {
                 }),
             );
             if relu {
-                node.attributes
-                    .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
+                node.set_domain("pkg.nxrt._private.cpu");
+                node.op_type = "ConvRelu".into();
+                node.version = Some(1);
             }
             node
         }

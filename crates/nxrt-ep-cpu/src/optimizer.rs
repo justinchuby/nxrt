@@ -345,6 +345,36 @@ impl Default for MatMulNBitsBiasFusion {
 }
 
 pub(crate) const CPU_DOMAIN: &str = "pkg.nxrt._private.cpu";
+pub(crate) const CONV_RELU: &str = "ConvRelu";
+
+// Only carry Conv geometry on the wire. The epilogue is part of the
+// operator identity and cannot be inferred from an arbitrary annotation.
+pub(crate) fn conv_geometry_attributes(node: &Node, spatial: usize) -> bool {
+    if node.attr("pads").is_some()
+        && node
+            .attr("auto_pad")
+            .is_some_and(|p| p.as_str() != Some("NOTSET"))
+    {
+        return false;
+    }
+    node.attributes
+        .iter()
+        .all(|(key, value)| match key.as_str() {
+            "auto_pad" => matches!(
+                value.as_str(),
+                Some("NOTSET" | "SAME_UPPER" | "SAME_LOWER" | "VALID")
+            ),
+            "group" => value.as_int().is_some_and(|v| v > 0),
+            "pads" => value
+                .as_ints()
+                .is_some_and(|v| v.len() == 2 * spatial && v.iter().all(|&p| p >= 0)),
+            "kernel_shape" | "dilations" | "strides" => value
+                .as_ints()
+                .is_some_and(|v| v.len() == spatial && v.iter().all(|&p| p > 0)),
+            _ => false,
+        })
+}
+
 pub(crate) const POST_BIAS: &str = "MatMulNBitsBias";
 
 impl OptimizationPass for MatMulNBitsBiasFusion {
@@ -673,9 +703,8 @@ impl GateUpCandidate {
 /// `W'[c] = a[c]*W[c]` and `B'[c] = a[c]*(B[c]-mean[c]) + beta[c]`. ORT folds BN
 /// this way in its `nchwc_transformer`, eliminating a full-tensor BN kernel per
 /// convolution (which profiling showed dominates ResNet/MobileNet inference on
-/// the native EP). A trailing `Relu` is folded into the Conv's `activation`
-/// attribute, which the native Conv epilogue applies for
-/// free.
+/// the native EP). A private ConvRelu call requests the existing CPU
+/// epilogue. Portable export keeps Relu as a standard operation.
 ///
 /// The match is purely structural and only fires when BN's scale/B/mean/var (and
 /// the Conv weight/bias) are constant `Float32` initializers, so it is a general
@@ -709,12 +738,23 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                     let conv = capture_node(&matched, "conv")?;
                     let bn_output = capture_value(&matched, "bn")?;
                     let output = capture_value(&matched, "out")?;
+                    let Some(&Some(x)) = graph.node(conv).inputs().first() else {
+                        continue;
+                    };
                     let mut region = vec![conv, bn];
                     let mut relu = None;
                     if output != bn_output {
                         let id = capture_node(&matched, "out")?;
                         let node = graph.node(id);
-                        if private_reader(graph, bn_output) == Some(id)
+                        if cfg!(feature = "ops-cnn")
+                            && !ctx.requires_serializable_graph()
+                            && graph.opset_import(CPU_DOMAIN).is_none_or(|v| v == 1)
+                            && private_reader(graph, bn_output) == Some(id)
+                            && conv_geometry_attributes(graph.node(conv), 2)
+                            && graph.value(output).tensor_dtype() == Some(DataType::Float32)
+                            && [x, output].into_iter().all(|v| {
+                                graph.value(v).tensor_shape().is_some_and(|s| s.len() == 4)
+                            })
                             && node.attributes.is_empty()
                             && node.overload.is_empty()
                             && !node.has_runtime_artifact()
@@ -723,14 +763,12 @@ impl OptimizationPass for ConvBatchNormActivationFusion {
                             relu = Some((id, output));
                         }
                     }
-                    if let Some(&Some(x)) = graph.node(conv).inputs().first() {
-                        batch.offer(
-                            region,
-                            &[Some(x)],
-                            &[relu.map_or(bn_output, |(_, v)| v)],
-                            (bn, conv, relu),
-                        )?;
-                    }
+                    batch.offer(
+                        region,
+                        &[Some(x)],
+                        &[relu.map_or(bn_output, |(_, v)| v)],
+                        (bn, conv, relu),
+                    )?;
                 }
                 Ok(())
             },
@@ -775,6 +813,15 @@ impl ConvBnFusion {
         let bn_output = bn.outputs()[0]?;
 
         let conv = graph.try_node(conv_id)?;
+        // The affine transform removes an intermediate store. Folding it
+        // across a narrow Conv would change rounding before normalization.
+        if conv
+            .input_values()
+            .chain([conv_output, bn_output])
+            .any(|v| graph.value(v).tensor_dtype() != Some(DataType::Float32))
+        {
+            return None;
+        }
         if conv
             .input_values()
             .skip(1)
@@ -935,8 +982,10 @@ impl ConvBnFusion {
         conv.set_input(1, Some(weight_value));
         conv.set_input(2, Some(bias_value));
         if self.relu.is_some() {
-            conv.attributes
-                .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
+            conv.set_domain(CPU_DOMAIN);
+            conv.op_type = CONV_RELU.into();
+            conv.version = Some(1);
+            graph.ensure_opset_import(CPU_DOMAIN, 1);
         }
         // Keep the final value ID, name and declared metadata: it may be an
         // ORT output or a lexical capture, not just a positional consumer.
@@ -2105,6 +2154,38 @@ mod tests {
     }
 
     #[test]
+    fn portable_or_incompatible_conv_keeps_standard_activation() {
+        for portable in [false, true] {
+            let (mut g, id) = conv_bn_graph(
+                &[1.; 27],
+                &[1, 3, 3, 3],
+                None,
+                &[1.],
+                &[0.],
+                &[0.],
+                &[1.],
+                1e-5,
+                true,
+            );
+            let mut ctx = PassContext::new();
+            if portable {
+                ctx = ctx.with_serializable_graph();
+            } else {
+                g.set_opset_import(super::CPU_DOMAIN, 2);
+            }
+            ConvBatchNormActivationFusion::new()
+                .run(&mut g, &ctx)
+                .unwrap();
+            assert_eq!(count(&g, "Conv"), 1);
+            assert_eq!(count(&g, "Relu"), 1);
+            assert_eq!(count(&g, "BatchNormalization"), 0);
+            assert!(g.node(id).attr("activation").is_none());
+            assert_eq!(g.opset_import(super::CPU_DOMAIN), (!portable).then_some(2));
+        }
+    }
+
+    #[cfg(feature = "ops-cnn")]
+    #[test]
     fn folds_conv_bn_relu_into_conv() {
         // Two output channels, 3 input channels, 3x3 kernel.
         let out_ch = 2usize;
@@ -2142,13 +2223,11 @@ mod tests {
 
         assert_eq!(count(&graph, "BatchNormalization"), 0, "BN folded away");
         assert_eq!(count(&graph, "Relu"), 0, "Relu folded into activation");
-        assert_eq!(count(&graph, "Conv"), 1);
-
         let conv = graph.node(conv_id);
-        assert_eq!(
-            conv.attr("activation").and_then(Attribute::as_str),
-            Some("Relu")
-        );
+        assert_eq!(conv.domain(), super::CPU_DOMAIN);
+        assert_eq!(conv.op_type, super::CONV_RELU);
+        assert_eq!(graph.effective_opset(conv), Some(1));
+        assert!(conv.attr("activation").is_none());
         let folded_w = read_f32_initializer(&graph, conv.inputs()[1].unwrap());
         let folded_b = read_f32_initializer(&graph, conv.inputs()[2].unwrap());
 

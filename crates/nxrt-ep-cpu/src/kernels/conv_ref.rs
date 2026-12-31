@@ -211,11 +211,24 @@ fn contiguous_strides(shape: &[usize]) -> Vec<usize> {
 impl KernelFactory for ConvFactory {
     fn unsupported_reason(
         &self,
-        _node: &Node,
+        node: &Node,
         _opset: u64,
         shapes: &[nxrt_ir::Shape],
-        _input_dtypes: &[DataType],
+        input_dtypes: &[DataType],
     ) -> Option<String> {
+        if node.attr("activation").is_some() {
+            return Some("Conv: use a separate Relu instead of the activation attribute".into());
+        }
+        if node.domain() == crate::optimizer::CPU_DOMAIN
+            && (!(2..=3).contains(&shapes.len())
+                || !matches!(shapes[0].len(), 3 | 4)
+                || !crate::optimizer::conv_geometry_attributes(node, shapes[0].len() - 2)
+                || shapes.get(2).is_some_and(|s| s.len() != 1)
+                || input_dtypes.len() != shapes.len()
+                || input_dtypes.iter().any(|&t| t != DataType::Float32))
+        {
+            return Some("ConvRelu requires FP32 NCL or NCHW with matching Conv geometry and optional vector bias. Use standard Conv and Relu for other layouts.".into());
+        }
         super::conv_rank::claim_rejection(shapes)
     }
 
@@ -232,6 +245,25 @@ impl KernelFactory for ConvFactory {
             )));
         }
         let spatial_rank = x_shape.len() - 2;
+        let relu = node.domain() == crate::optimizer::CPU_DOMAIN
+            && node.op_type == crate::optimizer::CONV_RELU;
+        if node.attr("activation").is_some()
+            || (relu
+                && (!matches!(spatial_rank, 1 | 2)
+                    || !crate::optimizer::conv_geometry_attributes(node, spatial_rank)
+                    || node.version.is_some_and(|v| v != 1)
+                    || !node.overload.is_empty()
+                    || node.has_runtime_artifact()
+                    || shapes.len() > 3
+                    || shapes
+                        .get(2)
+                        .is_some_and(|bias| bias.as_slice() != [w_shape[0]])))
+        {
+            return Err(EpError::KernelFailed(format!(
+                "Invalid {} geometry or activation for X={x_shape:?}, W={w_shape:?}. Use standard Conv attributes and a separate Relu for portable graphs.",
+                node.op_type
+            )));
+        }
         let group = node.attr("group").and_then(Attribute::as_int).unwrap_or(1);
         if group <= 0 {
             return Err(EpError::KernelFailed(format!(
@@ -278,10 +310,6 @@ impl KernelFactory for ConvFactory {
         )?;
         let mut output_shape = vec![x_shape[0], output_channels];
         output_shape.extend(output_spatial);
-        let relu = matches!(
-            node.attr("activation").and_then(Attribute::as_str),
-            Some("Relu")
-        );
         let geometry = if spatial_rank == 1 {
             ConvGeometry::D2(Conv2dGeometry {
                 x: [x_shape[0], x_shape[1], 1, x_shape[2]],
@@ -342,6 +370,11 @@ impl ConvKernel {
     ) -> Result<Option<&'a TensorView<'b>>> {
         check_arity(OP, inputs, outputs, 2, 3, 1)?;
         let dtype = outputs[0].dtype;
+        if self.relu && dtype != DataType::Float32 {
+            return Err(EpError::KernelFailed(format!(
+                "ConvRelu requires FP32, got {dtype:?}. Keep Conv and Relu separate to preserve intermediate rounding."
+            )));
+        }
         let bias = inputs
             .get(2)
             .filter(|view| view.dtype != DataType::Undefined);
@@ -3069,9 +3102,8 @@ mod tests {
         let x: Vec<f32> = (0..48).map(|i| (i as f32 - 24.0) / 12.0).collect();
         let w: Vec<f32> = (0..54).map(|i| ((i % 7) as f32 - 3.0) / 3.0).collect();
         let bias = vec![-5.0, 5.0];
-        let mut node = Node::new(NodeId(0), OP, vec![], vec![]);
-        node.attributes
-            .insert("activation".into(), Attribute::String(b"Relu".to_vec()));
+        let node = Node::new(NodeId(0), crate::optimizer::CONV_RELU, vec![], vec![])
+            .with_domain(crate::optimizer::CPU_DOMAIN);
         let kernel = ConvFactory::new(crate::backend::CpuBackend::from_env().unwrap())
             .create(&node, &[x_shape.to_vec(), w_shape.to_vec()])
             .unwrap();

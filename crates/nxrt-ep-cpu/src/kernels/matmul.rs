@@ -11458,6 +11458,9 @@ mod weight_cache_accounting {
                 NoWeightCache("owns a separately governed packed-weight cache")
             }
 
+            crate::optimizer::CONV_RELU => NoWeightCache(
+                "uses the Conv workspace and borrows folded filters from graph initializers",
+            ),
             "GatedCausalConvWithState" => NoWeightCache(
                 "borrows the depthwise filter and keeps channel tiles on the execution stack",
             ),
