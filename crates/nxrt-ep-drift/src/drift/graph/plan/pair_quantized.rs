@@ -58,13 +58,10 @@ impl Discovery<'_> {
                 node,
                 &self.layout.skipped_views,
             ) {
-                if !admit!(
-                    DriftQ8ScalarGate,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    node.id(),
-                    [gated.proj]
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(node.id(), [gated.proj]),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftQ8ScalarGate, api),
                 ) {
                     continue;
                 }
@@ -186,13 +183,10 @@ impl Discovery<'_> {
                 }) {
                     continue;
                 }
-                if !admit!(
-                    DriftQ8VectorGate,
-                    api,
-                    self.layout.selection,
-                    self.layout.skipped_views,
-                    nid,
-                    ig.skipped.iter().copied()
+                if !self.layout.selection.commit(
+                    selection::Candidate::new(nid, ig.skipped.iter().copied()),
+                    &mut self.layout.skipped_views,
+                    || enabled!(DriftQ8VectorGate, api),
                 ) {
                     continue;
                 }

@@ -205,8 +205,6 @@ operators! {
     HalfPair(Q8HalfPair) => |ep, id, value| ep.half_pair(id, value);
     ScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.scatter_pair(value);
     TensorScatterPair((NodeId, NodeId)) => |ep, _id, value| ep.tensor_scatter_pair(value);
-    GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
-    InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));
     LinearAttention(plan::Recurrence) => |ep, id, payload| ep.recurrence(id, payload);
     SparseAttention((crate::attention::AttentionSpec,(ValueId,usize))) => |ep, id, (spec, sparse)| ep.attention(id, spec, Some(sparse));

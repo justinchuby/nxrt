@@ -4,14 +4,42 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod q8_gate;
+pub(crate) use q8_gate::FuseQ8Gate;
+pub(super) use q8_gate::GatedProjection;
 mod packed_swiglu;
 pub(crate) use packed_swiglu::{FusePacked, FuseRouter};
 pub(super) use packed_swiglu::{Packed, Routed};
 mod gated_rms;
-pub(super) use gated_rms::{GateLayout, GatedNorm, encoded_parameter};
+pub(super) use gated_rms::{GateLayout, GatedNorm};
 mod permuted_gate;
 pub(super) use permuted_gate::PermutedGate;
+fn unique_inputs(n: &Node) -> bool {
+    n.inputs()
+        .iter()
+        .enumerate()
+        .all(|(i, v)| v.is_some() && !n.inputs()[..i].contains(v))
+}
+
+// The source matcher verified each view and slice. Only their shape
+// parameters are represented by the serialized head mapping and range.
+pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
+    if call.op_type == "Q8GatedProjection" {
+        return call.attr("input_gate").and_then(nxrt_ir::Attribute::as_int) == Some(1)
+            && source.is_default_domain()
+            && source.op_type == "Reshape"
+            && slot == 1;
+    }
+    call.op_type == "GatedRMS"
+        && source.is_default_domain()
+        && matches!(
+            (source.op_type.as_str(), slot),
+            ("Reshape", 1) | ("Slice", 1..=4)
+        )
+}
+
 pub(super) enum Kernel {
+    ProjectionGate(GatedProjection),
     Packed(Packed),
     Routed(Routed),
     Gated(GatedNorm),
@@ -29,6 +57,8 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
         }
+        "Q8GatedProjection" => select_typed_node(&[q8_gate::Project], graph, n, graph)
+            .map(|k| Kernel::ProjectionGate(k.op)),
         "PackedSwiGLU" => select_typed_node(&[packed_swiglu::Banks], graph, n, graph)
             .map(|k| Kernel::Packed(k.op)),
         "Q8SwiGLURouter" => select_typed_node(&[packed_swiglu::Router], graph, n, graph)

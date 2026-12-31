@@ -82,3 +82,8 @@ activation arithmetic. Check both bank lengths against the logical shape and
 validate inherited opsets at placement and kernel creation. Probe the full
 provider pass order as well as the compiler. Keep unrelated projections
 available to the parallel pass and ablate the graph and kernel separately.
+
+Keep input and output gates distinct when lowering packed projections.
+Validate the actual shape tensor before absorbing a view. Preserve live
+products and leave stream writeback inputs eligible for shared-down fusion.
+Count a gate kernel only when its own dispatch survives the final schedule.
