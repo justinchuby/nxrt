@@ -753,6 +753,7 @@ struct NxrtStatus *nxrt_upload_next(const struct NxrtStreamRun *run,
  Supply a v3 generation interface on a prepared tensor program to receive
  token events. Set render_text to 1 for generated UTF-8 replacement snapshots
  or 2 to include the prompt. Use 0 for IDs only.
+ Set max_new to zero to validate and finish without executing a graph.
  Pass null chat for a raw prompt. With chat options, supply a named v3
  interface and a UTF-8 JSON array of role/content messages in prompt.
  Pass a UTF-8 JSON sampling object to replace the package policy for this

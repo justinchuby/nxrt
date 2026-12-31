@@ -176,7 +176,10 @@ policy overrides and output limits. Use `TokenPrompt::Ids` for encoded input
 or `TokenPrompt::Text` with a positive token ceiling to encode on the owner.
 The ceiling applies to the resulting token count. Omitting the per-call
 program budget uses the finite tensor budget. The finite and streaming APIs
-share one selector loop.
+share one selector loop. With a zero selection limit, a valid request
+completes without consuming rows or publishing token events. The output
+queue still needs positive limits but need not fit a token event.
+
 A `TokenEvent` carries the selected ID, the number of input rows consumed
 before that selection and a stop flag. A stop ID is visible and is never
 fed back. Set `TokenStream.rendering` to `TokenRendering::Generated` for the

@@ -156,7 +156,10 @@ stop ID. Report the selected stop ID and terminal status to the caller,
 omit it from generated text and do not feed it back automatically.
 For scores [0, 4, 4] select ID 1. With stop IDs [2], scores [0, 1, 4]
 yield terminal ID 2, unchanged text and no additional consumed input. A zero
-generation budget publishes no generated tokens. Check the exact cursor
+generation budget validates the prompt, row bounds and selection policy,
+then completes without executing a graph or drawing a token. The result
+has zero consumed rows and no stop ID. A stream publishes only its
+terminal outcome. Check the exact cursor
 at the last consumed input before continuation. Keep prompt rendering
 and tool syntax outside the step registry.
 

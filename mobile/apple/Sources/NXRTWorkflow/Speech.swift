@@ -672,8 +672,8 @@ private func startTokens(_ model: Model, key: String, prompt: String, maxPromptT
                              maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
                              outputBytes: Int, rendering: TokenRendering = .ids, chat: ChatOptions? = nil) async throws -> StreamRun {
   guard !key.utf8.contains(0) else { throw NXRTError("Remove NUL from the generation key.") }
-  guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
-    throw NXRTError("Choose positive completion token and queue limits.")
+  guard maxPromptTokens > 0, maxNewTokens >= 0, queueItems > 0, outputBytes > 0 else {
+    throw NXRTError("Use nonnegative maxNewTokens and positive prompt and queue limits.")
   }
   return try await model.worker.perform { model in
     var handle: OpaquePointer?

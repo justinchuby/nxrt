@@ -128,8 +128,13 @@ private fun checkGeneration(context: Context) {
                 check(before.contentEquals(floatArrayOf(0f, 1f, 0f)))
                 runBlocking {
                     withTimeout(15_000) {
-                        fun events(policy: String? = null, prompt: String = "a") =
-                            prepared.tokens(prompt, key, 1, 4, queueItems = 1, samplingJson = policy)
+                        fun events(policy: String? = null, prompt: String = "a", limit: Int = 4) =
+                            prepared.tokens(prompt, key, 1, limit, queueItems = 1, samplingJson = policy)
+                        check(events(limit = 0).toList().isEmpty())
+                        try {
+                            events(limit = -1).toList()
+                            error("Negative generation limit accepted")
+                        } catch (_: IllegalArgumentException) {}
                         check(events().take(1).toList().single().token == 1L)
                         try {
                             events(prompt = "a k").toList()

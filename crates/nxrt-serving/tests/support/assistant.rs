@@ -965,6 +965,12 @@ async fn one_resident_serves_logits_and_cancellable_generation() -> Result<()> {
     let policy = SelectionRequest::from_sampling_json(
         br#"{"select":"categorical","seed":42,"stages":[{"top_k":3},{"temperature":4.0}]}"#,
     )?;
+    let mut empty = request(policy.clone());
+    empty.limit = 0;
+    let mut run = model.start_tokens(empty).await?;
+    assert!(matches!(next(&mut run), Delivery::Terminal(outcome)
+        if matches!(*outcome, StreamOutcome::Completed)));
+    assert_eq!(run.control.metrics().output.accepted, 0);
     for (selection, expected) in [
         (Default::default(), [1, 1, 1, 1]),
         (policy.clone(), [0, 1, 0, 1]),

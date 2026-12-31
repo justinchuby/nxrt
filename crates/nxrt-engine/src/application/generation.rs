@@ -424,6 +424,7 @@ impl TextGenerator<'_> {
     }
 
     /// Execute up to limit selections. No partial result escapes on failure.
+    /// A zero limit validates the request without running the program.
     /// The byte and instruction budget applies independently to each graph call.
     pub fn generate(
         &mut self,
@@ -447,12 +448,11 @@ impl TextGenerator<'_> {
         let b = &self.binding.ports;
         ensure!(
             !prompt.is_empty()
-                && limit > 0
                 && prompt
                     .len()
-                    .checked_add(limit - 1)
+                    .checked_add(limit.saturating_sub(1))
                     .is_some_and(|n| n <= b.max_rows),
-            "supply a nonempty prompt and positive generation limit within {} consumed rows",
+            "supply a nonempty prompt and generation limit within {} consumed rows",
             b.max_rows
         );
         ensure!(
@@ -481,6 +481,14 @@ impl TextGenerator<'_> {
     ) -> Result<GeneratedTokens> {
         ensure!(!cancelled(), "generation cancelled");
         let b = &self.binding.ports;
+        let mut result = GeneratedTokens {
+            selected: vec![],
+            consumed: 0,
+            stopped: false,
+        };
+        if limit == 0 {
+            return Ok(result);
+        }
         let mut scores = self
             .scope
             .allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?;
@@ -492,11 +500,6 @@ impl TextGenerator<'_> {
                 Arc::new(allocator.zeros(x.dtype, x.shape.clone())?),
             );
         }
-        let mut result = GeneratedTokens {
-            selected: vec![],
-            consumed: 0,
-            stopped: false,
-        };
         for step in 0..limit {
             ensure!(!cancelled(), "generation cancelled");
             let rows = prompt.len() + step;
@@ -670,6 +673,7 @@ pub struct TokenStream {
     pub rendering: TokenRendering,
     pub interface: String,
     pub prompt: TokenPrompt,
+    /// Zero completes the stream without a token event or consumed rows.
     pub limit: usize,
     pub selection: SelectionRequest,
     /// Omission applies the same per-call budget as finite tensor execution.
@@ -686,7 +690,7 @@ impl StreamRequest for TokenStream {
         model: &'a mut ApplicationModel,
     ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
         ensure!(
-            self.output.bytes.get() >= std::mem::size_of::<TokenEvent>(),
+            self.limit == 0 || self.output.bytes.get() >= std::mem::size_of::<TokenEvent>(),
             "allow at least {} bytes for a token event",
             std::mem::size_of::<TokenEvent>()
         );
@@ -721,15 +725,12 @@ impl StreamRequest for TokenStream {
             }
         };
         let selector = generator.prepare(&prompt, self.limit, self.selection.clone())?;
-        let mut prefix = match self.rendering {
-            TokenRendering::WithPrompt => prompt.to_vec(),
-            _ => Vec::new(),
-        };
-        let mut previous = if self.rendering == TokenRendering::WithPrompt {
-            generator.tokenizer.decode(&prefix)?
-        } else {
-            String::new()
-        };
+        let (mut prefix, mut previous) =
+            if self.limit > 0 && self.rendering == TokenRendering::WithPrompt {
+                (prompt.to_vec(), generator.tokenizer.decode(&prompt)?)
+            } else {
+                (Vec::new(), String::new())
+            };
         let mut ports = transport::open(
             self.output,
             self.output,
