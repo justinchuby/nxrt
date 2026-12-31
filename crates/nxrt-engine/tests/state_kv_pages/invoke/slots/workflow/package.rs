@@ -2934,3 +2934,80 @@ fn tensor_map_streams_before_eof_and_recovers_after_backpressure() -> anyhow::Re
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires NXRT_PCM_CTC with a staged workflow and brother.wav normalized to audio.f32"]
+fn pcm_ctc_sample() -> anyhow::Result<()> {
+    use nxrt_engine::{application::InspectedModel, transcription::acoustic};
+    use nxrt_session::Tensor;
+    let root = std::path::PathBuf::from(std::env::var("NXRT_PCM_CTC")?);
+    let bytes = fs::read(root.join("audio.f32"))?;
+    let pcm = Tensor::from_raw(nxrt_ir::DataType::Float32, vec![1, bytes.len() / 4], &bytes)?;
+    let mut model = InspectedModel::inspect(&root, Default::default())?
+        .resolve(None, Some((acoustic::ID, 1)))?
+        .prepare_acoustic()?;
+    assert!(model.transcribe(&pcm, 8000).is_err());
+    assert_eq!(model.transcribe(&pcm, 16000)?, "where is my brother now");
+    Ok(())
+}
+
+#[test]
+fn pcm_ctc_binds_blank_marker_and_vocabulary_before_inference() -> anyhow::Result<()> {
+    use nxrt_engine::{application::InspectedModel, transcription::acoustic};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let mut doc = write_activation(root)?;
+    fs::write(
+        root.join("model.onnx.textproto"),
+        r#"ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "framing"
+  initializer {name: "dims" data_type: 7 dims: 3 int64_data: 1 int64_data: -1 int64_data: 3}
+  node { input: "X" input: "dims" output: "Y" op_type: "Reshape" }
+  input { name: "X" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "samples" } } } } }
+  output { name: "Y" type { tensor_type { elem_type: 1 shape { dim { dim_value: 1 } dim { dim_param: "frames" } dim { dim_value: 3 } } } } }
+}
+"#,
+    )?;
+    let flow = &mut doc["pipeline"]["workflow"];
+    flow["inputs"]["signal"]["contract"]["shape"] = json!([1, "samples"]);
+    flow["outputs"]["scores"]["contract"]["shape"] = json!([1, "frames", 3]);
+    doc["extensions"][acoustic::ID] = json!({"version":"1","requirement":"ignorable","config":{
+        "pcm":"pixels","sample_rate":8000,"max_samples":15,"classes":3,"blank_id":3,
+        "logits":"scores","tokens":"table.txt","word_marker":"_"
+    }});
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_acoustic().is_err());
+    doc["extensions"][acoustic::ID]["config"]["blank_id"] = json!(0);
+    save(root, &doc)?;
+    fs::write(root.join("table.txt"), "blank 0\n_a 1\nb 1")?;
+    assert!(inspect()?.prepare_acoustic().is_err());
+    fs::write(root.join("table.txt"), "blank 0\n_a 1\nb 2")?;
+    let mut model = inspect()?.prepare_acoustic()?;
+    let clip = Tensor::from_f32(
+        &[1, 15],
+        &[0., 1., 0., 0., 1., 0., 1., 0., 0., 0., 1., 0., 0., 0., 1.],
+    )?;
+    assert!(model.transcribe(&clip, 16000).is_err());
+    assert!(
+        model
+            .transcribe(&Tensor::from_f32(&[1, 18], &[0.; 18])?, 8000)
+            .is_err()
+    );
+    assert!(
+        model
+            .transcribe(&Tensor::from_f32(&[1, 3], &[f32::NAN; 3])?, 8000)
+            .is_err()
+    );
+    assert_eq!(model.transcribe(&clip, 8000)?, "a ab");
+    let rate = Tensor::from_i64(&[1], &[8000])?;
+    let mut dynamic = inspect()?
+        .resolve(None, Some((acoustic::ID, 1)))?
+        .prepare_finite()?;
+    let out = dynamic.run(&[("sample_rate", &rate), ("pcm", &clip)], &["text"])?;
+    assert_eq!(out[0].shape, [4]);
+    Ok(())
+}

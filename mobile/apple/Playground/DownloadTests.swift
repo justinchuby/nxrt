@@ -67,6 +67,20 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testAcousticWorkflow() async throws {
+    let graph = URL.cachesDirectory.appendingPathComponent("catalog/nemo.onnx")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: graph.path), "Stage the pinned acoustic graph in the simulator cache.")
+    let samples = try Speech.waveform(Speech.resource("brother.wav"))
+    let host = try HostAdmission(limit: 1)
+    try await Speech.withCTC(graph, admission: host) { recognizer in
+      let prefix = Tensor(Array(try samples.floats().prefix(16000)), shape: [1, 16000])
+      _ = try await recognizer.transcribe(prefix, sampleRate: 16000)
+      let result = try await recognizer.transcribe(samples, sampleRate: 16000)
+      XCTAssertEqual(result, "where is my brother now")
+    }
+  }
+
+  @MainActor
   func testCatalogTensors() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("catalog")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage verified catalog graphs in the simulator cache.")

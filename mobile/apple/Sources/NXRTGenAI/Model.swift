@@ -97,6 +97,10 @@ public final class Model: Sendable {
     return PublicationModel(model: self)
   }
 
+  public func prepareCTC() async throws -> CTCModel {
+    CTCModel(tensors: try await prepareTensors(contract: "pkg.nxrt.speech.ctc"))
+  }
+
   public func prepareSynthesis() async throws -> Synthesizer {
     Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
   }
@@ -173,6 +177,23 @@ public struct ForegroundModel: Sendable {
 public struct Waveform: Sendable {
   public let samples: Tensor
   public let sampleRate: Int
+}
+
+public struct CTCModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  /// One unpadded clip of normalized mono Float32 PCM shaped [1, samples].
+  public func transcribe(_ pcm: Tensor, sampleRate: Int) async throws -> String {
+    let rate = try Tensor(int64: [Int64(sampleRate)], shape: [1])
+    let result = try await tensors.run(["pcm": pcm, "sample_rate": rate], outputs: ["text"])
+    guard let text = result["text"], text.dataType == 2, text.shape == [Int64(text.bytes.count)],
+          let transcript = String(data: text.bytes, encoding: .utf8) else {
+      throw NXRTError("Expected UTF-8 CTC text. Check the native SDK version.")
+    }
+    return transcript
+  }
+
+  public func close() async { await tensors.close() }
 }
 
 public struct Synthesizer: Sendable {

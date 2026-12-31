@@ -79,6 +79,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return PublicationModel(::live)
     }
 
+    fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
+
     fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
 
     fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
@@ -143,6 +145,18 @@ class ForegroundModel internal constructor(private val tensors: TensorModel) {
 
 /** One complete mono float32 prediction at its source sample rate. */
 class Waveform internal constructor(val samples: Tensor, val sampleRate: Int)
+
+class CTCModel internal constructor(private val tensors: TensorModel) {
+    /** One unpadded clip of normalized mono Float32 PCM shaped [1, samples]. */
+    fun transcribe(pcm: Tensor, sampleRate: Int): String {
+        val rate = Tensor.longs(longArrayOf(1), longArrayOf(sampleRate.toLong()))
+        val text = tensors.run(mapOf("pcm" to pcm, "sample_rate" to rate), listOf("text")).getValue("text")
+        check(text.dtype == 2 && text.shape.singleOrNull() == text.data.size.toLong()) {
+            "Expected a UTF-8 CTC text vector. Check the native SDK version."
+        }
+        return text.data.decodeToString(throwOnInvalidSequence = true)
+    }
+}
 
 class Synthesizer internal constructor(private val tensors: TensorModel) {
     fun synthesize(text: String): Waveform {

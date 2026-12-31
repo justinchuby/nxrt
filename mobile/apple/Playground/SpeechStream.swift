@@ -193,38 +193,21 @@ enum SpeechStream {
   static func run(sample: Bool, pin: HubArtifact, root: URL, admission: HostAdmission,
                   ready: @escaping Ready, update: @escaping Update) async throws {
     let path = try pin.open(in: root)
-    let tokens = try Speech.tokens()
-    let features = try await Stage.load("nemoFeatures", Speech.resource("nemo_features.onnx.textproto"),
-                                          maxLoadBytes: 30_000_000, admission: admission)
-    do {
-      let recognizer = try await Stage.load("nemo", path, maxLoadBytes: 30_000_000, admission: admission)
-      do {
-        try await withThrowingTaskGroup(of: Void.self) { group in
-          let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
-          group.addTask {
-            do { try await capture(sample: sample, ready: ready, into: writer) }
-            catch { writer.finish(throwing: error) }
-          }
-          for try await window in windows {
-            try Task.checkCancellation()
-            let signal = try window.waveform()
-            let inputs = try await features.run(["pcm": signal], outputs: ["audio_signal", "length"])
-            try Task.checkCancellation()
-            let result = try await recognizer.run(inputs, outputs: ["logprobs"])
-            let text = try Speech.decode(result, tokens: tokens)
-            try Task.checkCancellation()
-            await update(text, Int(signal.shape[1]), window.final)
-          }
+    try await Speech.withCTC(path, admission: admission) { recognizer in
+      try await withThrowingTaskGroup(of: Void.self) { group in
+        let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
+        group.addTask {
+          do { try await capture(sample: sample, ready: ready, into: writer) }
+          catch { writer.finish(throwing: error) }
         }
-      } catch {
-        await recognizer.close()
-        throw error
+        for try await window in windows {
+          try Task.checkCancellation()
+          let signal = try window.waveform()
+          let text = try await recognizer.transcribe(signal, sampleRate: 16_000)
+          try Task.checkCancellation()
+          await update(text, Int(signal.shape[1]), window.final)
+        }
       }
-      await recognizer.close()
-    } catch {
-      await features.close()
-      throw error
     }
-    await features.close()
   }
 }

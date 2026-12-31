@@ -205,7 +205,17 @@ download against the bundled descriptor before transcribing. The 1,025
 tokens are in ID order with the blank at 1,024. Collapse adjacent repeats
 before dropping blanks, then turn SentencePiece word boundaries into spaces.
 
-The apps use platform audio APIs for PCM and a shared ONNX preprocessing graph.
+Both apps read PCM with platform audio APIs and call `prepareCTC()` on
+the [combined workflow](workflows/nemo/ctc.json). Rust callers can use
+`InspectedModel::prepare_acoustic` and `transcribe`. The same version 1
+`pkg.nxrt.speech.ctc` contract accepts `pcm` (Float32 [1, samples]) and
+`sample_rate` (Int64 [1]) and returns `text` (UInt8 UTF-8 vector) on the
+dynamic endpoint. Each call decodes a complete clip with unpadded logits.
+The token file contains one token per line followed by a space and its
+zero-based decimal ID in ascending order. Consecutive word markers become
+one space and leading and trailing markers are discarded.
+
+The workflow starts with the shared ONNX preprocessing graph.
 Its input is a single Float32 waveform normalized by 32,768 from signed PCM16.
 The graph produces normalized log-mel features in [1, 80, frames] and an Int64
 frame count. Its two outputs feed the recognizer directly. To regenerate the

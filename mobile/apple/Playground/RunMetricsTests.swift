@@ -229,8 +229,8 @@ final class RunMetricsTests: XCTestCase {
   }
 
   func testSpeechFactorIncludesAllStages() {
-    let timing = SpeechTiming(frames: 32_640, input: .milliseconds(20), features: .milliseconds(190),
-                              recognition: .milliseconds(800), decoding: .milliseconds(10))
+    let timing = SpeechTiming(frames: 32_640, input: .milliseconds(20), preparation: .milliseconds(190),
+                              recognition: .milliseconds(800), cleanup: .milliseconds(10))
     XCTAssertEqual(timing.audioSeconds, 2.04, accuracy: 1e-12)
     XCTAssertEqual(timing.elapsed, .milliseconds(1020))
     XCTAssertEqual(timing.realTimeFactor, 0.5, accuracy: 1e-12)

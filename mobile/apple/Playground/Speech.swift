@@ -18,10 +18,10 @@ private enum SpeechError: LocalizedError {
 
 struct SpeechTiming {
   let frames: Int64
-  let input, features, recognition, decoding: Duration
+  let input, preparation, recognition, cleanup: Duration
 
   var audioSeconds: Double { Double(frames) / 16_000 }
-  var elapsed: Duration { input + features + recognition + decoding }
+  var elapsed: Duration { input + preparation + recognition + cleanup }
   var realTimeFactor: Double { elapsed / .seconds(audioSeconds) }
 
   var summary: String {
@@ -29,8 +29,8 @@ struct SpeechTiming {
     let ratio = String(format: "%.3f", realTimeFactor)
     return """
     Audio \(Int((audioSeconds * 1000).rounded())) ms · total \(ms(elapsed)) ms · RTF \(ratio)
-    Input and verification \(ms(input)) ms · features \(ms(features)) ms
-    Recognition \(ms(recognition)) ms · decoding \(ms(decoding)) ms
+    Input and verification \(ms(input)) ms · preparation \(ms(preparation)) ms
+    Recognition \(ms(recognition)) ms · cleanup \(ms(cleanup)) ms
     """
   }
 }
@@ -64,14 +64,20 @@ enum Speech {
                   shape: [1, file.length])
   }
 
-  static func run(_ path: URL, admission: HostAdmission, inputs: [String: Tensor], stage: String, outputs: [String]) async throws -> [String: Tensor] {
-    let session = try await Stage.load(stage, path, maxLoadBytes: 30_000_000, admission: admission)
+  static func withCTC<T: Sendable>(_ path: URL, admission: HostAdmission,
+                                   _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
+    let folder = try Stage.assemble(resource("workflows").appendingPathComponent("nemo/ctc.json"), files: [
+      (path, "model.onnx"), (resource("nemo_features.onnx.textproto"), "features.onnx.textproto"),
+      (resource("nemo_tokens.txt"), "tokens.txt")
+    ])
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let model = try await Model.inspect(folder, maxLoadBytes: 30_000_000, admission: admission)
     do {
-      let result = try await session.run(inputs, outputs: outputs)
-      await session.close()
+      let result = try await body(model.prepareCTC())
+      await model.close()
       return result
     } catch {
-      await session.close()
+      await model.close()
       throw error
     }
   }
@@ -82,41 +88,16 @@ enum Speech {
     let path = try pin.open(in: root)
     let ready = ContinuousClock.now
     try Task.checkCancellation()
-    let features = try await run(resource("nemo_features.onnx.textproto"),
-                                 admission: admission, inputs: ["pcm": samples], stage: "nemoFeatures", outputs: ["audio_signal", "length"])
-    let prepared = ContinuousClock.now
-    try Task.checkCancellation()
-    let result = try await run(path, admission: admission, inputs: features, stage: "nemo", outputs: ["logprobs"])
-    let recognized = ContinuousClock.now
-    try Task.checkCancellation()
-    let decoded = try decode(result, tokens: tokens())
-    let end = ContinuousClock.now
-    return Transcript(text: decoded, timing: SpeechTiming(
-      frames: samples.shape[1], input: ready - start, features: prepared - ready,
-      recognition: recognized - prepared, decoding: end - recognized))
-  }
-
-  static func tokens() throws -> [Substring] {
-    try String(contentsOf: resource("nemo_tokens.txt"), encoding: .utf8)
-      .split(separator: "\n").map { $0.prefix { $0 != " " } }
-  }
-
-  static func decode(_ result: [String: Tensor], tokens: [Substring]) throws -> String {
-    guard tokens.count == 1025, tokens.last == "<blk>",
-          let logits = result["logprobs"], logits.shape.count == 3,
-          logits.shape[0] == 1, logits.shape[2] == Int64(tokens.count) else { throw SpeechError.model }
-    let values = try logits.floats()
-    guard values.count.isMultiple(of: tokens.count), values.allSatisfy(\.isFinite) else { throw SpeechError.model }
-    let blank = tokens.count - 1
-    var previous = blank
-    var text = ""
-    for offset in stride(from: 0, to: values.count, by: tokens.count) {
-      var best = 0
-      for i in 1..<tokens.count where values[offset + i] > values[offset + best] { best = i }
-      if best != previous && best != blank { text += tokens[best] }
-      previous = best
+    let (text, prepared, recognized) = try await withCTC(path, admission: admission) { recognizer in
+      let prepared = ContinuousClock.now
+      try Task.checkCancellation()
+      let text = try await recognizer.transcribe(samples, sampleRate: 16_000)
+      return (text, prepared, ContinuousClock.now)
     }
-    return text.replacingOccurrences(of: "▁", with: " ").trimmingCharacters(in: .whitespaces)
+    try Task.checkCancellation()
+    return Transcript(text: text, timing: SpeechTiming(
+      frames: samples.shape[1], input: ready - start, preparation: prepared - ready,
+      recognition: recognized - prepared, cleanup: ContinuousClock.now - recognized))
   }
 }
 
