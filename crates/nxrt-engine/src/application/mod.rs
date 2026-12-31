@@ -155,7 +155,13 @@ impl ApplicationModel {
         };
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let product = inspection.prepare(None, &[], 0, options.mapping_admission)?;
+        let product = inspection.prepare_in(
+            None,
+            &[],
+            0,
+            options.mapping_admission,
+            &crate::pipeline::program::NativeDrivers,
+        )?;
         let runtime = crate::pipeline::program::ProgramRuntime::from_product(
             &product,
             &options.resources,

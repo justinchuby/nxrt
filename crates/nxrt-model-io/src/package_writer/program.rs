@@ -3,7 +3,10 @@
 use super::{ModelFormat, WeightExport, publish};
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_loader::{Model, OnnxLoadLimits, PackageGraphs, PackageMembers, PackageRoot, WeightStore};
-use nxrt_metadata::program::{resolve::ResolvedPackage, *};
+use nxrt_metadata::program::{
+    resolve::{EmptyEnvironment, Environment, ResolvedPackage},
+    *,
+};
 use nxrt_mobius::{
     assembly::{ModelArtifact, ModelAssembly},
     component::ComponentArtifact,
@@ -179,13 +182,19 @@ pub fn open_with_assets(
     assets: &[&str],
     remaining: usize,
 ) -> Result<Product> {
-    Source::read(path, limits, onnx, false)?.load(Some(primary), assets, remaining, None)
+    Source::read(path, limits, onnx, false)?.load(
+        Some(primary),
+        assets,
+        remaining,
+        None,
+        &EmptyEnvironment,
+    )
 }
 
 /// Resolve the graph by the selected manifest or loose file, or by unique
 /// identity in a flat package. A default entry is never a graph selector.
 pub fn open_unambiguous(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Product> {
-    Source::read(path, limits, onnx, false)?.load(None, &[], 0, None)
+    Source::read(path, limits, onnx, false)?.load(None, &[], 0, None, &EmptyEnvironment)
 }
 
 /// A bounded declaration inspection. A pinned archive stays open until
@@ -216,7 +225,19 @@ impl Inspection {
         asset_bytes: usize,
         admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
     ) -> Result<Product> {
-        self.0.load(primary, assets, asset_bytes, admission)
+        self.prepare_in(primary, assets, asset_bytes, admission, &EmptyEnvironment)
+    }
+    /// Use the execution host's capability snapshot during final binding.
+    pub fn prepare_in(
+        self,
+        primary: Option<&str>,
+        assets: &[&str],
+        asset_bytes: usize,
+        admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
+        environment: &dyn Environment,
+    ) -> Result<Product> {
+        self.0
+            .load(primary, assets, asset_bytes, admission, environment)
     }
 }
 
@@ -347,6 +368,7 @@ impl Source {
         assets: &[&str],
         mut remaining: usize,
         admission: Option<Arc<dyn nxrt_loader::ExternalMappingAdmission>>,
+        environment: &dyn Environment,
     ) -> Result<Product> {
         let Self {
             root,
@@ -470,7 +492,7 @@ impl Source {
                 .context("asset budget exceeded, increase the admitted byte limit")?;
             assembly = assembly.asset(name, data.into())?;
         }
-        Ok(assembly.finish_program(checked)?)
+        Ok(assembly.finish_program_in(checked, environment)?)
     }
 }
 
