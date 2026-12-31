@@ -99,7 +99,8 @@ any serialized row identity. Groups declare reuse and recovery constraints.
 The runtime checks live store support for a requested cut across all coupled
 groups. Tensor bindings describe observable geometry and aliasing. Storage
 choice, chunk size and lease duration remain runtime decisions.
-A compressed group declares `compression.ratio` as a
+Only explicit tensor bindings use `StateKind`. See the [binding decision](../architecture/INFERENCE_METADATA.md#does-cross-attention-need-its-own-state-kind).
+A compressed tensor group declares `compression.ratio` as a
 positive integer alongside `compression.record_format` and `compression.indexed`.
 Sliding groups can declare `retention` when the graph guarantees a bounded window.
 Recurrent groups expose their feedback tensors and update discipline. The graph

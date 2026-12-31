@@ -1,6 +1,6 @@
 # Inference metadata and workflow design
 
-Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:18:34-08:00`
+Created `2026-12-31T08:09:45-08:00` · Last updated `2026-12-31T08:37:19-08:00`
 
 **Current wire contract · `schema_version: v2`** · [Normative details](../../specs/INFERENCE_METADATA.md) · [Authoring guide](../genai/AUTHORING_GUIDE.md) · [Generated schema](../../schema/inference_metadata.schema.json)
 
@@ -139,6 +139,55 @@ The same structure can advance [weather forecasts](../../examples/inference_meta
 A scheduler may anticipate the final decoder and prepare its weights early.
 It must still respect the selected branch, state dependencies and output order.
 
+## Does cross-attention need its own state kind?
+
+Take a speech decoder. The audio stays fixed while the generated text
+changes. Rewinding three tokens must leave the audio intact. Replacing
+the recording invalidates cached projections even if both recordings have
+the same number of frames. These are dependencies a runtime must preserve.
+
+```text
+What crosses the call boundary?
+  │
+  ├─ A value used only inside the program
+  │    encoder ──► hidden states ──► decoder       ordinary SSA value
+  │
+  ├─ A managed opaque value
+  │    graph input ──► ops ──► successor          slot_groups
+  │    graph input ──► read only                   no successor
+  │
+  └─ Managed explicit tensors
+       K/V ports, axes, update and access          serving.state_service
+                         │
+                  v2 tensor binding
+```
+
+The operator defines attention and its visibility rules. A provider can
+choose a compatible paged or contiguous backing for an opaque cache. Seeing
+a sliding mask does not by itself authorize discarding history needed by a
+fork or a second reader. A state group coordinates management independently
+of either binding. A single turn can commit changes across groups.
+
+**Why the v2 tensor tags remain.** The
+[resolved plan](../../crates/nxrt-metadata/src/state_plan.rs) maps
+`encoder` and `cross_attention` to the same source coordinates. The
+[decoder projection](../../crates/nxrt-metadata/src/decoder_abi.rs)
+still needs to distinguish explicit cross K/V pairs. A shape cannot tell
+a key from a value or an audio frame from a generated token. See the
+[opaque](../../specs/INFERENCE_METADATA.md#121-state-groups-and-opaque-slots)
+and [tensor](../../specs/INFERENCE_METADATA.md#122-explicit-tensor-bindings)
+contracts for the exact fields.
+
+**Simplification target, outside the v2 wire contract.** Derive a common
+plan from proven graph facts and the binding. Keep source identity,
+coordinate domain, read and successor relationships, retention and recovery
+explicit wherever inference would be ambiguous. Limit pair roles, axes,
+write cursors and aliasing to tensor adapters. Retire a tag only when all
+consumers can recover its meaning without guessing from names or shapes.
+Check a source change, a text rewind, a K/V swap and a mixed opaque/tensor
+commit against the same reference. A new algorithm with an existing
+feedback contract should require no additional workflow kind.
+
 ## What persists and what becomes visible?
 
 | Need | v2 representation | Responsibility at execution |
@@ -177,7 +226,12 @@ does not guarantee incremental delivery. See [streaming](STREAMING_WORKFLOW.md).
 
 The [schema simplification](https://github.com/justinchuby/nxrt/pull/3592)
 removed the ladder of minor-version gates and introduced compact state
-wiring. The [v2 revision](https://github.com/justinchuby/nxrt/pull/5269)
+wiring. The [operator and state separation](https://github.com/justinchuby/nxrt/pull/4492)
+removed `StateGroupProperties`, including per-algorithm variants for
+recurrent cells and convolution. The [binding split](https://github.com/justinchuby/nxrt/pull/4816)
+moved `StateKind` into `TensorStateBinding`. [Native slots](https://github.com/justinchuby/nxrt/pull/4819)
+use the same management contract without those tensor fields.
+The [v2 revision](https://github.com/justinchuby/nxrt/pull/5269)
 separated group management from typed bindings and recovery. Rebuild old
 documents from source using the [migration table](../genai/AUTHORING_GUIDE.md#rebuilding-a-v1-document).
 Changing a version string cannot supply missing semantics.
