@@ -25,10 +25,16 @@ pub struct CheckedDocument {
     doc: Document,
     owners: Names<String>,
     costs: Names<usize>,
+    assets: Names<String>,
 }
 impl CheckedDocument {
     pub fn document(&self) -> &Document {
         &self.doc
+    }
+    /// Document-relative resource names and their first declaring field.
+    /// Graph-relative external weight references remain with the graph.
+    pub fn assets(&self) -> &Names<String> {
+        &self.assets
     }
     pub fn expanded_steps(&self, program: &str) -> Option<usize> {
         self.costs.get(program).copied()
@@ -161,7 +167,9 @@ impl Document {
                 .map_err(|e| error(format!("interfaces.{id}: {e}")))?;
         }
         let costs = super::scope::validate(&self, limits)?;
+        let assets = super::assets::collect(&self)?;
         Ok(CheckedDocument {
+            assets,
             doc: self,
             owners,
             costs,

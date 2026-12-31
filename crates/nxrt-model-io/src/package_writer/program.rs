@@ -169,7 +169,7 @@ fn embedded(
 /// graph explicitly where the container supplies no primary identity.
 /// The entry point is always selected independently of that graph.
 pub fn open(path: &Path, primary: &str, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Product> {
-    open_with_assets(path, primary, limits, onnx, &[], 0)
+    open_with_assets(path, primary, limits, onnx, &[], onnx.text_bytes.get())
 }
 
 /// Contracts select the assets they need. Read all requested resources
@@ -194,7 +194,13 @@ pub fn open_with_assets(
 /// Resolve the graph by the selected manifest or loose file, or by unique
 /// identity in a flat package. A default entry is never a graph selector.
 pub fn open_unambiguous(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Product> {
-    Source::read(path, limits, onnx, false)?.load(None, &[], 0, None, &EmptyEnvironment)
+    Source::read(path, limits, onnx, false)?.load(
+        None,
+        &[],
+        onnx.text_bytes.get(),
+        None,
+        &EmptyEnvironment,
+    )
 }
 
 /// A bounded declaration inspection. A pinned archive stays open until
@@ -491,23 +497,38 @@ impl Source {
                 assembly = assembly.component(key, ComponentArtifact::from_graph(g), w)?;
             }
         }
+        // One read and one charge per package member, including explicit
+        // requests shared with a contract on another public entry.
+        let mut names = checked
+            .assets()
+            .iter()
+            .map(|(k, v)| (k.as_str(), v.as_str()))
+            .collect::<std::collections::BTreeMap<_, _>>();
         for &name in assets {
+            names.entry(name).or_insert("explicit asset");
+        }
+        for (name, field) in names {
             ensure!(
                 nxrt_metadata::schema::is_package_artifact_path(name),
                 "invalid asset {name:?}, select a package-relative member"
             );
             let data = if let Some(source) = &archive {
-                source.read(Path::new(name), remaining as u64)?
+                source
+                    .read(Path::new(name), remaining as u64)
+                    .with_context(|| {
+                        format!("{field}: supply asset {name:?} within the package byte budget")
+                    })?
             } else {
-                let file = root
-                    .join(name)
-                    .canonicalize()
-                    .with_context(|| format!("resolve required asset {name}"))?;
+                let file = root.join(name).canonicalize().with_context(|| {
+                    format!("{field}: resolve required asset {name}, include it in this package")
+                })?;
                 ensure!(
                     file.starts_with(&root),
                     "asset {name} escapes its declaration directory"
                 );
-                read_file(&file, remaining)?
+                read_file(&file, remaining).with_context(|| {
+                    format!("{field}: read asset {name:?} within the package byte budget")
+                })?
             };
             remaining = remaining
                 .checked_sub(data.len())
@@ -632,6 +653,67 @@ mod tests {
 
     fn read(path: &Path, key: &str) -> Result<Product> {
         open(path, key, Limits::default(), &OnnxLoadLimits::default())
+    }
+
+    #[test]
+    fn declared_resources_are_bound_once_across_peers() -> Result<()> {
+        let model = graph(3);
+        let mut doc = direct_program("predict", "core", "core.onnx", &model)?;
+        doc.programs
+            .insert("other".into(), doc.programs["predict"].clone());
+        for id in ["first", "second"] {
+            let parameters = serde_json::from_value(serde_json::json!({
+                "tokenizer":{"algorithm":"bpe","vocab_size":3,"artifacts":[{"location":"assets/shared.json","format":"hugging_face_json"}]}
+            }))?;
+            doc.components.insert(
+                id.into(),
+                Component::Host {
+                    host: "onnx-genai.token-policy@1.0".into(),
+                    parameters,
+                    slots: Names::new(),
+                },
+            );
+        }
+        let checked = doc.check(Limits::default())?;
+        assert_eq!(checked.assets().len(), 1);
+        let build = || {
+            ModelAssembly::new(
+                "core",
+                ComponentArtifact::from_graph(model.clone()),
+                Arc::new(WeightStore::new()),
+            )
+        };
+        let err = build().finish_program(checked.clone()).err().unwrap();
+        assert!(err.to_string().contains("assets/shared.json"));
+        let product = build()
+            .asset("assets/shared.json", b"{}".to_vec().into())?
+            .finish_program(checked)?;
+        let tmp = tempfile::tempdir()?;
+        for file in ["directory", "flat.nxrtpackage"] {
+            let path = tmp.path().join(file);
+            write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+            let moved = tmp.path().join(format!("moved-{file}"));
+            fs::rename(path, &moved)?;
+            let loaded = read(&moved, "core")?;
+            assert_eq!(&loaded.assets()["assets/shared.json"][..], b"{}");
+            let open_explicit = |bytes| {
+                open_with_assets(
+                    &moved,
+                    "core",
+                    Limits::default(),
+                    &Default::default(),
+                    &["assets/shared.json"],
+                    bytes,
+                )
+            };
+            assert_eq!(open_explicit(2)?.assets().len(), 1);
+            assert!(open_explicit(1).is_err());
+        }
+        let dir = tmp.path().join("moved-directory");
+        fs::remove_file(dir.join("portable/assets/shared.json"))?;
+        let err = read(&dir, "core").err().unwrap();
+        assert!(format!("{err:#}").contains("components.first.parameters.tokenizer"));
+        Ok(())
     }
 
     #[test]

@@ -24,6 +24,26 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
             let again = parse(&json, Limits::default())
                 .unwrap_or_else(|e| panic!("{} after JSON encoding: {e}", path.display()));
             assert_eq!(checked.document(), again.document());
+            assert_eq!(checked.assets(), again.assets());
+            match path.file_name().unwrap().to_str().unwrap() {
+                "10-lora-adapter-selection.yaml" => {
+                    assert_eq!(checked.assets().len(), 6);
+                    assert!(
+                        checked
+                            .assets()
+                            .contains_key("adapters/peft/adapter_config.json")
+                    );
+                }
+                "26-ace-music-v1-flash.yaml" => {
+                    assert!(checked.assets().contains_key("lm/tokenizer.json"))
+                }
+                "mnli.yaml" => assert!(checked.assets().contains_key("pair.json")),
+                "tiny.yaml" => assert!(checked.assets().contains_key("text.json")),
+                "nanoFeatures-paired.yaml" => {
+                    assert!(checked.assets().contains_key("alignment_tokenizer.json"))
+                }
+                _ => {}
+            }
             files += 1;
             entries += checked.document().programs.len();
         }
@@ -55,6 +75,23 @@ fn catalogue_structure_and_roundtrip() {
 fn rejects(doc: &str, why: &str) {
     let e = parse(doc, Limits::default()).unwrap_err();
     assert!(e.to_string().contains(why), "expected {why}, got {e}");
+}
+
+#[test]
+fn only_known_contracts_can_request_assets() {
+    let source = GENERATE.replace("assets/tokenizer.json", "../outside.json");
+    assert!(
+        parse(&source, Limits::default())
+            .unwrap()
+            .assets()
+            .is_empty()
+    );
+    let known = source.replace("org.example.completion@1", "pkg.nxrt.text.greedy@1");
+    rejects(&known, "interfaces.complete.parameters.tokenizer");
+    rejects(
+        &known.replace("tokenizer: ../outside.json", "another: unknown"),
+        "tokenizer",
+    );
 }
 
 #[test]
