@@ -264,6 +264,24 @@ mod tests {
             .unwrap();
         assert_eq!(bytes(&inputs, &output), direct);
         assert_eq!(y.to_f32(), [1., 5., 3., 7.]);
+
+        // Keep the dimensions and kernel, change both physical layouts.
+        // The previous row is now a reversed bias [5, 1]. Compare to a
+        // disjoint bias with the same strides to isolate the alias cost.
+        let mut output = y.view_mut();
+        let mut transposed = a.view();
+        transposed.strides = &[1, 2];
+        let mut reverse = bias.view();
+        reverse.byte_offset = 4;
+        reverse.strides = &[-1];
+        let mut changed = [transposed, b.view(), reverse];
+        let disjoint = bytes(&changed, &output);
+        changed[2].data = nxrt_ep_api::DevicePtr(output.data.0);
+        assert!(bytes(&changed, &output) >= disjoint + 16);
+        kernel
+            .execute_prepared(&changed, std::slice::from_mut(&mut output))
+            .unwrap();
+        assert_eq!(y.to_f32(), [6., 4., 7., 5.]);
     }
 
     #[test]

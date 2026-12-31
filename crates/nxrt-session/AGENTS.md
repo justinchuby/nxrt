@@ -83,3 +83,7 @@ For application ablations, verify both executable plans and outputs before
 reporting latency. Sample provider grants separately from timing. Distinguish
 planned activation peaks, retained weights and trimmable workspace, and
 check teardown returns provider grants to baseline.
+
+When changing Host cover reuse, check both original graph ownership and
+provider identity even if numeric IDs match. Exercise an escaping projection
+sum, compiler failure and concurrent sibling replay in `projection_cover`.
