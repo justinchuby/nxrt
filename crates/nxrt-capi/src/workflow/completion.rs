@@ -5,7 +5,8 @@ use super::{
 };
 use nxrt_engine::{
     application::{
-        StreamOutcome, StreamRequest, StreamRunner, TokenEvent, TokenPrompt, TokenStream,
+        StreamOutcome, StreamRequest, StreamRunner, TokenEvent, TokenPrompt, TokenRendering,
+        TokenStream,
         completion::{Completion, Snapshot},
         decoder::{DecoderOutcome, DecoderToken},
         transport::{Delivery, Lease, Limits},
@@ -53,7 +54,7 @@ pub struct NxrtChatOptions {
 
 /// Supply a v3 generation interface on a prepared tensor program to receive
 /// token events. Set render_text to 1 for generated UTF-8 replacement snapshots
-/// or 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
+/// or 2 to include the prompt. Use 0 for IDs only. Pass null and 0 on a prepared snapshot completion model.
 /// Pass null chat for a raw prompt. With chat options, supply a named v3
 /// interface and a UTF-8 JSON array of role/content messages in prompt.
 /// Pass a UTF-8 JSON sampling object to replace the package policy for this
@@ -88,9 +89,9 @@ pub unsafe extern "C" fn nxrt_start_completion(
             if !chat.is_null() && interface_name.is_null() {
                 return Err(invalid("select a named v3 generation interface for chat"));
             }
-            if !matches!(render_text, 0 | 1) || (render_text != 0 && interface_name.is_null()) {
+            if !matches!(render_text, 0..=2) || (render_text != 0 && interface_name.is_null()) {
                 return Err(invalid(
-                    "set render_text to 0 or, for a named generation interface, 1",
+                    "set render_text to 0 or, for a named generation interface, 1 or 2",
                 ));
             }
             if prompt.is_null() || length == 0 || length > isize::MAX as usize {
@@ -122,7 +123,11 @@ pub unsafe extern "C" fn nxrt_start_completion(
             let stream = match &mut m.state {
                 ModelState::Resident(runner) if !interface_name.is_null() => {
                     let request = TokenStream {
-                        render_text: render_text != 0,
+                        rendering: match render_text {
+                            1 => TokenRendering::Generated,
+                            2 => TokenRendering::WithPrompt,
+                            _ => TokenRendering::Ids,
+                        },
                         interface: super::text(interface_name)?.to_owned(),
                         prompt: if let Some(chat) = chat.as_ref() {
                             let limits = nxrt_engine::application::TemplateLimits {
@@ -272,6 +277,9 @@ impl Text {
                     token: v.token,
                     stopped: i32::from(v.stopped),
                     rows: v.consumed,
+                    elapsed_ns: v.elapsed.as_nanos().try_into().unwrap_or(u64::MAX),
+                    feedback_bytes: v.feedback_bytes,
+                    changed: i32::from(v.changed),
                     ..Default::default()
                 };
             }

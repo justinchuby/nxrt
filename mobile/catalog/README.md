@@ -258,9 +258,11 @@ The apps bundle two download descriptors and a workflow document. An explicit do
 quantized ONNX graph and tokenizer together. Both files must pass size and
 SHA-256 checks before publication and are rechecked before each generation.
 
-The [completion contract](workflows/tiny/inference_metadata.json) binds
-the tokenizer, mask, positions, logits and row limit. Swift consumes
-`withSnapshots` and Kotlin collects `snapshots` after `prepareCompletion()`.
+The [v3 program](workflows/tiny/inference_metadata.json) binds the tokenizer,
+mask, positions, logits and row limit. Both apps prepare the tensor program
+once and select its greedy `generate` interface. Swift uses `withTokens`
+and Kotlin collects `tokens` with prompt-inclusive snapshots. The `sample`
+interface offers seeded categorical sampling over the same graph.
 Rust initializes empty tensor feedback, runs the full prompt once and
 then passes only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
 32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.
@@ -268,6 +270,11 @@ The session and cache live for one request. The UI tests expect “Once upon a
 time” to continue with “, there was a little girl”. Rust keeps the feedback tensors between calls.
 Only decoded text snapshots and scalar diagnostics return to the app. Internal copies
 still depend on the execution provider.
+
+To test with the pinned assets, set `NXRT_TINY_STORIES` to an absolute
+directory containing `model.onnx` and `text.json` when running the iOS
+simulator or Android emulator consumer checks. The staging script verifies
+both pins before the consumer opens the package. No model is bundled by default.
 
 ## Foreground segmentation
 

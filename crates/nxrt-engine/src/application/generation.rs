@@ -526,16 +526,22 @@ impl TextGenerator<'_> {
             if let Some(k) = &b.mask {
                 input(k, rows, &mut std::iter::repeat(1))?;
             }
+            let clock = std::time::Instant::now();
             let mut values = self
                 .runtime
                 .run_shared(&self.binding.entry, feeds, budget, cancelled)?
                 .values;
+            let elapsed = clock.elapsed();
+            let mut feedback_bytes = 0usize;
             for (key, h) in &self.binding.history {
                 let next = values.remove(key).context("missing feedback result")?;
                 ensure!(
                     next.shape[h.axis] == rows,
                     "{key}: feedback must grow to {rows} consumed rows"
                 );
+                feedback_bytes = nxrt_ir::checked_expected_bytes(h.dtype, &next.shape)
+                    .and_then(|n| feedback_bytes.checked_add(n))
+                    .context("feedback byte count overflow")?;
                 carry.insert(key.clone(), next);
             }
             let logits = values.get(&b.logits).context("missing logits")?;
@@ -566,6 +572,9 @@ impl TextGenerator<'_> {
             publish(
                 TokenEvent {
                     text: None,
+                    elapsed,
+                    feedback_bytes,
+                    changed: false,
                     token,
                     consumed: rows,
                     stopped: stop,
@@ -590,8 +599,13 @@ use super::{
 /// and excludes this selection, including when it is the stop token.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct TokenEvent {
-    /// Complete generated text when requested. Replace the previous snapshot.
-    /// Excludes the prompt and stop ID, even if the stop ID is printable.
+    /// Time spent executing the tensor program for this selection.
+    pub elapsed: std::time::Duration,
+    /// Logical tensor bytes carried to the next step, excluding logits.
+    pub feedback_bytes: usize,
+    /// Whether the requested snapshot changed from the previous visible text.
+    pub changed: bool,
+    /// Replace the previous snapshot. Never includes the selected stop ID.
     pub text: Option<Box<str>>,
     pub token: u32,
     pub consumed: usize,
@@ -640,11 +654,20 @@ impl TokenPrompt {
     }
 }
 
+/// Snapshot boundaries are token boundaries. Decoding the complete prefix
+/// allows the tokenizer to revise text across the prompt boundary.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum TokenRendering {
+    #[default]
+    Ids,
+    Generated,
+    WithPrompt,
+}
+
 /// Request-local generation over a prepared logits program. Held output
 /// leases count against both bounds until the caller releases them.
 pub struct TokenStream {
-    /// Decode the generated prefix with the selected view's tokenizer per event.
-    pub render_text: bool,
+    pub rendering: TokenRendering,
     pub interface: String,
     pub prompt: TokenPrompt,
     pub limit: usize,
@@ -698,6 +721,15 @@ impl StreamRequest for TokenStream {
             }
         };
         let selector = generator.prepare(&prompt, self.limit, self.selection.clone())?;
+        let mut prefix = match self.rendering {
+            TokenRendering::WithPrompt => prompt.to_vec(),
+            _ => Vec::new(),
+        };
+        let mut previous = if self.rendering == TokenRendering::WithPrompt {
+            generator.tokenizer.decode(&prefix)?
+        } else {
+            String::new()
+        };
         let mut ports = transport::open(
             self.output,
             self.output,
@@ -713,8 +745,19 @@ impl StreamRequest for TokenStream {
                 step,
                 &|| control.cancelled(),
                 |mut event, tokenizer, visible| {
-                    if self.render_text {
-                        event.text = Some(tokenizer.decode(visible)?.into_boxed_str());
+                    if self.rendering != TokenRendering::Ids {
+                        let ids = if self.rendering == TokenRendering::WithPrompt {
+                            if !event.stopped {
+                                prefix.push(event.token);
+                            }
+                            &prefix[..]
+                        } else {
+                            visible
+                        };
+                        let text = tokenizer.decode(ids)?;
+                        event.changed = text != previous;
+                        previous.clone_from(&text);
+                        event.text = Some(text.into_boxed_str());
                     }
                     ensure!(
                         worker

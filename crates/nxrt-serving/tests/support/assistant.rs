@@ -3,9 +3,8 @@ use anyhow::{Result, bail, ensure};
 use nxrt_engine::{
     application::{
         ApplicationIo, InspectedModel, StreamOutcome, StreamRun, StreamRunner, TensorContract,
-        TensorExecutor, TensorMap, TensorModel, TensorPacket, TensorRegistry,
-        completion::{self, Completion},
-        synthesis,
+        TensorExecutor, TensorMap, TensorModel, TensorPacket, TensorRegistry, TokenPrompt,
+        TokenRendering, TokenStream, synthesis,
         transport::{self, Delivery, Limits, Rejected},
     },
     transcription::acoustic,
@@ -189,30 +188,53 @@ graph {
 
 fn language(root: &Path) -> Result<()> {
     language_assets(root)?;
-    save(
-        root,
-        &json!({"schema_version":"v2","package":{"tokenizer":{"vocab_size":3}},
-        "extensions":{(completion::ID):{"version":"1","requirement":"ignorable","config":{
-          "ids":"ids","logits":"logits","max_rows":256,"feedback":"matching_zero",
-          "sampling":{"select":"greedy"},
-          "tokenizer":"text.json","add_special":false,"parse_special":true
-        }}},
-        "pipeline":{"workflow":{"publication_mode":"commit_only",
-          "inputs":{"ids":{"source":{"kind":"application","name":"ids"},"role":{"kind":"opaque"},"contract":{"dtype":"int64","shape":[1,"seq"]}}},
-          "outputs":{"logits":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,"seq",3]}}},
-          "components":{"decoder":{"implementation":{"kind":"onnx","artifact":"head.onnx.textproto"}}},
-          "steps":[{"kind":"invoke","component":"decoder","inputs":{"X":"ids"},"outputs":{"Y":"result"}},
-              {"kind":"emit","output":"logits","value":"result","mode":"replace"}]
-        }}}),
-    )
+    fs::write(
+        root.join("inference_metadata.yaml"),
+        r#"
+schema_version: v3
+default: step
+components:
+  head: {graph: head.onnx.textproto}
+programs:
+  step:
+    inputs:
+      ids: {dtype: int64, shape: [1, seq]}
+    outputs:
+      logits: {dtype: float32, shape: [1, seq, 3]}
+    body:
+      - invoke: {component: head, inputs: {X: ids}, outputs: {Y: scores}}
+      - emit: {value: scores, output: logits}
+interfaces:
+  reply:
+    program: step
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: true
+      ids: ids
+      logits: logits
+      feedback: matching_zero
+      vocab_size: 3
+      max_rows: 256
+      stop_ids: []
+      sampling: {select: greedy}
+"#,
+    )?;
+    Ok(())
 }
 
-fn prompt(text: &str) -> Completion {
-    Completion {
+fn prompt(text: &str) -> TokenStream {
+    TokenStream {
+        interface: "reply".into(),
+        rendering: TokenRendering::WithPrompt,
         selection: Default::default(),
-        prompt: text.into(),
-        max_prompt_tokens: 128.try_into().unwrap(),
-        max_new_tokens: 4.try_into().unwrap(),
+        prompt: TokenPrompt::Text {
+            prompt: text.into(),
+            max_tokens: 128.try_into().unwrap(),
+        },
+        limit: 4,
+        step: None,
         output: Limits {
             items: 1.try_into().unwrap(),
             bytes: 1024.try_into().unwrap(),
@@ -230,11 +252,16 @@ fn next<R: nxrt_engine::application::StreamRequest>(
         }
     }
 }
-fn collect(mut run: StreamRun<Completion>) -> Result<Vec<String>> {
+fn collect(mut run: StreamRun<TokenStream>) -> Result<Vec<String>> {
     let mut snapshots = Vec::new();
     loop {
         match next(&mut run) {
-            Delivery::Publication(step) => snapshots.push(step.text.clone()),
+            Delivery::Publication(step) => snapshots.push(
+                step.text
+                    .as_deref()
+                    .ok_or_else(|| anyhow::anyhow!("missing story snapshot"))?
+                    .to_owned(),
+            ),
             Delivery::Terminal(outcome) => {
                 ensure!(
                     matches!(*outcome, StreamOutcome::Completed),
@@ -425,9 +452,9 @@ pub async fn exercise() -> Result<()> {
         transcript == "a",
         "unexpected fixture transcript {transcript:?}"
     );
-    let inspected = inspect(text.path())?;
-    let mut direct = StreamRunner::prepare(move || inspected.prepare_completion(), None)?;
-    let reference = collect(direct.start(prompt(&transcript))?)?;
+    let inspected = inspect(text.path())?.resolve(None, None)?;
+    let mut direct = StreamRunner::prepare(move || inspected.prepare_finite(), None)?;
+    let reference = collect(direct.start_tokens(prompt(&transcript))?)?;
     let sample = || {
         let mut call = prompt(&transcript);
         call.selection.sampling = Some(
@@ -435,9 +462,9 @@ pub async fn exercise() -> Result<()> {
         );
         call
     };
-    let sampled = collect(direct.start(sample())?)?;
+    let sampled = collect(direct.start_tokens(sample())?)?;
     ensure!(
-        sampled != reference && sampled == collect(direct.start(sample())?)?,
+        sampled != reference && sampled == collect(direct.start_tokens(sample())?)?,
         "seeded sampling did not replay independently"
     );
     ensure!(
@@ -446,13 +473,16 @@ pub async fn exercise() -> Result<()> {
     );
     let mut invalid = prompt(&transcript);
     invalid.selection.sampling = Some(json!({"select":"greedy","stages":[{"top_k":2}]}));
-    ensure!(direct.start(invalid).is_err(), "invalid selection accepted");
     ensure!(
-        collect(direct.start(prompt(&transcript))?)? == reference,
+        direct.start_tokens(invalid).is_err(),
+        "invalid selection accepted"
+    );
+    ensure!(
+        collect(direct.start_tokens(prompt(&transcript))?)? == reference,
         "sampling leaked into default request"
     );
     let long_prompt = "a ".repeat(100);
-    let long_reference = collect(direct.start(prompt(&long_prompt))?)?;
+    let long_reference = collect(direct.start_tokens(prompt(&long_prompt))?)?;
     direct.close();
     let reply = reference
         .last()
@@ -495,7 +525,9 @@ pub async fn exercise() -> Result<()> {
     );
     let mut config = Default::default();
     resources.bind(&mut config)?;
-    let direct_model = InspectedModel::inspect(text.path(), config)?.prepare_completion()?;
+    let direct_model = InspectedModel::inspect(text.path(), config)?
+        .resolve(None, None)?
+        .prepare_finite()?;
     ensure!(
         ledger.used(Tier::Host) > before,
         "direct preparation escaped budget"
@@ -508,10 +540,7 @@ pub async fn exercise() -> Result<()> {
         HolderId::new(77),
     )?;
     ensure!(
-        choose(text.path(), completion::ID)?
-            .completion()
-            .await
-            .is_err(),
+        choose(text.path(), "nxrt.tensor")?.finite().await.is_err(),
         "load ignored exhaustion"
     );
     drop(all);
@@ -520,18 +549,18 @@ pub async fn exercise() -> Result<()> {
         "direct model retained a grant"
     );
     let asr = choose(speech.path(), acoustic::ID)?.finite().await?;
-    let lm = choose(text.path(), completion::ID)?.completion().await?;
+    let lm = choose(text.path(), "nxrt.tensor")?.finite().await?;
     let tts = choose(audio.path(), synthesis::ID)?.finite().await?;
     let started = Instant::now();
     let heard = asr.transcribe(TensorPacket::copy(&clip)?, 8000).await?;
     let first_transcript = started.elapsed();
     ensure!(heard == transcript, "ASR parity failed");
-    let run = lm.start(prompt(&heard)).await?;
+    let run = lm.start_tokens(prompt(&heard)).await?;
     let metrics = run.control.clone();
     let generated = collect(run)?;
     ensure!(reference == generated, "text parity failed");
     ensure!(
-        collect(lm.start(sample()).await?)? == sampled,
+        collect(lm.start_tokens(sample()).await?)? == sampled,
         "hosted seeded generation diverged"
     );
     let wave = tts.synthesize(generated.last().unwrap().clone()).await?;
@@ -660,7 +689,7 @@ pub async fn exercise() -> Result<()> {
     drop(urgent);
     let resumed = queued.await??;
     ensure!(
-        collect(lm.start(prompt(&heard)).await?)? == reference,
+        collect(lm.start_tokens(prompt(&heard)).await?)? == reference,
         "background made no progress after release"
     );
     drop(resumed);
@@ -693,7 +722,7 @@ pub async fn exercise() -> Result<()> {
         outgoing: limits,
     };
     let mut pending = idle.start(request()).await?;
-    let mut stalled = lm.start(prompt(&long_prompt)).await?;
+    let mut stalled = lm.start_tokens(prompt(&long_prompt)).await?;
     // Supply live input immediately, before reading any decoder output.
     let mut missed = 0;
     let mut held = None;
@@ -722,8 +751,11 @@ pub async fn exercise() -> Result<()> {
                 bail!("background starved")
             };
             ensure!(
-                token.rows == 100 + usize::from(boundary > 0)
-                    && Some(&token.text) == long_reference.get(usize::from(boundary > 0)),
+                token.consumed == 100 + usize::from(boundary > 0)
+                    && token.text.as_deref()
+                        == long_reference
+                            .get(usize::from(boundary > 0))
+                            .map(String::as_str),
                 "wrong decoder continuation"
             );
             held = Some(token);
@@ -750,7 +782,7 @@ pub async fn exercise() -> Result<()> {
     );
     ensure!(missed == 0, "foreground missed {missed} deadlines");
     ensure!(
-        collect(lm.start(prompt(&heard)).await?)? == reference,
+        collect(lm.start_tokens(prompt(&heard)).await?)? == reference,
         "abandoned reader affected next run"
     );
     // Leave an old publication in the reader across unload and reload.
@@ -799,15 +831,15 @@ pub async fn exercise() -> Result<()> {
     );
     let other = peer
         .inspect_package(text.path(), &registry)?
-        .resolve(None, (completion::ID, 1))?
-        .completion()
+        .resolve(None, ("nxrt.tensor", 1))?
+        .finite()
         .await?;
     let independent = separate
         .inspect_package(text.path(), &registry)?
-        .resolve(None, (completion::ID, 1))?
-        .completion()
+        .resolve(None, ("nxrt.tensor", 1))?
+        .finite()
         .await?;
-    let forgotten = lm.start(prompt(&heard)).await?;
+    let forgotten = lm.start_tokens(prompt(&heard)).await?;
     let abandoned = forgotten.control.clone();
     drop(forgotten);
     while abandoned.outcome().is_none() {
@@ -817,7 +849,7 @@ pub async fn exercise() -> Result<()> {
         }
     }
     ensure!(
-        collect(lm.start(prompt(&heard)).await?)? == reference,
+        collect(lm.start_tokens(prompt(&heard)).await?)? == reference,
         "abandoned reader starved the worker"
     );
     for (rt, owner, id) in [(&peer, &shared, 33.), (&separate, &isolated, 44.)] {
@@ -840,10 +872,10 @@ pub async fn exercise() -> Result<()> {
             .await?;
         let decoder = rt
             .inspect_package(text.path(), &registry)?
-            .resolve(None, (completion::ID, 1))?
-            .completion()
+            .resolve(None, ("nxrt.tensor", 1))?
+            .finite()
             .await?;
-        let words = collect(decoder.start(prompt(&input)).await?)?;
+        let words = collect(decoder.start_tokens(prompt(&input)).await?)?;
         ensure!(
             input == heard && words == reference,
             "cross-host turn changed"
@@ -872,7 +904,7 @@ pub async fn exercise() -> Result<()> {
     drop(grant);
     for model in [other, independent] {
         ensure!(
-            collect(model.start(prompt(&heard)).await?)? == reference,
+            collect(model.start_tokens(prompt(&heard)).await?)? == reference,
             "another host inherited state or shutdown"
         );
     }
@@ -893,45 +925,9 @@ pub async fn exercise() -> Result<()> {
 #[cfg(test)]
 #[tokio::test]
 async fn one_resident_serves_logits_and_cancellable_generation() -> Result<()> {
-    use nxrt_engine::{
-        application::TokenStream,
-        pipeline::program::{Budget, SelectionRequest},
-    };
+    use nxrt_engine::pipeline::program::{Budget, SelectionRequest};
     let root = tempfile::tempdir()?;
-    language_assets(root.path())?;
-    fs::write(
-        root.path().join("inference_metadata.yaml"),
-        r#"
-schema_version: v3
-default: step
-components:
-  head: {graph: head.onnx.textproto}
-programs:
-  step:
-    inputs:
-      ids: {dtype: int64, shape: [1, seq]}
-    outputs:
-      logits: {dtype: float32, shape: [1, seq, 3]}
-    body:
-      - invoke: {component: head, inputs: {X: ids}, outputs: {Y: scores}}
-      - emit: {value: scores, output: logits}
-interfaces:
-  reply:
-    program: step
-    contract: pkg.nxrt.text.generate@1
-    parameters:
-      tokenizer: text.json
-      add_special: false
-      parse_special: false
-      ids: ids
-      logits: logits
-      feedback: matching_zero
-      vocab_size: 3
-      max_rows: 16
-      stop_ids: []
-      sampling: {select: greedy}
-"#,
-    )?;
+    language(root.path())?;
     let host = Runtime::builder().memory_limit(600 << 20).build().await?;
     let selected = host
         .inspect_package(root.path(), &TensorRegistry::default())?
@@ -942,9 +938,9 @@ interfaces:
     );
     let model = selected.finite().await?;
     let request = |selection| TokenStream {
-        render_text: true,
+        rendering: TokenRendering::Generated,
         interface: "reply".into(),
-        prompt: nxrt_engine::application::TokenPrompt::Text {
+        prompt: TokenPrompt::Text {
             prompt: "a".into(),
             max_tokens: std::num::NonZeroUsize::MIN,
         },

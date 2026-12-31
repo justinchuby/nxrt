@@ -13,6 +13,7 @@ import ai.nxrt.Publication.Operation
 import ai.nxrt.StreamMetrics
 import ai.nxrt.Tensor
 import ai.nxrt.TensorChunk
+import ai.nxrt.TokenRendering
 import ai.nxrt.Workflow
 import ai.nxrt.NxrtException
 import android.content.Context
@@ -69,6 +70,34 @@ private fun checkProjection(context: Context) {
     }
 }
 
+private fun checkTinyStories(context: Context) {
+    if (context.assets.list("tiny-stories").isNullOrEmpty()) return
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "stories").toFile()
+    try {
+        for (name in listOf("inference_metadata.json", "model.onnx", "text.json")) {
+            context.assets.open("tiny-stories/$name").use { input ->
+                root.resolve(name).outputStream().use { input.copyTo(it) }
+            }
+        }
+        Model.inspect(root.path, maxLoadBytes = 16_000_000).use { model ->
+            val prepared = model.prepareTensors()
+            val events = runBlocking {
+                withTimeout(60_000) {
+                    prepared.tokens("Once upon a time", "generate", 64, 32,
+                        rendering = TokenRendering.WITH_PROMPT).toList()
+                }
+            }
+            check(events.size == 32)
+            events.forEachIndexed { i, event ->
+                check(event.consumed == 4L + i && event.feedbackBytes == event.consumed * 4096)
+            }
+            check(checkNotNull(events.last().text).startsWith("Once upon a time, there was a little girl"))
+        }
+    } finally {
+        root.deleteRecursively()
+    }
+}
+
 private fun checkGeneration(context: Context) {
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "generation").toFile()
     try {
@@ -115,8 +144,13 @@ private fun checkGeneration(context: Context) {
                         } == listOf(0L, 1L, 0L, 1L))
                         check(draw.all { it.text == null })
                         val rendered = prepared.tokens("a", key, 1, 4, queueItems = 1,
-                            samplingJson = policy, renderText = true).toList()
-                        check(rendered.map { it.copy(text = null) } == draw)
+                            samplingJson = policy, rendering = TokenRendering.GENERATED).toList()
+                        check(rendered.map { it.copy(text = null, elapsedNs = 0, changed = false) } ==
+                            draw.map { it.copy(elapsedNs = 0) })
+                        val story = prepared.tokens("a", key, 1, 4, queueItems = 1,
+                            samplingJson = policy, rendering = TokenRendering.WITH_PROMPT).toList()
+                        check(story.all { it.changed && it.elapsedNs >= 0 && it.feedbackBytes == 0L })
+                        check(story.map { it.text } == rendered.map { "a " + it.text })
                         check(rendered.map { it.text } == listOf("a", "a k", "a k a", "a k a k"))
                         val history = listOf(ChatMessage(ChatMessage.Role.USER, "a"),
                             ChatMessage(ChatMessage.Role.ASSISTANT, "k"), ChatMessage(ChatMessage.Role.USER, "a"))
@@ -133,9 +167,10 @@ private fun checkGeneration(context: Context) {
                         val tools = options.copy(toolsJson = """[{"name":"a"}]""")
                         for ((limits, ceiling) in listOf(options to 4, tools to 5)) {
                             val reply = chat(limits, ceiling).toList()
-                            check(reply == rendered.map { it.copy(consumed = it.consumed + ceiling - 1) })
+                            check(reply.map { it.copy(elapsedNs = 0) } ==
+                                rendered.map { it.copy(consumed = it.consumed + ceiling - 1, elapsedNs = 0) })
                         }
-                        check(events(policy).toList() == draw)
+                        check(events(policy).toList().map { it.copy(elapsedNs = 0) } == draw.map { it.copy(elapsedNs = 0) })
                         check(events().toList().map { it.token } == listOf(1L, 1L, 1L, 1L))
                     }
                 }
@@ -224,6 +259,7 @@ private fun checkSampling(context: Context) {
 
 internal fun checkInspectedTensors(context: Context) {
     checkGeneration(context)
+    checkTinyStories(context)
     checkProjection(context)
     checkSampling(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()

@@ -44,7 +44,10 @@ Use measured model workloads to size a deployment.
    `TokenStream` for that key. Consume the bounded output and terminal outcome
    before reusing the same model. A busy call fails immediately, and unloading
    cancels a stalled stream.
-   Use `completion()`, `speech()`, `transducer()`, `tensor_map()`, `upload()`
+   Select `TokenRendering::Ids`, `Generated` or `WithPrompt` to receive
+   IDs alone, the generated suffix or the full decoded sequence. Replace
+   visible text with each snapshot. The selected stop ID stays hidden.
+   Use `speech()`, `transducer()`, `tensor_map()`, `upload()`
    or `preview()` for a stream worker. Call `start(request).await?` and
    observe the terminal outcome even after requesting cancellation.
    Release output leases to restore queue credit. Keep blocking waits off

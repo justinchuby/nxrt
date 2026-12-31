@@ -117,11 +117,19 @@ for platform in iphoneos iphonesimulator; do
             if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
                 export SIMCTL_CHILD_NXRT_SPEECH_FIXTURES="$NXRT_SPEECH_FIXTURES"
             fi
+            if [[ "$variant" == workflow && -n "${NXRT_TINY_STORIES:-}" ]]; then
+                python3 mobile/native/stage_stories.py "$NXRT_TINY_STORIES" "$dir/tiny-stories"
+                export SIMCTL_CHILD_NXRT_TINY_STORIES="$dir/tiny-stories"
+            fi
             xcrun simctl spawn "$simulator" "$binary" "$version" \
                 "$distribution/native/relu.onnx.textproto" "$distribution/catalog/mnist.json" | tee "$dir/result"
             if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
                 grep -qx 'NXRT speech passed' "$dir/result"
                 unset SIMCTL_CHILD_NXRT_SPEECH_FIXTURES
+            fi
+            if [[ "$variant" == workflow && -n "${NXRT_TINY_STORIES:-}" ]]; then
+                grep -qx 'NXRT TinyStories passed' "$dir/result"
+                unset SIMCTL_CHILD_NXRT_TINY_STORIES
             fi
             if [[ "$variant" == workflow ]]; then grep -qx "NXRT packaged generation passed" "$dir/result"; fi
             python3 mobile/check-startup.py "$platform/$variant" < "$dir/result"

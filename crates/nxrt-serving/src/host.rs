@@ -6,7 +6,7 @@ use nxrt_engine::{
     application::{
         Descriptor, FiniteModel, InspectedModel, Preview, Selection, StreamRequest, StreamRun,
         StreamRunner, TensorMap, TensorPacket, TensorRegistry, TokenStream, UploadRequest,
-        completion::Completion, synthesis::Waveform,
+        synthesis::Waveform,
     },
     transcription::{paired::SpeechRequest, transducer},
 };
@@ -281,9 +281,6 @@ impl Selected {
     }
     pub async fn transducer(self) -> Result<PreparedStream<transducer::Request>> {
         self.streaming(Selection::prepare_transducer).await
-    }
-    pub async fn completion(self) -> Result<PreparedStream<Completion>> {
-        self.streaming(Selection::prepare_completion).await
     }
 }
 

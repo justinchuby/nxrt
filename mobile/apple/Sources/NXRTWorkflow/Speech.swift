@@ -710,7 +710,7 @@ public struct ChatOptions: Sendable {
 
 private func startCompletion(_ model: Model, key: String?, prompt: String, maxPromptTokens: Int,
                              maxNewTokens: Int, samplingJSON: String?, queueItems: Int,
-                             outputBytes: Int, renderText: Bool = false, chat: ChatOptions? = nil) async throws -> StreamRun {
+                             outputBytes: Int, rendering: TokenRendering = .ids, chat: ChatOptions? = nil) async throws -> StreamRun {
   guard key?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the generation key.") }
   guard maxPromptTokens > 0, maxNewTokens > 0, queueItems > 0, outputBytes > 0 else {
     throw NXRTError("Choose positive completion token and queue limits.")
@@ -722,7 +722,7 @@ private func startCompletion(_ model: Model, key: String?, prompt: String, maxPr
     let policy = Array((samplingJSON ?? "").utf8)
     func start(_ options: UnsafePointer<NxrtChatOptions>?) throws {
       try check(nxrt_start_completion(model, key, options, bytes, bytes.count, policy, policy.count,
-                                      renderText ? 1 : 0, maxPromptTokens, maxNewTokens,
+                                      rendering.rawValue, maxPromptTokens, maxNewTokens,
                                       queueItems, outputBytes, &handle), "Starting completion")
     }
     if let chat {
@@ -745,8 +745,17 @@ private func startCompletion(_ model: Model, key: String?, prompt: String, maxPr
   }
 }
 
+public enum TokenRendering: Int32, Sendable {
+  case ids = 0
+  case generated = 1
+  case withPrompt = 2
+}
+
 public struct TokenEvent: Sendable {
-  /// Complete generated replacement text, nil for ID-only streams.
+  public let elapsed: Duration
+  public let feedbackBytes: Int
+  public let changed: Bool
+  /// Replacement snapshot excluding any stop ID, nil for ID-only streams.
   public let text: String?
   public let token: UInt32
   /// Number of rows consumed before this selection.
@@ -759,36 +768,38 @@ extension TensorModel {
   public func withTokens<T: Sendable>(
     _ prompt: String, interface: String, maxPromptTokens: Int, maxNewTokens: Int,
     samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
-    renderText: Bool = false, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    rendering: TokenRendering = .ids, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
     let run = try await startCompletion(model, key: interface, prompt: prompt, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
-                                        queueItems: queueItems, outputBytes: outputBytes, renderText: renderText)
-    return try await readTokens(run, renderText: renderText, onMetrics: onMetrics, body)
+                                        queueItems: queueItems, outputBytes: outputBytes, rendering: rendering)
+    return try await readTokens(run, rendering: rendering, onMetrics: onMetrics, body)
   }
 
   /// Render the full history once with the selected program's chat template.
   public func withChat<T: Sendable>(
     _ messages: [ChatMessage], interface: String, options: ChatOptions, maxPromptTokens: Int, maxNewTokens: Int,
     samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
-    renderText: Bool = true, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    rendering: TokenRendering = .generated, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
     let json = String(decoding: try JSONEncoder().encode(messages), as: UTF8.self)
     let run = try await startCompletion(model, key: interface, prompt: json, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
-                                        queueItems: queueItems, outputBytes: outputBytes, renderText: renderText, chat: options)
-    return try await readTokens(run, renderText: renderText, onMetrics: onMetrics, body)
+                                        queueItems: queueItems, outputBytes: outputBytes, rendering: rendering, chat: options)
+    return try await readTokens(run, rendering: rendering, onMetrics: onMetrics, body)
   }
 
   private func readTokens<T: Sendable>(
-    _ run: StreamRun, renderText: Bool, onMetrics: (@Sendable (StreamMetrics) -> Void)?,
+    _ run: StreamRun, rendering: TokenRendering, onMetrics: (@Sendable (StreamMetrics) -> Void)?,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
     return try await run.scope(onMetrics, produce: {}, read: {
       try run.nextStep(operation: 3) { text, info in
-        TokenEvent(text: renderText ? text : nil, token: info.token, consumed: info.rows, stopped: info.stopped != 0)
+        TokenEvent(elapsed: .nanoseconds(info.elapsed_ns), feedbackBytes: info.feedback_bytes,
+                   changed: info.changed != 0, text: rendering == .ids ? nil : text,
+                   token: info.token, consumed: info.rows, stopped: info.stopped != 0)
       }
     }, body)
   }

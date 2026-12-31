@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.TokenRendering
 import java.util.concurrent.Executors
 import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
@@ -33,15 +34,16 @@ internal class Stories(context: Context) {
         Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
             withContext(worker) {
                 Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { packageModel ->
-                    val decoder = packageModel.prepareCompletion()
+                    val decoder = packageModel.prepareTensors()
                     var first = true
-                    decoder.snapshots(prompt, promptLimit, generationLimit).collect { step ->
+                    decoder.tokens(prompt, "generate", promptLimit, generationLimit,
+                        outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT).collect { step ->
                         ensureActive()
-                        if (first && step.elapsedNs > 0) timing.prefillRate = step.rows / (step.elapsedNs / 1e9)
+                        if (first && step.elapsedNs > 0) timing.prefillRate = step.consumed / (step.elapsedNs / 1e9)
                         first = false
-                        timing.cacheSummary = "Retained KV · ${step.rows} rows · ${step.feedbackBytes} B"
+                        timing.cacheSummary = "Retained KV · ${step.consumed} rows · ${step.feedbackBytes} B"
                         timing.record((elapsedRealtimeNanos() - start) / 1e9, step.changed)
-                        if (!step.stopped) withContext(Dispatchers.Main.immediate) { update(step.text) }
+                        if (!step.stopped) withContext(Dispatchers.Main.immediate) { update(checkNotNull(step.text)) }
                     }
                 }
             }

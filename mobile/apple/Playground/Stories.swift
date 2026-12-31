@@ -30,18 +30,19 @@ struct Stories: Sendable {
     }
     return try await Stage.withModel("tiny", model.open(in: root), maxLoadBytes: 16_000_000,
                                      admission: admission, sidecar: (tokenizer.open(in: root), "text.json")) { package in
-      let decoder = try await package.prepareCompletion()
-      return try await decoder.withSnapshots(prompt, maxPromptTokens: Self.promptLimit,
-                                              maxNewTokens: Self.generationLimit) { snapshots in
+      let decoder = try await package.prepareTensors()
+      return try await decoder.withTokens(prompt, interface: "generate", maxPromptTokens: Self.promptLimit,
+                                          maxNewTokens: Self.generationLimit, outputBytes: 1 << 20,
+                                          rendering: .withPrompt) { snapshots in
         var timing = StreamTiming()
         for try await step in snapshots {
           try Task.checkCancellation()
           if timing.arrivals.isEmpty, step.elapsed > .zero {
-            timing.prefillRate = Double(step.rows) / (step.elapsed / .seconds(1))
+            timing.prefillRate = Double(step.consumed) / (step.elapsed / .seconds(1))
           }
-          timing.cacheSummary = "Retained KV · \(step.rows) rows · \(step.feedbackBytes) B"
+          timing.cacheSummary = "Retained KV · \(step.consumed) rows · \(step.feedbackBytes) B"
           timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: step.changed)
-          if !step.stopped { await update(step.text) }
+          if !step.stopped, let text = step.text { await update(text) }
         }
         return timing
       }
