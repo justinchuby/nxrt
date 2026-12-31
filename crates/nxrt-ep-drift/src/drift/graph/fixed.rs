@@ -4,6 +4,9 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod stream_rms;
+pub(crate) use stream_rms::FuseStreamRms;
+pub(super) use stream_rms::{Flat, Geometry as StreamGeometry, Residual};
 mod qkv;
 pub(crate) use qkv::{FuseJoint, FuseSplit};
 pub(super) use qkv::{Qkv, Split};
@@ -51,6 +54,9 @@ fn unique_inputs(n: &Node) -> bool {
 // The source matcher verified each view and slice. Only their shape
 // parameters are represented by the serialized head mapping and range.
 pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool {
+    if matches!(call.op_type.as_str(), "FlatStreamRMS" | "ResidualAddRMS") {
+        return source.is_default_domain() && source.op_type == "Reshape" && slot == 1;
+    }
     if call.op_type == "Q8GatedProjection" {
         return call.attr("input_gate").and_then(nxrt_ir::Attribute::as_int) == Some(1)
             && source.is_default_domain()
@@ -68,6 +74,8 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
 }
 
 pub(super) enum Kernel {
+    Flat(Flat),
+    Residual(Residual),
     Split(Split),
     Qkv(Qkv),
     Mixed(Mixed),
@@ -96,6 +104,11 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
         "Q8QKVGatedProjection" => {
             select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
         }
+        "FlatStreamRMS" => {
+            select_typed_node(&[stream_rms::Normalize], graph, n, graph).map(|k| Kernel::Flat(k.op))
+        }
+        "ResidualAddRMS" => select_typed_node(&[stream_rms::AddNormalize], graph, n, graph)
+            .map(|k| Kernel::Residual(k.op)),
         "Q8HalfPair" => select_typed_node(&[mixed::Pair], graph, n, graph)
             .map(|k| Kernel::Mixed(k.op.q8_first(graph))),
         "Q8ProjectionPair" => {

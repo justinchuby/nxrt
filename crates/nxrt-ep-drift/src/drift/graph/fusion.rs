@@ -5,6 +5,7 @@ pub(in crate::drift) struct FlatStreamRms {
     pub(in crate::drift) scale: ValueId,
     pub(in crate::drift) output: ValueId,
     pub(in crate::drift) norm: NodeId,
+    pub(super) epsilon: f32,
     pub(in crate::drift) private_input_view: Option<NodeId>,
     pub(in crate::drift) tokens: i32,
     pub(in crate::drift) streams: i32,
@@ -25,22 +26,12 @@ pub(super) fn match_flat_stream_rms(
     let reshape = graph.node(capture_node(&matched, "expanded").ok()?);
     let norm = graph.node(capture_node(&matched, "normalized").ok()?);
     let input = capture_value(&matched, "input").ok()?;
-    let expand_shape = capture_value(&matched, "expand_shape").ok()?;
     let expanded = capture_value(&matched, "expanded").ok()?;
     let scale = capture_value(&matched, "scale").ok()?;
     let normalized = capture_value(&matched, "normalized").ok()?;
-    let target = capture_value(&matched, "target_shape").ok()?;
     let output = capture_value(&matched, "out").ok()?;
-    if !flatten.attributes.is_empty()
-        || !reshape.attributes.is_empty()
-        || !graph.is_constant_initializer(target)
-        || !graph.is_constant_initializer(expand_shape)
-        || graph.outputs().contains(&normalized)
+    if graph.outputs().contains(&normalized)
         || graph.uses(normalized).as_slice() != [(flatten.id(), 0)]
-        || norm.attr("axis").and_then(|v| v.as_int()) != Some(-1)
-        || norm
-            .attr("stash_type")
-            .is_some_and(|v| v.as_int() != Some(1))
         || !norm
             .attributes
             .keys()
@@ -66,8 +57,15 @@ pub(super) fn match_flat_stream_rms(
         return None;
     }
     let rank = logical_shape(graph, expanded).ok()?.len();
-    crate::layer_normalization::Spec::rms(norm, graph.effective_opset(norm)?, rank)?;
-    Some(FlatStreamRms {
+    plan::replay_standard(graph, reshape)?;
+    plan::replay_standard(graph, flatten)?;
+    let epsilon = crate::layer_normalization::Spec::last_axis_rms_epsilon(
+        norm,
+        graph.effective_opset(norm)?,
+        rank,
+    )?;
+    let m = FlatStreamRms {
+        epsilon,
         input,
         scale,
         output,
@@ -78,7 +76,9 @@ pub(super) fn match_flat_stream_rms(
         private_input_view: (!graph.outputs().contains(&expanded)
             && graph.uses(expanded).as_slice() == [(norm.id(), 0)])
         .then_some(reshape.id()),
-    })
+    };
+    fixed::Flat::from_match(graph, &m)?;
+    Some(m)
 }
 
 pub(super) struct GatedRms {

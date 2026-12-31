@@ -135,7 +135,7 @@ impl<'g> Layout<'g> {
 
 // A decoded graph can contain malformed standard nodes even if every
 // private call is valid. Verify the remaining views and arithmetic before planning.
-pub(super) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
+pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
     if (!n.attributes.is_empty()
         && !(n.op_type == "Reshape"
             && n.attributes.len() == 1
@@ -612,12 +612,25 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.terminal.split_gates, Proof::SplitGate);
         schedule.place(&mut self.terminal.flat_pairs, Proof::FlatPair);
         schedule.place(&mut self.terminal.fused_ngram_gates, Proof::NgramGate);
-        schedule.place(
-            &mut self.terminal.fused_residual_add_rms,
-            Proof::ResidualRms,
-        );
+        for (id, spec) in self.terminal.fused_residual_add_rms.drain() {
+            let expose = self
+                .layout
+                .selection
+                .region(id)
+                .outputs
+                .contains(&spec.sum_out);
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::Residual::from_match(&spec).call(expose),
+            );
+        }
         schedule.place(&mut self.terminal.fused_ngram_hashes, Proof::NgramHash);
-        schedule.place(&mut self.terminal.flat_norms, Proof::FlatNorm);
+        for (id, spec) in self.terminal.flat_norms.drain() {
+            let op = fixed::Flat::from_match(self.layout.graph, &spec)
+                .ok_or_else(|| invalid("lost grouped RMS geometry"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (id, sg) in self.quantized.q8_split_gates.drain() {
             schedule.fixed(&mut signatures, id, sg.into_node());
         }

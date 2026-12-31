@@ -103,3 +103,8 @@ stages. Use dense standalone inputs. If one bias requires reordering,
 move the weight and its result with it, then select shader order by dtype.
 Exercise the runtime binding path as well as compiler replay. The latter
 alone cannot detect an absent input passed through the standalone ABI.
+
+For stream RMS, validate both actual Reshape targets and the last
+normalization axis. Preserve Add association and expose the residual
+only when another reader needs it. Keep internal streams available to
+writeback and n-gram programs. Count a flat kernel only if emitted.

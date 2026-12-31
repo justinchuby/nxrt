@@ -1487,6 +1487,7 @@ impl ExecutionProvider for DriftProvider {
                     passes.push(Box::new(drift::graph::FuseRouter));
                 }
                 passes.push(Box::new(drift::graph::FuseGatedRms));
+                passes.push(Box::new(drift::graph::FuseStreamRms));
                 if is_metal {
                     passes.push(Box::new(drift::graph::FuseQ8Gate));
                 }
