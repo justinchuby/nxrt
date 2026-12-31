@@ -76,6 +76,8 @@ public final class Stage: Sendable {
     let metadata = root.appendingPathComponent(name).appendingPathComponent("inference_metadata.json")
     var files = [(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")]
     if let externalData { files.append(externalData) }
+    let input = metadata.deletingLastPathComponent().appendingPathComponent("input.onnx.textproto")
+    if FileManager.default.fileExists(atPath: input.path) { files.append((input, input.lastPathComponent)) }
     return try assemble(metadata, files: files)
   }
 

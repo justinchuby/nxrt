@@ -1,16 +1,27 @@
 {
   "schema_version": "v2",
+  "extensions": {
+    "pkg.nxrt.foreground": {
+      "version": "1",
+      "requirement": "ignorable",
+      "config": {"rgb": "canvas", "mask": "mask"}
+    }
+  },
   "pipeline": {
     "workflow": {
       "publication_mode": "commit_only",
       "inputs": {
-        "image": {"contract": {"dtype": "float32", "shape": [1, 3, 320, 320]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "image"}}
+        "canvas": {"contract": {"dtype": "uint8", "shape": [1, 320, 320, 3]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "canvas"}}
       },
       "outputs": {
         "mask": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 1, 320, 320]}, "role": "tensor", "stage": "pre_adapter"}
       },
-      "components": {"u2netp": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
+      "components": {
+        "normalize": {"implementation": {"kind": "onnx", "artifact": "input.onnx.textproto"}},
+        "u2netp": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}
+      },
       "steps": [
+        {"kind": "invoke", "component": "normalize", "inputs": {"rgb": "canvas"}, "outputs": {"input": "image"}},
         {
           "kind": "invoke",
           "component": "u2netp",

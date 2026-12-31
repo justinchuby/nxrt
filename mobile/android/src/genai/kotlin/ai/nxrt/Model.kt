@@ -59,6 +59,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return SpeechModel(::live)
     }
 
+    fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
+
     fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
 
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
@@ -107,4 +109,9 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
         }
         return Classification(indices, probabilities)
     }
+}
+
+/** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
+class ForegroundModel internal constructor(private val tensors: TensorModel) {
+    fun segment(rgb: Tensor) = tensors.run(mapOf("rgb" to rgb), listOf("mask")).getValue("mask")
 }

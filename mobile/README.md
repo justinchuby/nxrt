@@ -100,6 +100,23 @@ Supply `input` and request either or both vectors, `indices` (int64) and
 `probabilities` (float32). To access raw logits, open a fresh inspection
 and select `nxrt.tensor`. Close the model when done.
 
+## Segment a foreground
+
+The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)
+bundles an [input graph](catalog/workflows/u2netp/input.onnx.textproto)
+alongside the downloaded model. The app fits the image to the declared
+RGB8 canvas, including black borders. The workflow scales by the brightest
+channel value with a minimum divisor of one, normalizes and transposes.
+Use `try await model.prepareForeground()` in Swift or
+`model.prepareForeground()` in Kotlin, then call `segment(rgb)` on the
+prepared model. The result contains one float32 probability per canvas
+pixel. Choose the threshold and overlay in the app.
+
+The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
+`[1, height, width, 3]` and returns `mask` of shape
+`[1, 1, height, width]`. Rust checks the declared dimensions during inspection
+and validates alignment and the probability range on every call.
+
 ## Stream paired speech
 
 The GenAI distribution exposes `pkg.nxrt.speech.encoder_decoder` version 1.

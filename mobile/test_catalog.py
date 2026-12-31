@@ -60,7 +60,11 @@ class Catalog(unittest.TestCase):
             name = path.parent.name
             doc = json.loads(path.read_text())
             workflow = doc["pipeline"]["workflow"]
-            component, = workflow["components"].values()
+            components = workflow["components"].copy()
+            bundled = path.with_name("input.onnx.textproto")
+            if bundled.exists():
+                self.assertEqual(components.pop("normalize")["implementation"]["artifact"], bundled.name)
+            component, = components.values()
             actual[name] = component["implementation"]["artifact"]
             outputs = workflow["outputs"]
             for key in workflow["inputs"].keys() & outputs.keys():

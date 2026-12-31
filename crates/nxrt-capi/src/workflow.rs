@@ -3,7 +3,7 @@ pub mod speech;
 pub mod utterances;
 use super::state::{create, inputs, invalid, text};
 use super::{OrtErrorCode, OrtSessionOptions, OrtStatus, OrtValue, admission, guard};
-use nxrt_engine::application::{InspectedModel, TensorModel};
+use nxrt_engine::application::{FiniteModel, InspectedModel};
 use nxrt_engine::managed::HostWorkflow;
 use std::{ffi::c_char, num::NonZeroUsize, path::Path, ptr};
 
@@ -225,8 +225,7 @@ pub struct NxrtModel {
 }
 enum ModelState {
     Inspected(Box<InspectedModel>),
-    Prepared(Box<TensorModel>),
-    Classifier(Box<nxrt_engine::application::classification::Classifier>),
+    Prepared(Box<FiniteModel>),
     Speech(Box<nxrt_engine::transcription::paired::SpeechOwner>),
     Failed,
 }
@@ -237,7 +236,6 @@ impl NamedRun for NxrtModel {
     fn invoke(&mut self, feeds: &[(&str, &Tensor)], names: &[&str]) -> Result<Vec<Tensor>, Error> {
         match &mut self.state {
             ModelState::Prepared(model) => model.run(feeds, names).map_err(failed),
-            ModelState::Classifier(model) => model.run(feeds, names).map_err(failed),
             _ => Err(invalid(
                 "prepare a finite tensor contract before running, inspect again after failed preparation",
             )),
@@ -307,7 +305,7 @@ pub unsafe extern "C" fn nxrt_workflow_model_descriptors(
 }
 
 /// Prepare a finite tensor contract once. A null entry selects the compatible default.
-/// Use nxrt.tensor for raw tensors or pkg.nxrt.classification for ranked scores.
+/// Select nxrt.tensor or a finite task contract advertised during inspection.
 /// On failure release the model and inspect again.
 /// # Safety
 /// Borrow an exclusive model, a UTF-8 contract ID and optional UTF-8 entry key through return.
@@ -346,19 +344,7 @@ pub unsafe extern "C" fn nxrt_prepare_tensor_model(
             let selection = inspected
                 .resolve(key, Some((contract, version)))
                 .map_err(failed)?;
-            m.state = match contract {
-                "nxrt.tensor" => {
-                    ModelState::Prepared(Box::new(selection.prepare_tensors().map_err(failed)?))
-                }
-                nxrt_engine::application::classification::ID => ModelState::Classifier(Box::new(
-                    selection.prepare_classifier().map_err(failed)?,
-                )),
-                _ => {
-                    return Err(invalid(
-                        "select a finite tensor contract from the inspected descriptors",
-                    ));
-                }
-            };
+            m.state = ModelState::Prepared(Box::new(selection.prepare_finite().map_err(failed)?));
         }
         Ok(())
     })
