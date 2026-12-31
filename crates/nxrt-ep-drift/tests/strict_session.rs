@@ -7630,8 +7630,15 @@ fn check_block_fp8_matmul(
     Ok(())
 }
 
+#[test]
+#[ignore = "requires a built Drift plugin and accelerator"]
+fn strict_private_matmul_nbits() -> anyhow::Result<()> {
+    check_matmul_nbits(strict_test_builder()?, nxrt_ir::RUNTIME_DOMAIN)
+}
+
 fn check_matmul_nbits(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
+    domain: &str,
 ) -> anyhow::Result<()> {
     for (bits, extra) in [(2_usize, false), (4, true), (8, false)] {
         let (rows, k, n, block) = (2, 17, 5, 16);
@@ -7653,7 +7660,7 @@ fn check_matmul_nbits(
         let scales = [1., 0.5].repeat(n);
         let bias = (0..n).map(|feature| feature as f32).collect::<Vec<_>>();
         let mut graph = Graph::new();
-        graph.set_opset_import("com.microsoft", 1);
+        graph.set_opset_import(domain, 1);
         let mut feeds = vec![
             (
                 "a",
@@ -7700,7 +7707,7 @@ fn check_matmul_nbits(
         let output = graph.create_named_value("y", DataType::Float32, static_shape([rows, n]));
         graph.add_output(output);
         let mut node = Node::new(NodeId(0), "MatMulNBits", inputs, vec![output]);
-        node.set_domain("com.microsoft");
+        node.set_domain(domain);
         if extra {
             node.attributes
                 .insert("accuracy_level".into(), Attribute::Int(4));
@@ -25967,7 +25974,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_resident_gather_block_quantized(build, || unsafe { weights() })?;
     check_quantized_conv(build)?;
     check_qlinear_matmul(build)?;
-    check_matmul_nbits(build)?;
+    check_matmul_nbits(build, "com.microsoft")?;
     check_block_fp8_matmul(build)?;
     check_block_fp4_matmul(build)?;
     check_rotary(build)?;

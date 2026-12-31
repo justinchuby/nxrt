@@ -4127,14 +4127,23 @@ pub fn register(registry: &mut OpRegistry) {
         matmul_block_quantized_fp8_claim,
         block_quantized_fp8_compile_shape_safety,
     );
-    shape_classified(
-        registry,
-        "com.microsoft",
-        "MatMulNBits",
-        matmulnbits_op,
-        matmulnbits_claim,
-        matmulnbits_compile_shape_safety,
-    );
+    // NXRT expert bodies carry the same packed projection contract in
+    // private v1. Keep the upstream plugin entry and all geometry guards.
+    for domain in [
+        crate::registry::OpDomain::Exact(nxrt_ir::RUNTIME_DOMAIN, 1),
+        crate::registry::OpDomain::Other("com.microsoft"),
+    ] {
+        registry.register_shape_classified(
+            OpRegistration {
+                semantic_state: crate::registry::SemanticState::Stateless,
+                domain,
+                op_type: "MatMulNBits",
+                handler: matmulnbits_op,
+                claim: matmulnbits_claim,
+            },
+            matmulnbits_compile_shape_safety,
+        );
+    }
     shape_keyed(
         registry,
         "com.microsoft",

@@ -17,7 +17,7 @@ pub(super) struct MatMulNBits<'a> {
 impl<'a> MatMulNBits<'a> {
     pub(super) fn parse(node: &Node, opset: u64, shapes: &'a [Vec<usize>]) -> Option<Self> {
         if node.op_type != "MatMulNBits"
-            || node.domain() != "com.microsoft"
+            || !matches!(node.domain(), "com.microsoft" | nxrt_ir::RUNTIME_DOMAIN)
             || opset != 1
             || !matches!(node.outputs(), [Some(_)])
         {
