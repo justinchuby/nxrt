@@ -4,9 +4,12 @@
 use super::*;
 use crate::fused_matmul::{DenseProduct, TransposedProduct};
 use nxrt_ep_api::registry::select_typed_node;
+mod gated_rms;
+pub(super) use gated_rms::{GateLayout, GatedNorm, encoded_parameter};
 mod permuted_gate;
 pub(super) use permuted_gate::PermutedGate;
 pub(super) enum Kernel {
+    Gated(GatedNorm),
     Permuted(PermutedGate),
     Product(TransposedProduct),
     Pair(ProjectionPair),
@@ -20,6 +23,9 @@ pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
     match n.op_type.as_str() {
         crate::fused_matmul::OP => {
             select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
+        }
+        "GatedRMS" => {
+            select_typed_node(&[gated_rms::Normalize], graph, n, graph).map(|k| Kernel::Gated(k.op))
         }
         "ProjectionPair" => {
             select_typed_node(&[PairedProduct], graph, n, graph).map(|k| Kernel::Pair(k.op))

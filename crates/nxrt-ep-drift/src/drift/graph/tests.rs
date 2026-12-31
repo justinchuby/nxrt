@@ -4632,3 +4632,60 @@ fn check_bfloat_filter(shape: [usize; 4], shifted: bool) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn gated_rms_provider_preserves_observable_views_and_checks_layout() {
+    use nxrt_ir::static_shape;
+    for flat in [true, false] {
+        let (mut g, transposed) = grouped_gate_graph(flat);
+        let x = g.inputs()[1];
+        let scale = g.create_value(DataType::Float32, static_shape([8]));
+        g.add_input(scale);
+        let rms = g.create_value(DataType::Float32, static_shape([1, 1, 6, 8]));
+        let mul = g.value(g.outputs()[0]).producer().unwrap();
+        g.replace_input(mul, 1, Some(rms));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "RMSNormalization",
+            vec![Some(x), Some(scale)],
+            vec![rms],
+        ));
+        let rewrite = |graph: &mut Graph| {
+            FuseGatedRms.run(graph, &PassContext::new()).unwrap();
+            graph.validate().unwrap();
+        };
+        let mut exposed = g.clone();
+        exposed.add_output(rms);
+        rewrite(&mut exposed);
+        assert_eq!(exposed.num_nodes(), g.num_nodes());
+        let mut shared = g.clone();
+        shared.add_output(transposed);
+        rewrite(&mut shared);
+        assert!(shared.value(transposed).producer().is_some());
+        assert!(shared.outputs().contains(&transposed));
+        rewrite(&mut g);
+        assert_eq!(g.num_nodes(), 1);
+        let id = g.nodes().keys().next().unwrap();
+        assert!(standalone_graph_op(&g, g.node(id)));
+        let Some(fixed::Kernel::Gated(op)) = fixed::select(&g, g.node(id)) else {
+            panic!("expected gated RMS")
+        };
+        for bad in [
+            fixed::GatedNorm { groups: 3, ..op },
+            fixed::GatedNorm { offset: -4, ..op },
+            fixed::GatedNorm {
+                epsilon: f32::NAN,
+                ..op
+            },
+            fixed::GatedNorm {
+                groups: i64::MAX,
+                ..op
+            },
+        ] {
+            assert!(bad.layout(&g).is_none());
+        }
+        g.value_mut(op.gate)
+            .set_layout(nxrt_ir::TensorLayout::strided(vec![48, 48, 8, 16, 1]));
+        assert!(!standalone_graph_op(&g, g.node(id)));
+    }
+}

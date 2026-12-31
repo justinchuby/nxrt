@@ -340,6 +340,24 @@ impl Spec {
         })
     }
 
+    /// Fixed last-axis FP32 calls carry their validated epsilon directly.
+    pub(crate) fn last_axis_fp32_rms(rank: usize, epsilon: f32) -> Option<Self> {
+        if !epsilon.is_finite() || epsilon < 0. {
+            return None;
+        }
+        Some(Self {
+            kind: Kind::Rms {
+                simplified: false,
+                stash: 0,
+            },
+            axis: rank.checked_sub(1)?,
+            epsilon,
+            bias: false,
+            swish: None,
+            outputs: vec![true],
+        })
+    }
+
     pub(crate) fn emit_graph_rms(
         &self,
         builder: &mut crate::drift::builder::Builder,

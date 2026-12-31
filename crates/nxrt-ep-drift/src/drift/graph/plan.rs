@@ -22,6 +22,7 @@ pub(super) struct TokenMajorConv {
 
 mod combine_projections;
 mod gates;
+pub(crate) use gates::FuseGatedRms;
 mod linear_attention;
 mod pair_quantized;
 mod projections;
@@ -592,7 +593,11 @@ impl<'g> Discovery<'g> {
         schedule.place(&mut self.gate.packed_swiglu_pairs, Proof::PackedSwiGlu);
         schedule.place(&mut self.quantized.q8_gated_projs, Proof::GatedProjection);
         schedule.place(&mut self.quantized.q8_input_gated_projs, Proof::InputGate);
-        schedule.place(&mut self.gate.gated_norms, Proof::GatedNorm);
+        for (&id, m) in &self.gate.gated_norms {
+            let op = fixed::GatedNorm::from_match(self.layout.graph, m)
+                .ok_or_else(|| invalid("gated RMS lost its admitted layout"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (id, op) in self.projection.snakes.drain() {
             schedule.fixed(&mut signatures, id, op.into_node());
         }

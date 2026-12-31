@@ -363,6 +363,22 @@ impl<'a> Selection<'a> {
         calls: impl IntoIterator<Item = (NodeId, K)>,
         fixed: impl FnOnce(&Graph) -> I,
     ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
+        self.rewrite_specialized(calls, fixed, |_, _, _| false)
+    }
+
+    /// Like `rewrite_mixed`, with an explicit proof for each parameter
+    /// encoded by a fixed schema (for example, static view dimensions).
+    /// The provider must attest every use inside the selected region.
+    /// Dynamic ports and overridable defaults can never be omitted.
+    pub fn rewrite_specialized<
+        K: nxrt_ir::operator::BodyKind,
+        I: IntoIterator<Item = (NodeId, nxrt_ir::Node)>,
+    >(
+        &self,
+        calls: impl IntoIterator<Item = (NodeId, K)>,
+        fixed: impl FnOnce(&Graph) -> I,
+        encoded: impl Fn(&nxrt_ir::Node, &nxrt_ir::Node, usize) -> bool,
+    ) -> nxrt_ir::Result<RewrittenCalls<'a>> {
         use nxrt_ir::IrError;
         let mut claimed = HashSet::new();
         let mut groups = Vec::new();
@@ -389,15 +405,42 @@ impl<'a> Selection<'a> {
         let signatures = fixed(self.graph).into_iter().map(|(anchor, node)| {
             check(anchor)?;
             let boundary = self.region(anchor);
+            let retained_or_encoded = |&v: &ValueId| {
+                if node.input_values().any(|slot| slot == v) {
+                    return true;
+                }
+                let immutable = self.graph.is_constant_initializer(v)
+                    || (!self.graph.inputs().contains(&v)
+                        && self.graph.value(v).producer().is_some_and(|p| {
+                            let c = self.graph.node(p);
+                            c.is_default_domain()
+                                && c.op_type == "Constant"
+                                && c.overload.is_empty()
+                                && !c.has_runtime_artifact()
+                                && c.inputs().is_empty()
+                                && c.outputs() == [Some(v)]
+                                && c.attributes.len() == 1
+                        }));
+                if !immutable {
+                    return false;
+                }
+                let mut found = false;
+                for &(user, slot) in &self.graph.uses(v) {
+                    if boundary.body.contains(&user) {
+                        if !encoded(&node, self.graph.node(user), slot as usize) {
+                            return false;
+                        }
+                        found = true;
+                    }
+                }
+                found
+            };
             if node.domain() != K::DOMAIN
                 || node.version != Some(K::VERSION)
                 || node.has_runtime_artifact()
                 || !node.overload.is_empty()
                 || node.input_values().any(|v| !boundary.inputs.contains(&v))
-                || boundary
-                    .inputs
-                    .iter()
-                    .any(|v| !node.input_values().any(|slot| slot == *v))
+                || !boundary.inputs.iter().all(retained_or_encoded)
                 || node.output_values().count() != boundary.outputs.len()
                 || boundary
                     .outputs
@@ -719,12 +762,41 @@ mod tests {
         for invalid in [vec![b, b], vec![a], vec![a, x], vec![b, a, b]] {
             assert!(rewrite(invalid).is_err());
         }
+        let omit = |_: &Graph| {
+            let mut n = Node::new(NodeId(0), "Pair", vec![], vec![a, b]);
+            n.set_domain("test.provider");
+            n.version = Some(1);
+            [(id, n)]
+        };
+        assert!(
+            sel.rewrite_specialized::<Family, _>([], omit, |_, _, _| true)
+                .is_err()
+        );
         let next = rewrite(vec![b, a]).unwrap();
         assert_eq!(next.graph().outputs(), &[a, b]);
         assert_eq!(
             next.graph().nodes().values().next().unwrap().outputs(),
             &[Some(b), Some(a)]
         );
+        let mut defaults = g.clone();
+        defaults.set_initializer(
+            x,
+            nxrt_ir::WeightRef::Inline(
+                nxrt_ir::TensorData::from_raw(DataType::Float32, vec![2], vec![0; 8]).into(),
+            ),
+        );
+        let specialize = |graph: &Graph, allowed: bool| {
+            let sel = Selection::new(graph, &[id]);
+            assert!(sel.rewrite_mixed::<Family, _>([], omit).is_err());
+            sel.rewrite_specialized::<Family, _>([], omit, |_, n, slot| {
+                allowed && n.id() == id && slot == 0
+            })
+            .is_ok()
+        };
+        assert!(!specialize(&defaults, true));
+        defaults.set_inputs(vec![]);
+        assert!(!specialize(&defaults, false));
+        assert!(specialize(&defaults, true));
     }
 
     #[test]

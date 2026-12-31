@@ -117,21 +117,24 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn gated_norm(&mut self, id: NodeId, fusion: GatedRms) -> Result<()> {
+    pub(super) fn gated_norm(
+        &mut self,
+        id: NodeId,
+        fusion: fixed::GatedNorm,
+        selected: bool,
+    ) -> Result<()> {
         #[cfg(feature = "fusion-ablation")]
         let api = self.api;
-        committed!(DriftGatedRms, api);
-        let graph = self.plan.graph;
+        let graph = self.revision.graph();
         let node = graph.node(id);
-        let norm = graph.node(fusion.norm);
         let shape = logical_shape(graph, fusion.input)?;
         let scale_shape = logical_shape(graph, fusion.scale)?;
-        let spec = crate::layer_normalization::Spec::rms(
-            norm,
-            graph.effective_opset(norm).unwrap_or(0),
-            shape.len(),
-        )
-        .expect("matched RMSNormalization");
+        let layout = fusion
+            .layout(graph)
+            .ok_or_else(|| unsupported(node, "invalid gated RMS layout"))?;
+        let spec =
+            crate::layer_normalization::Spec::last_axis_fp32_rms(shape.len(), fusion.epsilon)
+                .ok_or_else(|| unsupported(node, "invalid gated RMS attributes"))?;
         let wire = aligned_wire(&scale_shape, &shape)
             .ok_or_else(|| unsupported(node, "gated RMS scale exceeds BHWC limits"))?;
         let input = bind_value(
@@ -153,7 +156,53 @@ impl Emitter<'_, '_> {
             &mut self.inputs.values,
             fusion.gate,
         )?;
-        let (gate, gate_read) = if let Some([groups, channels, width]) = fusion.permuted {
+        if !self.plan.subgroup
+            || !crate::drift::builder::supports_x(self.device_info, 32)
+            || !(selected || enabled!(DriftGatedRms, api))
+        {
+            let gate = match layout {
+                fixed::GateLayout::Direct => gate,
+                fixed::GateLayout::Permuted {
+                    groups,
+                    channels,
+                    width,
+                    offset,
+                } => {
+                    let gate = if matches!(gate.shape(), [1, 1, 1, _]) {
+                        self.builder.slice(
+                            &gate,
+                            [0, 0, 0, offset],
+                            [1, 1, 1, offset + groups * channels * width],
+                            [1; 4],
+                        )?
+                    } else {
+                        gate
+                    };
+                    let grouped = self.builder.reshape(&gate, [1, groups, channels, width])?;
+                    let swapped = self.builder.transpose(&grouped, [0, 2, 1, 3])?;
+                    self.builder.reshape(&swapped, input.shape())?
+                }
+            };
+            let norm = spec.emit_graph_rms(
+                &mut self.builder,
+                &input,
+                &scale,
+                &retained_axes(&shape),
+                self.plan.subgroup,
+            )?;
+            let sigmoid = self.builder.unary(Unary::Sigmoid, &gate)?;
+            let out = self.builder.binary(Binary::Mul, &norm, &sigmoid)?;
+            self.inputs.values.insert(fusion.output, out);
+            return Ok(());
+        }
+        committed!(DriftGatedRms, api);
+        let (gate, gate_read) = if let fixed::GateLayout::Permuted {
+            groups,
+            channels,
+            width,
+            offset,
+        } = layout
+        {
             let heads = groups * channels;
             let layout = [1, 1, heads, width];
             if input.shape() != layout {
@@ -163,7 +212,7 @@ impl Emitter<'_, '_> {
                 ));
             }
             let gate = gate.storage_view()?;
-            let slice_off = fusion.gate_slice_offset;
+            let slice_off = offset / 4;
             let (gate, read) = match gate.shape() {
                 [1, 1, 1, words]
                     if heads

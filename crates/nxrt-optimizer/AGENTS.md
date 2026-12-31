@@ -63,3 +63,7 @@ even when a graph was authored without the source operator.
 For fixed multi-output signatures, preserve every visible ValueId exactly once
 in schema order. Keep graph output order independent of private port order.
 Test reordered producers and reject missing, duplicated or foreign outputs.
+
+Keep `rewrite_mixed` strict. Use `rewrite_specialized` only to encode
+validated immutable operands in the fixed operator semantics. Check every
+omitted use within the region. Never specialize an overridable default.

@@ -45,6 +45,7 @@ use nxrt_optimizer::selection;
 mod admission;
 mod fixed;
 pub(crate) use fixed::FuseProjectionPair;
+pub(crate) use plan::FuseGatedRms;
 mod half_causal;
 mod half_layer;
 mod half_layout;
@@ -559,6 +560,7 @@ fn has_symbolic_shapes(graph: &Graph) -> bool {
 /// Require a complete, non-aliased boundary so the plugin input order is exact.
 pub(crate) fn standalone_graph_op(graph: &Graph, node: &Node) -> bool {
     let supported = match node.op_type.as_str() {
+        "GatedRMS" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Gated(_))),
         "ProjectionPair" => matches!(fixed::select(graph, node), Some(fixed::Kernel::Pair(_))),
         "Gemm" => half_projection::Projection::parse(graph, node).is_some(),
         "Attention" => half_attention::admits(graph, node),

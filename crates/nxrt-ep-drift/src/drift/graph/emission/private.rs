@@ -125,17 +125,21 @@ pub(in super::super) fn materialize<'g>(
         _ => None,
     });
     let revision = selection
-        .rewrite_mixed(calls, |_| {
-            steps
-                .iter()
-                .filter_map(|step| {
-                    let Operation::Fixed(id) = step.op else {
-                        return None;
-                    };
-                    Some((id, fixed.remove(&id)?))
-                })
-                .collect::<Vec<_>>()
-        })
+        .rewrite_specialized(
+            calls,
+            |_| {
+                steps
+                    .iter()
+                    .filter_map(|step| {
+                        let Operation::Fixed(id) = step.op else {
+                            return None;
+                        };
+                        Some((id, fixed.remove(&id)?))
+                    })
+                    .collect::<Vec<_>>()
+            },
+            fixed::encoded_parameter,
+        )
         .map_err(|e| {
             invalid(format!(
                 "Cannot rewrite Drift calls. Check the selected boundaries: {e}"
@@ -205,7 +209,6 @@ operators! {
     PackedSwiGlu(PackedSwiGluPair) => |ep, _id, value| ep.packed_swi_glu(value);
     GatedProjection(Q8ScalarGate) => |ep, _id, value| ep.gated_projection(value);
     InputGate(Q8VectorInputGate) => |ep, id, value| ep.input_gate(id, value);
-    GatedNorm(GatedRms) => |ep, id, value| ep.gated_norm(id, value);
     TokenMajorConv(plan::TokenMajorConv) => |ep, id, token| ep.causal_conv(id, Some(token));
     LinearAttention(plan::Recurrence) => |ep, id, payload| ep.recurrence(id, payload);
     SparseAttention((crate::attention::AttentionSpec,(ValueId,usize))) => |ep, id, (spec, sparse)| ep.attention(id, spec, Some(sparse));

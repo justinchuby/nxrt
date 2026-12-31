@@ -3,6 +3,47 @@ use super::*;
 use crate::drift::tests::decoder_block::{host_run, snake_graph};
 use nxrt_ir::{TensorData, static_shape};
 use nxrt_optimizer::ablation::{Ablation, Fusion};
+fn check_provider(
+    g: &Graph,
+    rule: Fusion,
+    name: &str,
+    disabled: impl Fn(&[&str]),
+) -> anyhow::Result<()> {
+    let path =
+        std::path::PathBuf::from(std::env::var_os(crate::BACKEND_PATH).expect("Metal library"));
+
+    for (policy, enabled) in [
+        (Ablation::default(), true),
+        (Ablation::default().without_exact([rule.clone()]), false),
+    ] {
+        let policy = policy.observed();
+        // SAFETY: the same operator-supplied Metal library as check_replay.
+        let provider =
+            unsafe { crate::open_provider_with_ablation(&path, "metal", policy.clone())? };
+        let mut candidate = g.clone();
+        for pass in provider.custom_passes() {
+            pass.run(&mut candidate, &PassContext::new())?;
+        }
+        candidate.validate().unwrap();
+        let counts = policy.snapshot().remove(&rule).unwrap_or_default();
+        assert_eq!(
+            (counts.changed, counts.skipped),
+            (usize::from(enabled), usize::from(!enabled))
+        );
+        let ops: Vec<_> = candidate
+            .nodes()
+            .values()
+            .map(|n| n.op_type.as_str())
+            .collect();
+        if enabled {
+            assert_eq!(ops, [name]);
+        } else {
+            disabled(&ops);
+        }
+    }
+    Ok(())
+}
+
 fn check_replay(
     source: Graph,
     rule: Fusion,
@@ -237,39 +278,14 @@ fn metal_reloaded_projection_pair_keeps_both_outputs() -> anyhow::Result<()> {
         // Exercise the provider pass order as well as compiler selection.
         // An earlier singleton pass used to consume both transposes here.
         if rows == 3 {
-            let path = std::path::PathBuf::from(
-                std::env::var_os(crate::BACKEND_PATH).expect("Metal library"),
-            );
-            let rule = crate::fusion::Rules::DriftProjectionPair;
-            for (policy, enabled) in [
-                (Ablation::default(), true),
-                (Ablation::default().without_exact([rule.clone()]), false),
-            ] {
-                let policy = policy.observed();
-                // SAFETY: the same operator-supplied Metal library as check_replay.
-                let provider =
-                    unsafe { crate::open_provider_with_ablation(&path, "metal", policy.clone())? };
-                let mut candidate = g.clone();
-                for pass in provider.custom_passes() {
-                    pass.run(&mut candidate, &PassContext::new())?;
-                }
-                candidate.validate().unwrap();
-                let counts = policy.snapshot().remove(&rule).unwrap_or_default();
-                assert_eq!(
-                    (counts.changed, counts.skipped),
-                    (usize::from(enabled), usize::from(!enabled))
-                );
-                let ops: Vec<_> = candidate
-                    .nodes()
-                    .values()
-                    .map(|n| n.op_type.as_str())
-                    .collect();
-                if enabled {
-                    assert_eq!(ops, ["ProjectionPair"]);
-                } else {
+            check_provider(
+                &g,
+                crate::fusion::Rules::DriftProjectionPair,
+                "ProjectionPair",
+                |ops| {
                     assert_eq!(ops.iter().filter(|&&op| op == "FusedMatMul").count(), 2);
-                }
-            }
+                },
+            )?;
         }
         let graph = check_replay(
             g,
@@ -366,6 +382,88 @@ fn metal_reloaded_permuted_gate_checks_both_views() -> anyhow::Result<()> {
                 .count(),
             3 + usize::from(flat)
         );
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Drift Metal backend"]
+fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<()> {
+    use crate::drift::tests::decoder_block::{permuted_rms_graph, plain_rms_gate_graph};
+    for (plain, flat, sliced) in [
+        (true, false, false),
+        (false, false, false),
+        (false, true, true),
+        (false, false, true),
+    ] {
+        let (heads, width, prefix, eps) = if plain {
+            (2, 128, 0, 1e-5f32)
+        } else {
+            (6, 8, if sliced { 16 } else { 0 }, 0.03125)
+        };
+        let source = if plain {
+            plain_rms_gate_graph().0
+        } else {
+            permuted_rms_graph(flat, sliced, prefix, eps)
+        };
+        check_provider(
+            &source,
+            crate::fusion::Rules::DriftGatedRmsFusion,
+            "GatedRMS",
+            |ops| {
+                assert!(!ops.contains(&"GatedRMS"));
+                assert!(ops.contains(&"RMSNormalization"));
+            },
+        )?;
+        let mut graph = check_replay(
+            source,
+            crate::fusion::Rules::DriftGatedRms,
+            "GatedRMS",
+            |exe| {
+                let n = heads * width;
+                let mut v = vec![
+                    (0..n).map(|i| ((i * 7 % 23) as f32 - 11.) * 0.12).collect(),
+                    (0..width).map(|i| 0.25 + (i % 11) as f32 * 0.1).collect(),
+                    (0..prefix + n)
+                        .map(|i| {
+                            if i < prefix {
+                                99.
+                            } else {
+                                ((i * 5 % 29) as f32 - 14.) * 0.1
+                            }
+                        })
+                        .collect(),
+                    vec![f32::NAN; n],
+                ];
+                host_run(exe, &mut v, &[0, 1, 2], &[3])?;
+                for (head, row) in v[0].chunks_exact(width).enumerate() {
+                    let denom =
+                        (row.iter().map(|x| x * x).sum::<f32>() / width as f32 + eps).sqrt();
+                    let src = if plain {
+                        head
+                    } else {
+                        (head % 2) * 3 + head / 2
+                    };
+                    for (c, &x) in row.iter().enumerate() {
+                        let gate = v[2][prefix + src * width + c];
+                        let want = x / denom * v[1][c] / (1. + (-gate).exp());
+                        assert!((v[3][head * width + c] - want).abs() < 1e-5);
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let id = graph.nodes().keys().next().unwrap();
+        assert_eq!(graph.num_nodes(), 1);
+        let n = graph.node(id);
+        assert_eq!(n.inputs().len(), 3);
+        assert_eq!(n.attr("offset").unwrap().as_int(), Some(prefix as i64));
+        assert_eq!(n.attr("epsilon").unwrap().as_float(), Some(eps));
+        graph
+            .node_mut(id)
+            .attributes_mut()
+            .insert("offset".into(), nxrt_ir::Attribute::Int(prefix as i64 + 4));
+        assert!(plan::lowered(&graph, true)?.is_none());
     }
     Ok(())
 }

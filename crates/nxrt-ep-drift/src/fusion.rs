@@ -10,6 +10,7 @@ nxrt_optimizer::fusion_rules! {
     StreamWriteback, "StreamWriteback", "private";
     StreamMix, "StreamMix", "private";
     StreamProjectionSlices, "StreamProjectionSlices", "private";
+    DriftGatedRmsFusion, "DriftGatedRmsFusion", "private";
     DriftProjectionPair, "DriftProjectionPair", "private";
     TransposeMatMulFusion, "TransposeMatMulFusion", "private";
     IndexVisibility, "IndexVisibility", "private";

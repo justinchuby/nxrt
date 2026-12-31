@@ -757,8 +757,7 @@ Check `folded_gate_requires_private_views` and
 Metal backend and fusion-ablation feature, run
 `-- --ignored --test-threads=1 metal_reloaded_permuted_gate metal_v5_whole_graph_sliced_permuted_gated_rms`.
 The latter checks one proposed gate, zero emitted gate kernels and one
-gated RMS change. This checks ownership of a dispatch. The larger RMS
-operator still requires a separate migration.
+gated RMS change. The GatedRMS wire checks below cover replay of the larger operation.
 
 ### Compound dispatch accounting
 
@@ -773,3 +772,72 @@ SwiGLU appears after the first split. The ordered projection pair appears
 only while the router and scalar gate still share an activation. Counts
 for these compiler rules refer to emitted operations. Graph pass changes
 are measured separately.
+
+### Drift GatedRMS
+
+`pkg.nxrt._private.drift::GatedRMS(input, scale, gate) -> output` computes
+last-axis FP32 RMS normalization followed by multiplication with the
+sigmoid of the gate. It preserves the intermediate FP32 rounding points.
+The attributes are epsilon (default 1e-5), groups and offset (default 0).
+With groups zero the gate has the activation shape and offset must be zero.
+With G groups and H heads, C = H / G and output head h reads source head
+(h mod G) × C + floor(h / G). The source is either [1,1,G,C,W] or a flat
+bank starting at offset **elements**. The implementation checks range
+and alignment before converting to float4 indices.
+
+The provider and whole-graph planner share `gated_candidate`. The provider
+leaves linear-attention readouts available for their compound kernel.
+`Selection::rewrite_specialized` permits a validated constant parameter
+to disappear only when the provider identifies every use inside the
+region as encoded. This call handles static Slice and Reshape parameters.
+The ordinary mixed rewrite still requires all inputs. The typed call
+needs neither source nodes nor a saved body for its fallback.
+
+Run `fixed_ports_preserve_value_identity_in_schema_order` in nxrt-optimizer
+and `gated_rms_provider_preserves_observable_views_and_checks_layout` in
+nxrt-ep-drift. In the Metal fusion-ablation build run
+`-- --ignored --test-threads=1 metal_reloaded_gated_rms metal_v5_whole_graph_sliced_permuted_gated_rms metal_v5_whole_graph_q8_half_pair_and_la_gated_rms`.
+The wire test covers direct, grouped and two sliced layouts. It rejects
+an out-of-range offset and compares both policies to a scalar oracle after
+dropping the source. The attention test checks the earlier pass leaves the
+larger candidate intact.
+
+#### Release evidence
+
+Build nxrt-bench as in ProjectionPair. Use FP32 inputs x [1,1,32,128],
+scale [128] and g. Apply Sigmoid to the prepared gate, RMSNormalization
+to x with axis -1 and epsilon 1e-5, then multiply the results. Use opset
+29 with static intermediate shapes. The direct gate has the shape of x.
+For grouped storage transpose [1,1,4,8,128] with permutation [0,1,3,2,4]
+and reshape to x's shape. For sliced storage take [4096,8192) on the
+last axis of [1,1,8192] and reshape to grouped storage first. Use
+constant INT64 vectors for all view parameters.
+
+```sh
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftGatedRmsFusion --exact --warmup 15 --runs 151
+tq run nxrt-bench ablate --ep drift --library "$METAL" --model "$MODEL" \
+  --fusion drift/DriftGatedRms --exact --verify-only
+```
+
+On Apple Silicon Metal, A was the saved aa526dd07 release and B included
+the typed gate and provider rewrite. The runs used ABBABAAB under one tq
+lock. A used MLDriftFuseSigmoidMul for direct inputs and MLDriftFuseRegions
+for both other cases as exact ablation targets. Values are medians of four
+run medians in microseconds per synthetic session call.
+
+| Gate | A default | B default | B rewrite off |
+|---|---:|---:|---:|
+| Direct | 594.50 | 276.12 | 596.65 |
+| Grouped | 858.85 | 281.38 | 864.85 |
+| Sliced | 1115.25 | 274.52 | 1130.21 |
+
+All three default plans changed both rules once. Turning off the rewrite
+restored the earlier graph. Turning off the kernel retained GatedRMS and
+dispatched separate primitives. The maximum absolute error against the
+rewrite control was below 6e-8 for default inputs and 9.54e-7 for random
+inputs. The kernel controls matched exactly for these inputs. To reproduce
+the random check, use Python random.Random(6859) for 4096, 128 and 8192
+uniform samples in [-3,3] in input order, written as little-endian FP32
+via `--input`. Use the first 4096 gate values for direct and grouped cases.
+These timings do not measure model throughput.

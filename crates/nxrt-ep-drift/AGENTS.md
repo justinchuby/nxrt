@@ -71,3 +71,8 @@ Test both outputs even when the gate precedes the router in the source.
 For proposals that a larger kernel can absorb, check policy during selection
 and record a change only when emitting the surviving kernel. Test the
 combined schedule and an input split that restores the smaller kernels.
+
+Express slice positions in logical elements in private schemas. Check the
+complete interval before converting to shader units. Share candidate
+validation between provider passes and the whole-graph compiler. Preserve
+larger attention readouts when selecting gated normalization.
