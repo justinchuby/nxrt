@@ -4522,3 +4522,37 @@ at 16 and 320. Idle workspace trim reclaimed zero throughout. Every
 session returned the ledger to zero on drop. These are provider grants,
 excluding process RSS, model storage and transient allocations. The
 application uses dense inputs and does not cover aliasing or competing EPs.
+
+#### FP32 projection epilogue follow-up (#6928 P6)
+
+The FusedGemm CPU kernel now applies Relu while writing the bias sum
+when the output is FP32. No intermediate rounding is needed there.
+Narrow destinations still round the Add before activation. Both plans
+retain their original MatMul routes and storage admission. The fix
+removes a pass over the output without a batch-specific threshold.
+
+Run the [classifier protocol](../../crates/nxrt-session/benches/README.md#cpu-classifier-application)
+with `--runs 1001 --trials 10` for each A B B A leg in one queue job.
+A is the previous 344ed293f release binary with the #7097 driver.
+B is c3f64c9c4 plus this epilogue. Same machine and thread settings as
+above. Entries are medians of ten process medians in µs per batch,
+each shown as active / exact disabled.
+
+| Images | A1 | B1 | B2 | A2 |
+|---:|---:|---:|---:|---:|
+| 1 | 4.167 / 4.791 | 4.188 / 4.896 | 4.166 / 4.854 | 4.354 / 4.979 |
+| 16 | 8.458 / 7.625 | 6.688 / 7.375 | 6.708 / 7.375 | 8.417 / 7.542 |
+| 320 | 73.770 / 343.083 | 42.105 / 340.291 | 42.833 / 337.875 | 81.771 / 321.125 |
+
+For 16 images B's active medians spanned 6.500–7.042 µs across
+processes versus A's 8.333–8.833. The regression against disabling
+fusion reversed in both B legs. At 320 the active ranges also separated.
+Single-image ranges overlap. Model hashes and both output digests
+matched across binaries for each size, with independent reference and
+reload checks. These are local warm results only. The changed loop
+combines arithmetic and stores, so timing cannot isolate the cost of
+memory traffic alone.
+
+Run `cargo test -p nxrt-ep-cpu --lib -- kernels::fused_gemm:: kernels::fused_matmul_bias:: kernels::relu:: kernels::matmul::`
+for the strided 17-channel bias and staged broadcast, NaN, overlapping
+rebinding, narrow rounding, activation and matrix controls.
