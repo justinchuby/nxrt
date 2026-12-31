@@ -21,32 +21,62 @@ pub struct Execution {
 }
 
 fn bytes(name: &str, t: &TensorContract) -> Option<usize> {
-    let count = t.shape.iter().try_fold(1usize, |count, dim| {
+    storage(name, &t.dtype, &t.shape)
+}
+
+fn storage(name: &str, dtype: &str, shape: &[TensorDimension]) -> Option<usize> {
+    let count = shape.iter().try_fold(1usize, |count, dim| {
         let TensorDimension::Fixed(n) = dim else {
             return None;
         };
         count.checked_mul(usize::try_from(*n).ok()?)
     })?;
-    crate::pipeline::workflow_value_dtype(name, &t.dtype)
+    crate::pipeline::workflow_value_dtype(name, dtype)
         .ok()?
         .checked_storage_bytes(count)
 }
 
 impl Execution {
     pub(super) fn workflow(w: &WorkflowSpec, c: &EngineConfig, request: DeviceRequest) -> Self {
+        let total = w
+            .inputs
+            .iter()
+            .map(|(n, i)| (n, &i.contract))
+            .chain(w.outputs.iter().map(|(n, o)| (n, &o.contract)))
+            .try_fold(0usize, |sum, (n, t)| sum.checked_add(bytes(n, t)?));
+        Self::host(c, request, total)
+    }
+
+    pub(super) fn program(
+        io: Option<&super::ApplicationIo>,
+        c: &EngineConfig,
+        request: DeviceRequest,
+    ) -> Self {
+        let total = io.and_then(|io| {
+            io.inputs
+                .iter()
+                .map(|(name, input)| match input {
+                    super::Input::Tensor { port, .. } => storage(name, &port.dtype, &port.shape),
+                    _ => None,
+                })
+                .chain(
+                    io.outputs
+                        .iter()
+                        .map(|(name, port)| storage(name, &port.dtype, &port.shape)),
+                )
+                .try_fold(0usize, |sum, n| sum.checked_add(n?))
+        });
+        Self::host(c, request, total)
+    }
+
+    fn host(c: &EngineConfig, request: DeviceRequest, total: Option<usize>) -> Self {
         let mut result = Self {
             provider: "cpu_ep",
             device: "cpu:0",
             fallback: None,
             exclusion: None,
             binary_limit_bytes: c.onnx_load_limits.binary_bytes.get(),
-            workflow_io_bytes: w
-                .inputs
-                .iter()
-                .map(|(n, i)| (n, &i.contract))
-                .chain(w.outputs.iter().map(|(n, o)| (n, &o.contract)))
-                .try_fold(0usize, |sum, (n, t)| sum.checked_add(bytes(n, t)?))
-                .filter(|&total| i64::try_from(total).is_ok()),
+            workflow_io_bytes: total.filter(|&total| i64::try_from(total).is_ok()),
             estimate_source: "workflow_tensor_contracts",
         };
         if let Err(error) = ManagedLoadOptions::validate_host_config(c) {

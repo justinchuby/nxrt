@@ -208,3 +208,54 @@ fn application_driver_cannot_authorize_an_identically_named_tensor_step() -> Res
     assert!(format!("{err:#}").contains(&problem.to_string()), "{err:#}");
     Ok(())
 }
+
+#[test]
+fn inspect_declared_ports_before_binding_the_selected_projection() -> Result<()> {
+    use crate::application::InspectedModel;
+    let provider = Arc::new(Offset::default());
+    let mut config = crate::EngineConfig::default();
+    config.workflow_steps.register(ID, provider.clone())?;
+    let product = ModelAssembly::new(
+        "score",
+        ComponentArtifact::from_graph(model_graph("MatMul")?),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .finish_program_in(
+        declaration()?,
+        &config.workflow_steps.resolve(&declaration()?),
+    )?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("public.nxrtpackage");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let inspect = |config| InspectedModel::inspect(&path, config);
+    let unbound = inspect(Default::default())?;
+    let missing = unbound.prepare_tensors(None).err().unwrap();
+    assert!(format!("{missing:#}").contains(ID), "{missing:#}");
+    let inspected = inspect(config)?;
+    let descriptors: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
+    assert_eq!(descriptors.as_array().unwrap().len(), 2);
+    let view = &descriptors[1];
+    assert_eq!(view["contract"], "nxrt.projection");
+    assert_eq!(view["execution"]["workflow_io_bytes"], 80);
+    let ports = &view["availability"]["io"];
+    assert_eq!(
+        ports["inputs"]["sample"]["shape"],
+        serde_json::json!([1, 16])
+    );
+    assert_eq!(
+        ports["outputs"]["confidence"]["shape"],
+        serde_json::json!([1, 4])
+    );
+    assert_eq!(provider.prepared.load(SeqCst), 0);
+    let selected = inspected.resolve(Some("classify"), Some(("nxrt.projection", 1)))?;
+    std::fs::remove_file(path)?;
+    let mut model = selected.prepare_finite()?;
+    let input = Tensor::from_f32(&[1, 16], &[2.; 16])?;
+    assert!(model.run(&[("features", &input)], &["scores"]).is_err());
+    assert_eq!(
+        model.run(&[("sample", &input)], &["confidence"])?[0].to_vec_f32(),
+        [35.; 4]
+    );
+    assert_eq!(provider.prepared.load(SeqCst), 1);
+    Ok(())
+}

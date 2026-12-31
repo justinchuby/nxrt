@@ -76,8 +76,27 @@ pub struct Descriptor {
     pub availability: Availability,
 }
 
+enum Source {
+    Workflow(Box<InspectedPackage>),
+    Program(Box<nxrt_model_io::program::Inspection>),
+}
+impl Source {
+    fn workflow(&self) -> Result<&InspectedPackage> {
+        match self {
+            Self::Workflow(package) => Ok(package),
+            Self::Program(_) => bail!("select a workflow task descriptor"),
+        }
+    }
+    fn into_workflow(self) -> Result<InspectedPackage> {
+        match self {
+            Self::Workflow(package) => Ok(*package),
+            Self::Program(_) => bail!("select a workflow task descriptor"),
+        }
+    }
+}
+
 pub struct InspectedModel {
-    package: InspectedPackage,
+    package: Source,
     config: EngineConfig,
     descriptors: Vec<Descriptor>,
     adapters: std::collections::BTreeMap<usize, super::registry::Prepare>,
@@ -115,6 +134,55 @@ impl InspectedModel {
         registry: &super::TensorRegistry,
         request: nxrt_session::DeviceRequest,
     ) -> Result<Self> {
+        if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+            path,
+            Default::default(),
+            &config.onnx_load_limits,
+        )? {
+            let doc = inspection.declaration().document();
+            let entries = doc
+                .programs
+                .keys()
+                .cloned()
+                .map(super::TensorEntry::Program)
+                .chain(
+                    doc.interfaces
+                        .iter()
+                        .filter(|(_, v)| v.contract.is_none())
+                        .map(|(key, _)| super::TensorEntry::Projection(key.clone())),
+                );
+            let mut descriptors = Vec::new();
+            for target in entries {
+                let io = super::finite::declared_io(&target, doc);
+                let execution = super::Execution::program(io.as_ref().ok(), &config, request);
+                let (entry, contract, field) = match target {
+                    super::TensorEntry::Program(name) => (name, "nxrt.tensor", "programs"),
+                    super::TensorEntry::Projection(name) => (name, "nxrt.projection", "interfaces"),
+                };
+                let availability = match io {
+                    Ok(io) => Availability::NeedsPreparation {
+                        io: Interface::Application(io),
+                    },
+                    Err(error) => Availability::Unavailable {
+                        field: format!("{field}.{entry}"),
+                        reason: format!("{error:#}"),
+                    },
+                };
+                descriptors.push(Descriptor {
+                    entry: Some(entry),
+                    contract,
+                    version: 1,
+                    execution,
+                    availability,
+                });
+            }
+            return Ok(Self::finish(
+                Source::Program(Box::new(inspection)),
+                config,
+                descriptors,
+                Default::default(),
+            ));
+        }
         let package = InspectedPackage::open(path, &config.onnx_load_limits)
             .with_context(|| format!("inspect workflow package '{}'", path.display()))?;
         let metadata = package.metadata();
@@ -300,6 +368,20 @@ impl InspectedModel {
                 availability,
             });
         }
+        Ok(Self::finish(
+            Source::Workflow(Box::new(package)),
+            config,
+            descriptors,
+            adapters,
+        ))
+    }
+
+    fn finish(
+        package: Source,
+        config: EngineConfig,
+        mut descriptors: Vec<Descriptor>,
+        adapters: std::collections::BTreeMap<usize, super::registry::Prepare>,
+    ) -> Self {
         for d in &mut descriptors {
             if let (Availability::NeedsPreparation { .. }, Some(reason)) =
                 (&d.availability, &d.execution.exclusion)
@@ -310,12 +392,12 @@ impl InspectedModel {
                 };
             }
         }
-        Ok(Self {
+        Self {
             package,
             config,
             descriptors,
             adapters,
-        })
+        }
     }
 
     pub fn descriptors(&self) -> &[Descriptor] {
@@ -347,10 +429,17 @@ impl InspectedModel {
             .copied()
             .filter(|(_, d)| matches!(d.availability, Availability::NeedsPreparation { .. }))
             .collect::<Vec<_>>();
+        let default = match &self.package {
+            Source::Workflow(_) => None,
+            Source::Program(inspection) => inspection.declaration().document().default.as_deref(),
+        };
         let defaults = compatible
             .iter()
             .copied()
-            .filter(|(_, d)| d.entry.is_none())
+            .filter(|(_, d)| match &self.package {
+                Source::Workflow(_) => d.entry.is_none(),
+                Source::Program(_) => d.contract == "nxrt.tensor" && d.entry.as_deref() == default,
+            })
             .collect::<Vec<_>>();
         let index = match (compatible.as_slice(), defaults.as_slice()) {
             ([], _) => bail!(
@@ -411,7 +500,7 @@ impl Selection {
                 .map(FiniteModel::Registered);
         }
         match self.descriptor().contract {
-            "nxrt.tensor" => self.prepare_tensors().map(FiniteModel::Tensors),
+            "nxrt.tensor" | "nxrt.projection" => self.prepare_tensors().map(FiniteModel::Tensors),
             entailment::ID => self
                 .prepare_entailment()
                 .map(Box::new)
@@ -435,7 +524,7 @@ impl Selection {
             &self.model.config,
             std::num::NonZeroUsize::MIN,
         )?;
-        io.bind(self.model.package, options)
+        io.bind(self.model.package.into_workflow()?, options)
     }
 
     pub fn prepare_transducer(mut self) -> Result<Transducer> {
@@ -449,7 +538,7 @@ impl Selection {
             &self.model.config,
             std::num::NonZeroUsize::MIN,
         )?;
-        profile.bind(self.model.package, options)
+        profile.bind(self.model.package.into_workflow()?, options)
     }
 
     pub fn prepare_entailment(mut self) -> Result<EntailmentModel> {
@@ -462,6 +551,7 @@ impl Selection {
         let text = self
             .model
             .package
+            .workflow()?
             .text_artifact(&io.tokenizer, "pair tokenizer")?;
         io.bind(&text, || self.model.prepare_tensors(None))
     }
@@ -476,6 +566,7 @@ impl Selection {
         let text = self
             .model
             .package
+            .workflow()?
             .text_artifact(&io.tokens, "acoustic vocabulary")?;
         io.bind(&text, || self.model.prepare_tensors(None))
     }
@@ -487,7 +578,7 @@ impl Selection {
         else {
             bail!("select character synthesis before preparing speech output")
         };
-        let package = &self.model.package;
+        let package = self.model.package.workflow()?;
         let text = package.text_artifact(&io.vocabulary, "synthesis vocabulary")?;
         let table: std::collections::BTreeMap<char, i64> = serde_json::from_str(&text)
             .context("expected a JSON map of characters to token IDs")?;
@@ -538,7 +629,7 @@ impl Selection {
             self.descriptor().contract == paired::ID,
             "select the paired speech interface before preparing speech"
         );
-        let contract = SpeechContract::read(self.model.package.metadata())?;
+        let contract = SpeechContract::read(self.model.package.workflow()?.metadata())?;
         let capacity = contract
             .profile
             .required_capacity()
@@ -546,12 +637,15 @@ impl Selection {
             .context("speech history needs positive capacity")?;
         let (options, _governor) =
             crate::managed::ManagedLoadOptions::for_host(&self.model.config, capacity)?;
-        contract.bind(self.model.package, options)
+        contract.bind(self.model.package.into_workflow()?, options)
     }
 
     pub fn prepare_tensors(self) -> Result<TensorModel> {
         ensure!(
-            self.descriptor().contract == "nxrt.tensor",
+            matches!(
+                self.descriptor().contract,
+                "nxrt.tensor" | "nxrt.projection"
+            ),
             "select the finite tensor interface"
         );
         Ok(TensorModel(self.prepare_application()?))
@@ -570,6 +664,7 @@ impl Selection {
                 let text = self
                     .model
                     .package
+                    .workflow()?
                     .text_artifact(&l.path, "classification labels")?;
                 l.parse(&text, io.classes)
             })
@@ -629,20 +724,32 @@ impl Selection {
             }
         );
         let entry = self.descriptor().entry.clone();
-        let program = self
-            .model
-            .package
+        let contract = self.descriptor().contract;
+        let source = match self.model.package {
+            Source::Program(inspection) => {
+                let key = entry.context("select a named v3 entry")?;
+                let target = match contract {
+                    "nxrt.tensor" => super::TensorEntry::Program(key),
+                    "nxrt.projection" => super::TensorEntry::Projection(key),
+                    _ => bail!("select a tensor program or direct projection"),
+                };
+                return ApplicationModel::prepare_program(
+                    *inspection,
+                    self.model.config,
+                    Some(target),
+                );
+            }
+            Source::Workflow(package) => package,
+        };
+        let program = source
             .metadata()
             .preprocessing
             .as_ref()
             .filter(|_| entry.is_none())
             .and_then(|p| p.application.clone());
-        let package = PreparedWorkflowPackage::from_inspection(
-            self.model.package,
-            entry.as_deref(),
-            self.model.config,
-        )
-        .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
+        let package =
+            PreparedWorkflowPackage::from_inspection(*source, entry.as_deref(), self.model.config)
+                .with_context(|| format!("prepare inspected workflow {entry:?}"))?;
         ApplicationModel::bind(
             if journal {
                 package.into_journal_engine()?
