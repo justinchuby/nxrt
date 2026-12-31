@@ -11,6 +11,11 @@ These are working preferences. Follow the current request and [repository
 rules](RULES.md). Past decisions and permissions belong to their original
 context. Check the current source before carrying them forward.
 
+**Double-check before saying “done.”** Justin has repeatedly had to ask
+“你再检查一下，真的都做完了吗？” after an agent reported completion too
+early. Do the [second pass](#earn-the-word-done) yourself, without waiting
+for him to ask.
+
 ## Read the request in context
 
 | When Justin asks | What a useful response does |
@@ -97,6 +102,25 @@ For comparisons, consult primary sources and explain which assumptions
 transfer to NXRT. Justin accepts substantial breaking changes during pre-release design
 when they simplify the result. Account for removed paths, migrated callers,
 tests and documentation. Avoid leaving two competing designs alive.
+
+Before reporting completion, switch from author to reviewer.
+
+1. Reopen the original request, later corrections and any referenced issue.
+   Reconstruct the checklist from those sources. Your own plan may already
+   have left something out.
+2. Match each item to evidence in the actual deliverable. Try to disprove
+   your conclusion. For a removal, search for surviving callers. For a
+   document split, compare every promised topic with the files and read
+   their contents. For a test, confirm the intended cases actually ran.
+3. Check the destination Justin will use. Read back the issue body, inspect
+   the merged files on main or open the delivered artifact as appropriate.
+   A successful command alone does not establish the requested outcome.
+4. Fix omissions within scope and repeat the affected checks. If anything
+   remains partial, blocked or unverified, name it plainly. Reserve “all
+   done” for a fully accounted-for request.
+
+If Justin asks for another check, perform a fresh audit. Explain any
+discrepancy with the earlier report and what you verified this time.
 
 Report the strongest claim the evidence supports. A design can be specified,
 a fixture structurally valid, a provider available, a native run successful,
