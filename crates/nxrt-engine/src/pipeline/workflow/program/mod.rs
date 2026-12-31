@@ -59,6 +59,11 @@ impl Environment for NativeDrivers {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
         }
+        if contract == ctc::CONTRACT {
+            return ctc::Ctc::bind(view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Invalid(e.to_string()));
+        }
         if contract == audio::CONTRACT {
             return audio::Audio::from_interface(view, programs)
                 .map(|_| ())

@@ -182,9 +182,10 @@ A reference probe never counts as a native run.
 
 | Fixtures | Evidence possible from this checkout | Additional requirement for native parity |
 | --- | --- | --- |
-| 01–17, 19, 21, 23, 25 | Structure | Matching model packages, assets and providers. Test optional interfaces separately. |
+| 01–04, 06–17, 19, 21, 23, 25 | Structure | Matching model packages, assets and providers. Test optional interfaces separately. |
 | 20, 22, 24 | Structure and public role bindings | Actual graph signatures, new exports where indicated, accepted-prefix and replay oracle |
 | 26, 27, 29 | Structure | Opaque graph exports or verified explicit tensor paths, matching drivers and weights |
+| 05 | Native CTC with explicit frame lengths and padded rows | Acoustic weights and tokenizer-backed vocabulary |
 | 18 | Two Native indexed writes and batched versus independent rows | Real decoder weights |
 | 28 | Native guided image and latent match the reference arrays | Real checkpoint and converter parity |
 | 30 | Native tensor feedback, three PCM windows, final-window rejection and retry | Opaque storage and real-time playback remain untested |

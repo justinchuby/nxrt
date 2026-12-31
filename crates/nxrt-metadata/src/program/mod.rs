@@ -11,6 +11,7 @@ mod assets;
 pub mod audio;
 pub mod builder;
 mod check;
+pub mod ctc;
 mod endpoints;
 pub mod feedback;
 mod parse;

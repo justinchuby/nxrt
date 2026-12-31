@@ -15,12 +15,14 @@ artifacts need a graph proof before use.
 
 For checked rows, resolution and execution use the matching graph from
 [the Python catalogue tests](../../../crates/nxrt-python/tests/test_program_catalogue.py),
+[the CTC test](../../../crates/nxrt-engine/src/transcription/program.rs),
 [the ACE streaming test](../../../crates/nxrt-engine/tests/ace_music_v1_flash_e2e.rs),
 [direct contract tests](../../../crates/nxrt-python/tests/test_program_contracts.py),
 [engine examples](../../../crates/nxrt-engine/src/pipeline/workflow/program/tests.rs)
 or [generation tests](../../../crates/nxrt-engine/src/pipeline/workflow/program/generation_tests.rs).
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
-and relative tolerance. These tests use the CPU binding on the host. The tools case uses an identity graph.
+and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
+The tools case uses an identity graph.
 The decision case uses the repository's packed head. Neither executes an
 application driver. The two-write scatter fixture uses a single head with
 one scalar per position. These results establish tensor behavior only.
@@ -31,7 +33,7 @@ one scalar per position. These results establish tensor behavior only.
 | [02-cosmos3-edge-rollout](02-cosmos3-edge-rollout.yaml) | `main` | Pass | `cosmos3-edge/world_step.onnx.textproto` | — | — | — |
 | [03-qwen3_5-vlm](03-qwen3_5-vlm.yaml) | `main` | Pass | `qwen3_5_vlm/vision_encoder.onnx.textproto` | — | — | — |
 | [04-whisper-encoder-decoder](04-whisper-encoder-decoder.yaml) | `main` | Pass | `whisper/encoder.onnx.textproto` | — | — | — |
-| [05-wav2vec2-ctc](05-wav2vec2-ctc.yaml) | `main` | Pass | `wav2vec2/encoder_ctc.onnx.textproto` | — | — | — |
+| [05-wav2vec2-ctc](05-wav2vec2-ctc.yaml) | `main` | Pass | `wav2vec2/encoder_ctc.onnx.textproto` | Pass | Pass | Valid prefixes, blank and repeated labels |
 | [06-personaplex-full-duplex](06-personaplex-full-duplex.yaml) | `main` | Pass | `personaplex/audio_encoder.onnx.textproto` | — | — | — |
 | [07-stable-diffusion-text-to-image](07-stable-diffusion-text-to-image.yaml) | `main` | Pass | `stable_diffusion/text_encoder.onnx.textproto` | — | — | — |
 | [08-qwen-image-edit](08-qwen-image-edit.yaml) | `main` | Pass | `qwen_image_edit/text_encoder.onnx.textproto` | — | — | — |
