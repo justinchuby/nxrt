@@ -167,8 +167,8 @@ fn borrowed_nn_matches_the_existing_parallel_and_serial_recipe() {
                     (7, 257, 65),
                     (13, 513, 513),
                 ] {
-                    let a: Vec<_> = (0..m * k).map(|i| (i % 31) as f32 / 8. - 1.).collect();
-                    let b: Vec<_> = (0..k * n).map(|i| (i % 29) as f32 / 16. - 0.5).collect();
+                    let a: Vec<_> = (0..m * k).map(|i| (i % 31) as f32 / 9. - 1.).collect();
+                    let b: Vec<_> = (0..k * n).map(|i| (i % 29) as f32 / 17. - 0.5).collect();
                     for parallel in [false, true] {
                         let p = Plan::new(m, k, n, parallel).unwrap();
                         let bytes = p.allocation_layout().size();
@@ -191,6 +191,14 @@ fn borrowed_nn_matches_the_existing_parallel_and_serial_recipe() {
                                 .run(&a, &b, &mut got)
                         }
                         .unwrap();
+                        let mut minimum = vec![f32::NAN; m * n];
+                        p.run_unpacked(&a, &b, &mut minimum).unwrap();
+                        assert!(
+                            minimum
+                                .iter()
+                                .zip(&got)
+                                .all(|(x, y)| x.to_bits() == y.to_bits())
+                        );
                         assert_eq!(
                             got.iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
                             expected.iter().map(|v| v.to_bits()).collect::<Vec<_>>()
@@ -209,4 +217,25 @@ fn optional_packing_capacity_declines_without_weakening_required_errors() {
     assert!(std::alloc::Layout::array::<f32>(6 * k).is_err());
     assert!(Plan::optional(2, k, 1, false).unwrap().is_none());
     assert!(Plan::new(2, k, 1, false).is_err());
+}
+
+#[test]
+fn unfunded_nn_keeps_fused_rounding_and_panel_boundaries() {
+    // -1 + (1+eps)(1-eps) is zero with separate multiply/add.
+    // The second panel cancels internally and must not erase the residual.
+    let (k, n) = (super::super::KC + 2, 17);
+    let mut a = vec![0f32; 2 * k];
+    let mut b = vec![0f32; k * n];
+    let eps = f32::EPSILON;
+    for row in a.chunks_exact_mut(k) {
+        row[0] = -1.;
+        row[1] = 1. + eps;
+        row[k - 2..].copy_from_slice(&[1., -1.]);
+    }
+    b[..n].fill(1.);
+    b[n..2 * n].fill(1. - eps);
+    b[(k - 2) * n..].fill(1.);
+    let mut c = vec![f32::NAN; 2 * n];
+    super::unpacked_rows(&a, &b, &mut c, k, n);
+    assert!(c.iter().all(|&v| v == -eps * eps));
 }

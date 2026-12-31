@@ -108,8 +108,9 @@ fn tiers(
                 .filter(|o| o.family == crate::dispatch_ledger::KernelFamily::MatMulF32)
                 .collect();
             assert!(!gemm.is_empty(), "{seen:?}");
-            let funded = preferred > minimum && bytes >= preferred;
-            let isa = if funded {
+            // Both capacity tiers use the selected arithmetic. The sentinel
+            // check below independently verifies the packing boundary.
+            let isa = if preferred > minimum {
                 crate::dispatch_ledger::Isa::Avx2Fma
             } else {
                 crate::dispatch_ledger::Isa::Scalar
@@ -279,4 +280,46 @@ fn run_cases() {
         5.,
         true,
     );
+}
+
+#[cfg(any(target_arch = "x86", target_arch = "x86_64"))]
+#[test]
+fn dense_nn_grant_changes_preserve_fma_across_panel_and_row_tails() {
+    if !crate::backend::require_simd_x86("dense NN grant changes") {
+        return;
+    }
+    let (m, k, n) = (7, 257, 17);
+    let phase =
+        operation::OperationPlan::f32_shapes(&[m, k], &[k, n], CpuBackend::SimdX86).unwrap();
+    let bytes = phase.requirement().capacity.preferred() as usize;
+    assert!(bytes > 0);
+    let mut storage = vec![0u128; bytes.div_ceil(16)];
+    let a = (0..m * k)
+        .map(|i| (i % 23) as f32 / 17. - 0.5)
+        .collect::<Vec<_>>();
+    let b = (0..k * n)
+        .map(|i| (i % 37) as f32 / 19. - 1.)
+        .collect::<Vec<_>>();
+    let mut expected = vec![0.; m * n];
+    gemm_with_backend(CpuBackend::SimdX86, &a, &b, &mut expected, m, k, n).unwrap();
+    let mut separate = vec![0.; m * n];
+    gemm_generic(&a, &b, &mut separate, m, k, n);
+    assert_ne!(
+        expected, separate,
+        "fixture must distinguish the old fallback"
+    );
+    for size in [0, bytes, bytes - 1, 0] {
+        let offer = WorkspaceView::new(DevicePtrMut(storage.as_mut_ptr().cast()), size);
+        // SAFETY: one exclusive aligned lane per iteration, disjoint from the matrices.
+        let mut bound = unsafe { phase.bind(Some(offer)) }.unwrap();
+        let mut result = vec![f32::NAN; m * n];
+        bound.run_f32(&a, &b, &mut result).unwrap();
+        assert!(
+            result
+                .iter()
+                .zip(&expected)
+                .all(|(x, y)| x.to_bits() == y.to_bits()),
+            "grant={size}"
+        );
+    }
 }

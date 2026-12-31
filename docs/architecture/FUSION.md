@@ -3109,6 +3109,22 @@ against a fusion-ablation build of nxrt-bench to compare the selected,
 disabled and reloaded plans. These checks cover CPU registrations and the
 16 rule fixtures. They do not measure model throughput.
 
+### CPU workspace and reproducibility
+
+Changing the panel loan during a comparison can introduce rounding noise
+independent of fusion. For a selected x86 FP32 NN dense plan with multiple
+rows, Gemm and the shared MatMul operation use the same FMA sequence with
+or without packing. The minimum tier reads the original operands in register
+tiles and adds completed KC panels in order. The preferred path retains
+the packed microkernel. This invariant applies within one selected plan.
+Other backends and distinct graph rewrites can have different reductions.
+
+Run on an AVX2/FMA host with
+`NXRT_REQUIRE_SIMD_X86_TESTS=1 cargo test --locked -p nxrt-ep-cpu --lib -- dense_nn_grant_changes borrowed_nn_matches unfunded_nn_keeps`.
+The grant test compares output bits at zero, preferred, one byte short
+and zero again. Its inputs distinguish separate rounding. The portable
+test exercises cancellation and the second panel without requiring x86.
+
 ### CPU selection boundaries
 
 All 16 private entries in `nxrt-ep-cpu/src/fusion.rs` use optimizer

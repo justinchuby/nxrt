@@ -94,11 +94,7 @@ impl GemmWorkspacePlan {
         geometry: GemmGeometry,
         phase: WorkspaceView,
     ) -> Result<()> {
-        if let Some(plan) = self
-            .dense
-            .as_ref()
-            .filter(|plan| plan.region().size() <= phase.bytes())
-        {
+        if let Some(plan) = &self.dense {
             // SAFETY: the caller's complete operation bind proved this region
             // disjoint from transposes, matrices and output until compute joins.
             let [mut scratch] = unsafe {
@@ -109,7 +105,7 @@ impl GemmWorkspacePlan {
                     Some(phase),
                 )
             }?;
-            plan.run(a, b, out, &mut scratch)
+            plan.run_available(a, b, out, &mut scratch)
         } else {
             // Explicit low-capacity tier: never redispatch to owning SIMD NN.
             matmul::gemm_with_backend(
