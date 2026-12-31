@@ -103,7 +103,7 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
             val audio = if (sample) samples() else null
             fun open(i: Int) = Stage.open(
                 if (i == 0) "nanoEncoder" else "nanoDecoder", files[i].absolutePath,
-                maxLoadBytes = 600_000_000, admission = host, feedback = i == 2,
+                maxLoadBytes = 600_000_000, admission = host, execution = if (i == 2) Stage.Execution.FEEDBACK else Stage.Execution.TENSORS,
                 externalData = files[i + 1] to selection.files[i + 1].filename)
             withFeatures(host, "nanoFeatures", "cohere_features.onnx.textproto") { front ->
                 Tokenizer(files[5].readBytes()).use { alignment ->

@@ -3,12 +3,58 @@ import CryptoKit
 import NXRT
 import NXRTHub
 import NXRTGenAI
+import PlaygroundKit
 import NXRTModelSource
 @testable import Playground
 import XCTest
 
 final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
+  @MainActor
+  func testCatalogTensors() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("catalog")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage verified catalog graphs in the simulator cache.")
+    let host = try HostAdmission(limit: 1)
+    func run(_ name: String, _ inputs: [String: Tensor], _ key: String, execution: Stage.Execution = .tensors) async throws -> Tensor {
+      let graph = root.appendingPathComponent(name + ".onnx")
+      let stage = try await Stage.load(name, graph, admission: host, execution: execution)
+      do {
+        let results = try await stage.run(inputs, outputs: [key])
+        await stage.close()
+        let value = try XCTUnwrap(results[key])
+        XCTAssertTrue(try value.floats().allSatisfy(\.isFinite), name)
+        return value
+      } catch {
+        await stage.close()
+        throw error
+      }
+    }
+    func zeros(_ shape: [Int64]) -> Tensor {
+      Tensor([Float](repeating: 0, count: Int(shape.reduce(1, *))), shape: shape)
+    }
+    let digit = try await run("mnist", ["image": zeros([1, 1, 28, 28])], "scores")
+    XCTAssertEqual(digit.shape, [1, 10])
+    let photo = try await Photo.load(nil)
+    let input = try await photo.normalized(admission: host)
+    let scores = try await run("mobilenet", ["input": input], "output")
+    XCTAssertEqual(try scores.floats().count, 1000)
+    let mask = try await run("u2netp", ["image": zeros([1, 3, 320, 320])], "mask")
+    XCTAssertEqual(mask.shape, [1, 1, 320, 320])
+    XCTAssertTrue(try mask.floats().allSatisfy { (0...1).contains($0) })
+    let pattern = try await run("kolam", ["noise": zeros([1, 100])], "picture")
+    XCTAssertEqual(pattern.shape, [1, 64, 64])
+    func ids(_ values: [Int64]) throws -> Tensor {
+      try Tensor(int64: values, shape: [1, Int64(values.count)])
+    }
+    let text = try ["input_ids": ids([1, 2, 3]), "attention_mask": ids([1, 1, 1])]
+    var pair = text
+    pair["token_type_ids"] = try ids([0, 0, 1])
+    let logits = try await run("mnli", pair, "logits")
+    XCTAssertEqual(logits.shape, [1, 3])
+    let waveform = try await run("mms", text, "waveform", execution: .privateNodes)
+    XCTAssertFalse(try SpeechClip(waveform).samples.isEmpty)
+  }
+
   @MainActor
   func testPackageSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")

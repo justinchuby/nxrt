@@ -90,7 +90,7 @@ struct Cohere {
         try Task.checkCancellation()
         let data = (files[index + 1], selection.files[index + 1].url.lastPathComponent)
         sessions.append(try await Stage.load(name, files[index], maxLoadBytes: 600_000_000,
-                                             admission: admission, feedback: index == 2, externalData: data))
+                                             admission: admission, execution: index == 2 ? .feedback : .tensors, externalData: data))
       }
       let model = try Cohere(front: sessions[0], encoder: sessions[1], decoder: sessions[2],
                              tokenizer: Tokenizer(json: Data(contentsOf: files[4])),

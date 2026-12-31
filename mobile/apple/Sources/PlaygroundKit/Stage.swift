@@ -6,15 +6,17 @@ import NXRTGenAI
 /// Assemble verified local files with the app's bundled workflow document.
 /// Only the Rust runtime interprets the document.
 public final class Stage: Sendable {
+  public enum Execution: Sendable { case tensors, privateNodes, feedback }
+
   private enum Executor: Sendable {
     case tensors(TensorModel)
-    case feedback(Workflow)
+    case workflow(Workflow)
   }
 
   private let executor: Executor
   public var workflow: Workflow {
     get throws {
-      guard case let .feedback(session) = executor else {
+      guard case let .workflow(session) = executor else {
         throw NXRTError("This stage has no decoder state. Load a feedback workflow to reset or inspect it.")
       }
       return session
@@ -28,7 +30,7 @@ public final class Stage: Sendable {
   }
 
   public static func load(_ name: String, _ graph: URL, maxLoadBytes: Int? = nil,
-                          admission: HostAdmission? = nil, feedback: Bool = false,
+                          admission: HostAdmission? = nil, execution: Stage.Execution = .tensors,
                           externalData: (URL, String)? = nil, metadataRoot: URL? = nil) async throws -> Stage {
     let fm = FileManager.default
     guard let root = metadataRoot ?? Bundle.main.url(forResource: "workflows", withExtension: nil),
@@ -48,10 +50,10 @@ public final class Stage: Sendable {
                   "inference_metadata.json")
       try install(graph, graph.pathExtension == "textproto" ? "model.onnx.textproto" : "model.onnx")
       if let externalData { try install(externalData.0, externalData.1) }
-      if feedback {
-        let session = try await Workflow.load(directory, feedback: true, maxLoadBytes: maxLoadBytes,
+      if execution != .tensors {
+        let session = try await Workflow.load(directory, feedback: execution == .feedback, maxLoadBytes: maxLoadBytes,
                                               admission: admission)
-        return Stage(.feedback(session), directory: directory)
+        return Stage(.workflow(session), directory: directory)
       }
       let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
       do {
@@ -69,14 +71,14 @@ public final class Stage: Sendable {
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
     switch executor {
     case let .tensors(model): try await model.run(inputs, outputs: outputs)
-    case let .feedback(session): try await session.run(inputs, outputs: outputs)
+    case let .workflow(session): try await session.run(inputs, outputs: outputs)
     }
   }
 
   public func close() async {
     switch executor {
     case let .tensors(model): await model.close()
-    case let .feedback(session): await session.close()
+    case let .workflow(session): await session.close()
     }
     try? FileManager.default.removeItem(at: directory)
   }

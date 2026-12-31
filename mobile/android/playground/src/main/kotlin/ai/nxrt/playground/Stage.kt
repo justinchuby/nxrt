@@ -15,13 +15,15 @@ internal class Stage private constructor(
     private val directory: File,
     private val invoke: (Map<String, Tensor>, List<String>) -> Map<String, Tensor>
 ) : Closeable {
+    enum class Execution { TENSORS, PRIVATE_NODES, FEEDBACK }
+
     val workflow: Workflow get() = checkNotNull(owner as? Workflow) {
         "This stage has no decoder state. Load a feedback workflow to reset or inspect it."
     }
 
     companion object {
         fun open(name: String, path: String, maxLoadBytes: Long? = null, admission: HostAdmission? = null,
-                 feedback: Boolean = false, externalData: Pair<File, String>? = null): Stage {
+                 execution: Stage.Execution = Stage.Execution.TENSORS, externalData: Pair<File, String>? = null): Stage {
             val graph = File(path)
             val folder = Files.createTempDirectory("nxrt-workflow").toFile()
             try {
@@ -40,8 +42,8 @@ internal class Stage private constructor(
                 metadata.use { Files.copy(it, folder.resolve("inference_metadata.json").toPath()) }
                 install(graph, if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx")
                 externalData?.let { install(it.first, it.second) }
-                if (feedback) {
-                    val session = Workflow.open(folder.absolutePath, feedback = true,
+                if (execution != Execution.TENSORS) {
+                    val session = Workflow.open(folder.absolutePath, feedback = execution == Execution.FEEDBACK,
                         maxLoadBytes = maxLoadBytes, admission = admission)
                     return Stage(session, folder, session::run)
                 }

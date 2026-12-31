@@ -149,7 +149,7 @@ private struct Starling {
       let feature = try Speech.resource("starling_features.onnx.textproto")
       for (name, url) in zip(["starlingFeatures", "starlingEncoder", "starlingDecoder", "starlingJoiner"], [feature] + files.prefix(3)) {
         try Task.checkCancellation()
-        sessions.append(try await Stage.load(name, url, maxLoadBytes: 300_000_000, admission: admission, feedback: name == "starlingEncoder"))
+        sessions.append(try await Stage.load(name, url, maxLoadBytes: 300_000_000, admission: admission, execution: name == "starlingEncoder" ? .feedback : .tensors))
       }
       var model = try await Starling(sessions, tokens: tokens)
       try await SpeechStream.input(audio, ready: ready) { blocks, rate in
