@@ -19,6 +19,8 @@ typedef struct NxrtSpeechRun NxrtSpeechRun;
 
 typedef struct NxrtSpeechWait NxrtSpeechWait;
 
+typedef struct NxrtUtterances NxrtUtterances;
+
 typedef struct NxrtWorkflow NxrtWorkflow;
 
 typedef struct NxrtSpeechOptions {
@@ -66,6 +68,14 @@ typedef struct NxrtSpeechMetrics {
   int64_t first_publication_ns;
   int64_t cancellation_to_outcome_ns;
 } NxrtSpeechMetrics;
+
+typedef struct NxrtUtterance {
+  const float *samples;
+  size_t count;
+  uint64_t start;
+  uint64_t end;
+  int32_t is_final;
+} NxrtUtterance;
 
 /*
  Open a CPU workflow directory or package. Null entry selects the root.
@@ -305,6 +315,39 @@ struct NxrtStatus *nxrt_speech_outcome(const struct NxrtSpeechWait *wait,
  */
 struct NxrtStatus *nxrt_speech_metrics(const struct NxrtSpeechWait *wait,
                                        struct NxrtSpeechMetrics *out);
+
+/*
+ Open a mono PCM segmenter from a UTF-8 JSON policy. Limit bounds the
+ utterance in samples. The extra framing buffer holds at most packet_limit.
+ # Safety
+ Supply readable bytes and two disjoint writable output slots through return.
+ Serialize use and release of the returned handle.
+ */
+struct NxrtStatus *nxrt_create_utterances(const uint8_t *policy,
+                                          size_t len,
+                                          uint32_t rate,
+                                          size_t limit,
+                                          size_t *packet_limit,
+                                          struct NxrtUtterances **out);
+
+/*
+ Pass at most packet_limit samples. Zero count seals input and flushes the
+ tail. A null output samples pointer means no utterance yet. Copy the
+ returned samples before the next call or release. End includes trimmed silence.
+ # Safety
+ Exclusively borrow a live handle and distinct output slot. Supply count
+ readable aligned floats disjoint from the segmenter, or null for EOF.
+ */
+struct NxrtStatus *nxrt_push_utterances(struct NxrtUtterances *stream,
+                                        const float *samples,
+                                        size_t count,
+                                        struct NxrtUtterance *out);
+
+/*
+ # Safety
+ Release once after all calls and borrows end. Null is accepted.
+ */
+void nxrt_release_utterances(struct NxrtUtterances *stream);
 
 #ifdef __cplusplus
 }

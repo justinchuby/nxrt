@@ -135,6 +135,22 @@ package directly in the app cache as `speech.nxrtpackage` and run
 The Android test passed with an 8 GiB emulator. The default host admission
 limit on a 3 GiB emulator rejected the encoder activation allocation.
 
+### Segment audio for a clip recognizer
+
+For a recognizer that re-encodes a growing clip, both apps use `Utterances`
+with a shared [JSON policy](catalog/workflows/nanoFeatures/utterances.json).
+Open with the PCM sample rate and a host maximum in samples. Feed ordered
+nonempty mono float packets of at most `packetLimit` samples. Rust reblocks
+short packets, skips leading silence, and retains at most one utterance
+and one frame. Call `finish()` once at EOF. Close the Kotlin stream with
+`use`. Dropping a stream discards any pending audio.
+
+Each optional event owns a copy of the clip to recognize. Replace the draft
+for the same `start` on each update. A final closes the utterance. Use
+`start` for alignment and `endExclusive` for elapsed source time. The latter
+includes trimmed silence. These positions refer to the PCM supplied to the
+segmenter. A final audio boundary alone does not commit a transcript.
+
 ## Run a workflow
 
 The optional GenAI distribution exposes `Workflow` in Swift and Kotlin.

@@ -31,10 +31,11 @@ moves. A generic SDK caller cannot assume them for another package.
   [decoder](workflows/nanoDecoder/inference_metadata.json). Its current
   automatic verbatim prompt is 13764, 7, 4, 5, 221, 21. No-speech token 1,
   the 192-step ceiling, tokenizer pairing and timing logits belong in the
-  speech contract. The interim segmentation policy uses 100 ms blocks,
+  speech contract. The shared [utterance policy](workflows/nanoFeatures/utterances.json) uses 100 ms blocks,
   mean-square silence below 0.00000625, 800 ms quiet or 15 seconds per
   utterance, minimum 300 ms, up to 150 ms trailing quiet and optional drafts
-  at 2, 5 and 10 seconds. These are driver settings for that experience.
+  at 2, 5 and 10 seconds. The Rust segmenter returns absolute sample
+  positions to both apps. The host caps each utterance at 240,000 samples.
 - Starling uses [features](workflows/starlingFeatures/inference_metadata.json),
   [encoder](workflows/starlingEncoder/inference_metadata.json),
   [decoder](workflows/starlingDecoder/inference_metadata.json) and

@@ -729,6 +729,52 @@ struct SpeechRun {
 };
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_UtteranceNative_open(
+        JNIEnv *env, jobject, jbyteArray policy, jint rate, jint limit, jintArray packet) {
+    return guarded<jlong>(env, [&] {
+        if (rate <= 0 || limit <= 0 || env->GetArrayLength(required(packet)) != 1)
+            throw std::invalid_argument("Choose positive utterance rate and sample limit and one packet slot");
+        const auto json = utf8(env, policy);
+        NxrtUtterances *raw = nullptr;
+        size_t size = 0;
+        check(env, nxrt_create_utterances(reinterpret_cast<const uint8_t *>(json.data()), json.size(),
+              rate, limit, &size, &raw));
+        std::unique_ptr<NxrtUtterances, decltype(&nxrt_release_utterances)> stream(raw, nxrt_release_utterances);
+        const jint frame = arraySize(size);
+        env->SetIntArrayRegion(packet, 0, 1, &frame);
+        checked(env);
+        return reinterpret_cast<jlong>(stream.release());
+    });
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_ai_nxrt_UtteranceNative_push(
+        JNIEnv *env, jobject, jlong ptr, jfloatArray pcm, jlongArray info) {
+    return guarded<jfloatArray>(env, [&]() -> jfloatArray {
+        if (env->GetArrayLength(required(info)) != 3)
+            throw std::invalid_argument("Provide three utterance timing slots");
+        const auto n = pcm ? env->GetArrayLength(pcm) : 0;
+        auto data = n ? required(env->GetFloatArrayElements(pcm, nullptr)) : nullptr;
+        NxrtUtterance event{};
+        auto error = nxrt_push_utterances(reinterpret_cast<NxrtUtterances *>(ptr), data, n, &event);
+        if (data) env->ReleaseFloatArrayElements(pcm, data, JNI_ABORT);
+        check(env, error);
+        if (!event.samples) return nullptr;
+        if (event.end > INT64_MAX) throw std::length_error("Utterance clock exhausted, start a new stream");
+        const jlong times[] = {static_cast<jlong>(event.start), static_cast<jlong>(event.end), event.is_final};
+        env->SetLongArrayRegion(info, 0, 3, times);
+        checked(env);
+        const auto size = arraySize(event.count);
+        auto audio = required(env->NewFloatArray(size));
+        env->SetFloatArrayRegion(audio, 0, size, event.samples);
+        checked(env);
+        return audio;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_UtteranceNative_close(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_utterances(reinterpret_cast<NxrtUtterances *>(ptr));
+}
+
 extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_SpeechNative_prepare(JNIEnv *env, jobject, jlong model) {
     guarded<int>(env, [&] {
         check(env, nxrt_prepare_speech(reinterpret_cast<NxrtModel *>(model)));

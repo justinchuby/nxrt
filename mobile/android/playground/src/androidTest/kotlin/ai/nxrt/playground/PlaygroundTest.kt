@@ -14,11 +14,34 @@ import androidx.compose.ui.test.*
 import androidx.compose.ui.test.junit4.createAndroidComposeRule
 import androidx.test.platform.app.InstrumentationRegistry
 import org.junit.Assume.assumeTrue
+import org.junit.Assert.*
 import org.junit.Rule
 import org.junit.Test
 
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
+
+    @Test fun nanoSegments() {
+        captionSegmenter().use { segment ->
+            val silence = FloatArray(1600)
+            val speech = FloatArray(1600) { 0.2f }
+            repeat(25) { assertNull(segment.push(silence)) }
+            repeat(19) { assertNull(segment.push(speech)) }
+            assertFalse(requireNotNull(segment.push(speech)).final)
+            repeat(7) { assertNull(segment.push(silence)) }
+            val first = requireNotNull(segment.push(silence))
+            assertTrue(first.final)
+            assertEquals(40000L, first.start)
+            assertEquals(84800L, first.endExclusive)
+            assertEquals(34400, first.audio.size)
+            val events = (0 until 150).mapNotNull { segment.push(speech) }
+            assertEquals(listOf(32000, 80000, 160000, 240000), events.map { it.audio.size })
+            assertEquals(listOf(false, false, false, true), events.map { it.final })
+            repeat(3) { assertNull(segment.push(speech)) }
+            assertEquals(4800, segment.finish()?.audio?.size)
+            assertNull(segment.finish())
+        }
+    }
 
     @Test fun catalogTensors() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
