@@ -457,6 +457,9 @@ record what each wave landed and are not a statement about today.
 
 <!-- CUDA_CPU_ONLY_GAPS_START -->
 
+- `pkg.nxrt._private.cpu::ConvRelu` requests the CPU FP32 convolution
+  epilogue for NCL or NCHW. Portable export keeps standard Conv and Relu
+  so CUDA can choose its own implementation.
 - `pkg.nxrt._private.cpu::MatMulNBitsBias` encodes the CPU projection
   store followed by a broadcast Add. CUDA selects its own post-round
   epilogue on an eligible source graph and does not consume CPU plans.
