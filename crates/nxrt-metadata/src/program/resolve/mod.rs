@@ -212,16 +212,27 @@ impl CheckedDocument {
         let mut views = Names::new();
         for (key, view) in &doc.interfaces {
             let result = (|| {
-                if let Some(id) = &view.contract {
-                    env.driver(id, view, &doc.programs)
-                        .map_err(|e| e.at(&format!("driver {id}")))?;
-                }
                 for role in view
                     .program
                     .iter()
                     .chain(view.programs.iter().flat_map(|roles| roles.values()))
                 {
-                    programs[role].as_ref().map_err(Clone::clone)?;
+                    let plan = programs[role].as_ref().map_err(Clone::clone)?;
+                    if view.contract.as_deref() == Some(crate::application::REGULAR_GRID) {
+                        for id in &plan.components {
+                            let (component, signature) = &components[id.0];
+                            let signature = signature.as_ref().map_err(Clone::clone)?;
+                            if !signature.effects.is_empty() || !signature.state_inputs.is_empty() {
+                                return Err(Issue::Invalid(format!(
+                                    "programs.{role}: use a stateless, effect-free grid step instead of {component}"
+                                )));
+                            }
+                        }
+                    }
+                }
+                if let Some(id) = &view.contract {
+                    env.driver(id, view, &doc.programs)
+                        .map_err(|e| e.at(&format!("driver {id}")))?;
                 }
                 Ok(())
             })()

@@ -5,7 +5,8 @@ use anyhow::{Context, Result, ensure};
 use nxrt_ir::DataType;
 use nxrt_metadata::schema::{FieldSource, GridOrigin, GridTransform};
 use nxrt_preprocess::forecast::{clock, pack};
-use nxrt_session::Tensor;
+use nxrt_session::{HostTensorAllocator, Tensor};
+type Admission = Option<(super::ForecastLimits, HostTensorAllocator)>;
 use rand::{RngExt, SeedableRng};
 use rand_chacha::ChaCha12Rng;
 use std::collections::{BTreeMap, BTreeSet};
@@ -66,9 +67,64 @@ pub(super) struct Grid<'a> {
 }
 
 impl<'a> Grid<'a> {
-    fn new(p: &'a GridTransform, q: GridRequest<'a>) -> Result<Self> {
+    pub(super) fn consume_tensor(&mut self, step: usize, t: &Tensor) -> Result<()> {
+        let p = self.p;
+        let data = floats(
+            &p.prediction_port,
+            t,
+            &[self.plan.rows, self.plan.targets, p.height, p.width],
+        )?;
+        self.buffers.consume(p, &self.plan, step, data)
+    }
+    fn new(p: &'a GridTransform, q: GridRequest<'a>, admission: Admission) -> Result<Self> {
         let (plan, draws) = Plan::resolve(p, &q)?;
-        let buffers = Buffers::new(p, &plan, q.state)?;
+        if let Some((limits, _)) = &admission {
+            ensure!(
+                plan.rows <= limits.rows,
+                "forecast requests {} rows, reduce members or increase the {} row limit",
+                plan.rows,
+                limits.rows
+            );
+            let bytes = |dims: &[usize]| {
+                dims.iter()
+                    .try_fold(4usize, |n, &d| n.checked_mul(d))
+                    .context("forecast tensor size overflow")
+            };
+            let published = p
+                .targets
+                .iter()
+                .filter(|t| plan.names.contains(&t.name))
+                .try_fold(0usize, |total, t| {
+                    total
+                        .checked_add(bytes(&[
+                            if plan.last_only { 1 } else { plan.steps },
+                            plan.rows,
+                            t.scale.len(),
+                            p.height,
+                            p.width,
+                        ])?)
+                        .context("forecast publication size overflow")
+                })?;
+            ensure!(
+                published <= limits.output_bytes,
+                "forecast needs {published} output bytes, select fewer fields or raise the {} byte limit",
+                limits.output_bytes
+            );
+            let packed = bytes(&[plan.rows, plan.channels, p.height, p.width])?;
+            let global = bytes(&[plan.rows, plan.globals])?;
+            let noise = bytes(&[plan.rows, p.noise_channels])?;
+            let prediction = bytes(&[plan.rows, plan.targets, p.height, p.width])?;
+            ensure!(
+                packed
+                    .checked_add(global)
+                    .and_then(|n| n.checked_add(noise))
+                    .and_then(|n| n.checked_add(prediction))
+                    .is_some_and(|n| n <= limits.step.bytes),
+                "forecast inputs and prediction exceed {} step bytes, reduce members or raise the limit",
+                limits.step.bytes
+            );
+        }
+        let buffers = Buffers::new(p, &plan, q.state, admission)?;
         Ok(Self {
             p,
             plan,
@@ -298,7 +354,12 @@ struct Buffers<'a> {
 }
 
 impl<'a> Buffers<'a> {
-    fn new(p: &'a GridTransform, plan: &Plan<'_>, state: &Fields) -> Result<Self> {
+    fn new(
+        p: &'a GridTransform,
+        plan: &Plan<'_>,
+        state: &Fields,
+        admission: Admission,
+    ) -> Result<Self> {
         let Plan {
             batch,
             steps,
@@ -321,7 +382,10 @@ impl<'a> Buffers<'a> {
                 );
                 published.insert(
                     target.name.clone(),
-                    Tensor::zeros(DataType::Float32, shape)?,
+                    match &admission {
+                        Some((_, a)) => a.zeros(DataType::Float32, shape)?,
+                        None => Tensor::zeros(DataType::Float32, shape)?,
+                    },
                 );
             }
         }
@@ -602,6 +666,7 @@ pub(super) fn bind<'a>(
     p: &'a GridTransform,
     inputs: &super::BoundInputs<'a>,
     steps: usize,
+    admission: Admission,
 ) -> Result<Grid<'a>> {
     use super::{Argument, Binding, Usage};
     let get = |role| inputs.0[&role].2;
@@ -653,5 +718,6 @@ pub(super) fn bind<'a>(
             outputs,
             last_only,
         },
+        admission,
     )
 }

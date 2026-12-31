@@ -46,6 +46,7 @@ pub struct GridField {
     pub source: FieldSource,
     pub mean: Vec<f32>,
     pub scale: Vec<f32>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub fill: Option<f32>,
 }
 
