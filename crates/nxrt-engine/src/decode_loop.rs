@@ -229,6 +229,17 @@ impl DecodeLoopState {
 }
 
 pub(crate) trait DecodeLoopBackend {
+    /// A runner can stage an additional transition without publishing its
+    /// state or consuming its random draw. Revalidate at the next boundary.
+    fn window_token(
+        &mut self,
+        _params: Option<&nxrt_ir::sample_logits::DeviceSampleParams>,
+        _preview: &SamplingRng,
+        _options: &GenerateOptions,
+        _remaining: usize,
+    ) -> anyhow::Result<Option<TokenId>> {
+        Ok(None)
+    }
     /// Available only for imported standalone token transitions with no
     /// auxiliary producer, external state ports or additional publications.
     fn standalone_program_allocator(
@@ -404,12 +415,18 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         backend.greedy_fastpath_supported(),
         backend.sampled_fastpath_supported(),
     );
+    let remaining = options.max_new_tokens.saturating_sub(state.step);
     if matches!(plan, crate::processors::DeviceSamplingPlan::Greedy) {
         let _span = nxrt_tracer::prof_span!("loop.next_logits");
         return Ok(ForwardOutcome {
             rate: None,
             processor_preparation: None,
-            device_token: Some(backend.next_token_greedy()?),
+            device_token: Some(
+                match backend.window_token(None, &state.rng, options, remaining)? {
+                    Some(token) => token,
+                    None => backend.next_token_greedy()?,
+                },
+            ),
             logits: None,
             rng_value: None,
             rng_after: None,
@@ -432,7 +449,10 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
     if let Some(params) = sampled_params.as_ref() {
         let result = {
             let _span = nxrt_tracer::prof_span!("loop.next_logits");
-            backend.next_token_sampled(params)
+            match backend.window_token(Some(params), &preview_rng, options, remaining)? {
+                Some(token) => Ok(Some(token)),
+                None => backend.next_token_sampled(params),
+            }
         };
         // Only a hard error latches the fast path off. `Ok(None)` means it did
         // not apply to this step (multi-token prefill has no captured graph) and

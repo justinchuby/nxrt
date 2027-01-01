@@ -34,6 +34,7 @@ impl NativeDecodeSession {
                 purpose,
                 previous,
                 undo,
+                None,
             )
         })
     }
@@ -74,6 +75,7 @@ impl NativeDecodeSession {
         purpose: NativeCpuForwardPurpose<'_>,
         previous: &mut NativePastMap,
         undo: &mut Vec<FixedKvUndo>,
+        prepared: Option<nxrt_session::DeviceBindingOutputs>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let valid_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let last_logits = !matches!(
@@ -206,7 +208,8 @@ impl NativeDecodeSession {
         let supplied_touches_state = supplied_inputs
             .iter()
             .any(|(name, _)| self.state_bindings.get(name).is_some());
-        let append = (self.state_bindings.has_host_append
+        let append = (prepared.is_none()
+            && self.state_bindings.has_host_append
             && !self.has_request_static_inputs()
             && !supplied_touches_state
             && past_len == self.current_len
@@ -346,7 +349,9 @@ impl NativeDecodeSession {
             )
         });
         let mut selection = selection;
-        let run_result: anyhow::Result<_> = {
+        let run_result: anyhow::Result<_> = if let Some(outputs) = prepared {
+            Ok(outputs)
+        } else {
             // A guarded pipeline reuses the whole decoder for unmatched prompts,
             // continuations and idle service. Keep the slot until both stages exit.
             let mut _prefix_slot = None;

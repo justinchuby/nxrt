@@ -1477,3 +1477,4 @@ fn has_non_finite_logits(logits: &LogitsBatch) -> bool {
 
 #[cfg(test)]
 mod fixed_kv_append_tests;
+pub(super) mod window;

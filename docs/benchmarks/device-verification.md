@@ -49,3 +49,32 @@ These are Function medians from separate processes. Both configurations
 preserved all 96 token IDs and publication boundaries for each policy.
 Greedy throughput was essentially unchanged. The stochastic run was about
 2% slower. Reducing transfer volume alone did not yield a throughput gain.
+
+## Dependent token transitions
+
+For ordinary generation, omit the MTP arguments and run the same test with
+`NXRT_DEVICE_TOKEN_LOOP=2` and with the variable unset. The whole-graph path
+uses a two-step window for any enabled depth of at least two. It requires
+fixed state shapes and an exclusive whole-graph claim. This expansion keeps
+a second set of candidate state outputs and shares the initializer IDs. A
+device predicate bounds publication to one token on EOS. A masked second
+forward still consumes compute. The continuation checks its state version,
+cursor, input token, sampling parameters and draw before taking that result.
+A pause or cancellation never requires installing an unpublished suffix.
+
+With the setup above, a six-token diagnostic run produced one prompt
+invocation, two windows and a final one-row invocation. Each window had
+1,631 Metal nodes for greedy selection or 1,677 for categorical selection.
+The measured Host input was 48 or 56 bytes per window, down from 80 or 88
+for two one-row calls. The paired call used a median of 13 or 14 command
+buffers respectively, with one synchronous wait. Direct output storage
+increased from 68,780,032 to 137,560,064 bytes per invocation. These are
+output sizes, not peak process memory. Host downloads were 16,440 bytes
+per pair, including hidden rows and the publication bound.
+
+The 12 warm Function medians on this machine were 126.63 → 122.63
+tokens/s greedy (96 tokens) and 124.28 → 114.38 stochastic (34 tokens).
+All token IDs and publication boundaries matched. The two-step trace
+showed 61 output copy dispatches versus zero in a single-row call. Keep
+this mechanism opt-in while the cost of producing two independent state
+versions outweighs the avoided synchronization.
