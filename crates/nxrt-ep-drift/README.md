@@ -348,6 +348,17 @@ convolutions, and 1D and 2D transposed convolutions. Direct kernels, shared
 filters and graph outputs keep their original input descriptors. ONNX shapes
 and byte order stay intact.
 
+### Packed FP32 prefill on Metal
+
+The Q8_0 format stores each block scale in half precision. Drift widens
+the scale before decoding weights and keeps the activation and weight
+tiles in FP32. Grouped Q4_K projections also keep FP32 tiles when routes
+are binned across tokens. Changing prompt length may change reduction
+order. It must preserve the arithmetic declared by the operator.
+
+See [tile selection and reference checks](../../docs/architecture/FUSION.md#drift-q8-prefill-tile-selection-6928-p2-p5-p6)
+for the dispatch thresholds and Metal reproduction commands.
+
 ### Packed SwiGLU on Metal
 
 For a closed pair of Q4_0 or Q8_0 projections with a common input, matching

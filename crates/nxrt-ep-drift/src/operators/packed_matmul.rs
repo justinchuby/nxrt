@@ -902,9 +902,6 @@ pub(crate) fn emit_matrix(
     }
     let (block, block_bytes) = Format::Q8_0.block();
     let blocks = depth / block;
-    // Multi-token prefill: tile `tile_m = rows.min(8)` tokens per 32-lane
-    // simdgroup so every 4-lane coalesced `packed_ushort4` Q8_0 weight load
-    // is reused up to 8x across tokens with bit-identical FMA ordering.
     if subgroup
         && rows >= 64
         && columns >= 16
@@ -912,44 +909,27 @@ pub(crate) fn emit_matrix(
         && input_gate.is_none()
         && scalar_sigmoid_gate.is_none()
         && builder.supports_x_workgroup(128)?
+        && let Some(tile) = q8_prefill_tile(rows, columns, builder.supports_tensor_ops()?)
     {
-        let tensor_ops = builder.supports_tensor_ops()?;
-        let use_m4_32x32 = tensor_ops && (rows.div_ceil(64) * columns.div_ceil(64)) < 256;
-        let (row_tiles, col_tiles, source) = if use_m4_32x32 {
-            (
-                rows.div_ceil(32) as u32,
-                columns.div_ceil(32) as u32,
-                metal_q8_gemm_m4_32x32(rows, columns, blocks),
+        let source = (tile.shader)(rows, columns, blocks);
+        // SAFETY: the shader and grid use the same registered tile dimensions.
+        // The dense Q8_0 layout and wire extents were validated above.
+        let result = unsafe {
+            builder.shader(
+                &source,
+                &[(c"x", &activation), (c"weights", weights)],
+                &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
+                Some([
+                    128,
+                    rows.div_ceil(tile.m) as u32,
+                    columns.div_ceil(tile.n) as u32,
+                ]),
+                Some([128, 1, 1]),
             )
-        } else if tensor_ops {
-            (
-                rows.div_ceil(64) as u32,
-                columns.div_ceil(64) as u32,
-                metal_q8_gemm_m4_64x64(rows, columns, blocks),
-            )
-        } else if rows >= 96 {
-            (
-                rows.div_ceil(64) as u32,
-                columns.div_ceil(32) as u32,
-                metal_q8_gemm_simdgroup_64x32(rows, columns, blocks),
-            )
-        } else {
-            (0, 0, String::new())
-        };
-        if col_tiles > 0 {
-            // SAFETY: validated dense Q8_0 weight layout and row/column extents.
-            let result = unsafe {
-                builder.shader(
-                    &source,
-                    &[(c"x", &activation), (c"weights", weights)],
-                    &[(c"output", Tensor::new(output_wire, Scalar::F32)?)],
-                    Some([128, row_tiles, col_tiles]),
-                    Some([128, 1, 1]),
-                )
-            }?;
-            return builder.reshape(&result[0], output_shape);
-        }
+        }?;
+        return builder.reshape(&result[0], output_shape);
     }
+    // Smaller or gated prefill shares each weight load across up to four rows.
     if subgroup && rows >= 2 && head_view.is_none() && input_gate.is_none() {
         let tile_m = rows.min(4);
         let row_tiles = rows.div_ceil(tile_m);
@@ -1954,6 +1934,59 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+struct Q8PrefillTile {
+    m: usize,
+    n: usize,
+    shader: fn(usize, usize, usize) -> String,
+    accepts: fn(usize, usize, bool) -> bool,
+}
+
+fn q8_prefill_tile(
+    rows: usize,
+    columns: usize,
+    tensor_ops: bool,
+) -> Option<&'static Q8PrefillTile> {
+    const TILES: &[Q8PrefillTile] = &[
+        Q8PrefillTile {
+            m: 32,
+            n: 32,
+            shader: metal_q8_gemm_m4_32x32,
+            accepts: |m, n, tensor| tensor && m.div_ceil(64).saturating_mul(n.div_ceil(64)) < 256,
+        },
+        Q8PrefillTile {
+            m: 64,
+            n: 64,
+            shader: metal_q8_gemm_m4_64x64,
+            accepts: |_, _, tensor| tensor,
+        },
+        Q8PrefillTile {
+            m: 64,
+            n: 32,
+            shader: metal_q8_gemm_simdgroup_64x32,
+            accepts: |m, _, _| m >= 96,
+        },
+    ];
+    nxrt_ep_api::registry::select_kernel(TILES, |tile| (tile.accepts)(rows, columns, tensor_ops))
+        .map(|choice| choice.implementation)
+}
+
+#[test]
+fn q8_prefill_tiles_preserve_fp32_across_device_tiers() {
+    assert!(q8_prefill_tile(95, 964, false).is_none());
+    for (rows, tensor, shape) in [
+        (96, false, (64, 32)),
+        (960, true, (32, 32)),
+        (961, true, (64, 64)),
+    ] {
+        let tile = q8_prefill_tile(rows, 964, tensor).unwrap();
+        assert_eq!((tile.m, tile.n), shape);
+        let source = (tile.shader)(rows, 964, 4);
+        assert!(source.contains("half scale;"));
+        assert!(!source.contains("threadgroup half"));
+        assert!(!source.contains("half4("));
+    }
+}
+
 fn metal_q8_gemm_simdgroup_64x32(rows: usize, columns: usize, blocks: usize) -> String {
     let last_col = columns - 1;
     format!(
@@ -2446,11 +2479,11 @@ fn metal_q8_gemm_m4_64x64(rows: usize, columns: usize, blocks: usize) -> String 
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
-  // 8.0 KB shared slab: As[64*32] (4 KB) + Bs[64*32] (4 KB) in half;
-  // reused at epilogue as two [32*64] float passes (8 KB each).
-  threadgroup float slab[2048];
-  threadgroup half* As = reinterpret_cast<threadgroup half*>(slab);
-  threadgroup half* Bs = As + 64 * 32;
+  // Only the stored scale is half. Stage both operands in FP32 and
+  // reuse the operand slab for the output after the last reduction.
+  threadgroup float slab[4096];
+  threadgroup float* As = slab;
+  threadgroup float* Bs = As + 64 * 32;
   int local = ucl::GetLocalId<0>();
   int row0 = ucl::GetGroupId<1>() * 64;
   int col0 = ucl::GetGroupId<2>() * 64;
@@ -2470,9 +2503,9 @@ MAIN_FUNCTION($0) {{
       reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
   device const Q8Block* w_col0 = weights + c_clamped0 * {blocks};
   device const Q8Block* w_col1 = weights + c_clamped1 * {blocks};
-  auto tA0 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 32));
-  auto tA1 = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As + 32 * 32, dextents<int32_t, 2>(32, 32));
-  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 64));
+  auto tA0 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 32));
+  auto tA1 = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(As + 32 * 32, dextents<int32_t, 2>(32, 32));
+  auto tB = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 64));
   mpp::tensor_ops::matmul2d<
       mpp::tensor_ops::matmul2d_descriptor(32, 64, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
@@ -2489,22 +2522,22 @@ MAIN_FUNCTION($0) {{
   int bo1 = b_col1 * 32 + kb;
   for (int block = 0; block < {blocks}; ++block) {{
     int k_slice = block * 8 + a_vec * 2;
-    *reinterpret_cast<threadgroup half4*>(As + ao0) = half4((r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice) : float4(0.0f));
-    *reinterpret_cast<threadgroup half4*>(As + ao0 + 4) = half4((r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice + 1) : float4(0.0f));
+    *reinterpret_cast<threadgroup float4*>(As + ao0) = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice) : float4(0.0f);
+    *reinterpret_cast<threadgroup float4*>(As + ao0 + 4) = (r_in0 < {rows}) ? args.x.Read(r_in0, 0, k_slice + 1) : float4(0.0f);
     if (has_hi) {{
-      *reinterpret_cast<threadgroup half4*>(As + ao1) = half4((r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice) : float4(0.0f));
-      *reinterpret_cast<threadgroup half4*>(As + ao1 + 4) = half4((r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice + 1) : float4(0.0f));
+      *reinterpret_cast<threadgroup float4*>(As + ao1) = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice) : float4(0.0f);
+      *reinterpret_cast<threadgroup float4*>(As + ao1 + 4) = (r_in1 < {rows}) ? args.x.Read(r_in1, 0, k_slice + 1) : float4(0.0f);
     }}
     device const Q8Block& blk0 = w_col0[block];
-    half sc0 = c_valid0 ? blk0.scale : 0.0h;
+    float sc0 = c_valid0 ? float(blk0.scale) : 0.0f;
     ushort4 u0 = ushort4(blk0.values[w_lane]);
-    *reinterpret_cast<threadgroup half4*>(Bs + bo0) = half4(as_type<char4>(u0.xy)) * sc0;
-    *reinterpret_cast<threadgroup half4*>(Bs + bo0 + 4) = half4(as_type<char4>(u0.zw)) * sc0;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo0) = float4(as_type<char4>(u0.xy)) * sc0;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo0 + 4) = float4(as_type<char4>(u0.zw)) * sc0;
     device const Q8Block& blk1 = w_col1[block];
-    half sc1 = c_valid1 ? blk1.scale : 0.0h;
+    float sc1 = c_valid1 ? float(blk1.scale) : 0.0f;
     ushort4 u1 = ushort4(blk1.values[w_lane]);
-    *reinterpret_cast<threadgroup half4*>(Bs + bo1) = half4(as_type<char4>(u1.xy)) * sc1;
-    *reinterpret_cast<threadgroup half4*>(Bs + bo1 + 4) = half4(as_type<char4>(u1.zw)) * sc1;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo1) = float4(as_type<char4>(u1.xy)) * sc1;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo1 + 4) = float4(as_type<char4>(u1.zw)) * sc1;
     ucl::SyncThreads<WorkGroup, Local>();
     mm.run(tA0, tB, c0);
     if (has_hi) mm.run(tA1, tB, c1);
@@ -2858,11 +2891,11 @@ fn metal_q8_gemm_m4_32x32(rows: usize, columns: usize, blocks: usize) -> String 
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
-  // 4.0 KB shared slab: As[32*32] (2 KB) + Bs[32*32] (2 KB) in half;
-  // reused at epilogue as one [32*32] float tile (4 KB).
-  threadgroup float slab[1024];
-  threadgroup half* As = reinterpret_cast<threadgroup half*>(slab);
-  threadgroup half* Bs = As + 32 * 32;
+  // Only the stored scale is half. Stage both operands in FP32 and
+  // reuse the operand slab for the output after the last reduction.
+  threadgroup float slab[2048];
+  threadgroup float* As = slab;
+  threadgroup float* Bs = As + 32 * 32;
   int local = ucl::GetLocalId<0>();
   int row0 = ucl::GetGroupId<1>() * 32;
   int col0 = ucl::GetGroupId<2>() * 32;
@@ -2876,8 +2909,8 @@ MAIN_FUNCTION($0) {{
   device const Q8Block* weights =
       reinterpret_cast<device const Q8Block*>(args.weights.GetHandle());
   device const Q8Block* w_col = weights + c_clamped * {blocks};
-  auto tA = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 32));
-  auto tB = tensor<threadgroup half, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 32));
+  auto tA = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(As, dextents<int32_t, 2>(32, 32));
+  auto tB = tensor<threadgroup float, dextents<int32_t, 2>, tensor_inline>(Bs, dextents<int32_t, 2>(32, 32));
   mpp::tensor_ops::matmul2d<
       mpp::tensor_ops::matmul2d_descriptor(32, 32, 32, false, true, false, mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate),
       execution_simdgroups<4>> mm;
@@ -2889,13 +2922,13 @@ MAIN_FUNCTION($0) {{
   int bo = b_col * 32 + w_lane * 8;
   for (int block = 0; block < {blocks}; ++block) {{
     int k_slice = block * 8 + a_vec * 2;
-    *reinterpret_cast<threadgroup half4*>(As + ao) = half4((r_in < {rows}) ? args.x.Read(r_in, 0, k_slice) : float4(0.0f));
-    *reinterpret_cast<threadgroup half4*>(As + ao + 4) = half4((r_in < {rows}) ? args.x.Read(r_in, 0, k_slice + 1) : float4(0.0f));
+    *reinterpret_cast<threadgroup float4*>(As + ao) = (r_in < {rows}) ? args.x.Read(r_in, 0, k_slice) : float4(0.0f);
+    *reinterpret_cast<threadgroup float4*>(As + ao + 4) = (r_in < {rows}) ? args.x.Read(r_in, 0, k_slice + 1) : float4(0.0f);
     device const Q8Block& blk = w_col[block];
-    half sc = c_valid ? blk.scale : 0.0h;
+    float sc = c_valid ? float(blk.scale) : 0.0f;
     ushort4 u0 = ushort4(blk.values[w_lane]);
-    *reinterpret_cast<threadgroup half4*>(Bs + bo) = half4(as_type<char4>(u0.xy)) * sc;
-    *reinterpret_cast<threadgroup half4*>(Bs + bo + 4) = half4(as_type<char4>(u0.zw)) * sc;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo) = float4(as_type<char4>(u0.xy)) * sc;
+    *reinterpret_cast<threadgroup float4*>(Bs + bo + 4) = float4(as_type<char4>(u0.zw)) * sc;
     ucl::SyncThreads<WorkGroup, Local>();
     mm.run(tA, tB, c0);
     ucl::SyncThreads<WorkGroup, Local>();

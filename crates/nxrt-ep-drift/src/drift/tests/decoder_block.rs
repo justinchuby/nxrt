@@ -11145,76 +11145,80 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     let device = metal_device()?;
     let depth = 128usize;
     let blocks = depth / 32;
-    let cols = 40usize; // Non-multiple of 32 to cover tail masking in 32x32 simdgroup GEMM.
-
-    let mut weights_bytes = Vec::with_capacity(cols * blocks * 34);
-    let mut weights_f32 = vec![0.0f32; cols * depth];
-    for c in 0..cols {
-        for b in 0..blocks {
-            let scale = half::f16::from_f32(0.02 + ((c * 7 + b * 3) % 11) as f32 * 0.005);
-            weights_bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
-            let scale_f = scale.to_f32();
-            for i in 0..32 {
-                let q = (((c * 13 + b * 17 + i * 5) % 21) as i8) - 10;
-                weights_bytes.push(q as u8);
-                weights_f32[c * depth + b * 32 + i] = q as f32 * scale_f;
-            }
-        }
-    }
-    let mut bw = device.allocate(weights_bytes.len(), true)?;
-    bw.host_bytes()?.copy_from_slice(&weights_bytes);
-
-    // Exercise both tile_m=8 (rows=16) and simdgroup_float8x8 32x32 with tail rows (rows=100).
-    for rows in [16usize, 100usize] {
-        let mut graph = ir();
-        graph.set_opset_import(RUNTIME_DOMAIN, 1);
-        let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
-        let w_id = graph.create_value(DataType::Uint8, static_shape([weights_bytes.len()]));
-        let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
-        graph.add_input(x_id);
-        graph.add_input(w_id);
-        graph.add_output(y_id);
-        let mut node = Node::new(NodeId(0), OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
-        node.set_domain(RUNTIME_DOMAIN);
-        node.version = Some(1);
-        node.attributes.insert(
-            "shape".into(),
-            Attribute::Ints(vec![cols as i64, depth as i64]),
-        );
-        node.attributes.insert(
-            "format".into(),
-            Attribute::String(Format::Q8_0.name().into()),
-        );
-        graph.insert_node(node);
-
-        let executable = crate::drift::graph::compile(&device, &graph)?;
-        let vx: Vec<f32> = (0..rows * depth)
-            .map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1)
-            .collect();
-        let mut expected = vec![0.0f32; rows * cols];
-        for r in 0..rows {
-            for c in 0..cols {
-                let mut acc = 0.0f32;
-                for k in 0..depth {
-                    acc += vx[r * depth + k] * weights_f32[c * depth + k];
+    // Cross the tiled dispatch boundary and both sides of the 256-tile
+    // cutoff. Partial rows and columns must agree with scalar FP32.
+    for (cols, cases) in [(40usize, &[16usize, 63, 64, 100][..]), (964, &[960, 961])] {
+        let mut weights_bytes = Vec::with_capacity(cols * blocks * 34);
+        let mut weights_f32 = vec![0.0f32; cols * depth];
+        for c in 0..cols {
+            for b in 0..blocks {
+                let scale = half::f16::from_f32(0.02 + ((c * 7 + b * 3) % 11) as f32 * 0.005);
+                weights_bytes.extend_from_slice(&scale.to_bits().to_le_bytes());
+                let scale_f = scale.to_f32();
+                for i in 0..32 {
+                    let q = (((c * 13 + b * 17 + i * 5) % 21) as i8) - 10;
+                    weights_bytes.push(q as u8);
+                    weights_f32[c * depth + b * 32 + i] = q as f32 * scale_f;
                 }
-                expected[r * cols + c] = acc;
             }
         }
-        let bx = shared(&device, &vx)?;
-        let mut by = device.allocate(rows * cols * 4, true)?;
-        device.execute(&[Dispatch {
-            executable: &executable,
-            inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
-            outputs: &[by.span(0..rows * cols * 4)?],
-        }])?;
-        let tensor_ops = device.supports_tensor_ops()?;
-        let diff = max_abs_difference(by.host_bytes()?, &expected);
-        let tol = if tensor_ops { 5e-3 } else { 1e-4 };
-        assert!(
-            diff < tol,
-            "Q8_0 prefill GEMM mismatch for rows={rows}: max_abs={diff} (tol={tol}, tensor_ops={tensor_ops})"
-        );
+        let mut bw = device.allocate(weights_bytes.len(), true)?;
+        bw.host_bytes()?.copy_from_slice(&weights_bytes);
+
+        for &rows in cases {
+            let mut graph = ir();
+            graph.set_opset_import(RUNTIME_DOMAIN, 1);
+            let x_id = graph.create_value(DataType::Float32, static_shape([1, rows, depth]));
+            let w_id = graph.create_value(DataType::Uint8, static_shape([weights_bytes.len()]));
+            let y_id = graph.create_value(DataType::Float32, static_shape([1, rows, cols]));
+            graph.add_input(x_id);
+            graph.add_input(w_id);
+            graph.add_output(y_id);
+            let mut node = Node::new(NodeId(0), OP, vec![Some(x_id), Some(w_id)], vec![y_id]);
+            node.set_domain(RUNTIME_DOMAIN);
+            node.version = Some(1);
+            node.attributes.insert(
+                "shape".into(),
+                Attribute::Ints(vec![cols as i64, depth as i64]),
+            );
+            node.attributes.insert(
+                "format".into(),
+                Attribute::String(Format::Q8_0.name().into()),
+            );
+            graph.insert_node(node);
+
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let vx: Vec<f32> = (0..rows * depth)
+                .map(|i| (((i * 37) % 19) as f32 - 9.0) * 0.1)
+                .collect();
+            // The input sequence repeats every 19 rows.
+            let mut reference = vec![0.0f32; rows.min(19) * cols];
+            for r in 0..rows.min(19) {
+                for c in 0..cols {
+                    for k in 0..depth {
+                        reference[r * cols + c] += vx[r * depth + k] * weights_f32[c * depth + k];
+                    }
+                }
+            }
+            let expected: Vec<_> = reference
+                .iter()
+                .copied()
+                .cycle()
+                .take(rows * cols)
+                .collect();
+            let bx = shared(&device, &vx)?;
+            let mut by = device.allocate(rows * cols * 4, true)?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[bx.span(0..vx.len() * 4)?, bw.span(0..weights_bytes.len())?],
+                outputs: &[by.span(0..rows * cols * 4)?],
+            }])?;
+            let diff = max_abs_difference(by.host_bytes()?, &expected);
+            assert!(
+                diff < 1e-5,
+                "FP32 Q8_0 prefill {rows}x{cols}x{depth} differs from scalar reference by {diff}, expected < 1e-5"
+            );
+        }
     }
     Ok(())
 }
