@@ -1099,6 +1099,52 @@ pub(super) enum ConvInput {
     PackedDoubled,
 }
 
+// Geometry shared by planning, private decode and shader generation. The
+// direct filter kernel consumes complete channel fragments and no staging
+// pass can materialize a partial horizontal fragment for a doubled view.
+fn same_window(input: [i32; 2], output: [i32; 2], kernel: [i32; 2], geometry: [i32; 6]) -> bool {
+    input == output && kernel == [3, 3] && geometry == [1; 6]
+}
+
+fn direct_fragments([ic, oc]: [i32; 2], [oh, ow]: [i32; 2], packed: bool) -> bool {
+    ic % 32 == 0
+        && oc % 32 == 0
+        && (packed
+            || (ow % 8 == 0
+                && (i64::from(oh) * i64::from(ow) + 31) / 32 <= i64::from(i32::MAX / 128)))
+}
+
+pub(crate) fn doubled_geometry(
+    node: &nxrt_ir::Node,
+    version: u64,
+    shapes: &[Vec<usize>],
+    output: &[usize],
+    packed: bool,
+) -> bool {
+    let Some(c) = super::Conv2d::new(node, version, shapes) else {
+        return false;
+    };
+    let [_, ic, h, w] = c.inputs[0];
+    let [oc, weight_channels, kh, kw] = c.inputs[1];
+    let [_, _, oh, ow] = c.output_bhwc;
+    let [sh, sw, dh, dw, pt, pl, _, _] = c.geometry;
+    c.output == output
+        && ic == weight_channels
+        && w % 8 == 0
+        && h % 2 == 0
+        && same_window([h, w], [oh, ow], [kh, kw], [sh, sw, dh, dw, pt, pl])
+        && direct_fragments([ic, oc], [oh, ow], packed)
+        && (!packed || super::packed_conv(&c, shapes, super::PackedSource::Graph).is_some())
+}
+
+pub(crate) fn doubled_storage(packed: bool, has_256_threads: bool, local_bytes: u32) -> bool {
+    if packed {
+        filter_sharing(has_256_threads, local_bytes)
+    } else {
+        float_filter_sharing(has_256_threads, local_bytes)
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn flat_filter_program(
     supports_subgroup: bool,
@@ -1247,11 +1293,8 @@ fn flat_filter_program(
     // Stage eight pixels and their immediate neighbors per fragment.
     // Full 32-pixel tiles share one row. Narrow tiles span two or four
     // complete rows so all lanes reach the same barriers.
-    let same_window = supports_tensor_ops
-        && ow == iw
-        && oh == ih
-        && [kh, kw] == [3, 3]
-        && [sh, sw, dh, dw, pt, pl] == [1; 6];
+    let same_window =
+        supports_tensor_ops && same_window([ih, iw], [oh, ow], [kh, kw], [sh, sw, dh, dw, pt, pl]);
     let fragment_halos = packed_input
         && same_window
         && (matches!(ow, 8 | 16) || (ow >= 32 && ow % 32 == 0))
@@ -1267,11 +1310,7 @@ fn flat_filter_program(
     // complete eight-pixel fragments on that path.
     let direct_filter = sharing
         && same_window
-        && (packed_input
-            || (ow % 8 == 0
-                && (i64::from(oh) * i64::from(ow) + 31) / 32 <= i64::from(i32::MAX / 128)))
-        && ic % 32 == 0
-        && oc % 32 == 0
+        && direct_fragments([ic, oc], [oh, ow], packed_input)
         && [id, od, kd, pd] == [1, 1, 1, 0];
     if (float_bank || doubled) && !direct_filter || doubled && (iw % 8 != 0 || ih % 2 != 0) {
         return None;

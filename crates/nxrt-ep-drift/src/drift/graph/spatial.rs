@@ -114,13 +114,15 @@ pub(super) fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
 }
 
 fn half_conv_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
-    if graph.value(value).dtype() != DataType::Float32 || graph.outputs().contains(&value) {
+    if graph.value(value).dtype() != DataType::Float32
+        || nxrt_optimizer::selection::observable(graph, value)
+    {
         return None;
     }
     let prod_id = graph.value(value).producer()?;
     let prod = graph.node(prod_id);
     if !prod.is_default_domain()
-        || prod.op_type != "Cast"
+        || !crate::cast::is_f32_cast(prod, graph.effective_opset(prod)?)
         || !prod.overload.is_empty()
         || prod.has_runtime_artifact()
     {
@@ -138,7 +140,7 @@ fn half_conv_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataT
     }
     let raw_shape = logical_shape(graph, *raw_id).ok()?;
     let numel = nxrt_ir::checked_numel(&raw_shape)?;
-    if numel == 0 || !numel.is_multiple_of(2) {
+    if raw_shape != logical_shape(graph, value).ok()? || numel == 0 || !numel.is_multiple_of(2) {
         return None;
     }
     Some((*raw_id, raw_dtype))
@@ -184,6 +186,22 @@ pub(super) fn private_half_filter(graph: &Graph, id: ValueId) -> bool {
     })
 }
 
+// Cast elision must recognize the same filter after the source Conv
+// has become a typed ResizeConv. Never infer a port from the name alone.
+pub(super) fn float_conv_consumer(graph: &Graph, node: &Node) -> bool {
+    if node.is_default_domain() {
+        return node.op_type == "Conv" && is_graph_conv_or_transpose(graph, node);
+    }
+    if node.op_type != "ResizeConv" {
+        return false;
+    }
+    let Some(fixed::Kernel::Spatial(op)) = fixed::select(graph, node) else {
+        return false;
+    };
+    matches!(*op, fixed::spatial::Spatial::Conv { doubled: true, .. })
+        && node.outputs()[0].is_some_and(|id| graph.value(id).dtype() == DataType::Float32)
+}
+
 fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
     let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
     let uses = graph.uses(value);
@@ -193,8 +211,7 @@ fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, Da
     let ok = uses.iter().all(|&(consumer_id, slot)| {
         let consumer = graph.node(consumer_id);
         slot == 1
-            && is_graph_conv_or_transpose(graph, consumer)
-            && consumer.op_type == "Conv"
+            && float_conv_consumer(graph, consumer)
             && consumer.attr("group").and_then(|a| a.as_int()).unwrap_or(1) == 1
             && consumer
                 .inputs()
@@ -222,8 +239,7 @@ fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)
     }
     let ok = uses.iter().all(|&(consumer_id, slot)| {
         let consumer = graph.node(consumer_id);
-        if !is_graph_conv_or_transpose(graph, consumer)
-            || consumer.op_type != "Conv"
+        if !float_conv_consumer(graph, consumer)
             || consumer.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
             || !matches!(slot, 1 | 2)
         {
@@ -258,7 +274,7 @@ fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)
 pub(super) fn half_conv_weight_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
     let mut casts = HashMap::new();
     for node in graph.nodes().values() {
-        if !is_graph_conv_or_transpose(graph, node) || node.op_type != "Conv" {
+        if !float_conv_consumer(graph, node) {
             continue;
         }
         for slot in [1usize, 2usize] {
@@ -352,7 +368,7 @@ pub(super) fn emit_graph_conv_or_transpose(
         }
         3 => emit_graph_conv1d_or_transpose(graph, builder, node, inputs, output, subgroup),
         4 | 5 if node.op_type == "Conv" => {
-            emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None)
+            emit_spatial_conv(graph, builder, node, inputs, output, subgroup)
         }
         _ => Err(unsupported(node, "unsupported Conv rank")),
     }
@@ -657,20 +673,18 @@ pub(super) fn emit_spatial_conv(
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
-    resize: Option<(&Node, &mut bool)>,
 ) -> Result<Value> {
-    let lower = |builder: &mut Builder, inputs: &[Value], doubled: bool| {
-        if graph.value(output).dtype() == DataType::Float32 {
-            return try_emit_float_conv(
-                graph,
-                builder,
-                node,
-                inputs,
-                output,
-                subgroup,
-                (doubled, None),
-            );
-        }
+    let result = if graph.value(output).dtype() == DataType::Float32 {
+        try_emit_float_conv(
+            graph,
+            builder,
+            node,
+            inputs,
+            output,
+            subgroup,
+            (false, false),
+        )?
+    } else {
         let shapes = node
             .input_values()
             .map(|v| logical_shape(graph, v))
@@ -684,36 +698,10 @@ pub(super) fn emit_spatial_conv(
             &shapes,
             graph.value(output).dtype(),
             &logical_shape(graph, output)?,
-            doubled,
-        )
+            false,
+        )?
     };
-    let mut full;
-    let inputs = if let Some((resize, fused)) = resize {
-        if let Some(out) = lower(builder, inputs, true)? {
-            *fused = true;
-            if graph_timer().is_some() {
-                eprintln!(
-                    "drift-fused-resize-conv dtype={:?}",
-                    graph.value(output).dtype()
-                );
-            }
-            return Ok(out);
-        }
-        // Unsupported device, tile or filter layout. Restore the private
-        // value before taking the ordinary convolution path.
-        full = inputs.to_vec();
-        full[0] = emit_graph_resize(
-            graph,
-            builder,
-            resize,
-            &inputs[0],
-            node.inputs()[0].unwrap(),
-        )?;
-        full.as_slice()
-    } else {
-        inputs
-    };
-    lower(builder, inputs, false)?.ok_or_else(|| unsupported(node, "missing convolution program"))
+    result.ok_or_else(|| unsupported(node, "missing convolution program"))
 }
 
 pub(super) fn try_emit_float_conv(
@@ -723,7 +711,7 @@ pub(super) fn try_emit_float_conv(
     inputs: &[Value],
     output: ValueId,
     subgroup: bool,
-    (doubled, filter_layout): (bool, Option<bool>),
+    (doubled, ohwi): (bool, bool),
 ) -> Result<Option<Value>> {
     let (x, w, bias) = match inputs {
         [x, w] => (x, w, None),
@@ -734,8 +722,7 @@ pub(super) fn try_emit_float_conv(
     let w_id = node.inputs()[1].unwrap();
     let b_id = node.inputs().get(2).copied().flatten();
     let mut x_shape = logical_shape(graph, x_id)?;
-    let ohwi = filter_layout.unwrap_or(false);
-    if doubled && filter_layout.is_some() {
+    if doubled {
         x_shape[2] *= 2;
         x_shape[3] *= 2;
     }
@@ -1260,8 +1247,45 @@ fn resize_scales(
     Ok(scales)
 }
 
-// Only defer a private nearest-neighbor view. The convolution can still
-// materialize it if its filter layout or the device rules out the tile.
+/// Plan only a direct filter. Computed FP32 filters use the ordinary
+/// padded layout unless an exclusive half-to-float Cast can be elided.
+/// Materialize the public resize normally whenever this proof fails.
+pub(super) fn resize_call(
+    graph: &Graph,
+    resize: &Node,
+    info: &ffi::NxrtDriftDeviceInfo,
+) -> Option<(NodeId, Node)> {
+    if resize.op_type != "Resize"
+        || info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) == 0
+    {
+        return None;
+    }
+    let [Some(output)] = resize.outputs() else {
+        return None;
+    };
+    let anchor = doubled_conv(graph, resize, *output)?;
+    let conv = graph.node(anchor);
+    let packed = graph.value(*output).dtype() != DataType::Float32;
+    if !crate::region::spatial::doubled_storage(
+        packed,
+        crate::drift::builder::supports_x(info, 256),
+        info.max_workgroup_bytes,
+    ) {
+        return None;
+    }
+    let filter = conv.inputs()[1]?;
+    if !packed
+        && half_conv_weight_source(graph, filter).is_none()
+        && !(graph.inputs().contains(&filter) && dense_filter_port(graph, filter).is_some())
+    {
+        return None;
+    }
+    let call = fixed::spatial::Spatial::conv(graph, conv, None, resize.inputs()[0]);
+    fixed::select(graph, &call)?;
+    Some((anchor, call))
+}
+
+// Recognize sampling independently of device and filter layout eligibility.
 pub(super) fn doubled_conv(graph: &Graph, node: &Node, output: ValueId) -> Option<NodeId> {
     if !is_graph_resize(graph, node)
         || graph.outputs().contains(&output)

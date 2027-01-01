@@ -3,8 +3,6 @@ impl Emitter<'_, '_> {
     pub(super) fn operator(&mut self, id: NodeId) -> Result<()> {
         let graph = self.plan.graph;
         let node = graph.node(id);
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
         let version = graph.effective_opset(node).unwrap_or(0);
         let runtime_gather = graph_batched_rows(graph, node, version)
             || node.is_default_domain()
@@ -31,7 +29,6 @@ impl Emitter<'_, '_> {
             .copied()
             .flatten()
             .and_then(|id| self.scratch.projection_views.get(&id));
-        let resize = self.scratch.deferred_resizes.remove(&id);
         let mut inputs = Vec::with_capacity(node.inputs().len());
         let operands = if (is_static_view(node) && !runtime_gather)
             || graph_dft(graph, node).is_some()
@@ -48,12 +45,6 @@ impl Emitter<'_, '_> {
             [Some(out_id)] if self.plan.in_place_scatter_outputs.contains(out_id)
         );
         for (index, slot) in operands.iter().enumerate() {
-            if index == 0
-                && let Some((_, source)) = &resize
-            {
-                inputs.push(source.clone());
-                continue;
-            }
             if index == 0 && skip_in_place_data {
                 continue;
             }
@@ -449,40 +440,7 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        let result = if self.plan.subgroup
-            && node.op_type == "Resize"
-            && let [x] = inputs.as_slice()
-            && let Some(consumer) = doubled_conv(graph, node, *output)
-            && self.plan.selection.upgrade(
-                selection::Candidate::new(consumer, [id]),
-                &mut self.plan.skipped_views,
-                || enabled!(DriftResizeConv, api),
-            ) {
-            self.scratch
-                .deferred_resizes
-                .insert(consumer, (node, x.clone()));
-            return Ok(());
-        } else if let Some((resize, _)) = resize {
-            let mut fused = false;
-            let value = emit_spatial_conv(
-                graph,
-                &mut self.builder,
-                node,
-                &inputs,
-                *output,
-                self.plan.subgroup,
-                Some((resize, &mut fused)),
-            )?;
-            if fused {
-                self.revision.upgrade(
-                    &self.plan.selection,
-                    id,
-                    fixed::spatial::Spatial::conv(graph, node, None, resize.inputs()[0]),
-                )?;
-                committed!(DriftResizeConv, api);
-            }
-            value
-        } else if half_layout::packed_rotary(graph, node) {
+        let result = if half_layout::packed_rotary(graph, node) {
             let ids = node.input_values().collect::<Vec<_>>();
             let shapes = ids
                 .iter()
@@ -592,7 +550,7 @@ impl Emitter<'_, '_> {
                             &inputs,
                             output,
                             self.plan.subgroup,
-                            (*doubled, Some(*ohwi)),
+                            (*doubled, *ohwi),
                         )?
                     } else {
                         let mut shapes = node

@@ -90,7 +90,7 @@ impl Operator<'_> for Spatial {
             1 => true,
             _ => return None,
         };
-        let (mut node, _) = parent(g, n, if transposed { "ConvTranspose" } else { "Conv" })?;
+        let (mut node, version) = parent(g, n, if transposed { "ConvTranspose" } else { "Conv" })?;
         node.attributes.remove("transposed");
         let ohwi = match node.attributes.remove("filter_ohwi")?.as_int()? {
             0 => false,
@@ -119,6 +119,38 @@ impl Operator<'_> for Spatial {
                 || shape.contains(&0)
                 || nxrt_ir::checked_numel(&shape)? > i32::MAX as usize / 4
             {
+                return None;
+            }
+        }
+        if doubled {
+            // The private input is the image before Resize. Check the exact
+            // logical Conv geometry without allocating the doubled image.
+            if ohwi || node.input_values().any(|id| g.value(id).dtype() != dtype) {
+                return None;
+            }
+            let mut shapes = node
+                .input_values()
+                .map(|id| logical_shape(g, id).ok())
+                .collect::<Option<Vec<_>>>()?;
+            let [_, _, h, w] = shapes[0].as_mut_slice() else {
+                return None;
+            };
+            if (*h).max(*w) > 1 << 23 {
+                return None;
+            }
+            *h *= 2;
+            *w *= 2;
+            let mut conv = node.clone();
+            if matches!(conv.inputs(), [_, _, None]) {
+                conv.set_inputs(conv.inputs()[..2].to_vec());
+            }
+            if !crate::region::spatial::doubled_geometry(
+                &conv,
+                version,
+                &shapes,
+                &logical_shape(g, *y).ok()?,
+                dtype != DataType::Float32,
+            ) {
                 return None;
             }
         }

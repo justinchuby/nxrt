@@ -175,6 +175,10 @@ each diagnostic plugin instance and retain its registration until drop.
 Test compiler choices with the dynamic plugin and actual partition plans.
 Use the same placement criteria in both arms, including subgroup support,
 aligned group geometry and exclusive ownership for spatial Swish.
+Select ResizeConv before port allocation. Share direct convolution
+geometry checks with private reload and preserve packed half filters.
+Check both the private Metal replay and the public --resize-matrix
+when changing the sampling, device limits or filter layout.
 
 Keep rewrite and physical controls separate in the
 [Drift matrix](../../scripts/check_drift_ablation.py). Use the in-process
