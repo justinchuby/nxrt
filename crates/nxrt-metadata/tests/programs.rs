@@ -605,6 +605,32 @@ mod resolution {
             .resolve(&Graphs(change))
     }
     #[test]
+    fn host_inspection_follows_function_bindings_without_graph_access() {
+        let source = GENERATE.replace("graph: graphs/greedy.onnx", "host: org.example.choose@1");
+        for binding in ["greedy", "{component: greedy, slots: {}}"] {
+            let checked = parse(
+                &source.replace("select: greedy", &format!("select: {binding}")),
+                Limits::default(),
+            )
+            .unwrap();
+            let unavailable = checked
+                .host_failures(&Graphs(|_, _| panic!("inspection loaded a graph")))
+                .unwrap();
+            let full = checked.resolve(&Graphs(|_, _| {})).unwrap();
+            let expected = "components.greedy (host step org.example.choose@1): register a workflow step implementing org.example.choose@1";
+            for issue in [
+                &unavailable["generate"],
+                &full.program("generate").unwrap_err(),
+            ] {
+                assert!(
+                    matches!(issue,Issue::Unavailable(reason) if reason.contains("programs.generate") && reason.contains(expected)),
+                    "{issue}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn direct_views_and_typed_expansion_do_not_depend_on_drivers() {
         let p = resolve(CLASSIFY, |_, _| {}).unwrap();
         let (view, plan) = p.projection("classify").unwrap();

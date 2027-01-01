@@ -104,7 +104,7 @@ pub struct Descriptor {
 
 enum Source {
     Workflow(Box<InspectedPackage>),
-    Program(Box<nxrt_model_io::program::Inspection>),
+    Program(Box<super::ProgramInspection>),
 }
 impl Source {
     fn workflow(&self) -> Result<&InspectedPackage> {
@@ -203,7 +203,15 @@ impl InspectedModel {
             Default::default(),
             &config.onnx_load_limits,
         )? {
+            let inspection = super::ProgramInspection::new(inspection, &config);
             let doc = inspection.declaration().document();
+            let failures = inspection.declaration().host_failures(&inspection.steps)?;
+            let unavailable = |view: &nxrt_metadata::program::Interface| {
+                view.program
+                    .iter()
+                    .chain(view.programs.iter().flat_map(|r| r.values()))
+                    .find_map(|p| failures.get(p))
+            };
             let mut views = super::generation::inspect(doc, &config);
             // Required interface failures reject the entire document in the
             // program resolver, including direct projections.
@@ -220,6 +228,23 @@ impl InspectedModel {
                         }
                         _ => None,
                     });
+            for (key, view) in &doc.interfaces {
+                if let Some(issue) = unavailable(view) {
+                    if view.requirement == nxrt_metadata::program::Requirement::Required {
+                        blocked.get_or_insert_with(|| {
+                            (format!("interfaces.{key}"), issue.to_string())
+                        });
+                    }
+                    if let Some(entry) = &view.program
+                        && let Some(driver) =
+                            views.get_mut(entry).and_then(|group| group.get_mut(key))
+                    {
+                        *driver = super::GenerationView::Unavailable {
+                            reason: issue.to_string(),
+                        };
+                    }
+                }
+            }
             let entries = doc
                 .programs
                 .keys()
@@ -235,10 +260,23 @@ impl InspectedModel {
             for target in entries {
                 let io = super::finite::declared_io(&target, doc);
                 let execution = super::Execution::program(io.as_ref().ok(), &config, request);
-                let (entry, contract, field) = match target {
-                    super::TensorEntry::Program(name) => (name, "nxrt.tensor", "programs"),
-                    super::TensorEntry::Projection(name) => (name, "nxrt.projection", "interfaces"),
+                let (issue, entry, contract, field) = match target {
+                    super::TensorEntry::Program(name) => {
+                        (failures.get(&name), name, "nxrt.tensor", "programs")
+                    }
+                    super::TensorEntry::Projection(name) => (
+                        unavailable(&doc.interfaces[&name]),
+                        name,
+                        "nxrt.projection",
+                        "interfaces",
+                    ),
                 };
+                let io = io.and_then(|io| {
+                    if let Some(issue) = issue {
+                        bail!("{issue}")
+                    }
+                    Ok(io)
+                });
                 let availability = match io {
                     Ok(io) => Availability::NeedsPreparation {
                         io: Interface::Application(io),
@@ -309,6 +347,9 @@ impl InspectedModel {
                     request,
                 );
                 let result = io.and_then(|io| {
+                    if let Some(issue) = unavailable(view) {
+                        bail!("{issue}")
+                    }
                     ensure!(
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"

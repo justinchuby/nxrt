@@ -206,18 +206,48 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
         .unwrap();
     body[0]["invoke"]["inputs"]["prompt_tokens"] = "processed".into();
     body.insert(0,serde_json::json!({"invoke":{"component":"pre","inputs":{"source":"prompt"},"outputs":{"result":"processed"}}}));
+    use nxrt_engine::application::{ApplicationModel, Availability, TensorEntry};
+    invalid["programs"]["independent"] = doc["programs"]["render"].clone();
     std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+    let discovered = inspect()?;
+    let mut peer = 0;
+    let mut unavailable = 0;
+    let diagnostic = format!("components.pre (host step {})", text::CONTRACT);
+    for descriptor in discovered.descriptors() {
+        match &descriptor.availability {
+            Availability::NeedsPreparation { .. } => {
+                assert_eq!(descriptor.entry.as_deref(), Some("independent"));
+                peer += 1;
+            }
+            Availability::Unavailable { reason, .. } => {
+                assert!(reason.contains(&diagnostic), "{reason}");
+                unavailable += 1;
+            }
+        }
+    }
+    assert_eq!((peer, unavailable), (1, 2));
+    let mut independent = discovered.prepare_tensors(Some("independent"))?;
+    assert_eq!(
+        independent.run(&[("prompt", &ids)], &outputs)?[0].as_bytes(),
+        scores[0].as_bytes()
+    );
     for err in [
+        ApplicationModel::open_tensors(
+            root.path(),
+            EngineConfig::default(),
+            TensorEntry::Program("render".into()),
+        )
+        .err(),
         inspect()?.prepare_text().err(),
         inspect()?.prepare_tensors(Some("render")).err(),
     ] {
         let err = err.expect("application driver admitted as a tensor step");
         let why = format!("{err:#}");
-        assert!(
-            why.contains("components.pre") && why.contains(text::CONTRACT),
-            "{why}"
-        );
+        assert!(why.contains(&diagnostic), "{why}");
     }
+    invalid["interfaces"]["speak"]["requirement"] = "required".into();
+    std::fs::write(&path, serde_json::to_vec(&invalid)?)?;
+    assert!(inspect()?.descriptors().iter().all(|d|matches!(&d.availability,Availability::Unavailable{field,reason} if field=="interfaces.speak" && reason.contains(&diagnostic))));
     std::fs::write(&path, serde_json::to_vec(&doc)?)?;
     std::fs::remove_file(root.path().join("prompt.json"))?;
     let err = inspect()?

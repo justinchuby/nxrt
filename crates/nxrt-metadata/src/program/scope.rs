@@ -44,6 +44,7 @@ struct Body<'a> {
     formals: Option<&'a Names<Formal>>,
     outputs: &'a Names<Output>,
     calls: Vec<(&'a str, usize)>,
+    hosts: Set<&'a str>,
     steps: usize,
     depth: usize,
     limits: Limits,
@@ -186,6 +187,8 @@ impl<'a> Body<'a> {
         }
         for (k, b) in &op.components {
             self.bind(&f.components[k], b)?;
+            let (Binding::Name(key) | Binding::Bound { component: key, .. }) = b;
+            self.record_host(key);
         }
         for (port, target) in &op.outputs {
             let out = self.output(target)?;
@@ -270,9 +273,21 @@ impl<'a> Body<'a> {
         }
         Ok(())
     }
+    // Functions only see formal components. Their callers must bind every
+    // formal, including those forwarded through nested function calls.
+    fn record_host(&mut self, key: &'a str) {
+        if self.formals.is_none()
+            && matches!(self.doc.components.get(key), Some(Component::Host { .. }))
+        {
+            self.hosts.insert(key);
+        }
+    }
     fn step(&mut self, step: &'a Step, scope: &mut Scope<'a>, depth: usize) -> Result<()> {
         match step {
-            Step::Invoke(op) => self.invoke(op, scope)?,
+            Step::Invoke(op) => {
+                self.invoke(op, scope)?;
+                self.record_host(&op.component);
+            }
             Step::Call(op) => self.call(op, scope, depth)?,
             Step::Emit(e) => self.emit(e, scope)?,
             Step::Sequence(seq) => self.walk(seq, scope, depth + 1)?,
@@ -334,6 +349,7 @@ struct Size<'a> {
     steps: usize,
     depth: usize,
     calls: Vec<(&'a str, usize)>,
+    hosts: Set<&'a str>,
 }
 
 fn measure<'a>(
@@ -413,11 +429,17 @@ impl<'a> Body<'a> {
             steps: self.steps,
             depth: self.depth,
             calls: self.calls,
+            hosts: self.hosts,
         })
     }
 }
 
-pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<usize>> {
+#[derive(Clone, Debug)]
+pub(super) struct Requirements {
+    pub steps: usize,
+    pub hosts: Vec<String>,
+}
+pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<Requirements>> {
     let mut defs = Names::new();
     for (id, f) in &doc.functions {
         contract(id)?;
@@ -444,6 +466,7 @@ pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<usize>> {
             formals: Some(&f.components),
             outputs: &f.outputs,
             calls: vec![],
+            hosts: Set::new(),
             steps: 0,
             depth: 0,
             limits,
@@ -464,7 +487,7 @@ pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<usize>> {
         )?;
         memo.insert(name.clone(), size);
     }
-    let mut costs = Names::new();
+    let mut requirements = Names::new();
     for (id, p) in &doc.programs {
         let mut scope = Scope::default();
         let mut symbols = Set::new();
@@ -526,6 +549,7 @@ pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<usize>> {
             formals: None,
             outputs: &p.outputs,
             calls: vec![],
+            hosts: Set::new(),
             steps: 0,
             depth: 0,
             limits,
@@ -535,7 +559,13 @@ pub(super) fn validate(doc: &Document, limits: Limits) -> Result<Names<usize>> {
             .map_err(|e| error(format!("programs.{id}: {e}")))?;
         let (cost, _) = measure(&size, &defs, limits, &mut Set::new(), &mut memo)
             .map_err(|e| error(format!("programs.{id}: {e}")))?;
-        costs.insert(id.clone(), cost);
+        requirements.insert(
+            id.clone(),
+            Requirements {
+                steps: cost,
+                hosts: size.hosts.into_iter().map(str::to_owned).collect(),
+            },
+        );
     }
-    Ok(costs)
+    Ok(requirements)
 }
