@@ -9,6 +9,10 @@ A stochastic **proposer** would need to supply its own distribution. This
 contract only handles deterministic proposals, including when the target is
 stochastic.
 
+See the [M5 Ultra sampling comparison](qwen4-sampling.md) for the
+matched ordinary, MTP and DFlash2 results, per-run samples and a
+reproduction script at 2a72f2827.
+
 ## Measurement
 
 Use the ignored CLI test `execution::compare_decoder_dispatch`. Set
