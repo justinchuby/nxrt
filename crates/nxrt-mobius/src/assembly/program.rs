@@ -5,6 +5,8 @@ use nxrt_ir::{DataType, Graph, ValueId, graph_rewrite::InitializerResolver};
 use nxrt_metadata::program::{resolve::*, *};
 use std::collections::BTreeSet;
 
+mod decision;
+pub use decision::decision_product;
 mod decoder;
 mod encoder;
 pub use decoder::{DecoderAssets, DecoderChat, decoder_product};

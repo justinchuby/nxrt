@@ -263,6 +263,53 @@ fn decision_policy(
     (variants, choice_confidence, score_confidence, score, policy)
 }
 
+pub(super) fn build_head(
+    module: &ResolvedDecoder,
+    cfg: &DecisionGgufConfig,
+    tokenizer: &Tokenizer,
+    limits: nxrt_mobius::builder::Limits,
+    arithmetic: nxrt_ir::packed_arithmetic::ArithmeticPreference,
+) -> anyhow::Result<(
+    nxrt_mobius::models::decision::BuiltDecisionModel,
+    nxrt_metadata::schema::DecisionSpec,
+)> {
+    let resolved = resolve_head(cfg, tokenizer)?;
+    let mut built = module
+        .build_decision(&resolved.head, limits)
+        .context("construct prefill-only Native decision graph from admitted GGUF source")?;
+    arithmetic.stamp_model_metadata(&mut built.graph);
+    ensure!(
+        tokenizer
+            .maximum_token_id()
+            .is_some_and(|id| u64::from(id) < built.input_vocab as u64),
+        "GGUF decision tokenizer maximum token ID {:?} exceeds embedding rows {}",
+        tokenizer.maximum_token_id(),
+        built.input_vocab
+    );
+    let prompt_template = build_prompt_template(cfg, &resolved.label_texts)?;
+    let (variants, choice_confidence, score_confidence, score, input_policy) =
+        decision_policy(cfg, resolved.max_options);
+
+    Ok((
+        built,
+        nxrt_metadata::schema::DecisionSpec {
+            workflow: None,
+            set: None,
+            images: vec![],
+            media: vec![],
+            spoken_instructions: None,
+            prompt_template,
+            input_policy: Some(input_policy),
+            max_options: NonZeroUsize::new(resolved.max_options)
+                .context("decision needs at least one option")?,
+            variants,
+            choice_confidence,
+            score_confidence,
+            score,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_decision_workflow(
     module: &ResolvedDecoder,
@@ -286,24 +333,8 @@ pub(super) fn build_decision_workflow(
     [u8; 32],
     usize,
 )> {
-    let resolved = resolve_head(cfg, tokenizer)?;
-    let mut built = module
-        .build_decision(&resolved.head, limits)
-        .context("construct prefill-only Native decision graph from admitted GGUF source")?;
-    arithmetic.stamp_model_metadata(&mut built.graph);
+    let (built, policy) = build_head(module, cfg, tokenizer, limits, arithmetic)?;
     let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
-    ensure!(
-        tokenizer
-            .maximum_token_id()
-            .is_some_and(|id| u64::from(id) < built.input_vocab as u64),
-        "GGUF decision tokenizer maximum token ID {:?} exceeds embedding rows {}",
-        tokenizer.maximum_token_id(),
-        built.input_vocab
-    );
-    let prompt_template = build_prompt_template(cfg, &resolved.label_texts)?;
-    let (variants, choice_confidence, score_confidence, score, input_policy) =
-        decision_policy(cfg, resolved.max_options);
-
     let mut workflow_inputs = serde_json::Map::new();
     workflow_inputs.insert(
         "question.ids".into(),
@@ -360,15 +391,7 @@ pub(super) fn build_decision_workflow(
                 "outputs": {
                     "probabilities": "decision.probabilities"
                 },
-                "decision": {
-                    "prompt_template": prompt_template,
-                    "input_policy": input_policy,
-                    "max_options": resolved.max_options,
-                    "variants": variants,
-                    "choice_confidence": choice_confidence,
-                    "score_confidence": score_confidence,
-                    "score": score
-                }
+                "decision": policy
             }
         },
         "pipeline": {
@@ -521,6 +544,149 @@ mod tests {
             env!("CARGO_MANIFEST_DIR"),
             "/../onnx-gguf-importer/tests/support/build_gguf_lora.rs"
         ));
+    }
+
+    const REOPEN: &str = "NXRT_TEST_DECISION_ARCHIVE";
+
+    struct Portable {
+        dir: tempfile::TempDir,
+        product: Box<nxrt_model_io::program::Product>,
+    }
+
+    impl Portable {
+        fn new(
+            path: &std::path::Path,
+            mapping: Arc<dyn nxrt_memory_api::source_mapping::ExternalMappingAdmission>,
+        ) -> Self {
+            use crate::engine::{GgufExport, GgufTarget, import_gguf};
+            use nxrt_model_io::{ModelFormat, WeightExport, program};
+            let GgufExport::Programs(product) =
+                import_gguf(path, mapping, GgufTarget::Package("head.onnx")).unwrap()
+            else {
+                panic!("expected decision product")
+            };
+            let dir = tempfile::tempdir().unwrap();
+            let original = dir.path().join("original.nxrtpackage");
+            program::write(
+                &product,
+                &original,
+                ModelFormat::Binary,
+                WeightExport::External,
+            )
+            .unwrap();
+            std::fs::rename(original, dir.path().join("moved.nxrtpackage")).unwrap();
+            Self { dir, product }
+        }
+
+        fn check(
+            &self,
+            state: &serde_json::Value,
+            question: &serde_json::Value,
+            expected: &crate::decision::DecisionResult,
+        ) {
+            let mut model = crate::decision::DecisionModel::from_product(
+                &self.product,
+                native_cpu_config(),
+                "decide",
+            )
+            .unwrap();
+            let result = model
+                .decide(state, question.clone(), DecisionLimits::default())
+                .unwrap();
+            assert_eq!(result.probabilities(), expected.probabilities());
+            assert_eq!(result.prompt_tokens(), expected.prompt_tokens());
+            let short = DecisionLimits {
+                max_input_tokens: NonZeroUsize::MIN,
+                ..Default::default()
+            };
+            assert!(model.decide(state, question.clone(), short).is_err());
+            let child = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["reopen_text_decision_archive", "--nocapture"])
+                .env(REOPEN, self.dir.path().join("moved.nxrtpackage"))
+                .env("NXRT_TEST_STATE", state.to_string())
+                .env("NXRT_TEST_QUESTION", question.to_string())
+                .current_dir(self.dir.path())
+                .output()
+                .unwrap();
+            assert!(child.status.success(), "{child:?}");
+            let answer = format!(
+                "result={:?}/{:?}/{}",
+                expected.answer(),
+                expected.probabilities(),
+                expected.prompt_tokens()
+            );
+            assert!(
+                String::from_utf8_lossy(&child.stdout).contains(&answer),
+                "expected {answer}, got {child:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn reopen_text_decision_archive() {
+        use crate::application::InspectedModel;
+        let Some(path) = std::env::var_os(REOPEN) else {
+            return;
+        };
+        let path = std::path::PathBuf::from(path);
+        let inspect = || InspectedModel::inspect(&path, native_cpu_config()).unwrap();
+        let state = std::env::var("NXRT_TEST_STATE").unwrap();
+        let question = std::env::var("NXRT_TEST_QUESTION").unwrap();
+        let mut disabled = native_cpu_config();
+        disabled
+            .disabled_workflow_drivers
+            .insert(nxrt_metadata::program::text_decision::CONTRACT.into());
+        assert!(
+            InspectedModel::inspect(&path, disabled.clone())
+                .unwrap()
+                .prepare_decision()
+                .is_err()
+        );
+        InspectedModel::inspect(&path, disabled)
+            .unwrap()
+            .prepare_tensors(Some("score"))
+            .unwrap();
+        let mut model = inspect().prepare_decision().unwrap();
+        let result = model
+            .decide(
+                &serde_json::from_str(&state).unwrap(),
+                serde_json::from_str(&question).unwrap(),
+                DecisionLimits::default(),
+            )
+            .unwrap();
+        let mut dynamic = inspect()
+            .resolve(Some("decide"), None)
+            .unwrap()
+            .prepare_finite()
+            .unwrap();
+        let bytes = |s: &str| {
+            nxrt_session::Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![s.len()], s.as_bytes())
+                .unwrap()
+        };
+        let values = dynamic
+            .run(
+                &[("question", &bytes(&question)), ("state", &bytes(&state))],
+                &["prompt_tokens", "probabilities"],
+            )
+            .unwrap();
+        assert_eq!(
+            values[0].try_as_host_bytes().unwrap(),
+            (result.prompt_tokens() as i64).to_ne_bytes()
+        );
+        assert_eq!(
+            values[1].try_as_slice_f32().unwrap(),
+            result
+                .probabilities()
+                .iter()
+                .map(|&x| x as f32)
+                .collect::<Vec<_>>()
+        );
+        println!(
+            "result={:?}/{:?}/{}",
+            result.answer(),
+            result.probabilities(),
+            result.prompt_tokens()
+        );
     }
 
     fn gguf_bool_array(values: &[bool]) -> Vec<u8> {
@@ -708,6 +874,7 @@ mod tests {
         let metadata = prepared.inference_metadata().unwrap();
         let contract = Arc::new(decision_contract(metadata).unwrap().unwrap());
         let tokenizer = prepared.tokenizer().unwrap();
+        let portable = Portable::new(&path, prepared.import().unwrap().mapping.clone());
         let mut engine = Engine::from_prepared(prepared, cfg).unwrap();
 
         // Include a hostile `<|box_end|>` inside user state to confirm escaping prevents spurious markers.
@@ -756,12 +923,17 @@ mod tests {
                 }),
             ),
         ] {
-            let q = DecisionQuestion::from_value(&contract, q_json, contract.spec().max_options)
-                .unwrap();
+            let q = DecisionQuestion::from_value(
+                &contract,
+                q_json.clone(),
+                contract.spec().max_options,
+            )
+            .unwrap();
             let prep =
                 PreparedDecision::prepare(&tokenizer, DecisionInput::text(&state), q, limits)
                     .unwrap();
             let result = engine.decide(prep).unwrap();
+            portable.check(&state, &q_json, &result);
             let probs = result.probabilities();
             assert!(
                 probs
@@ -921,6 +1093,7 @@ mod tests {
                 .unwrap(),
         );
         let tok = prepared.tokenizer().unwrap();
+        let portable = Portable::new(&path, prepared.import().unwrap().mapping.clone());
         let mut engine = Engine::from_prepared(prepared, cfg).unwrap();
 
         let state = serde_json::json!("A B C");
@@ -928,18 +1101,17 @@ mod tests {
             max_input_tokens: NonZeroUsize::new(64).unwrap(),
             ..Default::default()
         };
-        let q = DecisionQuestion::from_value(
-            &contract,
-            serde_json::json!({
-                "type": "choice",
-                "instructions": "D",
-                "criteria": {"x": "A", "y": "B", "z": "C"}
-            }),
-            contract.spec().max_options,
-        )
-        .unwrap();
+        let q_json = serde_json::json!({
+            "type": "choice",
+            "instructions": "D",
+            "criteria": {"x": "A", "y": "B", "z": "C"}
+        });
+        let q =
+            DecisionQuestion::from_value(&contract, q_json.clone(), contract.spec().max_options)
+                .unwrap();
         let prep = PreparedDecision::prepare(&tok, DecisionInput::text(&state), q, limits).unwrap();
         let result = engine.decide(prep).unwrap();
+        portable.check(&state, &q_json, &result);
         let probs = result.probabilities();
         assert_eq!(probs.len(), 3);
 

@@ -21,7 +21,7 @@ pub struct DecisionMediaInput {
 pub struct DecisionContract {
     // Prepared inputs are bound to the selected authored program, not merely
     // an equal profile name/output label in another program definition.
-    program: crate::WorkflowSpec,
+    program: Option<Box<crate::WorkflowSpec>>,
     profile: String,
     input_policy: std::sync::Arc<crate::DecisionInputPolicy>,
     output: String,
@@ -35,6 +35,39 @@ pub struct DecisionContract {
     label_output: Option<(String, usize)>,
 }
 impl DecisionContract {
+    /// The text driver prepares and executes a request in one call. It
+    /// never accepts a prepared request from another model.
+    pub fn text_program(
+        binding: &crate::program::text_decision::TextDecision,
+    ) -> Result<Self, DecisionContractError> {
+        let policy = binding
+            .policy
+            .input_policy
+            .clone()
+            .ok_or_else(|| invalid("decision@1 requires an input policy"))?;
+        policy
+            .validate_definition(binding.policy.max_options.get())
+            .map_err(invalid)?;
+        Ok(Self {
+            program: None,
+            profile: crate::program::text_decision::CONTRACT.into(),
+            input_policy: policy.into(),
+            output: binding.probabilities.clone(),
+            prompt_tokens_output: None,
+            media: vec![],
+            spoken_input: None,
+            spec: binding.policy.clone(),
+            bindings: binding
+                .option_count
+                .iter()
+                .map(|name| (name.clone(), DecisionFeature::OptionCount { vector: true }))
+                .collect(),
+            sequence_length: None,
+            option_count: None,
+            label_output: None,
+        })
+    }
+
     pub fn input_policy(&self) -> &std::sync::Arc<crate::DecisionInputPolicy> {
         &self.input_policy
     }
@@ -455,7 +488,7 @@ pub fn decision_contract(
             sequence_length,
             option_count,
             label_output,
-            program: selected,
+            program: Some(Box::new(selected)),
         });
     }
     Ok(result)

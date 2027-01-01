@@ -359,7 +359,7 @@ fn checkpoint(
             }
         }
     } else {
-        use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+        use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf};
         let target = if package.is_some() {
             GgufTarget::Package(name)
         } else if workflow {
@@ -367,8 +367,8 @@ fn checkpoint(
         } else {
             GgufTarget::Graph
         };
-        match import_gguf_decoder(source, budget, target)
-            .with_context(|| format!("import GGUF decoder {}", source.display()))?
+        match import_gguf(source, budget, target)
+            .with_context(|| format!("import GGUF model {}", source.display()))?
         {
             GgufExport::Graph(graph, weights) => (*graph, weights, None),
             GgufExport::Programs(product) => return publish(&product),

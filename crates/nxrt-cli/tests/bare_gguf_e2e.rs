@@ -281,14 +281,14 @@ fn import_gguf_retains_split_weights_and_decoder_logits() {
 mod support;
 #[test]
 fn generation_import_and_moved_reload() -> anyhow::Result<()> {
-    use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+    use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf};
     support::roundtrip(|root| {
         let mut fixture = oracle::Fixture::new(32, vec![8, 8]);
         fixture.pack_q4_0_weights();
         for (i, part) in oracle::split(&fixture).iter().enumerate() {
             std::fs::write(root.join(format!("model-{:05}-of-00003.gguf", i + 1)), part)?;
         }
-        let GgufExport::Programs(product) = import_gguf_decoder(
+        let GgufExport::Programs(product) = import_gguf(
             &root.join("model-00002-of-00003.gguf"),
             std::sync::Arc::new(support::BudgetOwner),
             GgufTarget::Package("decoder.onnx"),

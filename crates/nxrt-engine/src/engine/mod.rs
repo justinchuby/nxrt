@@ -63,7 +63,7 @@ pub(crate) use import_policy::WorkflowPackageConfig;
 pub use import_policy::{GgufImportPolicy, ImportedKvStorage, KvStoragePlan};
 mod gguf_adapters;
 pub(crate) mod gguf_sources;
-pub use gguf_sources::{GgufExport, GgufTarget, import_gguf_decoder};
+pub use gguf_sources::{GgufExport, GgufTarget, import_gguf};
 mod prepared_audio;
 mod prepared_audio_workflow;
 mod prepared_decision;

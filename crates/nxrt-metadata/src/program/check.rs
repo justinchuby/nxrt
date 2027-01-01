@@ -101,6 +101,42 @@ pub fn contract(id: &str) -> ResultOf<()> {
     Ok(())
 }
 
+/// Builder-supplied JSON must obey the same scalar and key rules as parsed
+/// parameters. An absent setting is omitted before the product is sealed.
+pub(super) fn check_parameters(parameters: &Parameters, field: &str) -> ResultOf<()> {
+    use serde_json::Value;
+    fn visit(value: &Value, depth: usize) -> ResultOf<()> {
+        if depth > 96 {
+            return Err(error("parameter nesting exceeds 96"));
+        }
+        match value {
+            Value::Null => return Err(error("omit absent fields instead of supplying null")),
+            Value::Object(map) => {
+                for (k, v) in map {
+                    if k.is_empty() {
+                        return Err(error("parameter keys must be nonempty"));
+                    }
+                    visit(v, depth + 1).map_err(|e| error(format!("{k}: {e}")))?;
+                }
+            }
+            Value::Array(items) => {
+                for (i, item) in items.iter().enumerate() {
+                    visit(item, depth + 1).map_err(|e| error(format!("[{i}]: {e}")))?;
+                }
+            }
+            _ => {}
+        }
+        Ok(())
+    }
+    for (key, value) in parameters {
+        if key.is_empty() {
+            return Err(error(format!("{field}: parameter keys must be nonempty")));
+        }
+        visit(value, 1).map_err(|e| error(format!("{field}.parameters.{key}: {e}")))?;
+    }
+    Ok(())
+}
+
 impl Document {
     pub fn check(self, limits: Limits) -> ResultOf<CheckedDocument> {
         if self.programs.is_empty() {
@@ -146,8 +182,12 @@ impl Document {
                     "components.{id}: graph {graph:?} must be package-relative without traversal"
                 )));
             }
-            if let Component::Host { host, .. } = component {
+            if let Component::Host {
+                host, parameters, ..
+            } = component
+            {
                 contract(host)?;
+                check_parameters(parameters, &format!("components.{id}"))?;
             }
             let mut inputs = Set::new();
             let mut outputs = Set::new();
@@ -166,11 +206,15 @@ impl Document {
                 }
             }
         }
-        for id in self.extensions.keys() {
+        for (id, extension) in &self.extensions {
             contract(id)?;
+            check_parameters(&extension.parameters, &format!("extensions.{id}"))?;
         }
         let mut acceptance = Names::new();
         for (id, view) in &self.interfaces {
+            if let Some(parameters) = &view.parameters {
+                check_parameters(parameters, &format!("interfaces.{id}"))?;
+            }
             self.check_view(view)
                 .and_then(|()| {
                     if view.contract.as_deref() == Some(SPECULATION) && view.program.is_some() {

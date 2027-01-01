@@ -231,8 +231,43 @@ fn catalogue_structure_and_roundtrip() {
     );
     assert_eq!(
         check_dir(&root.join("../../specs/contracts/examples"), &validator),
-        (2, 2)
+        (3, 3)
     );
+}
+
+#[test]
+fn text_decision_requires_explicit_policy_and_distinct_count_and_token_ports() {
+    let source = include_str!("../../../specs/contracts/examples/text-decision.yaml");
+    let checked = parse(source, Limits::default()).unwrap();
+    assert!(checked.assets().contains_key("tokenizer.json"));
+    let mut built = checked.document().clone();
+    let view = built.interfaces.get_mut("decide").unwrap();
+    view.parameters.as_mut().unwrap().get_mut("policy").unwrap()["input_policy"]["max_questions"] =
+        serde_json::Value::Null;
+    let error = built.check(Limits::default()).unwrap_err().to_string();
+    assert!(
+        error.contains("max_questions") && error.contains("null"),
+        "{error}"
+    );
+    for (from, to) in [
+        ("option_count: count", "option_count: tokens"),
+        ("tokens: tokens", "tokens: unknown"),
+        ("max_options: 4", "max_options: 1"),
+        ("max_tokens: 512", "max_tokens: 0"),
+        ("input_vocab: 32000", "input_vocab: 0"),
+        ("shape: [options]", "shape: [1, 2, options]"),
+        ("probabilities: scores", "probabilities: missing"),
+        (
+            "      policy:\n",
+            "      policy:\n        images: [picture]\n",
+        ),
+        ("decision@1", "decision@4"),
+    ] {
+        assert!(
+            parse(&source.replace(from, to), Limits::default()).is_err(),
+            "accepted {to}"
+        );
+    }
 }
 
 fn rejects(doc: &str, why: &str) {

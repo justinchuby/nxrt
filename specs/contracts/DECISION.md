@@ -14,6 +14,24 @@ It must not replace a missing classifier with generated text.
 | 3 | Typed media order and optional spoken instructions |
 | 4 | Explicit joint or packed question sets, structural inputs and label groups |
 
+## Revision 1
+
+[Text binding](examples/text-decision.yaml) · `pkg.nxrt.decision@1`
+
+Bind an int64 token matrix of shape `[1, sequence]` and, when required by
+the graph, an int64 option count of shape `[1]`. The driver renders the
+declared template once per policy variant and checks the tokenizer against
+the input vocabulary. The program returns a committed float32 probability
+for each option. Validate the distribution before reversing the second
+variant back to request order and averaging. Count admitted text tokens
+across variants. Apply the declared confidence and scoring rules.
+
+The Rust driver takes a JSON state and question. The dynamic interface takes
+the same values as UTF-8 JSON byte vectors named `state` and `question`.
+It returns `probabilities` in request order and scalar int64 `prompt_tokens`.
+The [GGUF tests](../../crates/nxrt-engine/src/engine/prepared_decision.rs)
+exercise pointer and label heads with a standalone archive reader.
+
 ## Revision 4
 
 [V3 binding](examples/decision.yaml) · `pkg.nxrt.decision@4`

@@ -459,13 +459,13 @@ mod tests {
         );
         drop(engine);
 
-        use crate::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+        use crate::engine::{GgufExport, GgufTarget, import_gguf};
         use nxrt_model_io::{ModelFormat, WeightExport, program};
         let dest = tempfile::tempdir().unwrap();
         let moved = dest.path().join("portable.nxrtpackage");
         {
             let GgufExport::Programs(product) =
-                import_gguf_decoder(&path, mapping, GgufTarget::Package("encoder.onnx")).unwrap()
+                import_gguf(&path, mapping, GgufTarget::Package("encoder.onnx")).unwrap()
             else {
                 panic!("expected a program")
             };

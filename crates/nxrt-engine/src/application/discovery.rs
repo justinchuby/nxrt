@@ -41,6 +41,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Decision(Box<nxrt_metadata::program::text_decision::TextDecision>),
     Embedding(nxrt_metadata::program::embedding::Embedding),
     Entailment(EntailmentInterface),
     Acoustic(AcousticInterface),
@@ -727,6 +728,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    Decision(Box<crate::decision::DecisionModel>),
     Embedding(Box<EmbeddingModel>),
     Entailment(Box<EntailmentModel>),
     Acoustic(AcousticModel),
@@ -757,6 +759,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Decision(model) => model.run(inputs, outputs),
             Self::Embedding(model) => model.run(inputs, outputs),
             Self::Entailment(model) => model.run(inputs, outputs),
             Self::Acoustic(model) => model.run(inputs, outputs),
@@ -825,6 +828,10 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" | "nxrt.projection" => self.prepare_tensors().map(FiniteModel::Tensors),
+            crate::decision::ID => self
+                .prepare_decision()
+                .map(Box::new)
+                .map(FiniteModel::Decision),
             embedding::ID => self
                 .prepare_embedding()
                 .map(Box::new)
@@ -1068,6 +1075,22 @@ impl Selection {
             bail!("select an available text assembly interface")
         };
         Ok((binding, assembly, target))
+    }
+
+    pub fn prepare_decision(self) -> Result<crate::decision::DecisionModel> {
+        ensure!(
+            self.descriptor().contract == crate::decision::ID,
+            "select the text decision interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Decision(io),
+        } = availability
+        else {
+            bail!("select a supported text decision interface")
+        };
+        let tokenizer = nxrt_model_io::program::decision_tokenizer(&assembly.product, &io)?;
+        crate::decision::DecisionModel::bind(*io, tokenizer, assembly.tensors(target)?)
     }
 
     pub fn prepare_embedding(self) -> Result<EmbeddingModel> {
@@ -1430,6 +1453,11 @@ impl InspectedModel {
         self.resolve(None, Some((text::ID, 1)))?.prepare_text()
     }
 
+    pub fn prepare_decision(self) -> Result<crate::decision::DecisionModel> {
+        self.resolve(None, Some((crate::decision::ID, 1)))?
+            .prepare_decision()
+    }
+
     pub fn prepare_embedding(self) -> Result<EmbeddingModel> {
         self.resolve(None, Some((embedding::ID, 1)))?
             .prepare_embedding()
@@ -1469,7 +1497,7 @@ impl InspectedModel {
 }
 
 /// Proven finite tensor interface. Independent calls have fresh private state.
-pub struct TensorModel(pub(super) ApplicationModel);
+pub struct TensorModel(pub(crate) ApplicationModel);
 impl TensorModel {
     fn arguments(
         io: &ApplicationIo,
