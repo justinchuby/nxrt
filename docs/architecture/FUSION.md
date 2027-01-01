@@ -3365,7 +3365,7 @@ in the internal test policy.
 | RoutedExpert, SharedDown | Execute the actual packed expert banks. Require bitwise FP32 equality for routed output and absolute error below 1e-4 for shared down projection. |
 | SparseAttention | Feed FP8 keys and values with duplicate, invalid and padded indices for one and six queries. Compare each control separately with absolute and relative tolerance 1e-5. |
 | StreamTail | Check BF16, FP16 and Q8 projections with absolute error below 1e-5. |
-| AffineEmbedding, AffineProjection | Required decoder invariance, no disabled kernel comparison. |
+| AffineEmbedding, AffineProjection | Execute the mandatory decoder under both policies and after reload. Check exact FP16/BF16 words against independent arithmetic. |
 
 For all 15 optional calls compare every source output both with exact
 disablement and with a fresh compile after ONNX reload. Rebuild physical
@@ -3377,9 +3377,45 @@ word before reading the public results. Caller-specific references remain
 independent of these cross-plan checks.
 
 Run the exact `replay_tests` array in [Drift CI](../../.github/workflows/drift-ep.yml)
-with the fusion-ablation release build and Metal backend. The CI gate
-checks the executed test count. These checks do not measure throughput
-or demonstrate cross-device support.
+with the fusion-ablation release build and Metal backend. The [log gate](../../scripts/check_drift_replay.py)
+reads the exact test names from that workflow. It requires one passing
+suite, the expected controls per call and every narrow case with a
+uniform run count. It checks completeness only. No performance threshold
+is inferred from a shared CI runner.
+
+#### Drift affine execution (#6928 P2 P3 P5)
+
+The [affine fixtures](../../crates/nxrt-ep-drift/src/drift/graph/affine_projection.rs)
+use typed GraphKernel bindings for every arm, including the requested-off
+policy. Required decoding still commits exactly once. All source kernels
+are dropped before the private ONNX round trip. The reloaded graph must
+execute without another discovery pass. Selection on the compiling device
+considers the 128-thread matrix kernel with a 4,096-byte slab, then a
+32-thread subgroup and finally the scalar kernel. The 4,095-byte replay
+excludes the matrix kernel even if tensor operations are available.
+
+Both dtypes cover 2-, 4- and 8-bit unsigned codes. The 48 projection
+cases check each output word and the padding guard, including separate
+Mul and Add rounding. Six embedding cases cover positive and negative
+indices and three invalid INT64 values followed by a successful retry.
+Rejected calls must leave every destination word unchanged.
+
+On virtual Apple Metal the complete 35-test release suite passed with
+5 and 31 measured runs. The latter produced 210 affine records and
+42 optional enabled/disabled pairs over 34 variants of 15 calls.
+The affine rows below are medians of case medians in microseconds.
+Each sample times synchronous GraphKernel execution after five warmups,
+excluding feed preparation, output reset and reference checks. Only
+the valid embedding indices [-1, 2, 4] are timed.
+
+| Required call | Cases | Enabled | Requested off | Reload | Reload limited to 4,095 bytes |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Embedding | 6 | 358.8 | 349.6 | 359.7 | n/a |
+| Projection | 48 | 345.4 | 352.2 | 349.0 | 342.2 |
+
+These arms run sequentially and all retain the decoder. The differences
+do not measure fusion speedup. Use the command below with `runs=31` to
+repeat the check. The CI smoke run sets `NXRT_DRIFT_REPLAY_RUNS=5`.
 
 #### Post-binding Metal timings
 
@@ -3392,7 +3428,7 @@ The following Bash command assumes the shared machine queue is available.
 set -eo pipefail
 tests=()
 while read -r name; do tests+=("$name"); done < <(
-  sed -n '/^          replay_tests=(/,/^          )/p' .github/workflows/drift-ep.yml | grep 'drift::'
+  sed -n '/^          replay_tests=(/,/^          )/p' .github/workflows/drift-ep.yml | grep '::'
 )
 export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
 for runs in 50 200; do
@@ -3403,7 +3439,7 @@ for runs in 50 200; do
 done
 ```
 
-Each row in the raw log records the call, control, arm, sample count,
+Each optional drift-replay-ns row records the call, control, arm, sample count,
 compile time, first call, warm median and nearest-rank p95 in nanoseconds.
 The synchronous host call includes host transfers. Preparing input data,
 allocating pointer arrays, resetting outputs and checking results are
@@ -3415,7 +3451,7 @@ but excludes device opening, ONNX encoding and loading. Source compiles
 also collect diagnostics. The first arm can populate caches for later arms.
 These startup samples do not isolate the cost of matching.
 
-Apple Silicon release sample with 200 measured runs per arm following a
+Historical Apple Silicon release sample with 200 measured runs per arm following a
 50-run sweep. The 29 tests passed in both runs. The 15 optional calls give
 32 fixture variants and 40 exact disablements across 19 rules. Entries
 are medians over variants in microseconds, in enabled / disabled / reload

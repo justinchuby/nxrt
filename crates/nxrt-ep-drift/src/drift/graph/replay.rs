@@ -3,6 +3,17 @@
 use super::*;
 mod controls;
 
+pub(super) fn runs() -> Option<usize> {
+    let n = std::env::var_os("NXRT_DRIFT_REPLAY_RUNS")?;
+    let n: usize = n
+        .to_str()
+        .unwrap()
+        .parse()
+        .expect("positive replay run count");
+    assert!((1..=10000).contains(&n));
+    Some(n)
+}
+
 pub(in crate::drift) fn planned(source: Graph, expected: &str) -> anyhow::Result<Graph> {
     planned_with_inputs(source, expected, &[])
 }
@@ -16,10 +27,53 @@ pub(in crate::drift) fn planned_with_inputs(
         .ok_or_else(|| anyhow::anyhow!("select a Metal backend for {expected} replay"))?;
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let device = Device::open_device(backend.primitive_api.clone(), 0)?;
-    let info = device.info()?;
-    let subgroup = info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let limit = crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT;
     let baseline = controls::check(&backend.primitive_api, &source, expected, limit, feeds)?;
+    let graph = round_trip(source, expected, &device)?;
+    // Exercise the actual compiler entry. Fixture execution below uses a
+    // different device and can also exercise lazy binding or row validation.
+    let before = plan::DISCOVERIES.with(|n| n.get());
+    controls::reload(&device, &graph, expected, limit, feeds, baseline)?;
+    anyhow::ensure!(
+        plan::DISCOVERIES.with(|n| n.get()) == before,
+        "rediscovered {expected} after deserialization"
+    );
+    Ok(graph)
+}
+
+// Affine ports include packed words and odd-length narrow buffers. Execute
+// the actual typed kernel in every arm instead of recasting them as f32.
+pub(super) fn required(
+    api: &Api,
+    source: Graph,
+    expected: &str,
+    mut run: impl FnMut(Device, &Graph, &str) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    controls::required(api, &source, &mut run)?;
+    let device = Device::open_device(api.clone(), 0)?;
+    let graph = round_trip(source, expected, &device)?;
+    let before = plan::DISCOVERIES.with(|n| n.get());
+    run(device, &graph, "reload")?;
+    if expected == "AffineProjection" {
+        let mut limited = api.clone();
+        limited.test_workgroup_limit = 4095;
+        run(
+            Device::open_device(limited, 0)?,
+            &graph,
+            "reload-small-slab",
+        )?;
+    }
+    assert_eq!(
+        before,
+        plan::DISCOVERIES.with(|n| n.get()),
+        "rediscovered {expected}"
+    );
+    Ok(())
+}
+
+fn round_trip(source: Graph, expected: &str, device: &Device) -> anyhow::Result<Graph> {
+    let info = device.info()?;
+    let subgroup = info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0;
     let bytes = {
         let api = Api {
             ablation: device.api().ablation.staged(),
@@ -103,14 +157,6 @@ pub(in crate::drift) fn planned_with_inputs(
             graph.value_mut(value).set_layout(original);
         }
     }
-    // Exercise the actual compiler entry. Fixture execution below uses a
-    // different device and can also exercise lazy binding or row validation.
-    let before = plan::DISCOVERIES.with(|n| n.get());
-    controls::reload(&device, &graph, expected, limit, feeds, baseline)?;
-    anyhow::ensure!(
-        plan::DISCOVERIES.with(|n| n.get()) == before,
-        "rediscovered {expected} after deserialization: {ops:?}"
-    );
     Ok(graph)
 }
 

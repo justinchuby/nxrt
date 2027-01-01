@@ -5,6 +5,8 @@ on:
     types: [opened, synchronize, reopened, ready_for_review]
     paths:
       - ".github/workflows/drift-ep.yml"
+      - "scripts/check_drift_replay.py"
+      - "scripts/test_drift_replay.py"
       - "mobile/android/android_elf.py"
       - ".github/scripts/check_drift_metal_archive.py"
       - ".github/scripts/drift_cargo_artifacts.py"
@@ -325,9 +327,10 @@ jobs:
             drift::graph::tests_fixed_cache::metal_fp32_tensor_scatter_alias_with_external_attention_lengths
             drift::graph::fixed::tests::metal_reloaded_sum_squares_preserves_normalization
           )
-          cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
-            --ignored --exact --test-threads=1 "${replay_tests[@]}" | tee drift-artifacts/replay-metal.log
-          grep -F "test result: ok. ${#replay_tests[@]} passed; 0 failed" drift-artifacts/replay-metal.log
+          NXRT_DRIFT_REPLAY_RUNS=5 cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \
+            --ignored --nocapture --exact --test-threads=1 "${replay_tests[@]}" 2>&1 | tee drift-artifacts/replay-metal.log
+          python3 scripts/check_drift_replay.py drift-artifacts/replay-metal.log
+          python3 scripts/test_drift_replay.py
           python3 .github/scripts/check_drift_metal_archive.py \
             cargo test --locked --release -p nxrt-ep-drift --lib --
           unset NXRT_ML_DRIFT_BACKEND_LIBRARY
