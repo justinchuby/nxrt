@@ -20,7 +20,7 @@ measure Metal graph nodes separately with tracing enabled.
 ## Inputs and reproduction
 
 Use `ggml-org/Qwen4-35B-A3B-GGUF` at
-`06c1bf24df22f0045948928730f4ac8169a81f30`. Read only
+`06c1bf24df22f0045948928730f4ac8169a81f30`. For the gate-only check read
 `blk.0.ffn_gate_exps.weight` from the second original Q4_K_M shard. Derive the
 byte range by adding the tensor offset to `header_bytes` in the
 [archived shard header](../2026-12-05-qwen4-full-native/reference-generation/headers/Qwen4-35B-A3B-Q4_K_M-00002-of-00003.json).
@@ -60,6 +60,39 @@ Repeat with `NXRT_DRIFT_METAL_TIMING=1` for dispatch evidence. Each output
 must satisfy `abs(actual - reference) <= 0.0002 * (1 + abs(reference))`.
 The Metal arms must match each other exactly. The test binds the strict
 provider without CPU fallback.
+
+## Verified gate, up and down replay
+
+Set `SHARD` to the second original Q4_K_M shard above and `FIXTURE` to
+a fresh absolute directory. Run the extractor before compiling the
+generator into that directory. It verifies the archived header and the
+SHA-256 of each 144 MiB layer-zero expert bank before publishing any bank.
+
+```sh
+tq run python3 docs/validation/ai-ggml/extract_banks.py "$SHARD" "$FIXTURE"
+# Compile the pinned generator with the cc command above.
+(
+  cd "$FIXTURE" &&
+  tq run ./ggml_projection --quantized-reference &&
+  tq run ./ggml_projection --cpu-f32 &&
+  tq run ./ggml_projection --cpu-f32 --expert-mlp
+)
+cargo build --release --locked -p nxrt-ep-drift
+# Point DRIFT_PLUGIN at the just-built release library.
+export NXRT_GGML_PROJECTION_DIR="$FIXTURE"
+export NXRT_ML_DRIFT_BACKEND_LIBRARY="$DRIFT_BACKEND"
+export NXRT_ML_DRIFT_TEST_PLUGIN="$DRIFT_PLUGIN"
+tq run cargo test --locked --release -p nxrt-ep-drift --test ggml_projection -- \
+  --ignored --exact --test-threads=1 --nocapture \
+  ggml_quantized_reference_cpu ggml_projection_metal ggml_expert_mlp_metal \
+  ggml_explicit_fused_experts_metal ggml_codec_grouped_metal \
+  ggml_codec_mul_mat_metal ggml_mixed_codec_expert_metal ggml_get_rows_metal
+```
+
+The codec cases use generated blocks. The gate and MLP arms use the
+three verified banks with synthetic inputs. Each timed output must equal
+the reference-checked warmup, including the first call after masked IDs.
+The mixed-codec case retries the original IDs after rejecting `-2`.
 
 ## Observed on Apple Paravirtual Metal
 

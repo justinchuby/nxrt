@@ -17,6 +17,7 @@ use std::collections::HashSet;
 struct Scratch {
     gate_transposes: HashMap<ValueId, [i32; 2]>,
     failed: Vec<Value>,
+    expert_inputs: BTreeSet<(usize, usize, bool)>,
     broadcast_indices: HashMap<ValueId, ValueId>,
     checked_scatter_indices: HashSet<(ValueId, usize, Vec<usize>, Vec<usize>)>,
     checked_tensor_scatter_indices: BTreeSet<(ValueId, crate::scatter::TensorScatterBounds)>,
@@ -28,6 +29,23 @@ struct Scratch {
     visibility_bounds: HashMap<ValueId, Value>,
     rotary_views: BTreeSet<ValueId>,
 }
+
+impl Scratch {
+    fn check_routes(
+        &mut self,
+        graph: &Graph,
+        indices: ValueId,
+        check: Option<crate::packed_grouped::RouteCheck>,
+    ) {
+        if let Some(check) = check {
+            self.failed.push(check.status);
+            if let Some(slot) = graph.inputs().iter().position(|&id| id == indices) {
+                self.expert_inputs.insert((slot, check.groups, check.skip));
+            }
+        }
+    }
+}
+
 struct Emitter<'g, 'env> {
     revision: private::Revision<'g>,
     plan: plan::Layout<'g>,
@@ -191,6 +209,7 @@ impl<'g> Emitter<'g, '_> {
             .collect::<Result<Vec<_>>>()?;
         let index_status = GraphIndexStatus {
             checked: !failed.is_empty(),
+            expert_inputs: scratch.expert_inputs,
             tensor_scatter_inputs: checked_tensor_scatter_indices
                 .into_iter()
                 .filter_map(|(value, bounds)| {

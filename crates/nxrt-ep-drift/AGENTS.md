@@ -337,3 +337,9 @@ between planning and wire decode. Keep standalone partition admission
 distinct from eligibility inside an existing partition. Run the spatial
 plugin matrix with --group-matrix and verify the private revision through
 metal_spatial_group_matches_unfused_rounding separately.
+
+Report invalid expert IDs as InvalidTensorData only before dispatch or
+after completed validation. Inspect direct host IDs only on rejection
+in whole-graph replay. Retry the same session after malformed routes.
+Check every timed projection against a reference-checked warmup and
+verify Drift placement before reporting Metal medians.
