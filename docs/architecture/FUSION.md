@@ -5009,6 +5009,38 @@ matrix passed (64 rewrite, 56 compiler and 56 plugin checks, maximum
 absolute difference 9.54e-7). These short runs validate the harness.
 The following archive change addresses this failure.
 
+#### Ordered replay ports (#6928 P3–P5)
+
+The [reload contract](EP_GRAPH_PREPARATION.md#comparing-plans) now
+checks the live edges of the exported session graph. Exercise it with
+the CPU matrix and four Drift suites on macOS arm64. Build the debug
+bench with `ablate-drift`, the Drift plugin with `fusion-ablation`
+and the Metal backend from the pinned checkout as described below.
+Set `NXRT_ML_DRIFT_BACKEND_LIBRARY` to that build. An earlier local
+library predating #7115 crashed in Metal archive teardown in three
+processes and is excluded from the results.
+
+```sh
+python3 scripts/check_cpu_ablation.py --bench target/debug/nxrt-bench
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
+for suite in '' --region-calls --immutable-calls --terminal-math; do
+  tq run python3 scripts/check_drift_ablation.py $suite \
+    --bench target/debug/nxrt-bench --library "$PWD/target/debug/libnxrt_ep_drift.dylib" || exit 1
+done
+```
+
+| Debug suite | Verified pairs | Active graph reloads | Byte-identical replay outputs |
+| --- | ---: | ---: | ---: |
+| CPU | 29 | 29 | 44 |
+| Drift standard | 176 | 64 | 103 |
+| Drift region | 7 | 7 | 7 |
+| Drift immutable | 5 | 5 | 5 |
+| Drift terminal math | 2 | 2 | 30 |
+
+All children exited cleanly with the rebuilt backend. The 56 compiler
+and 56 plugin controls in the standard suite verify numerical behavior
+and selection only. No latency samples were collected.
+
 #### Drift Metal archive lifetime (#6928 P7–P8)
 
 The default-cache failure in the preceding sweep occurred after the
