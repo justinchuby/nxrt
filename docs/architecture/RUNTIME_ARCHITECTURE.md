@@ -574,6 +574,46 @@ for the actual cut, including coupled convolution, recurrent and RNG state.
 A shared weight or component identity alone cannot authorize handoff.
 See [state operations](STATE_OPERATORS.md) and [stateful inference](../state/STATEFUL_INFERENCE.md).
 
+### Where a stateful device window ends
+
+A pure materialized program can use `DeviceCompiler` and
+`DeviceExecutable` to execute its checked register plan. A streaming
+decoder has an additional obligation. A subscriber can stop after the
+first publication even when the device has evaluated a second step.
+The V3 decoder participant therefore owns the stage and publish calls.
+Its Native backend can prepare a connected graph through the session's
+provider and retain a private successor until the next publication.
+
+```mermaid
+flowchart LR
+    A["Committed state and input"] --> B
+    subgraph P["One provider invocation"]
+        B["Forward and selection"] --> C["Token and state feedback"]
+        C --> D["Next forward or target verification"]
+        D --> E["Candidate states and publication bound"]
+    end
+    E --> F["Host checks control and accepted prefix"]
+    F --> G["Commit and publish"]
+    F --> H["Discard uncommitted suffix"]
+    G --> A
+```
+
+The backend composes the actual edges. It shares immutable initializer
+owners, keeps symbols local to each component and requires a complete
+provider claim. The function name alone cannot establish eligibility.
+A declined graph can use the individual components before submission.
+After submission, a failure must follow the normal rollback path.
+
+On the optional two-step path, ordinary selection computes an EOS bound
+and masks feedback on the device. A second state can be used only for
+the original state version, input token and sampling draw. Speculative
+selection computes a prefix length and correction or bonus token on the
+device. The Host retains the exact proposal state through the anchor,
+applies accepted target rows and advances only the consumed random draws.
+An EP can split either graph into several command buffers. Measure calls,
+commands, transfer sizes and throughput separately. See the
+[device verification measurements](../benchmarks/device-verification.md).
+
 ## Dynamic scheduling and resource ownership
 
 Resolve placement at the cheapest safe boundary. Retain a good choice

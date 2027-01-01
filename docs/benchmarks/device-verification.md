@@ -114,3 +114,49 @@ throughput from 64.01 to 60.98 tokens/s. Both matched all 96 token IDs and
 publication sizes. Greedy accepted 56/73 proposals over 39 verifications.
 Categorical accepted 52/71 over 41. This comparison uses the joined target
 verifier in both variants. The connected path stays opt-in.
+
+## Shared verification traces
+
+A second measurement kept the connected graph and bound the convolution
+traces to the same transient shared pool as recurrent trajectories.
+The trace buffers live through accepted-prefix recovery. The decoder
+releases them before its next invocation. The physical history width and
+the active verification length determine each extent.
+
+| Connected block | Host download before (bytes) | Host download after (bytes) |
+|---|---:|---:|
+| Two proposals, no refresh | 3,326,000 | 278,576 |
+| Two proposals, one refresh row | 3,358,768 | 311,344 |
+| One proposal, no refresh | 2,228,264 | 196,648 |
+
+For the first row, direct shared writes rose from 257,785,856 to
+260,833,280 bytes. This is a change in destination, with the same total
+output volume. On this unified-memory device Host access to a shared
+allocation can still consume bandwidth. The counters distinguish direct
+writes from explicit downloads. They do not measure off-chip bus traffic.
+
+### Same-binary comparison
+
+Each cell below is the median of 12 warm Function runs. Each configuration
+also ran the inline body 12 times in alternating order. Both use the same
+Native backend. Compare `NXRT_DEVICE_TOKEN_LOOP=0` with `=2` in separate
+processes, using the same optimized CLI test binary and Metal plugin.
+The disabled baseline already includes terminal selection and integrated
+target verification. For each policy the runs check token IDs, publication
+sizes and proposal statistics against the prior single-step result.
+
+| Policy | Tokens | Off (tokens/s) | On (tokens/s) | Change | First publication off → on (ms) |
+|---|---:|---:|---:|---:|---:|
+| Ordinary greedy | 96 | 126.53 | 123.00 | −2.79% | 45.36 → 52.46 |
+| Ordinary categorical | 34 | 123.96 | 115.05 | −7.19% | 45.66 → 52.79 |
+| MTP greedy | 96 | 68.74 | 63.88 | −7.06% | 97.58 → 141.51 |
+| MTP categorical | 96 | 64.61 | 60.01 | −7.12% | 97.87 → 138.03 |
+
+The MTP runs again accepted 56/73 proposals for greedy and 52/71 for
+categorical. All eight configurations matched their respective reference
+sequences and publication boundaries. Across those configurations, paired
+median Function versus Inline throughput differed by less than 0.4%.
+On this workload, dispatch syntax alone offers little reason to add
+a dedicated implementation. Keep the connected paths opt-in. Avoided
+waits and fewer explicit downloads did not translate into faster delivery.
+These measurements cover a short context, one model and one machine.
