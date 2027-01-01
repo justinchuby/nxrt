@@ -649,29 +649,39 @@ impl TextGenerator<'_> {
                 carry.insert(key.clone(), next);
             }
             let logits = values.get(&b.logits).context("missing logits")?;
-            let data = logits
-                .try_as_slice_f32()
-                .context("provide host-readable float32 logits")?;
-            let row = &data[data.len() - b.vocab_size..];
-            let (token, stop) = if let Some(scores) = &mut scores {
-                scores.as_mut_slice().copy_from_slice(row);
-                drop(values);
-                let text = if selector.needs_text() {
-                    selector.decode(&self.tokenizer, &result.selected)?
-                } else {
-                    String::new()
-                };
-                let context = crate::ProcessorContext {
-                    prompt_tokens: prompt,
-                    generated_tokens: &result.selected,
-                    generated_text: &text,
-                    step,
-                };
-                selector.select(scores.as_mut_slice(), &context)?
+            let device_token = if scores.is_none() {
+                self.runtime.greedy_token(&self.binding.entry, logits)?
             } else {
-                let selected = selector.select_borrowed(row)?;
+                None
+            };
+            let (token, stop) = if let Some(token) = device_token {
                 drop(values);
-                selected
+                selector.finish_greedy(token)?
+            } else {
+                let data = logits
+                    .try_as_slice_f32()
+                    .context("provide host-readable float32 logits")?;
+                let row = &data[data.len() - b.vocab_size..];
+                if let Some(scores) = &mut scores {
+                    scores.as_mut_slice().copy_from_slice(row);
+                    drop(values);
+                    let text = if selector.needs_text() {
+                        selector.decode(&self.tokenizer, &result.selected)?
+                    } else {
+                        String::new()
+                    };
+                    let context = crate::ProcessorContext {
+                        prompt_tokens: prompt,
+                        generated_tokens: &result.selected,
+                        generated_text: &text,
+                        step,
+                    };
+                    selector.select(scores.as_mut_slice(), &context)?
+                } else {
+                    let selected = selector.select_borrowed(row)?;
+                    drop(values);
+                    selected
+                }
             };
             ensure!(!cancelled(), "generation cancelled");
             result.consumed = rows;

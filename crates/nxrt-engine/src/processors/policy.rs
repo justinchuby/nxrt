@@ -376,7 +376,14 @@ impl TokenSelector {
             row.iter().all(|v| v.is_finite()),
             "nonfinite score for a defined token"
         );
-        let token = crate::sampling::sample_greedy(row);
+        self.finish_greedy(crate::sampling::sample_greedy(row))
+    }
+
+    pub(crate) fn finish_greedy(&self, token: TokenId) -> Result<(TokenId, bool)> {
+        ensure!(
+            self.borrows_scores() && (token as usize) < self.width,
+            "invalid greedy token {token}"
+        );
         Ok((token, self.options.eos_token_ids.contains(&token)))
     }
 

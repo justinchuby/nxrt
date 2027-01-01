@@ -847,3 +847,52 @@ fn tiny_stories_mobile_program() -> Result<()> {
     assert_eq!(count, 32);
     Ok(())
 }
+
+#[test]
+fn greedy_reduction_routes_only_single_rows_to_the_decoder_owner() -> Result<()> {
+    use crate::native_decode::{HostPlacement, HostPlacementRun};
+    struct Reducer;
+    impl HostPlacementRun for Reducer {
+        fn greedy_token(&self, logits: &Tensor) -> Result<Option<u32>> {
+            let row = logits.try_as_slice_f32().unwrap();
+            ensure!(row.iter().all(|x| x.is_finite()), "invalid device scores");
+            Ok(Some(crate::sampling::sample_greedy(row)))
+        }
+        fn commit(&self, _: &Graph, _: &crate::ProcessorAllocationScope) -> Result<()> {
+            unreachable!()
+        }
+        fn has_prefill_work(&self, _: &Graph, _: std::num::NonZeroUsize) -> Result<bool> {
+            unreachable!()
+        }
+        fn worker_policy(&self) -> Arc<dyn HostPlacement> {
+            unreachable!()
+        }
+    }
+    let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))
+    .into();
+    let mut rt = ProgramRuntime::from_product(
+        &product(Requirement::Optional)?,
+        &["step"],
+        &resources,
+        &Names::new(),
+        Names::new(),
+        HostTensorAllocator::standalone(),
+    )?;
+    let row = Tensor::from_f32(&[1, 1, 4], &[0., 2., 2., 0.])?;
+    assert_eq!(rt.greedy_token("step", &row)?, None);
+    rt.placements.insert("decoder".into(), Box::new(Reducer));
+    assert_eq!(rt.greedy_token("step", &row)?, Some(1));
+    assert_eq!(
+        rt.greedy_token("step", &Tensor::from_f32(&[1, 2, 4], &[1.; 8])?)?,
+        None
+    );
+    assert!(
+        rt.greedy_token("step", &Tensor::from_f32(&[1, 1, 4], &[f32::NAN; 4])?)
+            .is_err()
+    );
+    rt.set_strategy(Strategy::Reference);
+    assert_eq!(rt.greedy_token("step", &row)?, None);
+    Ok(())
+}

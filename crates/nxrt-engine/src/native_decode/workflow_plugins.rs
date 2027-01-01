@@ -60,6 +60,7 @@ impl HostPlacement for WorkflowPlugins {
                 Arc::new(Owner {
                     route: route.clone(),
                     compiled: None,
+                    sampler: Default::default(),
                 }) as Arc<dyn HostPlacement>
             }))
     }
@@ -77,6 +78,7 @@ struct Owner {
     // A bound sibling graph contains artifacts keyed to this exact provider.
     // Independent source loads always start with a fresh provider.
     compiled: Option<Arc<PluginExecutionProvider>>,
+    sampler: std::sync::OnceLock<Arc<super::device_sampler::DeviceLogitsSampler>>,
 }
 
 impl std::fmt::Debug for Owner {
@@ -107,12 +109,26 @@ impl HostPlacement for Owner {
             Box::new(Self {
                 route: self.route.clone(),
                 compiled: Some(provider),
+                sampler: Default::default(),
             }),
         ))
     }
 }
 
 impl HostPlacementRun for Owner {
+    fn greedy_token(&self, logits: &nxrt_session::Tensor) -> Result<Option<u32>> {
+        let Some(provider) = &self.compiled else {
+            return Ok(None);
+        };
+        self.sampler
+            .get_or_init(|| {
+                Arc::new(super::device_sampler::DeviceLogitsSampler::new(
+                    provider.clone(),
+                ))
+            })
+            .try_sample(logits, None)
+    }
+
     fn component_provider_name(&self) -> Option<&str> {
         Some(self.route.spec.provider_name())
     }
