@@ -215,6 +215,9 @@ import to raise the bound. See [waveform alignment](../onnx-diffusers-importer/R
 for the minimum and alignment constraints. Earlier fixed-length packages
 require re-export to accept these controls.
 
+For V3 image packages, `--seed` selects the `seeded` projection and
+`--noise` selects `supplied`. Use `--workflow` to select another projection
+with the same inputs and an FP32 `rgb_nchw_01` output in [0,1].
 DDIM defaults to the checkpoint image dimensions and exported batch.
 Override `--width`, `--height` and `--batch` at generation, or supply
 `--noise` to infer them from the NCHW tensor. Each side must be divisible

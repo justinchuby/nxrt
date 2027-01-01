@@ -545,6 +545,20 @@ mod resolution {
                 )
                 .is_err()
             );
+            let mut local_index = None;
+            p.repeat_indexed(&limit, &flag, Names::new(), |inner, _, index| {
+                inner.invoke(
+                    &advance,
+                    Names::from([("frame".into(), seed.clone())]),
+                    ["prediction".into()],
+                )?;
+                local_index = Some(index.clone());
+                Ok(Names::new())
+            })?;
+            assert!(
+                p.emit("final", local_index.as_ref().unwrap(), Mode::Replace, None)
+                    .is_err()
+            );
             let mut escaped = None;
             let result = p.repeat(
                 &limit,

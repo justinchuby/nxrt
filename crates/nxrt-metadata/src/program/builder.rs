@@ -322,6 +322,30 @@ impl<'a> Body<'a> {
         insert(&mut self.inputs, "input", name, spec)?;
         Ok(v)
     }
+    /// Return the input and its request-local presence flag together.
+    pub fn optional_input(
+        &mut self,
+        name: &str,
+        ty: TensorType,
+        flag: &str,
+    ) -> Result<(Value, Value)> {
+        let input = self.input_spec(
+            name,
+            Input {
+                dtype: ty.dtype,
+                shape: ty.shape,
+                default: None,
+                present_as: Some(flag.into()),
+            },
+        )?;
+        Ok((
+            input,
+            Value {
+                scope: self.scope.clone(),
+                name: flag.into(),
+            },
+        ))
+    }
     pub fn constant(&mut self, name: &str, spec: Constant) -> Result<Value> {
         let v = self.named(name)?;
         insert(&mut self.constants, "constant", name, spec)?;
@@ -463,12 +487,39 @@ impl<'a> Body<'a> {
         initial: Names<Value>,
         body: impl FnOnce(&mut Body, &Names<Value>) -> Result<Names<Value>>,
     ) -> Result<Names<Value>> {
+        self.build_loop(limit, condition, initial, |inner, locals| {
+            Ok((None, body(inner, locals)?))
+        })
+    }
+
+    /// Bind a zero-based INT64[1] index only within the loop body.
+    pub fn repeat_indexed(
+        &mut self,
+        limit: &Value,
+        condition: &Value,
+        initial: Names<Value>,
+        body: impl FnOnce(&mut Body, &Names<Value>, &Value) -> Result<Names<Value>>,
+    ) -> Result<Names<Value>> {
+        self.build_loop(limit, condition, initial, |inner, locals| {
+            let index = inner.fresh();
+            let next = body(inner, locals, &index)?;
+            Ok((Some(index.name), next))
+        })
+    }
+
+    fn build_loop(
+        &mut self,
+        limit: &Value,
+        condition: &Value,
+        initial: Names<Value>,
+        body: impl FnOnce(&mut Body, &Names<Value>) -> Result<(Option<String>, Names<Value>)>,
+    ) -> Result<Names<Value>> {
         let limit = self.read(limit)?;
         let condition = self.read(condition)?;
         let initial = self.operands(initial)?;
         let mut inner = self.child("loop");
         let locals = inner.results(initial.keys().cloned())?;
-        let next = body(&mut inner, &locals)?;
+        let (index, next) = body(&mut inner, &locals)?;
         if !initial.keys().eq(next.keys()) {
             return Err(error(format!(
                 "{}: provide one next value per loop carry",
@@ -501,7 +552,7 @@ impl<'a> Body<'a> {
             setup: vec![],
             limit,
             r#while: condition,
-            index: None,
+            index,
             carry,
             body: inner.steps,
         }));

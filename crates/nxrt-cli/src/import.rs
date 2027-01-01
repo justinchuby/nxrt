@@ -446,12 +446,19 @@ impl DiffusionArgs {
                 options,
             )?
         } else {
-            import_with_audio_limit(
+            use onnx_diffusers_importer::DiffusersExport;
+            match import_with_audio_limit(
                 source,
                 mapping_budget(),
                 options,
                 self.max_audio_samples.map(Into::into),
-            )?
+            )? {
+                DiffusersExport::Workflow(model) => *model,
+                DiffusersExport::Program(model) => {
+                    anyhow::ensure!(self.frames.is_none(), "--frames requires a video workflow");
+                    return nxrt_model_io::program::write(&model, dir, format, mode);
+                }
+            }
         };
         if self.frames.is_some() {
             let pipeline = model.metadata().and_then(|meta| meta.pipeline.as_ref());

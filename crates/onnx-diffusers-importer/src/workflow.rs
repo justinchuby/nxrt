@@ -234,6 +234,12 @@ pub fn import_token_pipeline(
     assemble(root, admission, o, false, None)
 }
 
+/// Each source has a single publication format.
+pub enum DiffusersExport {
+    Program(Box<ModelArtifact<WeightStore, nxrt_metadata::program::resolve::ResolvedPackage>>),
+    Workflow(Box<ModelArtifact<WeightStore>>),
+}
+
 /// Import a text pipeline or an unconditional waveform or pixel pipeline.
 /// Unconditional packages bind a seed or noise without tokenization.
 /// The numerical workflow receives padded IDs in negative-first batch order.
@@ -241,7 +247,7 @@ pub fn import_diffusers(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     import_with_audio_limit(root, admission, options, None)
 }
 
@@ -251,7 +257,7 @@ pub fn import_with_audio_limit(
     admission: Arc<dyn ExternalMappingAdmission>,
     mut options: TokenPipelineOptions,
     max_audio_samples: Option<usize>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     #[derive(Deserialize)]
     struct Header {
         _class_name: String,
@@ -262,8 +268,10 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
+    let workflow = |model| DiffusersExport::Workflow(Box::new(model));
     if class == "CogVideoXPipeline" {
-        return video::assemble(root, video::Captions::Prompt(None), admission, options);
+        return video::assemble(root, video::Captions::Prompt(None), admission, options)
+            .map(workflow);
     }
     if let Some(family) = recipe::motion_family(class) {
         let xl = family == Pipeline::StableDiffusionXLPipeline;
@@ -284,13 +292,14 @@ pub fn import_with_audio_limit(
         options.guidance_scale = options.guidance_scale.or(edit.guidance);
     }
     if image_flow::Profile::parse(class).is_some() {
-        return image_flow::assemble(root, image_flow::Captions::Pipeline, admission, options);
+        return image_flow::assemble(root, image_flow::Captions::Pipeline, admission, options)
+            .map(workflow);
     }
     if class == "StableAudioPipeline" {
-        return audio::import_text_audio(root, options, admission);
+        return audio::import_text_audio(root, options, admission).map(workflow);
     }
     if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
-        return assemble(root, admission, options, true, None);
+        return assemble(root, admission, options, true, None).map(workflow);
     }
     ensure!(
         matches!(options.noise, NoiseInput::Supplied)
@@ -306,13 +315,15 @@ pub fn import_with_audio_limit(
             "Dance Diffusion generates one clip per request"
         );
         let model = inspect_dance_diffusion(root, options.config_limits)?;
-        return model.import_with_sample_limit(
-            options.steps,
-            max_audio_samples.unwrap_or(model.sample_size()),
-            options.weight_limits,
-            options.graph_limits,
-            admission,
-        );
+        return model
+            .import_with_sample_limit(
+                options.steps,
+                max_audio_samples.unwrap_or(model.sample_size()),
+                options.weight_limits,
+                options.graph_limits,
+                admission,
+            )
+            .map(workflow);
     }
     import_ddim(
         root,
@@ -326,6 +337,7 @@ pub fn import_with_audio_limit(
             graph_limits: options.graph_limits,
         },
     )
+    .map(|model| DiffusersExport::Program(Box::new(model)))
 }
 
 /// Assemble one clip from an SD or SDXL base directory and either a

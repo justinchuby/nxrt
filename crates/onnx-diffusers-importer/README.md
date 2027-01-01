@@ -690,8 +690,13 @@ width. Image encoding, the sampler and video decoding are separate stages.
 
 Use `import_ddim(root, admission, PixelOptions { .. })` for a local
 `DDIMPipeline` with `UNet2DModel` and an unclipped
-`DDIMScheduler` with `epsilon` or `v_prediction` and leading, trailing or linspace spacing. Supply a UINT64 `seed` or standard normal FP32 `noise`
-in [batch,3,height,width]. Read FP32 `image` in [0,1] with the same shape.
+`DDIMScheduler` with `epsilon` or `v_prediction` and leading, trailing or linspace spacing. The importer publishes
+a V3 product via `DiffusersExport::Program` in the general import API.
+Select the default `seeded` program for a UINT64 scalar `seed` or the
+`supplied` program for standard normal FP32 `noise` in [batch,3,height,width].
+Both share the same components and emit FP32 `image` in [0,1] with that shape.
+The corresponding direct projections expose this result as `rgb_nchw_01`
+for PNG consumers. Only the seeded program draws a Philox sample.
 Optional INT64 controls `batch`, `height` and `width` override the export
 defaults for a seeded request. Explicit noise determines omitted extents
 and must match supplied controls. The checkpoint `sample_size` supplies
