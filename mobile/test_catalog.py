@@ -26,27 +26,34 @@ class Catalog(unittest.TestCase):
     def test_transducer_programs(self):
         root = CATALOG / "workflows"
         doc = json.loads((root / "starlingEncoder/transducer.json").read_text())
-        profile = doc["extensions"]["pkg.nxrt.speech.transducer"]["config"]
-        encoder = doc["pipeline"]["workflow"]
-        programs = doc["pipeline"]["additional_workflows"]
-        self.assertEqual(set(programs), {profile["predictor"], profile["joiner"]})
+        view = doc["interfaces"]["transducer"]
+        self.assertEqual(view["contract"], "pkg.nxrt.speech.transducer@1")
+        roles = view["programs"]
+        self.assertEqual(set(roles), {"encode", "predict", "join"})
+        profile = view["parameters"]
+        programs = doc["programs"]
         pins = [json.loads(p) for p in json.loads((CATALOG / "starling.json").read_text())]
-        for index, name in enumerate(["starlingEncoder", "starlingDecoder", "starlingJoiner"]):
-            expected = json.loads((root / name / "inference_metadata.json").read_text())
-            artifact = encoder["components"][name]["implementation"]["artifact"]
+        for index, (role, name) in enumerate(zip(
+            ("encode", "predict", "join"), ("starlingEncoder", "starlingDecoder", "starlingJoiner")
+        )):
+            stage = json.loads((root / name / "inference_metadata.json").read_text())
+            expected = stage["programs"][stage["default"]]
+            artifact = doc["components"][name]["graph"]
             self.assertEqual(artifact.split(".")[0], Path(pins[index]["filename"]).name.split("-")[0].split(".")[0])
-            if index:
-                program = programs[profile["predictor" if index == 1 else "joiner"]]
-                self.assertFalse(program["components"])
-                self.assert_stage_bindings(expected, program)
-            else:
-                expected = expected["pipeline"]["workflow"]
-                self.assertEqual(encoder["steps"][2:], expected["steps"][1:])
-                self.assertEqual(encoder["steps"][0]["outputs"]["x"], encoder["steps"][1]["inputs"]["x"])
-                self.assertEqual(encoder["inputs"].keys() - {profile["pcm"]},
-                                 encoder["outputs"].keys() - {profile["frames"]})
-        scores = programs[profile["joiner"]]["outputs"][profile["scores"]]
-        self.assertEqual(scores["contract"]["shape"], [1, profile["classes"]])
+            program = programs[roles[role]]
+            if role != "encode":
+                self.assertEqual(program, expected)
+                continue
+            features, *body = program["body"]
+            expected["body"][0]["invoke"]["inputs"]["x"] = features["invoke"]["outputs"]["x"]
+            self.assertEqual(body, expected["body"])
+            self.assertEqual(program["inputs"].keys() - {profile["pcm"]},
+                             program["outputs"].keys() - {profile["frames"]})
+            for key in expected["inputs"].keys() - {"x"}:
+                for side in ("inputs", "outputs"):
+                    self.assertEqual(program[side][key], expected[side][key])
+        scores = programs[roles["join"]]["outputs"][profile["scores"]]
+        self.assertEqual(scores["shape"], [1, profile["classes"]])
 
     def test_ctc_pipeline(self):
         doc = json.loads((CATALOG / "workflows/nemo/ctc.json").read_text())

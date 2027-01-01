@@ -216,15 +216,7 @@ impl Binding {
                     && input.shape.len() == next.shape.len(),
                 "{name}: incompatible feedback ports"
             );
-            let dtype = match input.dtype {
-                Dtype::Float32 => DataType::Float32,
-                Dtype::Float16 => DataType::Float16,
-                Dtype::Bfloat16 => DataType::BFloat16,
-                Dtype::Int64 => DataType::Int64,
-                Dtype::Int8 => DataType::Int8,
-                Dtype::Uint8 => DataType::Uint8,
-                _ => bail!("{name}: unsupported feedback dtype {:?}", input.dtype),
-            };
+            let dtype = super::feedback_dtype(name, input.dtype)?;
             let mut axis = None;
             let mut shape = vec![];
             for (i, (a, z)) in input.shape.iter().zip(&next.shape).enumerate() {

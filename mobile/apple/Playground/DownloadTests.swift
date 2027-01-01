@@ -137,12 +137,11 @@ final class DownloadTests: XCTestCase {
         let deltas = try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
                                                     lineBreakAfter: 30, queueItems: 1) { output in
           var deltas: [String] = []
-          var steps = 0
           for try await step in output {
-            if !step.flushing { steps += 1 }
+            XCTAssertEqual(step.flushing, deltas.count >= 100)
             deltas.append(step.delta)
           }
-          XCTAssertEqual(steps, 100)
+          XCTAssertEqual(deltas.count, 103)
           return deltas
         }
         if let reference { XCTAssertEqual(deltas, reference) }

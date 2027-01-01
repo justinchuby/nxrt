@@ -58,6 +58,8 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "nemo-ctc"
                     | "nemoFeatures"
                     | "normalize"
+                    | "starlingEncoder"
+                    | "starlingEncoder-transducer"
                     | "starlingDecoder"
                     | "starlingFeatures"
                     | "starlingJoiner"
@@ -68,6 +70,8 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     .join("../../../../mobile/catalog/workflows")
                     .join(if stage == "nemo-ctc" {
                         "nemo/ctc.json".to_owned()
+                    } else if stage == "starlingEncoder-transducer" {
+                        "starlingEncoder/transducer.json".to_owned()
                     } else {
                         format!("{stage}/inference_metadata.json")
                     });

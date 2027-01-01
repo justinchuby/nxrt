@@ -41,8 +41,10 @@ moves. A generic SDK caller cannot assume them for another package.
 - The [Starling transducer](workflows/starlingEncoder/transducer.json) combines [features](workflows/starlingFeatures/inference_metadata.json),
   [encoder](workflows/starlingEncoder/inference_metadata.json),
   [decoder](workflows/starlingDecoder/inference_metadata.json) and
-  [joiner](workflows/starlingJoiner/inference_metadata.json). The Rust driver reads the
-  16 kHz source, initial 120 reflected samples, 7,440-sample context,
+  [joiner](workflows/starlingJoiner/inference_metadata.json). The v3 interface binds
+  `encode`, `predict` and `join` by role. One runtime owns their sessions.
+  Each recording starts with zero-filled encoder feedback and a fresh
+  prediction history. The Rust driver reads the 16 kHz source, initial 120 reflected samples, 7,440-sample context,
   5,120-sample stride, 8 × 512 encoded rows, one second of final padding,
   two-token prediction seeded by −1 and 0, 16,000 classes, blank/control
   IDs 0 and 10 and text IDs above 10. Breaking lines after 30 blank steps

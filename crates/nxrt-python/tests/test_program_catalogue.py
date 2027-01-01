@@ -201,7 +201,7 @@ def speech_stage(tmp_path, stage, group, index):
     return nxrt.load(graph), nxrt.load(package, program="main")
 
 
-def compare_turn(models, feeds, state=((), ()), inputs=(), outputs=()):
+def compare_turn(models, feeds, state=((), ()), inputs=(), outputs=(), *, program_feeds=None):
     """Keep physical and logical successors separate between calls."""
     direct, program = models
     physical, logical = state
@@ -209,7 +209,7 @@ def compare_turn(models, feeds, state=((), ()), inputs=(), outputs=()):
     logical_feeds = {f"cache{i}": v for i, v in enumerate(logical)}
     names = [port.name for port in direct.get_outputs()]
     reference = dict(zip(names, direct.run(names, {**feeds, **physical_feeds}), strict=True))
-    actual = program.run({**feeds, **logical_feeds})
+    actual = program.run({**(feeds if program_feeds is None else program_feeds), **logical_feeds})
     mapping = {name: name for name in reference if name not in outputs}
     mapping.update({f"cache{i}": name for i, name in enumerate(outputs)})
     assert actual.keys() == mapping.keys()
@@ -221,10 +221,39 @@ def compare_turn(models, feeds, state=((), ()), inputs=(), outputs=()):
     return actual, successors
 
 
-def test_starling_stages(tmp_path):
-    encoder = speech_stage(tmp_path, "starlingEncoder", "starling", 0)
-    predictor = speech_stage(tmp_path, "starlingDecoder", "starling", 1)
-    joiner = speech_stage(tmp_path, "starlingJoiner", "starling", 2)
+def transducer_peers():
+    root = os.getenv("NXRT_TRANSDUCER")
+    if not root:
+        pytest.skip("Set NXRT_TRANSDUCER to the staged transducer package")
+    root = Path(root)
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    pins = [json.loads(p) for p in json.loads((catalog / "starling.json").read_text())]
+    for name, pin in zip(("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"), pins[:4], strict=True):
+        path = root / name
+        assert path.stat().st_size == pin["bytes"]
+        with path.open("rb") as stream:
+            digest = hashlib.sha256()
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        assert digest.hexdigest() == pin["sha256"]
+    assert (root / "features.onnx.textproto").read_bytes() == (catalog / "starling_features.onnx.textproto").read_bytes()
+    assert json.loads((root / "inference_metadata.json").read_text()) == json.loads(
+        (catalog / "workflows/starlingEncoder/transducer.json").read_text()
+    )
+    return [(nxrt.load(root / graph), nxrt.load(root, program=entry))
+            for graph, entry in (("encoder.onnx", "encode"), ("decoder.onnx", "predict"), ("joiner.onnx", "join"))]
+
+
+@pytest.mark.parametrize("combined", [False, True], ids=["standalone", "transducer"])
+def test_starling_stages(tmp_path, combined):
+    if combined:
+        encoder, predictor, joiner = transducer_peers()
+        frontend = nxrt.load(CATALOGUE.parents[2] / "mobile/catalog/starling_features.onnx.textproto")
+        pcm = np.random.default_rng(7007).uniform(-1, 1, 12560).astype(np.float32)
+    else:
+        encoder = speech_stage(tmp_path, "starlingEncoder", "starling", 0)
+        predictor = speech_stage(tmp_path, "starlingDecoder", "starling", 1)
+        joiner = speech_stage(tmp_path, "starlingJoiner", "starling", 2)
     ports = [p for p in encoder[0].get_inputs() if p.name != "x"]
     assert len(ports) == 116
     batch = next(port for port in encoder[0].get_inputs() if port.name == "x").shape[0]
@@ -238,8 +267,14 @@ def test_starling_stages(tmp_path):
     outputs = ["new_" + name for name in inputs]
     rng = np.random.default_rng(7007)
     for step, history in enumerate(([-1, 0], [0, 42]), 1):
-        x = rng.standard_normal((1, 45, 80), dtype=np.float32)
-        encoded, state = compare_turn(encoder, {"x": x}, state, inputs, outputs)
+        program_feeds = None
+        if combined:
+            start = (step - 1) * 5120
+            program_feeds = {"pcm": pcm[start : start + 7440]}
+            x, = frontend.run(["x"], program_feeds)
+        else:
+            x = rng.standard_normal((1, 45, 80), dtype=np.float32)
+        encoded, state = compare_turn(encoder, {"x": x}, state, inputs, outputs, program_feeds=program_feeds)
         assert encoded["encoder_out"].shape == (1, 8, 512)
         assert encoded["cache115"].item() == step * 16
         predicted, _ = compare_turn(predictor, {"y": np.array([history], np.int64)})

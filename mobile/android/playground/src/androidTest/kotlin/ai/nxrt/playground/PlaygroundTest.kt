@@ -155,12 +155,11 @@ class PlaygroundTest {
                             }
                         }
                         val deltas = mutableListOf<String>()
-                        var count = 0
                         recognizer.steps(source, 16000, 32000, lineBreakAfter = 30, queueItems = 1).collect {
-                            if (!it.flushing) count++
+                            assertEquals(deltas.size >= 100, it.flushing)
                             deltas.add(it.delta)
                         }
-                        assertEquals(100, count)
+                        assertEquals(103, deltas.size)
                         if (reference != null) assertEquals(reference, deltas)
                         val text = deltas.joinToString("")
                         for (word in listOf("研究", "LIGHT", "看板")) assertTrue(text, text.contains(word))
