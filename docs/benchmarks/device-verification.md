@@ -896,3 +896,52 @@ boundaries in both runs. The non-thinking interquartile ranges overlap
 (128.46–129.40 before and 128.61–129.25 after). The dispatch reduction
 gave a small improvement on greedy and thinking in these runs. Ordinary
 greedy still needs to save about 1.18 ms per token to reach 180 tok/s.
+
+## Ordinary decode latency budget at b3f418a07
+
+Repeat the M5 Ultra greedy measurement without speculation. For a
+diagnostic run only, set `NXRT_DRIFT_METAL_TIMING=1` and generate 32
+tokens. Each of the 24 warm runs (12 pairs) has 31 single-token calls
+after the prompt. Filter to the last 744 records for the 568-node
+graph. The medians below combine both dispatch strategies.
+
+| Scope | Median ms per call |
+| --- | ---: |
+| GPU execution | 5.808 |
+| Metal encoding, including port binding | 0.258 |
+| Port binding alone | 0.066 |
+| Wait for completion | 5.848 |
+| Readback | 0.018 |
+| Drift graph run, excluding outer bind and publication | 6.172 |
+| Outer Drift bind | 0.038 |
+| Outer Drift publication | 0.001 |
+
+Encoding can overlap execution. Waiting includes GPU work. Do not sum
+these measurements. At 180 tok/s the entire interval must fit within
+5.556 ms. In this trace GPU execution alone exceeds that by 0.252 ms.
+Removing even all port binding would leave the GPU over budget.
+
+With tracing disabled, restore 96 tokens and use the same raw prompt
+and warm Function medians. Each variant matched the baseline tokens,
+publication boundaries and counters. The fixed ranges use
+`NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE`. All shader experiments used
+adaptive ranges.
+
+| Experiment | Decode tok/s | Interquartile range |
+| --- | ---: | ---: |
+| Unmodified adaptive, repeat | 149.12 | 148.77–149.33 |
+| Fixed 32 dispatches | 142.93 | 140.89–148.20 |
+| Fixed 64 dispatches | 148.82 | 148.65–149.28 |
+| Fixed 256 dispatches | 142.02 | 132.95–145.90 |
+| Unroll the paired Q8 block loops by two | 147.89 | 147.64–148.16 |
+| One subgroup per paired Q8 and half workgroup | 142.86 | 138.49–143.04 |
+| Fused routing with two gate/up subgroup pairs | 149.47 | 149.37–149.55 |
+| Fused routing with four gate/up subgroup pairs | 149.44 | 149.32–149.58 |
+
+The last two variants broadcast one expert ID per workgroup and
+exchange one FP32 vector per pair through shared memory. The baseline
+computes both projections within each subgroup. The largest observed
+gain was 0.35 tok/s, smaller than the difference between baseline
+processes (148.41 and 149.12). Keep the existing single-token kernel
+and adaptive scheduler. These experiments give no evidence about
+changing the existing multi-row kernels.
