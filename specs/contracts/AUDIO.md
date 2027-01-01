@@ -67,6 +67,14 @@ contract with an irreversible prefix. Never translate an aborted prefix
 into a successful full result or replay it automatically. Early scheduling
 using stable prefixes grants no permission to publish early.
 
+The Rust SDK advertises v3 provisional programs as `nxrt.revisions`
+revision 1. Select the program with `InspectedModel::resolve`, then use
+`prepare_application` and `ApplicationModel::call_revising`. The descriptor
+includes the protocol and shape of each output. The sink receives borrowed
+tensors. It must own and bound any data it retains. A successful `begin`
+has one terminal notification, including when an update fails or the
+request is cancelled. See the [paired direct and text calls](../../crates/nxrt-engine/tests/onnx_owned_audio_conformance.rs).
+
 **Checks.** In the [tiny music fixture](../../examples/inference_metadata/v3/30-ace-music-streaming.yaml),
 three windows produce 48 samples per channel. Compare buffered and assembled
 PCM before encoding. Cover zero windows, a canceled final chunk, an invalid

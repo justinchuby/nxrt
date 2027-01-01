@@ -1,4 +1,4 @@
-//! Materialized public tensor ports shared by finite application consumers.
+//! Public tensor ports and the materialized application adapters.
 use super::{ApplicationIo, Argument, Fields, Input, Inputs, validate_args};
 use crate::pipeline::program::{Budget, ProgramRuntime};
 use anyhow::{Context, Result, bail, ensure};
@@ -71,7 +71,13 @@ pub(super) fn describe(target: &TensorEntry, rt: &ProgramRuntime) -> Result<Appl
             package.projection(key)?;
         }
     }
-    declared_io(target, package.declaration().document())
+    let doc = package.declaration().document();
+    if let TensorEntry::Program(key) = target
+        && revising(&doc.programs[key])
+    {
+        return revision_io(key, &doc.programs);
+    }
+    declared_io(target, doc)
 }
 
 pub(super) fn declared_io(
@@ -97,13 +103,45 @@ pub(super) fn declared_io(
             )
         }
     };
-    program_io(entry, view, &doc.programs)
+    program_io(entry, view, &doc.programs, false)
+}
+
+pub(super) fn revising(program: &nxrt_metadata::program::Program) -> bool {
+    program.publication == nxrt_metadata::program::Publication::ProvisionalRevisions
+}
+
+pub(super) fn revision_io(
+    entry: &str,
+    programs: &Names<nxrt_metadata::program::Program>,
+) -> Result<ApplicationIo> {
+    use nxrt_metadata::program::resolve::Environment;
+    let program = programs
+        .get(entry)
+        .context("select a declared revision program")?;
+    ensure!(
+        revising(program),
+        "programs.{entry}: select provisional_revisions"
+    );
+    for (key, port) in &program.outputs {
+        if port.family == Family::Revisions {
+            let protocol = port.protocol.as_deref().with_context(|| {
+                format!("programs.{entry}.outputs.{key}: specify the revision protocol")
+            })?;
+            crate::pipeline::program::NativeDrivers
+                .protocol(protocol, port)
+                .map_err(|e| {
+                    anyhow::anyhow!("programs.{entry}.outputs.{key}.protocol: {protocol}: {e}")
+                })?;
+        }
+    }
+    program_io(entry, None, programs, true)
 }
 
 fn program_io(
     entry: &str,
     view: Option<&nxrt_metadata::program::Interface>,
     programs: &Names<nxrt_metadata::program::Program>,
+    ordered: bool,
 ) -> Result<ApplicationIo> {
     let program = programs
         .get(entry)
@@ -138,7 +176,7 @@ fn program_io(
     }
     for (name, t) in &program.outputs {
         ensure!(
-            t.family == Family::Materialized,
+            ordered || t.family == Family::Materialized,
             "programs.{entry}.outputs.{name}: use ProgramRuntime to preserve ordered publications"
         );
         let name = outputs.get(name).unwrap_or(name);
@@ -175,6 +213,12 @@ pub(crate) fn finite_interface(
     let program = programs
         .get(key)
         .with_context(|| format!("unknown tensor program {key}"))?;
+    if contract == super::text::CONTRACT && revising(program) {
+        let io = revision_io(key, programs)?;
+        let mut binding = super::text::TextInterface::read(view.parameters.as_ref(), &io)?;
+        binding.publication = program.publication;
+        return Ok(super::Interface::Text(binding));
+    }
     ensure!(
         program.publication == nxrt_metadata::program::Publication::CommitOnly
             && program
@@ -183,7 +227,7 @@ pub(crate) fn finite_interface(
                 .all(|port| !port.optional && port.protocol.is_none()),
         "bind committed materialized outputs without optional values or protocols"
     );
-    let io = program_io(key, None, programs)?;
+    let io = program_io(key, None, programs, false)?;
     let params = view.parameters.as_ref();
     match contract {
         super::classification::CONTRACT => {

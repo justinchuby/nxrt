@@ -46,7 +46,7 @@ second row by replacing IDs in [replace_from, length − preserve_trailing)
 with unconditional_token_id. Validate the range and token vocabulary.
 
 Select the named interface with InspectedModel.resolve and prepare_text.
-TextModel.encode returns the rows. TextModel.run returns selected program
+TextModel.encode returns the rows. For finite requests TextModel.run returns selected program
 outputs. Dynamic requests supply rank-one UTF-8 uint8 tensors named input
 and optionally instructions. Unknown or duplicate fields fail.
 
@@ -67,6 +67,16 @@ Rust SDK selection or Model Host selection before preparation. The selected
 text program must expose exactly one matching buffered audio interface.
 Pass its name to `render_audio` after preparation. An explicit name resolves
 ambiguity. An interface declared on a sibling program cannot supply a format.
+
+## Transactional outputs
+
+The Rust SDK derives `TextInterface.publication` from the program. With
+`provisional_revisions`, choose `prepare_text` and pass a `Prompt`, execution
+budget, cancellation check, transaction identity and `RevisionSink` to
+`TextModel::call_revising`. The finite adapter rejects this selection.
+For raw [audio](AUDIO.md), use `find_audio(format, MediaDelivery::Streaming)`
+before preparation and `TextModel::audio` to bind the selected encoder.
+Commit all windows before irreversible playback.
 
 ## Independent workers
 
