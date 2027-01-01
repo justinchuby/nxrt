@@ -85,6 +85,11 @@ pub(crate) fn attach_host_placement(
 
 /// A placement whose lifetime includes every execution using its reservations.
 pub trait HostPlacementRun: Send + Sync {
+    /// Offer the selected plugin for compilation of a pure program graph.
+    fn program_plugin(&self) -> Option<Arc<nxrt_session::PluginExecutionProvider>> {
+        None
+    }
+
     /// Name of an attached component provider for placement diagnostics.
     fn component_provider_name(&self) -> Option<&str> {
         None

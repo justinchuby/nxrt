@@ -862,3 +862,5 @@ fn routed_classifier_executes_with_exclusive_native_provider() -> Result<()> {
     assert_eq!(result["confidence"].to_vec_f32(), [32.; 4]);
     Ok(())
 }
+
+mod plugin_graph;

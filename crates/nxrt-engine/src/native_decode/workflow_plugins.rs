@@ -116,6 +116,10 @@ impl HostPlacement for Owner {
 }
 
 impl HostPlacementRun for Owner {
+    fn program_plugin(&self) -> Option<Arc<PluginExecutionProvider>> {
+        self.compiled.clone()
+    }
+
     fn greedy_token(&self, logits: &nxrt_session::Tensor) -> Result<Option<u32>> {
         let Some(provider) = &self.compiled else {
             return Ok(None);
