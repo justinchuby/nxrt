@@ -30,6 +30,15 @@ same driver. Complete replies support automatic choice. Forced selection
 requires control over logits and fails before invocation here. The public
 token program remains available without an optional tool driver.
 
+## Logits programs
+
+For [driver-selected generation](GENERATION.md), bind the protocol to
+`parameters.chat.tool_protocol`. Both typed SDK and serving use the same
+selection policy. Tagged JSON and function-key JSON support forced choice
+through their wire grammars. Canonical ATEM XML uses the XML projection.
+Other dialects reject forced requests before execution. A request supplies
+a parameter schema per allowed name. A package cannot authorize a call.
+
 ## Protocol obligations
 
 A tool-enabled interface binds the program that consumes rendered input

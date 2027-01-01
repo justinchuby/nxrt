@@ -203,6 +203,10 @@ pub struct TokenSelector {
 }
 
 impl TokenSelector {
+    pub(crate) fn decode(&self, tokenizer: &Tokenizer, tokens: &[u32]) -> Result<String> {
+        Ok(tokenizer.decode_with_preserved_tokens(tokens, &self.options.preserved_tokens)?)
+    }
+
     pub(crate) fn needs_text(&self) -> bool {
         self.options.constraint.is_some()
     }
@@ -215,15 +219,39 @@ impl TokenSelector {
         request: SelectionRequest,
         scope: crate::ProcessorAllocationScope,
     ) -> Result<Self> {
-        Self::compile(view, tokenizer, request, scope)
+        Self::compile(view, tokenizer, request, scope, None)
+            .map(|(selector, _)| selector)
             .with_context(|| format!("interfaces.{name}.parameters"))
     }
+    pub(crate) fn bind_tools(
+        view: &Interface,
+        tokenizer: &Tokenizer,
+        request: SelectionRequest,
+        scope: crate::ProcessorAllocationScope,
+        protocol: nxrt_metadata::ToolProtocol,
+        policy: crate::ToolCallPolicy,
+        limit: usize,
+    ) -> Result<(Self, crate::pipeline::ToolCallStagedOutputObserver)> {
+        let (selector, observer) = Self::compile(
+            view,
+            tokenizer,
+            request,
+            scope,
+            Some((protocol, policy, limit)),
+        )?;
+        Ok((
+            selector,
+            observer.context("bind the requested tool observer")?,
+        ))
+    }
+
     fn compile(
         view: &Interface,
         tokenizer: &Tokenizer,
         request: SelectionRequest,
         scope: crate::ProcessorAllocationScope,
-    ) -> Result<Self> {
+        tools: Option<(nxrt_metadata::ToolProtocol, crate::ToolCallPolicy, usize)>,
+    ) -> Result<(Self, Option<crate::pipeline::ToolCallStagedOutputObserver>)> {
         ensure!(
             view.contract.as_deref() == Some("pkg.nxrt.text.generate@1"),
             "expected a logits generation interface"
@@ -237,18 +265,6 @@ impl TokenSelector {
         let stops: Vec<u32> = Vec::deserialize(params.get("stop_ids").context("missing stop_ids")?)
             .context("stop_ids")?;
         let default = params.get("sampling").context("missing sampling policy")?;
-        Self::for_logits(width, stops, default, tokenizer, request, scope)
-    }
-
-    /// The same request-local policy applies to all logits producers.
-    fn for_logits(
-        width: usize,
-        stops: Vec<u32>,
-        default: &Value,
-        tokenizer: &Tokenizer,
-        request: SelectionRequest,
-        scope: crate::ProcessorAllocationScope,
-    ) -> Result<Self> {
         let vocabulary = SelectionVocabulary::for_declared_width(tokenizer, Some(width))?;
         let inventory = tokenizer.token_id_inventory();
         let mut seen = std::collections::BTreeSet::new();
@@ -258,15 +274,58 @@ impl TokenSelector {
                 "stop_ids: duplicate or undefined token {id}"
             );
         }
-        let SelectionPlan { options, stages } = lower(default, stops, request)?;
-        let mut chain = build_processor_chain(
+        let SelectionPlan {
+            mut options,
+            stages,
+        } = lower(default, stops, request)?;
+        let mut observer = None;
+        let mut execution = None;
+        if let Some((protocol, policy, limit)) = tools {
+            options.max_new_tokens = limit;
+            crate::engine::preserve_tool_protocol_markers(
+                tokenizer,
+                protocol,
+                &mut options.preserved_tokens,
+            )?;
+            execution = options.prepare_text_execution(
+                Some(tokenizer),
+                &scope,
+                crate::text_execution::TextExecutionDemand::Required,
+            )?;
+            let owner = execution
+                .as_ref()
+                .context("prepare tool grammar resources")?;
+            owner.prepare_tool_catalog(&options, &policy)?;
+            observer = Some(
+                crate::pipeline::ToolCallStagedOutputObserver::new(
+                    protocol,
+                    policy,
+                    options.preserved_tokens.clone(),
+                )
+                .bind_parameter_catalog(Some(owner))?,
+            );
+        } else if matches!(
+            options.constraint,
+            Some(GenerateConstraint::LarkCatalog { .. })
+        ) {
+            execution = options.prepare_text_execution(
+                Some(tokenizer),
+                &scope,
+                crate::text_execution::TextExecutionDemand::Required,
+            )?;
+            execution
+                .as_ref()
+                .context("prepare grammar resources")?
+                .prepare_tool_catalog(&options, &crate::ToolCallPolicy::Disabled)?;
+        }
+        let mut chain = build_selection_chain(
             &options,
             Some(tokenizer),
-            false,
+            SelectionOwner::Program,
             None,
             scope,
             Some(vocabulary),
-            None,
+            execution,
         )?;
         let mut infill = None;
         for (index, kind, local) in stages {
@@ -284,13 +343,16 @@ impl TokenSelector {
             chain.add(Box::new(AdaptivePProcessor::new(options.adaptive_p)?));
         }
         let rng = crate::sampling::SamplingRng::new(options.seed);
-        Ok(Self {
-            options,
-            chain,
-            rng,
-            inventory: inventory.clone(),
-            width,
-        })
+        Ok((
+            Self {
+                options,
+                chain,
+                rng,
+                inventory: inventory.clone(),
+                width,
+            },
+            observer,
+        ))
     }
 
     /// Process the last valid row in place. Returns the selected ID and

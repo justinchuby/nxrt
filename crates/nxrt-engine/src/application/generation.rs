@@ -26,6 +26,8 @@ struct Binding {
 pub enum GenerationView {
     NeedsPreparation {
         chat: bool,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        tool_protocol: Option<nxrt_metadata::ToolProtocolDeclaration>,
         max_rows: usize,
         vocab_size: usize,
         input_rows: usize,
@@ -57,6 +59,7 @@ pub(super) fn inspect(
                     let p = binding.ports;
                     GenerationView::NeedsPreparation {
                         chat: p.chat.is_some(),
+                        tool_protocol: p.chat.as_ref().and_then(|chat| chat.tool_protocol.clone()),
                         max_rows: p.max_rows,
                         vocab_size: p.vocab_size,
                         input_rows: p.input_rows(),
@@ -157,6 +160,9 @@ impl Binding {
         let b = Generation::decode(view)?;
         let entry = view.program.as_ref().context("supply a logits program")?;
         let p = programs.get(entry).context("unknown logits program")?;
+        if let Some(protocol) = b.chat.as_ref().and_then(|chat| chat.tool_protocol.as_ref()) {
+            nxrt_metadata::ToolProtocol::from_declaration(protocol)?;
+        }
         crate::processors::policy::validate_policy(&b.sampling, &b.stop_ids)?;
         let mut direct = std::collections::BTreeSet::new();
         let ids = &p.inputs.get(&b.ids).context("missing token IDs")?.shape;
@@ -427,8 +433,15 @@ impl TextGenerator<'_> {
         cancelled: &dyn Fn() -> bool,
     ) -> Result<GeneratedTokens> {
         ensure!(!cancelled(), "generation cancelled");
-        let selector = self.prepare(prompt, limit, request)?;
-        self.drive(prompt, limit, selector, budget, cancelled, |_, _, _| Ok(()))
+        let mut selector = self.prepare(prompt, limit, request)?;
+        self.drive(
+            prompt,
+            limit,
+            &mut selector,
+            budget,
+            cancelled,
+            |_, _, _| Ok(()),
+        )
     }
 
     fn prepare(
@@ -437,6 +450,18 @@ impl TextGenerator<'_> {
         limit: usize,
         request: SelectionRequest,
     ) -> Result<TokenSelector> {
+        self.validate_prompt(prompt, limit)?;
+        let view = &self.runtime.package().declaration().document().interfaces[&self.key];
+        TokenSelector::bind(
+            &self.key,
+            view,
+            &self.tokenizer,
+            request,
+            self.scope.clone(),
+        )
+    }
+
+    fn validate_prompt(&self, prompt: &[u32], limit: usize) -> Result<()> {
         let b = &self.binding.ports;
         ensure!(
             !prompt.is_empty()
@@ -452,21 +477,70 @@ impl TextGenerator<'_> {
                 && self.tokenizer.token_id_inventory().contains(id)),
             "prompt contains an undefined token"
         );
+        Ok(())
+    }
+
+    /// The package selects a dialect independently of host tool authority.
+    pub fn tool_protocol(&self) -> Result<nxrt_metadata::ToolProtocol> {
+        let declaration = self
+            .binding
+            .ports
+            .chat
+            .as_ref()
+            .and_then(|chat| chat.tool_protocol.as_ref())
+            .context("declare chat.tool_protocol for tool-aware logits generation")?;
+        Ok(nxrt_metadata::ToolProtocol::from_declaration(declaration)?)
+    }
+
+    /// Generate privately. Neither provisional envelopes nor truncated calls
+    /// are visible to callers. All selector and feedback state is request-local.
+    pub fn generate_tools(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        mut request: SelectionRequest,
+        policy: crate::ToolCallPolicy,
+        budget: Budget,
+        control: crate::GenerationControl,
+    ) -> Result<(GeneratedTokens, super::tools::ToolReply)> {
+        control.check(crate::GenerationBoundary::BeforeWorkflowNode)?;
+        self.validate_prompt(prompt, limit)?;
+        ensure!(
+            request.constraint.is_none(),
+            "the tool protocol owns the wire grammar, omit the additional output constraint"
+        );
+        let protocol = self.tool_protocol()?;
+        request.constraint = super::tools::constraint(protocol, &policy)?;
         let view = &self.runtime.package().declaration().document().interfaces[&self.key];
-        TokenSelector::bind(
-            &self.key,
+        let (mut selector, observer) = TokenSelector::bind_tools(
             view,
             &self.tokenizer,
             request,
             self.scope.clone(),
-        )
+            protocol,
+            policy,
+            limit,
+        )?;
+
+        let result = self.drive(
+            prompt,
+            limit,
+            &mut selector,
+            budget,
+            &|| control.cancellation_requested(),
+            |_, _, _| Ok(()),
+        )?;
+        let visible = &result.selected[..result.selected.len() - usize::from(result.stopped)];
+        let wire = selector.decode(&self.tokenizer, visible)?;
+        let reply = super::tools::ToolReply::commit(wire, observer, control)?;
+        Ok((result, reply))
     }
 
     fn drive(
         &mut self,
         prompt: &[u32],
         limit: usize,
-        mut selector: TokenSelector,
+        selector: &mut TokenSelector,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
         mut publish: impl FnMut(TokenEvent, &Tokenizer, &[u32]) -> Result<()>,
@@ -548,7 +622,7 @@ impl TextGenerator<'_> {
                 .copy_from_slice(&data[data.len() - b.vocab_size..]);
             drop(values); // Release logits before waiting on the reader.
             let text = if selector.needs_text() {
-                self.tokenizer.decode(&result.selected)?
+                selector.decode(&self.tokenizer, &result.selected)?
             } else {
                 String::new()
             };
@@ -716,7 +790,7 @@ impl StreamRequest for TokenStream {
                 std::borrow::Cow::Owned(ids)
             }
         };
-        let selector = generator.prepare(&prompt, self.limit, self.selection.clone())?;
+        let mut selector = generator.prepare(&prompt, self.limit, self.selection.clone())?;
         let (mut prefix, mut previous) =
             if self.limit > 0 && self.rendering == TokenRendering::WithPrompt {
                 (prompt.to_vec(), generator.tokenizer.decode(&prompt)?)
@@ -734,7 +808,7 @@ impl StreamRequest for TokenStream {
             let result = generator.drive(
                 &prompt,
                 self.limit,
-                selector,
+                &mut selector,
                 step,
                 &|| control.cancelled(),
                 |mut event, tokenizer, visible| {
@@ -777,5 +851,18 @@ impl super::StreamRunner<super::FiniteModel> {
             super::FiniteModel::Tensors(model) => Ok(&mut model.0),
             _ => bail!("prepare the v3 logits program to start token generation"),
         })
+    }
+}
+
+impl super::TensorModel {
+    /// Borrow the same logits owner used for raw and streamed calls.
+    pub fn generator(&mut self, key: &str) -> Result<TextGenerator<'_>> {
+        self.0.generator(key)
+    }
+    pub fn generation_budget(&self) -> Result<Budget> {
+        let super::Backend::Program(owner) = &self.0.backend else {
+            bail!("select a v3 logits program")
+        };
+        Ok(owner.finite_budget())
     }
 }

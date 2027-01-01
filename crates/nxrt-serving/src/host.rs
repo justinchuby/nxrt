@@ -349,8 +349,8 @@ impl<R: StreamRequest> PreparedStream<R> {
 
 #[derive(Clone)]
 pub struct PreparedModel(Lease<StreamRunner<FiniteModel>>);
-/// Inputs for a graph that returns a complete tool reply. The graph owns
-/// token generation, so the caller cannot override sampling or token limits.
+/// Request history and tool authority for either complete replies or logits.
+/// Only the logits path accepts sampling options and a generation limit.
 #[derive(serde::Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ToolTurn {
@@ -360,7 +360,79 @@ pub struct ToolTurn {
     pub parallel_tool_calls: Option<bool>,
 }
 
+impl ToolTurn {
+    fn prepare(
+        self,
+        dialect: nxrt_metadata::ToolProtocol,
+    ) -> Result<(
+        crate::ChatCompletionRequest,
+        crate::tool_protocol::ToolProtocol,
+        nxrt_engine::ToolCallPolicy,
+    )> {
+        let protocol = crate::tool_protocol::ToolProtocol::from_resolved(dialect);
+        let mut request = crate::ChatCompletionRequest::new(self.messages);
+        request.tools = Some(self.tools);
+        request.tool_choice = self.tool_choice;
+        request.parallel_tool_calls = self.parallel_tool_calls;
+        crate::tool_protocol::validate_request(&request, Some(&protocol), None)?;
+        let policy = crate::tool_protocol::request_policy(&request, Some(&protocol))?;
+        Ok((request, protocol, policy))
+    }
+}
+
 impl PreparedModel {
+    /// Apply the package's chat template and the caller's tool authority to
+    /// the resident logits program. No provisional calls leave the worker.
+    pub async fn generate_tools(
+        &self,
+        interface: String,
+        turn: ToolTurn,
+        limit: usize,
+        selection: nxrt_engine::pipeline::program::SelectionRequest,
+        limits: nxrt_model_io::TemplateLimits,
+    ) -> Result<(
+        nxrt_engine::application::GeneratedTokens,
+        nxrt_engine::application::tools::ToolReply,
+    )> {
+        let (cancel, receiver) = tokio::sync::oneshot::channel::<()>();
+        let result = self
+            .0
+            .with(move |worker| {
+                worker.call(move |model| {
+                    let FiniteModel::Tensors(model) = model else {
+                        bail!("prepare the logits program for tool generation")
+                    };
+                    let budget = model.generation_budget()?;
+                    let mut generator = model.generator(&interface)?;
+                    let dialect = generator.tool_protocol()?;
+                    let (request, protocol, policy) = turn.prepare(dialect)?;
+                    let rendered = protocol.render(&request)?;
+                    let messages = request
+                        .messages
+                        .iter()
+                        .map(|message| {
+                            crate::prompt::template_message(message, None, Some(dialect))
+                        })
+                        .collect::<Result<Vec<_>>>()?;
+                    let prompt =
+                        generator.encode_chat(&messages, rendered.tools_json.as_deref(), limits)?;
+                    generator.generate_tools(
+                        &prompt,
+                        limit,
+                        selection,
+                        policy,
+                        budget,
+                        nxrt_engine::GenerationControl::from_cancellation_probe(move || {
+                            cancel.is_closed()
+                        }),
+                    )
+                })
+            })
+            .await;
+        drop(receiver);
+        result
+    }
+
     /// Render and validate on the owner thread. Dropping the future cancels
     /// uncommitted work. The caller controls any subsequent tool invocation.
     pub async fn tool_reply(
@@ -375,14 +447,7 @@ impl PreparedModel {
                     let FiniteModel::Tools(model) = model else {
                         bail!("select a chat tools interface")
                     };
-                    let protocol =
-                        crate::tool_protocol::ToolProtocol::from_resolved(model.protocol());
-                    let mut request = crate::ChatCompletionRequest::new(turn.messages);
-                    request.tools = Some(turn.tools);
-                    request.tool_choice = turn.tool_choice;
-                    request.parallel_tool_calls = turn.parallel_tool_calls;
-                    crate::tool_protocol::validate_request(&request, Some(&protocol), None)?;
-                    let policy = crate::tool_protocol::request_policy(&request, Some(&protocol))?;
+                    let (request, protocol, policy) = turn.prepare(model.protocol())?;
                     let rendered = protocol.render(&request)?;
                     let prompt = crate::prompt::build_prompt_with_tool_prefix(
                         &request,

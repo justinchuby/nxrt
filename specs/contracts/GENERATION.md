@@ -35,6 +35,7 @@ package assets to use when the caller supplies messages. For example,
 chat:
   template: chat/default.jinja
   tool_template: chat/tool_use.jinja
+  tool_protocol: {identity: tagged-json, version: v1}
   bos_token: "<s>"
   eos_token: "</s>"
   add_special: false
@@ -55,7 +56,21 @@ VM operations. The stream also checks the encoded prompt token ceiling.
 The driver sets `add_generation_prompt` and renders once before generation.
 Structural media inputs require a media-capable program. Missing templates
 fail explicitly. A raw text or ID prompt does not request template rendering.
-Tool definitions affect prompt formatting only. The caller owns tool execution.
+Definitions in ordinary chat affect prompt formatting only. To interpret
+output, select the explicit `chat.tool_protocol` declaration and supply a
+separate request policy to `TextGenerator::generate_tools`. The serving
+equivalent is `PreparedModel::generate_tools` on the same resident tensor
+program. The caller retains authority over tool execution.
+
+For automatic choice, an ordinary answer remains valid. For a required or
+named tool, the driver compiles the wire grammar and the offered parameter
+schemas together. A single request owns the catalog used by both the
+logit mask and the final parser. The grammar runs before sampling filters.
+A conflicting constraint, unsupported forced protocol or absent name
+fails before the first graph call. Generation keeps provisional output
+private and returns a validated reply with the selected IDs. Truncating
+a call or failing publication discards the turn. See the
+[tool protocol contract](TOOL_PROTOCOLS.md).
 
 ## Bind one logits program
 
@@ -154,6 +169,9 @@ the lowest valid token ID among equal maxima. Reject nonfinite valid
 scores. Never select a padding column. Stop at the request bound or first
 stop ID. Report the selected stop ID and terminal status to the caller,
 omit it from generated text and do not feed it back automatically.
+Decoded grammars test whether the visible prefix can finish, including
+any retained decoder bytes. The spelling of a stop ID cannot satisfy a
+missing grammar suffix, even if the tokenizer renders that ID as text.
 For scores [0, 4, 4] select ID 1. With stop IDs [2], scores [0, 1, 4]
 yield terminal ID 2, unchanged text and no additional consumed input. A zero
 generation budget validates the prompt, row bounds and selection policy,

@@ -218,3 +218,39 @@ fn workflow_sampling_json_replays_the_three_token_mobile_fixture() -> Result<()>
     assert_eq!(run(Default::default())?, [1, 1, 1, 1]);
     Ok(())
 }
+
+#[test]
+fn program_stop_is_a_boundary_even_when_its_spelling_is_visible() -> Result<()> {
+    for pattern in ["b", "bend"] {
+        let mut selector = bind(
+            json!({"select":"greedy"}),
+            SelectionRequest {
+                constraint: Some(GenerateConstraint::Regex {
+                    pattern: pattern.into(),
+                    prefix: String::new(),
+                }),
+                ..Default::default()
+            },
+        )?;
+        let mut scores = [1., 2., 0., 10.];
+        assert_eq!(
+            selector.select(&mut scores, &ProcessorContext::default())?,
+            (1, false)
+        );
+        let result = selector.select(
+            &mut [1., 2., 0., 10.],
+            &ProcessorContext {
+                step: 1,
+                generated_tokens: &[1],
+                generated_text: "b",
+                ..Default::default()
+            },
+        );
+        if pattern == "b" {
+            assert_eq!(result?, (3, true));
+        } else {
+            assert!(result.is_err());
+        }
+    }
+    Ok(())
+}

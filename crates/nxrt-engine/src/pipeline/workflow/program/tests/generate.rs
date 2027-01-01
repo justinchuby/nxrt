@@ -302,6 +302,7 @@ fn chat_assets_are_confined_and_checked_before_publication() -> Result<()> {
     let binding = nxrt_metadata::program::generation::Chat {
         template: "dialog.jinja".into(),
         tool_template: None,
+        tool_protocol: None,
         add_special: false,
         parse_special: false,
         bos_token: None,
