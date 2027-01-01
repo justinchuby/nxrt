@@ -220,3 +220,28 @@ The other runs produced 96. Results are specific to this prefix length
 and prompt. A separate experiment pairing repeated routes in the Q4_K
 gate raised three-row GPU time from 13.49 to 14.27 ms before attention
 fusion. That experiment was discarded.
+
+## Reuse transient outputs across alternating row counts
+
+After the Q4_K scale extraction change, a CPU sample still showed
+repeated zero filling during verification. A single spare per port
+evicted the previous size whenever the row count changed. Keeping one
+additional exact size per transient port with a pressure reclaimer
+trades idle memory for fewer allocations. A larger backing with a
+shorter view caused two-row downloads to rise from 163,872 to
+128,024,608 bytes in a discarded experiment.
+
+Using the same M5 Ultra setup and 12 warm Function runs per mode,
+each 96-token result matched the corresponding baseline in IDs,
+publication sizes and counters.
+
+| Mode | Before tok/s | After tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| MTP greedy | 111.82 | 128.73 | 51.39 | 789 |
+| MTP categorical | 99.00 | 119.27 | 51.46 | 848 |
+| DFlash2 greedy | 40.96 | 48.96 | 48.67 | 1989 |
+
+DFlash2 uses the earlier baseline above, so its delta includes intervening
+kernel changes. In separate full greedy MTP traces, three-row GPU time
+changed little (12.82 to 12.77 ms). Downloads remained 245,792 bytes
+for three rows and 163,872 for two. The saving is primarily on the host.

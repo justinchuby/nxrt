@@ -139,8 +139,8 @@ impl NativeDecodeSession {
 
     /// Single centralized release point for all per-step `StepTransient`
     /// pooled UMA outputs retained on `NativeDecodeSession`. Must be invoked
-    /// before entering `run_with_shared_state` so the 1-slot-per-port pool
-    /// never misses and reallocates multi-hundred-MiB UMA buffers.
+    /// before entering `run_with_shared_state` so the next step can reuse
+    /// idle allocations of the requested verification width.
     pub(in super::super) fn release_step_transient_buffers(&mut self) {
         self.last_verify_traces = None;
     }

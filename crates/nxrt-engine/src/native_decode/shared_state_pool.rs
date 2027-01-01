@@ -11,7 +11,7 @@ use crate::{ProcessorAllocationScope, ProcessorExternalAdmission};
 /// weak references, so neither keeps an idle pool alive after decoder drop.
 pub(super) struct Pool<A: PooledBacking = Allocation> {
     recycler: Arc<Recycler<A>>,
-    _registration: Option<PressureRegistration>,
+    registration: Option<PressureRegistration>,
 }
 
 struct Recycler<A: PooledBacking> {
@@ -33,7 +33,7 @@ impl<A: PooledBacking + Send + 'static> Pool<A> {
         };
         Ok(Self {
             recycler,
-            _registration: registration,
+            registration,
         })
     }
 }
@@ -89,7 +89,7 @@ impl PooledBacking for Allocation {
 /// - [`SlotLifetime::StepTransient`]: session-internal per-step scratch outputs
 ///   (e.g., `verify_gdn_trajectory.*`) that MUST be dropped via
 ///   `release_step_transient_buffers()` before the next forward enters
-///   `run_with_shared_state`, otherwise the 1-slot-per-port pool suffers a
+///   `run_with_shared_state`, otherwise the output pool suffers a
 ///   silent multi-hundred-MiB UMA reallocation and page-fault stall.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SlotLifetime {
@@ -106,8 +106,14 @@ pub(super) struct PoolStats {
     pub(super) stale_transient_leaks: u64,
 }
 
+#[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
+enum Spare {
+    Current(usize),
+    PreviousWidth(usize),
+}
+
 struct Slots<A: PooledBacking> {
-    spare: HashMap<usize, PooledBuffer<A>>,
+    spare: HashMap<Spare, PooledBuffer<A>>,
     /// Active `StepTransient` leases keyed by output port slot: `(port_name, count)`.
     transient_leases: HashMap<usize, (String, usize)>,
     stats: PoolStats,
@@ -201,7 +207,23 @@ impl<A: PooledBacking> PooledBuffer<A> {
     ) -> anyhow::Result<Self> {
         let reusable = pool.and_then(|pool| {
             let mut guard = pool.recycler.slots.lock().ok()?;
-            let candidate = guard.spare.remove(&slot);
+            let mut candidate = guard.spare.remove(&Spare::Current(slot));
+            // Alternating verification widths need exact backing sizes for
+            // direct device binding. Rotate at most one older width per
+            // transient slot, only when idle storage is pressure-reclaimable.
+            // Drop returns the active width to Current after its last loan.
+            if lifetime == SlotLifetime::StepTransient
+                && pool.registration.is_some()
+                && candidate
+                    .as_ref()
+                    .is_none_or(|b| b.backing().byte_len() != bytes)
+            {
+                let older = guard.spare.remove(&Spare::PreviousWidth(slot));
+                if let Some(current) = candidate {
+                    guard.spare.insert(Spare::PreviousWidth(slot), current);
+                }
+                candidate = older;
+            }
             if let Some(mut buffer) = candidate {
                 if buffer.backing().byte_len() == bytes {
                     guard.stats.hits = guard.stats.hits.saturating_add(1);
@@ -290,7 +312,9 @@ impl<A: PooledBacking> Drop for PooledBuffer<A> {
                 state.transient_leases.remove(&slot);
             }
         }
-        if let std::collections::hash_map::Entry::Vacant(entry) = state.spare.entry(slot) {
+        if let std::collections::hash_map::Entry::Vacant(entry) =
+            state.spare.entry(Spare::Current(slot))
+        {
             // Parked buffers store `recycle: None` so clearing or dropping
             // `spare` while holding the mutex can never re-enter `Drop`.
             entry.insert(Self {
@@ -444,6 +468,48 @@ mod tests {
         fn byte_len(&self) -> usize {
             self.bytes
         }
+    }
+
+    #[test]
+    fn alternating_transient_widths_keep_two_exact_backings_and_reclaim_both() -> anyhow::Result<()>
+    {
+        let scope = ProcessorAllocationScope::standalone(4096);
+        let pool = Pool::new(&scope)?;
+        let next = AtomicUsize::new(0);
+        let take = |bytes| {
+            PooledBuffer::acquire(
+                Some(&pool),
+                7,
+                "trace",
+                SlotLifetime::StepTransient,
+                bytes,
+                || {
+                    Ok(TestBacking {
+                        id: next.fetch_add(1, Ordering::Relaxed),
+                        bytes,
+                    })
+                },
+            )
+        };
+        for (bytes, expected) in [
+            (512, 0),
+            (768, 1),
+            (512, 0),
+            (768, 1),
+            (1024, 2),
+            (768, 1),
+            (512, 3),
+        ] {
+            let buffer = take(bytes)?;
+            assert_eq!(buffer.backing().id, expected);
+            assert_eq!(buffer.backing().bytes, bytes);
+            drop(buffer);
+            verify_transient_buffers_released(Some(&pool))?;
+        }
+        assert_eq!(stats(&pool).hits, 3);
+        assert_eq!(pool.recycler.on_pressure(Tier::Host, u64::MAX)?, 768 + 512);
+        assert_eq!(take(512)?.backing().id, 4);
+        Ok(())
     }
 
     #[test]
