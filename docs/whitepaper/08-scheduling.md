@@ -1,6 +1,6 @@
 # 8 · Scheduling a changing machine
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:13:27-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 **Design target.** The examples and timelines in this chapter describe
 how coordination should work. The [current serving paths](../server/PARALLEL_SERVING.md)
@@ -91,12 +91,13 @@ yield an accelerator between windows. Closing the synthesizer cannot free
 a weight another model still uses. The app supplies intent. A shared
 Resource Manager connects otherwise independent models to the same budgets.
 
-Imagine deleting the HTTP server. The last gigabyte is still contested.
-That is why [model hosting](../architecture/decisions/hosting.md) belongs
-in a reusable library. The Model Host keeps models available across calls.
-The scheduler picks the next ready step. The Resource Manager can still
-decline its reservation. Two models may both *plan* to use the last
-gigabyte. Only one can hold an exclusive grant for it at a time.
+The phone has this problem even when it runs the entire assistant in
+process. That is why [model hosting](../architecture/decisions/hosting.md)
+lives in a reusable library. While the Model Host keeps both models
+available, the scheduler can pick recognition as the next ready step. If
+speech synthesis still holds an exclusive grant for the workspace, the
+Resource Manager must decline a conflicting reservation until the grant is
+released.
 
 The distinction gives us a test. Pause the speaker halfway through a
 reply and let the user speak again. Can recognition make progress while
@@ -148,11 +149,11 @@ mixture-of-experts model has repeatedly used a small set of weights. The
 runtime has learned to keep them on the GPU. A tool now returns a long
 compiler log. Was keeping those weights a good decision?
 
-The answer depends on what happens next. Perhaps the same experts remain
-useful. Perhaps the log activates a different set and the old copies now
-crowd out the workspace needed to read it. Even with identical routes,
-one transfer can serve a thousand prompt rows while the next decode step
-has just one. An access count alone misses that distinction.
+A log can activate a different set of experts, leaving the old weights
+occupying space the prompt needs for workspace. Even if the routes stay
+the same, a single transfer during prefill might serve a thousand prompt
+rows. During decode it might serve just one. Counting accesses would give
+both transfers the same weight.
 
 ```text
 While building the runtime              While running the model

@@ -1,15 +1,16 @@
 # 7 · State outlives a call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:57:07-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
-A coding assistant has read a repository. It generates a tool call and
-waits. The tool returns a long log. The user then asks to explore two
-different fixes from the same point.
+A coding assistant reads a repository and runs a tool. By the time the
+tool returns a long log, the user wants to explore two fixes starting from
+that point.
 
-The useful object is the history that both alternatives can safely continue.
-A pointer to the decoder's buffers leaves important questions unanswered.
-Who owns it while the tool runs? Can one branch overwrite a page the other
-still reads? What happens if verification accepts only part of a proposal?
+Suppose we give both branches a pointer to the decoder's buffers. As soon
+as the first branch appends a token, it might overwrite a page the other
+branch still needs. To make the fork safe we have to say which version of
+the history each branch can read, including who keeps the original alive
+while the tool runs.
 
 ## Give a state version a name
 

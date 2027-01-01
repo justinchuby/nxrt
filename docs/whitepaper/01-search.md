@@ -1,29 +1,28 @@
 # 1 · What are we optimizing?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:43:06-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
-On Friday evening, you ask three agents to make the same model run faster
-on a laptop. By Monday, one has rewritten a matrix kernel,
-one has cached its inputs, and one has moved half the work into model load.
-Each reports a faster benchmark.
+On Friday evening, you ask three agents to make a model run faster on a
+laptop. By Monday you have three patches and three encouraging benchmark
+reports. You try the changes together on a short job you run every
+morning. It takes longer than it did on Friday.
 
-Which changes should we keep?
+The clue is in the benchmark harness. It starts the clock after loading
+the model. One patch moved half the work into that interval, which your
+morning job pays for every time it runs.
 
-The first may mishandle an uncommon input shape. The second may keep a
-previous user's data alive. The third may be an excellent trade for a server
-and a terrible one for a tool that runs once and exits. Even if each change
-is sound in isolation, two of them may compete for the same memory.
-
-As the cost of producing candidates falls, the ability to answer this
-question becomes a larger part of the work.
+You still have a rewritten matrix kernel and a cache of its inputs to
+review. Before shipping them together, you need to know whether the kernel
+handles uncommon shapes and whether the cache can retain a previous user's
+data. Even if both pass review, the kernel's workspace may compete with
+the cache for memory.
 
 ## Software engineering as a constrained optimization problem
 
-**Three proposals, one shipping decision.** The architect defines what
-must hold and which trade-offs matter. The agents can explore independently.
-The evaluator tests the program people would actually run, including
-interactions between changes. Measure speed and memory alongside
-compatibility, complexity and performance on unfamiliar workloads.
+It took a weekend to produce the candidates. Deciding which combination to
+ship requires information we could have collected long before Friday,
+including how often the laptop loads the model and how much memory it can
+spare. The diagram shows where those facts enter the search.
 
 ```mermaid
 flowchart TD
@@ -44,10 +43,10 @@ flowchart TD
   E -->|reviewed improvement| R["New integrated baseline"]
 ```
 
-Imagine a slider for every decision we could revisit. One chooses a tile
-size. Another swaps a dense array for a page table. A third deletes a
-cache and all the code that keeps it coherent. The last two sliders can
-change which other sliders even exist.
+Choosing a tile size feels like turning a dial. Deleting the cache changes
+the search itself. All the decisions about how to keep its contents
+coherent disappear along with it. Replacing a dense array with a page
+table opens up new choices about allocation.
 
 Write $P$ for one complete program, including its algorithms, data
 structures, configuration and dispatch rules. Let $\mathcal{P}(A)$ be the
@@ -105,7 +104,9 @@ the [trade-offs](03-evaluation.md) directly.
 
 ## Who is the optimizer?
 
-**A candidate can lose twice.** A contract violation excludes it immediately. A correct candidate can still lose on cost or on workloads kept out of the search.
+In the laptop example, the cache drops out of consideration if it leaks
+data between users. Moving work into model load remains a perfectly legal
+option. Its value depends on how often people start the application.
 
 ```mermaid
 flowchart TD
@@ -143,9 +144,11 @@ single counterexample could save a year of maintaining the wrong design.
 ## What the architect contributes
 
 An instruction such as “speed up this model” leaves the optimizer free to
-change the meaning of success. The architect must identify which behavior
-must survive, which costs matter, which decisions can move independently and
-which measurements will reveal a regression.
+change the meaning of success. The architect can specify the
+invariants in a contract and leave the implementation open. For the
+laptop, that means deciding up front how to weigh cold launches and
+requiring the evaluator to time them from the moment the user starts
+the program.
 
 Our hypothesis is that this work compounds. Once a contract and an
 independent evaluator exist, a more capable agent can revisit the same

@@ -1,14 +1,14 @@
 # 6 · The cost of a prepared call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:23:20-08:00`
 
-Imagine hand-writing the inner loop of a model. The weights are already
-packed. The buffer offsets are known. The loop calls a handful of tuned
-kernels. A general runtime should be able to approach that cost when it
-has the same information.
+Imagine writing a model's inner loop by hand. You would probably pack the
+weights once and work out where each buffer goes before entering the loop.
+With those decisions out of the way, the loop might consist of a handful
+of calls to tuned kernels.
 
-**Compile what is stable. Bind what changes.** The interesting question is
-how much work can safely leave the repeated call.
+To see how close a general runtime can come to that cost, follow one
+expression from the graph to the calls that execute it.
 
 ## Give the backend room
 
@@ -28,28 +28,28 @@ portable graph → required validation → eligible region
                        call A bindings      call B bindings
 ```
 
-An operator describes computation. A kernel implements it. A configuration
-selects a packing strategy, tile size or worker count. A different vector
-instruction rarely justifies a new operator. Likewise, an EP can compile
-a whole region without naming every possible fusion in the shared graph.
+Changing the tile size or worker count usually requires only a different
+kernel configuration. Even a change of vector instruction set can leave
+the operator's meaning and its place in the graph untouched.
 
-Consider `MatMul → Add → SiLU`. One provider dispatches the three operations
-separately. A second writes a typed fused call into its private graph. A
-third keeps the same graph and binds the three-node region directly to a
-handwritten kernel. A fourth compiles a partition. All four owe a second
-reader of the sum its original value. An implementation that cannot produce
-it must choose a smaller region or decline.
+Consider `MatMul → Add → SiLU`. If another part of the graph reads the
+sum, a fused kernel that returns only the activation would silently lose
+an output. The provider can shrink the region or keep the original three
+calls. Where fusion is legal, it can record a typed private operator, bind
+the region directly to a handwritten kernel, or hand the partition to a
+compiler.
 
-**The region is the unit we optimize. A private operator is one way to
-represent it.** Inspect the [actual dispatch](../architecture/FUSION.md#choose-how-to-execute-a-region)
-before counting a fusion as a win.
+NXRT lets the provider optimize the whole region. To see whether a private
+operator saved any work, inspect the [actual
+dispatch](../architecture/FUSION.md#choose-how-to-execute-a-region). A
+single node can still launch three kernels.
 
-We borrow three ideas from compiler design. Lower progressively. Check that
-the final implementation is legal even when optional rewrites decline.
-Plan storage after understanding which values must remain visible. A shared
-JIT, intermediate language for loops or scheduling DSL would need to justify
-its cost independently. A sequence of calls to handwritten kernels is a
-perfectly useful compilation result.
+A provider can lower the region in stages. Once it knows which
+intermediate values callers can observe, it can plan storage for them. The
+final plan must remain legal even if every optional rewrite declines. For
+a backend with good handwritten kernels, compilation can end with a
+sequence of calls to those kernels. Introducing a shared JIT or a language
+for scheduling loops would need a measurable benefit beyond that baseline.
 
 ## When does preparation pay off?
 

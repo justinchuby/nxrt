@@ -1,6 +1,6 @@
 # 4 · Designing the optimizer
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 Suppose we give a hundred agents the same profiler trace. If all of them
 rewrite the hottest loop, we have bought a hundred attempts at one idea.
@@ -138,17 +138,15 @@ to account for variation in agent decisions and measurements. Charge the
 budget for contract authoring, rejected attempts, hardware time, review,
 integration and repairs within a predefined observation window.
 
-A patch can be split into ten without changing the program. Its score
-must stay the same if the delivered result and cost of getting there
-are unchanged. Use patch counts to study the process. Measure the result
-on independent workloads with the same objective for both teams, even
-if one team changes its internal architecture. When the objectives have
-no agreed exchange rate, report the changes side by side.
+Splitting a patch into ten commits leaves the score unchanged as long as
+the delivered program and the cost of producing it stay the same. To
+compare teams that choose different architectures, evaluate their
+integrated programs on the same independent workloads. Report trade-offs
+separately where the teams have no agreed exchange rate.
 
-A team that deletes a troublesome cache in one patch can beat a team that
-merges fifty optimizations. A team that writes a decisive test today may
-only win next month. **The time horizon we choose determines whether the
-optimizer gets credit for making future work easier.**
+The choice of $B$ matters. A regression test written on Friday may first
+catch a bad patch the following month. An experiment that ends on Monday
+will charge the team for writing the test and miss the benefit.
 
 ### Improving the optimizer itself
 

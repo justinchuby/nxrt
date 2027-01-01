@@ -1,6 +1,6 @@
 # 3 · What counts as an improvement?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 A laptop application loads a model, answers one question and exits. A server
 keeps the same model resident for days. Both teams ask us to make inference
@@ -44,16 +44,16 @@ Both bars use the same scale. Negative values favor B.*
 
 ## Software overfitting
 
-The example above shows how a benchmark can misrepresent its users
-before an agent has changed a single line. Now let the agent use that
-benchmark to decide which changes survive, week after week.
+We could fix the benchmark by sampling real launches. A subtler problem
+appears when we give an agent the same sample every week and let the score
+decide which patches survive.
 
-At first it removes work that every caller pays for. Later it moves more
-work into startup, retains larger buffers and specializes for the shapes
-that happen to appear in the suite. Each patch earns its place on the
-same evidence. Eventually the suite gets faster while unfamiliar
-workloads get slower. This is **software overfitting**. The optimizer
-can learn the peculiarities of a test rig without ever seeing its name.
+Suppose the sample happens to contain very few short prompts. Moving a
+little more work into startup earns a small win. Next week a larger
+persistent buffer pays off on the same long prompts. Over many rounds the
+program becomes increasingly well suited to an accident of sampling. We
+call this **software overfitting**. The agent never needed to know which
+prompts were in the suite.
 
 ![Development cost keeps falling. Cost on independent workloads reaches a minimum at candidate four and then rises.](figures/software-overfitting.svg)
 
