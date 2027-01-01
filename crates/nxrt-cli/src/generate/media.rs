@@ -226,19 +226,12 @@ impl MediaArgs {
     ) -> Result<nxrt_engine::application::Inputs> {
         use nxrt_engine::application::{Argument, Inputs, Tensor};
         ensure!(
-            self.class_label.is_empty()
-                && self.control_image.is_empty()
+            self.control_image.is_empty()
                 && self.mask_image.is_empty()
-                && self.source_image.is_empty()
-                && self.source_latent.is_none()
-                && self.strength.is_none()
                 && (conditioned
                     || (self.negative_prompt.is_none()
-                        && self.guidance_scale.is_none()
                         && self.t5_tokens.is_none()
                         && self.start_sample.is_none()))
-                && self.frames.is_none()
-                && self.output_frames.is_none()
                 && self.decode_batch_size.is_none(),
             "unsupported media controls for the selected sampling program"
         );
@@ -294,7 +287,8 @@ impl MediaArgs {
             ("audio_samples", samples),
             ("width", self.width),
             ("height", self.height),
-            ("batch", self.batch),
+            ("batch", self.batch.or(self.frames)),
+            ("output_frames", self.output_frames),
         ] {
             if let Some(n) = n {
                 inputs.insert(key.into(), Argument::Tensor(Tensor::from_i64(&[], &[n])?));
@@ -305,6 +299,25 @@ impl MediaArgs {
             inputs.insert(
                 "guidance_scale".into(),
                 Argument::Tensor(Tensor::from_f32(&[], &[scale])?),
+            );
+        }
+        if !self.class_label.is_empty() {
+            inputs.insert(
+                "class_labels".into(),
+                Argument::Tensor(Tensor::from_i64(
+                    &[self.class_label.len()],
+                    &self.class_label,
+                )?),
+            );
+        }
+        if let Some(strength) = self.strength {
+            ensure!(
+                strength > 0.0 && strength <= 1.0,
+                "--strength must be in (0, 1]"
+            );
+            inputs.insert(
+                "strength".into(),
+                Argument::Tensor(Tensor::from_f32(&[], &[strength])?),
             );
         }
         Ok(inputs)
@@ -493,19 +506,30 @@ pub(super) fn render(
         &config.onnx_load_limits,
     )? {
         use nxrt_engine::application::{ApplicationModel, TensorEntry};
-        let noise_shape = |app: &ApplicationModel| match app.io().inputs.get("noise") {
+        let port_shape = |app: &ApplicationModel, key: &str| match app.io().inputs.get(key) {
             Some(nxrt_engine::application::Input::Tensor { port, .. }) => Some(port.shape.clone()),
             _ => None,
         };
         let options = &args.media_generation;
-        let entry = args
+        let interfaces = &inspection.declaration().document().interfaces;
+        let source = if options.noise.is_some() {
+            "supplied"
+        } else {
+            "seeded"
+        };
+        let named = args
             .workflow
-            .as_deref()
-            .unwrap_or(if options.noise.is_some() {
-                "supplied"
-            } else {
-                "seeded"
-            });
+            .as_ref()
+            .map(|name| format!("{name}_{source}"));
+        let entry = match (args.workflow.as_deref(), named.as_deref()) {
+            (Some(key), Some(peer))
+                if !interfaces.contains_key(key) && interfaces.contains_key(peer) =>
+            {
+                peer
+            }
+            (Some(key), _) => key,
+            _ => source,
+        };
         let view = inspection
             .declaration()
             .document()
@@ -534,21 +558,19 @@ pub(super) fn render(
             !video || options.batch.is_none(),
             "a video contains ordered frames, omit --batch"
         );
-        let mut adapters = inspection
-            .declaration()
-            .document()
-            .interfaces
+        ensure!(
+            video || (options.frames.is_none() && options.output_frames.is_none()),
+            "frame controls require video output"
+        );
+        let adapters: Vec<_> = interfaces
             .iter()
             .filter(|(_, v)| {
                 v.program.as_ref() == Some(&program)
                     && v.contract.as_deref() == Some(nxrt_metadata::program::prompts::CONTRACT)
-            });
-        let adapter = adapters.next().map(|(id, _)| id.clone());
-        ensure!(
-            adapters.next().is_none(),
-            "ambiguous prompt interfaces for {program}"
-        );
-        let prompt = media_prompt(prompt, adapter.is_some())?;
+            })
+            .map(|(key, _)| key.clone())
+            .collect();
+        let prompt = media_prompt(prompt, !adapters.is_empty())?;
         let target = if audio {
             TensorEntry::Program(program)
         } else {
@@ -564,14 +586,51 @@ pub(super) fn render(
         }
         let mut inputs = options.sampling_inputs(
             delivery.as_ref().map(|a| a.format()),
-            noise_shape(&app).as_deref(),
-            adapter.is_some(),
+            port_shape(&app, "noise").as_deref(),
+            !adapters.is_empty(),
         )?;
-        if let (Some(key), GeneratePrompt::Text(text)) = (adapter, prompt) {
-            inputs.extend(
-                app.prompts(&key)?
-                    .encode(&text, options.negative_prompt.as_deref())?,
+        if let GeneratePrompt::Text(text) = prompt {
+            for key in adapters {
+                for (name, arg) in app
+                    .prompts(&key)?
+                    .encode(&text, options.negative_prompt.as_deref())?
+                {
+                    ensure!(
+                        inputs.insert(name.clone(), arg).is_none(),
+                        "ambiguous prompt binding for {name}"
+                    );
+                }
+            }
+        }
+        let mut add_source = |name: &str, tensor: Value| -> Result<()> {
+            use nxrt_engine::application::{Argument, Tensor};
+            let shape = tensor
+                .shape()
+                .iter()
+                .copied()
+                .map(usize::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            inputs.insert(
+                name.into(),
+                Argument::Tensor(Tensor::from_f32(&shape, tensor.as_slice_f32()?)?),
             );
+            Ok(())
+        };
+        if let Some(path) = &options.source_latent {
+            let shape = port_shape(&app, "source_latent")
+                .context("select a latent edit program for --source-latent")?;
+            let contract = nxrt_metadata::TensorContract::new("float32", shape);
+            add_source(
+                "source_latent",
+                read_media_tensor(path, "source_latent", "--source-latent", &contract)?,
+            )?;
+        }
+        if !options.source_image.is_empty() {
+            ensure!(
+                app.io().inputs.contains_key("source_image"),
+                "select an image edit program for --source-image"
+            );
+            add_source("source_image", source_pixels(&options.source_image, false)?)?;
         }
         profile.phase("model load", start.elapsed());
         let start = Instant::now();
@@ -856,6 +915,24 @@ mod tests {
         assert!(
             matches!(&inputs["height"],Argument::Tensor(t) if t.dtype==DataType::Int64 && t.shape.is_empty())
         );
+        args.class_label = vec![2, 7];
+        args.guidance_scale = Some(2.5);
+        let labels = args.sampling_inputs(None, None, false)?;
+        assert!(
+            matches!(&labels["class_labels"], Argument::Tensor(t) if t.dtype == DataType::Int64 && t.shape == [2])
+        );
+        assert!(labels.contains_key("guidance_scale"));
+        args.class_label.clear();
+        args.frames = Some(5);
+        args.output_frames = Some(2);
+        args.strength = Some(0.5);
+        let edit = args.sampling_inputs(None, None, true)?;
+        for key in ["batch", "output_frames", "strength"] {
+            assert!(edit.contains_key(key));
+        }
+        args.strength = Some(0.0);
+        assert!(args.sampling_inputs(None, None, true).is_err());
+        args.strength = None;
         args.audio_samples = Some(4);
         assert!(args.sampling_inputs(None, None, false).is_err());
         Ok(())

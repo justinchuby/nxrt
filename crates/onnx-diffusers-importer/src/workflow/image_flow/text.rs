@@ -1,15 +1,24 @@
 //! Image flow prompt encoding and conditioning shared across denoising steps.
+use super::program::MetaResult;
+use super::sampling::{Components, bind};
 use super::*;
 use crate::tokenizer::TokenizerMode;
+use nxrt_metadata::program::{
+    Names,
+    builder::{Body, Value as Handle},
+};
 use nxrt_mobius::builder::Input;
 use nxrt_mobius::models::diffusion::policy;
 use std::num::NonZeroUsize;
 
 pub(super) struct Text {
     pub tokens: usize,
-    pub assets: PromptAssets,
-    pub workflow: WorkflowBuilder,
-    pub steps: Vec<WorkflowStep>,
+    pub assets: Vec<tokenizer::PromptTokenizer>,
+    paired: Vec<(&'static str, usize)>,
+    clips: Vec<(&'static str, &'static str, &'static str, &'static str)>,
+    t5: Option<(&'static str, usize, String)>,
+    video: bool,
+    attention: bool,
     pub max_batch: usize,
 }
 
@@ -96,7 +105,6 @@ pub(super) fn encode(
     model: &Component,
     o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    mut wf: WorkflowBuilder,
     stages: &mut Vec<Stage>,
 ) -> Result<Text> {
     let limits = o.graph_limits;
@@ -105,11 +113,11 @@ pub(super) fn encode(
     let mut assets = Vec::new();
     let mut g = GraphBuilder::new(limits);
     let f = DataType::Float32;
-    let mut feeds = Vec::new();
+
     let mut towers = Vec::new();
-    let mut padding = None;
+    let mut t5 = None;
     let mut paired = Vec::new();
-    let active = |name: &str| format!("active_{name}");
+
     let groups = g.symbol("groups")?;
 
     let mut attention = None;
@@ -196,21 +204,14 @@ pub(super) fn encode(
                 graph: tower.graph,
                 weights: tower.weights,
             });
-            feeds.extend([(hidden, hidden), (pool, pool)]);
+
             Ok((
                 seq,
                 width,
                 projection,
                 g.input(hidden, f, vec![groups, seq.into(), width.into()])?,
                 g.input(pool, f, vec![groups, projection.into()])?,
-                invoke(
-                    name,
-                    [
-                        ("input_ids", active(ids).as_str()),
-                        ("attention_mask", active("clip_mask").as_str()),
-                    ],
-                    [("hidden_states", hidden), ("text_embeds", pool)],
-                ),
+                (name, ids, hidden, pool),
             ))
         };
         let (seq, w1, p1, h1, a, first) = clip(false)?;
@@ -225,15 +226,6 @@ pub(super) fn encode(
             .checked_add(w2)
             .and_then(|w| joint.checked_sub(w))
             .context("CLIP width exceeds SD3 joint attention width")?;
-        let ids = contract("int64", &[rows, seq])?;
-        wf = wf
-            .application_input("input_ids", "input_ids", ids.clone())
-            .application_input("input_ids_2", "input_ids_2", ids.clone())
-            .literal_input(
-                "clip_mask",
-                ids,
-                LiteralValue::Elements(vec![ScalarValue::Integer(1); seq * rows]),
-            );
         paired.extend([("input_ids", seq), ("input_ids_2", seq), ("clip_mask", seq)]);
         towers.extend([first, second]);
         let clips = concat(&mut g, &h1, &h2, 2)?;
@@ -268,31 +260,18 @@ pub(super) fn encode(
         } = caption_tower(root, index, o, admission, joint)?;
         let input = tokenizer.input;
         assets.push(tokenizer);
-        let ids = contract("int64", &[rows, len])?;
-        wf = wf.application_input(input, input, ids);
         paired.push((input, len));
-        let selected = active(input);
-        wf = t5_control(wf, default)?;
+        t5 = Some((input, default, output));
         let graph = if profile.discrete() {
             policy::compact_caption_text(limits, len, tokenizer::T5_EOS)?
         } else {
             policy::caption_text(limits, len, tokenizer::T5_EOS, !sd3)?
         };
         stages.push(Stage::policy("padding", graph));
-        padding = Some(invoke(
-            "padding",
-            [("input_ids", selected.as_str()), ("length", "t5_tokens")],
-            [("tokens", "caption_ids"), ("mask", "t5_mask")],
-        ));
-        towers.push(invoke(
-            "t5",
-            [("input_ids", "caption_ids"), ("attention_mask", "t5_mask")],
-            [(output.as_str(), "caption")],
-        ));
         let length = g.symbol("t5_length")?;
         stages.push(stage);
         let caption = g.input("caption", f, vec![groups, length, joint.into()])?;
-        feeds.push(("caption", "caption"));
+
         if let Some((context, pool, seq)) = clips {
             (
                 concat(&mut g, &context, &caption, 1)?,
@@ -302,7 +281,7 @@ pub(super) fn encode(
         } else {
             let mask = g.input("mask", DataType::Int64, vec![groups, length])?;
             let mask = g.ops().cast(&mask, f)?;
-            feeds.push(("mask", "t5_mask"));
+
             if profile.discrete() {
                 // Latte truncates both captions to the positive prompt's
                 // visible length. Mask those same keys on the requested grid.
@@ -330,24 +309,12 @@ pub(super) fn encode(
     ensure!(o.batch <= max_batch, "caption batch exceeds token budget");
     let graph = policy::caption_groups(limits, &paired)?;
     stages.push(Stage::policy("caption_groups", graph));
-    let mut inputs = vec![("scale", "guidance_scale")];
-    inputs.extend(paired.iter().map(|&(name, _)| (name, name)));
-    let names = paired
-        .iter()
-        .map(|&(name, _)| active(name))
-        .collect::<Vec<_>>();
-    let mut outputs = vec![("enabled", "cfg_enabled")];
-    outputs.extend(names.iter().map(|name| (name.as_str(), name.as_str())));
-    wf = wf.step(invoke("caption_groups", inputs, outputs));
-    if let Some(step) = padding {
-        wf = wf.step(step);
-    }
     let video = profile == Profile::Latte;
     let indices = if video {
         None
     } else {
         let batch = g.input("batch", DataType::Int64, vec![])?;
-        feeds.push(("batch", "actual_batch"));
+
         Some(policy::conditioning_rows(
             &mut g.ops(),
             &context,
@@ -364,26 +331,138 @@ pub(super) fn encode(
     let attention = attention.map(&mut repeat).transpose()?;
     let pool = pool.map(repeat).transpose()?;
     g.output("context", &context)?;
-    let mut outputs = vec![("context", "encoder_hidden_states")];
     if let Some(mask) = attention {
         g.output("attention", &mask)?;
-        outputs.push(("attention", "encoder_attention_mask"));
     }
     if let Some(pool) = pool {
         g.output("pool", &pool)?;
-        outputs.push(("pool", "pooled_projections"));
     }
     stages.push(Stage::policy("join_text", g.finish()?));
-    towers.push(invoke("join_text", feeds, outputs));
+
     Ok(Text {
         tokens,
-        workflow: wf,
-        steps: towers,
+        assets,
+        paired,
+        clips: towers,
+        t5,
+        video,
+        attention: profile.discrete(),
         max_batch,
-        assets: PromptAssets {
-            files: assets,
-            copies: 1,
-            guided: true,
-        },
     })
+}
+
+impl Text {
+    pub(super) fn inputs(&self, body: &mut Body) -> MetaResult<Names<Handle>> {
+        use nxrt_metadata::program::{Constant, Dim, Dtype, Scalar, TensorType};
+        let mut args = Names::new();
+        for &(key, n) in &self.paired {
+            let shape = vec![Dim::Fixed(2), Dim::Fixed(n as u64)];
+            let value = if key == "clip_mask" {
+                body.constant(
+                    key,
+                    Constant {
+                        dtype: Dtype::Int64,
+                        shape,
+                        fill: Scalar::Number(1.into()),
+                    },
+                )?
+            } else {
+                body.input(
+                    key,
+                    TensorType {
+                        dtype: Dtype::Int64,
+                        shape,
+                    },
+                )?
+            };
+            args.insert(key.into(), value);
+        }
+        if let Some((_, n, _)) = &self.t5 {
+            args.insert(
+                "t5_tokens".into(),
+                body.input_spec(
+                    "t5_tokens",
+                    nxrt_metadata::program::Input {
+                        dtype: Dtype::Int64,
+                        shape: vec![],
+                        default: Some(Scalar::Number((*n as u64).into())),
+                        present_as: None,
+                    },
+                )?,
+            );
+        }
+        Ok(args)
+    }
+
+    pub(super) fn condition(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        mut args: Names<Handle>,
+        scale: &Handle,
+        batch: &Handle,
+    ) -> MetaResult<(Handle, Names<Handle>)> {
+        let length = args.remove("t5_tokens");
+        args.insert("scale".into(), scale.clone());
+        let active = |key: &str| format!("active_{key}");
+        let outputs =
+            std::iter::once("enabled".into()).chain(self.paired.iter().map(|(key, _)| active(key)));
+        let group = body.invoke(&parts["caption_groups"], args, outputs)?;
+        let mut join = Names::new();
+        if !self.video {
+            join.insert("batch".into(), batch.clone());
+        }
+        if let (Some((key, _, out)), Some(length)) = (&self.t5, length) {
+            let pad = body.invoke(
+                &parts["padding"],
+                bind([("input_ids", &group[&active(key)]), ("length", &length)]),
+                ["tokens".into(), "mask".into()],
+            )?;
+            let text = body.invoke(
+                &parts["t5"],
+                bind([
+                    ("input_ids", &pad["tokens"]),
+                    ("attention_mask", &pad["mask"]),
+                ]),
+                [out.clone()],
+            )?;
+            join.insert("caption".into(), text[out].clone());
+            if self.clips.is_empty() {
+                join.insert("mask".into(), pad["mask"].clone());
+            }
+        }
+        for &(stage, key, hidden, pool) in &self.clips {
+            let clip = body.invoke(
+                &parts[stage],
+                bind([
+                    ("input_ids", &group[&active(key)]),
+                    ("attention_mask", &group["active_clip_mask"]),
+                ]),
+                ["hidden_states".into(), "text_embeds".into()],
+            )?;
+            join.extend(bind([
+                (hidden, &clip["hidden_states"]),
+                (pool, &clip["text_embeds"]),
+            ]));
+        }
+        let mut ports = vec![("context", "encoder_hidden_states")];
+        if self.attention {
+            ports.push(("attention", "encoder_attention_mask"));
+        }
+        if !self.clips.is_empty() {
+            ports.push(("pool", "pooled_projections"));
+        }
+        let result = body.invoke(
+            &parts["join_text"],
+            join,
+            ports.iter().map(|(key, _)| (*key).into()),
+        )?;
+        Ok((
+            group["enabled"].clone(),
+            ports
+                .into_iter()
+                .map(|(from, to)| (to.into(), result[from].clone()))
+                .collect(),
+        ))
+    }
 }

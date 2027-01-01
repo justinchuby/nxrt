@@ -1,6 +1,8 @@
 //! Class- or caption-conditioned image and video transformers with a framewise RGB codec.
 use super::*;
+mod program;
 mod text;
+use nxrt_metadata::program::resolve::ResolvedPackage;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum Profile {
@@ -72,7 +74,7 @@ pub fn import_conditioned_image_flow(
     text_tokens: usize,
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     assemble(root, Captions::Flow(text_tokens), admission, o)
 }
 
@@ -82,7 +84,7 @@ pub fn import_conditioned_patch(
     text_tokens: usize,
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     assemble(root, Captions::Patch(text_tokens), admission, o)
 }
 
@@ -91,7 +93,7 @@ pub(super) fn assemble(
     captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
     mut o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     let cfg = o.config_limits;
     let index: Index = read_json(&root.join("model_index.json"), cfg)?;
     let profile = index.profile;
@@ -236,30 +238,25 @@ pub(super) fn assemble(
     };
     let step = grid.step(shape);
     let mut stages = Vec::new();
-    let mut wf = WorkflowBuilder::new();
+
     if let Some(scale) = o.guidance_scale {
         ensure!(scale.is_finite(), "expected finite guidance");
-        wf = guidance_control(wf, scale)?;
+        stages.push(Stage::policy(
+            "finite_guidance",
+            nxrt_mobius::models::diffusion::policy::finite_guidance(limits)?,
+        ));
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
     // Size admission from the joint caption length before drawing noise.
     // Run the encoders only after the schedule validates the actual batch.
-    let (text_tokens, assets, caption_steps, image_batch) = if dit {
-        let mut port = contract("int64", &[1])?;
-        port.shape[0] = TensorDimension::Symbol("label_count".into());
-        wf = wf.application_input("class_labels", "class_labels", port);
-        (0, None, Vec::new(), ImageBatch::ClassLabels)
+    let (text_tokens, text, image_batch) = if dit {
+        (0, None, ImageBatch::ClassLabels)
     } else if let Some(tokens) = text_tokens {
-        (tokens, None, Vec::new(), ImageBatch::Fixed)
+        (tokens, None, ImageBatch::Fixed)
     } else {
-        let text = text::encode(root, &index, &model, &o, admission.clone(), wf, &mut stages)?;
-        wf = text.workflow;
-        (
-            text.tokens,
-            Some(text.assets),
-            text.steps,
-            ImageBatch::SharedPrompt(text.max_batch),
-        )
+        let text = text::encode(root, &index, &model, &o, admission.clone(), &mut stages)?;
+        let batch = ImageBatch::SharedPrompt(text.max_batch);
+        (text.tokens, Some(text), batch)
     };
     let spatial = ImageGeometry {
         batch: if video {
@@ -276,14 +273,24 @@ pub(super) fn assemble(
         max_side,
         time_id_rows: None,
     };
-    let requests = noise::spatial_requests(
-        WorkflowBuilder::new(),
-        &o,
-        request_shape,
-        spatial,
-        sampling_grid,
-        &mut stages,
-    )?;
+    stages.push(Stage::policy("draw_noise", spatial.draw(limits)?));
+    stages.push(sampling::index_stage(limits)?);
+    if let Some((source, _)) = edit {
+        stages.push(Stage::policy(
+            "text_grid",
+            sampling_grid()?.build_with_geometry(limits, None, Some(spatial))?,
+        ));
+        stages.push(Stage::policy(
+            "latent_geometry",
+            spatial.source_geometry(limits, EditSource::Latent)?,
+        ));
+        if matches!(source, EditSource::Rgb) {
+            stages.push(Stage::policy(
+                "source_geometry",
+                spatial.source_geometry(limits, source)?,
+            ));
+        }
+    }
     let prepare_graph = |guided| {
         if midpoint {
             shape.prepare_midpoint(limits, guided)
@@ -300,16 +307,6 @@ pub(super) fn assemble(
         Stage::policy("prepare", prepare_graph(guided)?),
         Stage::policy("solver", solver),
     ]);
-    let mut requests = requests.map_primary_and_latent(|request| {
-        scheduled(
-            request,
-            o.steps,
-            &grid,
-            Some(spatial),
-            edit.map(|(_, s)| s),
-            "sampling_grid",
-        )
-    })?;
     stages.push(Stage::policy(
         "sampling_grid",
         grid.build_with_geometry(
@@ -319,7 +316,10 @@ pub(super) fn assemble(
         )?,
     ));
     if video {
-        wf = select_output_frames(wf, &mut stages, limits, frames, false)?;
+        stages.push(Stage::policy(
+            "frame_selection",
+            nxrt_mobius::models::diffusion::policy::frame_selection(limits, frames, false)?,
+        ));
         stages.push(Stage::policy(
             "latent_frames",
             nxrt_mobius::models::diffusion::policy::latent_frames(limits, channels)?,
@@ -333,18 +333,6 @@ pub(super) fn assemble(
                 dim("num_embeds_ada_norm")?,
             )?,
         ));
-        wf = wf.step(invoke(
-            "label_groups",
-            [
-                ("labels", "class_labels"),
-                ("batch", "actual_batch"),
-                ("scale", "guidance_scale"),
-            ],
-            [("enabled", "cfg_enabled"), ("active", "active_labels")],
-        ));
-    }
-    for step in caption_steps {
-        wf = wf.step(step);
     }
     let geometry = FlowGeometry {
         batch: batch
@@ -370,7 +358,7 @@ pub(super) fn assemble(
             admission.clone(),
             crate::patch::Prediction::Noise {
                 extent: [height, width],
-                masked: assets.is_some(),
+                masked: text.is_some(),
             },
         )?
     } else {
@@ -388,45 +376,30 @@ pub(super) fn assemble(
             true,
         )?
     };
-    let mut feeds = vec![("sample", "sample"), ("timestep", "time")];
+
     if let Some(graph) = positions {
         stages.push(if discrete {
             Stage::policy("patch_positions", graph)
         } else {
             Stage::bind("patch_positions", graph, &component.weights)?
         });
-        let mut outputs = vec![("positions", "positions")];
-        if video {
-            outputs.push(("temporal_positions", "temporal_positions"));
-        }
-        feeds.extend_from_slice(&outputs);
-        wf = wf.step(invoke(
-            "patch_positions",
-            [("latent", "initial_noise")],
-            outputs,
-        ));
     }
     let primary = Stage::learned("transformer", component)?;
-    for (name, port) in primary.ports()?.inputs {
-        let input = match name.as_str() {
-            "sample" | "timestep" | "positions" | "temporal_positions" => continue,
-            "class_labels" if dit => {
-                feeds.push(("class_labels", "active_labels"));
-                continue;
+    let mut states = nxrt_metadata::program::Names::new();
+    if !dit && text.is_none() {
+        let (ports, _) =
+            nxrt_mobius::assembly::program::tensor_ports(&primary.graph, primary.name)?;
+        for (name, mut ty) in ports {
+            match name.as_str() {
+                "sample" | "timestep" | "positions" | "temporal_positions" => continue,
+                "encoder_hidden_states" => {
+                    ty.shape[1] = nxrt_metadata::program::Dim::Fixed(text_tokens as u64)
+                }
+                "pooled_projections" => {}
+                _ => bail!("unsupported conditioning input {name}"),
             }
-            "encoder_hidden_states" => "encoder_hidden_states",
-            "encoder_attention_mask" if assets.is_some() => "encoder_attention_mask",
-            "pooled_projections" => "pooled_projections",
-            _ => bail!("unsupported flow conditioning {name}"),
-        };
-        if assets.is_none() {
-            let mut port = port;
-            if input == "encoder_hidden_states" {
-                port.shape[1] = TensorDimension::Fixed(i64::try_from(text_tokens)?);
-            }
-            wf = wf.application_input(input, input, port);
+            states.insert(name, ty);
         }
-        feeds.push((input, input));
     }
     let (decoder, encoder) = crate::vae::Codec {
         source: &vae,
@@ -444,15 +417,16 @@ pub(super) fn assemble(
         Some(f),
     )?;
     if edit.is_some() {
-        requests = edit_initialization(
-            requests,
-            &mut stages,
-            limits,
-            decode,
-            spatial.batch,
-            "initial_noise",
-            EditEncoder::bind(encoder, &decoder, image)?,
-        )?;
+        use nxrt_mobius::models::diffusion::policy::schedule;
+        let init = if video {
+            schedule::initialize_clip(limits, decode)?
+        } else {
+            schedule::initialize(limits, decode, true)?
+        };
+        stages.push(Stage::policy("add_noise", init));
+        if let Some(encoder) = EditEncoder::bind(encoder, &decoder, image)? {
+            encoder.register(&mut stages, limits, decode)?;
+        }
     }
     ensure!(
         sd3 || decoder.shift_factor == 0.,
@@ -494,71 +468,15 @@ pub(super) fn assemble(
         normalize,
         transform("pixels", limits, &image, 0.5, 0.5, true)?,
     ]);
-    let positive = if guided && (dit || assets.is_some()) {
+    if guided && (dit || text.is_some()) {
         stages.push(Stage::policy("prepare_positive", prepare_graph(false)?));
-        Some(prepare("prepare_positive"))
-    } else {
-        None
-    };
-    let (wf, model) = register_stages(wf, primary, stages)?;
-    let prediction = invoke("transformer", feeds, [("noise_pred", "prediction")]);
-    let state = noise::latent_contract(&request_shape, spatial.batch)?;
-    let mut pixels = spatial_contract(&image, "image", spatial.batch.dynamic())?;
-    if video {
-        pixels.shape[0] = TensorDimension::Symbol("decoded_frames".into());
     }
-    let wf = if midpoint {
-        wf.state("previous", state_cell(state.clone(), "initial_noise"))
-    } else {
-        wf
-    };
-    let wf = wf
-        .state("state", state_cell(state, "initial_noise"))
-        .output_raw("image", rgb_output(pixels, video))
-        .step(denoising_loop(
-            prediction,
-            guided.then_some("guidance_scale"),
-            positive,
-            midpoint,
-        )?);
-    let (wf, source) = if video {
-        // Keep the complete state for all temporal attention. Avoid a full
-        // latent gather when the decoder consumes every frame.
-        let select = invoke(
-            "latent_frames",
-            [("latent", "state"), ("selected", "selected_frames")],
-            [("frames", "selected_latent")],
-        );
-        (
-            wf.step(choose(
-                "decode_subset",
-                vec![select],
-                vec![],
-                [("decode_latent", "selected_latent", "state")],
-            )),
-            "decode_latent",
-        )
-    } else {
-        (wf, "state")
-    };
-    let wf = wf
-        .step(invoke("normalize", [("x", source)], [("y", "latent")]))
-        .step(invoke("vae", [("latent", "latent")], [("image", "raw")]))
-        .step(invoke("pixels", [("x", "raw")], [("y", "rgb")]))
-        .emit("image", "rgb", WorkflowEmitMode::Replace);
-    finish_image(
-        model,
-        image_programs(
-            wf.build()?,
-            requests,
-            if dit {
-                Generation::Class
-            } else if video {
-                Generation::Video
-            } else {
-                Generation::Text
-            },
-        )?,
-        assets,
-    )
+    program::Recipe {
+        spatial,
+        request_shape,
+        midpoint,
+        text,
+        states,
+    }
+    .finish(primary, stages, &o)
 }

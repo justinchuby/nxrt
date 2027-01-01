@@ -332,6 +332,9 @@ impl<'a> Frame<'a> {
         for op in block {
             self.tick()?;
             match op {
+                Instruction::Bind { source, dest } => {
+                    self.set(*dest, self.get(*source)?.clone())?
+                }
                 Instruction::CheckExtent {
                     value,
                     axis,
