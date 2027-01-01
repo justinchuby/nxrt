@@ -1,4 +1,71 @@
 use super::*;
+use nxrt_engine::{
+    application::{ApplicationModel, Tensor as Native, TensorEntry},
+    pipeline::program::{Budget, Committed},
+};
+use nxrt_metadata::program::Names;
+use nxrt_model_io::program::{self, Product};
+
+fn export(path: &Path, model: &Product) -> Result<()> {
+    check_components(model);
+    program::write(model, path, ModelFormat::Binary, WeightExport::External)
+}
+fn open(path: &Path, entry: &str) -> Result<ApplicationModel> {
+    ApplicationModel::open_tensors(path, Default::default(), TensorEntry::Program(entry.into()))
+}
+fn run(app: &mut ApplicationModel, entry: &str, args: Names<Native>) -> Result<Committed> {
+    app.call(
+        &TensorEntry::Program(entry.into()),
+        args,
+        Budget {
+            instructions: 1024,
+            events: 0,
+            bytes: 32 << 20,
+        },
+        &|| false,
+    )
+}
+fn calls(product: &Product, out: &Committed) -> Names<usize> {
+    let components = product.metadata().unwrap().components();
+    assert_eq!(components.len(), out.invocations.len());
+    components
+        .iter()
+        .zip(&out.invocations)
+        .map(|((name, _), count)| (name.clone(), *count))
+        .collect()
+}
+fn initial(n: usize) -> Result<Native> {
+    Ok(Native::from_f32(&[1, n, 4], &values(n * 4))?)
+}
+fn conditions(n: usize) -> Result<Names<Native>> {
+    Ok([
+        ("noise".into(), initial(n)?),
+        (
+            "context_latents".into(),
+            Native::from_f32(&[1, n, 8], &values(n * 8))?,
+        ),
+        (
+            "encoder_hidden_states".into(),
+            Native::from_f32(&[1, 3, 10], &values(30))?,
+        ),
+    ]
+    .into())
+}
+fn embeddings(n: usize) -> Result<Names<Native>> {
+    Ok([
+        ("noise".into(), initial(n)?),
+        (
+            "lyric_hidden_states".into(),
+            Native::from_f32(&[1, 4, 6], &values(24))?,
+        ),
+        (
+            "text_hidden_states".into(),
+            Native::from_f32(&[1, 2, 6], &values(12))?,
+        ),
+    ]
+    .into())
+}
+
 fn checkpoint(dtype: &str) -> TempDir {
     let root = tempdir().unwrap();
     write(
@@ -215,7 +282,7 @@ fn low_precision_audio_keeps_float_request_ports() -> Result<()> {
 }
 
 #[test]
-fn ace_waveform_reloads_one_workflow_for_multiple_lengths_and_steps() -> Result<()> {
+fn ace_waveform_reloads_one_program_for_multiple_lengths_and_steps() -> Result<()> {
     let dir = checkpoint("F32");
     let root = dir.path();
     let file = "transformer/config.json";
@@ -236,40 +303,30 @@ fn ace_waveform_reloads_one_workflow_for_multiple_lengths_and_steps() -> Result<
     assert!(build().is_err());
     cfg["is_turbo"] = json!(true);
     write(root, file, cfg);
-    let mut engine = package(root, build()?)?;
+    let product = build()?;
+    let path = root.join("conditioned");
+    export(&path, &product)?;
+    let mut engine = open(&path, "conditions")?;
     let mut previous = None;
     for (n, steps) in [(8usize, None), (9, Some(3i64)), (8, Some(1)), (8, Some(2))] {
-        let mut req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&values(n * 4), &[1, n as i64, 4])?,
-                )
-                .with_input(
-                    "context_latents",
-                    Tensor::from_slice_f32(&values(n * 8), &[1, n as i64, 8])?,
-                )
-                .with_input(
-                    "encoder_hidden_states",
-                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-                );
+        let mut args = conditions(n)?;
         if let Some(v) = steps {
-            req = req.with_input("steps", Tensor::from_slice_i64(&[v], &[])?);
+            args.insert("steps".into(), Native::from_i64(&[], &[v])?);
         }
-        let out = engine.run_pipeline_outputs(req)?;
-        let calls = engine.component_invocations();
+        let out = run(&mut engine, "conditions", args)?;
+        let calls = calls(&product, &out);
         for id in ["sampling_grid", "layout", "vae", "normalize"] {
             assert_eq!(calls[id], 1, "{id}");
         }
         for id in ["prepare", "transformer", "solver"] {
-            assert_eq!(calls[id], steps.unwrap_or(2) as u64, "{id}");
+            assert_eq!(calls[id], steps.unwrap_or(2) as usize, "{id}");
         }
-        let audio = out.aggregate("audio").unwrap();
-        assert_eq!(audio.shape(), [1, 2, (6 * n - 2) as i64]);
-        let pcm = audio.to_vec_f32()?;
+        let audio = &out.values["audio"];
+        assert_eq!(audio.shape, [1, 2, 6 * n - 2]);
+        let pcm = audio.to_vec_f32();
         assert!(pcm.iter().all(|x| x.is_finite()));
         assert!((pcm.iter().copied().map(f32::abs).fold(0., f32::max) - 0.89125094).abs() < 1e-5);
-        let wav = engine.encode_audio_output(&out, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+        let wav = engine.audio("conditions")?.encode_buffered(audio, 4096)?;
         assert_eq!((wav.channels, wav.sample_rate_hz), (2, 16000));
         match steps {
             None => previous = Some(pcm),
@@ -419,14 +476,13 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
         dance::limits(),
         Arc::new(Admission),
     )?;
-    let mut engine = package(root, model)?;
+    let path = root.join("embeddings");
+    export(&path, &model)?;
+    let mut engine = open(&path, "embeddings")?;
     for n in [4, 9] {
-        let outputs = engine.run_pipeline_outputs(request(n)?)?;
-        assert_eq!(
-            outputs.aggregate("audio").unwrap().shape(),
-            [1, 2, (6 * n - 2) as i64]
-        );
-        let calls = engine.component_invocations();
+        let out = run(&mut engine, "embeddings", embeddings(n)?)?;
+        assert_eq!(out.values["audio"].shape, [1, 2, 6 * n - 2]);
+        let calls = calls(&model, &out);
         assert_eq!(calls["condition_encoder"], 1);
         assert_eq!(calls["transformer"], 2);
         assert_eq!(calls["vae"], 1);

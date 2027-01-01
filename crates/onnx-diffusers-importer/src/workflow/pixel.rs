@@ -113,50 +113,22 @@ pub fn import_ddim(
                 ]
                 .map(String::from),
             )?;
-            let rows = &schedule["rows"];
-            let final_state = body.repeat_indexed(
-                &schedule["evaluations"],
+            let final_state = sampling::denoise(
+                body,
+                &parts,
+                &schedule,
                 &repeat,
-                bind([("state", &initial)]),
-                |body, carry, index| {
-                    let step = body.invoke(
-                        &parts["index"],
-                        bind([("iteration", index)]),
-                        ["step".into()],
-                    )?;
-                    let index = &step["step"];
-                    let state = &carry["state"];
-                    let sample = body.invoke(
-                        &parts["prepare"],
-                        bind([("state", state), ("schedule", rows), ("step", index)]),
-                        ["sample".into(), "timestep".into()],
-                    )?;
-                    let noise = body.invoke(
+                &initial,
+                |body, sample, time| {
+                    let prediction = body.invoke(
                         &parts["unet"],
-                        bind([
-                            ("sample", &sample["sample"]),
-                            ("timestep", &sample["timestep"]),
-                        ]),
+                        bind([("sample", sample), ("timestep", time)]),
                         ["noise_pred".into()],
                     )?;
-                    let updated = body.invoke(
-                        &parts["solver"],
-                        bind([
-                            ("state", state),
-                            ("estimate", &noise["noise_pred"]),
-                            ("step", index),
-                            ("schedule", rows),
-                        ]),
-                        ["next_state".into()],
-                    )?;
-                    Ok(bind([("state", &updated["next_state"])]))
+                    Ok(prediction["noise_pred"].clone())
                 },
             )?;
-            let image = body.invoke(
-                &parts["pixels"],
-                bind([("x", &final_state["state"])]),
-                ["y".into()],
-            )?;
+            let image = body.invoke(&parts["pixels"], bind([("x", &final_state)]), ["y".into()])?;
             body.emit("image", &image["y"], Mode::Replace, None)
         })?;
         let source = if entry == "seeded" { "seed" } else { "noise" };

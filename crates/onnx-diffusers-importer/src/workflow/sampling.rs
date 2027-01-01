@@ -62,23 +62,7 @@ pub(super) fn inputs(
     shape: &[Dim],
     axes: &[(&str, &str, i64)],
 ) -> Result<Sampling, MetadataError> {
-    let steps = body.input_spec(
-        "steps",
-        Input {
-            dtype: Dtype::Int64,
-            shape: vec![],
-            default: Some(Scalar::Number(steps.into())),
-            present_as: None,
-        },
-    )?;
-    let repeat = body.constant(
-        "repeat",
-        Constant {
-            dtype: Dtype::Bool,
-            shape: vec![],
-            fill: Scalar::Boolean(true),
-        },
-    )?;
+    let (steps, repeat) = controls(body, steps)?;
     let seeded = entry == "seeded";
     let source = if seeded {
         body.input(
@@ -158,4 +142,72 @@ pub(super) fn bind<const N: usize>(ports: [(&str, &Value); N]) -> Names<Value> {
         .into_iter()
         .map(|(name, value)| (name.into(), value.clone()))
         .collect()
+}
+
+pub(super) fn controls(body: &mut Body, steps: i64) -> Result<(Value, Value), MetadataError> {
+    let steps = body.input_spec(
+        "steps",
+        Input {
+            dtype: Dtype::Int64,
+            shape: vec![],
+            default: Some(Scalar::Number(steps.into())),
+            present_as: None,
+        },
+    )?;
+    let repeat = body.constant(
+        "repeat",
+        Constant {
+            dtype: Dtype::Bool,
+            shape: vec![],
+            fill: Scalar::Boolean(true),
+        },
+    )?;
+    Ok((steps, repeat))
+}
+
+/// Single-state schedules share the prepare, prediction and update order.
+/// The prediction may use any component and any conditioning inputs.
+pub(super) fn denoise(
+    body: &mut Body,
+    parts: &Components,
+    schedule: &Names<Value>,
+    repeat: &Value,
+    initial: &Value,
+    predict: impl FnOnce(&mut Body, &Value, &Value) -> Result<Value, MetadataError>,
+) -> Result<Value, MetadataError> {
+    let rows = &schedule["rows"];
+    let final_state = body.repeat_indexed(
+        &schedule["evaluations"],
+        repeat,
+        bind([("state", initial)]),
+        |body, carry, index| {
+            let step = body.invoke(
+                &parts["index"],
+                bind([("iteration", index)]),
+                ["step".into()],
+            )?;
+            let index = &step["step"];
+            let state = &carry["state"];
+            let sample = body.invoke(
+                &parts["prepare"],
+                bind([("state", state), ("schedule", rows), ("step", index)]),
+                ["sample".into(), "timestep".into()],
+            )?;
+
+            let estimate = predict(body, &sample["sample"], &sample["timestep"])?;
+            let updated = body.invoke(
+                &parts["solver"],
+                bind([
+                    ("state", state),
+                    ("estimate", &estimate),
+                    ("step", index),
+                    ("schedule", rows),
+                ]),
+                ["next_state".into()],
+            )?;
+            Ok(bind([("state", &updated["next_state"])]))
+        },
+    )?;
+
+    Ok(final_state["state"].clone())
 }

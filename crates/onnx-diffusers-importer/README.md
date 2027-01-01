@@ -999,10 +999,21 @@ and waveform decoding remain external.
 
 ### ACE-Step Turbo conditioned audio
 
-Use `import_conditioned_ace_step` on the pipeline root with a default
-step count (8 for Turbo). Export the returned artifact and load the bundle
-through `Engine::from_dir`. Submit a single `PipelineGenerateRequest` with
-the following application inputs.
+Choose the import depth for the available checkpoint components. Each
+importer returns a V3 product. It selects its own entry by default and
+includes the preceding entries over the same component registry.
+
+| Importer | Default program | Additional components |
+| --- | --- | --- |
+| `import_conditioned_ace_step` | `conditions` | Transformer, schedule, solver, layout, VAE and peak normalization |
+| `import_ace_step_from_embeddings` | `embeddings` | Condition encoder |
+| `import_ace_step_from_tokens` | `tokens` | Text encoder |
+| `import_seeded_ace_step` | `seeded` | Philox draw and waveform crop |
+
+Select a program by name with `TensorEntry::Program` in
+`ApplicationModel::from_product` or `ApplicationModel::open_tensors`.
+Use a default of eight steps for Turbo. The `conditions` program accepts
+the following inputs.
 
 | Name | Type and shape | Meaning |
 | --- | --- | --- |
@@ -1013,15 +1024,16 @@ the following application inputs.
 
 The supplied frame axis determines the duration. Supply equal frame counts
 for noise and context. For the 48 kHz Turbo checkpoint, 750 frames
-produce 30 seconds. The metadata workflow constructs a normalized Euler
+produce 30 seconds. The program constructs a normalized Euler
 grid with shift 3, feeds the same time to both transformer inputs, carries
 FP32 state, transposes the final latents for Oobleck and normalizes the
-waveform to a peak of −1 dBFS. Read `audio` or use `encode_audio_output`
-for WAV. Text and condition encoding remain external. Only the distilled
+waveform to a peak of −1 dBFS. Read `audio` from `model.run(inputs)` or
+use `model.render_audio(entry, inputs)` with the same entry name for a
+buffered PCM16 WAV. Text and condition encoding remain external. Only the distilled
 Turbo profile is accepted.
 
 Use `import_ace_step_from_embeddings` to run the condition encoder once
-before sampling in the same workflow. Keep `noise` and optional `steps`.
+before sampling in the `embeddings` program. Keep `noise` and optional `steps`.
 Replace both context and encoder inputs with `text_hidden_states` (caption
 encoder output) and `lyric_hidden_states` (lyric token embeddings). Each
 is FP32 [1, tokens, text width] with independent unpadded token counts.
@@ -1030,7 +1042,7 @@ bank supply the timbre reference. The source repeats as needed to match
 the noise length. Tokenization and the text encoder remain external.
 
 Use `import_ace_step_from_tokens` to include the checkpoint's Qwen3 text
-encoder in that workflow. Supply `caption_ids` and `lyric_ids` as INT64
+encoder in the `tokens` program. Supply `caption_ids` and `lyric_ids` as INT64
 [1, tokens] arrays instead of the two embeddings. Format and tokenize each
 sequence separately with the original tokenizer and ACE-Step templates.
 Include the duration in the caption metadata and match it to the noise
@@ -1043,7 +1055,7 @@ For seed-based generation use
 `import_seeded_ace_step(root, steps, max_samples, config, weights, limits, admission)`.
 Load the package once and supply the same two ID arrays, a scalar UINT64
 `seed` and a scalar INT64 `audio_samples` per channel. Each request accepts
-1 through `max_samples` samples and can override `steps`. The workflow draws
+1 through `max_samples` samples and can override `steps`. The `seeded` program draws
 Philox noise for complete model patches, decodes the result, crops to the
 requested length and measures the peak on the retained audio. Budget for
 up to one extra patch of internal work. At 48 kHz with 1,920 samples per
