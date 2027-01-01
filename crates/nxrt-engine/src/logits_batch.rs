@@ -54,6 +54,12 @@ enum RowStorage {
     },
 }
 impl LogitsBatch {
+    pub(crate) fn dense_scores(&self) -> Option<(&[u8], usize)> {
+        let BatchStorage::Array { owner, rows, width } = &self.storage else {
+            return None;
+        };
+        Some((&owner.as_bytes()[..rows * width * size_of::<f32>()], *width))
+    }
     pub fn empty() -> Self {
         Self::from_host_rows(Vec::new())
     }

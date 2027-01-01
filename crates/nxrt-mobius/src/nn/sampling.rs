@@ -3,7 +3,7 @@
 //! can thus discard a suffix without advancing a hidden random stream.
 use super::*;
 
-#[derive(Clone, Copy, Debug)]
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Categorical {
     pub temperature: f32,
     pub temperature_last: bool,

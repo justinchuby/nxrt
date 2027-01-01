@@ -139,6 +139,7 @@ impl ArgReduction {
         input: &crate::drift::builder::Value,
         dtype: DataType,
         expected: &[usize],
+        subgroup: bool,
     ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Scalar, Tensor};
         let fail = || {
@@ -163,6 +164,26 @@ impl ArgReduction {
         let mut out = bhwc(expected).ok_or_else(fail)?;
         out[3] *= 2;
         let output = Tensor::new(out, Scalar::I32)?;
+        let [axis, minimum, last, _] = self.parameters;
+        if subgroup
+            && dtype == DataType::Float32
+            && axis == 3
+            && let [1, 1, rows, channels] = self.input
+            && out == [1, 1, rows, 2]
+            && channels >= 4096
+            && rows <= 256
+            && builder.supports_x_workgroup(32)?
+        {
+            return parallel_indices(
+                builder,
+                input,
+                output,
+                rows,
+                channels,
+                minimum != 0,
+                last != 0,
+            );
+        }
         let grid = region::builder::word_grid(
             (out[3] as usize).div_ceil(4) * 4 * (words / out[3]) as usize,
         );
@@ -498,4 +519,117 @@ fn dynamic_arg_reduction_bounds_word_counts_and_axis() {
         ));
     }
     assert!(!supports(&node, 29, &[dynamic], &[DataType::Bool]));
+}
+
+// Each subgroup scans disjoint channel slices and writes one (key, index).
+// The second dispatch reduces those pairs without rereading the source.
+fn parallel_indices(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    output: crate::drift::builder::Tensor,
+    rows: i32,
+    channels: i32,
+    minimum: bool,
+    last: bool,
+) -> Result<crate::drift::builder::Value> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let splits = (channels as u32).div_ceil(512).min(1024);
+    let partial = Tensor::new([1, 1, rows, splits as i32 * 4], Scalar::I32)?;
+    let tie = if last { ">" } else { "<" };
+    let invert = if minimum { "key = ~key;" } else { "" };
+    let mut reduce = String::new();
+    for delta in [16, 8, 4, 2, 1] {
+        reduce.push_str(&format!(
+            r#"
+  {{
+    uint k = ucl::SubGroupShuffleDown(best, {delta}u);
+    int i = ucl::SubGroupShuffleDown(index, {delta}u);
+    if (lane + {delta} < 32 && (k > best || (k == best && i {tie} index))) {{
+      best = k;
+      index = i;
+    }}
+  }}
+"#
+        ));
+    }
+    // Signed zero ties. NaN wins only in slot zero, matching the serial
+    // comparison initialized from the first value. Key zero is padding.
+    let first = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int split = ucl::GetGlobalId<0>() / 32;
+  int row = ucl::GetGlobalId<1>();
+  uint best = 0u;
+  int index = 0;
+  for (int s = split * 32 + lane; s < args.src.Slices(); s += {splits} * 32) {{
+    float4 v = args.src.Read(row, 0, s);
+    for (int j = 0; j < 4; ++j) {{
+      int i = s * 4 + j;
+      if (i >= {channels}) break;
+      uint bits = ucl::Reinterpret<float, uint>(v[j]);
+      uint mag = bits & 0x7fffffffu;
+      if (mag == 0u) bits = 0u;
+      uint key = (bits & 0x80000000u) != 0u ? ~bits : bits ^ 0x80000000u;
+      {invert}
+      if (mag > 0x7f800000u) key = i == 0 ? 0xffffffffu : 0u;
+      if (key > best || (key == best && i {tie} index)) {{
+        best = key;
+        index = i;
+      }}
+    }}
+  }}
+  {reduce}
+  if (lane == 0) {{
+    int4 value = ucl::Init<int4>(0);
+    value.x = ucl::Reinterpret<uint, int>(best);
+    value.y = index;
+    args.part.Write(value, row, 0, split);
+  }}
+}}
+"#
+    );
+    let second = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  uint best = 0u;
+  int index = 0;
+  for (int s = lane; s < {splits}; s += 32) {{
+    int4 pair = args.part.Read(row, 0, s);
+    uint key = ucl::Reinterpret<int, uint>(pair.x);
+    if (key > best || (key == best && pair.y {tie} index)) {{
+      best = key;
+      index = pair.y;
+    }}
+  }}
+  {reduce}
+  if (lane == 0) {{
+    int4 value = ucl::Init<int4>(0);
+    value.x = index;
+    args.output.Write(value, row, 0, 0);
+  }}
+}}
+"#
+    );
+    // SAFETY: one full subgroup owns each partial and each output. Both
+    // grids exactly cover the checked row count. Padding lanes never win.
+    unsafe {
+        let tmp = builder.shader(
+            &first,
+            &[(c"src", input)],
+            &[(c"part", partial)],
+            Some([32 * splits, rows as u32, 1]),
+            Some([32, 1, 1]),
+        )?;
+        let result = builder.shader(
+            &second,
+            &[(c"part", &tmp[0])],
+            &[(c"output", output)],
+            Some([32, rows as u32, 1]),
+            Some([32, 1, 1]),
+        )?;
+        Ok(result[0].clone())
+    }
 }

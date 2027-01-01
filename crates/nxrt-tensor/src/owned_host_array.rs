@@ -147,6 +147,10 @@ impl<T: HostElement> OwnedHostArray<T> {
     pub fn is_empty(&self) -> bool {
         self.length == 0
     }
+    /// Initialized logical payload, excluding any spare allocation capacity.
+    pub fn as_bytes(&self) -> &[u8] {
+        &self.backing.as_bytes()[..self.length * std::mem::size_of::<T>()]
+    }
     pub fn as_slice(&self) -> &[T] {
         // SAFETY: sealed primitives have valid zero representations and no
         // padding. Constructor checks size/alignment and initializes all bytes;

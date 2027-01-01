@@ -188,11 +188,8 @@ impl NativeDecodeSession {
                     shared_state_pool::SlotLifetime::PersistentState,
                     crate::ProcessorAllocationRole::SemanticState,
                 )
-            } else if output.name == logits_name
-                && logits_rows == 1
-                && allocator.supports_dtype(output.dtype)
-            {
-                let Some(shape) = single_row_logits_shape(&output.shape) else {
+            } else if output.name == logits_name && allocator.supports_dtype(output.dtype) {
+                let Some(shape) = shared_logits_shape(&output.shape, logits_rows) else {
                     continue;
                 };
                 (
