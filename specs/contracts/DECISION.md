@@ -40,6 +40,20 @@ Bind `tokens` plus the six distinct `set.inputs` ports. Bind `results`
 to declared program outputs and check the packaged `tokenizer` descriptor.
 Reject a missing label mask, duplicate structural target or width mismatch.
 
+The Rust SDK selects this revision with `InspectedModel::prepare_decision_set`.
+Build each `DecisionQuestion` against the prepared model's `contract()`.
+Call `decide_batch_with_control` for cancellation and publication of all
+answers together. The dynamic interface takes UTF-8 JSON byte vectors
+`state` and `questions` (an array), with encoded bytes in `media.i` by
+declared position and `spoken.i` by question index, both zero-based.
+Request any nonempty subset of these results in any order.
+
+| Result | Type | Meaning |
+| --- | --- | --- |
+| `probabilities` | float32 vector | Concatenate the rows in question order |
+| `option_counts` | int64 vector | Length of each row |
+| `prompt_tokens` | int64 scalar | Sum the usage once per actual invocation |
+
 Use the [packed fixture](../../tests/fixtures/onnx_genai_workflows/decision_sets/inference_metadata.json)
 as a migration oracle. Preserve the stateless private-host requirement.
 Validate the input policy, set recipe, execution mode, question limit,

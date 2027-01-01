@@ -4,7 +4,9 @@ use super::*;
 use crate::{GenerationBoundary, GenerationControl};
 use nxrt_metadata::DecisionSetMediaOrder;
 use std::sync::Arc;
+mod program;
 mod recipe;
+pub use program::DecisionSetModel;
 
 pub struct DecisionBatchQuestion {
     pub question: DecisionQuestion,
@@ -238,7 +240,7 @@ impl Engine {
     }
     pub fn decide_batch_with_control(
         &mut self,
-        mut request: DecisionBatchRequest,
+        request: DecisionBatchRequest,
         control: GenerationControl,
     ) -> anyhow::Result<DecisionBatchResult> {
         control.check(GenerationBoundary::BeforeWorkflowNode)?;
@@ -246,6 +248,21 @@ impl Engine {
             Arc::new(decision_contract(self.metadata())?.context(
                 "model declares no decision profile; load an authored decision v4 package",
             )?);
+        Executor::Workflow(self).evaluate(contract, request, control)
+    }
+}
+
+enum Executor<'a> {
+    Workflow(&'a mut Engine),
+    Program(&'a mut DecisionSetModel),
+}
+impl Executor<'_> {
+    fn evaluate(
+        &mut self,
+        contract: Arc<DecisionContract>,
+        mut request: DecisionBatchRequest,
+        control: GenerationControl,
+    ) -> anyhow::Result<DecisionBatchResult> {
         let set = contract.spec().set.as_ref().context("decide_batch requires an authored decision v4 set contract; use decide for independent v1-v3 questions")?;
         ensure!(
             !request.questions.is_empty(),
@@ -282,15 +299,20 @@ impl Engine {
         let media_kinds = request.media.iter().map(|m| m.kind).collect::<Vec<_>>();
         contract.admit_media(&media_kinds)?;
         let token_limit = request.limits.max_input_tokens.get().min(
-            self.effective_max_context(&GenerateOptions::default())
-                .unwrap_or(usize::MAX),
+            match self {
+                Self::Workflow(engine) => engine.effective_max_context(&GenerateOptions::default()),
+                Self::Program(_) => None,
+            }
+            .unwrap_or(usize::MAX),
         );
         ensure!(
             token_limit > 0,
             "decision effective input limit is zero; configure a positive context/input budget"
         );
-        self.workflow_runtime().validate_private_workflow_capability()
+        if let Self::Workflow(engine) = self {
+            engine.workflow_runtime().validate_private_workflow_capability()
             .context("admit the decision set's actual execution placement before allocating request tensors")?;
+        }
         let count = request.questions.len();
         let mut rows = request
             .questions
@@ -323,7 +345,13 @@ impl Engine {
             .label_output()
             .context("decision set lost its actual head output contract")?;
         let layouts = {
-            let tokenizer = self.workflow_runtime().package_tokenizer().context("decision.set recipe requires the workflow package tokenizer; declare its actual tokenizer artifact")?;
+            let tokenizer = match self {
+                Self::Program(model) => &model.tokenizer,
+                Self::Workflow(engine) => engine
+                    .workflow_runtime()
+                    .package_tokenizer()
+                    .context("declare the package tokenizer for decision.set.recipe")?,
+            };
             recipe::prepare_layouts(
                 &contract,
                 tokenizer,
@@ -343,10 +371,14 @@ impl Engine {
         // Small headers, probabilities and views need no individual credits.
         let bytes = staging_bytes(&layouts, &request)?;
         let holder = crate::engine::memory_plan::Holder::Activations;
+        let memory = match self {
+            Self::Workflow(engine) => engine.governor.memory(),
+            Self::Program(model) => model.resources.memory(),
+        };
         let _staging_memory = nxrt_memory_governor::MemoryAuthority::reserve(
-            self.governor.memory(), nxrt_memory_api::Tier::Host,
-            u64::try_from(bytes)?, holder.role(), holder.id(),
-        ).context("admit decision batch input staging; reduce set/input/media sizes or increase --host-ram-limit")?;
+            memory, nxrt_memory_api::Tier::Host, u64::try_from(bytes)?, holder.role(), holder.id(),
+        )
+        .context("admit decision batch input staging; reduce set/input/media sizes or increase --host-ram-limit")?;
         let shared_media = contract
             .media()
             .iter()
@@ -407,54 +439,58 @@ impl Engine {
         for prepared in prepared {
             control.check(GenerationBoundary::BeforeWorkflowNode)?;
             let text_tokens = prepared.ids.len();
-            let child_parent = control.clone();
-            let child = GenerationControl::new()
-                .with_checkpoint(move |boundary| child_parent.check(boundary));
-            let mut execution = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(prepared.ids),
-                options: GenerateOptions {
-                    max_new_tokens: 0,
-                    ..Default::default()
-                },
-            })
-            .with_generation_control(child);
-            for (name, value) in prepared.values {
-                execution = execution.with_input(name, value);
+            let questions = prepared.questions;
+            let options = prepared.options;
+            let outputs = match self {
+                Self::Program(model) => model.execute(prepared, &control),
+                Self::Workflow(engine) => {
+                    let child_parent = control.clone();
+                    let child = GenerationControl::new()
+                        .with_checkpoint(move |boundary| child_parent.check(boundary));
+                    let mut execution = PipelineGenerateRequest::new(GenerateRequest {
+                        prompt: GeneratePrompt::TokenIds(prepared.ids),
+                        options: GenerateOptions {
+                            max_new_tokens: 0,
+                            ..Default::default()
+                        },
+                    })
+                    .with_generation_control(child);
+                    for (name, value) in prepared.values {
+                        execution = execution.with_input(name, value);
+                    }
+                    engine
+                        .run_decision_program_outputs(&contract, execution)
+                        .map(|outputs| outputs.into_tensors())
+                }
             }
-            let outputs = self
-                .run_decision_program_outputs(&contract, execution)
-                .with_context(|| {
-                    format!(
-                        "execute decision '{}' actual set beginning at question {row_offset}",
-                        contract.profile()
-                    )
-                })?;
+            .with_context(|| {
+                format!(
+                    "execute decision '{}' set starting at question {row_offset}",
+                    contract.profile()
+                )
+            })?;
             let logits = outputs
-                .aggregate(label_output)
+                .get(label_output)
                 .context("decision set workflow omitted its actual label_logits output")?;
             ensure!(
-                logits.shape()
-                    == [
-                        i64::try_from(prepared.questions)?,
-                        i64::try_from(label_width)?
-                    ],
+                logits.shape() == [i64::try_from(questions)?, i64::try_from(label_width)?],
                 "decision label_logits '{label_output}' has shape {:?}, expected [{},{}]; repair actual head/output contract",
                 logits.shape(),
-                prepared.questions,
+                questions,
                 label_width
             );
             let probabilities = outputs
-                .aggregate(contract.output())
+                .get(contract.output())
                 .context("decision set workflow omitted calibrated probabilities")?;
             ensure!(
-                probabilities.shape() == [i64::try_from(prepared.options)?],
+                probabilities.shape() == [i64::try_from(options)?],
                 "decision set probabilities have shape {:?}, expected [{}] actual offered labels",
                 probabilities.shape(),
-                prepared.options
+                options
             );
             let values = probabilities.to_vec_f32_lossy()?;
             let mut start = 0;
-            for (local, row) in rows[row_offset..row_offset + prepared.questions]
+            for (local, row) in rows[row_offset..row_offset + questions]
                 .iter_mut()
                 .enumerate()
             {
@@ -481,7 +517,7 @@ impl Engine {
                 .prompt_tokens_output()
                 .context("decision sets require authoritative prompt_tokens output")?;
             let usage = outputs
-                .aggregate(usage_name)
+                .get(usage_name)
                 .context("decision set workflow omitted prompt token usage")?;
             ensure!(
                 usage.numel() == 1,
@@ -497,7 +533,7 @@ impl Engine {
             prompt_tokens = prompt_tokens
                 .checked_add(usage)
                 .context("decision batch usage overflow")?;
-            row_offset += prepared.questions;
+            row_offset += questions;
         }
         for (q, row) in request.questions.into_iter().zip(rows) {
             answers.push(finish_result(&contract, q.question, row, 0)?);

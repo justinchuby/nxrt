@@ -35,6 +35,102 @@ pub struct DecisionContract {
     label_output: Option<(String, usize)>,
 }
 impl DecisionContract {
+    /// Admit the recipe and byte endpoints before constructing any device session.
+    pub fn set_program(
+        binding: &crate::program::DecisionSetBinding,
+        program: &crate::program::Program,
+    ) -> Result<Self, DecisionContractError> {
+        use crate::program::{Dim, Dtype};
+        let spec = &binding.policy;
+        let set = spec
+            .set
+            .as_ref()
+            .ok_or_else(|| invalid("decision@4 requires a set recipe"))?;
+        if spec.workflow.is_some() || !spec.images.is_empty() || !spec.prompt_template.is_empty() {
+            return Err(invalid(
+                "decision@4 uses typed media and a set recipe without legacy images, workflow or prompt_template",
+            ));
+        }
+        set_contract::validate_recipe("decision@4", spec, set)?;
+        let policy = spec
+            .input_policy
+            .clone()
+            .ok_or_else(|| invalid("decision@4 requires an input policy"))?;
+        policy
+            .validate_definition(spec.max_options.get())
+            .map_err(invalid)?;
+        if spec.spoken_instructions.is_some()
+            && matches!(policy.instructions, crate::DecisionInstructions::Forbidden)
+        {
+            return Err(invalid(
+                "spoken_instructions conflicts with forbidden instructions",
+            ));
+        }
+        let mut used = std::collections::BTreeSet::from([binding.tokens.clone()]);
+        for name in set.inputs.names() {
+            if !used.insert(name.to_owned()) {
+                return Err(invalid(format!(
+                    "duplicate target {name:?}, bind distinct structural ports"
+                )));
+            }
+        }
+        let mut bytes = |key: &String| {
+            if !used.insert(key.clone()) {
+                return Err(invalid(format!("duplicate decision endpoint {key}")));
+            }
+            let input = program
+                .inputs
+                .get(key)
+                .filter(|v| v.dtype == Dtype::Uint8 && v.default.is_none())
+                .ok_or_else(|| invalid(format!("bind {key} to a required uint8 media input")))?;
+            let size = match input.shape.as_slice() {
+                [Dim::Symbol(_)] => None,
+                [Dim::Fixed(n)] if *n > 0 => Some(
+                    usize::try_from(*n)
+                        .map_err(|_| invalid("encoded media length exceeds host limits"))?,
+                ),
+                _ => return Err(invalid(format!("bind {key} to a nonempty byte vector"))),
+            };
+            Ok(crate::task_profiles::EncodedMediaInput::program_bytes(
+                key.clone(),
+                size,
+            ))
+        };
+        let media = spec
+            .media
+            .iter()
+            .map(|v| {
+                Ok(DecisionMediaInput {
+                    kind: v.kind,
+                    input: bytes(&v.input)?,
+                })
+            })
+            .collect::<Result<Vec<_>, DecisionContractError>>()?;
+        let spoken_input = spec.spoken_instructions.as_ref().map(bytes).transpose()?;
+        if used.len() != program.inputs.len() {
+            return Err(invalid("bind all decision@4 program inputs"));
+        }
+        let width = binding
+            .tokenizer
+            .vocab_size
+            .filter(|&w| w > 0)
+            .ok_or_else(|| invalid("declare positive decision label width"))?;
+        Ok(Self {
+            program: None,
+            profile: crate::program::DECISION_SET.into(),
+            input_policy: policy.into(),
+            output: binding.results.probabilities.clone(),
+            prompt_tokens_output: Some(binding.results.prompt_tokens.clone()),
+            media,
+            spoken_input,
+            spec: spec.clone(),
+            bindings: vec![],
+            sequence_length: None,
+            option_count: None,
+            label_output: Some((binding.results.label_logits.clone(), width)),
+        })
+    }
+
     /// The text driver prepares and executes a request in one call. It
     /// never accepts a prepared request from another model.
     pub fn text_program(

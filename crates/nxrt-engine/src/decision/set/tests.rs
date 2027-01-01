@@ -42,11 +42,17 @@ fn engine(root: &std::path::Path) -> Engine {
 }
 fn request(engine: &Engine, first_instruction: &str) -> DecisionBatchRequest {
     let contract = Arc::new(decision_contract(engine.metadata()).unwrap().unwrap());
-    let questions=[
-        serde_json::json!({"type":"choice","instructions":first_instruction,"criteria":{"a":"hello","b":"world"}}),
-        serde_json::json!({"type":"score","instructions":"world","criteria":["hello","world","the"]}),
-        serde_json::json!({"type":"noul","instructions":"world","criteria":{"false":"hello","true":"world"}}),
-    ].into_iter().map(|value|DecisionBatchQuestion { question:DecisionQuestion::from_value(&contract,value,NonZeroUsize::new(3).unwrap()).unwrap(),spoken:None }).collect();
+    request_for(contract, first_instruction)
+}
+fn request_for(contract: Arc<DecisionContract>, first_instruction: &str) -> DecisionBatchRequest {
+    let questions = question_values(first_instruction)
+        .into_iter()
+        .map(|value| DecisionBatchQuestion {
+            question: DecisionQuestion::from_value(&contract, value, NonZeroUsize::new(3).unwrap())
+                .unwrap(),
+            spoken: None,
+        })
+        .collect();
     DecisionBatchRequest {
         state: serde_json::json!("hello"),
         media: Vec::new(),
@@ -544,4 +550,105 @@ fn configured_render_limits_remain_typed_and_model_errors_remain_distinct() {
             .unwrap_err();
         assert!(!is_limit(&error), "{error:#}");
     }
+}
+
+fn question_values(first_instruction: &str) -> [serde_json::Value; 3] {
+    [
+        serde_json::json!({"type":"choice","instructions":first_instruction,"criteria":{"a":"hello","b":"world"}}),
+        serde_json::json!({"type":"score","instructions":"world","criteria":["hello","world","the"]}),
+        serde_json::json!({"type":"noul","instructions":"world","criteria":{"false":"hello","true":"world"}}),
+    ]
+}
+#[test]
+fn portable_decision_sets() -> anyhow::Result<()> {
+    use crate::application::InspectedModel;
+    use nxrt_session::Tensor;
+    use std::fs;
+    let doc = include_str!("../../../../../specs/contracts/examples/decision.yaml");
+    for packed in [false, true] {
+        let dir = fixture("packed", "causal", false);
+        fs::remove_file(dir.path().join("inference_metadata.json"))?;
+        let mut source = doc.replace("- the", "- hello world");
+        if !packed {
+            source = source
+                .replace(
+                    "mode: packed, max_questions: 2, spoken: reject",
+                    "mode: joint",
+                )
+                .replace("attention: causal", "attention: bidirectional");
+        }
+        fs::write(dir.path().join("inference_metadata.yaml"), source)?;
+        let config = crate::EngineConfig {
+            decode_backend: crate::EngineDecodeBackend::Native,
+            native_device: Some(crate::NativeDecodeDevice::Cpu),
+            ..Default::default()
+        };
+        use nxrt_model_io::{ModelFormat, WeightExport, program};
+        let dest = tempfile::tempdir()?;
+        let archive = dest.path().join("decision.nxrtpackage");
+        {
+            let product =
+                program::open(dir.path(), "head", Default::default(), &Default::default())?;
+            program::write(
+                &product,
+                &archive,
+                ModelFormat::Binary,
+                WeightExport::External,
+            )?;
+        }
+        dir.close()?;
+        let inspect = || InspectedModel::inspect(&archive, config.clone());
+        assert!(inspect()?.prepare_decision().is_err());
+        let mut model = inspect()?.prepare_decision_set()?;
+        let req = || request_for(model.contract().clone(), "world");
+        let request = req();
+        let retry = req();
+        let control = GenerationControl::new();
+        control.cancel();
+        assert!(model.decide_batch_with_control(request, control).is_err());
+        let (expected, usage) = reference(packed, !packed, 5, true);
+        assert_numeric(&model.decide_batch(retry)?, &expected, usage);
+        let mut dynamic = inspect()?.resolve(Some("decide"), None)?.prepare_finite()?;
+        let json = |v: &[u8]| Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![v.len()], v);
+        let state = json(br#""hello""#)?;
+        let questions = json(&serde_json::to_vec(&question_values("world"))?)?;
+        let inputs = [("state", &state), ("questions", &questions)];
+        assert!(
+            dynamic
+                .run(&inputs, &["option_counts", "option_counts"])
+                .is_err()
+        );
+        let out = dynamic.run(
+            &inputs,
+            &["option_counts", "prompt_tokens", "probabilities"],
+        )?;
+        assert_eq!(
+            out[0].try_as_host_bytes()?,
+            [2i64, 3, 2].map(i64::to_ne_bytes).concat()
+        );
+        assert_eq!(
+            out[1].try_as_host_bytes()?,
+            i64::try_from(usage)?.to_ne_bytes()
+        );
+        assert_eq!(out[2].shape, [7]);
+        for (&v, &p) in out[2]
+            .try_as_slice_f32()
+            .unwrap()
+            .iter()
+            .zip(expected.iter().flatten())
+        {
+            assert!((f64::from(v) - p).abs() < 2e-6);
+        }
+        let mut disabled = config.clone();
+        disabled
+            .disabled_workflow_drivers
+            .insert(nxrt_metadata::program::DECISION_SET.into());
+        assert!(
+            InspectedModel::inspect(&archive, disabled.clone())?
+                .prepare_decision_set()
+                .is_err()
+        );
+        InspectedModel::inspect(&archive, disabled)?.prepare_tensors(Some("main"))?;
+    }
+    Ok(())
 }

@@ -172,7 +172,7 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                 endpoints::tools(doc, view, p, &field)?,
                 format!("{field}.tokenizer"),
             )?,
-            Some(endpoints::DECISION) => {
+            Some(endpoints::DECISION_SET) => {
                 for (i, file) in endpoints::decision(doc, view, p, &field)?
                     .artifacts
                     .into_iter()

@@ -97,6 +97,44 @@ pub fn validate_embedding_tokenizer(
     Ok(())
 }
 
+/// Read the bound tokenizer and check each authored template before export or execution.
+pub fn decision_set_tokenizer(
+    product: &Product,
+    binding: &DecisionSetBinding,
+) -> Result<crate::Tokenizer> {
+    let [asset] = binding.tokenizer.artifacts.as_slice() else {
+        bail!("provide one decision tokenizer")
+    };
+    ensure!(
+        asset.format == nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
+        "provide a standalone tokenizer JSON"
+    );
+    let path = &asset.location;
+    let bytes = product
+        .assets()
+        .get(path)
+        .with_context(|| format!("include decision tokenizer {path}"))?;
+    let tokenizer = crate::Tokenizer::from_json_bytes(bytes.as_slice(), path)?;
+
+    let recipe = &binding
+        .policy
+        .set
+        .as_ref()
+        .context("provide a decision set")?
+        .recipe;
+    for piece in [
+        &recipe.shared,
+        &recipe.question,
+        &recipe.option,
+        &recipe.answer,
+    ] {
+        if let nxrt_metadata::DecisionPieceText::Rendered { template } = piece {
+            crate::ChatTemplate::from_source(template).validate_source()?;
+        }
+    }
+    Ok(tokenizer)
+}
+
 /// Validate the exact prompt and label vocabulary before publishing or running a text head.
 pub fn decision_tokenizer(
     product: &Product,
@@ -184,6 +222,12 @@ pub fn write(
         .context("publication needs an assembled program")?
         .declaration();
     for (key, view) in &checked.document().interfaces {
+        if view.contract.as_deref() == Some(DECISION_SET) {
+            let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
+            decision_set_tokenizer(product, &binding).with_context(|| {
+                format!("interfaces.{key}: validate decision set tokenizer and recipe")
+            })?;
+        }
         if view.contract.as_deref() == Some(text_decision::CONTRACT) {
             let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
             decision_tokenizer(product, &binding).with_context(|| {
