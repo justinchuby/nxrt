@@ -6,6 +6,17 @@
 nxrt import ./pipeline --package-dir image-pipeline --latent-height 64 --latent-width 64 --steps 20 --guidance-scale 7.5
 ```
 
+SD3, SD3.5, AuraFlow, PixArt Alpha and Sigma, Latte and DiT export V3
+programs. Use `seeded` for graph-generated noise and `supplied` for a noise
+tensor. An edit export makes editing the default. Select `--workflow text2image`,
+`class2image` or `text2video` for generation from the same package. RGB edit
+exports also expose `latent2image` or `latent2video` to bypass the encoder.
+The CLI selects the matching program suffix from `--seed` or `--noise`.
+Rust callers can select the full name, for example `text2image_seeded`, and
+bind tensors by name. Each prompt interface encodes one tower's inputs.
+Latte uses `batch` for the requested frame count and `output_frames` for
+a decoded subset. The CLI exposes these as `--frames` and `--output-frames`.
+
 The CLI routes unconditional `DDIMPipeline` and `DanceDiffusionPipeline`
 snapshots through `import_diffusers` with checkpoint defaults, no text
 controls and `NoiseInput::Supplied`. Use `--motion-dir` and `--frames` to

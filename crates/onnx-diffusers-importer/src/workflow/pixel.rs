@@ -131,13 +131,7 @@ pub fn import_ddim(
             let image = body.invoke(&parts["pixels"], bind([("x", &final_state)]), ["y".into()])?;
             body.emit("image", &image["y"], Mode::Replace, None)
         })?;
-        let source = if entry == "seeded" { "seed" } else { "noise" };
-        doc.project(
-            entry,
-            entry,
-            [source, "batch", "width", "height", "steps"].map(|name| (name, name)),
-            [("rgb_nchw_01", "image")],
-        )?;
+        doc.project_all_inputs(entry, entry, [("rgb_nchw_01", "image")])?;
     }
     Ok(model.finish_program(doc.finish(Default::default())?)?)
 }

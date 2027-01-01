@@ -539,6 +539,48 @@ mod resolution {
     }
 
     #[test]
+    fn conditional_input_constraints_stay_in_the_selected_arm()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut doc = builder::DocumentBuilder::new();
+        let score = doc.graph("score", "graphs/classifier.onnx")?;
+        doc.program("predict", |p| {
+            let mut shape = tensor(Dtype::Float32, &[1, 16]);
+            shape.shape[0] = Dim::Symbol("rows".into());
+            let x = p.input("features", shape)?;
+            let flag = p.input("classify", tensor(Dtype::Bool, &[]))?;
+            let fallback = p.input("fallback", tensor(Dtype::Float32, &[1, 4]))?;
+            let result = p.branch(
+                &flag,
+                |arm| arm.invoke(&score, Names::from([("x".into(), x)]), ["y".into()]),
+                |_| Ok(Names::from([("y".into(), fallback)])),
+            )?;
+            p.output("scores", materialized(&[1, 4]))?;
+            p.emit("scores", &result["y"], Mode::Replace, None)
+        })?;
+        let checked = doc.finish(Limits::default())?;
+        let resolved = checked.clone().resolve(&Graphs(|_, _| {}))?;
+        let plan = resolved.program("predict")?;
+        let input = plan.inputs["features"];
+        assert!(matches!(plan.types[input.0].shape[0], Dim::Symbol(_)));
+        let Instruction::Branch { yes, .. } = &plan.body[0] else {
+            panic!()
+        };
+        let Instruction::Bind { source, dest } = yes[0] else {
+            panic!()
+        };
+        assert_eq!(source, input);
+        assert_eq!(plan.types[dest.0].shape[0], Dim::Fixed(1));
+        assert!(
+            checked
+                .resolve(&Graphs(
+                    |_, sig| sig.inputs.get_mut("x").unwrap().shape[1] = Dim::Fixed(8)
+                ))
+                .is_err()
+        );
+        Ok(())
+    }
+
+    #[test]
     fn builder_enforces_lexical_handles_and_carries() -> Result<(), Box<dyn std::error::Error>> {
         let mut doc = builder::DocumentBuilder::new();
         let advance = doc.graph("model", "step.onnx")?;

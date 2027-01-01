@@ -293,7 +293,7 @@ pub fn import_with_audio_limit(
     }
     if image_flow::Profile::parse(class).is_some() {
         return image_flow::assemble(root, image_flow::Captions::Pipeline, admission, options)
-            .map(workflow);
+            .map(|model| DiffusersExport::Program(Box::new(model)));
     }
     if class == "StableAudioPipeline" {
         return audio::import_text_audio(root, options, admission)
@@ -1311,7 +1311,6 @@ impl ImageRequests {
 
 enum Generation {
     Text,
-    Class,
     Video,
 }
 
@@ -1336,7 +1335,6 @@ fn image_programs(
     let (generate, edit) = match generation {
         Generation::Video => ("text2video", "latent2video"),
         Generation::Text => ("text2image", "latent2image"),
-        Generation::Class => ("class2image", "latent2image"),
     };
     for (name, request) in [(generate, requests.generation), (edit, requests.latent)] {
         let Some(request) = request else { continue };
@@ -2085,46 +2083,6 @@ fn solve(base: &str, estimate: &str) -> WorkflowStep {
         ],
         [("next_state", "updated")],
     )
-}
-
-fn denoising_loop(
-    prediction: WorkflowStep,
-    scale: Option<&str>,
-    positive: Option<WorkflowStep>,
-    midpoint: bool,
-) -> Result<WorkflowStep> {
-    let (mut body, estimate) = if let Some(scale) = scale {
-        guided_prediction(prepare("prepare"), [prediction], positive, scale, [])
-    } else {
-        (vec![prepare("prepare"), prediction], "prediction")
-    };
-    let carry = WorkflowCarry {
-        cell: "state".into(),
-        initial: Some("initial_noise".into()),
-        next: "updated".into(),
-    };
-    let mut carries = vec![carry];
-    if midpoint {
-        body.push(invoke(
-            "solver",
-            [
-                ("state", "state"),
-                ("prediction", estimate),
-                ("previous", "previous"),
-                ("step", "index"),
-                ("schedule", "schedule"),
-            ],
-            [("next", "updated"), ("current", "clean")],
-        ));
-        carries.push(WorkflowCarry {
-            cell: "previous".into(),
-            initial: Some("initial_noise".into()),
-            next: "clean".into(),
-        });
-    } else {
-        body.push(solve("state", estimate));
-    }
-    sampling_loop(body, carries)
 }
 
 fn guided_prediction(

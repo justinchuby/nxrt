@@ -12,6 +12,10 @@ pub struct CarryEdge {
 }
 #[derive(Debug)]
 pub enum Instruction {
+    Bind {
+        source: Register,
+        dest: Register,
+    },
     CheckExtent {
         value: Register,
         axis: usize,
@@ -61,6 +65,7 @@ pub struct TypedPlan {
 }
 #[derive(Clone, Default)]
 struct Scope {
+    arm: Option<(usize, usize)>,
     values: Names<Register>,
     signatures: Names<usize>,
     components: Names<ComponentIndex>,
@@ -357,11 +362,42 @@ impl Compiler<'_> {
         }
         Ok(block)
     }
+    // A conditional call can constrain a captured dimension only on its
+    // selected path. Give captured tensors local names, preserving equal
+    // dimensions within this arm. Bind by reference when the path executes.
+    fn capture<'i>(
+        &mut self,
+        s: &mut Scope,
+        inputs: impl Iterator<Item = &'i Operand>,
+        block: &mut Block,
+    ) {
+        let Some((start, scope)) = s.arm else { return };
+        for input in inputs {
+            let Operand::Name(key) = input else { continue };
+            let source = s.values[key];
+            if source.0 >= start {
+                continue;
+            }
+            let mut t = self.plan.types[source.0].clone();
+            for d in &mut t.shape {
+                *d = self.shapes.root(d);
+            }
+            if t.shape.iter().any(|d| matches!(d, Dim::Symbol(_))) {
+                let dest = self.alloc(fresh(&t, scope));
+                block.push(Instruction::Bind { source, dest });
+                s.values.insert(key.clone(), dest);
+            }
+        }
+    }
     fn branch(&mut self, s: &mut Scope, b: &Branch) -> Outcome<Instruction> {
         let predicate = self.control(s, &b.when, true)?;
         let (mut left, mut right) = (s.clone(), s.clone());
-        let yes = self.block(&mut left, &b.then)?;
-        let no = self.block(&mut right, &b.r#else)?;
+        left.arm = Some((self.plan.types.len(), self.shapes.fresh()));
+        let mut yes = self.block(&mut left, &b.then)?;
+        self.capture(&mut left, b.results.values().map(|[x, _]| x), &mut yes);
+        right.arm = Some((self.plan.types.len(), self.shapes.fresh()));
+        let mut no = self.block(&mut right, &b.r#else)?;
+        self.capture(&mut right, b.results.values().map(|[_, y]| y), &mut no);
         let mut results = vec![];
         for (key, [x, y]) in &b.results {
             let expected = self.lookup(&left, x).or_else(|| self.lookup(&right, y));
@@ -448,8 +484,14 @@ impl Compiler<'_> {
             let result = (|| {
                 match step {
                     Step::Sequence(steps) => block.extend(self.block(s, steps)?),
-                    Step::Call(c) => block.extend(self.call(s, c).map_err(|e| e.at(&c.function))?),
-                    Step::Invoke(op) => block.push(self.invoke(s, op)?),
+                    Step::Call(c) => {
+                        self.capture(s, c.inputs.values(), &mut block);
+                        block.extend(self.call(s, c).map_err(|e| e.at(&c.function))?)
+                    }
+                    Step::Invoke(op) => {
+                        self.capture(s, op.inputs.values(), &mut block);
+                        block.push(self.invoke(s, op)?)
+                    }
                     Step::Branch(b) => block.push(self.branch(s, b)?),
                     Step::Loop(l) => block.push(self.repeat(s, l)?),
                     Step::Emit(e) => {

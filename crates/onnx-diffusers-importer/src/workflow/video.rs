@@ -305,20 +305,17 @@ impl Video {
         let steps = i64::try_from(o.steps)?;
         for entry in ["seeded", "supplied"] {
             let seeded = entry == "seeded";
-            let mut ports = vec![if seeded { "seed" } else { "noise" }, "steps"];
             doc.program(entry, |body| {
                 body.output("video", sampling::result(fixed(image)))?;
                 let source = sampling::source(body, seeded, &fixed(self.dims))?;
                 let (steps, repeat) = sampling::controls(body, steps)?;
                 let scale = if let Some(n) = &guidance {
-                    ports.push("guidance_scale");
                     Some(sampling::guidance_input(body, n)?)
                 } else {
                     None
                 };
                 let mut conditioning = Names::new();
                 if let Solver::Distilled { pooled } = self.solver {
-                    ports.push("pooled_projections");
                     conditioning.insert(
                         "pooled_projections".into(),
                         body.input(
@@ -330,7 +327,7 @@ impl Video {
                         )?,
                     );
                 }
-                let (caption, mask) = self.caption.inputs(body, &mut ports)?;
+                let (caption, mask) = self.caption.inputs(body)?;
                 let mut guidance = None;
                 if let Some(scale) = scale {
                     let checked = sampling::checked_scale(body, &parts, &scale)?;
@@ -395,12 +392,7 @@ impl Video {
                 )?;
                 body.emit("video", &rgb["y"], Mode::Replace, None)
             })?;
-            doc.project(
-                entry,
-                entry,
-                ports.into_iter().map(|p| (p, p)),
-                [("rgb_tchw_01", "video")],
-            )?;
+            doc.project_all_inputs(entry, entry, [("rgb_tchw_01", "video")])?;
             if let Some(tower) = &self.caption.tower {
                 doc.interface(
                     &format!("{entry}_prompts"),
@@ -424,14 +416,9 @@ fn fixed<const N: usize>(shape: [usize; N]) -> Vec<Dim> {
 }
 
 impl Caption {
-    fn inputs(
-        &self,
-        body: &mut Body,
-        ports: &mut Vec<&'static str>,
-    ) -> Result<(Handle, Option<Handle>), MetadataError> {
+    fn inputs(&self, body: &mut Body) -> Result<(Handle, Option<Handle>), MetadataError> {
         let [batch, tokens, _] = self.dimensions;
         let Some(tower) = &self.tower else {
-            ports.push("encoder_hidden_states");
             return Ok((
                 body.input(
                     "encoder_hidden_states",
@@ -443,7 +430,6 @@ impl Caption {
                 None,
             ));
         };
-        ports.push(tower.tokenizer.input);
         let shape = fixed([batch, tokens]);
         let ids = body.input(
             tower.tokenizer.input,

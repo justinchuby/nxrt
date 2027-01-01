@@ -141,12 +141,40 @@ impl DocumentBuilder {
     pub fn interface(&mut self, key: &str, view: Interface) -> Result<()> {
         insert(&mut self.doc.interfaces, "interface", key, view)
     }
-    pub fn project<'a>(
+    /// Forward every public input under its original name. Keep the output
+    /// selection explicit so that private intermediates stay private.
+    pub fn project_all_inputs<'a>(
+        &mut self,
+        key: &str,
+        program: &str,
+        outputs: impl IntoIterator<Item = (&'a str, &'a str)>,
+    ) -> Result<()> {
+        let names = self
+            .doc
+            .programs
+            .get(program)
+            .ok_or_else(|| {
+                error(format!(
+                    "programs.{program}: declare the program before projecting its inputs"
+                ))
+            })?
+            .inputs
+            .keys()
+            .cloned()
+            .collect::<Vec<_>>();
+        self.project(
+            key,
+            program,
+            names.iter().map(|s| (s.as_str(), s.as_str())),
+            outputs,
+        )
+    }
+    pub fn project<'a, 'b>(
         &mut self,
         key: &str,
         program: &str,
         inputs: impl IntoIterator<Item = (&'a str, &'a str)>,
-        outputs: impl IntoIterator<Item = (&'a str, &'a str)>,
+        outputs: impl IntoIterator<Item = (&'b str, &'b str)>,
     ) -> Result<()> {
         fn ports<'a>(
             bindings: impl IntoIterator<Item = (&'a str, &'a str)>,
