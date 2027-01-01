@@ -1551,7 +1551,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 }
                 _ => {}
             }
-            let token = if !chain.all_dynamic_passthrough_idle() {
+            let token = if !chain.all_dynamic_passthrough_idle()
+                || crate::processors::verification_presence_order(chain, options).is_some()
+            {
                 self.select_target_token_with_host_chain(
                     &mut base_logits,
                     state,
@@ -2122,7 +2124,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let sampling_ok = if options.selects_greedily() {
             chain.supports_raw_greedy_speculation_static()
         } else {
-            options.temperature > 0.0 && chain.has_static_device_transforms()
+            options.temperature > 0.0
+                && (chain.has_static_device_transforms()
+                    || crate::processors::verification_presence_order(chain, options).is_some())
         };
         let can_restore_verified_prefix = match self.execution.proposer {
             NativeProposer::GgufMtp(_) => self.session.gguf_mtp_target_is_admitted()?,
@@ -2198,6 +2202,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         // If a live dynamic-passthrough control (e.g. "End thinking") fired
         // mid-generation, force a single host-processed step instead of
         // drafting past the closing boundary.
+        let presence_order = crate::processors::verification_presence_order(chain, options);
         let live_control_active = !chain.all_dynamic_passthrough_idle();
         let max_draft = if live_control_active {
             0
@@ -2317,7 +2322,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 .clock
                 .begin_forward(prompt_len, state.prefix_cache_hit_len);
             let t0 = phase_profile.then(std::time::Instant::now);
-            let token = if live_control_active {
+            let token = if live_control_active || presence_order.is_some() {
                 let mut row = self
                     .session
                     .decode_next_logits(&[anchor], base)?
@@ -2445,8 +2450,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let forward = if let Some(candidate) = prepared_target {
             candidate.install(self.session, &verify_batch)?
         } else {
-            self.session
-                .verify_forward(&verify_batch, base, options, chain, &state.rng)?
+            self.session.verify_forward(
+                &verify_batch,
+                base,
+                options,
+                chain,
+                &context_tokens,
+                &state.rng,
+            )?
         };
         drop(_verification);
         state.clock.finish_forward();
@@ -2469,13 +2480,30 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 state.rng.commit_verification(options, k, count);
                 (count, token)
             }
-            VerifyForward::Logits(rows) => {
+            VerifyForward::Logits(mut rows) => {
                 anyhow::ensure!(
                     rows.len() == verify_batch.len(),
                     "native single-forward verify returned {} logits rows for {} tokens",
                     rows.len(),
                     verify_batch.len()
                 );
+                let temperature_last = presence_order
+                    .or_else(|| crate::processors::device_portable_temperature_last(chain))
+                    .unwrap_or(false);
+                if presence_order.is_some() {
+                    crate::native_decode::visit_prefixes(
+                        &context_tokens,
+                        &draft_tokens,
+                        rows[0].len(),
+                        |r, seen| {
+                            let row = rows.row_mut(r)?;
+                            for &id in seen {
+                                row[id as usize] -= options.presence_penalty;
+                            }
+                            Ok(())
+                        },
+                    )?;
+                }
                 // Recheck live dynamic-passthrough control (e.g. "End thinking") after
                 // the GPU verify forward completes: if armed mid-forward, reject draft
                 // proposals and select from row 0 through the full host ProcessorChain.
@@ -2493,7 +2521,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     &rows,
                     &draft_tokens,
                     options,
-                    crate::processors::device_portable_temperature_last(chain).unwrap_or(false),
+                    temperature_last,
                     &mut state.rng,
                 )? {
                     result
@@ -2504,8 +2532,6 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     }
                     (accepted, sample_greedy(&rows[accepted]))
                 } else {
-                    let temperature_last =
-                        crate::processors::device_portable_temperature_last(chain).unwrap_or(false);
                     let mut params = nxrt_ir::sample_logits::DeviceSampleParams {
                         temperature: options.temperature,
                         top_k: options.top_k,

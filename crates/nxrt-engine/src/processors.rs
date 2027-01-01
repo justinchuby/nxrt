@@ -758,6 +758,7 @@ pub(crate) fn device_portable_temperature_last(chain: &ProcessorChain) -> Option
         let mut previous = None;
         for &transform in &transforms {
             let rank = match transform {
+                Transform::Presence(_) => return false,
                 Transform::Temperature(_) => temp_rank,
                 Transform::TopK(_) => 1,
                 Transform::TopP(_) => 2,
@@ -785,10 +786,40 @@ pub(crate) fn is_device_portable_chain(chain: &ProcessorChain) -> bool {
 }
 
 fn device_pipeline_matches_options(chain: &ProcessorChain, options: &GenerateOptions) -> bool {
-    use crate::logits::DeviceSamplingTransform as Transform;
     let Some(actual) = flattened_device_transforms(chain) else {
         return false;
     };
+    sampling_order(actual, options).is_some()
+}
+
+/// A single, leading full-history presence penalty can be evaluated
+/// independently for every hypothetical accepted prefix before truncation.
+/// Ordinary device selection has no history input and remains ineligible.
+pub(crate) fn verification_presence_order(
+    chain: &ProcessorChain,
+    options: &GenerateOptions,
+) -> Option<bool> {
+    if options.selects_greedily()
+        || options.top_logprobs.is_some()
+        || options.temperature <= 0.0
+        || options.top_k == 0
+        || chain.has_dynamic_passthrough()
+    {
+        return None;
+    }
+    let mut actual = flattened_device_transforms(chain)?;
+    if actual.next()? != crate::logits::DeviceSamplingTransform::Presence(options.presence_penalty)
+    {
+        return None;
+    }
+    sampling_order(actual, options)
+}
+
+fn sampling_order(
+    actual: impl Iterator<Item = crate::logits::DeviceSamplingTransform>,
+    options: &GenerateOptions,
+) -> Option<bool> {
+    use crate::logits::DeviceSamplingTransform as Transform;
     let actual: Vec<_> = actual.collect();
     let temp = (options.temperature != 1.0).then_some(Transform::Temperature(options.temperature));
     let top_k = (options.top_k > 0).then_some(Transform::TopK(options.top_k));
@@ -796,8 +827,13 @@ fn device_pipeline_matches_options(chain: &ProcessorChain, options: &GenerateOpt
     let min_p = (options.min_p > 0.0).then_some(Transform::MinP(options.min_p));
     let temp_first = [temp, top_k, top_p, min_p];
     let temp_last = [top_k, top_p, min_p, temp];
-    actual.iter().copied().eq(temp_first.into_iter().flatten())
-        || actual.iter().copied().eq(temp_last.into_iter().flatten())
+    if actual.iter().copied().eq(temp_first.into_iter().flatten()) {
+        Some(false)
+    } else if actual.iter().copied().eq(temp_last.into_iter().flatten()) {
+        Some(true)
+    } else {
+        None
+    }
 }
 
 /// How a single request's next token can be selected: entirely on the device

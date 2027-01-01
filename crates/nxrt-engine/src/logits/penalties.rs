@@ -185,6 +185,15 @@ impl Default for PenaltiesProcessor {
 }
 
 impl LogitProcessor for PenaltiesProcessor {
+    fn device_sampling_transform(&self) -> Option<DeviceSamplingTransform> {
+        (self.window.is_none()
+            && self.repetition_penalty == 1.0
+            && self.frequency_penalty == 0.0
+            && self.presence_penalty.is_finite()
+            && self.presence_penalty != 0.0)
+            .then_some(DeviceSamplingTransform::Presence(self.presence_penalty))
+    }
+
     fn prepare(
         &self,
         logits_len: usize,

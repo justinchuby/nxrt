@@ -242,6 +242,7 @@ pub(crate) fn check(
             &ports,
             &ports,
             Plan {
+                presence_slots: 0,
                 rows,
                 vocab: 8,
                 policy: None,

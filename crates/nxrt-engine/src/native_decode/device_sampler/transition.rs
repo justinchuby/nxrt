@@ -151,19 +151,13 @@ fn compile(
     source: &nxrt_session::ProfileSource,
     session: &InferenceSession,
     port: &str,
-    vocab: usize,
-    policy: Option<Categorical>,
-    rows: Option<usize>,
+    plan: super::verify::Plan,
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = source.graph().clone();
-    let tail = match rows {
-        Some(rows) => super::verify::Plan {
-            rows,
-            vocab,
-            policy,
-        }
-        .build(true)?,
-        None => selector(vocab, policy)?,
+    let tail = if plan.rows > 1 {
+        plan.build(true)?
+    } else {
+        selector(plan.vocab, plan.policy)?
     };
     append(&mut graph, port, &tail)?;
     let s = source.builder(graph).build()?;
@@ -194,6 +188,7 @@ use crate::{config::GenerateOptions, sampling::SamplingRng};
 
 pub(in super::super) struct Draft<'a> {
     tokens: &'a [TokenId],
+    history: Option<&'a [TokenId]>,
     options: &'a GenerateOptions,
     temperature_last: bool,
     rng: &'a SamplingRng,
@@ -264,31 +259,39 @@ impl DeviceLogitsSampler {
             .transition
             .get_mut()
             .map_err(|_| anyhow::anyhow!("transition lock poisoned"))?;
+        // Use one sparse shape per verification width. Growing this with
+        // history would evict the other widths from the bounded profile
+        // cache and repeatedly compile the entire decoder. Longer prefixes
+        // take the logits path and apply the same penalty before selection.
+        const PREFIX_CAPACITY: usize = 256;
+        let mut presence_slots = 0;
+        if let NativeCpuSelection::Verify(d) = selection
+            && let Some(history) = d.history
+        {
+            if history.len().saturating_add(d.tokens.len()) > PREFIX_CAPACITY {
+                return Ok(None);
+            }
+            presence_slots = PREFIX_CAPACITY.min(*vocab);
+        }
         let plan = super::verify::Plan {
             rows,
             vocab: *vocab,
+            presence_slots,
             policy,
         };
         let slot = if let Some(i) = cache.profiles.iter().position(|(p, _)| *p == plan) {
             i
         } else {
-            let compiled = compile(
-                source,
-                session,
-                port,
-                *vocab,
-                policy,
-                (rows > 1).then_some(rows),
-            )
-            .and_then(|s| {
-                anyhow::ensure!(
-                    admits(&s),
-                    "provider did not reauthorize state aliases on the selection profile"
-                );
-                Ok(s)
-            })
-            .map_err(|err| tracing::debug!(%err,"provider declined joined selection"))
-            .ok();
+            let compiled = compile(source, session, port, plan)
+                .and_then(|s| {
+                    anyhow::ensure!(
+                        admits(&s),
+                        "provider did not reauthorize state aliases on the selection profile"
+                    );
+                    Ok(s)
+                })
+                .map_err(|err| tracing::debug!(%err,"provider declined joined selection"))
+                .ok();
             if cache.profiles.len() == 3 {
                 cache.profiles.remove(0);
             }
@@ -301,6 +304,9 @@ impl DeviceLogitsSampler {
         let mut args = Vec::new();
         let result = if let NativeCpuSelection::Verify(d) = selection {
             args = plan.feeds(d.tokens, d.options, d.rng)?;
+            if let Some(history) = d.history {
+                args.extend(plan.presence_feeds(history, d.tokens, d.options.presence_penalty)?);
+            }
             NativeCpuSelection::Verified {
                 vocab: *vocab,
                 rows,
@@ -322,6 +328,7 @@ impl super::super::NativeDecodeSession {
         base: usize,
         options: &GenerateOptions,
         chain: &crate::ProcessorChain,
+        history: &[TokenId],
         rng: &SamplingRng,
     ) -> anyhow::Result<super::super::cpu::NativeCpuDecodeResult> {
         use super::super::cpu::{NativeCpuDecodeResult, NativeCpuForwardPurpose};
@@ -340,10 +347,13 @@ impl super::super::NativeDecodeSession {
                 .map(NativeCpuDecodeResult::Logits);
         }
         self.check_fixed_attention_context(base, batch.len())?;
+        let order = crate::processors::verification_presence_order(chain, options);
         let draft = Draft {
+            history: order.map(|_| history),
             tokens: &batch[1..],
             options,
-            temperature_last: crate::processors::device_portable_temperature_last(chain)
+            temperature_last: order
+                .or_else(|| crate::processors::device_portable_temperature_last(chain))
                 .unwrap_or(false),
             rng,
         };
@@ -451,9 +461,14 @@ mod tests {
                 );
             }
         }
-        for policy in [None, Some(policy)] {
+        for (policy, presence_slots) in [
+            (None, 0),
+            (Some(policy), 0),
+            (Some(Categorical { top_k: 1, ..policy }), 8),
+        ] {
             let plan = super::super::verify::Plan {
                 rows: 3,
+                presence_slots,
                 vocab: 8192,
                 policy,
             };
@@ -478,8 +493,23 @@ mod tests {
                 for i in 0..3 {
                     data[i * 8192 + i] = -100.;
                 }
+                if presence_slots > 0 {
+                    // A previous draft ID wins unless its penalty was applied.
+                    // The current candidate would lose to ID 7 if penalized early.
+                    for r in 0..3 {
+                        data[r * 8192 + r] = -2.;
+                        data[r * 8192 + 7] = -1.;
+                        data[r * 8192 + 6] = -3.;
+                        for i in 0..r {
+                            data[r * 8192 + i] = -3.;
+                        }
+                    }
+                }
                 let x = Tensor::from_f32(&[1, 3, 8192], &data)?;
-                let args = plan.feeds(&draft, &options, &SamplingRng::new(Some(42)))?;
+                let mut args = plan.feeds(&draft, &options, &SamplingRng::new(Some(42)))?;
+                if presence_slots > 0 {
+                    args.extend(plan.presence_feeds(&[6, 6], &draft, 1.5)?);
+                }
                 let mut feeds = vec![("x", &x)];
                 feeds.extend(args.iter().map(|(n, t)| (*n, t)));
                 assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [count, count]);

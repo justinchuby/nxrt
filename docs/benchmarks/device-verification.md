@@ -371,6 +371,8 @@ and temperature. Match these conventions as well as the hardware,
 precision and prompt when comparing other runtimes. Throughput counts
 all generated tokens including reasoning, excluding the first publication.
 
+### Before history-aware verification (8c9a33b55)
+
 On the same M5 Ultra and Q4_K_M build, every profile emitted 96 tokens
 per request. Thinking runs stayed inside the reasoning span. These are
 generation rates, not times to a complete answer. Values are medians of
@@ -391,11 +393,72 @@ With thinking enabled, cap three added 24 proposals and one acceptance
 without removing a verification. With thinking off, both MTP requests
 reproduced the ordinary IDs and publication boundaries with **zero**
 proposals. Do not report these rows as speculative throughput.
-`native_speculation_plan` requires a device-sampleable processor chain
+`native_speculation_plan` required a device-sampleable processor chain
 for stochastic verification. The history-dependent presence penalty
-is outside the current device sampling transforms.
+was outside the available device sampling transforms.
 
 As a diagnostic only, changing just the off profile's presence penalty
 to zero at cap two restored 45 verifications and 48/77 acceptances
 (110.73 tok/s). This changes the sampled distribution and is outside
 the recommended settings.
+
+### Verification with a presence penalty
+
+A deterministic proposer can now use stochastic verification with a
+leading, full-history presence penalty. For row *r*, take the union of
+the prompt, committed output and the first *r* proposed IDs. Subtract
+the penalty once per unique ID before truncation and temperature
+scaling. This includes every proposal for the bonus row. A rejection
+discards all later rows and their tentative random draws.
+
+The joined graph uses ONNX `ScatterElements` with additive reduction.
+The host supplies padded INT64 indices and FP32 deltas. Three rows of
+256 slots cost 9,216 input bytes. Keeping the slot count fixed avoids
+creating additional decoder profiles as history grows. A prototype
+with power-of-two buckets measured 54.36 tok/s at cap two while
+alternating between two widths and two history buckets in a three-entry
+cache. Both implementations produced identical IDs, boundaries and counts.
+
+If history plus proposals exceeds 256 tokens or the provider declines
+the joined graph, the engine applies the penalty to the returned logits
+before verification. The initial token and ordinary steps still use the
+host processor chain. Sliding windows and combinations with repetition
+or frequency penalties remain outside this optimization.
+
+Repeating the two profiles on the same machine and model with 12 warm
+Function samples per configuration gave the following medians. Each
+configuration again emitted 96 tokens and agreed with inline dispatch.
+
+| Profile | MTP cap | Accepted/proposed | Verify calls | tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | — | — | 0 | 135.14 | 90.80 | 793.76 |
+| Thinking | 2 | 55/73 | 39 | 125.36 | 108.10 | 865.70 |
+| Thinking | 3 | 56/97 | 39 | 112.55 | 107.59 | 951.44 |
+| Non-thinking | — | — | 0 | 124.90 | 92.27 | 853.06 |
+| Non-thinking | 2 | 46/78 | 46 | 102.17 | 110.11 | 1040.16 |
+| Non-thinking | 3 | 61/92 | 34 | 104.49 | 112.29 | 1031.09 |
+
+Ordinary decoding and both thinking MTP runs reproduced their previous
+IDs, publication boundaries and counters. With thinking off, the two
+caps now exercised the proposer. The different draw schedules can yield
+different samples. Compare throughput within each profile and include
+the proposal counts when interpreting the result.
+
+The first non-thinking MTP measurements overlapped local development
+work. With builds and engine tests finished, a second set of 12 warm
+runs reproduced the IDs, boundaries and counters. Cap two reached
+103.70 tok/s (109.22 ms first publication, 1025.36 ms total), cap three
+121.59 tok/s (109.37 ms, 890.65 ms). The first cap-three sample set had
+a wide interquartile range of 97.74–112.88 tok/s. The repeat narrowed
+to 121.45–121.68 tok/s. Neither set establishes an advantage over
+ordinary decoding on this turn.
+
+For a cap-two reference, locally decline the joined selection profile
+for presence and bypass standalone device verification on the returned
+rows. This keeps the target and draft forwards on Metal and runs the
+penalty and stochastic verifier on the CPU. The reference reproduced all
+96 IDs, publication boundaries and speculation counters at 107.39 tok/s.
+The joined graph therefore saves a logits round trip but was slower
+on this sample. In a separate eight-token Metal trace, the joined
+three-row target used 9,360 Host input bytes and measured 13.05 ms median
+GPU time across 52 calls. A single draft forward measured 1.44 ms.
