@@ -534,6 +534,76 @@ pub(super) fn packed_attention_casts(graph: &Graph) -> HashMap<ValueId, ValueId>
     }).collect()
 }
 
+/// Both the combined and separate cache writers consume a flat past
+/// and produce a flat result. Keep that layout across terminal ports so
+/// the builder need not materialize two full-cache reshapes per writer.
+/// This is an out-of-place layout decision, never evidence of donation.
+pub(super) fn terminal_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>> {
+    let mut layouts = HashMap::new();
+    if !graph.subgraphs().is_empty() {
+        return Ok(layouts);
+    }
+    let mut bind = |past, present| -> Result<()> {
+        if !graph.inputs().contains(&past)
+            || graph.value(past).is_graph_output()
+            || graph.initializer(past).is_some()
+            || graph.num_uses(past) != 1
+            || !graph.value(present).is_graph_output()
+            || graph.num_uses(present) != 0
+            || graph.value(past).dtype() != DataType::Float32
+            || graph.value(present).dtype() != DataType::Float32
+        {
+            return Ok(());
+        }
+        let shape = logical_shape(graph, past)?;
+        if shape != logical_shape(graph, present)?
+            || !matches!(shape.as_slice(), [_, _, _, c] if c.is_multiple_of(4))
+        {
+            return Ok(());
+        }
+        if let Some(words) = nxrt_ir::checked_numel(&shape)
+            .and_then(|n| i32::try_from(n).ok())
+            .filter(|&n| n > 0 && n <= i32::MAX - 3)
+        {
+            let wire = Tensor::new([1, 1, 1, words], Scalar::F32)?;
+            layouts.insert(past, wire);
+            layouts.insert(present, wire);
+        }
+        Ok(())
+    };
+    for n in graph.nodes().values().filter(|n| {
+        matches!(
+            n.op_type.as_str(),
+            "TensorScatter" | "ScatterElements" | "TensorScatterPair" | "ScatterElementsPair"
+        )
+    }) {
+        let version = graph.effective_opset(n).unwrap_or(0);
+        if crate::scatter::is_tensor_scatter(n, version)
+            || crate::scatter::is_scatter_elements(n, version)
+        {
+            if let ([Some(past), ..], [Some(present)]) = (n.inputs(), n.outputs()) {
+                bind(*past, *present)?;
+            }
+        } else if matches!(
+            n.op_type.as_str(),
+            "ScatterElementsPair" | "TensorScatterPair"
+        ) {
+            let (a, b, x, y) = match fixed::select(graph, n) {
+                Some(fixed::Kernel::ElementsPair(op)) => {
+                    (op.past_a, op.past_b, op.present_a, op.present_b)
+                }
+                Some(fixed::Kernel::TensorPair(op)) => {
+                    (op.past_a, op.past_b, op.present_a, op.present_b)
+                }
+                _ => continue,
+            };
+            bind(a, x)?;
+            bind(b, y)?;
+        }
+    }
+    Ok(layouts)
+}
+
 pub(super) fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueId, Tensor>> {
     let mut layouts = HashMap::new();
     for node in graph.nodes().values() {
