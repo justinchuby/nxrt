@@ -5,10 +5,10 @@ use std::sync::atomic::Ordering;
 use anyhow::Context as _;
 use nxrt_engine::Engine;
 use nxrt_engine::PipelineGenerateRequest;
+use nxrt_engine::application::InspectedModel;
 use nxrt_engine::multimodal;
 use nxrt_engine::transcription::paired::{SpeechModel, TimedUnit};
 use nxrt_engine::{GenerateOptions, GeneratePrompt, GenerateRequest, GenerateToken};
-use nxrt_metadata::transcription::paired;
 use nxrt_model_io::Tokenizer;
 use nxrt_preprocess::audio::{AudioSegment, SegmentConfig, StreamSegmenter, decode_audio};
 
@@ -99,7 +99,7 @@ fn srt_timestamp(seconds: f32) -> String {
 enum SpeechExecution {
     Paired {
         model: Box<SpeechModel>,
-        governor: Box<nxrt_engine::EngineResources>,
+        governor: std::sync::Arc<nxrt_engine::EngineResources>,
         mode: Option<String>,
         timing: bool,
     },
@@ -133,31 +133,15 @@ impl Transcriber {
         };
         let audio_decode_limits = config.audio_decode_limits;
         let onnx_load_limits = config.onnx_load_limits;
-        let speech = if nxrt_model_io::PipelineAssets::is_archive_path(model_dir) {
-            nxrt_engine::managed::PreparedWorkflowPackage::discover(model_dir, None, &config)?
-                .and_then(|p| {
-                    p.assets()
-                        .directory
-                        .metadata
-                        .as_ref()?
-                        .extensions
-                        .get(paired::ID)
-                        .cloned()
-                })
-        } else {
-            nxrt_metadata::parser::load_metadata_from_dir(model_dir)?
-                .and_then(|mut m| m.extensions.remove(paired::ID))
-        };
-        let execution = if let Some(ext) = speech {
-            anyhow::ensure!(
-                ext.version == paired::VERSION,
-                "unsupported speech contract version"
-            );
+        let execution = if let Some(selection) =
+            InspectedModel::discover_speech(model_dir, &config)?
+        {
             anyhow::ensure!(
                 args.prompt.is_none(),
                 "paired speech does not accept a free-form --prompt"
             );
-            let p: paired::Profile = serde_json::from_value(serde_json::to_value(ext.config)?)?;
+            let (model, governor) = selection.prepare_speech_with_resources()?;
+            let p = model.profile();
             anyhow::ensure!(
                 p.prompt_prefix.len() + 2 <= args.max_input_tokens.get(),
                 "speech prompt exceeds --max-input-tokens"
@@ -172,14 +156,9 @@ impl Transcriber {
                         .is_none_or(|m| p.modes.contains_key(m)),
                 "unknown --language or --transcript-mode for this speech package"
             );
-            let (options, governor) = nxrt_engine::managed::ManagedLoadOptions::for_host(
-                &config,
-                p.required_capacity().try_into()?,
-            )?;
-            let model = SpeechModel::open(model_dir, options)?;
             SpeechExecution::Paired {
                 model: Box::new(model),
-                governor: Box::new(governor),
+                governor,
                 mode: args.transcript_mode.clone(),
                 timing: args.word_timestamps,
             }

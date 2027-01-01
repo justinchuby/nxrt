@@ -511,7 +511,6 @@ pub enum CheckpointExport {
         >,
     ),
     Single(Box<SingleGraphExport>),
-    Assembly(Box<nxrt_mobius::assembly::ModelArtifact<WeightStore>>),
 }
 
 pub struct SingleGraphExport {

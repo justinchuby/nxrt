@@ -868,29 +868,51 @@ fn cohere_asr_v2_full_package() -> anyhow::Result<()> {
     let path = std::env::var_os("NXRT_ASR_OUT")
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| tmp.path().join("package"));
-    nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
+    use nxrt_engine::transcription::paired::SpeechModel;
+    let probe = |mut speech: SpeechModel| -> anyhow::Result<_> {
+        let frames = vec![0.; 32 * speech.profile().frontend.feature_size];
+        let first = speech.encode_features(&frames)?;
+        let second = speech.encode_features(&frames)?;
+        let mut a = speech.start(&first, None, None)?;
+        let mut b = speech.start(&second, None, None)?;
+        let mut retry = speech.start(&first, None, None)?;
+        let token = speech.step(&mut a)?;
+        assert_eq!(speech.step(&mut b)?, token);
+        assert_eq!(speech.step(&mut retry)?, token);
+        assert_eq!(speech.step(&mut a)?, speech.step(&mut retry)?);
+        Ok((a.tokens().to_vec(), a.stop(), speech.text(&a)?))
+    };
+    let mut disabled = nxrt_engine::EngineConfig::default();
+    disabled
+        .disabled_workflow_drivers
+        .insert("pkg.nxrt.speech.encoder_decoder@1".into());
+    assert!(SpeechModel::from_product(&model, "speech", disabled).is_err());
+    let expected = probe(SpeechModel::from_product(
+        &model,
+        "speech",
+        Default::default(),
+    )?)?;
+    nxrt_model_io::program::write(
+        &model,
         &path,
         nxrt_model_io::ModelFormat::for_path(std::path::Path::new("encoder.onnx")),
         nxrt_model_io::WeightExport::External,
     )?;
+    drop(model);
+    let reopened =
+        nxrt_engine::application::InspectedModel::discover_speech(&path, &Default::default())?
+            .expect("speech selection")
+            .prepare_speech()?;
+    assert_eq!(probe(reopened)?, expected);
     Ok(())
 }
 
 #[test]
 #[ignore = "requires an exported speech program and 16 kHz speech sample directory"]
 fn cohere_asr_v2_speech_run() -> anyhow::Result<()> {
-    use nxrt_engine::managed::ManagedLoadOptions;
     let path = std::path::PathBuf::from(std::env::var("NXRT_SPEECH")?);
-    let options = ManagedLoadOptions {
-        resources: nxrt_session::ExecutionProviderOrder::new(cpu_for_test("none")).into(),
-        scope: nxrt_engine::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
-        allocator: nxrt_session::HostTensorAllocator::standalone(),
-        owners: Default::default(),
-        capacity: 512.try_into()?,
-        limits: Default::default(),
-        mapping_admission: Some(Arc::new(Admission::default())),
-    };
-    let mut model = nxrt_engine::transcription::paired::SpeechModel::open(&path, options)?;
+    let mut model = nxrt_engine::application::InspectedModel::inspect(&path, Default::default())?
+        .prepare_speech()?;
     use nxrt_preprocess::audio::{AudioDecodeLimits, decode_audio};
     let samples = std::path::PathBuf::from(std::env::var("NXRT_SAMPLE")?);
     for (language, expected) in [("en", "yellow lamps"), ("zh", "研究"), ("ja", "看板")] {

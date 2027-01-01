@@ -186,6 +186,36 @@ impl InspectedModel {
         }
     }
 
+    /// Discover paired speech before falling through to a raw frame or generative
+    /// model. A declared but unavailable speech contract is an admission error.
+    pub fn discover_speech(path: &Path, config: &EngineConfig) -> Result<Option<Selection>> {
+        let model = if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+            path,
+            Default::default(),
+            &config.onnx_load_limits,
+        )? {
+            Self::from_program(inspection, config.clone())?
+        } else {
+            let declared = if nxrt_model_io::PipelineAssets::is_archive_path(path) {
+                PreparedWorkflowPackage::discover(path, None, config)?.is_some_and(|p| {
+                    p.assets()
+                        .directory
+                        .metadata
+                        .as_ref()
+                        .is_some_and(|m| m.extensions.contains_key(paired::ID))
+                })
+            } else {
+                nxrt_metadata::parser::load_metadata_from_dir(path)?
+                    .is_some_and(|m| m.extensions.contains_key(paired::ID))
+            };
+            if !declared {
+                return Ok(None);
+            }
+            Self::inspect_workflow(path, config.clone(), nxrt_session::DeviceRequest::Automatic)?
+        };
+        model.resolve(None, Some((paired::ID, 1))).map(Some)
+    }
+
     pub fn inspect(path: &Path, config: EngineConfig) -> Result<Self> {
         Self::inspect_with(path, config, &super::TensorRegistry::default())
     }
@@ -427,8 +457,9 @@ impl InspectedModel {
                     return super::finite_interface(id, view, &doc.programs);
                 }
                 if id == speech::CONTRACT {
-                    return speech::Roles::read(view, &doc.programs)
-                        .map(|roles| Interface::Speech(roles.profile.into()));
+                    let roles = speech::Roles::read(view, &doc.programs)?;
+                    roles.slot_root(inspection.declaration())?;
+                    return Ok(Interface::Speech(roles.profile.into()));
                 }
                 if id == nxrt_metadata::program::SPECULATION {
                     if let Some(binding) = inspection.declaration().graph_acceptance(key) {
@@ -1319,6 +1350,13 @@ impl Selection {
     }
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
+        self.prepare_speech_with_resources().map(|(model, _)| model)
+    }
+
+    /// Keep the same resource authority for callers budgeting audio input.
+    pub fn prepare_speech_with_resources(
+        self,
+    ) -> Result<(SpeechModel, std::sync::Arc<crate::EngineResources>)> {
         ensure!(
             self.descriptor().contract == paired::ID,
             "select the paired speech interface before preparing speech"
@@ -1331,25 +1369,11 @@ impl Selection {
                 self.model.config,
                 self.model.proofs,
             )?;
-            let doc = assembly
-                .product
-                .metadata()
-                .context("missing speech declaration")?
-                .declaration()
-                .document();
-            let roles = speech::Roles::read(&doc.interfaces[&key], &doc.programs)?;
-            return roles.bind(
+            return SpeechModel::bind_product(
                 &assembly.product,
-                |entries| {
-                    assembly.steps.prepare(
-                        &assembly.product,
-                        entries,
-                        &assembly.options.resources,
-                        &Default::default(),
-                        Default::default(),
-                        assembly.options.allocator,
-                    )
-                },
+                &key,
+                assembly.steps,
+                assembly.options,
                 assembly.resources,
             );
         }
@@ -1359,9 +1383,10 @@ impl Selection {
             .required_capacity()
             .try_into()
             .context("speech history needs positive capacity")?;
-        let (options, _governor) =
+        let (options, governor) =
             crate::managed::ManagedLoadOptions::for_host(&self.model.config, capacity)?;
-        contract.bind(self.model.package.into_workflow()?, options)
+        let model = contract.bind(self.model.package.into_workflow()?, options)?;
+        Ok((model, std::sync::Arc::new(governor)))
     }
 
     pub fn prepare_tensors(self) -> Result<TensorModel> {
@@ -1738,5 +1763,64 @@ impl PublicationModel {
         self.0
             .run_published(inputs, limits)
             .map(|(outputs, _)| outputs)
+    }
+}
+
+impl SpeechModel {
+    /// Bind the same speech roles as an inspected archive. The caller admits
+    /// the original immutable weight mappings when importing the product.
+    pub fn from_product(
+        product: &nxrt_model_io::program::Product,
+        key: &str,
+        config: EngineConfig,
+    ) -> Result<Self> {
+        super::validate_drivers(&config)?;
+        let (options, resources) =
+            crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
+        let checked = product
+            .metadata()
+            .context("bind a checked speech product")?
+            .declaration();
+        let steps = config
+            .workflow_steps
+            .resolve(checked)
+            .configure(config.disabled_workflow_drivers);
+        Self::bind_product(product, key, steps, options, resources).map(|(model, _)| model)
+    }
+
+    fn bind_product(
+        product: &nxrt_model_io::program::Product,
+        key: &str,
+        steps: crate::pipeline::program::StepBindings,
+        options: crate::managed::ManagedLoadOptions,
+        resources: crate::EngineResources,
+    ) -> Result<(Self, std::sync::Arc<crate::EngineResources>)> {
+        let metadata = product.metadata().context("missing speech declaration")?;
+        let refreshed = steps.refresh(metadata)?;
+        let resolved = refreshed.as_ref().unwrap_or(metadata);
+        resolved
+            .interfaces()
+            .get(key)
+            .with_context(|| format!("select a declared speech interface, missing {key:?}"))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let doc = resolved.declaration().document();
+        let roles = speech::Roles::read(&doc.interfaces[key], &doc.programs)?;
+        let resources = std::sync::Arc::new(resources);
+        let model = roles.bind(
+            product,
+            |entries, owners| {
+                steps.prepare(
+                    product,
+                    entries,
+                    &options.resources,
+                    owners,
+                    Default::default(),
+                    options.allocator,
+                )
+            },
+            resources.clone(),
+        )?;
+        Ok((model, resources))
     }
 }

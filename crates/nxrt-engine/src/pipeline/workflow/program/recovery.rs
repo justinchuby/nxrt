@@ -2,11 +2,15 @@
 //! is valid only on the runtime whose graph owners issued it.
 use super::*;
 
+#[derive(Clone)]
 pub struct Checkpoint {
     owner: Arc<()>,
     root: String,
     pub(super) slots: Arc<StateSlots>,
 }
+/// Cloning a fork-authorized branch shares the immutable cut. Each
+/// subsequent call publishes only to its destination branch.
+#[derive(Clone)]
 pub struct BranchState(pub(super) Checkpoint);
 impl BranchState {
     pub fn state(&self, slot: &str) -> Result<&StateValue> {
@@ -77,6 +81,23 @@ impl ProgramRuntime {
         branch: &mut BranchState,
         key: &str,
         inputs: Names<Tensor>,
+        budget: Budget,
+        cancelled: &dyn Fn() -> bool,
+    ) -> Result<Committed> {
+        self.run_branch_shared(
+            branch,
+            key,
+            inputs.into_iter().map(|(k, v)| (k, Arc::new(v))).collect(),
+            budget,
+            cancelled,
+        )
+    }
+
+    pub fn run_branch_shared(
+        &mut self,
+        branch: &mut BranchState,
+        key: &str,
+        inputs: Names<Arc<Tensor>>,
         budget: Budget,
         cancelled: &dyn Fn() -> bool,
     ) -> Result<Committed> {

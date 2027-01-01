@@ -1,9 +1,9 @@
 //! Assemble a single audio epoch and its repeatable token step.
 use super::*;
+use nxrt_metadata::program::{self as v3, builder::DocumentBuilder};
 use nxrt_metadata::transcription::paired;
-use nxrt_metadata::{MetadataBuilder, WorkflowBuilder, schema::*};
 use nxrt_mobius::{
-    assembly::{ModelArtifact, ModelAssembly, tensor_contract},
+    assembly::{ModelArtifact, ModelAssembly, program::tensor_ports},
     models::normalized_cross_decoder::DecoderMemory,
 };
 use std::collections::BTreeMap;
@@ -14,7 +14,7 @@ pub fn import_cohere_asr_v2_checkpoint(
     directory: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: ImportOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, v3::resolve::ResolvedPackage>> {
     let config = read_checkpoint_metadata(directory, CONFIG, 1024 * 1024)?;
     let processor = read_checkpoint_metadata(directory, "processor_config.json", 1024 * 1024)?;
     let generation = read_checkpoint_metadata(directory, "generation_config.json", 1024 * 1024)?;
@@ -24,7 +24,7 @@ pub fn import_cohere_asr_v2_checkpoint(
         "alignment_tokenizer/tokenizer.json",
         32 * 1024 * 1024,
     )?;
-    let (facts, profile) = contract(
+    let (classes, eos, profile) = contract(
         &config,
         &processor,
         &generation,
@@ -72,47 +72,108 @@ pub fn import_cohere_asr_v2_checkpoint(
         g.head_dim,
         options.graph_limits,
     )?;
-    let mut encode = program(
+    let mut doc = DocumentBuilder::new();
+    let mut writers = v3::Names::new();
+    let mut groups = v3::Names::new();
+    let mut reads = v3::Names::new();
+    for (group, prefix, writer) in [
+        ("audio", "memory", "prepare"),
+        ("text", "history", "append"),
+    ] {
+        let mut writes = v3::Names::new();
+        let mut members = Vec::new();
+        for i in 0..layers.len() {
+            let name = format!("{prefix}.{i}");
+            doc.slot(
+                &name,
+                v3::Slot {
+                    r#type: "pkg.nxrt.state.KVCache".into(),
+                    initial: v3::Initial::Empty,
+                },
+            )?;
+            reads.insert(
+                name.clone(),
+                v3::StatePort {
+                    input: name.clone(),
+                    successor: None,
+                },
+            );
+            writes.insert(
+                name.clone(),
+                v3::StatePort {
+                    input: format!("prior.{i}"),
+                    successor: Some(format!("next.{i}")),
+                },
+            );
+            members.push(name);
+        }
+        groups.insert(
+            group.into(),
+            v3::Group {
+                members,
+                fork: true,
+                recover_with: if group == "text" {
+                    vec!["audio".into()]
+                } else {
+                    vec![]
+                },
+            },
+        );
+        writers.insert(
+            writer.into(),
+            doc.component(
+                writer,
+                v3::Component::Graph {
+                    graph: format!("{writer}.onnx"),
+                    slots: writes,
+                },
+            )?,
+        );
+    }
+    program(
+        &mut doc,
+        "encode",
         "encoder",
         &encoder,
-        "prepare",
+        &writers["prepare"],
         memory.graph(),
-        layers.len(),
-        false,
+        Default::default(),
     )?;
-    let mut decode = program(
+    program(
+        &mut doc,
+        "decode",
         "decoder",
         decoder.graph(),
-        "append",
+        &writers["append"],
         append.graph(),
-        layers.len(),
-        true,
+        reads,
     )?;
-    encode
-        .components
-        .extend(std::mem::take(&mut decode.components));
-    profile
-        .validate_programs(
-            &encode,
-            &decode,
-            facts
-                .vocab_size
-                .context("speech tokenizer needs a vocabulary")?,
-        )
-        .map_err(anyhow::Error::msg)?;
-    let metadata = MetadataBuilder::new()
-        .workflow(encode)
-        .additional_workflow("decode", decode)
-        .package(PackageFacts {
-            tokenizer: Some(facts),
-            ..Default::default()
-        })
-        .ignorable_extension(
-            paired::ID,
-            paired::VERSION,
-            serde_json::from_value(serde_json::to_value(profile)?)?,
-        )
-        .build()?;
+    doc.default_program("encode")?;
+    let mut parameters: v3::Parameters = serde_json::from_value(serde_json::to_value(&profile)?)?;
+    parameters.remove("decode_program");
+    parameters.insert("tokenizer".into(), "tokenizer.json".into());
+    parameters.insert("vocab_size".into(), classes.into());
+    parameters.insert("eos".into(), eos.into());
+    doc.interface(
+        "speech",
+        v3::Interface {
+            program: None,
+            programs: Some(
+                [
+                    ("encode".into(), "encode".into()),
+                    ("decode".into(), profile.decode_program),
+                ]
+                .into(),
+            ),
+            inputs: None,
+            outputs: None,
+            contract: Some("pkg.nxrt.speech.encoder_decoder@1".into()),
+            parameters: Some(parameters),
+            requirement: v3::Requirement::Optional,
+        },
+    )?;
+    let mut doc = doc.into_document();
+    doc.groups = groups;
     Ok(ModelAssembly::new(
         "encoder",
         ComponentArtifact::from_graph(encoder),
@@ -123,124 +184,65 @@ pub fn import_cohere_asr_v2_checkpoint(
     .component("decoder", decoder, dw)?
     .asset("tokenizer.json", tokenizer.into())?
     .asset("alignment_tokenizer.json", alignment.into())?
-    .metadata(metadata)?
-    .finish()?)
+    .finish_program(doc.check(v3::Limits::default())?)?)
 }
 
 fn program(
+    doc: &mut DocumentBuilder,
+    entry: &str,
     id: &str,
     graph: &Graph,
-    writer: &str,
+    writer: &v3::builder::ComponentRef,
     commit: &Graph,
-    depth: usize,
-    decode: bool,
-) -> Result<WorkflowSpec> {
-    let mut builder = WorkflowBuilder::new();
-    let mut ports = ComponentPorts::default();
-    let mut writes = ComponentPorts::default();
-    let mut rows = BTreeMap::new();
-    for &key in commit.inputs() {
-        let value = commit.value(key);
-        if value
-            .declared_type
-            .as_ref()
-            .and_then(|t| t.opaque_type())
-            .is_some()
-        {
-            continue;
-        }
-        let name = value.name.clone().context("unnamed commit input")?;
-        let contract = tensor_contract(commit, key, BatchLayout::RequestAligned { axis: 0 })?;
-        writes.inputs.insert(name.clone(), contract);
-        rows.insert(name.clone(), format!("out.{name}"));
+    slots: v3::Names<v3::StatePort>,
+) -> Result<()> {
+    let component = doc.component(
+        id,
+        v3::Component::Graph {
+            graph: format!("{id}.onnx"),
+            slots,
+        },
+    )?;
+    let (inputs, outputs) = tensor_ports(graph, id)?;
+    let (rows, _) = tensor_ports(commit, "commit")?;
+    for name in rows.keys() {
+        ensure!(
+            outputs.contains_key(name),
+            "{entry}: supply commit input {name} from {id}"
+        );
     }
-    let mut inputs = BTreeMap::new();
-    let mut outputs = BTreeMap::new();
-    for (input, ids) in [(true, graph.inputs()), (false, graph.outputs())] {
-        for &key in ids {
-            let value = graph.value(key);
-            if value
-                .declared_type
-                .as_ref()
-                .and_then(|t| t.opaque_type())
-                .is_some()
-            {
-                continue;
-            }
-            let name = value
-                .name
-                .clone()
-                .context("speech workflow requires named graph ports")?;
-            let contract = tensor_contract(graph, key, BatchLayout::RequestAligned { axis: 0 })?;
-            if input {
-                builder = builder.application_input(&name, &name, contract.clone());
-                ports.inputs.insert(name.clone(), contract);
-                inputs.insert(name.clone(), name);
+    doc.program(entry, |p| {
+        let mut feeds = v3::Names::new();
+        for (name, ty) in inputs {
+            feeds.insert(name.clone(), p.input(&name, ty)?);
+        }
+        let values = p.invoke(&component, feeds, outputs.keys().cloned())?;
+        let mut append = v3::Names::new();
+        for (name, ty) in outputs {
+            if rows.contains_key(&name) {
+                append.insert(name.clone(), values[&name].clone());
             } else {
-                if !rows.contains_key(&name) {
-                    builder = builder.output(&name, WorkflowOutputRole::Tensor, contract.clone());
-                }
-                ports.outputs.insert(name.clone(), contract);
-                outputs.insert(name.clone(), format!("out.{name}"));
+                p.output(
+                    &name,
+                    v3::Output {
+                        dtype: ty.dtype,
+                        shape: ty.shape,
+                        family: v3::Family::Materialized,
+                        optional: false,
+                        protocol: None,
+                    },
+                )?;
             }
         }
-    }
-    let slots = |group: &str, write: bool| {
-        let slots = (0..depth)
-            .map(|i| {
-                let mut bindings = BTreeMap::new();
-                if decode {
-                    bindings.insert(
-                        id.into(),
-                        OpaquePortBinding {
-                            input: format!("{group}.{i}"),
-                            successor: None,
-                        },
-                    );
-                }
-                if write {
-                    bindings.insert(
-                        writer.into(),
-                        OpaquePortBinding {
-                            input: format!("prior.{i}"),
-                            successor: Some(format!("next.{i}")),
-                        },
-                    );
-                }
-                (
-                    format!("{group}.{i}"),
-                    OpaqueStateSlot {
-                        value_type: QualifiedOpaqueType {
-                            domain: nxrt_ir::state::DOMAIN.into(),
-                            name: "KVCache".into(),
-                        },
-                        initializer: if write {
-                            SlotInitializer::Empty
-                        } else {
-                            SlotInitializer::Required
-                        },
-                        bindings,
-                    },
-                )
-            })
-            .collect();
-        StateGroupContract::new(OpaqueStateBinding { slots })
-    };
-    builder = builder.slot_group("audio", slots("memory", !decode));
-    if decode {
-        builder = builder.slot_group("text", slots("history", true));
-    }
-    builder = builder
-        .onnx_component(id, format!("{id}.onnx"), ports)
-        .onnx_component(writer, format!("{writer}.onnx"), writes)
-        .invoke(id, inputs, outputs.clone())
-        .invoke(writer, rows.clone(), Default::default());
-    for (name, value) in outputs {
-        if !rows.contains_key(&name) {
-            builder = builder.emit(name, value, WorkflowEmitMode::Replace);
+        p.invoke(writer, append, [])?;
+        for (name, value) in values {
+            if !rows.contains_key(&name) {
+                p.emit(&name, &value, v3::Mode::Replace, None)?;
+            }
         }
-    }
-    Ok(builder.build()?)
+        Ok(())
+    })?;
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -260,7 +262,7 @@ fn contract(
     tokenizer: &[u8],
     alignment: &[u8],
     limit: Option<NonZeroUsize>,
-) -> Result<(TokenizerFacts, paired::Profile)> {
+) -> Result<(usize, u32, paired::Profile)> {
     use serde_json::{Value, json};
     let cfg: Value = serde_json::from_slice(config)?;
     let p: Value = serde_json::from_slice(processor)?;
@@ -431,30 +433,7 @@ fn contract(
     profile
         .validate(text.vocab.len(), eos)
         .map_err(anyhow::Error::msg)?;
-    Ok((
-        TokenizerFacts {
-            algorithm: Some("bpe".into()),
-            vocab_size: Some(text.vocab.len()),
-            byte_level: false,
-            artifacts: vec![
-                TokenizerArtifact {
-                    location: "tokenizer.json".into(),
-                    format: Default::default(),
-                },
-                TokenizerArtifact {
-                    location: profile.alignment.tokenizer.clone(),
-                    format: Default::default(),
-                },
-            ],
-            special_tokens: Some(TokenFacts {
-                pad_token_id: Some(pad),
-                bos_token_id: Some(bos),
-                eos_token_id: vec![eos],
-                ..Default::default()
-            }),
-        },
-        profile,
-    ))
+    Ok((text.vocab.len(), eos, profile))
 }
 
 pub(super) fn export(
@@ -468,7 +447,7 @@ pub(super) fn export(
         matches!(target, crate::ExportTarget::Package(_)),
         "Cohere ASR v2 needs encoder, decoder and state programs together. Use --package-dir or import individual components explicitly"
     );
-    Ok(crate::CheckpointExport::Assembly(Box::new(
+    Ok(crate::CheckpointExport::Programs(Box::new(
         import_cohere_asr_v2_checkpoint(
             directory,
             admission,
@@ -514,7 +493,7 @@ mod tests {
                 NonZeroUsize::new(limit),
             )
         };
-        let (_, p) = admit(&proc, &align, 64)?;
+        let (_, _, p) = admit(&proc, &align, 64)?;
         assert_eq!(p.prompt_prefix, [0, 7, 4, 5]);
         assert_eq!(p.languages["ja"], 8);
         assert_eq!(p.max_length, 64);

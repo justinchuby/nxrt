@@ -52,6 +52,21 @@ Validate the frontend clock and feature geometry, tokenizer IDs, language
 and mode maps, prompt, context capacity and each epoch feedback axis.
 Validate optional alignment against the actual timing heads and token
 asset. Reject requests for timestamps without an admitted source.
+For explicit feedback, `epoch.feedback` maps each decoder carry to its
+initially empty axis. For opaque history, `epoch.immutable_group` names
+the acoustic group and `epoch.append_group` names the text group. Both
+groups authorize forks. The text recovery closure includes exactly the
+two groups. Bind initially empty KVCache slots. Encode writes each acoustic
+slot once. Decode reads the acoustic slots and advances only the text
+slots. The driver forks an empty cut for each clip and starts every cursor
+from the resulting immutable cut. A new clip cannot inherit text history.
+
+The slot driver accepts direct invokes and committed emits. Encode takes
+`input_features` and a Boolean `attention_mask`. It returns the timing
+heads and the int32 subsampled mask named by `epoch.mask`. Decode consumes
+that same mask, `input_ids` and `position_ids` and returns `logits`.
+Feature and logit tensors may use float32, float16 or bfloat16.
+
 At an epoch boundary retire dependent decoder feedback. A segmentation
 driver may refresh drafts and finalize once per utterance.
 

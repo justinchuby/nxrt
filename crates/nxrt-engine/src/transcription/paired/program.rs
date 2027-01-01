@@ -1,6 +1,6 @@
 //! Resolve the two public program roles before opening either graph.
 use super::*;
-use crate::pipeline::program::ProgramRuntime;
+use crate::pipeline::program::{BranchState, ProgramRuntime};
 use nxrt_metadata::program::{
     Dim, Dtype, Family, Interface, Names, Program, Publication, feedback::validate_successors,
 };
@@ -15,6 +15,7 @@ pub(crate) struct Roles {
     tokenizer: String,
     classes: usize,
     eos: u32,
+    feature_dtype: DataType,
     seeds: Names<(nxrt_ir::DataType, Vec<usize>)>,
 }
 
@@ -100,26 +101,25 @@ impl Roles {
             }),
             "bind the timing component {:?} in the encode role", profile.alignment.component
         );
-        let Epoch::Tensors { feedback } = &profile.epoch else {
-            anyhow::bail!("bind explicit tensor feedback for paired programs")
+        let float = |name: &str, dtype: Dtype| -> Result<DataType> {
+            ensure!(
+                matches!(dtype, Dtype::Float32 | Dtype::Float16 | Dtype::Bfloat16),
+                "{name} needs a floating-point tensor"
+            );
+            crate::application::feedback_dtype(name, dtype)
         };
-        ensure!(
-            encode.inputs.len() == 1 && decode.inputs.len() == 2 + feedback.len(),
-            "supply only features to encode and tokens, conditioning and feedback to decode"
-        );
-        let features = input(encode, "input_features", Dtype::Float32, 3)?;
-        let memory = output(encode, "last_hidden_state", Dtype::Float32, 3)?;
+        let feature = encode
+            .inputs
+            .get("input_features")
+            .context("declare input_features")?;
+        let feature_dtype = float("input_features", feature.dtype)?;
+        let features = input(encode, "input_features", feature.dtype, 3)?;
         let ctc = output(encode, "word_timestamp_logits", Dtype::Float32, 3)?;
         let boundaries = output(encode, "word_boundary_logits", Dtype::Float32, 3)?;
         let ids = input(decode, "input_ids", Dtype::Int64, 2)?;
-        let hidden = input(decode, "encoder_hidden_states", Dtype::Float32, 3)?;
-        let logits = output(decode, "logits", Dtype::Float32, 3)?;
-        ensure!(
-            [features, memory, ctc, boundaries, ids, hidden, logits]
-                .iter()
-                .all(|s| matches!(s[0], Dim::Symbol(_) | Dim::Fixed(1))),
-            "use batch size one for paired speech"
-        );
+        let scores = decode.outputs.get("logits").context("declare logits")?;
+        float("logits", scores.dtype)?;
+        let logits = output(decode, "logits", scores.dtype, 3)?;
         ensure!(
             features[2] == Dim::Fixed(profile.frontend.feature_size.try_into()?)
                 && ctc[2] == Dim::Fixed(profile.alignment.classes.try_into()?)
@@ -127,10 +127,43 @@ impl Roles {
                 && logits[2] == Dim::Fixed(classes.try_into()?),
             "speech feature, timing or vocabulary width disagrees with the profile"
         );
-        if let (Dim::Fixed(x), Dim::Fixed(y)) = (&memory[2], &hidden[2]) {
-            ensure!(x == y, "match encoder and decoder conditioning widths");
-        }
-        validate_successors(decode, feedback.keys().map(|k| (k, k)))?;
+        let mut shapes = vec![features, ctc, boundaries, ids, logits];
+        let empty = Names::new();
+        let feedback = match &profile.epoch {
+            Epoch::Slots { mask, .. } => {
+                ensure!(
+                    encode.inputs.len() == 2 && decode.inputs.len() == 3,
+                    "supply features and attention_mask to encode and tokens, positions and mask to decode"
+                );
+                let attention = input(encode, "attention_mask", Dtype::Bool, 2)?;
+                let memory = output(encode, mask, Dtype::Int32, 2)?;
+                let hidden = input(decode, mask, Dtype::Int32, 2)?;
+                let positions = input(decode, "position_ids", Dtype::Int64, 2)?;
+                ensure!(ids == positions, "match position_ids to input_ids");
+                shapes.extend([attention, memory, hidden, positions]);
+                &empty
+            }
+            Epoch::Tensors { feedback } => {
+                ensure!(
+                    encode.inputs.len() == 1 && decode.inputs.len() == 2 + feedback.len(),
+                    "supply only features to encode and tokens, conditioning and feedback to decode"
+                );
+                let memory = output(encode, "last_hidden_state", Dtype::Float32, 3)?;
+                let hidden = input(decode, "encoder_hidden_states", Dtype::Float32, 3)?;
+                shapes.extend([memory, hidden]);
+                if let (Dim::Fixed(x), Dim::Fixed(y)) = (&memory[2], &hidden[2]) {
+                    ensure!(x == y, "match encoder and decoder conditioning widths");
+                }
+                validate_successors(decode, feedback.keys().map(|k| (k, k)))?;
+                feedback
+            }
+        };
+        ensure!(
+            shapes
+                .iter()
+                .all(|s| matches!(s[0], Dim::Symbol(_) | Dim::Fixed(1))),
+            "use batch size one for paired speech"
+        );
         let mut seeds = Names::new();
         for (name, &axis) in feedback {
             ensure!(
@@ -172,6 +205,7 @@ impl Roles {
             tokenizer,
             classes,
             eos,
+            feature_dtype,
             seeds,
         })
     }
@@ -181,7 +215,9 @@ type Values = Names<Arc<Tensor>>;
 
 pub(super) struct Native {
     runtime: ProgramRuntime,
-    resources: crate::EngineResources,
+    feature_dtype: DataType,
+    root: Option<String>,
+    resources: Arc<crate::EngineResources>,
     owner: Arc<()>,
     encoder: String,
     seeds: Names<(nxrt_ir::DataType, Vec<usize>)>,
@@ -199,11 +235,90 @@ fn take(result: &mut Values, name: &str) -> Result<Value> {
 }
 
 impl Roles {
+    /// Validate the complete fork cut before opening any sessions. The encoder
+    /// publishes acoustic state once, the decoder can only read that group.
+    pub(crate) fn slot_root(
+        &self,
+        checked: &nxrt_metadata::program::CheckedDocument,
+    ) -> Result<Option<String>> {
+        use nxrt_metadata::program::{Initial, Step};
+        use std::collections::BTreeSet;
+        let Epoch::Slots {
+            immutable_group,
+            append_group,
+            ..
+        } = &self.profile.epoch
+        else {
+            return Ok(None);
+        };
+        let doc = checked.document();
+        let members = |key: &str| -> Result<_> {
+            let group = doc
+                .groups
+                .get(key)
+                .with_context(|| format!("declare speech state group {key}"))?;
+            ensure!(
+                !group.members.is_empty(),
+                "supply slots for speech group {key}"
+            );
+            Ok(group
+                .members
+                .iter()
+                .map(String::as_str)
+                .collect::<BTreeSet<_>>())
+        };
+        let audio = members(immutable_group)?;
+        let text = members(append_group)?;
+        let root = text.first().context("supply a text history slot")?;
+        let all = checked.recovery_slots(root, true)?;
+        ensure!(
+            all == audio.union(&text).copied().collect(),
+            "authorize a fork of {append_group} with exactly its acoustic dependency {immutable_group}"
+        );
+        for key in &all {
+            let slot = &doc.state[*key];
+            ensure!(
+                slot.initial == Initial::Empty && slot.r#type == "pkg.nxrt.state.KVCache",
+                "state.{key}: supply empty KVCache state for a fresh speech epoch"
+            );
+        }
+        for (entry, expected, writes) in [
+            (&self.encoder, &audio, &audio),
+            (&self.profile.decode_program, &all, &text),
+        ] {
+            let mut used = BTreeSet::new();
+            let mut changed = BTreeSet::new();
+            for step in &doc.programs[entry].body {
+                let call = match step {
+                    Step::Invoke(call) => call,
+                    Step::Emit(_) => continue,
+                    _ => anyhow::bail!(
+                        "programs.{entry}: use direct invocations and emits for a slot-backed speech epoch"
+                    ),
+                };
+                for (key, port) in doc.components[&call.component].slots() {
+                    used.insert(key.as_str());
+                    if port.successor.is_some() {
+                        ensure!(
+                            changed.insert(key.as_str()),
+                            "programs.{entry}: multiple writes to speech slot {key}"
+                        );
+                    }
+                }
+            }
+            ensure!(
+                used == *expected && changed == *writes,
+                "programs.{entry}: bind speech slots {expected:?} and publish only {writes:?}, found {used:?} and writes {changed:?}"
+            );
+        }
+        Ok(Some((*root).to_owned()))
+    }
+
     pub(crate) fn bind(
         self,
         product: &nxrt_model_io::program::Product,
-        prepare: impl FnOnce(&[&str]) -> Result<ProgramRuntime>,
-        resources: crate::EngineResources,
+        prepare: impl FnOnce(&[&str], &Names<nxrt_session::state::StateOwner>) -> Result<ProgramRuntime>,
+        resources: Arc<crate::EngineResources>,
     ) -> Result<SpeechModel> {
         let load = |path: &str| -> Result<_> {
             let asset = product
@@ -223,10 +338,27 @@ impl Roles {
             "alignment blank does not match tokenizer"
         );
         let frontend = nxrt_preprocess::audio::SpeechFrontend::new(&self.profile.frontend)?;
-        let runtime = prepare(&[&self.encoder, &self.profile.decode_program])?;
+        let checked = product
+            .metadata()
+            .context("bind a checked speech product")?
+            .declaration();
+        let root = self.slot_root(checked)?;
+        let mut owners = Names::new();
+        if let Some(root) = &root {
+            let capacity = self.profile.required_capacity().try_into()?;
+            for slot in checked.recovery_slots(root, true)? {
+                owners.insert(
+                    slot.to_owned(),
+                    nxrt_session::state::KvOwner::dense(capacity).into(),
+                );
+            }
+        }
+        let runtime = prepare(&[&self.encoder, &self.profile.decode_program], &owners)?;
         Ok(SpeechModel {
             programs: Programs::Native(Box::new(Native {
                 runtime,
+                feature_dtype: self.feature_dtype,
+                root,
                 resources,
                 owner: Arc::new(()),
                 encoder: self.encoder,
@@ -249,25 +381,44 @@ impl Native {
         mel: &[f32],
         frames: usize,
     ) -> Result<EncodedAudio> {
-        let features = self
-            .runtime
-            .allocator()
-            .from_f32(&[1, frames, profile.frontend.feature_size], mel)?;
-        let mut result = self
-            .runtime
-            .run(
-                &self.encoder,
-                [("input_features".into(), features)].into(),
-                crate::application::finite_budget(&self.resources),
-                &|| false,
-            )?
-            .values;
+        let allocator = self.runtime.allocator();
+        let shape = [1, frames, profile.frontend.feature_size];
+        let features = if self.feature_dtype == DataType::Float32 {
+            allocator.from_f32(&shape, mel)?
+        } else {
+            let cast = Value::from_f32_slice_as(mel, &shape.map(|n| n as i64), self.feature_dtype)?;
+            allocator.from_raw(self.feature_dtype, shape.to_vec(), cast.as_raw_bytes()?)?
+        };
+        let mut inputs = Names::from([("input_features".into(), features)]);
+        let budget = crate::application::finite_budget(&self.resources);
+        let (mut result, epoch, conditioning) = match &profile.epoch {
+            Epoch::Slots { mask, .. } => {
+                let mut branch = self
+                    .runtime
+                    .fork(self.root.as_deref().context("bind speech state groups")?)?;
+                inputs.insert(
+                    "attention_mask".into(),
+                    allocator.from_raw(DataType::Bool, vec![1, frames], &vec![1; frames])?,
+                );
+                let result =
+                    self.runtime
+                        .run_branch(&mut branch, &self.encoder, inputs, budget, &|| false)?;
+                (result.values, Some(branch), mask.as_str())
+            }
+            Epoch::Tensors { .. } => (
+                self.runtime
+                    .run(&self.encoder, inputs, budget, &|| false)?
+                    .values,
+                None,
+                "last_hidden_state",
+            ),
+        };
         let hidden = result
-            .remove("last_hidden_state")
-            .context("missing acoustic memory")?;
+            .remove(conditioning)
+            .with_context(|| format!("missing acoustic output {conditioning}"))?;
         let steps = frames.div_ceil(profile.subsampling_factor);
         ensure!(
-            matches!(hidden.shape.as_slice(),[1,t,_] if *t==steps),
+            hidden.shape.get(..2) == Some(&[1, steps][..]),
             "expected {steps} acoustic rows, got {:?}",
             hidden.shape
         );
@@ -282,6 +433,7 @@ impl Native {
             source: Source::Native {
                 owner: self.owner.clone(),
                 hidden,
+                epoch,
             },
             ctc,
             boundaries,
@@ -315,6 +467,8 @@ impl Native {
         profile: &Profile,
         hidden: &Arc<Tensor>,
         feedback: &Values,
+        epoch: &mut Option<BranchState>,
+        position: usize,
         tokens: &[i64],
     ) -> Result<(Value, Values)> {
         let ids = self
@@ -322,8 +476,39 @@ impl Native {
             .allocator()
             .from_i64(&[1, tokens.len()], tokens)?;
         let mut inputs = feedback.clone();
-        inputs.insert("encoder_hidden_states".into(), hidden.clone());
         inputs.insert("input_ids".into(), Arc::new(ids));
+        if let Epoch::Slots { mask, .. } = &profile.epoch {
+            let mut candidate = epoch
+                .as_ref()
+                .context("start a speech cursor from an encoded clip")?
+                .clone();
+            let positions = (position..position + tokens.len())
+                .map(|i| i as i64)
+                .collect::<Vec<_>>();
+            inputs.insert(
+                "position_ids".into(),
+                Arc::new(
+                    self.runtime
+                        .allocator()
+                        .from_i64(&[1, tokens.len()], &positions)?,
+                ),
+            );
+            inputs.insert(mask.clone(), hidden.clone());
+            let mut result = self
+                .runtime
+                .run_branch_shared(
+                    &mut candidate,
+                    &profile.decode_program,
+                    inputs,
+                    crate::application::finite_budget(&self.resources),
+                    &|| false,
+                )?
+                .values;
+            let logits = take(&mut result, "logits")?;
+            *epoch = Some(candidate);
+            return Ok((logits, Values::new()));
+        }
+        inputs.insert("encoder_hidden_states".into(), hidden.clone());
         let mut result = self
             .runtime
             .run_shared(

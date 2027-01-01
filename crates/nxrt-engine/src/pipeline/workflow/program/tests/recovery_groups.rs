@@ -122,6 +122,18 @@ fn checkpoint_restore_and_fork_follow_only_outgoing_edges() -> Result<()> {
         );
     }
     rt.run_branch(&mut branch, "tail", arguments(7.)?, BUDGET, &|| false)?;
+    let mut sibling = branch.clone();
+    let delta = Arc::new(Tensor::from_f32(&[2, 2], &[3.; 4])?);
+    rt.run_branch_shared(
+        &mut sibling,
+        "tail",
+        [("x".into(), delta.clone())].into(),
+        BUDGET,
+        &|| false,
+    )?;
+    assert_eq!(matrix(sibling.state("tail")?)?, [10.; 4]);
+    assert_eq!(matrix(branch.state("tail")?)?, [7.; 4]);
+    assert_eq!(delta.to_vec_f32(), [3.; 4]);
     for name in ["decoder", "cell", "tail", "encoder"] {
         assert_eq!(run(&mut rt, name, 1.)?, [1.; 4]);
     }
