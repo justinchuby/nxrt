@@ -587,6 +587,50 @@ def check_q8_selection(args, root):
             print(json.dumps(report), flush=True)
 
 
+def check_feedback(bench, root):
+    # Exact arithmetic, with different input values on each call. Reusing
+    # the original state or repeating frame zero must fail at frame one.
+    def port(name):
+        return h.make_tensor_value_info(name, TensorProto.FLOAT, [1, 4])
+
+    graph = h.make_graph(
+        [h.make_node("MatMul", ["x", "w"], ["mm"]), h.make_node("Add", ["mm", "bias"], ["y"])],
+        "feedback", [port("x"), port("bias")], [port("y")],
+        [numpy_helper.from_array(np.eye(4, dtype="<f4"), "w")], value_info=[port("mm")],
+    )
+    model = root / "feedback.onnx"
+    save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=12), model)
+    manifest = root / "feedback.json"
+    frames = []
+    for i, value in enumerate([1, 3, 6]):
+        np.full(4, i + 1, "<f4").tofile(root / f"bias{i}")
+        np.full(4, value, "<f4").tofile(root / f"y{i}")
+        frames.append({"inputs": {"bias": f"bias{i}"} if i else {}, "outputs": {"y": f"y{i}"}})
+    np.zeros(4, "<f4").tofile(root / "seed")
+    spec = {"state": {"x": "y"}, "frames": frames}
+    manifest.write_text(json.dumps(spec))
+    cmd = [bench, "ablate", "--ep", "cpu", "--fusion", rule_key("MatMul+Bias"),
+           "--model", model, "--exact", "--verify-only", "--verify-reload",
+           "--input", f"x={root / 'seed'}", "--input", f"bias={root / 'bias0'}", "--feedback", manifest]
+    _, control, replay = map(json.loads, subprocess.check_output(cmd, text=True).splitlines())
+    if control["status"] != "verified" or replay["status"] != "reloaded" or any(
+        row["feedback_steps"] != 3 for row in (control, replay)
+    ):
+        raise ValueError("incomplete feedback qualification")
+    for key, change, error in [
+        ("outputs", {"y": "y0"}, "feedback frame 2 output 0"),
+        ("inputs", {"x": "seed"}, "cannot replace feedback input x"),
+        ("outputs", {}, "missing output y"),
+    ]:
+        saved = frames[-1][key]
+        frames[-1][key] = change
+        manifest.write_text(json.dumps(spec))
+        frames[-1][key] = saved
+        run = subprocess.run(cmd, text=True, capture_output=True, check=False)
+        if not run.returncode or error not in run.stderr:
+            raise ValueError(f"missing feedback rejection {error}: {run.stderr}")
+
+
 def reject_bad_references(bench, root):
     # Both outputs have the same shape. Names must catch swaps even before
     # arithmetic, and a bad second output must prevent timing either arm.
@@ -652,6 +696,7 @@ if __name__ == "__main__":
     with tempfile.TemporaryDirectory() as directory:
         if not options.runs:
             reject_bad_references(options.bench, Path(directory))
+            check_feedback(options.bench, Path(directory))
         failures = []
         for rule in (*PACKED, *OTHER, *PORTABLE, *VARIANTS):
             try:

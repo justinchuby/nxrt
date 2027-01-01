@@ -242,6 +242,9 @@ rights. Require an exclusive past input and an unconsumed public result.
 Check each side independently on standard nodes and typed private calls.
 Run `check_drift_ablation.py --scatter-only` with memory and timed arms
 separately. Context bytes exclude external buffers and staging.
+Exercise multiple writes with `--feedback-steps`, checking both complete
+caches after every call against independently updated arrays. Include
+revisits, signed indices, wraparound and distinct batch offsets.
 
 Validate terminal math chains one edge at a time. Only a data input
 may consume an intermediate. Keep both the direct fan-out and shared

@@ -1,4 +1,5 @@
 mod discovery;
+mod feedback;
 mod inputs;
 use discovery::Catalog;
 mod provider;
@@ -40,6 +41,9 @@ pub struct Args {
     /// After validation, reload the final ONNX graph with optional graph rewrites disabled.
     #[arg(long)]
     verify_reload: bool,
+    /// Fixed-shape output feedback and exact per-step references (JSON).
+    #[arg(long)]
+    feedback: Option<PathBuf>,
     /// Disable named rules independently of family alternatives. Implied by the all sweep.
     #[arg(long)]
     exact: bool,
@@ -408,6 +412,15 @@ impl Args {
         let expected = measure(timed, &mut default_startup.first_run_ms, || {
             Ok(reference.run(&inputs)?)
         })?;
+        let trajectory = self
+            .feedback
+            .as_deref()
+            .map(|path| feedback::Trajectory::load(path, &reference, &inputs, &expected))
+            .transpose()?;
+        if let Some(t) = &trajectory {
+            t.follow(&mut reference, &inputs, Some(&expected))
+                .context("enabled feedback")?;
+        }
         // A dynamic provider may defer final selection until its first Compute.
         catalog.import(&on, reference_id)?;
         let original = plan(&reference, &on)?;
@@ -470,6 +483,10 @@ impl Args {
             let actual = measure(timed, &mut disabled_startup.first_run_ms, || {
                 Ok(control.run(&inputs)?)
             })?;
+            if let Some(t) = &trajectory {
+                t.follow(&mut control, &inputs, Some(&actual))
+                    .context("disabled feedback")?;
+            }
             catalog.import(&off, control_id)?;
             let other = plan(&control, &off)?;
             let observed_rules = verified_changes(&on, &off, &original, &other);
@@ -497,10 +514,18 @@ impl Args {
                 result["reference_max_abs"] = json!({"default": enabled, "disabled": disabled});
                 result["reference_tolerance"] = json!({"atol":self.reference_atol.unwrap_or(self.atol), "rtol":self.rtol, "adjacent_narrow":self.reference_adjacent});
             }
+            if let Some(t) = &trajectory {
+                result["feedback_steps"] = json!(t.len());
+                result["timing_scope"] = json!("sum_session_run_ms_per_sequence");
+            }
             if self.verify_only {
                 println!("{result}");
                 continue;
             }
+            let sample = |s: &mut InferenceSession, inputs: &[(&str, &Tensor)]| match &trajectory {
+                Some(t) => t.follow(s, inputs, None),
+                None => sample(s, inputs),
+            };
             for _ in 0..self.warmup {
                 sample(&mut reference, &inputs)?;
                 sample(&mut control, &inputs)?;
@@ -546,7 +571,14 @@ impl Args {
         );
         if self.verify_reload {
             drop((g, w, on));
-            self.verify_reload(&catalog, reference, &inputs, expected, &original)?;
+            self.verify_reload(
+                &catalog,
+                reference,
+                &inputs,
+                expected,
+                &original,
+                trajectory.as_ref(),
+            )?;
         }
         Ok(())
     }

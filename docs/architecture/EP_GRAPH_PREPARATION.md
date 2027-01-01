@@ -619,6 +619,34 @@ in memory, so use bounded fixtures. It requires host-readable output
 tensors and does not measure replay latency. A plugin whose internal
 lowering is opaque can only demonstrate replay of its visible graph.
 
+Use `--feedback sequence.json` for a fixed-shape state trajectory. The
+manifest maps input names to previous output names. Frame zero uses
+ordinary model inputs. Subsequent frames can replace any non-state
+input. Unspecified non-state inputs retain their original seed values.
+Every frame requires one raw little-endian file per output, relative to
+the manifest. File sizes follow the concrete first-run dtype and shape.
+For example, a model with one state result can use
+
+```json
+{
+  "state": {"past": "present"},
+  "frames": [
+    {"outputs": {"present": "expected-0.bin"}},
+    {"inputs": {"position": "position-1.bin"}, "outputs": {"present": "expected-1.bin"}}
+  ]
+}
+```
+
+Each arm feeds its own returned tensors forward and compares all outputs
+byte for byte, regardless of tolerance. The fresh session repeats the
+same sequence when reload is requested. For timed sequences `default_ms`
+and `disabled_ms` are medians of sums of Session run times across
+`feedback_steps` calls, including the seed call. The benchmark prepares
+bindings and reads outputs outside the timer. Validation between calls
+can affect subsequent cache behavior. The startup report still measures
+only the first invocation. Use bounded fixtures with host-readable
+outputs since all reference frames stay in memory.
+
 Use `ablate-cuda`, `ablate-amdgpu`, `ablate-drift` or `ablate-ane` for the
 corresponding direct adapter. Supply a trusted `--library` for Drift or MLX,
 or an SDK directory for AMDGPU or QNN. Select `--backend htp` or `gpu` for QNN.
