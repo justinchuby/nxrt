@@ -213,19 +213,14 @@ impl NativeDecodeSession {
                     shared_state_pool::SlotLifetime::CallerOwned,
                     crate::ProcessorAllocationRole::Output,
                 )
-            } else if (2..=12).contains(&sequence_rows)
-                && allocator.supports_dtype(output.dtype)
-                && let Some(layer_idx) = super::super::verify_traces::parse_verify_layer(
-                    &output.name,
-                    super::super::verify_traces::VERIFY_GDN_TRAJECTORY_PREFIX,
-                )
-                && let Some(rec_state) =
-                    state_bindings.get(&format!("past_state.{layer_idx}.gdn_recurrent"))
-                && let &[1, h, k, v] = rec_state.seed_shape()
+            } else if allocator.supports_dtype(output.dtype)
+                && let Some(shape) = transition_trace_shape(&output.name, sequence_rows, |name| {
+                    state_bindings.get(name).map(|v| v.seed_shape())
+                })
             {
                 (
                     output.dtype,
-                    vec![1, sequence_rows, h, k, v],
+                    shape,
                     true,
                     shared_state_pool::SlotLifetime::StepTransient,
                     crate::ProcessorAllocationRole::SemanticState,
@@ -307,5 +302,77 @@ impl NativeDecodeSession {
             *output = Some(unsafe { host.adopt_plugin_output(dtype, shape, buffer, ()) }?);
         }
         Ok(outputs)
+    }
+}
+
+/// Convolution histories are [batch, channels, history]. Their per-row
+/// transition traces are [batch, rows, channels]. The exporter masks
+/// inactive traces, so only bind the documented multi-row verification range.
+fn transition_trace_shape<'a>(
+    name: &str,
+    rows: usize,
+    seed: impl Fn(&str) -> Option<&'a [usize]>,
+) -> Option<Vec<usize>> {
+    use super::super::verify_traces::{
+        VERIFY_GDN_CONV_IN_PREFIX, VERIFY_GDN_TRAJECTORY_PREFIX, VERIFY_PLE_CONV_IN_PREFIX,
+        parse_verify_layer,
+    };
+    if !(2..=usize::try_from(nxrt_mobius::models::hybrid_causal::MAX_VERIFY_TRAJECTORY_STEPS)
+        .ok()?)
+        .contains(&rows)
+    {
+        return None;
+    }
+    if let Some(layer) = parse_verify_layer(name, VERIFY_GDN_TRAJECTORY_PREFIX) {
+        let binding = seed(&format!("past_state.{layer}.gdn_recurrent"))?;
+        let &[1, h, k, v] = binding else { return None };
+        return Some(vec![1, rows, h, k, v]);
+    }
+    for (prefix, suffix) in [
+        (VERIFY_GDN_CONV_IN_PREFIX, "gdn_conv"),
+        (VERIFY_PLE_CONV_IN_PREFIX, "ple_conv"),
+    ] {
+        if let Some(layer) = parse_verify_layer(name, prefix) {
+            let binding = seed(&format!("past_state.{layer}.{suffix}"))?;
+            let &[1, channels, _] = binding else {
+                return None;
+            };
+            return Some(vec![1, rows, channels]);
+        }
+    }
+    None
+}
+
+#[test]
+fn trace_geometry_matches_the_bound_layer_and_active_width() {
+    fn seed(name: &str) -> Option<&'static [usize]> {
+        match name {
+            "past_state.3.gdn_recurrent" => Some(&[1, 4, 8, 16]),
+            "past_state.3.gdn_conv" => Some(&[1, 64, 3]),
+            "past_state.4.ple_conv" => Some(&[1, 128, 9]),
+            _ => None,
+        }
+    }
+    assert_eq!(
+        transition_trace_shape("verify_gdn_trajectory.3", 3, seed),
+        Some(vec![1, 3, 4, 8, 16])
+    );
+    assert_eq!(
+        transition_trace_shape("verify_gdn_conv_in.3", 3, seed),
+        Some(vec![1, 3, 64])
+    );
+    assert_eq!(
+        transition_trace_shape("verify_ple_conv_in.4", 2, seed),
+        Some(vec![1, 2, 128])
+    );
+    assert_eq!(
+        transition_trace_shape("verify_ple_conv_in.3", 2, seed),
+        None
+    );
+    for rows in [0, 1, 13] {
+        assert_eq!(
+            transition_trace_shape("verify_gdn_conv_in.3", rows, seed),
+            None
+        );
     }
 }
