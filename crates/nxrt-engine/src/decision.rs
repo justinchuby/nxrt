@@ -10,6 +10,9 @@ use nxrt_model_io::Value;
 use nxrt_model_io::{ChatTemplate, TemplateLimits, Tokenizer};
 use serde::Serialize;
 mod input;
+mod program;
+pub use program::DecisionModel;
+pub(crate) use program::ID;
 mod set;
 mod set_layout;
 pub use input::DecisionQuestion;
@@ -353,22 +356,7 @@ impl Engine {
             &contract == request.contract.as_ref(),
             "prepared decision does not match this model's admitted profile; prepare it against the executing model's decision contract"
         );
-        let PreparedDecision {
-            question,
-            variants,
-            inputs,
-            max_input_tokens,
-            ..
-        } = request;
-        let count = question.option_values().len();
-        let mut probabilities = Vec::new();
-        probabilities
-            .try_reserve_exact(count)
-            .context("allocate decision probability buffer; reduce options or free host memory")?;
-        probabilities.resize(count, 0.0);
-        let mut prompt_tokens = 0usize;
-        let n = variants.len();
-        for (index, variant) in variants.into_iter().enumerate() {
+        request.evaluate(|index, variant, count, inputs, max_input_tokens| {
             if let Some(limit) = self.effective_max_context(&GenerateOptions::default()) {
                 ensure!(
                     variant.ids.len() <= limit,
@@ -399,7 +387,7 @@ impl Engine {
                 };
                 execution = execution.with_input(name, value);
             }
-            for (name, bytes) in &inputs {
+            for (name, bytes) in inputs {
                 execution = execution.with_input(name, self.encoded_media_value(name, bytes)?);
             }
             let outputs = self
@@ -442,9 +430,6 @@ impl Engine {
             } else {
                 text_tokens
             };
-            prompt_tokens = prompt_tokens
-                .checked_add(used)
-                .context("decision token usage overflow; reduce input length")?;
             let value = outputs.aggregate(contract.output()).with_context(|| {
                 format!(
                     "decision workflow did not emit probability output '{}'",
@@ -464,8 +449,48 @@ impl Engine {
                 contract.output()
             );
             let data=value.to_vec_f32_lossy().with_context(||format!("decision output '{}' must be host-readable floating probabilities; declare an explicit host boundary",contract.output()))?;
+            Ok((data, probability_tolerance(value.dtype()), used))
+        })
+    }
+}
+
+impl PreparedDecision {
+    fn evaluate(
+        self,
+        mut run: impl FnMut(
+            usize,
+            Variant,
+            usize,
+            &[(String, std::sync::Arc<[u8]>)],
+            NonZeroUsize,
+        ) -> anyhow::Result<(Vec<f32>, f64, usize)>,
+    ) -> anyhow::Result<DecisionResult> {
+        let PreparedDecision {
+            question,
+            variants,
+            inputs,
+            max_input_tokens,
+            contract,
+        } = self;
+        let count = question.option_values().len();
+        let mut probabilities = Vec::new();
+        probabilities
+            .try_reserve_exact(count)
+            .context("allocate decision probability buffer; reduce options or free host memory")?;
+        probabilities.resize(count, 0.0);
+        let mut prompt_tokens = 0usize;
+        let n = variants.len();
+        for (index, variant) in variants.into_iter().enumerate() {
+            let (data, tolerance, used) = run(index, variant, count, &inputs, max_input_tokens)?;
+            ensure!(
+                data.len() == count,
+                "decision head returned {} probabilities for {count} options",
+                data.len()
+            );
+            prompt_tokens = prompt_tokens
+                .checked_add(used)
+                .context("decision token usage overflow; reduce input length")?;
             let sum = data.iter().map(|x| f64::from(*x)).sum::<f64>();
-            let tolerance = probability_tolerance(value.dtype());
             ensure!(
                 data.iter()
                     .all(|x| x.is_finite() && (0.0..=1.0).contains(x))

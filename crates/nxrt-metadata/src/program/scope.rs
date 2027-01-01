@@ -230,6 +230,9 @@ impl<'a> Body<'a> {
 
     fn emit(&self, e: &'a Emit, scope: &mut Scope<'a>) -> Result<()> {
         let out = self.output(&e.output)?;
+        if let Some(parameters) = &e.parameters {
+            super::check::check_parameters(parameters, &format!("emit.{}", e.output))?;
+        }
         let allowed = match out.family {
             Family::Events => e.mode == Mode::Event,
             Family::Revisions => e.mode != Mode::Event,

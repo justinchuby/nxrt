@@ -563,10 +563,15 @@ pub struct DecisionOption {
 pub struct DecisionInputPolicy {
     pub state: DecisionPayload,
     pub instructions: DecisionInstructions,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_type: Option<DecisionKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_questions: Option<std::num::NonZeroUsize>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub choice: Option<DecisionChoices>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub score: Option<DecisionLevels>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub noul: Option<DecisionBoolean>,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize, JsonSchema)]

@@ -696,9 +696,9 @@ fn bare_gguf_raw_scored_vocabulary_runs_same_source_native_decoder_and_token_eve
 }
 
 fn package_token(prepared: &PreparedModel, path: &std::path::Path, prompt: &[u32]) -> u32 {
-    use crate::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+    use crate::engine::{GgufExport, GgufTarget, import_gguf};
     use crate::pipeline::program::Budget;
-    let GgufExport::Programs(product) = import_gguf_decoder(
+    let GgufExport::Programs(product) = import_gguf(
         path,
         prepared.import().unwrap().mapping.clone(),
         GgufTarget::Package("decoder.onnx"),
@@ -917,7 +917,7 @@ fn bare_gguf_sparse_input_only_id_is_valid_even_above_tokenizer_entry_count() {
     let mapping = prepared.import().unwrap().mapping.clone();
     for error in [
         Engine::from_dir(&invalid, config()).err().unwrap(),
-        crate::engine::import_gguf_decoder(
+        crate::engine::import_gguf(
             &invalid,
             mapping,
             crate::engine::GgufTarget::Package("decoder.onnx"),

@@ -152,7 +152,7 @@ pub enum GgufTarget<'a> {
 }
 
 /// Resolve all split members before constructing the shared graph product.
-pub fn import_gguf_decoder(
+pub fn import_gguf(
     path: &Path,
     mapping: Arc<dyn ExternalMappingAdmission>,
     target: GgufTarget<'_>,
@@ -189,10 +189,36 @@ pub fn import_gguf_decoder(
         }
         Ok(bound)
     };
-    if module.is_non_causal_encoder()
-        && !module.is_masked_diffusion()
-        && module.decision_config().is_none()
-    {
+    if let Some(cfg) = module.decision_config() {
+        let (_, t) = tokenizer(&group).context("resolve decision labels and prompt tokenizer")?;
+        ensure!(
+            t.tokenizer.canonical_serialized_bytes() <= policy.metadata_bytes.get() as u64,
+            "decision tokenizer exceeds the metadata byte budget"
+        );
+        let (mut head, spec) = super::prepared_decision::build_head(
+            &module,
+            cfg,
+            &t.tokenizer,
+            graph_limits,
+            policy.packed_activation_arithmetic,
+        )?;
+        let (graph, weights) = bind(head.graph)?;
+        return match target {
+            GgufTarget::Graph => Ok(GgufExport::Graph(Box::new(graph), weights)),
+            GgufTarget::Workflow(name) | GgufTarget::Package(name) => {
+                head.graph = graph;
+                let assets = if package {
+                    Some((spec, serde_json::to_vec(t.tokenizer.inner())?.into()))
+                } else {
+                    None
+                };
+                Ok(GgufExport::Programs(Box::new(
+                    nxrt_mobius::assembly::program::decision_product(head, weights, name, assets)?,
+                )))
+            }
+        };
+    }
+    if module.is_non_causal_encoder() && !module.is_masked_diffusion() {
         let mut encoder = module
             .build_encoder(graph_limits)
             .context("build GGUF encoder")?;
@@ -227,8 +253,8 @@ pub fn import_gguf_decoder(
     }
     let mut decoder = if package {
         ensure!(
-            !module.is_non_causal_encoder() && module.decision_config().is_none(),
-            "select the matching encoder or decision program, or use -o for a bare graph"
+            !module.is_non_causal_encoder(),
+            "masked diffusion requires its own program, use -o for a bare graph"
         );
         module.build_with_history_and_hybrid_extras(
             options.sequence_source,

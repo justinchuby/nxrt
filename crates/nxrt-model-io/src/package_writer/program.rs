@@ -97,6 +97,22 @@ pub fn validate_embedding_tokenizer(
     Ok(())
 }
 
+/// Validate the exact prompt and label vocabulary before publishing or running a text head.
+pub fn decision_tokenizer(
+    product: &Product,
+    binding: &text_decision::TextDecision,
+) -> Result<crate::Tokenizer> {
+    crate::ChatTemplate::from_source(&binding.policy.prompt_template).validate_source()?;
+    let path = &binding.tokenizer;
+    let source = product
+        .assets()
+        .get(path)
+        .with_context(|| format!("include decision tokenizer {path}"))?;
+    let tokenizer = crate::Tokenizer::from_json_bytes(source.as_slice(), path)?;
+    validate_embedding_tokenizer(&tokenizer, binding.input_vocab.get())?;
+    Ok(tokenizer)
+}
+
 /// Resolve the same tokenizer before publication and application preparation.
 pub fn embedding_tokenizer(
     product: &Product,
@@ -168,6 +184,12 @@ pub fn write(
         .context("publication needs an assembled program")?
         .declaration();
     for (key, view) in &checked.document().interfaces {
+        if view.contract.as_deref() == Some(text_decision::CONTRACT) {
+            let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
+            decision_tokenizer(product, &binding).with_context(|| {
+                format!("interfaces.{key}: validate decision tokenizer and prompt")
+            })?;
+        }
         if view.contract.as_deref() == Some(embedding::CONTRACT) {
             let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
             embedding_tokenizer(product, &binding)

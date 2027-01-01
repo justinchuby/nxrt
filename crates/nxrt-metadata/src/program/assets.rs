@@ -128,6 +128,11 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                 add(files.tokenizer, format!("{field}.tokenizer"))?;
                 add(files.processor, format!("{field}.processor"))?;
             }
+            Some(text_decision::CONTRACT) => {
+                let binding = decode::<text_decision::TextDecision>(p, &field)?;
+                binding.validate(view, &doc.programs, &field)?;
+                add(binding.tokenizer, format!("{field}.tokenizer"))?;
+            }
             Some(embedding::CONTRACT) => {
                 let binding = decode::<embedding::Embedding>(p, &field)?;
                 binding.validate(doc, view, &field)?;

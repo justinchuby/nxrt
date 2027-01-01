@@ -1,0 +1,40 @@
+schema_version: v3
+default: score
+components:
+  classifier: {graph: head.onnx}
+programs:
+  score:
+    inputs:
+      tokens: {dtype: int64, shape: [1, sequence]}
+      count: {dtype: int64, shape: [1]}
+    outputs:
+      scores: {dtype: float32, shape: [options]}
+    body:
+    - invoke:
+        component: classifier
+        inputs: {input_ids: tokens, option_count: count}
+        outputs: {probabilities: result}
+    - emit: {output: scores, value: result}
+interfaces:
+  decide:
+    program: score
+    contract: pkg.nxrt.decision@1
+    parameters:
+      tokenizer: tokenizer.json
+      input_vocab: 32000
+      max_tokens: 512
+      tokens: tokens
+      option_count: count
+      probabilities: scores
+      policy:
+        prompt_template: '{{ state }} {{ instructions }}{% for item in options %} {{ item.key }} {{ item.description }}{% endfor %}'
+        input_policy:
+          state: payload_or_null
+          instructions: {kind: required, payload: text}
+          default_type: choice
+          choice: {kind: dynamic, minimum: 2, order: request, descriptions: payload, nonempty_keys: true}
+        max_options: 4
+        variants: reverse_average
+        choice_confidence: uniform_margin
+        score_confidence: mode_distance
+        score: expected_level
