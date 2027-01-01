@@ -397,6 +397,11 @@ impl Video {
                 doc.interface(
                     &format!("{entry}_prompts"),
                     nxrt_metadata::program::prompts::PromptRows {
+                        layout: if self.caption.dimensions[0] == 1 {
+                            nxrt_metadata::program::prompts::PromptLayout::Positive
+                        } else {
+                            nxrt_metadata::program::prompts::PromptLayout::NegativeFirst
+                        },
                         tokenizer: tower.tokenizer.file.into(),
                         tokens: tower.tokenizer.input.into(),
                         negative_present: None,

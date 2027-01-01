@@ -6,7 +6,7 @@ use nxrt_model_io::program::Product;
 use nxrt_session::Tensor as CpuTensor;
 #[derive(Default)]
 pub(super) struct Request {
-    text: Option<String>,
+    pub(super) text: Option<String>,
     negative: Option<String>,
     pub(super) inputs: Names<Tensor>,
 }
@@ -145,26 +145,33 @@ impl Sampler {
         }
         let app = self.apps.get_mut(&key).unwrap();
         let mut args = Names::new();
-        if let Some(text) = r.text {
-            for adapter in &self.prompts[&key] {
-                for (name, arg) in app.prompts(adapter)?.encode(&text, r.negative.as_deref())? {
-                    let Argument::Tensor(value) = arg else {
-                        panic!("expected token inputs")
-                    };
-                    args.insert(name, value);
-                }
-            }
-        }
         for (name, t) in r.inputs {
             args.insert(
                 name,
-                CpuTensor::from_raw(
+                Argument::Tensor(CpuTensor::from_raw(
                     t.dtype(),
                     t.shape().iter().map(|&n| n as usize).collect(),
                     t.as_raw_bytes()?,
-                )?,
+                )?),
             );
         }
+        if let Some(text) = r.text {
+            args = app.encode_prompts(&self.prompts[&key], &text, r.negative.as_deref(), args)?;
+        } else {
+            ensure!(
+                r.negative.is_none(),
+                "negative text requires a text request"
+            );
+        }
+        let args = args
+            .into_iter()
+            .map(|(k, v)| {
+                let Argument::Tensor(value) = v else {
+                    panic!("expected tensor inputs")
+                };
+                (k, value)
+            })
+            .collect();
         let result = app.call(
             &target,
             args,

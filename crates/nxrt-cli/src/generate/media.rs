@@ -595,17 +595,8 @@ pub(super) fn render(
             !adapters.is_empty(),
         )?;
         if let GeneratePrompt::Text(text) = prompt {
-            for key in adapters {
-                for (name, arg) in app
-                    .prompts(&key)?
-                    .encode(&text, options.negative_prompt.as_deref())?
-                {
-                    ensure!(
-                        inputs.insert(name.clone(), arg).is_none(),
-                        "ambiguous prompt binding for {name}"
-                    );
-                }
-            }
+            inputs =
+                app.encode_prompts(&adapters, &text, options.negative_prompt.as_deref(), inputs)?;
         }
         let mut add_source = |name: &str, tensor: Value| -> Result<()> {
             use nxrt_engine::application::{Argument, Tensor};

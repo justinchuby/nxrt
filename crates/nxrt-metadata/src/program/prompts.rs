@@ -4,11 +4,29 @@ use crate::MetadataError;
 
 pub const CONTRACT: &str = "pkg.nxrt.prompt_rows@1";
 
+/// Rows produced for one text request, independent of the tensor batch capacity.
+#[derive(Clone, Copy, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PromptLayout {
+    Positive,
+    NegativeFirst,
+}
+
+impl PromptLayout {
+    pub fn groups(self) -> usize {
+        match self {
+            Self::Positive => 1,
+            Self::NegativeFirst => 2,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct PromptRows {
     pub tokenizer: String,
     pub tokens: String,
+    pub layout: PromptLayout,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub negative_present: Option<String>,
 }
@@ -58,11 +76,21 @@ impl PromptRows {
                 rows.tokens
             )));
         };
-        let [Dim::Fixed(batch @ (1 | 2)), Dim::Fixed(n @ 1..)] = shape.as_slice() else {
-            return Err(error("tokens: use one or two fixed-width nonempty rows"));
+        let batch = rows.layout.groups() as u64;
+        let [capacity, Dim::Fixed(n @ 1..)] = shape.as_slice() else {
+            return Err(error(
+                "tokens: use a matrix with a fixed nonempty row width",
+            ));
         };
+        if let Dim::Fixed(count) = capacity
+            && *count != batch
+        {
+            return Err(error(format!(
+                "tokens: layout requires {batch} rows, found {count}"
+            )));
+        }
         if let Some(flag) = &rows.negative_present
-            && (*batch != 2
+            && (batch != 2
                 || !p.inputs.get(flag).is_some_and(|i| {
                     i.dtype == Dtype::Bool
                         && i.shape.is_empty()
@@ -74,6 +102,6 @@ impl PromptRows {
                 "negative_present: bind {flag:?} to a required boolean scalar for paired rows"
             )));
         }
-        Ok((rows, [*batch, *n]))
+        Ok((rows, [batch, *n]))
     }
 }
