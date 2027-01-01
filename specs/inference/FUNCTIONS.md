@@ -20,7 +20,7 @@ and a selector to the same reusable loop.
 
 ```yaml
 - call:
-    function: org.example.generate@1
+    function: pkg.nxrt.generate.autoregressive@1
     components:
       step: {component: decoder, slots: {cache: history}}
       select: greedy
@@ -141,7 +141,7 @@ The [native program runtime](../../crates/nxrt-engine/src/pipeline/workflow/prog
 offers three dispatch strategies. `Reference` interprets the expanded block,
 `Reuse` retains simultaneous carry scratch across trips and `Specialize`
 directly transfers a single carry with no varying axis, avoiding the
-extent and simultaneous-assignment vectors. It also dispatches one or two
+extent and simultaneous-assignment vectors. It also dispatches one to three
 calls followed by one event directly.
 It checks the entire loop body and keeps the actual calls and the same
 cancellation boundaries. An extra event selects the general path.
@@ -157,7 +157,8 @@ callers. They do not select native code.
 | [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry moves directly. |
 | [Dance Diffusion](../../crates/onnx-diffusers-importer/src/workflow/audio.rs) | `pkg.nxrt.denoise.ipndm@1` | Four simultaneous carries retain shared scratch across iterations. |
 | Forecast example | `org.example.rollout@1` | One invocation and one event. |
-| Generation example | `org.example.generate@1` | Two invocations and one event. |
+| Generation example | `pkg.nxrt.generate.autoregressive@1` | Two invocations and one event. |
+| [Linear speculative example](examples/speculative.yaml) | `pkg.nxrt.generate.speculative.linear@1` | Three invocations and one event. |
 
 Each denoising producer defines its loop once. The `seeded` and `supplied`
 programs bind the same components and pass their initial tensor, schedule
@@ -167,7 +168,7 @@ return creates no extra publication. The [shared authoring helper](../../crates/
 derives formal tensor ports from the final graphs, isolating each graph's
 dimension symbols before resolving the actual dataflow.
 
-The two example identities are conformance fixtures. A decoder's
+The forecast and generation examples are conformance fixtures. A decoder's
 `generate` interface can drive a `step` program without a function call.
 An interface name alone tells the runtime nothing about the loop body.
 

@@ -1,4 +1,4 @@
-//! A structural fast path for one or two bound calls followed by one event.
+//! A structural fast path for one to three bound calls followed by one event.
 //! Inline dispatch only. Each call keeps the original session, inputs,
 //! slot updates, cancellation polls, budget charges and numerical behavior.
 use super::*;
@@ -19,6 +19,7 @@ type Call<'a> = (ComponentIndex, &'a [Option<Register>], &'a [Register]);
 pub(super) struct EventLoop<'a> {
     first: Call<'a>,
     second: Option<Call<'a>>,
+    third: Option<Call<'a>>,
     output: usize,
     value: Register,
 }
@@ -40,14 +41,16 @@ impl<'a> EventLoop<'a> {
         else {
             return None;
         };
-        let (first, second) = match calls {
-            [a] => (Self::call(a)?, None),
-            [a, b] => (Self::call(a)?, Some(Self::call(b)?)),
+        let (first, second, third) = match calls {
+            [a] => (Self::call(a)?, None, None),
+            [a, b] => (Self::call(a)?, Some(Self::call(b)?), None),
+            [a, b, c] => (Self::call(a)?, Some(Self::call(b)?), Some(Self::call(c)?)),
             _ => return None,
         };
         Some(Self {
             first,
             second,
+            third,
             output: *output,
             value: *value,
         })
@@ -63,7 +66,10 @@ impl<'a> EventLoop<'a> {
         }
     }
     pub(super) fn run(&self, frame: &mut execute::Frame<'_>) -> Result<()> {
-        for (id, inputs, outputs) in std::iter::once(self.first).chain(self.second) {
+        for (id, inputs, outputs) in std::iter::once(self.first)
+            .chain(self.second)
+            .chain(self.third)
+        {
             frame.tick()?;
             frame.invoke(id, inputs, outputs)?;
         }

@@ -253,7 +253,7 @@ fn catalogue_structure_and_roundtrip() {
     );
     assert_eq!(
         check_dir(&root.join("../../specs/inference/examples"), &validator),
-        (3, 3)
+        (4, 4)
     );
     assert_eq!(
         check_dir(&root.join("../../specs/contracts/examples"), &validator),
@@ -390,7 +390,7 @@ fn check_scope_and_expansion_before_execution() {
             .to_string()
             .contains("expansion")
     );
-    let cyclic=GENERATE.replace("      - loop:","      - call: {function: org.example.generate@1, components: {step: {component: step, slots: {cache: cache}}, select: select}, inputs: {seed: seed, bound: bound}, outputs: {stream: stream}}\n      - loop:");
+    let cyclic=GENERATE.replace("      - loop:","      - call: {function: pkg.nxrt.generate.autoregressive@1, components: {step: {component: step, slots: {cache: cache}}, select: select}, inputs: {seed: seed, bound: bound}, outputs: {stream: stream}}\n      - loop:");
     rejects(&cyclic, "recursive");
 }
 
