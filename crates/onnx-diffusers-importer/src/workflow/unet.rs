@@ -21,6 +21,7 @@ pub(super) struct Recipe {
     pub history: bool,
     pub checked: bool,
     pub rows: usize,
+    pub control: bool,
     pub residuals: Vec<String>,
     pub assets: Option<Vec<tokenizer::PromptTokenizer>>,
     pub encoder: Option<EditEncoder>,
@@ -29,9 +30,12 @@ struct Clip {
     seq: usize,
     xl: bool,
     zero_omitted: bool,
+    inpaint: bool,
     prompt_rows: Dim,
 }
 enum Source {
+    Generate,
+    Edit(EditSource, Handle),
     Control {
         image: Handle,
         gain: Handle,
@@ -103,22 +107,23 @@ impl Recipe {
                 schedule::initialize(limits, self.latent, false)?,
             ),
         ]);
+        if let Some(encoder) = encoder {
+            encoder.register(&mut stages, limits, self.latent)?;
+        }
+        if o.noise.edit().is_some() {
+            stages.push(Stage::policy(
+                "add_noise",
+                schedule::initialize(limits, self.latent, true)?,
+            ));
+        }
         if i.inpaint {
-            encoder
-                .context("inpainting requires a VAE encoder")?
-                .register(&mut stages, limits, self.latent)?;
-            stages.extend([
-                Stage::policy(
-                    "inpaint_mask",
-                    policy::geometry::inpaint_mask(limits, self.profile.expansion)?,
-                ),
-                Stage::policy(
-                    "add_noise",
-                    schedule::initialize(limits, self.latent, true)?,
-                ),
-            ]);
+            stages.push(Stage::policy(
+                "inpaint_mask",
+                policy::geometry::inpaint_mask(limits, self.profile.expansion)?,
+            ));
         }
         let towers = Clip {
+            inpaint: i.inpaint,
             seq,
             xl,
             zero_omitted,
@@ -132,31 +137,20 @@ impl Recipe {
         let (mut model, parts) = sampling::register(&mut doc, clip, stages)?;
         doc.default_program("seeded")?;
         let assets = assets.unwrap_or_default();
-        for key in ["seeded", "supplied"] {
-            let image = if let Some((kind, strength)) = o.noise.edit() {
-                spatial::Source::Edit(
-                    kind,
-                    serde_json::Number::from_f64(strength)
-                        .context("expected finite inpainting strength")?,
-                )
-            } else {
-                spatial::Source::Control
-            };
-            let entry = Entry {
-                seeded: key == "seeded",
-                image: Some(image),
-                grid: "sampling_grid",
-                steps: i64::try_from(o.steps)?,
-                scale: o
-                    .guidance_scale
-                    .and_then(|s| serde_json::Number::from_f64(s.into())),
-            };
-            doc.program(key, |body| self.build(body, &parts, &entry, &towers))?;
+        let task = if self.control {
+            spatial::Task::Control
+        } else if i.inpaint {
+            spatial::Task::Inpaint
+        } else {
+            spatial::Task::TextImage
+        };
+        for (key, entry) in spatial::entries(o, task)? {
+            doc.program(&key, |body| self.build(body, &parts, &entry, &towers))?;
             let mut outputs = vec![("rgb_nchw_01", "image")];
             if self.checked {
                 outputs.push(("flagged", "flagged"));
             }
-            doc.project_all_inputs(key, key, outputs)?;
+            doc.project_all_inputs(&key, &key, outputs)?;
             for asset in &assets {
                 let rows = PromptRows {
                     tokenizer: asset.file.into(),
@@ -164,7 +158,7 @@ impl Recipe {
                     negative_present: (zero_omitted && asset.input == "input_ids")
                         .then(|| "negative_present".into()),
                 };
-                doc.interface(&format!("{key}_{}", asset.input), rows.interface(key)?)?;
+                doc.interface(&format!("{key}_{}", asset.input), rows.interface(&key)?)?;
             }
         }
         for asset in assets {
@@ -186,45 +180,40 @@ impl Recipe {
             flags.dtype = Dtype::Bool;
             b.output("flagged", flags)?;
         }
-        let image = inputs
-            .edit
-            .as_ref()
-            .ok_or_else(|| {
-                MetadataError::Parse(
-                    "missing image binding, declare a control or edit source".into(),
-                )
-            })?
-            .1
-            .clone();
-        let source = if matches!(entry.image, Some(spatial::Source::Control)) {
-            let gain = b.input_spec(
-                "control_scale",
-                Input {
-                    dtype: Dtype::Float32,
-                    shape: vec![],
-                    default: Some(Scalar::Number(1.into())),
-                    present_as: None,
-                },
-            )?;
-            Source::Control { image, gain }
-        } else {
-            let mask = b.input(
-                "mask",
-                TensorType {
-                    dtype: Dtype::Float32,
-                    shape: vec![
-                        Dim::Symbol("source_rows".into()),
-                        Dim::Fixed(1),
-                        Dim::Symbol("source_height".into()),
-                        Dim::Symbol("source_width".into()),
-                    ],
-                },
-            )?;
-            Source::Inpaint {
-                image,
-                mask,
-                strength: inputs.grid["strength"].clone(),
+        let source = match inputs.edit.clone() {
+            None => Source::Generate,
+            Some((_, image)) if self.control => {
+                let gain = b.input_spec(
+                    "control_scale",
+                    Input {
+                        dtype: Dtype::Float32,
+                        shape: vec![],
+                        default: Some(Scalar::Number(1.into())),
+                        present_as: None,
+                    },
+                )?;
+                Source::Control { image, gain }
             }
+            Some((_, image)) if clip.inpaint => {
+                let mask = b.input(
+                    "mask",
+                    TensorType {
+                        dtype: Dtype::Float32,
+                        shape: vec![
+                            Dim::Symbol("source_rows".into()),
+                            Dim::Fixed(1),
+                            Dim::Symbol("source_height".into()),
+                            Dim::Symbol("source_width".into()),
+                        ],
+                    },
+                )?;
+                Source::Inpaint {
+                    image,
+                    mask,
+                    strength: inputs.grid["strength"].clone(),
+                }
+            }
+            Some((kind, image)) => Source::Edit(kind, image),
         };
         let mut ids = Names::new();
         for (port, key) in [("ids", "input_ids"), ("ids_2", "input_ids_2")]
@@ -265,6 +254,10 @@ impl Recipe {
         let mut prepare = Names::new();
         let mut control = None;
         let initial = match source {
+            Source::Generate => pure(b, parts, &noise, &schedule)?,
+            Source::Edit(kind, image) => {
+                spatial::initialize(b, parts, noise, Some((kind, image)), &schedule)?
+            }
             Source::Control { image, gain } => {
                 let features = b.invoke(
                     &parts["control_image_encoder"],

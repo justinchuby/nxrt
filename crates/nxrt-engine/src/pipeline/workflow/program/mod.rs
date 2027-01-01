@@ -182,6 +182,8 @@ pub struct ProgramRuntime {
     resolved: ResolvedPackage,
     sessions: Vec<InferenceSession>,
     bindings: Vec<Option<Bound>>,
+    // Reservations outlive all sessions, including the stateful invocations.
+    placements: Names<Box<dyn crate::native_decode::HostPlacementRun>>,
     allocator: HostTensorAllocator,
 }
 
@@ -280,6 +282,12 @@ impl StepBindings {
                 );
             }
         }
+        let placement = self.placement.take();
+        if let Some((policy, _)) = &placement {
+            policy
+                .validate_components(&product.components().map(|(id, _)| id).collect::<Vec<_>>())?;
+        }
+        let mut placements = Names::new();
         let mut sessions = Names::new();
         let mut stateful = Names::new();
         ensure!(
@@ -293,7 +301,31 @@ impl StepBindings {
             let Some(Component::Graph { graph, slots }) = doc.components.get(key) else {
                 bail!("components.{key}: missing graph binding, reassemble the selected product")
             };
-            let ir = entry.component().graph().clone();
+            let mut ir = entry.component().graph().clone();
+            let placed;
+            let resources = if let Some((policy, scope)) = &placement
+                && let Some(owner) = policy
+                    .for_component(key, scope)
+                    .with_context(|| format!("select Host placement for components.{key}"))?
+            {
+                nxrt_session::apply_dimension_overrides(&mut ir, owner.component_dimensions())
+                    .with_context(|| {
+                        format!("bind components.{key} dimensions for Host placement")
+                    })?;
+                let (provider, run) = crate::native_decode::attach_host_placement(
+                    owner.as_ref(),
+                    allocator.provider().clone(),
+                    scope,
+                )
+                .with_context(|| format!("attach Host placement for components.{key}"))?;
+                placements.insert(key.to_owned(), run);
+                placed = resources
+                    .clone()
+                    .with_providers(nxrt_session::ExecutionProviderOrder::new(provider));
+                &placed
+            } else {
+                resources
+            };
             let weights = entry.weights().clone();
             if slots.is_empty() {
                 let session = resources
@@ -317,9 +349,32 @@ impl StepBindings {
                 stateful.insert(key.to_owned(), session);
             }
         }
-        let runtime = self.bind(checked.clone(), sessions, stateful, initial, allocator)?;
+        let mut runtime = self.bind(checked.clone(), sessions, stateful, initial, allocator)?;
         for entry in entries {
             runtime.package().program(entry)?;
+        }
+        if let Some((_, scope)) = placement {
+            for (index, binding) in runtime.bindings.iter().enumerate() {
+                let Some(binding) = binding else { continue };
+                let Some(run) = placements.get(&binding.key) else {
+                    continue;
+                };
+                let graph = match binding.target {
+                    Target::Tensor(n) => Some(runtime.sessions[n].graph()),
+                    Target::State(_) => runtime.state.invocations[index]
+                        .as_ref()
+                        .and_then(|session| session.session().tensor_projection_graph()),
+                    Target::Host(_) => None,
+                };
+                let graph = graph.with_context(|| format!(
+                    "components.{} has no complete tensor graph for Host placement, leave store operations unrouted",
+                    binding.key
+                ))?;
+                run.commit(graph, &scope).with_context(|| {
+                    format!("commit Host placement for components.{}", binding.key)
+                })?;
+            }
+            runtime.placements = placements;
         }
         Ok(runtime)
     }
@@ -390,11 +445,19 @@ impl StepBindings {
             resolved,
             sessions: sessions.into_values().collect(),
             bindings,
+            placements: Names::new(),
             allocator,
         })
     }
 }
 impl ProgramRuntime {
+    /// Explicit provider assignments committed for the selected graph sessions.
+    pub fn component_providers(&self) -> Names<String> {
+        self.placements
+            .iter()
+            .filter_map(|(id, run)| Some((id.clone(), run.component_provider_name()?.to_owned())))
+            .collect()
+    }
     pub fn state(&self, slot: &str) -> Result<&StateValue> {
         Ok(self
             .state

@@ -964,6 +964,14 @@ impl From<ExecutionProviderOrder> for SessionResources {
 }
 
 impl SessionResources {
+    /// Use a component-specific provider order without losing the worker's
+    /// shared weights, context resolver or fixed feedback configuration.
+    #[must_use]
+    pub fn with_providers(mut self, providers: ExecutionProviderOrder) -> Self {
+        self.providers = providers;
+        self
+    }
+
     /// Require whole-program fixed feedback for native bundle-only invocations.
     /// Every such component needs static feedback, an exact movable EP and a
     /// Host allocator. Budgets apply per component, including a cold upload

@@ -278,3 +278,114 @@ impl SamplingInputs {
         Ok((noise, schedule))
     }
 }
+
+pub(super) enum Task {
+    TextImage,
+    ClassImage,
+    TextVideo,
+    Inpaint,
+    Control,
+}
+
+/// Editing packages expose generation peers over the same component registry.
+/// Inpainting and control require their source on every invocation.
+pub(super) fn entries(o: &TokenPipelineOptions, task: Task) -> Result<Vec<(String, Entry)>> {
+    let edit = o.noise.edit();
+    let mut modes = vec![("", edit.map(|e| e.0))];
+    let generation = match task {
+        Task::TextImage => Some("text2image_"),
+        Task::ClassImage => Some("class2image_"),
+        Task::TextVideo => Some("text2video_"),
+        Task::Control | Task::Inpaint => None,
+    };
+    if let (Some((kind, _)), Some(name)) = (edit, generation) {
+        modes.push((name, None));
+        if matches!(kind, EditSource::Rgb) {
+            modes.push((
+                if matches!(task, Task::TextVideo) {
+                    "latent2video_"
+                } else {
+                    "latent2image_"
+                },
+                Some(EditSource::Latent),
+            ));
+        }
+    }
+    let mut entries = Vec::new();
+    for (prefix, source) in modes {
+        for name in ["seeded", "supplied"] {
+            let entry = format!("{prefix}{name}");
+            let request = Entry {
+                seeded: name == "seeded",
+                image: if matches!(task, Task::Control) {
+                    Some(Source::Control)
+                } else {
+                    source
+                        .zip(edit)
+                        .map(|(kind, (_, strength))| {
+                            serde_json::Number::from_f64(strength)
+                                .context("expected finite strength")
+                                .map(|n| Source::Edit(kind, n))
+                        })
+                        .transpose()?
+                },
+                grid: if source.is_none() && edit.is_some() {
+                    "text_grid"
+                } else {
+                    "sampling_grid"
+                },
+                steps: i64::try_from(o.steps)?,
+                scale: o
+                    .guidance_scale
+                    .map(|v| {
+                        serde_json::Number::from_f64(v.into()).context("expected finite guidance")
+                    })
+                    .transpose()?,
+            };
+            entries.push((entry, request));
+        }
+    }
+    Ok(entries)
+}
+pub(super) fn initialize(
+    body: &mut Body,
+    parts: &Components,
+    noise: Handle,
+    edit: Option<(EditSource, Handle)>,
+    schedule: &Names<Handle>,
+) -> MetaResult<Handle> {
+    let initial = if let Some((kind, tensor)) = edit {
+        let latent = match kind {
+            EditSource::Latent => tensor,
+            EditSource::Rgb => {
+                let normalized =
+                    body.invoke(&parts["scale_rgb"], bind([("x", &tensor)]), ["y".into()])?;
+                let posterior = body.invoke(
+                    &parts["encoder"],
+                    bind([("rgb", &normalized["y"])]),
+                    ["mean".into()],
+                )?;
+                body.invoke(
+                    &parts["scale_source"],
+                    bind([("x", &posterior["mean"])]),
+                    ["y".into()],
+                )?["y"]
+                    .clone()
+            }
+        };
+        body.invoke(
+            &parts["add_noise"],
+            bind([
+                ("source", &latent),
+                ("noise", &noise),
+                ("source_gain", &schedule["source_gain"]),
+                ("noise_gain", &schedule["noise_gain"]),
+            ]),
+            ["mixed".into()],
+        )?["mixed"]
+            .clone()
+    } else {
+        noise
+    };
+    Ok(initial)
+}

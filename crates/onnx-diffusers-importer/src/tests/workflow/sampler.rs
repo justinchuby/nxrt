@@ -26,11 +26,21 @@ impl Request {
         self
     }
 }
+pub(super) fn tokens(root: &Path, options: TokenPipelineOptions) -> Result<Product> {
+    let DiffusersExport::Program(model) =
+        crate::import_token_pipeline(root, Arc::new(Admission), options)?
+    else {
+        panic!("expected token programs")
+    };
+    Ok(*model)
+}
+
 pub(super) struct Sampler {
     path: std::path::PathBuf,
     apps: Names<ApplicationModel>,
     prompts: Names<Vec<String>>,
     calls: Names<u64>,
+    reachable: Names<std::collections::BTreeSet<String>>,
 }
 pub(super) fn sampler(dir: &Path, model: Product) -> Result<Sampler> {
     check_components(&model);
@@ -46,7 +56,18 @@ pub(super) fn sampler(dir: &Path, model: Product) -> Result<Sampler> {
                 .push(name.clone());
         }
     }
+    let mut reachable = Names::new();
+    for name in meta.declaration().document().programs.keys() {
+        let ids = &meta.program(name)?.components;
+        reachable.insert(
+            name.clone(),
+            ids.iter()
+                .map(|id| meta.components()[id.0].0.clone())
+                .collect(),
+        );
+    }
     Ok(Sampler {
+        reachable,
         path,
         apps: Names::new(),
         prompts,
@@ -65,6 +86,18 @@ impl Sampler {
         self.named(None, r)
     }
     pub(super) fn named(&mut self, prefix: Option<&str>, r: Request) -> Result<Tensor> {
+        let result = self.call(prefix, r)?;
+        let image = &result.values["image"];
+        Ok(Tensor::from_slice_f32(
+            &image.to_vec_f32(),
+            &image.shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
+        )?)
+    }
+    pub(super) fn call(
+        &mut self,
+        prefix: Option<&str>,
+        r: Request,
+    ) -> Result<nxrt_engine::pipeline::program::Committed> {
         let source = if r.inputs.contains_key("seed") {
             "seeded"
         } else {
@@ -73,11 +106,41 @@ impl Sampler {
         let key = prefix.map_or_else(|| source.into(), |name| format!("{name}_{source}"));
         let target = TensorEntry::Program(key.clone());
         if !self.apps.contains_key(&key) {
+            let mut config = EngineConfig::default();
+            let requested = if let Some(file) = std::env::var_os("NXRT_DIFFUSERS_TEST_ROUTES") {
+                let mut routes =
+                    nxrt_engine::native_decode::WorkflowPlugins::from_file(Path::new(&file))?;
+                ensure!(routes.default.is_none(), "use named inventory test routes");
+                routes
+                    .components
+                    .retain(|id, _| self.reachable[&key].contains(id));
+                let names = routes.components.keys().cloned().collect::<Vec<_>>();
+                ensure!(
+                    names.iter().any(|id| id == "unet" || id == "transformer"),
+                    "select a denoiser route for {key}"
+                );
+                config.host_placement = Some(Arc::new(routes));
+                Some(names)
+            } else {
+                None
+            };
             let app = ApplicationModel::open_tensors(
                 &self.path,
-                Default::default(),
+                config,
                 TensorEntry::Program(key.clone()),
             )?;
+            if let Some(names) = requested {
+                let assigned = app.program_providers()?;
+                ensure!(
+                    assigned.keys().eq(names.iter()),
+                    "expected active graph providers for {names:?}, got {assigned:?}"
+                );
+                let pairs = assigned
+                    .into_iter()
+                    .map(|(name, provider)| format!("{name}={provider}"))
+                    .collect::<Vec<_>>();
+                println!("inventory placement: V3 [{}]", pairs.join(", "));
+            }
             self.apps.insert(key.clone(), app);
         }
         let app = self.apps.get_mut(&key).unwrap();
@@ -113,13 +176,9 @@ impl Sampler {
             &|| false,
         )?;
         assert_eq!(self.calls.len(), result.invocations.len());
-        for (dst, count) in self.calls.values_mut().zip(result.invocations) {
-            *dst = count as u64;
+        for (dst, count) in self.calls.values_mut().zip(&result.invocations) {
+            *dst = *count as u64;
         }
-        let image = &result.values["image"];
-        Ok(Tensor::from_slice_f32(
-            &image.to_vec_f32(),
-            &image.shape.iter().map(|&n| n as i64).collect::<Vec<_>>(),
-        )?)
+        Ok(result)
     }
 }
