@@ -9,16 +9,16 @@ pub(super) struct Frame<'a> {
     state: &'a mut state::Stateful,
     budget: Budget,
     cancelled: &'a dyn Fn() -> bool,
-    registers: Vec<Option<Arc<Tensor>>>,
+    pub(super) registers: Vec<Option<Arc<Tensor>>>,
     symbols: Names<usize>,
     outputs: Vec<Option<Arc<Tensor>>>,
     events: Vec<(usize, Arc<Tensor>)>,
     calls: Vec<usize>,
     pub(super) sink: Option<(RevisionId, &'a mut dyn RevisionSink)>,
     streams: Vec<Option<revisions::Stream>>,
-    pub(super) strategy: Strategy,
+    pub(super) device_program: Option<&'a dyn DeviceExecutable>,
     flags: [Option<Arc<Tensor>>; 2],
-    pending: Vec<(Register, Arc<Tensor>)>,
+    pub(super) pending: Vec<(Register, Arc<Tensor>)>,
     // Only the private decoder driver can attach a request-scoped participant.
     pub(super) decoder: Option<&'a mut dyn decoder::Participant>,
     pub(super) candidate: Option<Arc<StateSlots>>,
@@ -42,14 +42,14 @@ impl<'a> Frame<'a> {
             state,
             budget,
             cancelled,
-            registers: vec![None; plan.types.len()],
+            registers: Vec::new(),
             symbols: Names::new(),
             outputs: vec![None; plan.outputs.len()],
             events: vec![],
             calls: vec![0; bindings.len()],
             sink: None,
             streams: vec![],
-            strategy: Strategy::default(),
+            device_program: None,
             flags: [None, None],
             pending: Vec::new(),
             decoder: None,
@@ -110,6 +110,7 @@ impl<'a> Frame<'a> {
     ) -> Result<Committed> {
         self.live()?;
         self.check_steps()?;
+        self.registers.resize_with(self.plan.types.len(), || None);
         for (k, t) in inputs {
             let t = t.into();
             let key = match view.and_then(|v| v.inputs.as_ref()) {
@@ -158,7 +159,18 @@ impl<'a> Frame<'a> {
                 })
                 .collect();
         }
-        self.block(&self.plan.body)?;
+        if let Some(device) = self.device_program
+            && self
+                .registers
+                .iter()
+                .flatten()
+                .all(|t| t.device().is_host_accessible() || t.device() == device.device())
+            && device.accepts(&self.registers)
+        {
+            self.run_device(device)?;
+        } else {
+            self.block(&self.plan.body)?;
+        }
         let names: Vec<_> = self
             .plan
             .outputs
@@ -205,6 +217,47 @@ impl<'a> Frame<'a> {
             events,
             invocations: std::mem::take(&mut self.calls),
         })
+    }
+    fn run_device(&mut self, device: &dyn DeviceExecutable) -> Result<()> {
+        let cancelled = || (self.cancelled)() || self.check_steps().is_err();
+        self.live()?;
+        self.check_steps()?;
+        let result = device.run(&self.registers, self.budget, &cancelled)?;
+        self.live()?;
+        self.check_steps()?;
+        self.budget.instructions = self
+            .budget
+            .instructions
+            .checked_sub(result.instructions)
+            .context("device program exceeded its instruction budget")?;
+        self.budget.charge(result.bytes)?;
+        ensure!(
+            result.outputs.len() == self.outputs.len(),
+            "device program returned the wrong number of materialized outputs"
+        );
+        let mut remaining = result
+            .instructions
+            .checked_sub(self.outputs.len())
+            .context("missing device output instructions")?;
+        for (id, calls) in result.calls {
+            ensure!(
+                self.plan.components.contains(&id),
+                "device program reported an unbound component"
+            );
+            remaining = remaining
+                .checked_sub(calls)
+                .context("device calls exceed executed instructions")?;
+            self.calls[id.0] = calls;
+        }
+        for (slot, value) in self.outputs.iter_mut().zip(result.outputs) {
+            ensure!(
+                value.device() == device.device(),
+                "device program returned an output with incompatible residency"
+            );
+            value.validated_byte_len()?;
+            *slot = Some(value);
+        }
+        Ok(())
     }
     pub(super) fn invoke(
         &mut self,
@@ -256,6 +309,12 @@ impl<'a> Frame<'a> {
         let bound = self.bindings[id.0]
             .as_ref()
             .context("component lacks a bound session, prepare the requested graph")?;
+        // Invoke outputs are fresh SSA definitions. Retire the previous trip's
+        // register leases before the provider asks its pool for output storage.
+        // Live carries, aliases and publications retain their own Arc.
+        for output in outputs {
+            self.registers[output.0] = None;
+        }
         let feeds = bound
             .inputs
             .iter()
@@ -358,13 +417,14 @@ impl<'a> Frame<'a> {
         // This parallel copy finishes before any nested block can run.
         // One frame-wide scratch vector therefore covers every loop depth.
         debug_assert!(self.pending.is_empty());
-        for (edge, max) in edges.iter().zip(maxima) {
+        for (i, edge) in edges.iter().enumerate() {
             let t = self
                 .get(if initial { edge.initial } else { edge.next })?
                 .clone();
-            if let (Some((axis, _)), Some(max)) = (edge.bound, max) {
+            if let Some((axis, _)) = edge.bound {
+                let max = maxima[i].context("missing checked carry limit")?;
                 ensure!(
-                    t.shape[axis] <= *max,
+                    t.shape[axis] <= max,
                     "carry axis {axis} extent {} exceeds bound {max}, reduce the extent",
                     t.shape[axis]
                 );
@@ -433,10 +493,14 @@ impl<'a> Frame<'a> {
                         "loop limit {n} exceeds remaining instruction budget {}, reduce the limit",
                         self.budget.instructions
                     );
-                    let maxima = carry
-                        .iter()
-                        .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
-                        .collect::<Result<Vec<_>>>()?;
+                    let maxima = if carry.iter().any(|edge| edge.bound.is_some()) {
+                        carry
+                            .iter()
+                            .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
+                            .collect::<Result<Vec<_>>>()?
+                    } else {
+                        Vec::new()
+                    };
                     self.carry(carry, true, &maxima)?;
                     for i in 0..n {
                         if !predicate(self.get(*condition)?)? {

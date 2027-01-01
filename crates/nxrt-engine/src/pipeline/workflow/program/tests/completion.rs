@@ -37,6 +37,7 @@ fn device() -> DeviceId {
 
 #[derive(Clone, Default)]
 struct Queue {
+    compiler: Option<Arc<dyn DeviceCompiler>>,
     last: Arc<Mutex<Weak<[f32; 4]>>>,
     submitted: Arc<AtomicUsize>,
     drained: Arc<AtomicUsize>,
@@ -116,6 +117,13 @@ impl StepEvent for Pending {
     }
 }
 impl PreparedStep for Queue {
+    fn device_operation(&self) -> Option<DeviceOperation> {
+        Some(DeviceOperation {
+            compiler: self.compiler.clone()?,
+            operation: 1,
+        })
+    }
+
     fn accepts_input(&self, port: &str, input: &Tensor) -> bool {
         port == "source"
             && input.device() == device()
@@ -286,3 +294,5 @@ mod provider {
         }
     }
 }
+
+mod control;

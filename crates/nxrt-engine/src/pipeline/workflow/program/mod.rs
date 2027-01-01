@@ -6,6 +6,8 @@ use nxrt_metadata::program::{resolve::*, *};
 use nxrt_session::{HostTensorAllocator, InferenceSession, IoMeta, Tensor};
 use std::sync::Arc;
 pub(crate) mod decoder;
+mod device;
+pub use device::{DeviceCompiler, DeviceExecutable, DeviceOperation, DeviceResult};
 mod execute;
 pub use decoder::DecoderDispatch;
 
@@ -185,6 +187,10 @@ struct Bound {
     outputs: Vec<usize>,
 }
 pub struct ProgramRuntime {
+    device_programs: Names<Box<dyn DeviceExecutable>>,
+    // Keep capacity across requests, never retain an input or candidate lease.
+    registers: Vec<Option<Arc<Tensor>>>,
+    pending: Vec<(Register, Arc<Tensor>)>,
     strategy: Strategy,
     owner: Arc<()>,
     state: state::Stateful,
@@ -448,6 +454,9 @@ impl StepBindings {
             }));
         }
         Ok(ProgramRuntime {
+            device_programs: Names::new(),
+            registers: Vec::new(),
+            pending: Vec::new(),
             owner: Arc::new(()),
             strategy: Strategy::default(),
             state,
@@ -586,16 +595,23 @@ impl ProgramRuntime {
             budget,
             cancelled,
         );
-        frame.strategy = self.strategy;
+        if self.strategy == Strategy::Automatic {
+            frame.device_program = self.device_programs.get(key).map(Box::as_ref);
+        }
         if let Some(tx) = &mut delivery {
             frame.sink = Some((tx.id, &mut *tx.sink));
         }
         if let Some(child) = &branch {
             frame.candidate = Some(child.0.slots.clone());
         }
-        let committed = frame
-            .run(declaration, view, inputs)
-            .with_context(|| format!("programs.{key} failed before commit"))?;
+        frame.registers = std::mem::take(&mut self.registers);
+        frame.pending = std::mem::take(&mut self.pending);
+        let result = frame.run(declaration, view, inputs);
+        frame.registers.clear();
+        frame.pending.clear();
+        self.registers = std::mem::take(&mut frame.registers);
+        self.pending = std::mem::take(&mut frame.pending);
+        let committed = result.with_context(|| format!("programs.{key} failed before commit"))?;
         if let Some(child) = branch {
             child.0.slots = frame
                 .candidate

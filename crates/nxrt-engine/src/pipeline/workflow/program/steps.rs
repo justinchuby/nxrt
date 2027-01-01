@@ -28,6 +28,11 @@ pub enum StepCompletion {
 }
 
 pub trait PreparedStep: Send + Sync {
+    /// Offer a bound operation to whole-program device compilation.
+    fn device_operation(&self) -> Option<DeviceOperation> {
+        None
+    }
+
     /// Explicitly opt individual ports into direct device views. The runtime
     /// never stages an incompatible view to Host implicitly.
     fn accepts_input(&self, _port: &str, input: &Tensor) -> bool {
