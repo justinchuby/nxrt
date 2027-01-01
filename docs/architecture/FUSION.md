@@ -1179,7 +1179,7 @@ The [host matrix](../../crates/nxrt-ep-drift/src/registry/tests.rs) checks disab
 source bytes, enabled rule counts and actual ONNX reload without node-local
 version hints. It checks incompatible imports, overloads and stale output
 geometry. The [workflow](../../.github/workflows/fusion-registry.yml) runs
-seven region cases and six transposed products in one fixture directory. On Metal use the
+seven region cases and nine transposed products in one fixture directory. On Metal use the
 same backend and bench as the terminal math procedure below.
 
 ```sh
@@ -1263,8 +1263,55 @@ cannot establish independent cold-start differences.
 
 Single-row calls won in all five processes per route. Both four-row
 cases lost in all five. Investigate the generic flat input remapping
-before making a prefill performance claim. This is a within-build
+before making a prefill performance claim. See the follow-up below. This is a within-build
 comparison of rule settings on small products.
+
+#### Drift matrix-shaped prefill (#6928 P2, P5–P7)
+
+Keep FusedMatMul on the wire. For FP32 with unit scale, only the last
+two RHS axes swapped, nonempty contraction and matching or fully shared
+RHS batches, bind matrix-shaped ports and let the backend transpose
+the RHS. Reuse the single-row batch proof. Multi-row dispatch needs
+a backend transpose entry. Keep partial broadcasts, other storage and
+missing transpose support on the generic mapping path.
+
+On the same host and Metal backend, A used the release bench from
+#7134 (production sources unchanged through #7136), B used this change.
+Both used the same #7132 plugin as a control. Run the candidate script
+twice with fresh pipeline directories, then run the context diagnostic
+above separately.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_ablation.py --transposed-products --runs 101 \
+  --baseline-bench "$A/nxrt-bench" --bench "$B/nxrt-bench" \
+  --baseline-library "$PLUGIN" --library "$PLUGIN"
+```
+
+Each sweep uses ABBABAAB per fixture and route, five warmups per arm.
+Each cell shows the pooled median of eight process medians in ms.
+The last column compares active B to active A within each sweep.
+
+| Rows × K × N | Active A / B | Disabled A / B | Change by sweep |
+|---|---:|---:|---:|
+| 4×64×32 | 0.4182 / 0.3958 | 0.3931 / 0.3946 | −4.2%, −4.8% |
+| 2 batches, 4×67×31 | 0.4332 / 0.3917 | 0.4001 / 0.3936 | −7.2%, −8.0% |
+| 3 batches, shared RHS, 4×67×31 | 0.4437 / 0.4081 | 0.4054 / 0.3962 | −9.4%, −6.3% |
+| 32×256×128 | 0.4624 / 0.4422 | 0.4413 / 0.4416 | −4.9%, −3.9% |
+| 128×512×256 | 0.6216 / 0.6208 | 0.6222 / 0.6192 | +0.2%, −0.5% |
+
+All 176 process pairs matched the exact reference and both arms had
+identical output digests across builds. No warm misses, rebinds,
+evictions or entry count changes occurred. The six single-row controls
+ranged from −0.7% to +1.3% pooled. The widest product showed no clear
+benefit. Shared four-row RHS still cost 3.0% more than B's Region.
+The two original four-row cases retained the same intermediate bytes
+as before. Do not infer model speed or memory savings.
+
+The host matrix checks nine products. The plan test rejects partial
+broadcast and FP16 for this specialization. Metal tests
+`metal_matrix_broadcast_reads_original_strides` and
+`metal_direct_projection_reports_only_emitted_work` passed separately.
 
 ### Drift terminal math and Native admission (P2–P5)
 

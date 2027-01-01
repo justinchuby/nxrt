@@ -357,10 +357,11 @@ impl Plan {
         Ok(plan)
     }
 
-    fn transposed_rhs_decode(&self, spec: &Spec, raw: [&[usize]; 2]) -> Option<i32> {
-        let [batch, rows, inner, _] = self.matrix;
+    // Flatten batch axes only when neither operand needs partial expansion.
+    // A singleton RHS can be shared across the whole flattened batch.
+    fn transposed_rhs_batch(&self, spec: &Spec, raw: [&[usize]; 2]) -> Option<i32> {
+        let [batch, _, inner, _] = self.matrix;
         if self.storage != 0
-            || rows != 1
             || inner == 0
             || spec.alpha != 1.0
             || spec.transpose != [false, true]
@@ -594,16 +595,29 @@ impl Kernel for MatrixProduct {
                 None
             } else {
                 let api = &self.backend.builder_api;
-                let handle = if api.supports_subgroup()
-                    && let Some(rhs_batch) =
-                        plan.transposed_rhs_decode(&self.spec, [a.shape, b.shape])
-                {
-                    let [batch, _, inner, columns] = plan.matrix;
-                    super::region::builder::transposed_rhs_decode(
-                        api, batch, rhs_batch, inner, columns,
-                    )?
-                } else {
-                    plan.compile(api)?
+                let [batch, rows, inner, columns] = plan.matrix;
+                let handle = match plan.transposed_rhs_batch(&self.spec, [a.shape, b.shape]) {
+                    Some(rhs_batch) if rows == 1 && api.supports_subgroup() => {
+                        super::region::builder::transposed_rhs_decode(
+                            api, batch, rhs_batch, inner, columns,
+                        )?
+                    }
+                    Some(rhs_batch) if rows > 1 && api.supports_transpose() => {
+                        // Preserve matrix-shaped ports so the backend can use its
+                        // native transpose without flat remap and output reshapes.
+                        let mut builder = Builder::new(api)?;
+                        let left = builder.float_input([1, batch, rows, inner])?;
+                        let right = builder.float_input([1, rhs_batch, columns, inner])?;
+                        let right = builder.transpose(
+                            right,
+                            [0, 1, 3, 2],
+                            [1, rhs_batch, inner, columns],
+                        )?;
+                        let result =
+                            builder.dynamic_matmul(left, right, [1, batch, rows, columns])?;
+                        builder.finish(&[result])?
+                    }
+                    _ => plan.compile(api)?,
                 };
                 Some(DeviceGraph {
                     handle,
@@ -667,6 +681,23 @@ mod tests {
     use super::*;
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::DeviceId;
+
+    #[test]
+    fn native_rhs_needs_a_dense_left_and_a_shared_or_matching_batch() {
+        let select = |a: &[usize], b: &[usize], dtype| {
+            let raw = [a, b];
+            Plan::new(&Spec::TRANSPOSED, raw, dtype)
+                .unwrap()
+                .transposed_rhs_batch(&Spec::TRANSPOSED, raw)
+        };
+        let fp = DataType::Float32;
+        let left = &[2, 3, 4, 67];
+        assert_eq!(select(left, &[2, 3, 31, 67], fp), Some(6));
+        assert_eq!(select(left, &[1, 1, 31, 67], fp), Some(1));
+        assert_eq!(select(left, &[2, 1, 31, 67], fp), None);
+        assert_eq!(select(&[4, 67], &[3, 31, 67], fp), None);
+        assert_eq!(select(left, &[31, 67], DataType::Float16), None);
+    }
 
     #[test]
     fn matrix_plan_keeps_shared_weights_and_avoids_oversized_broadcast() {

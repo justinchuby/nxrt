@@ -270,6 +270,9 @@ def transposed_products():
         ("batch", [3], 1, 67, 31, False),
         ("broadcast", [3], 1, 67, 31, True),
         ("batch-prefill", [2], 4, 67, 31, False),
+        ("shared-prefill", [3], 4, 67, 31, True),
+        ("tile", [], 32, 256, 128, False),
+        ("wide", [], 128, 512, 256, False),
     ]:
         c = Case("FusedMatMul", name)
         rhs = [] if shared else batch
