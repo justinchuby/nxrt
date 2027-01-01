@@ -7,7 +7,7 @@ use nxrt_ir::Graph;
 pub use nxrt_metadata::program::feedback::StateHint;
 use nxrt_metadata::program::{
     CheckedDocument, Limits,
-    feedback::{Binding, Feedback},
+    feedback::{Binding, Feedback, Initial},
 };
 use nxrt_mobius::assembly::program::{direct_program, initializer_entry};
 use std::collections::{BTreeMap, BTreeSet};
@@ -59,7 +59,11 @@ pub(crate) fn declare_inference_metadata(
         }
         let binding = Binding {
             output: output.clone(),
-            graph_default: pair.has_initial_tensor,
+            initial: if pair.has_initial_tensor {
+                Initial::GraphDefault
+            } else {
+                Initial::Input
+            },
             hints: hint,
         };
         if bindings.insert(input.clone(), binding).is_some() {

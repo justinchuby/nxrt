@@ -86,10 +86,12 @@ class Catalog(unittest.TestCase):
         stage = json.loads((root / "nanoEncoder/inference_metadata.json").read_text())
         self.assert_stage_bindings(stage, encoder)
         stage = json.loads((root / "nanoDecoder/inference_metadata.json").read_text())
-        expected = stage["pipeline"]["workflow"]
-        expected["components"] = {}
-        self.assertEqual(expected, decoder)
+        self.assert_stage_bindings(stage, decoder)
         self.assertFalse(decoder["components"])
+        feedback = stage["interfaces"]["feedback"]["parameters"]["bindings"]
+        for name, axis in profile["epoch"]["feedback"].items():
+            self.assertEqual(feedback[name]["initial"], "zeros")
+            self.assertEqual(feedback[name]["hints"]["recurrence"]["axis"], axis)
         carries = decoder["inputs"].keys() & decoder["outputs"].keys()
         self.assertEqual(carries, profile["epoch"]["feedback"].keys())
         self.assertEqual(doc["package"]["tokenizer"]["vocab_size"],

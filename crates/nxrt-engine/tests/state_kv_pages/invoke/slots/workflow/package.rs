@@ -3100,6 +3100,80 @@ graph {
 }
 
 #[test]
+fn prepared_feedback_is_bounded_transactional_and_optional() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    use nxrt_metadata::program::feedback::{CONTRACT, ID};
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("model.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "append"
+  input { name: "prior" type { tensor_type { elem_type: 1 shape { dim { dim_param: "past" } } } } }
+  input { name: "x" type { tensor_type { elem_type: 1 shape { dim { dim_param: "n" } } } } }
+  node { op_type: "Concat" input: "prior" input: "x" output: "sum" attribute { name: "axis" type: INT i: 0 } }
+  output { name: "sum" type { tensor_type { elem_type: 1 shape { dim { dim_param: "total" } } } } }
+}"#,
+    )?;
+    let vector = |n: &str| json!({"dtype":"float32","shape":[n]});
+    let mut doc = json!({
+        "schema_version":"v3","default":"step",
+        "components":{"append":{"graph":"model.onnx.textproto"}},
+        "programs":{"step":{
+            "inputs":{"prior":vector("past"),"x":vector("n")},
+            "outputs":{"next":vector("total")},
+            "body":[{"invoke":{"component":"append","inputs":{"prior":"prior","x":"x"},"outputs":{"sum":"out"}}},
+                    {"emit":{"output":"next","value":"out"}}]
+        }},
+        "interfaces":{"feedback":{
+            "programs":{"initial":"step","advance":"step"},"contract":CONTRACT,
+            "parameters":{"bindings":{"prior":{"output":"next","initial":"zeros",
+                "hints":{"recurrence":{"kind":"bounded","axis":0,"max":"3"}}}}}
+        }}
+    });
+    save(root, &doc)?;
+    let open = || {
+        InspectedModel::inspect(root, Default::default())?
+            .resolve(Some("feedback"), Some((ID, 1)))?
+            .prepare_finite()
+    };
+    let mut model = open()?;
+    let pair = Tensor::from_f32(&[2], &[1., 2.])?;
+    let one = Tensor::from_f32(&[1], &[3.])?;
+    let first = model.run(&[("x", &pair)], &["next"])?;
+    assert!(
+        model
+            .run(&[("x", &one), ("prior", &pair)], &["next"])
+            .is_err()
+    );
+    assert!(model.run(&[("x", &one)], &["missing"]).is_err());
+    assert!(model.run(&[("x", &pair)], &["next"]).is_err());
+    assert_eq!(
+        model.run(&[("x", &one)], &["next"])?[0].to_vec_f32(),
+        [1., 2., 3.]
+    );
+    assert_eq!(first[0].to_vec_f32(), [1., 2.]);
+    assert_eq!(
+        open()?.run(&[("x", &one)], &["next"])?[0].to_vec_f32(),
+        [3.]
+    );
+    let mut config = nxrt_engine::EngineConfig::default();
+    config.disabled_workflow_drivers.insert(CONTRACT.into());
+    let direct = || InspectedModel::inspect(root, config.clone())?.prepare_tensors(Some("step"));
+    assert_eq!(
+        direct()?.run(&[("prior", &pair), ("x", &one)], &["next"])?[0].to_vec_f32(),
+        [1., 2., 3.]
+    );
+    doc["interfaces"]["feedback"]["requirement"] = json!("required");
+    save(root, &doc)?;
+    assert!(direct().is_err());
+    Ok(())
+}
+
+#[test]
 fn transducer_roles_resolve_independently_of_default_and_fail_closed() -> anyhow::Result<()> {
     use nxrt_engine::application::InspectedModel;
     use nxrt_engine::transcription::transducer::ID;

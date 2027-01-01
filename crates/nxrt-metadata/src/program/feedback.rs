@@ -1,6 +1,7 @@
 //! Optional explicit tensor feedback, independent of any importer or session.
 use super::{check::error, *};
 use crate::{BatchLayout, MetadataError, ShapeRecurrence, StateAliasing, StateUpdate};
+pub const ID: &str = "pkg.nxrt.tensor_feedback";
 pub const CONTRACT: &str = "pkg.nxrt.tensor_feedback@1";
 
 /// Optional constraints on an explicit tensor pair.
@@ -30,11 +31,19 @@ pub struct StateHint {
     pub batch_layout: Option<BatchLayout>,
 }
 
+#[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize, JsonSchema)]
+#[serde(rename_all = "snake_case")]
+pub enum Initial {
+    Input,
+    GraphDefault,
+    Zeros,
+}
+
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub struct Binding {
     pub output: String,
-    pub graph_default: bool,
+    pub initial: Initial,
     pub hints: StateHint,
 }
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize, JsonSchema)]
@@ -108,7 +117,7 @@ impl Feedback {
         for (input, binding) in &feedback.bindings {
             let output = &binding.output;
             let hint = &binding.hints;
-            if binding.graph_default {
+            if binding.initial == Initial::GraphDefault {
                 if call.inputs.remove(input) != Some(Operand::Name(input.clone())) {
                     return Err(error(format!(
                         "bindings.{input}: bind the graph input directly to use its initializer"
@@ -139,13 +148,23 @@ impl Feedback {
                     "bindings.{input}: bind a required input and a materialized successor {output}"
                 )));
             }
+            if binding.initial == Initial::Zeros {
+                for (i, dim) in x.shape.iter().enumerate() {
+                    if matches!(dim, Dim::Symbol(_)) != (Some(i) == varying) {
+                        return Err(error(format!(
+                            "bindings.{input}: initialize only the varying axis at zero and declare every other extent"
+                        )));
+                    }
+                }
+            }
             if x.dtype != y.dtype
                 || rank != y.shape.len()
-                || x.shape
-                    .iter()
-                    .zip(&y.shape)
-                    .enumerate()
-                    .any(|(i, (a, b))| Some(i) != varying && a != b)
+                || x.shape.iter().zip(&y.shape).enumerate().any(|(i, (a, b))| {
+                    Some(i) != varying
+                        && a != b
+                        && !(binding.initial == Initial::Zeros
+                            && matches!((a, b), (Dim::Fixed(_), Dim::Symbol(_))))
+                })
                 || [
                     varying,
                     hint.sequence_axis,

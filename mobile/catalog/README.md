@@ -13,8 +13,11 @@ which model assumptions still live in the apps.
 The pins in this directory select bytes. The [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. The standalone MNIST, MobileNet, RGB normalization, Kolam,
-NeMo acoustic model, three speech feature stages, Cohere encoder, Starling
+NeMo acoustic model, three speech feature stages, Cohere encoder and decoder, Starling
 encoder, predictor and joiner, and TinyStories use v3.
+For standalone Starling encoding and Cohere decoding, the optional
+`pkg.nxrt.tensor_feedback@1` driver owns one sequence per preparation.
+Use the tensor program directly for explicit cache inputs and outputs.
 The NeMo CTC and Starling transducer packages also use v3.
 Paired speech, RGB classification, segmentation, entailment and synthesis
 still use v2.

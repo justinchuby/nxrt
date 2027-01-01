@@ -99,3 +99,25 @@ programs:
     - {emit: {output: cache13, value: r.cache13}}
     - {emit: {output: cache14, value: r.cache14}}
     - {emit: {output: cache15, value: r.cache15}}
+interfaces:
+  feedback:
+    contract: pkg.nxrt.tensor_feedback@1
+    programs: {initial: main, advance: main}
+    parameters:
+      bindings:
+        cache0: {"output": "cache0", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache1: {"output": "cache1", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache2: {"output": "cache2", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache3: {"output": "cache3", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache4: {"output": "cache4", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache5: {"output": "cache5", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache6: {"output": "cache6", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache7: {"output": "cache7", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache8: {"output": "cache8", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache9: {"output": "cache9", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache10: {"output": "cache10", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache11: {"output": "cache11", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache12: {"output": "cache12", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache13: {"output": "cache13", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache14: {"output": "cache14", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}
+        cache15: {"output": "cache15", "initial": "zeros", "hints": {"recurrence": {"kind": "bounded", "axis": 2, "max": "4096"}}}

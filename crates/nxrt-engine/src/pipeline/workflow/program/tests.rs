@@ -346,7 +346,7 @@ fn graph_owned_default_survives_overrides_and_reload() -> Result<()> {
             "prior".into(),
             feedback::Binding {
                 output: "y".into(),
-                graph_default: true,
+                initial: feedback::Initial::GraphDefault,
                 hints: Default::default(),
             },
         )]),
