@@ -1043,3 +1043,4 @@ fn flattened_lookup_uses_logical_rank_and_retains_storage() -> Result<()> {
 }
 mod choice;
 pub use choice::ExpertChoice;
+pub mod sampling;
