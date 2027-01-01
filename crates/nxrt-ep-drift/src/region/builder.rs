@@ -50,6 +50,10 @@ impl Api {
         self.max_workgroup_x
     }
 
+    pub(crate) fn supports_transpose(&self) -> bool {
+        self.table().transpose.is_some()
+    }
+
     pub(crate) fn supports_subgroup(&self) -> bool {
         self.subgroup && self.table().shader.is_some()
     }
