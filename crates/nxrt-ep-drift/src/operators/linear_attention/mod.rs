@@ -1101,23 +1101,19 @@ impl Spec {
         self.window == 0 && self.decay && self.beta
     }
 
-    #[allow(clippy::too_many_arguments)]
-    pub(crate) fn emit_graph(
+    pub(crate) fn check_graph_outputs<'a>(
         &self,
-        builder: &mut crate::drift::builder::Builder,
-        inputs: &[Option<crate::drift::builder::Value>],
         shapes: &[Vec<usize>],
-        outputs: &[(Vec<usize>, crate::drift::builder::Tensor)],
-        gate_transposes: [Option<[i32; 2]>; 2],
-        value_view: Option<([i32; 3], bool)>,
-        fused_gates: Option<FusedRecurrentGates>,
-        fused_gated_rms: Option<FusedGatedRms>,
-        fused_conv: Option<FusedConv>,
-        valid_tokens: Option<&crate::drift::builder::Value>,
-        subgroup: bool,
-    ) -> Result<Vec<crate::drift::builder::Value>> {
-        use crate::drift::builder::{Scalar, Tensor};
+        outputs: impl IntoIterator<Item = &'a Vec<usize>>,
+    ) -> Result<()> {
+        self.graph_geometry(shapes, outputs).map(|_| ())
+    }
 
+    fn graph_geometry<'a>(
+        &self,
+        shapes: &[Vec<usize>],
+        outputs: impl IntoIterator<Item = &'a Vec<usize>>,
+    ) -> Result<Geometry> {
         if self.readout.is_some()
             || self.convolution_qkv.is_some()
             || self.input_l2.iter().any(Option::is_some)
@@ -1155,11 +1151,32 @@ impl Spec {
         if self.trajectory {
             expected.push(geom.trajectory_shape().to_vec());
         }
-        if !expected.iter().eq(outputs.iter().map(|(shape, _)| shape)) {
+        if !expected.iter().eq(outputs) {
             return Err(error(format!(
                 "expected recurrent outputs with shapes {expected:?}"
             )));
         }
+        Ok(geom)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn emit_graph(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        inputs: &[Option<crate::drift::builder::Value>],
+        shapes: &[Vec<usize>],
+        outputs: &[(Vec<usize>, crate::drift::builder::Tensor)],
+        gate_transposes: [Option<[i32; 2]>; 2],
+        value_view: Option<([i32; 3], bool)>,
+        fused_gates: Option<FusedRecurrentGates>,
+        fused_gated_rms: Option<FusedGatedRms>,
+        fused_conv: Option<FusedConv>,
+        valid_tokens: Option<&crate::drift::builder::Value>,
+        subgroup: bool,
+    ) -> Result<Vec<crate::drift::builder::Value>> {
+        use crate::drift::builder::{Scalar, Tensor};
+
+        let geom = self.graph_geometry(shapes, outputs.iter().map(|(shape, _)| shape))?;
         let scale = self
             .scale
             .unwrap_or_else(|| 1.0 / (geom.state[2] as f32).sqrt());

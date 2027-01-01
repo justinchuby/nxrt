@@ -160,119 +160,92 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
         )
 }
 
-pub(super) enum Kernel {
-    Glu(math29::split::wire::Spec),
-    Rotary(rotary::Rotary),
-    RotaryPair(rotary::Paired),
-    Spatial(Box<spatial::Spatial>),
-    State(Box<sequence::State>),
-    Conv(Box<sequence::Conv>),
-    Sparse(compound::Sparse),
-    Expert(Box<compound::Expert>),
-    Tail(crate::drift::stream_writeback::ProjectionTail),
-    Write(streams::Write),
-    Slices(streams::Slices),
-    Mix(streams::Mix),
-    Visibility(streams::Visibility),
-    Affine(banks::Table),
-    Embedding(banks::Table),
-    Scores(banks::Scores),
-    Router(banks::Router),
-    Rounded(Rounded),
-    ElementsPair(ElementsPair),
-    TensorPair(TensorPair),
-    Dense(Dense),
-    Index(NgramIndex),
-    Ngram(Ngram),
-    Flat(Flat),
-    Residual(Residual),
-    Split(Split),
-    Qkv(Qkv),
-    Mixed(Mixed),
-    KvPair(Q8KvPair),
-    ProjectionGate(GatedProjection),
-    Packed(Packed),
-    Routed(Routed),
-    Gated(GatedNorm),
-    Permuted(PermutedGate),
-    Product(TransposedProduct),
-    Pair(ProjectionPair),
-    Snake(snake::Snake),
-    SumSquares(SumSquares),
+// One declaration owns the wire names, decoder and payload type. Generate
+// static dispatch so unknown calls never probe unrelated operator families.
+// Private calls always decode against the current revision, including after
+// materialization. A source binding cannot survive a graph rewrite.
+macro_rules! register_kernels {
+    (@decode typed($entry:path), $g:ident, $n:ident) => {
+        select_typed_node(&[$entry], $g, $n, $g).map(|choice| choice.op)
+    };
+    (@decode contiguous($ty:path), $g:ident, $n:ident) => {
+        nxrt_ep_api::registry::select_contiguous_node::<$ty>($g, $n)
+    };
+    (@decode boxed($ty:path), $g:ident, $n:ident) => {
+        register_kernels!(@decode contiguous($ty), $g, $n).map(Box::new)
+    };
+    (@decode custom($decode:path), $g:ident, $n:ident) => { $decode($g, $n) };
+    ($($variant:ident($payload:ty) { $($names:pat => $kind:ident($entry:path)),+ })+) => {
+        pub(super) enum Kernel {
+            $($variant($payload),)+
+        }
+        #[deny(unreachable_patterns)]
+        pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
+            if n.domain() != crate::drift::DRIFT_DOMAIN {
+                return None;
+            }
+            match n.op_type.as_str() {
+                $($($names => register_kernels!(@decode $kind($entry), graph, n)
+                    .map(Kernel::$variant),)+)+
+                _ => None,
+            }
+        }
+    };
 }
-pub(super) fn select(graph: &Graph, n: &Node) -> Option<Kernel> {
-    if n.domain() != crate::drift::DRIFT_DOMAIN {
-        return None;
+
+fn mixed_pair(g: &Graph, n: &Node) -> Option<Mixed> {
+    Some(select_typed_node(&[mixed::Pair], g, n, g)?.op.q8_first(g))
+}
+
+register_kernels! {
+    Glu(math29::split::wire::Spec) {
+        "SplitGLU" => custom(math29::split::wire::plain),
+        "ProjectedGLU" => custom(math29::split::wire::projected)
     }
-    match n.op_type.as_str() {
-        crate::fused_matmul::OP => {
-            select_typed_node(&[DenseProduct], graph, n, graph).map(|k| Kernel::Product(k.op))
-        }
-        "Q8SplitGate" => {
-            select_typed_node(&[qkv::SplitKernel], graph, n, graph).map(|k| Kernel::Split(k.op))
-        }
-        "Q8QKVGatedProjection" => {
-            select_typed_node(&[qkv::JointKernel], graph, n, graph).map(|k| Kernel::Qkv(k.op))
-        }
-        "SplitGLU" | "ProjectedGLU" => math29::split::wire::select(graph, n).map(Kernel::Glu),
-        "RotaryLayout" => {
-            select_typed_node(&[rotary::Single], graph, n, graph).map(|k| Kernel::Rotary(k.op))
-        }
-        "RotaryRmsPair" => {
-            select_typed_node(&[rotary::Joint], graph, n, graph).map(|k| Kernel::RotaryPair(k.op))
-        }
-        "RoundedProjection" => {
-            select_typed_node(&[rounded::Kernel], graph, n, graph).map(|k| Kernel::Rounded(k.op))
-        }
-        "ScatterElementsPair" => select_typed_node(&[elements_pair::Kernel], graph, n, graph)
-            .map(|k| Kernel::ElementsPair(k.op)),
-        "TensorScatterPair" => select_typed_node(&[tensor_pair::Kernel], graph, n, graph)
-            .map(|k| Kernel::TensorPair(k.op)),
-        "DenseSwiGLU" => {
-            select_typed_node(&[dense_swiglu::Kernel], graph, n, graph).map(|k| Kernel::Dense(k.op))
-        }
-        "NgramIndex" => {
-            select_typed_node(&[ngram_index::Lookup], graph, n, graph).map(|k| Kernel::Index(k.op))
-        }
-        "ConditionedNgramGate" => {
-            select_typed_node(&[ngram::Kernel], graph, n, graph).map(|k| Kernel::Ngram(k.op))
-        }
-        "FlatStreamRMS" => {
-            select_typed_node(&[stream_rms::Normalize], graph, n, graph).map(|k| Kernel::Flat(k.op))
-        }
-        "ResidualAddRMS" => select_typed_node(&[stream_rms::AddNormalize], graph, n, graph)
-            .map(|k| Kernel::Residual(k.op)),
-        "Q8HalfPair" => select_typed_node(&[mixed::Pair], graph, n, graph)
-            .map(|k| Kernel::Mixed(k.op.q8_first(graph))),
-        "Q8ProjectionPair" => {
-            select_typed_node(&[q8_pair::Pair], graph, n, graph).map(|k| Kernel::KvPair(k.op))
-        }
-        "Q8GatedProjection" => select_typed_node(&[q8_gate::Project], graph, n, graph)
-            .map(|k| Kernel::ProjectionGate(k.op)),
-        "PackedSwiGLU" => select_typed_node(&[packed_swiglu::Banks], graph, n, graph)
-            .map(|k| Kernel::Packed(k.op)),
-        "Q8SwiGLURouter" => select_typed_node(&[packed_swiglu::Router], graph, n, graph)
-            .map(|k| Kernel::Routed(k.op)),
-        "GatedRMS" => {
-            select_typed_node(&[gated_rms::Normalize], graph, n, graph).map(|k| Kernel::Gated(k.op))
-        }
-        "ProjectionPair" => {
-            select_typed_node(&[PairedProduct], graph, n, graph).map(|k| Kernel::Pair(k.op))
-        }
-        "PermutedGate" => select_typed_node(&[permuted_gate::Permuted], graph, n, graph)
-            .map(|k| Kernel::Permuted(k.op)),
-        "Snake" => {
-            select_typed_node(&[snake::Broadcast], graph, n, graph).map(|k| Kernel::Snake(k.op))
-        }
-        "SumSquares" => {
-            select_typed_node(&[HeadReduction], graph, n, graph).map(|k| Kernel::SumSquares(k.op))
-        }
-        _ => banks::select(graph, n)
-            .or_else(|| streams::select(graph, n))
-            .or_else(|| compound::select(graph, n))
-            .or_else(|| sequence::select(graph, n))
-            .or_else(|| spatial::select(graph, n)),
+    Rotary(rotary::Rotary) { "RotaryLayout" => typed(rotary::Single) }
+    RotaryPair(rotary::Paired) { "RotaryRmsPair" => typed(rotary::Joint) }
+    Spatial(Box<spatial::Spatial>) {
+        "GroupSwish" | "ResizeConv" | "Filter" => boxed(spatial::Spatial)
     }
+    State(Box<sequence::State>) { "LinearAttention" => boxed(sequence::State) }
+    Conv(Box<sequence::Conv>) {
+        "ConvChannelParts" | "ConvInputPrefix" | "TokenMajorConv" => boxed(sequence::Conv)
+    }
+    Sparse(compound::Sparse) { "SparseAttention" => contiguous(compound::Sparse) }
+    Expert(Box<compound::Expert>) { "RoutedExpert" | "SharedDown" => boxed(compound::Expert) }
+    Tail(crate::drift::stream_writeback::ProjectionTail) { "StreamTail" => custom(streams::tail) }
+    Write(streams::Write) {
+        "StreamWriteback" => custom(streams::plain),
+        "Writeback" => typed(streams::Update)
+    }
+    Slices(streams::Slices) { "StreamProjectionSlices" => typed(streams::SliceKernel) }
+    Mix(streams::Mix) { "StreamMix" => typed(streams::MixKernel) }
+    Visibility(streams::Visibility) { "IndexVisibility" => typed(streams::VisibilityKernel) }
+    Affine(banks::Table) { "AffineProjection" => custom(banks::projection) }
+    Embedding(banks::Table) { "AffineEmbedding" => custom(banks::embedding) }
+    Scores(banks::Scores) { "PackedRhsScores" => typed(banks::Packed) }
+    Router(banks::Router) { "NormalizedRouter" => typed(banks::Rank) }
+    Rounded(Rounded) { "RoundedProjection" => typed(rounded::Kernel) }
+    ElementsPair(ElementsPair) { "ScatterElementsPair" => typed(elements_pair::Kernel) }
+    TensorPair(TensorPair) { "TensorScatterPair" => typed(tensor_pair::Kernel) }
+    Dense(Dense) { "DenseSwiGLU" => typed(dense_swiglu::Kernel) }
+    Index(NgramIndex) { "NgramIndex" => typed(ngram_index::Lookup) }
+    Ngram(Ngram) { "ConditionedNgramGate" => typed(ngram::Kernel) }
+    Flat(Flat) { "FlatStreamRMS" => typed(stream_rms::Normalize) }
+    Residual(Residual) { "ResidualAddRMS" => typed(stream_rms::AddNormalize) }
+    Split(Split) { "Q8SplitGate" => typed(qkv::SplitKernel) }
+    Qkv(Qkv) { "Q8QKVGatedProjection" => typed(qkv::JointKernel) }
+    Mixed(Mixed) { "Q8HalfPair" => custom(mixed_pair) }
+    KvPair(Q8KvPair) { "Q8ProjectionPair" => typed(q8_pair::Pair) }
+    ProjectionGate(GatedProjection) { "Q8GatedProjection" => typed(q8_gate::Project) }
+    Packed(Packed) { "PackedSwiGLU" => typed(packed_swiglu::Banks) }
+    Routed(Routed) { "Q8SwiGLURouter" => typed(packed_swiglu::Router) }
+    Gated(GatedNorm) { "GatedRMS" => typed(gated_rms::Normalize) }
+    Permuted(PermutedGate) { "PermutedGate" => typed(permuted_gate::Permuted) }
+    Product(TransposedProduct) { crate::fused_matmul::OP => typed(DenseProduct) }
+    Pair(ProjectionPair) { "ProjectionPair" => typed(PairedProduct) }
+    Snake(snake::Snake) { "Snake" => typed(snake::Broadcast) }
+    SumSquares(SumSquares) { "SumSquares" => typed(HeadReduction) }
 }
 
 // The region owns only Mul and ReduceSum. Its consumer still owns epsilon,

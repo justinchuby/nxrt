@@ -2,7 +2,6 @@
 //! Only the port contract changes. Decode the attributes with the same
 //! validators as the parent operation to keep arithmetic policies aligned.
 use super::*;
-use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 pub(in crate::drift::graph) fn private(n: &Node, name: &str) -> Node {
     let mut call = n.clone().with_domain(crate::drift::DRIFT_DOMAIN);
@@ -214,14 +213,5 @@ impl Operator<'_> for Expert {
             route,
             shared,
         })
-    }
-}
-pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    match n.op_type.as_str() {
-        "SparseAttention" => select_contiguous_node::<Sparse>(g, n).map(Kernel::Sparse),
-        "RoutedExpert" | "SharedDown" => select_contiguous_node::<Expert>(g, n)
-            .map(Box::new)
-            .map(Kernel::Expert),
-        _ => None,
     }
 }

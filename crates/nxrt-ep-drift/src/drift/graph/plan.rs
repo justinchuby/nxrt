@@ -20,6 +20,8 @@ pub(super) struct TokenMajorConv {
 }
 
 mod combine_projections;
+mod direct;
+pub(super) use direct::Direct;
 mod gates;
 pub(crate) use gates::FuseGatedRms;
 mod channel_convs;
@@ -52,10 +54,7 @@ pub(super) enum Operation {
     Reserved,
 
     Fixed(NodeId),
-    SampleLogits,
-    CausalConv,
-    Recurrence,
-    Attention(Box<crate::attention::AttentionSpec>),
+    Direct(Direct),
     View,
     Layout,
     Standard,
@@ -297,221 +296,8 @@ fn fixed_parameter(g: &Graph, n: &Node) -> bool {
         })
 }
 
-// Emission still verifies the actual weight spans and output geometry.
-fn runtime_step(graph: &Graph, node: &Node, subgroup: bool) -> Option<Operation> {
-    if node.domain() != nxrt_ir::RUNTIME_DOMAIN
-        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
-    {
-        return None;
-    }
-    if subgroup && crate::sample_logits::accepts_graph(graph, node) {
-        return Some(Operation::SampleLogits);
-    }
-    let version = graph.effective_opset(node)?;
-    if crate::packed_matmul::admits_replay(graph, node, version).is_some() {
-        return Some(Operation::Standard);
-    }
-    if !crate::packed_grouped::accepts_graph_at(node, version) {
-        return None;
-    }
-    let [Some(y)] = node.outputs() else {
-        return None;
-    };
-    if graph.try_value(*y)?.tensor_dtype()? != DataType::Float32 {
-        return None;
-    }
-    let mut shapes = Vec::new();
-    let mut types = Vec::new();
-    for id in node.input_values() {
-        let v = graph.try_value(id)?;
-        shapes.push(v.tensor_shape()?.to_vec());
-        types.push(v.tensor_dtype()?);
-    }
-    crate::packed_grouped::admit(node, &shapes, &types).ok()?;
-    Some(Operation::Standard)
-}
-
-// A packed output head with a terminal Add and/or SampleLogits needs no
-// source discovery. Emit each operation in order, preserving exposed logits.
-// Multiple banks, gates and half projections with bias still need selection.
-fn runtime_tail(graph: &Graph, subgroup: bool, order: &[NodeId]) -> Option<Vec<Step>> {
-    let (&anchor, tail) = order.split_first()?;
-    let head = graph.node(anchor);
-    if head.op_type != nxrt_ir::packed_matmul::OP {
-        return None;
-    }
-    let mut steps = Vec::with_capacity(order.len());
-    steps.push(Step {
-        anchor,
-        op: runtime_step(graph, head, subgroup)?,
-    });
-    let mut value = head.output_values().next()?;
-    for &anchor in tail {
-        let node = graph.node(anchor);
-        let op = if steps.len() == 1
-            && node.is_default_domain()
-            && node.op_type == "Add"
-            && node.input_values().any(|id| id == value)
-        {
-            replay_standard(graph, node)?;
-            Operation::Standard
-        } else if steps.len() + 1 == order.len()
-            && subgroup
-            && crate::sample_logits::accepts_graph(graph, node)
-            && node.inputs()[0] == Some(value)
-        {
-            Operation::SampleLogits
-        } else {
-            return None;
-        };
-        steps.push(Step { anchor, op });
-        value = node.output_values().next()?;
-    }
-    Some(steps)
-}
-
-/// Replay typed calls, simple arithmetic, validated cache reads and state convolution. Other standard
-/// nodes still need layout planning and source discovery. Never bypass
-/// discovery for a plain standard graph.
-pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPlan<'_>>> {
-    if graph.num_nodes() == 1
-        && let Some((anchor, node)) = graph.nodes().iter().next()
-        && let Some(op) = runtime_step(graph, node, subgroup)
-    {
-        let layout = Layout::new(graph, &[anchor], subgroup)?;
-        let program = super::emission::private::Revision::borrowed(&layout.selection)?;
-        return Ok(Some(LoweringPlan {
-            layout,
-            steps: vec![Step { anchor, op }],
-            program,
-        }));
-    }
-    let private = graph
-        .nodes()
-        .values()
-        .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN);
-    let projection =
-        |n: &Node| n.domain() == nxrt_ir::RUNTIME_DOMAIN && n.op_type == nxrt_ir::packed_matmul::OP;
-    if !private && (!matches!(graph.num_nodes(), 2 | 3) || !graph.nodes().values().any(projection))
-    {
-        return Ok(None);
-    }
-    if graph
-        .outputs()
-        .iter()
-        .any(|&id| graph.value(id).dtype() == DataType::Bool)
-    {
-        return Ok(None);
-    }
-    // A single private call does not prove that neighbouring source
-    // expressions have been prepared. Preserve Swish and Snake opportunities
-    // without running the pattern matcher on terminal arithmetic.
-    if nxrt_optimizer::standard_fusion::LocalSwish::applicable(graph)
-        || graph.nodes().values().any(|n| {
-            n.is_default_domain()
-                && n.op_type == "Sin"
-                && n.output_values().any(|wave| {
-                    graph.consumers(wave).iter().any(|&id| {
-                        let square = graph.node(id);
-                        square.is_default_domain()
-                            && square.op_type == "Mul"
-                            && square.inputs() == [Some(wave), Some(wave)]
-                    })
-                })
-        })
-    {
-        return Ok(None);
-    }
-    let order = graph
-        .topological_order()
-        .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
-    // A packed head may consume an already lowered region. Require a
-    // direct private producer and validate the entire suffix. A second
-    // projection or a gate must still go through compound selection.
-    let split = order
-        .iter()
-        .position(|&id| projection(graph.node(id)))
-        .unwrap_or(order.len());
-    let (prefix, suffix) = order.split_at(split);
-    let tail = if let Some(&id) = suffix.first() {
-        if !prefix.is_empty() {
-            let activation = graph.node(id).inputs().first().copied().flatten();
-            let producer = activation.and_then(|v| graph.try_value(v)?.producer());
-            if producer.is_none_or(|p| graph.node(p).domain() != crate::drift::DRIFT_DOMAIN) {
-                return Ok(None);
-            }
-        }
-        let Some(steps) = runtime_tail(graph, subgroup, suffix) else {
-            return Ok(None);
-        };
-        steps
-    } else {
-        Vec::new()
-    };
-    let packed = packed_attention_casts(graph);
-    let filters = half_conv_weight_casts(graph);
-    let mut samplers = HashSet::new();
-    let mut convs = HashSet::new();
-    let mut pairs = Vec::new();
-    let mut parameters = HashSet::new();
-    for &id in prefix {
-        let n = graph.node(id);
-        if fixed_parameter(graph, n)
-            || matches!(n.outputs(), [Some(id)] if packed.contains_key(id) || filters.contains_key(id))
-        {
-            parameters.insert(n.id());
-        } else if subgroup && crate::sample_logits::accepts_graph(graph, n) {
-            samplers.insert(n.id());
-        } else if n.overload.is_empty()
-            && !n.has_runtime_artifact()
-            && crate::causal_conv::admits_standard(n, graph)
-        {
-            // A state result may feed the next chunk directly.
-            convs.insert(n.id());
-        } else if n.is_default_domain() {
-            if replay_standard(graph, n).is_none() {
-                return Ok(None);
-            }
-        } else {
-            match fixed::select(graph, n) {
-                Some(fixed::Kernel::Pair(op)) => pairs.push(op),
-                Some(fixed::Kernel::Routed(op)) => pairs.push(op.projection()),
-                Some(_) => {}
-                None => return Ok(None),
-            }
-        }
-    }
-    let mut layout = Layout::new(graph, &order, subgroup)?;
-    layout.packed_cache_casts = packed;
-    layout.half_conv_casts = filters;
-    for op in pairs {
-        layout.pair_layout(op.ports(graph)?)?;
-    }
-    let steps = prefix
-        .iter()
-        .copied()
-        .filter(|id| !parameters.contains(id))
-        .map(|anchor| Step {
-            anchor,
-            op: if samplers.contains(&anchor) {
-                Operation::SampleLogits
-            } else if convs.contains(&anchor) {
-                Operation::CausalConv
-            } else if graph.node(anchor).is_default_domain() {
-                Operation::Standard
-            } else {
-                Operation::Fixed(anchor)
-            },
-        })
-        .chain(tail)
-        .collect();
-    let program = super::emission::private::Revision::borrowed(&layout.selection)?;
-    Ok(Some(LoweringPlan {
-        layout,
-        steps,
-        program,
-    }))
-}
+mod reload;
+pub(super) use reload::lowered;
 
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 thread_local! {
@@ -720,6 +506,7 @@ pub(super) fn discover<'g>(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
+    plan.layout.configure_attention(device_info);
     plan.gates(
         device_info,
         #[cfg(feature = "fusion-ablation")]
@@ -1138,20 +925,8 @@ impl<'g> Discovery<'g> {
         {
             return Operation::Reserved;
         }
-        if crate::sample_logits::accepts_graph(graph, node) {
-            return Operation::SampleLogits;
-        }
-        let opset = graph.effective_opset(node).unwrap_or(0);
-        if node.overload.is_empty() && !node.has_runtime_artifact() {
-            if crate::causal_conv::matches(node, opset) {
-                return Operation::CausalConv;
-            }
-            if crate::linear_attention::matches(node, opset) {
-                return Operation::Recurrence;
-            }
-        }
-        if let Some(spec) = crate::attention::AttentionSpec::parse(node, opset) {
-            return Operation::Attention(Box::new(spec));
+        if let Some(op) = direct::select(graph, node, self.layout.subgroup, direct::Route::Source) {
+            return op;
         }
         if (node.is_default_domain() && matches!(node.op_type.as_str(), "Transpose" | "Expand"))
             || node

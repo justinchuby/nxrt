@@ -307,12 +307,12 @@ impl KernelSpec for ProductKernel {
         Spec::from(*op).decode(g, 0).is_some()
     }
 }
-pub(in crate::drift::graph) fn select(g: &Graph, n: &Node) -> Option<Spec> {
-    match n.op_type.as_str() {
-        "SplitGLU" => select_typed_node(&[Plain], g, n, g).map(|s| s.op.into()),
-        "ProjectedGLU" => select_typed_node(&[ProductKernel], g, n, g).map(|s| s.op.into()),
-        _ => None,
-    }
+pub(in crate::drift::graph) fn plain(g: &Graph, n: &Node) -> Option<Spec> {
+    select_typed_node(&[Plain], g, n, g).map(|s| s.op.into())
+}
+
+pub(in crate::drift::graph) fn projected(g: &Graph, n: &Node) -> Option<Spec> {
+    select_typed_node(&[ProductKernel], g, n, g).map(|s| s.op.into())
 }
 pub(crate) struct FuseSplitGlu;
 impl OptimizationPass for FuseSplitGlu {

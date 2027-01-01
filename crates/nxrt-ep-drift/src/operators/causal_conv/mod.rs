@@ -34,64 +34,70 @@ pub(crate) fn admits_standard(node: &Node, graph: &nxrt_ir::Graph) -> bool {
     if !node.is_default_domain() || !matches(node, opset) {
         return false;
     }
-    let Ok(spec) = Spec::parse(node, opset) else {
-        return false;
-    };
-    let shapes: Vec<_> = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_shape().cloned())
-                .unwrap_or_default()
-        })
-        .collect();
-    let dtypes: Vec<_> = node
-        .inputs()
-        .iter()
-        .map(|slot| {
-            slot.and_then(|id| graph.value(id).tensor_dtype())
-                .unwrap_or(DataType::Undefined)
-        })
-        .collect();
-    if spec.validate(&shapes, &dtypes).is_err() {
-        return false;
-    }
-    let x = &shapes[0];
-    let Some(w) = nxrt_ir::as_static_shape(&shapes[1]) else {
-        return false;
-    };
-    let Ok(history) = spec.dilation.history_usize(w[2]) else {
-        return false;
-    };
-    if w[1] != 1 || x[1].as_static().is_some_and(|c| c != w[0]) {
-        return false;
-    }
-    let state = [
-        x[0],
-        nxrt_ir::Dim::Static(w[0]),
-        nxrt_ir::Dim::Static(history),
-    ];
-    let compatible = |a: &[nxrt_ir::Dim], b: &[nxrt_ir::Dim]| {
-        a.len() == b.len()
-            && a.iter()
-                .zip(b)
-                .all(|(l, r)| l.as_static().zip(r.as_static()).is_none_or(|(l, r)| l == r))
-    };
-    (!spec.past || compatible(&shapes[3], &state))
-        && (!spec.bias || compatible(&shapes[2], &state[1..2]))
-        && node
-            .outputs()
+    Spec::parse(node, opset).is_ok_and(|spec| spec.admits_standard(node, graph))
+}
+
+impl Spec {
+    pub(crate) fn admits_standard(&self, node: &Node, graph: &nxrt_ir::Graph) -> bool {
+        if !node.is_default_domain() {
+            return false;
+        }
+        let shapes: Vec<_> = node
+            .inputs()
             .iter()
-            .zip([x.as_slice(), state.as_slice()])
-            .all(|(slot, expected)| {
-                slot.is_some_and(|id| {
-                    let value = graph.value(id);
-                    value.tensor_dtype() == dtypes.first().copied()
-                        && value
-                            .tensor_shape()
-                            .is_some_and(|shape| compatible(shape, expected))
-                })
+            .map(|slot| {
+                slot.and_then(|id| graph.value(id).tensor_shape().cloned())
+                    .unwrap_or_default()
             })
+            .collect();
+        let dtypes: Vec<_> = node
+            .inputs()
+            .iter()
+            .map(|slot| {
+                slot.and_then(|id| graph.value(id).tensor_dtype())
+                    .unwrap_or(DataType::Undefined)
+            })
+            .collect();
+        if self.validate(&shapes, &dtypes).is_err() {
+            return false;
+        }
+        let x = &shapes[0];
+        let Some(w) = nxrt_ir::as_static_shape(&shapes[1]) else {
+            return false;
+        };
+        let Ok(history) = self.dilation.history_usize(w[2]) else {
+            return false;
+        };
+        if w[1] != 1 || x[1].as_static().is_some_and(|c| c != w[0]) {
+            return false;
+        }
+        let state = [
+            x[0],
+            nxrt_ir::Dim::Static(w[0]),
+            nxrt_ir::Dim::Static(history),
+        ];
+        let compatible = |a: &[nxrt_ir::Dim], b: &[nxrt_ir::Dim]| {
+            a.len() == b.len()
+                && a.iter()
+                    .zip(b)
+                    .all(|(l, r)| l.as_static().zip(r.as_static()).is_none_or(|(l, r)| l == r))
+        };
+        (!self.past || compatible(&shapes[3], &state))
+            && (!self.bias || compatible(&shapes[2], &state[1..2]))
+            && node
+                .outputs()
+                .iter()
+                .zip([x.as_slice(), state.as_slice()])
+                .all(|(slot, expected)| {
+                    slot.is_some_and(|id| {
+                        let value = graph.value(id);
+                        value.tensor_dtype() == dtypes.first().copied()
+                            && value
+                                .tensor_shape()
+                                .is_some_and(|shape| compatible(shape, expected))
+                    })
+                })
+    }
 }
 
 fn error(detail: impl std::fmt::Display) -> EpError {

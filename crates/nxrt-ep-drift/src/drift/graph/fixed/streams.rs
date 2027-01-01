@@ -191,7 +191,7 @@ impl nxrt_ep_api::registry::KernelSpec for Project {
         p.decode(g).is_some()
     }
 }
-struct Update;
+pub(super) struct Update;
 impl nxrt_ep_api::registry::KernelSpec for Update {
     type Op<'g> = Write;
     type Context = Graph;
@@ -224,7 +224,7 @@ fn activation(g: &Graph, v: ValueId) -> Option<Vec<usize>> {
     logical_shape(g, v).ok()
 }
 
-struct SliceKernel;
+pub(super) struct SliceKernel;
 impl nxrt_ep_api::registry::KernelSpec for SliceKernel {
     type Op<'g> = Slices;
     type Context = Graph;
@@ -254,7 +254,7 @@ impl nxrt_ep_api::registry::KernelSpec for SliceKernel {
     }
 }
 
-struct MixKernel;
+pub(super) struct MixKernel;
 impl nxrt_ep_api::registry::KernelSpec for MixKernel {
     type Op<'g> = Mix;
     type Context = Graph;
@@ -320,7 +320,7 @@ impl nxrt_ep_api::registry::KernelSpec for PlainUpdate {
     }
 }
 
-struct VisibilityKernel;
+pub(super) struct VisibilityKernel;
 impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
     type Op<'g> = Visibility;
     type Context = Graph;
@@ -334,25 +334,12 @@ impl nxrt_ep_api::registry::KernelSpec for VisibilityKernel {
     }
 }
 
-pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    match n.op_type.as_str() {
-        "StreamProjectionSlices" => {
-            select_typed_node(&[SliceKernel], g, n, g).map(|k| Kernel::Slices(k.op))
-        }
-        "StreamMix" => select_typed_node(&[MixKernel], g, n, g).map(|k| Kernel::Mix(k.op)),
-        "StreamWriteback" => {
-            select_typed_node(&[PlainUpdate], g, n, g).map(|k| Kernel::Write(k.op.write()))
-        }
-        "IndexVisibility" => {
-            select_typed_node(&[VisibilityKernel], g, n, g).map(|k| Kernel::Visibility(k.op))
-        }
-        "StreamTail" => select_typed_node(&[Project], g, n, g)?
-            .op
-            .decode(g)
-            .map(Kernel::Tail),
-        "Writeback" => select_typed_node(&[Update], g, n, g).map(|k| Kernel::Write(k.op)),
-        _ => None,
-    }
+pub(super) fn plain(g: &Graph, n: &Node) -> Option<Write> {
+    Some(select_typed_node(&[PlainUpdate], g, n, g)?.op.write())
+}
+
+pub(super) fn tail(g: &Graph, n: &Node) -> Option<ProjectionTail> {
+    select_typed_node(&[Project], g, n, g)?.op.decode(g)
 }
 
 #[cfg(test)]

@@ -8,6 +8,21 @@ pub(super) struct Candidates {
     pub(super) rotary_rms_pairs: HashMap<NodeId, fixed::rotary::Paired>,
 }
 
+impl Layout<'_> {
+    pub(in crate::drift::graph) fn configure_attention(
+        &mut self,
+        device_info: &ffi::NxrtDriftDeviceInfo,
+    ) {
+        self.bounded_decode_keys =
+            crate::attention::bounded_decode_keys(device_info.max_workgroup_bytes);
+        self.parallel_mask_bounds = self.subgroup
+            && self.bounded_decode_keys > 1024
+            && crate::drift::builder::supports_x(device_info, 32);
+        self.fused_visibility_bound =
+            self.parallel_mask_bounds && crate::drift::builder::supports_x(device_info, 128);
+    }
+}
+
 impl Discovery<'_> {
     pub(super) fn gates(
         &mut self,
@@ -16,11 +31,6 @@ impl Discovery<'_> {
     ) -> Result<()> {
         let graph = self.layout.graph;
         let subgroup = self.layout.subgroup;
-        self.layout.bounded_decode_keys =
-            crate::attention::bounded_decode_keys(device_info.max_workgroup_bytes);
-        self.layout.parallel_mask_bounds = subgroup
-            && self.layout.bounded_decode_keys > 1024
-            && crate::drift::builder::supports_x(device_info, 32);
         for node in graph.nodes().values() {
             if let Some((op, consumed)) = permuted_sigmoid_gate(graph, &self.layout.matcher, node)
                 && self.layout.selection.commit(
@@ -189,8 +199,6 @@ impl Discovery<'_> {
                     .count()
             );
         }
-        self.layout.fused_visibility_bound =
-            self.layout.parallel_mask_bounds && crate::drift::builder::supports_x(device_info, 128);
         if subgroup && crate::drift::builder::supports_x(device_info, 32) {
             for node in graph.nodes().values() {
                 if let Some((fusion, _, slices)) = gated_candidate(
