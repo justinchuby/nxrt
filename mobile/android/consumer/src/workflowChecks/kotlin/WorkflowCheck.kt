@@ -14,7 +14,6 @@ import ai.nxrt.StreamMetrics
 import ai.nxrt.Tensor
 import ai.nxrt.TensorChunk
 import ai.nxrt.TokenRendering
-import ai.nxrt.Workflow
 import ai.nxrt.NxrtException
 import android.content.Context
 import kotlinx.coroutines.flow.take
@@ -240,10 +239,6 @@ internal fun checkInspectedTensors(context: Context) {
             "mobilenet_input.onnx.textproto" to "model.onnx.textproto")) {
             context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
-        val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(224 * 224 * 3))
-        val inputs = mapOf("rgb" to rgb)
-        val outputs = listOf("input")
-        val direct = Workflow.open(root.path).use { it.run(inputs, outputs).getValue("input").toFloatArray() }
         Model.inspect(root.path, placement = PlacementPolicy.Require(ExecutionDevice.WEBGPU)).use {
             check(it.descriptors.single().field == "execution.device")
         }
@@ -253,10 +248,18 @@ internal fun checkInspectedTensors(context: Context) {
             check(execution.workflowIOBytes == 224L * 224 * 3 * 5)
             check(model.speech == null && model.descriptors.single().contract == "nxrt.tensor")
             val prepared = model.prepareTensors()
-            repeat(2) {
-                val result = prepared.run(inputs, outputs).getValue("input")
+            val plane = 224 * 224
+            val mean = floatArrayOf(0.485f, 0.456f, 0.406f)
+            val std = floatArrayOf(0.229f, 0.224f, 0.225f)
+            for (pixel in listOf(0, 255)) {
+                val rgb = Tensor(2, longArrayOf(1, 224, 224, 3), ByteArray(plane * 3) { pixel.toByte() })
+                val result = prepared.run(mapOf("rgb" to rgb), listOf("input")).getValue("input")
                 check(result.shape.contentEquals(longArrayOf(1, 3, 224, 224)))
-                check(result.toFloatArray().contentEquals(direct))
+                val values = result.toFloatArray()
+                for (channel in 0..2) {
+                    val expected = (pixel / 255f - mean[channel]) / std[channel]
+                    check((0 until plane).all { kotlin.math.abs(values[channel * plane + it] - expected) < 1e-5f })
+                }
             }
         }
         for ((asset, name) in listOf("classifier.json" to "inference_metadata.json",

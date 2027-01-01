@@ -115,17 +115,18 @@ class ReplayTests(unittest.TestCase):
             # Replay targets the physical graph. The workflow maps those
             # ports to logical contracts, while the pin identifies the file.
             document = catalog / "workflows" / stage / "inference_metadata.json"
-            workflow = json.loads(document.read_text())["pipeline"]["workflow"]
-            invoke, = (step for step in workflow["steps"]
-                       if step["kind"] == "invoke" and step["component"] == stage)
+            doc = json.loads(document.read_text())
+            program = doc["programs"][doc["default"]]
+            invoke, = (step["invoke"] for step in program["body"]
+                       if step.get("invoke", {}).get("component") == stage)
             self.assertEqual(list(invoke["inputs"]), [case["input"]], name)
             self.assertEqual(list(invoke["outputs"]), [case["output"]], name)
             source = invoke["inputs"][case["input"]]
             result = invoke["outputs"][case["output"]]
-            emit, = (step for step in workflow["steps"]
-                     if step["kind"] == "emit" and step["value"] == result)
-            self.assertEqual(workflow["inputs"][source]["contract"]["shape"], case["shape"], name)
-            self.assertEqual(workflow["outputs"][emit["output"]]["contract"]["shape"], case["outputShape"], name)
+            emit, = (step["emit"] for step in program["body"]
+                     if step.get("emit", {}).get("value") == result)
+            self.assertEqual(program["inputs"][source]["shape"], case["shape"], name)
+            self.assertEqual(program["outputs"][emit["output"]]["shape"], case["outputShape"], name)
 
     def test_mobilenet_identity_and_staging(self):
         self.report["replay"]["recipe"] = "mobilenet-zero-v1"

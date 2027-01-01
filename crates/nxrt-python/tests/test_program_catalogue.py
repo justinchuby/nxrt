@@ -1,6 +1,8 @@
 """Exercise direct catalogue programs with small matching graphs."""
 
+import hashlib
 import json
+import os
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -133,3 +135,40 @@ def test_frontend(tmp_path, entry, source):
             assert actual[key].dtype == target.dtype
             assert np.isfinite(actual[key]).all()
             np.testing.assert_allclose(actual[key], target, rtol=1e-4, atol=1e-4)
+
+
+@pytest.mark.parametrize(
+    "stage,logical,physical,shape,output,port",
+    [
+        ("mnist", "image", "Input3", (1, 1, 28, 28), "scores", "Plus214_Output_0"),
+        ("mobilenet", "input", "input", (1, 3, 224, 224), "output", "output"),
+        ("kolam", "noise", "z", (1, 100), "picture", "picture"),
+        ("nemo", "audio_signal", "audio_signal", (1, 80, 96), "logprobs", "logprobs"),
+    ],
+)
+def test_pinned_program(tmp_path, stage, logical, physical, shape, output, port):
+    """Check shipped JSON against the same bare graph with physical ports."""
+    root = os.getenv("NXRT_CATALOG_ROOT")
+    if not root:
+        pytest.skip("Set NXRT_CATALOG_ROOT to the offline mobile catalogue")
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    pin = json.loads((catalog / f"{stage}.json").read_text())
+    (graph,) = (Path(root) / stage).glob("*.onnx")
+    assert graph.stat().st_size == pin["bytes"]
+    assert hashlib.sha256(graph.read_bytes()).hexdigest() == pin["sha256"]
+    package = tmp_path / f"{stage}.nxrtpackage"
+    with ZipFile(package, "w") as archive:
+        document = catalog / "workflows" / stage / "inference_metadata.json"
+        archive.write(document, "inference_metadata.json")
+        archive.write(graph, "model.onnx")
+    direct = nxrt.load(graph)
+    prepared = nxrt.load(package, program="main")
+    rng = np.random.default_rng(7007)
+    for value in (np.zeros(shape, np.float32), rng.standard_normal(shape, dtype=np.float32)):
+        extra = {"length": np.array([shape[-1]], np.int64)} if stage == "nemo" else {}
+        (expected,) = direct.run([port], {physical: value, **extra})
+        result = prepared.run({logical: value, **extra})
+        assert set(result) == {output}
+        assert result[output].dtype == expected.dtype
+        assert np.isfinite(result[output]).all()
+        np.testing.assert_allclose(result[output], expected, rtol=1e-5, atol=1e-5)

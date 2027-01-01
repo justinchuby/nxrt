@@ -1,30 +1,63 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "nemoFeatures": {
+      "graph": "model.onnx.textproto"
+    }
+  },
+  "programs": {
+    "main": {
       "inputs": {
-        "pcm": {"contract": {"dtype": "float32", "shape": [1, "samples"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "pcm"}}
+        "pcm": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            "samples"
+          ]
+        }
       },
       "outputs": {
-        "audio_signal": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 80, "frames"]}, "role": "tensor", "stage": "pre_adapter"},
-        "length": {"family": {"kind": "materialized"}, "contract": {"dtype": "int64", "shape": [1]}, "role": "tensor", "stage": "pre_adapter"}
+        "audio_signal": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            80,
+            "frames"
+          ]
+        },
+        "length": {
+          "dtype": "int64",
+          "shape": [
+            1
+          ]
+        }
       },
-      "components": {"nemoFeatures": {"implementation": {"kind": "onnx", "artifact": "model.onnx.textproto"}}},
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "nemoFeatures",
-          "inputs": {
-            "pcm": "pcm"
-          },
-          "outputs": {
-            "audio_signal": "r.audio_signal",
-            "length": "r.length"
+          "invoke": {
+            "component": "nemoFeatures",
+            "inputs": {
+              "pcm": "pcm"
+            },
+            "outputs": {
+              "audio_signal": "r.audio_signal",
+              "length": "r.length"
+            }
           }
         },
-        {"kind": "emit", "value": "r.audio_signal", "output": "audio_signal", "mode": "replace"},
-        {"kind": "emit", "value": "r.length", "output": "length", "mode": "replace"}
+        {
+          "emit": {
+            "output": "audio_signal",
+            "value": "r.audio_signal"
+          }
+        },
+        {
+          "emit": {
+            "output": "length",
+            "value": "r.length"
+          }
+        }
       ]
     }
   }
