@@ -345,18 +345,6 @@ fn checkpoint(
             onnx_transformers_importer::CheckpointExport::Single(single) => {
                 (single.graph, single.weights, single.metadata)
             }
-            onnx_transformers_importer::CheckpointExport::Assembly(model) => {
-                let dir = package.context(
-                    "multi-component Transformers models require --package or --package-dir",
-                )?;
-                nxrt_model_io::WorkflowPackage::from_assembly(&model)?.write(
-                    &dir,
-                    ModelFormat::for_path(std::path::Path::new(name)),
-                    mode,
-                )?;
-                println!("Wrote ONNX package to {}", dir.display());
-                return Ok(());
-            }
         }
     } else {
         use nxrt_engine::engine::{GgufExport, GgufTarget, import_gguf};

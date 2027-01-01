@@ -1711,20 +1711,16 @@ nxrt transcribe speech.nxrtpackage clip.wav --format json --word-timestamps
 nxrt transcribe speech.nxrtpackage - --language zh --transcript-mode clean < clip.wav
 ```
 
-`import_cohere_asr_v2_checkpoint` builds the same assembly in Rust. Generic
-`import_for_export` returns `CheckpointExport::Assembly` for this family and
-`Single` for single-graph exports. A graph alone cannot carry both entrypoints.
-The exported package contains a portable workflow, deduplicated external
-weights, the text tokenizer and a flat `alignment_tokenizer.json`.
-If you already imported with `--package-dir ./speech`, run
-`nxrt pack ./speech -o speech.nxrtpackage` to build the same
-[workflow archive](../../docs/genai/MODEL_PACKAGE.md). Both `SpeechModel::open` and `nxrt transcribe` accept
-this `.nxrtpackage` as well as the portable directory.
+The importer builds a V3 product with four graphs and two public programs.
+`import_for_export` returns `CheckpointExport::Programs`. The runtime reads
+the same tokenizer, alignment tokenizer, graph signatures and speech roles
+from the in-memory product, exported directory or single-file archive.
+The “v2” in the checkpoint name identifies the source model family.
 
 ```text
 mono PCM → normalized log-Mel + mask
                    │
-root           encoder ──→ CTC + boundary logits ─────────────┐
+encode         encoder ──→ CTC + boundary logits ─────────────┐
                    ├─────→ encoder mask ────────────┐         │
                    └─────→ prepare → audio KV ─────┤         │
                                                    ↓         │
@@ -1735,7 +1731,7 @@ decode      prompt or token + positions ───────→ decoder     │
                                                    timing ←──┴────┘
 ```
 
-The root program computes cross-attention projections once per clip. Each
+The encode program computes cross-attention projections once per clip. Each
 decoder invocation reads immutable audio and the committed text prefix. It
 scores the current rows causally before publishing only the new rows through
 `KVAppend`. The separate writer graphs consume projected rows directly,
@@ -1743,17 +1739,18 @@ preserving BF16 rounding and allowing the runtime to validate append inputs.
 One state owns one stream. An EP chooses the physical cache layout. The
 portable `KVRead` path can materialize history and does not promise zero-copy.
 
-The typed `pkg.nxrt.speech.encoder_decoder` v1 extension describes the
-deterministic frontend, six-token prompt, language and mode maps, generation
-limits, state roles and both alignment heads. Tensor-only callers can use the
-workflow without this extension. The speech API validates it before inference.
-Provide `ManagedLoadOptions` with Native resources, mapping admission and
-capacity covering both groups (512 rows for the original Nano settings).
+The `speech` interface uses `pkg.nxrt.speech.encoder_decoder@1`. It binds the
+frontend, six-token prompt, language and mode maps, generation limits,
+state roles and both alignment heads. Each cursor forks the text group
+with its acoustic dependency. The model allocates enough capacity for
+both groups from the admitted profile.
 
 ```rust,ignore
-use nxrt_engine::transcription::paired::SpeechModel;
+use nxrt_engine::application::InspectedModel;
 
-let mut model = SpeechModel::open(std::path::Path::new("speech/portable"), options)?;
+let mut model = InspectedModel::inspect("speech.nxrtpackage".as_ref(), Default::default())?
+    .prepare_speech()?;
+// For an in-memory product, use SpeechModel::from_product(&product, "speech", config).
 let audio = model.encode(&samples, 16_000)?;
 let mut cursor = model.start(&audio, None, None)?;
 while let Some(id) = model.step(&mut cursor)? {

@@ -3205,6 +3205,98 @@ graph {
 }
 
 #[test]
+fn paired_slot_discovery_requires_a_complete_read_only_acoustic_cut() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    let source =
+        include_str!("../../../../../../../mobile/catalog/workflows/nanoFeatures/paired.json");
+    let mut doc: serde_json::Value = serde_json::from_str(source)?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    doc["interfaces"]["encoder_decoder"]["parameters"]["epoch"] = json!({
+        "immutable_group":"clip","append_group":"tokens","mask":"valid"
+    });
+    doc["state"] = json!({
+        "memory":{"type":"pkg.nxrt.state.KVCache","initial":"empty"},
+        "history":{"type":"pkg.nxrt.state.KVCache","initial":"empty"}
+    });
+    doc["groups"] = json!({
+        "clip":{"members":["memory"],"fork":true},
+        "tokens":{"members":["history"],"fork":true,"recover_with":["clip"]}
+    });
+    doc["components"]["nanoEncoder"]["slots"] =
+        json!({"memory":{"input":"prior","successor":"next"}});
+    doc["components"]["nanoDecoder"]["slots"] = json!({
+        "memory":{"input":"memory"},"history":{"input":"prior","successor":"next"}
+    });
+    let mask = json!({"dtype":"int32","shape":[1,"rows"]});
+    let encode = &mut doc["programs"]["encode"];
+    encode["inputs"]["attention_mask"] = json!({"dtype":"bool","shape":[1,"frames"]});
+    encode["outputs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("last_hidden_state");
+    encode["outputs"]["valid"] = mask.clone();
+    let decode = &mut doc["programs"]["decode"];
+    let ids = decode["inputs"]["input_ids"].clone();
+    decode["inputs"] = json!({"input_ids":ids,"position_ids":ids,"valid":mask});
+    decode["outputs"] = json!({"logits":decode["outputs"]["logits"]});
+    for (key, component) in [("encode", "nanoEncoder"), ("decode", "nanoDecoder")] {
+        let p = &mut doc["programs"][key];
+        let inputs = p["inputs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), json!(k)))
+            .collect::<serde_json::Map<_, _>>();
+        let outputs = p["outputs"]
+            .as_object()
+            .unwrap()
+            .keys()
+            .map(|k| (k.clone(), json!(format!("row.{k}"))))
+            .collect::<serde_json::Map<_, _>>();
+        let mut body =
+            vec![json!({"invoke":{"component":component,"inputs":inputs,"outputs":outputs}})];
+        body.extend(
+            outputs
+                .iter()
+                .map(|(key, value)| json!({"emit":{"output":key,"value":value}})),
+        );
+        p["body"] = json!(body);
+    }
+    let inspect = |doc: &serde_json::Value| -> anyhow::Result<_> {
+        save(root, doc)?;
+        InspectedModel::discover_speech(root, &Default::default())
+    };
+    assert!(inspect(&doc)?.is_some());
+    for (field, value, reason) in [
+        ("/groups/clip/fork", json!(false), "denies fork"),
+        (
+            "/groups/tokens/recover_with",
+            json!([]),
+            "acoustic dependency",
+        ),
+        (
+            "/components/nanoDecoder/slots/memory",
+            json!({"input":"memory","successor":"mutated"}),
+            "publish only",
+        ),
+        (
+            "/programs/decode/inputs/valid/dtype",
+            json!("int64"),
+            "valid",
+        ),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(field).unwrap() = value;
+        let Err(error) = inspect(&invalid) else {
+            panic!("accepted {field}")
+        };
+        assert!(format!("{error:#}").contains(reason), "{field}: {error:#}");
+    }
+    Ok(())
+}
+
+#[test]
 fn paired_speech_checks_roles_axes_and_driver_requirements_before_loading() -> anyhow::Result<()> {
     use nxrt_engine::application::InspectedModel;
     use nxrt_metadata::transcription::paired::ID;

@@ -35,6 +35,7 @@ enum Source {
     Native {
         owner: Arc<()>,
         hidden: Arc<Tensor>,
+        epoch: Option<crate::pipeline::program::BranchState>,
     },
 }
 enum History {
@@ -42,7 +43,10 @@ enum History {
         state: Box<ProgramState>,
         feedback: crate::pipeline::PipelineTensors,
     },
-    Native(nxrt_metadata::program::Names<Arc<Tensor>>),
+    Native(
+        nxrt_metadata::program::Names<Arc<Tensor>>,
+        Option<crate::pipeline::program::BranchState>,
+    ),
 }
 
 /// Reusable executors for one loaded package.
@@ -346,9 +350,9 @@ impl SpeechModel {
             .map(i64::from)
             .collect();
         let history = match (&self.programs, &audio.source) {
-            (Programs::Native(native), Source::Native { owner, .. }) => {
+            (Programs::Native(native), Source::Native { owner, epoch, .. }) => {
                 native.check(owner)?;
-                History::Native(native.start()?)
+                History::Native(native.start()?, epoch.clone())
             }
             (Programs::Managed(managed), Source::Managed { state: clip, .. }) => {
                 managed.encoder.check_program(clip)?;
@@ -410,7 +414,7 @@ impl SpeechModel {
     }
     fn check_cursor(&self, c: &SpeechCursor<'_>) -> Result<()> {
         match (&self.programs, &c.audio.source, &c.history) {
-            (Programs::Native(native), Source::Native { owner, .. }, History::Native(_)) => {
+            (Programs::Native(native), Source::Native { owner, .. }, History::Native(..)) => {
                 native.check(owner)
             }
             (
@@ -438,9 +442,10 @@ impl SpeechModel {
             (
                 Programs::Native(native),
                 Source::Native { hidden, .. },
-                History::Native(feedback),
+                History::Native(feedback, epoch),
             ) => {
-                let (logits, next) = native.decode(&self.profile, hidden, feedback, &c.input)?;
+                let (logits, next) =
+                    native.decode(&self.profile, hidden, feedback, epoch, c.position, &c.input)?;
                 *feedback = next;
                 logits
             }

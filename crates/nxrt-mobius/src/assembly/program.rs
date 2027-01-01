@@ -84,6 +84,15 @@ fn ports(graph: &Graph, key: &str, ids: &[ValueId]) -> Result<(Names<TensorType>
     Ok((ordinary, state))
 }
 
+/// Ordinary ports of a graph whose opaque transitions are bound separately.
+/// The final product still verifies the complete state lineage.
+pub fn tensor_ports(graph: &Graph, key: &str) -> Result<(Names<TensorType>, Names<TensorType>)> {
+    Ok((
+        ports(graph, key, graph.inputs())?.0,
+        ports(graph, key, graph.outputs())?.0,
+    ))
+}
+
 fn signature(
     key: &str,
     graph: &Graph,
