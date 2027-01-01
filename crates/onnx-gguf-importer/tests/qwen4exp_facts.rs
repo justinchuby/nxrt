@@ -160,7 +160,14 @@ fn fixture(hidden: usize, extra_mtp: bool, packed: bool) -> Vec<u8> {
             ("ffn_gate_shexp.weight", vec![2, hidden]),
             ("ffn_up_shexp.weight", vec![2, hidden]),
             ("ffn_down_shexp.weight", vec![hidden, 2]),
-            ("ffn_gate_inp_shexp.weight", vec![hidden]),
+            (
+                "ffn_gate_inp_shexp.weight",
+                if extra_mtp && layer == 2 {
+                    vec![1, hidden]
+                } else {
+                    vec![hidden]
+                },
+            ),
         ] {
             tensors.push(tensor(&format!("{stem}.{suffix}"), &shape));
         }
@@ -261,6 +268,12 @@ fn qwen4exp_real_index_preserves_merged_roles_exact_hashes_and_mixed_state_geome
     assert_eq!(ple.conv.shape(), [4, 2]);
     assert_eq!(model.mtp().len(), 1);
     assert!(model.layers()[2].mtp);
+    let gate = &model.layers()[2].moe.shared_scalar_gate;
+    assert_eq!(gate.source().binding().logical_shape, [1, 2]);
+    assert!(gate.steps().is_empty());
+    let vector = &model.layers()[0].moe.shared_scalar_gate;
+    assert_eq!(vector.source().binding().logical_shape, [2]);
+    assert_eq!(vector.shape(), gate.shape());
     assert!(model.layers()[2].ple.is_none());
     assert!(model.states().iter().any(|state| matches!(
         state,
