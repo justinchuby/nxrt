@@ -916,10 +916,13 @@ impl LmHead for LinearLmHead {
 
 /// Index of the maximum logit, resolving ties to the lowest index.
 pub fn argmax(logits: &[f32]) -> Option<usize> {
+    argmax_values(logits.iter().copied())
+}
+
+pub(crate) fn argmax_values(logits: impl Iterator<Item = f32>) -> Option<usize> {
     logits
-        .iter()
         .enumerate()
-        .fold(None, |best, (index, &value)| match best {
+        .fold(None, |best, (index, value)| match best {
             Some((_, best_value)) if value <= best_value => best,
             _ => Some((index, value)),
         })

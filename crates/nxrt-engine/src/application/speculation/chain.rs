@@ -296,18 +296,18 @@ impl SpeculativeRun<'_> {
                 matches!(&logits.shape[..], [1, n, _] if *n>0),
                 "propose: supply at least one score row"
             );
-            let scores = row(logits, logits.shape[1] - 1)?;
-            let winner = crate::speculative::argmax(&scores).context("empty proposal scores")?;
+            let winner = winner(logits, logits.shape[1] - 1)?;
+            let vocab = logits.shape[2];
             let mapped = if let Some(map) = &self.decoder.mapping {
                 let bytes = map.as_slice();
                 ensure!(
-                    scores.len() == bytes.len() / 8,
+                    vocab == bytes.len() / 8,
                     "map every draft vocabulary ID exactly once"
                 );
                 i64::from_le_bytes(bytes[winner * 8..][..8].try_into().unwrap())
             } else {
                 ensure!(
-                    scores.len() == self.cut.scores.len(),
+                    vocab == self.cut.scores.len(),
                     "identical vocabulary size mismatch"
                 );
                 i64::try_from(winner)?

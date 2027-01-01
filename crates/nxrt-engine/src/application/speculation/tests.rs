@@ -3,6 +3,79 @@ use crate::application::InspectedModel;
 use serde_json::json;
 use std::{fs, path::Path};
 
+#[test]
+fn greedy_rows_match_materialized_selection_and_reject_nonfinite_scores() -> Result<()> {
+    for dtype in [DataType::Float16, DataType::Float32] {
+        let values = [-4., -1., -1., 0., -0., -1., 10., 0., f32::NAN];
+        let bytes = match dtype {
+            DataType::Float16 => values
+                .into_iter()
+                .flat_map(|x| half::f16::from_f32(x).to_le_bytes())
+                .collect::<Vec<_>>(),
+            _ => values.into_iter().flat_map(f32::to_le_bytes).collect(),
+        };
+        let logits = Tensor::from_raw(dtype, vec![1, 3, 3], &bytes)?;
+        for (index, expected) in [(0, 1), (1, 0)] {
+            let scores = score_row(&logits, index)?.collect::<Vec<_>>();
+            assert_eq!(winner(&logits, index)?, expected);
+            assert_eq!(crate::speculative::argmax(&scores), Some(expected));
+        }
+        assert!(
+            winner(&logits, 2)
+                .unwrap_err()
+                .to_string()
+                .contains("finite")
+        );
+        assert!(winner(&logits, 3).is_err());
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "explicit CPU row reduction measurement"]
+fn measure_speculative_row_reduction() -> Result<()> {
+    use std::hint::black_box;
+    use std::time::Instant;
+    let width = 128 * 1024;
+    let data = (0..width).map(|i| (i % 4093) as f32).collect::<Vec<_>>();
+    let tensor = Tensor::from_f32(&[1, 1, width], &data)?;
+    let mut samples = [Vec::new(), Vec::new()];
+    for round in 0..36 {
+        for index in [round % 2, 1 - round % 2] {
+            let row = black_box(&tensor);
+            let start = Instant::now();
+            let best = if index == 0 {
+                let scores = row
+                    .try_as_host_bytes()?
+                    .chunks_exact(4)
+                    .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+                    .collect::<Vec<_>>();
+                ensure!(
+                    scores.iter().all(|n| n.is_finite()),
+                    "expected finite scores"
+                );
+                crate::speculative::argmax(&scores).unwrap()
+            } else {
+                winner(row, 0)?
+            };
+            let elapsed = start.elapsed();
+            assert_eq!(best, 4092);
+            if round >= 5 {
+                samples[index].push(elapsed);
+            }
+        }
+    }
+    for (name, mut times) in ["materialized", "borrowed"].into_iter().zip(samples) {
+        times.sort();
+        eprintln!(
+            "{name} CPU FP32 width={width} n={} median={:?}",
+            times.len(),
+            times[times.len() / 2]
+        );
+    }
+    Ok(())
+}
+
 const BUDGET: Budget = Budget {
     instructions: 100,
     events: 0,
