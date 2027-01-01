@@ -2,12 +2,12 @@
 
 import json
 import os
-from pathlib import Path
 import shutil
 import subprocess
 import sys
 import tempfile
 import unittest
+from pathlib import Path
 from zipfile import ZipFile
 
 import onnx
@@ -21,7 +21,7 @@ SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
 
 
-def check_native_export(directory, doc):
+def check_native_export(directory, doc, verify=None):
     """Compare all declared calls against a new reader with only the moved archive."""
     import numpy as np
     import nxrt
@@ -30,11 +30,11 @@ def check_native_export(directory, doc):
         target = Path(tmp)
         archive = directory / "stages.nxrtpackage"
         with ZipFile(archive, "w") as package:
-            for path in directory.iterdir():
+            for path in directory.rglob("*"):
                 if path != archive and path.is_file():
-                    package.write(path, path.name)
-        # The fixtures have a one-token query and one past token.
-        dims = {"groups": 4, "total_sequence": 2}
+                    package.write(path, path.relative_to(directory))
+        # Exercise distinct query and borrowed-cache lengths in assistant calls.
+        dims = {"groups": 4, "total_sequence": 2, "total_seq_len": 2, "q": 3, "kv_len": 5}
         rng = np.random.default_rng(7007)
         for name, program in doc["programs"].items():
             feeds = {}
@@ -55,6 +55,8 @@ def check_native_export(directory, doc):
                 else:
                     emit = step["emit"]
                     expected[emit["output"]] = scope[emit["value"]]
+            if verify:
+                verify(name, feeds, expected)
             np.savez(target / f"{name}.inputs.npz", **feeds)
             np.savez(target / f"{name}.outputs.npz", **expected)
         shutil.move(archive, target / "moved.nxrtpackage")
@@ -106,9 +108,10 @@ class TinyWorkflows(unittest.TestCase):
                     command.append("--output")
                 command.append(str(path))
                 if name not in {"codec", "gqa_embeds_cuda", "masked_diffusion", "txt2img",
-                                "vlm_image_input", "whisper_cross_kv"}:
-                    if not (native and name == "gemma4_vlm_cuda_routed"):
-                        command.append("--no-validate")
+                                "vlm_image_input", "whisper_cross_kv"} and not (
+                    native and name == "gemma4_vlm_cuda_routed"
+                ):
+                    command.append("--no-validate")
                 subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
                 doc = json.loads((path / "inference_metadata.yaml").read_text())
                 self.assertEqual(doc["schema_version"], "v3")
@@ -152,23 +155,38 @@ class TinyWorkflows(unittest.TestCase):
             with self.subTest(edges=edges), self.assertRaisesRegex(ValueError, message):
                 compose(stages, "a", [("b", edges)])
 
-    def test_assistant_rebuild_preserves_authored_workflow(self):
+    def test_assistant_graphs(self):
+        import numpy as np
+
+        def verify(name, feeds, expected):
+            if name == "assistant":
+                carry = feeds["inputs_embeds"][..., 16:]
+                weights = np.random.default_rng(20260713 + sum(map(ord, "assist")))
+                projection = (weights.standard_normal((16, 32)) * 0.1).astype(np.float32)
+                np.testing.assert_array_equal(expected["projected_state"], carry)
+                np.testing.assert_allclose(expected["logits"], carry @ projection, atol=1e-5)
+
         for suffix in ("", "_mixed"):
             with self.subTest(suffix=suffix), tempfile.TemporaryDirectory() as tmp:
-                root = Path(tmp)
-                scripts = root / "scripts"
-                scripts.mkdir()
-                script = scripts / f"build_tiny_gemma4_assistant{suffix}.py"
-                shutil.copyfile(SCRIPTS / script.name, script)
-                target = root / "tests/fixtures" / ("tiny-gemma4-assistant" + suffix.replace("_", "-"))
-                for path in [target / "inference_metadata.yaml", target.parent / "tiny-llm/tokenizer.json"]:
-                    path.parent.mkdir(parents=True, exist_ok=True)
-                    shutil.copyfile(ROOT / path.relative_to(root), path)
-                workflow = target / "inference_metadata.yaml"
-                original = workflow.read_bytes()
-                subprocess.run([sys.executable, str(script)], check=True, stdout=subprocess.DEVNULL)
-                self.assertEqual(workflow.read_bytes(), original)
+                target = Path(tmp) / "source"
+                script = SCRIPTS / f"build_tiny_gemma4_assistant{suffix}.py"
+                subprocess.run([sys.executable, str(script), "--output", str(target)], check=True)
+                checked = ROOT / "tests/fixtures" / ("tiny-gemma4-assistant" + suffix.replace("_", "-"))
+                metadata = "inference_metadata.yaml"
+                self.assertEqual((target / metadata).read_bytes(), (checked / metadata).read_bytes())
+                doc = json.loads((target / metadata).read_text())
+                self.assertEqual(doc["default"], "target")
+                self.assertEqual(set(doc["programs"]), {"target", "assistant"})
+                for name, component in doc["components"].items():
+                    graph = component["graph"]
+                    model = onnx.load(target / graph, format="textproto")
+                    onnx.checker.check_model(model)
+                    self.assertEqual(model, onnx.load(checked / graph, format="textproto"))
+                    self.assertEqual({op.domain: op.version for op in model.opset_import}[""], 29)
+                    self.assertEqual(doc["programs"][name]["body"][0]["invoke"]["component"], name)
                 self.validate(target)
+                if os.environ.get("NXRT_CHECK_TINY_NATIVE") == "1":
+                    check_native_export(target, doc, verify)
 
 
 if __name__ == "__main__":

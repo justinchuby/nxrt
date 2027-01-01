@@ -716,22 +716,6 @@ const MATRIX: &[Row] = &[
         Some("decoder"),
     ),
     row(
-        "tests/fixtures/tiny-gemma4-assistant/inference_metadata.yaml",
-        1,
-        SingleGraph,
-        Some("decoder"),
-        true,
-        Some("decoder"),
-    ),
-    row(
-        "tests/fixtures/tiny-gemma4-assistant-mixed/inference_metadata.yaml",
-        1,
-        SingleGraph,
-        Some("decoder"),
-        true,
-        Some("decoder"),
-    ),
-    row(
         "tests/fixtures/tiny-glm52-full-attention/inference_metadata.yaml",
         1,
         SingleGraph,

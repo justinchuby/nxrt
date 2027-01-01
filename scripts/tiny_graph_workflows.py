@@ -72,12 +72,17 @@ def compose(stages, first, links=()):
 
 
 def write_stages(directory: Path, first: str, *others: str, links=()) -> None:
+    write_graphs(directory, [(name, f"{name}.onnx.textproto") for name in (first, *others)], links)
+
+
+def write_graphs(directory: Path, graphs: list[tuple[str, str]], links=()) -> None:
+    """Expose each named graph, including nested assets, with the first as default."""
+    first = graphs[0][0]
     components = {}
     stages = {}
-    for name in (first, *others):
+    for name, filename in graphs:
         if name in components or (links and name == "main"):
             raise ValueError(f"Duplicate program name {name}")
-        filename = f"{name}.onnx.textproto"
         model = text_format.Parse((directory / filename).read_text(), onnx.ModelProto())
         components[name] = {"graph": filename}
         stages[name] = stage(model.graph)

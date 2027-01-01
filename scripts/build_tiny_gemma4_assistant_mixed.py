@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build the tiny Gemma4 ``*-assistant`` shared-KV fixture with MIXED per-layer head_dim.
 
 Run from the nxrt repository root::
@@ -12,16 +11,10 @@ mirrors Gemma-4 E2B's actual geometry at tiny scale:
 * ``sliding_attention`` layer (layer 0): ``head_dim=8``  (mirrors E2B's 256)
 * ``full_attention``    layer (layer 1): ``head_dim=16`` (mirrors E2B's 512)
 
-The mixed-head_dim fixture is the coverage vehicle for Sapper's blocker #4 (per-layer
-paged-cache geometry). The existing uniform fixture in ``tiny-gemma4-assistant`` is
-**not changed**, so all existing tests continue to pass.
+The generated package exposes separate target and assistant tensor programs.
+The native relocation test runs both with their declared cache geometry.
 
-The fixture is written to ``tests/fixtures/tiny-gemma4-assistant-mixed``. The
-associated W5b Rust token-identity test is guarded with
-``#[ignore = "enable after W3 per-layer paged cache lands"]`` and lives in
-``crates/nxrt-engine/tests/gemma4_assistant_full.rs``.
-
-Layer → head_dim map (used by W5b assertions)
+Layer → head_dim map
 ---------------------------------------------
 Layer 0 (sliding_attention, target_layers=[0]):
     past_key_values.0.key/value: [batch, 2, past_seq, 8]
@@ -38,11 +31,14 @@ Assistant shared-KV inputs:
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 import numpy as np
 import onnx_ir as ir
+from build_tiny_gemma4_assistant import build_assistant
+from tiny_graph_workflows import write_graphs
 
 SEED = 20260713
 ROOT = Path(__file__).resolve().parents[1]
@@ -222,121 +218,8 @@ def build_target() -> ir.Model:
             sliding_hd_const,
             full_hd_const,
         ],
-        opset_imports={"": 24},
+        opset_imports={"": 29},
         name="tiny_gemma4_target_mixed",
-    )
-    return ir.Model(graph, ir_version=11, producer_name="onnx-genai-tests")
-
-
-def build_assistant() -> ir.Model:
-    """Build the tiny assistant with heterogeneous per-group shared-KV shapes.
-
-    Shared-KV inputs:
-        shared_kv.sliding_attention.key/value: [batch, KV_HEADS, kv_len, SLIDING_HEAD_DIM=8]
-        shared_kv.full_attention.key/value:    [batch, KV_HEADS, kv_len, FULL_HEAD_DIM=16]
-    """
-    inputs_embeds = ir.val("inputs_embeds", FLOAT, ["batch", "q", 2 * HIDDEN])
-    position_ids = ir.val("position_ids", INT64, ["batch", "q"])
-    attention_mask = ir.val("attention_mask", INT64, ["batch", "kv_len"])
-
-    # Heterogeneous shared-KV inputs — each group uses its own head_dim
-    shared_inputs = []
-    for group_name, head_dim in LAYER_CONFIG:
-        shared_inputs.append(
-            ir.val(
-                f"shared_kv.{group_name}.key",
-                FLOAT,
-                ["batch", KV_HEADS, "kv_len", head_dim],
-            )
-        )
-        shared_inputs.append(
-            ir.val(
-                f"shared_kv.{group_name}.value",
-                FLOAT,
-                ["batch", KV_HEADS, "kv_len", head_dim],
-            )
-        )
-
-    w_logits = _initializer("assistant_w", _rng("assist").standard_normal((HIDDEN, VOCAB)) * 0.1)
-    slice_starts = _int_initializer("slice_starts", np.array([HIDDEN]))
-    slice_ends = _int_initializer("slice_ends", np.array([2 * HIDDEN]))
-    slice_axes = _int_initializer("slice_axes", np.array([2]))
-    zero_scalar = _initializer("assist_zero", np.array(0.0))
-
-    nodes = []
-
-    # cur = inputs_embeds[..., HIDDEN:2*HIDDEN]  (the current projected state)
-    _, (cur,) = _node(
-        "Slice",
-        [inputs_embeds, slice_starts, slice_ends, slice_axes],
-        [("cur_state", FLOAT, ["batch", "q", HIDDEN])],
-        name="slice_cur",
-    )
-    nodes.append(cur.producer())
-
-    # projected_state threads the current state forward unchanged
-    _, (projected,) = _node(
-        "Identity",
-        [cur],
-        [("projected_state", FLOAT, ["batch", "q", HIDDEN])],
-        name="projected_state",
-    )
-    nodes.append(projected.producer())
-
-    _, (base_logits,) = _node(
-        "MatMul",
-        [cur, w_logits],
-        [("base_logits", FLOAT, ["batch", "q", VOCAB])],
-        name="assistant_matmul",
-    )
-    nodes.append(base_logits.producer())
-
-    # Reference every shared_kv input (multiply by zero so logits stay deterministic)
-    shared_sum = None
-    for idx, shared in enumerate(shared_inputs):
-        _, (reduced,) = _node(
-            "ReduceSum",
-            [shared],
-            [(f"shared_reduce_{idx}", FLOAT, [])],
-            {"keepdims": 0},
-            name=f"shared_reduce_{idx}",
-        )
-        nodes.append(reduced.producer())
-        if shared_sum is None:
-            shared_sum = reduced
-        else:
-            _, (acc,) = _node(
-                "Add",
-                [shared_sum, reduced],
-                [(f"shared_acc_{idx}", FLOAT, [])],
-                name=f"shared_acc_{idx}",
-            )
-            nodes.append(acc.producer())
-            shared_sum = acc
-
-    _, (zero_term,) = _node(
-        "Mul",
-        [shared_sum, zero_scalar],
-        [("shared_zero_term", FLOAT, [])],
-        name="shared_zero_term",
-    )
-    nodes.append(zero_term.producer())
-
-    _, (logits,) = _node(
-        "Add",
-        [base_logits, zero_term],
-        [("logits", FLOAT, ["batch", "q", VOCAB])],
-        name="assistant_logits",
-    )
-    nodes.append(logits.producer())
-
-    graph = ir.Graph(
-        inputs=[inputs_embeds, position_ids, attention_mask, *shared_inputs],
-        outputs=[logits, projected],
-        nodes=nodes,
-        initializers=[w_logits, slice_starts, slice_ends, slice_axes, zero_scalar],
-        opset_imports={"": 24},
-        name="tiny_gemma4_assistant_mixed",
     )
     return ir.Model(graph, ir_version=11, producer_name="onnx-genai-tests")
 
@@ -347,27 +230,29 @@ def _copy_tokenizer(dest: Path) -> None:
 
 
 def main() -> None:
-    metadata = OUT_DIR / "inference_metadata.yaml"
-    if not metadata.is_file():
-        raise FileNotFoundError(f"Restore the authored workflow {metadata} before rebuilding graphs.")
-    assistant_dir = OUT_DIR / "assistant"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT_DIR)
+    output = parser.parse_args().output
+    assistant_dir = output / "assistant"
     assistant_dir.mkdir(parents=True, exist_ok=True)
 
     target = build_target()
-    assistant = build_assistant()
+    assistant = build_assistant(LAYER_CONFIG, "tiny_gemma4_assistant_mixed")
 
-    ir.save(target, str(OUT_DIR / "model.onnx.textproto"), format="textproto")
+    ir.save(target, str(output / "model.onnx.textproto"), format="textproto")
     ir.save(assistant, str(assistant_dir / "model.onnx.textproto"), format="textproto")
-    _copy_tokenizer(OUT_DIR / "tokenizer.json")
+    _copy_tokenizer(output / "tokenizer.json")
 
     # The shared-KV proposer builds inputs_embeds from the target input-token
     # embedding of the last token (concat(embed(last_token), hidden)). The tiny
     # target uses `hidden_table` as its embedding — export it as raw little-endian
     # f32 [VOCAB, HIDDEN] so the engine's LinearEmbedder / read_f32_weights loads it.
     input_embedding = (_rng("hidden").standard_normal((VOCAB, HIDDEN)) * 0.02).astype("<f4")
-    (OUT_DIR / "input_embedding.f32").write_bytes(input_embedding.tobytes())
-    # The checked-in v2 workflow owns the decoder ABI. Graph regeneration
-    # must never replace that contract with a second port inventory.
+    (output / "input_embedding.f32").write_bytes(input_embedding.tobytes())
+    write_graphs(output, [
+        ("target", "model.onnx.textproto"),
+        ("assistant", "assistant/model.onnx.textproto"),
+    ])
 
     manifest = {
         "generator": "scripts/build_tiny_gemma4_assistant_mixed.py",
@@ -397,8 +282,8 @@ def main() -> None:
             "shared_kv.full_attention.value": ["batch", KV_HEADS, "kv_len", FULL_HEAD_DIM],
         },
     }
-    (OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"wrote mixed-head_dim fixture to {OUT_DIR}")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"wrote mixed-head_dim fixture to {output}")
     print()
     print("Layer → head_dim map (for W5b assertions):")
     for layer, (group, hd) in enumerate(LAYER_CONFIG):

@@ -435,90 +435,6 @@ graph {
     }
   }
   value_info {
-    name: "lm_table"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 32
-          }
-          dim {
-            dim_value: 32
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "hidden_table"
-    type {
-      tensor_type {
-        elem_type: 1
-        shape {
-          dim {
-            dim_value: 32
-          }
-          dim {
-            dim_value: 16
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "kv_heads_const"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-          dim {
-            dim_value: 1
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "head_dim_const"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-          dim {
-            dim_value: 1
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "idx0"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-          dim {
-            dim_value: 1
-          }
-        }
-      }
-    }
-  }
-  value_info {
-    name: "idx1"
-    type {
-      tensor_type {
-        elem_type: 7
-        shape {
-          dim {
-            dim_value: 1
-          }
-        }
-      }
-    }
-  }
-  value_info {
     name: "ids_shape"
     type {
       tensor_type {
@@ -595,5 +511,5 @@ graph {
 }
 opset_import {
   domain: ""
-  version: 24
+  version: 29
 }
