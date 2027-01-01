@@ -779,15 +779,7 @@ fn scatter_source(reduction: ScatterReduction, dtype: DataType) -> Result<String
             ));
         }
         ScatterReduction::Max | ScatterReduction::Min => {
-            source.push_str(COMPARE);
-            let comparison = if reduction == ScatterReduction::Max {
-                '>'
-            } else {
-                '<'
-            };
-            source.push_str(&format!(
-                "          if (right {comparison} left) {{ bits = update; }}\n        }}\n"
-            ));
+            source.push_str(&compare_update(reduction));
         }
         ScatterReduction::Mean => {
             return Err(EpError::KernelFailed(
@@ -842,6 +834,16 @@ MAIN_FUNCTION($0) {
         int4 packed_lanes = args.values.Read(0, 0, index / 4);
         int update = packed_lanes[index % 4];
 "#;
+
+// Compare bit patterns for NaN before using floating point under fast math.
+fn compare_update(reduction: ScatterReduction) -> String {
+    let comparison = if reduction == ScatterReduction::Max {
+        '>'
+    } else {
+        '<'
+    };
+    format!("{COMPARE} if (right {comparison} left) {{ bits = update; }}\n        }}\n")
+}
 
 const COMPARE: &str = r#"
         uint a = ucl::Reinterpret<int, uint>(bits);

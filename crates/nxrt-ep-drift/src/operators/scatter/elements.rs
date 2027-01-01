@@ -104,6 +104,17 @@ pub(crate) fn emit_checked(
         (DataType::Float32, ScatterReduction::Mul) => {
             "result[lane] *= args.values.Read(0, 0, element / 4)[element % 4];".to_owned()
         }
+        (DataType::Float32, ScatterReduction::Min | ScatterReduction::Max) => {
+            // Match indexed scatter's NaN propagation even under fast math.
+            // Each output lane visits all updates in index order.
+            let compare = compare_update(reduction);
+            format!(
+                "int bits = ucl::Reinterpret<float, int>(result[lane]);\n\
+                 int update = ucl::Reinterpret<float, int>(args.values.Read(0, 0, element / 4)[element % 4]);\n\
+                 {compare}\n\
+                 result[lane] = ucl::Reinterpret<int, float>(bits);"
+            )
+        }
         (DataType::Int64, ScatterReduction::None) => [
             READ_INT64_UPDATE,
             "result[lane] = update[low_lane]; result[lane + 1] = update[low_lane + 1];",
@@ -112,7 +123,7 @@ pub(crate) fn emit_checked(
         (DataType::Int64, ScatterReduction::Add) => [READ_INT64_UPDATE, ADD_INT64_UPDATE].concat(),
         _ => {
             return Err(EpError::KernelFailed(format!(
-                "whole-graph ScatterElements reduction is unsupported for {dtype:?}; use none or add for INT64, or none, add or mul for FP32"
+                "whole-graph ScatterElements reduction is unsupported for {dtype:?}; use none or add for INT64, or none, add, mul, min or max for FP32"
             )));
         }
     };
@@ -430,10 +441,13 @@ MAIN_FUNCTION($0) {{
     }
     // A row-aligned slice shares the same index stream across all four
     // destinations. Traverse once and preserve duplicate update order.
+    // An elided Expand may leave a single shared row of indices.
+    // Keep the update offset row-local even when the index offset is shared.
+    let shared_row = index_wire == [1, 1, 1, length];
     let channel_scatter = axis == 3
         && dtype == DataType::Float32
         && extent % 4 == 0
-        && index_shape == update_shape
+        && (index_shape == update_shape || shared_row)
         && source_shape[..3] == update_wire[..3];
     // Every position on the scatter axis checks the same list of indices.
     // If a four-word invocation cannot straddle that axis, only the first
@@ -478,6 +492,8 @@ MAIN_FUNCTION($0) {{
     let checked_index = super::super::gather_elements::CHECKED_INDEX;
     let read_index = if index_shape == update_shape {
         checked_index.to_owned()
+    } else if channel_scatter {
+        checked_index.replace("element * 2", "i * 2")
     } else {
         let [_, h, w, c] = index_wire;
         format!(

@@ -790,7 +790,7 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
 fn metal_channel_scatter_keeps_row_boundaries_duplicates_and_status() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId};
     let device = metal_device()?;
-    for reduction in ["none", "add", "mul"] {
+    for reduction in ["none", "add", "mul", "min", "max"] {
         let mut builder = device.builder()?;
         let data = Tensor::new([1, 1, 2, 8], Scalar::F32)?;
         let inputs = [
@@ -843,12 +843,76 @@ fn metal_channel_scatter_keeps_row_boundaries_duplicates_and_status() -> anyhow:
                 *dst = match reduction {
                     "add" => *dst + x,
                     "mul" => *dst * x,
+                    "min" => dst.min(x),
+                    "max" => dst.max(x),
                     _ => x,
                 };
             }
             assert_eq!(values[3], expected);
             assert_eq!(values[4], [if invalid { 1. } else { 0. }]);
         }
+        if matches!(reduction, "min" | "max") {
+            values[1][11] = f32::from_bits(u32::MAX);
+            values[0][0] = f32::NAN;
+            values[2][1] = f32::NAN;
+            host_run(&exec, &mut values, &[0, 1, 2], &[3, 4])?;
+            assert!(values[3][0].is_nan() && values[3][4].is_nan());
+            assert_eq!(values[4], [0.]);
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_channel_scatter_reads_shared_indices_and_distinct_updates() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId};
+    let device = metal_device()?;
+    let mut builder = device.builder()?;
+    let data = Tensor::new([1, 1, 2, 8], Scalar::F32)?;
+    let inputs = [
+        builder.input(data)?,
+        builder.input(Tensor::new([1, 1, 1, 6], Scalar::I32)?)?,
+        builder.input(Tensor::new([1, 1, 2, 3], Scalar::F32)?)?,
+    ];
+    let mut node = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+    node.attributes.insert("axis".into(), Attribute::Int(-1));
+    node.attributes
+        .insert("reduction".into(), Attribute::String(b"add".to_vec()));
+    let (out, status) = crate::scatter::emit_checked(
+        &mut builder,
+        &node,
+        18,
+        &inputs,
+        &[vec![2, 8], vec![1, 3], vec![2, 3]],
+        DataType::Float32,
+        data,
+        true,
+        false,
+    )?;
+    let exec = builder.compile(&[out, status.unwrap()])?;
+    let mut values = vec![
+        vec![0.; 16],
+        [0i64, 7, -1]
+            .iter()
+            .flat_map(|&id| [f32::from_bits(id as u32), f32::from_bits((id >> 32) as u32)])
+            .collect(),
+        vec![1., 2., 3., 4., 5., 6.],
+        vec![0.; 16],
+        vec![0.],
+    ];
+    for invalid in [false, true] {
+        if invalid {
+            values[1][5] = f32::from_bits(1);
+        }
+        host_run(&exec, &mut values, &[0, 1, 2], &[3, 4])?;
+        let mut expected = vec![0.; 16];
+        expected[0] = 1.;
+        expected[7] = if invalid { 2. } else { 5. };
+        expected[8] = 4.;
+        expected[15] = if invalid { 5. } else { 11. };
+        assert_eq!(values[3], expected);
+        assert_eq!(values[4], [if invalid { 1. } else { 0. }]);
     }
     Ok(())
 }
