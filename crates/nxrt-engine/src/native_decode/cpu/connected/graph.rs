@@ -133,7 +133,7 @@ pub(super) fn compose(
         );
         g.set_opset_import(domain, *version);
     }
-    append(&mut g, target.scores, &plan.build(true)?)?;
+    append(&mut g, target.scores, &plan.connected()?)?;
     append(
         &mut src,
         peer.scores,

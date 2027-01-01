@@ -317,15 +317,14 @@ impl GgufMtpRunner {
     pub(crate) fn connected_draft(
         &mut self,
         target: &mut NativeDecodeSession,
+        history: &[TokenId],
         anchor: TokenId,
         k: usize,
         options: &crate::config::GenerateOptions,
         chain: &crate::ProcessorChain,
         rng: &crate::sampling::SamplingRng,
     ) -> anyhow::Result<Option<(Vec<TokenId>, crate::native_decode::connected::Candidate)>> {
-        if !crate::native_decode::connected::enabled(k)
-            || crate::processors::verification_presence_order(chain, options).is_some()
-            || self.session.has_non_kv_recurrent_state()
+        if !crate::native_decode::connected::enabled(k) || self.session.has_non_kv_recurrent_state()
         {
             return Ok(None);
         }
@@ -340,6 +339,7 @@ impl GgufMtpRunner {
         let h = Tensor::from_f32(&[1, tokens.len(), self.hidden_width], &rows)?;
         let result = self.connected.propose(
             target,
+            history,
             &mut self.session,
             &tokens,
             &[("hidden_states".into(), h)],

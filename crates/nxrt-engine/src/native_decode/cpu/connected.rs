@@ -85,6 +85,7 @@ impl Cache {
     pub(crate) fn propose(
         &mut self,
         target: &mut NativeDecodeSession,
+        history: &[TokenId],
         peer: &mut NativeDecodeSession,
         tokens: &[TokenId],
         hidden: &[(String, Tensor)],
@@ -116,6 +117,15 @@ impl Cache {
         let Some(size) = vocab(target).filter(|&n| Some(n) == vocab(peer)) else {
             return Ok(None);
         };
+        let order = crate::processors::verification_presence_order(chain, options);
+        let presence_slots = if order.is_some() {
+            if history.len().saturating_add(k) > Plan::PREFIX_CAPACITY {
+                return Ok(None);
+            }
+            Plan::PREFIX_CAPACITY.min(size)
+        } else {
+            0
+        };
         let policy = if options.selects_greedily() {
             None
         } else if options.top_k > 0 && options.top_k < size {
@@ -124,7 +134,8 @@ impl Cache {
                 top_p: options.top_p,
                 min_p: options.min_p,
                 temperature: options.temperature,
-                temperature_last: crate::processors::device_portable_temperature_last(chain)
+                temperature_last: order
+                    .or_else(|| crate::processors::device_portable_temperature_last(chain))
                     .unwrap_or(false),
             })
         } else {
@@ -133,7 +144,7 @@ impl Cache {
         let plan = Plan {
             rows,
             vocab: size,
-            presence_slots: 0,
+            presence_slots,
             policy,
         };
         let Some(a) = target.device_sampler.as_ref() else {
@@ -244,6 +255,11 @@ impl Cache {
         owned.retain(|(n, _)| n != token);
         for (name, t) in plan.feeds(&vec![0; k], options, rng)? {
             if name != DRAFT {
+                owned.push((name.to_owned(), t));
+            }
+        }
+        if presence_slots > 0 {
+            for (name, t) in plan.connected_presence_feeds(history, options.presence_penalty)? {
                 owned.push((name.to_owned(), t));
             }
         }

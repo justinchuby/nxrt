@@ -4,7 +4,7 @@ use super::*;
 use crate::{config::GenerateOptions, logits_batch::LogitsBatch, sampling::SamplingRng};
 use nxrt_ir::{Attribute, static_shape};
 use nxrt_mobius::{
-    builder::{GraphBuilder, Limits},
+    builder::{GraphBuilder, Input, Limits, Value},
     nn::sampling::{self, Categorical},
 };
 use nxrt_session::HostTensorRef;
@@ -47,11 +47,122 @@ pub(crate) fn visit_prefixes(
     Ok(())
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Placement {
+    Standalone,
+    Target,
+    ProposalsAndTarget,
+}
+
 impl Plan {
-    fn graph(self) -> anyhow::Result<Graph> {
-        self.build(false)
+    pub(in super::super) const PREFIX_CAPACITY: usize = 256;
+
+    // Later rows include exactly the preceding proposals. Testing whether the
+    // count is positive collapses repeated IDs across history and proposal steps,
+    // including zero padding and the final inactive sentinel.
+    fn connected_presence(
+        self,
+        b: &mut GraphBuilder,
+        scores: &Value,
+        draft: &Value,
+    ) -> anyhow::Result<Value> {
+        let rows = self.rows as i64;
+        let total = self.presence_slots + self.rows;
+        let history = b.input(
+            "__nxrt_selection_seen",
+            DataType::Int64,
+            static_shape([1, self.presence_slots]),
+        )?;
+        let updates = b.input(
+            "__nxrt_selection_updates",
+            DataType::Float32,
+            static_shape([self.rows, total]),
+        )?;
+        let penalty = b.input(
+            "__nxrt_selection_penalty",
+            DataType::Float32,
+            static_shape([1]),
+        )?;
+        let mut op = b.ops();
+        let recent = op.reshape_to(draft, &[1, rows])?;
+        let ids = op.onnx(
+            "Concat",
+            &[(&history).into(), (&recent).into()],
+            &[("axis", Attribute::Int(1))],
+        )?;
+        let indices = op.onnx(
+            "Expand",
+            &[(&ids).into(), Input::Ints(&[rows, total as i64])],
+            &[],
+        )?;
+        let zeros = op.onnx(
+            "Expand",
+            &[Input::F32(0.), Input::Ints(&[rows, self.vocab as i64])],
+            &[],
+        )?;
+        let counts = op.onnx(
+            "ScatterElements",
+            &[(&zeros).into(), (&indices).into(), (&updates).into()],
+            &[
+                ("axis", Attribute::Int(1)),
+                ("reduction", Attribute::String(b"add".to_vec())),
+            ],
+        )?;
+        let seen = op.onnx("Greater", &[(&counts).into(), Input::F32(0.)], &[])?;
+        let adjustment = op.onnx(
+            "Where",
+            &[(&seen).into(), (&penalty).into(), Input::F32(0.)],
+            &[],
+        )?;
+        Ok(op.sub(scores, &adjustment)?)
     }
-    pub(in super::super) fn build(self, joined: bool) -> anyhow::Result<Graph> {
+
+    pub(in super::super) fn connected_presence_feeds(
+        self,
+        history: &[TokenId],
+        penalty: f32,
+    ) -> anyhow::Result<[(&'static str, Tensor); 3]> {
+        let slots = self.presence_slots;
+        let total = slots + self.rows;
+        let mut ids = vec![0i64; slots];
+        let mut updates = vec![0f32; self.rows * total];
+        visit_prefixes(history, &[], self.vocab, |_, seen| {
+            anyhow::ensure!(seen.len() <= slots, "presence prefix exceeds profile");
+            for (dst, &id) in ids.iter_mut().zip(seen) {
+                *dst = i64::from(id);
+            }
+            for (r, flags) in updates.chunks_exact_mut(total).enumerate() {
+                flags[..seen.len()].fill(1.);
+                flags[slots..slots + r].fill(1.);
+            }
+            Ok(())
+        })?;
+        Ok([
+            (
+                "__nxrt_selection_seen",
+                Tensor::from_i64(&[1, slots], &ids)?,
+            ),
+            (
+                "__nxrt_selection_updates",
+                Tensor::from_f32(&[self.rows, total], &updates)?,
+            ),
+            (
+                "__nxrt_selection_penalty",
+                Tensor::from_f32(&[1], &[penalty])?,
+            ),
+        ])
+    }
+
+    pub(super) fn joined(self) -> anyhow::Result<Graph> {
+        self.build(Placement::Target)
+    }
+
+    pub(in super::super) fn connected(self) -> anyhow::Result<Graph> {
+        self.build(Placement::ProposalsAndTarget)
+    }
+
+    fn build(self, placement: Placement) -> anyhow::Result<Graph> {
+        let joined = placement != Placement::Standalone;
         let mut b = GraphBuilder::new(Limits {
             max_nodes: 96,
             max_inline_bytes: 4096,
@@ -72,7 +183,10 @@ impl Plan {
                 static_shape([self.rows, self.vocab]),
             )?
         };
-        let x = if self.presence_slots > 0 {
+        let d = b.input("__nxrt_selection_draft", DataType::Int64, shape.clone())?;
+        let x = if placement == Placement::ProposalsAndTarget && self.presence_slots > 0 {
+            self.connected_presence(&mut b, &x, &d)?
+        } else if self.presence_slots > 0 {
             let slots = static_shape([self.rows, self.presence_slots]);
             let indices = b.input("__nxrt_selection_seen", DataType::Int64, slots.clone())?;
             let updates = b.input("__nxrt_selection_updates", DataType::Float32, slots)?;
@@ -87,7 +201,6 @@ impl Plan {
         } else {
             x
         };
-        let d = b.input("__nxrt_selection_draft", DataType::Int64, shape.clone())?;
         let ids = if let Some(policy) = self.policy {
             let a = b.input("__nxrt_selection_accept", DataType::Float32, shape.clone())?;
             let r = b.input("__nxrt_selection_resample", DataType::Float32, shape)?;
@@ -130,7 +243,7 @@ impl Plan {
 
     fn compile(self, ep: Arc<dyn ExecutionProvider>) -> anyhow::Result<InferenceSession> {
         let session = InferenceSession::builder()
-            .model_graph(self.graph()?, Arc::default())
+            .model_graph(self.build(Placement::Standalone)?, Arc::default())
             .device(DevicePreference::Cpu)
             .execution_provider(ep)
             .runtime_policy(crate::native_decode_device::session_runtime_policy())
@@ -356,7 +469,7 @@ mod tests {
                     min_p: 0.,
                 }),
             };
-            let mut session = InferenceSession::from_graph(plan.graph()?)?;
+            let mut session = InferenceSession::from_graph(plan.build(Placement::Standalone)?)?;
             for (draft, n, draws) in [([3, 1], 0, 2), ([0, 3], 1, 4), ([0, 1], 2, 5)] {
                 let mut rng = SamplingRng::new(Some(42));
                 let mut expected = rng.clone();

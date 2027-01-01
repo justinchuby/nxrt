@@ -1005,3 +1005,35 @@ proposal work. Compare standalone verification timings separately.
 The graph shares proposal weights and exposes only the anchor state
 and tentative IDs alongside target outputs. Keep this opt-in while
 cold profile cost, memory pressure and longer contexts remain untested.
+
+### Connected verification with a leading presence penalty
+
+The same non-thinking profile can now run proposals and verification
+together. The graph receives the unique history IDs once, plus one
+row of flags per verification position and the penalty. It appends the
+proposal IDs on device. Row r counts just the first r proposals, then
+subtracts the penalty once per positive count. Padding at token zero
+and the final sentinel have zero flags. The original limit of 256
+history plus proposal tokens still applies.
+
+Repeat the previous 96-token non-thinking comparison with Drift at
+d923f2b5c and the connected presence graph. The count graph before
+the shared-index change measured 117.45 tok/s at cap two and 137.26 at
+cap three. That run used a separate CLI build before a verifier
+placement refactor. The following pairs use the same binary and plugin.
+
+| Cap | Off → connected (tok/s) | Off IQR | Connected IQR | First publication ms | Total ms | Accepted |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 2 | 117.49 → 120.73 | 117.32–117.62 | 120.67–120.86 | 109.66 → 109.38 | 918.20 → 896.33 | 46/78 |
+| 3 | 138.34 → 142.43 | 137.80–138.54 | 142.23–142.56 | 108.77 → 108.87 | 795.95 → 776.02 | 61/92 |
+
+Token IDs, publication boundaries and acceptance counters matched each
+cap's separate baseline. Ordinary non-thinking measured 128.51 tok/s
+and 831.18 ms total, so only cap three beat ordinary generation here.
+
+In separate six-token runs, the 1,765-node graph covering three
+proposals and verification took a median 16.020 ms of GPU time over
+26 calls, down from 16.884 ms before the shared-index change. A variant
+that used maximum instead of counting flags measured 16.033 ms with
+the updated plugin. These short traces include scheduling changes.
+They do not isolate the scatter kernel or measure standalone verification.

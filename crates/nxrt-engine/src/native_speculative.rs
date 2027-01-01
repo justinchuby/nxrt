@@ -2263,6 +2263,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?;
                     if let Some((tokens, candidate)) = runner.connected_draft(
                         self.session,
+                        &context_tokens,
                         anchor,
                         max_draft,
                         options,

@@ -175,7 +175,7 @@ fn compile(
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = source.graph().clone();
     let tail = if plan.rows > 1 {
-        plan.build(true)?
+        plan.joined()?
     } else {
         selector(plan.vocab, plan.policy)?
     };
@@ -283,15 +283,14 @@ impl DeviceLogitsSampler {
         // history would evict the other widths from the bounded profile
         // cache and repeatedly compile the entire decoder. Longer prefixes
         // take the logits path and apply the same penalty before selection.
-        const PREFIX_CAPACITY: usize = 256;
         let mut presence_slots = 0;
         if let NativeCpuSelection::Verify(d) = selection
             && let Some(history) = d.history
         {
-            if history.len().saturating_add(d.tokens.len()) > PREFIX_CAPACITY {
+            if history.len().saturating_add(d.tokens.len()) > super::verify::Plan::PREFIX_CAPACITY {
                 return Ok(None);
             }
-            presence_slots = PREFIX_CAPACITY.min(*vocab);
+            presence_slots = super::verify::Plan::PREFIX_CAPACITY.min(*vocab);
         }
         let plan = super::verify::Plan {
             rows,
@@ -505,10 +504,11 @@ mod tests {
                 );
             }
         }
-        for (policy, presence_slots) in [
-            (None, 0),
-            (Some(policy), 0),
-            (Some(Categorical { top_k: 1, ..policy }), 8),
+        for (policy, presence_slots, connected) in [
+            (None, 0, false),
+            (Some(policy), 0, false),
+            (Some(Categorical { top_k: 1, ..policy }), 8, false),
+            (Some(Categorical { top_k: 1, ..policy }), 8, true),
         ] {
             let plan = super::super::verify::Plan {
                 rows: 3,
@@ -524,7 +524,12 @@ mod tests {
             let scores = b.ops().unary("Neg", &x)?;
             b.output("logits", &scores)?;
             let mut graph = b.finish()?;
-            append(&mut graph, "logits", &plan.build(true)?)?;
+            let verification = if connected {
+                plan.connected()?
+            } else {
+                plan.joined()?
+            };
+            append(&mut graph, "logits", &verification)?;
             let mut session = prepare(graph)?;
             for (draft, count) in [([4, 1], 0), ([0, 4], 1), ([0, 1], 2)] {
                 let options = GenerateOptions {
@@ -551,12 +556,35 @@ mod tests {
                 }
                 let x = Tensor::from_f32(&[1, 3, 8192], &data)?;
                 let mut args = plan.feeds(&draft, &options, &SamplingRng::new(Some(42)))?;
-                if presence_slots > 0 {
+                if connected {
+                    args.extend(plan.connected_presence_feeds(&[6, 6], 1.5)?);
+                } else if presence_slots > 0 {
                     args.extend(plan.presence_feeds(&[6, 6], &draft, 1.5)?);
                 }
                 let mut feeds = vec![("x", &x)];
                 feeds.extend(args.iter().map(|(n, t)| (*n, t)));
                 assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [count, count]);
+            }
+            if connected {
+                // ID zero occurs in padding, history and both proposals. It
+                // wins every row with one penalty but loses with two.
+                let mut data = vec![0.; 3 * 8192];
+                for row in data.chunks_exact_mut(8192) {
+                    row[0] = -3.;
+                    row[7] = -1.;
+                }
+                let x = Tensor::from_f32(&[1, 3, 8192], &data)?;
+                let options = GenerateOptions {
+                    greedy: false,
+                    temperature: 0.75,
+                    top_k: 1,
+                    ..Default::default()
+                };
+                let mut args = plan.feeds(&[0, 0], &options, &SamplingRng::new(Some(42)))?;
+                args.extend(plan.connected_presence_feeds(&[0, 0], 1.5)?);
+                let mut feeds = vec![("x", &x)];
+                feeds.extend(args.iter().map(|(n, t)| (*n, t)));
+                assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [2, 0]);
             }
         }
         Ok(())
