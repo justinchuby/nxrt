@@ -195,6 +195,7 @@ fn cuda_routed_embeddings_use_physical_rows_and_positions() -> anyhow::Result<()
         pending_tokens: vec![7],
         device_loop_k: 0,
         lookahead: Default::default(),
+        staged: None,
     };
     let bindings = std::collections::BTreeMap::from([
         ("embeds".into(), "producer.embeds".into()),

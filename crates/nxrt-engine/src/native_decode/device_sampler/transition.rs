@@ -7,15 +7,26 @@ use nxrt_mobius::{
     nn::sampling::{self, Categorical},
 };
 
-const DRAW: &str = "__nxrt_selection_draw";
-const TOKEN: &str = "__nxrt_selection_id";
+pub(in super::super) const DRAW: &str = "__nxrt_selection_draw";
+pub(in super::super) const TOKEN: &str = "__nxrt_selection_id";
 
 #[derive(Default)]
 pub(super) struct Cache {
     profiles: Vec<(super::verify::Plan, Option<InferenceSession>)>,
 }
 
-fn selector(vocab: usize, policy: Option<Categorical>) -> anyhow::Result<Graph> {
+pub(in super::super) fn selector(
+    vocab: usize,
+    policy: Option<Categorical>,
+) -> anyhow::Result<Graph> {
+    selection_graph(vocab, policy, None)
+}
+
+pub(in super::super) fn selection_graph(
+    vocab: usize,
+    policy: Option<Categorical>,
+    stops: Option<&[TokenId]>,
+) -> anyhow::Result<Graph> {
     let mut b = GraphBuilder::new(Limits {
         max_nodes: 96,
         max_inline_bytes: 4096,
@@ -34,7 +45,35 @@ fn selector(vocab: usize, policy: Option<Categorical>) -> anyhow::Result<Graph> 
         &[(&valid).into(), (&id).into(), Input::I64(-1)],
         &[],
     )?;
+    let control = if let Some(stops) = stops {
+        let mut active = valid;
+        for &stop in stops {
+            let end = op.onnx("Equal", &[(&id).into(), Input::I64(i64::from(stop))], &[])?;
+            let continuing = op.unary("Not", &end)?;
+            active = op.onnx("And", &[(&active).into(), (&continuing).into()], &[])?;
+        }
+        // Inactive work still executes in a statically expanded graph. Feed
+        // a valid index, never an invalid score sentinel or an EOS-only id.
+        let safe = op.onnx(
+            "Where",
+            &[(&active).into(), (&id).into(), Input::I64(0)],
+            &[],
+        )?;
+        let feedback = op.reshape_to(&safe, &[1, 1])?;
+        let count = op.onnx(
+            "Where",
+            &[(&active).into(), Input::I64(2), Input::I64(1)],
+            &[],
+        )?;
+        Some((feedback, count))
+    } else {
+        None
+    };
     b.output(TOKEN, &checked)?;
+    if let Some((feedback, count)) = control {
+        b.output("__nxrt_selection_feedback", &feedback)?;
+        b.output("__nxrt_selection_count", &count)?;
+    }
     Ok(b.finish()?)
 }
 
@@ -55,7 +94,7 @@ pub(super) fn finite(
     Ok(valid)
 }
 
-fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
+pub(in super::super) fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
     let slot = g
         .outputs()
         .iter()
@@ -78,7 +117,7 @@ fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
         let name = if tail.inputs().contains(&id) {
             let name = v.name.as_deref().context("missing sampler input name")?;
             name.to_owned()
-        } else if tail.outputs().contains(&id) {
+        } else if id == tail.outputs()[0] {
             TOKEN.to_string()
         } else {
             format!("__nxrt_selection_{}", id.0)
@@ -103,6 +142,7 @@ fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
     }
     let mut outputs = g.outputs().to_vec();
     outputs[slot] = map[&tail.outputs()[0]];
+    outputs.extend(tail.outputs().iter().skip(1).map(|v| map[v]));
     g.set_outputs(outputs);
     Ok(())
 }
@@ -328,6 +368,55 @@ mod tests {
             min_p: 0.05,
             temperature_last: true,
         };
+        for mode in [None, Some(policy)] {
+            let mut b = GraphBuilder::new(Limits {
+                max_nodes: 12,
+                max_inline_bytes: 128,
+            });
+            let seed = b.input("seed", DataType::Int64, static_shape([1, 1]))?;
+            let past = b.input("past", DataType::Float32, static_shape([1, 1]))?;
+            let bins = b.input("bins", DataType::Float32, static_shape([1, 1, 8]))?;
+            let mut op = b.ops();
+            let seed = op.cast(&seed, DataType::Float32)?;
+            let present = op.add(&past, &seed)?;
+            let distance = op.sub(&bins, &present)?;
+            let distance = op.unary("Abs", &distance)?;
+            let scores = op.unary("Neg", &distance)?;
+            b.output("logits", &scores)?;
+            b.output("present", &present)?;
+            let mut graph = b.finish()?;
+            append(
+                &mut graph,
+                "logits",
+                &selection_graph(8, mode, Some(&[1, 4]))?,
+            )?;
+            crate::native_decode::cpu::window::pair(
+                &mut graph,
+                "seed",
+                &[("present".into(), "past".into())].into(),
+                &[],
+            )?;
+            let mut session = prepare(graph)?;
+            let seed = Tensor::from_i64(&[1, 1], &[1])?;
+            let past = Tensor::from_f32(&[1, 1], &[2.])?;
+            let bins = Tensor::from_f32(&[1, 1, 8], &[0., 1., 2., 3., 4., 5., 6., 7.])?;
+            let draw = Tensor::from_f32(&[1, 1, 1], &[0.5])?;
+            let mut inputs = vec![("seed", &seed), ("past", &past), ("bins", &bins)];
+            if mode.is_some() {
+                inputs.extend([(DRAW, &draw), ("__nxrt_next___nxrt_selection_draw", &draw)]);
+            }
+            let outputs = session.run(&inputs)?;
+            assert_eq!(outputs[0].to_vec_i64(), [3]);
+            assert_eq!(outputs[1].to_vec_f32(), [3.]);
+            assert_eq!(outputs[2].to_vec_i64(), [6]);
+            assert_eq!(outputs[3].to_vec_f32(), [6.]);
+            assert_eq!(outputs[4].to_vec_i64(), [2]);
+            let eos = Tensor::from_i64(&[1, 1], &[2])?;
+            inputs[0] = ("seed", &eos);
+            let outputs = session.run(&inputs)?;
+            assert_eq!(outputs[0].to_vec_i64(), [4]);
+            assert_eq!(outputs[4].to_vec_i64(), [1]);
+        }
         for p in [None, Some(policy)] {
             let mut b = GraphBuilder::new(Limits {
                 max_nodes: 8,

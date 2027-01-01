@@ -138,6 +138,7 @@ impl NativeDecodeSession {
             pending_tokens: prompt_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
+            staged: None,
         };
         let mut backend = NativeLoopAdapter {
             prompt_tokens,
@@ -326,6 +327,7 @@ impl NativeDecodeSession {
             pending_tokens: new_tokens.to_vec(),
             device_loop_k,
             lookahead: std::collections::VecDeque::new(),
+            staged: None,
         };
         let mut backend = NativeLoopAdapter {
             prompt_tokens,

@@ -46,37 +46,7 @@ pub(crate) use scratch::{
     fail_cuda_fixed_restore_at, fail_cuda_scratch_allocation_at,
 };
 
-/// Upper bound on the device-token-loop chain depth `k`, matching the scratch
-/// token-log capacity. A small `k` keeps the host stop/EOS checks cheap (at most
-/// `k - 1` speculatively-run replays are discarded when generation stops
-/// mid-chain) while still amortizing the host token round-trip across the chain.
-pub(crate) const DEVICE_TOKEN_LOOP_MAX_K: usize = 16;
-/// Default chain depth when `NXRT_DEVICE_TOKEN_LOOP` is set to an enabling
-/// value without an explicit count (e.g. `1`/`true`/`on`).
-const DEVICE_TOKEN_LOOP_DEFAULT_K: usize = 4;
-
-/// Parse the requested device-token-loop chain depth from
-/// `NXRT_DEVICE_TOKEN_LOOP`. `0`/unset/`false`/`off` disable it; a bare
-/// enabling value (`1`/`true`/`yes`/`on`) selects [`DEVICE_TOKEN_LOOP_DEFAULT_K`];
-/// an explicit integer `>= 2` selects that depth, clamped to
-/// [`DEVICE_TOKEN_LOOP_MAX_K`].
-fn device_token_loop_k_from_env() -> usize {
-    let Some(value) = std::env::var_os("NXRT_DEVICE_TOKEN_LOOP") else {
-        return 0;
-    };
-    let value = value.to_string_lossy();
-    let value = value.trim().to_ascii_lowercase();
-    match value.as_str() {
-        "" | "0" | "false" | "no" | "off" => 0,
-        "1" | "true" | "yes" | "on" => DEVICE_TOKEN_LOOP_DEFAULT_K,
-        other => match other.parse::<usize>() {
-            Ok(0) => 0,
-            Ok(1) => DEVICE_TOKEN_LOOP_DEFAULT_K,
-            Ok(k) => k.min(DEVICE_TOKEN_LOOP_MAX_K),
-            Err(_) => 0,
-        },
-    }
-}
+use super::backend::device_token_loop_k_from_env;
 
 #[derive(Clone, Copy, Debug, Default)]
 struct StepOffloadSnapshot {

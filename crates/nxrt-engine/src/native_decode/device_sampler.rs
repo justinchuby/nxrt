@@ -26,6 +26,7 @@ pub(super) struct DeviceLogitsSampler {
     state: std::sync::Mutex<DeviceLogitsSamplerState>,
     verifier: verify::Cache,
     transition: Box<std::sync::Mutex<transition::Cache>>,
+    pub(super) window: Box<std::sync::Mutex<super::cpu::window::Cache>>,
     pub(super) source: Option<Box<nxrt_session::ProfileSource>>,
 }
 
@@ -41,6 +42,7 @@ impl DeviceLogitsSampler {
             ep,
             verifier: Default::default(),
             transition: Default::default(),
+            window: Default::default(),
             source: None,
             state: std::sync::Mutex::new(DeviceLogitsSamplerState {
                 compiled: None,

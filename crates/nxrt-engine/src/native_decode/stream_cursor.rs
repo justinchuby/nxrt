@@ -149,6 +149,7 @@ impl NativeGenerationCursor {
             // Reuse the Native adapter's ordinary M=1 path, not another backend.
             device_loop_k: 0,
             lookahead: std::collections::VecDeque::new(),
+            staged: None,
         };
         let mut speculative_stats = crate::SpeculativeStats::default();
         let prompt = match &prompt_tokens {
