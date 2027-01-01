@@ -709,6 +709,16 @@ impl NativeDecodeSession {
         } else {
             runtime_policy
         });
+        let (builder, profile_source) = if shared_state_allocator.is_some()
+            && plugin_ep.is_some()
+            && options.parameter_overlay_sources.is_empty()
+            && placement_run.is_none()
+        {
+            let (builder, graph) = builder.with_profile_source()?;
+            (builder, Some(graph))
+        } else {
+            (builder, None)
+        };
         let (session, parameter_inputs) = if options.parameter_overlay_sources.is_empty() {
             (
                 builder.build().context("load native decoder model")?,
@@ -761,6 +771,9 @@ impl NativeDecodeSession {
             shared_state_allocator,
             plugin_ep,
         )?;
+        if let Some(sampler) = &mut native.device_sampler {
+            sampler.source = profile_source;
+        }
         native.program_context = Some(program_context);
         #[cfg(feature = "native-cuda")]
         {

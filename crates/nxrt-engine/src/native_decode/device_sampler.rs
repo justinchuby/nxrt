@@ -6,6 +6,7 @@
 //! MinP`) decode execute on the accelerator directly from the pooled shared
 //! logits buffer instead of scanning the full vocabulary on CPU.
 
+mod transition;
 mod verify;
 use std::sync::Arc;
 
@@ -24,6 +25,8 @@ pub(super) struct DeviceLogitsSampler {
     ep: Arc<dyn ExecutionProvider>,
     state: std::sync::Mutex<DeviceLogitsSamplerState>,
     verifier: verify::Cache,
+    transition: Box<std::sync::Mutex<transition::Cache>>,
+    pub(super) source: Option<Box<nxrt_session::ProfileSource>>,
 }
 
 struct DeviceLogitsSamplerState {
@@ -37,6 +40,8 @@ impl DeviceLogitsSampler {
         Self {
             ep,
             verifier: Default::default(),
+            transition: Default::default(),
+            source: None,
             state: std::sync::Mutex::new(DeviceLogitsSamplerState {
                 compiled: None,
                 params_tensor: None,

@@ -296,6 +296,19 @@ impl NativeDecodeSession {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         let result = match selection {
+            NativeCpuSelection::Selected(vocab) => {
+                anyhow::ensure!(
+                    logits.dtype == DataType::Int64 && logits.shape == [1, 1, 1],
+                    "expected one selected INT64 token"
+                );
+                let id = logits.to_vec_i64()[0];
+                anyhow::ensure!(id != -1, "native decoder produced non-finite logits");
+                let token = TokenId::try_from(id)
+                    .ok()
+                    .filter(|&t| (t as usize) < vocab)
+                    .context("selected token outside the vocabulary")?;
+                NativeCpuDecodeResult::Token(token)
+            }
             NativeCpuSelection::Greedy => {
                 let _sampling_span = nxrt_tracer::prof_span!("native.sampling");
                 let token = if let Some(sampler) = self.device_sampler.as_ref()

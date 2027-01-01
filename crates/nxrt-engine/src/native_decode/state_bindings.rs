@@ -973,6 +973,30 @@ impl NativeStateBindings {
             has_host_append,
         })
     }
+    /// A graph with an appended terminal consumer must independently
+    /// prove every alias permitted by the original one-row invocation.
+    pub(super) fn admits_sibling(
+        &self,
+        session: &InferenceSession,
+        positions: Option<&str>,
+    ) -> bool {
+        self.ports.values().all(|state| {
+            !state.single_slot_alias
+                || positions.is_some_and(|position| {
+                    match fixed_multi_slot_partition(session, &state.input, &state.output, position)
+                    {
+                        Some(proof) => {
+                            proof.permits(session, &state.input, &state.output, position, 1)
+                        }
+                        None => {
+                            fixed_slot_partition(session, &state.input, &state.output, position)
+                                .is_some()
+                        }
+                    }
+                })
+        })
+    }
+
     pub fn get(&self, name: &str) -> Option<&NativeStateBinding> {
         self.ports.get(name)
     }

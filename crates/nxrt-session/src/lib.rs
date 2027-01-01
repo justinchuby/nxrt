@@ -551,6 +551,30 @@ impl PreparedSessionModel {
     }
 }
 
+/// A retained source and its configured resources for compiling an
+/// alternate graph with the same immutable initializer bindings.
+pub struct ProfileSource {
+    model: PreparedSessionModel,
+    context: SessionBuilder,
+    providers: ExecutionProviderOrder,
+}
+impl ProfileSource {
+    pub fn graph(&self) -> &nxrt_ir::Graph {
+        self.model.graph()
+    }
+    pub fn builder(&self, graph: nxrt_ir::Graph) -> SessionBuilder {
+        let mut builder = self.context.context_builder(self.providers.clone());
+        builder.decode_precision = self.context.decode_precision;
+        builder.prepared_model(PreparedSessionModel {
+            graph,
+            weights: self.model.weights.clone(),
+            model_dir: self.model.model_dir.clone(),
+            model_path: self.model.model_path.clone(),
+            metadata: self.model.metadata.clone(),
+        })
+    }
+}
+
 enum ModelSource {
     Path(PathBuf),
     Bytes(Vec<u8>),
@@ -742,6 +766,24 @@ impl SessionBuilder {
     pub fn prepare_model(mut self) -> Result<PreparedSessionModel> {
         let providers = self.resolve_providers()?;
         self.load_model_source(&providers.primary)
+    }
+
+    /// Admit an immutable source once and retain the configured builder for
+    /// the primary execution. A graph profile can subsequently share the
+    /// primary session's initializer store without reopening mapped files.
+    pub fn with_profile_source(mut self) -> Result<(Self, Box<ProfileSource>)> {
+        let providers = self.resolve_providers()?;
+        let model = self.load_model_source(&providers.primary)?;
+        self.execution_policy = ExecutionPolicy::Explicit(providers.clone());
+        self.keyed_weight_files.clear();
+        let mut context = self.context_builder(providers.clone());
+        context.decode_precision = self.decode_precision;
+        let profile = Box::new(ProfileSource {
+            model: model.clone(),
+            context,
+            providers,
+        });
+        Ok((self.prepared_model(model), profile))
     }
 
     /// Bind caller-built IR to named original GGUF/SafeTensors sources before
