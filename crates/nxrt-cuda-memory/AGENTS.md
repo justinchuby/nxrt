@@ -10,3 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - CUDA memory mechanism; production dependencies flow downward to `memory-api`, `memory-governor`, and `virtual-memory`. Must not depend on `ep-cuda`, `session`, or `onnx-genai-*`.
+
+## Module boundaries
+
+Keep VMM construction, granule ownership, commitment and quarantine under the allocator module. Preserve the recovery receipt and teardown ordering across those boundaries. Keep Host ownership tests independent of live CUDA hardware.

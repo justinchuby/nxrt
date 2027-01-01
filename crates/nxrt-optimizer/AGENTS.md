@@ -129,3 +129,7 @@ heads. Preserve contiguous grouping and use standard LinearAttention
 attributes when they express the mapping directly. Keep mandatory standard
 results even when the source omitted a carry. Test numeric group order
 independently of the provider and its subsequent fusion decisions.
+
+## Module boundaries
+
+Group constant folding tests by the proof a rewrite needs, including index semantics, complete overwrite, deterministic ordering and preserved output identities. Keep fixture construction shared and independent of provider-specific passes.

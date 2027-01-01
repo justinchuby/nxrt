@@ -1107,19 +1107,7 @@ mod ffi_coverage {
     /// account for it.
     const EXPECTED: &[(&str, &str, usize, usize)] = &[
         // from_callback reads Compute for identity only. It never calls it.
-        ("compute/mod.rs", include_str!("compute/mod.rs"), 12, 13),
-        (
-            "compute/shape_inference.rs",
-            include_str!("compute/shape_inference.rs"),
-            0,
-            0,
-        ),
-        (
-            "compute/workspace.rs",
-            include_str!("compute/workspace.rs"),
-            0,
-            0,
-        ),
+        ("compute", crate::compute::COMPUTE_SOURCES, 12, 13),
         ("kernel_ctx.rs", include_str!("kernel_ctx.rs"), 17, 17),
         ("status.rs", include_str!("status.rs"), 2, 3),
         ("host_pool.rs", include_str!("host_pool.rs"), 2, 2),

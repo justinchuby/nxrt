@@ -53,3 +53,7 @@ Reject a mismatched backend and truncated binary before retry. Execute the captu
 check every output port. A mock fallback that fills zeros cannot establish
 numerical correctness.
 Keep QAIRT hardware evidence separate.
+
+## Module boundaries
+
+Keep the mock callback table and policy in `mock.rs`. Separate graph construction, execution, scalar operations and binary encoding so mock tests exercise the same entry points after a refactor. Keep the generated QNN bindings untouched.

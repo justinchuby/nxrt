@@ -10,3 +10,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 
 ## Dependency boundary
 - GenAI policy crate; depends downward on memory contracts/governor. Must stay independently testable without `nxrt-engine` or `nxrt-session`.
+
+## Module boundaries
+
+Group paged cache tests by page geometry, prefix sharing, sinks, capacity, tiering and precision. Reuse the same cache fixtures across these suites and keep accounting assertions independent of storage-specific tolerances.

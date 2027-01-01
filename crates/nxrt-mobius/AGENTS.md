@@ -61,3 +61,7 @@ require the same source value or a proof covering all runtime extents.
 Prefer the highest-level standard ONNX spelling that preserves source
 semantics. Test that authored and decomposed graphs reach the intended compound
 EP fusion. Keep provider-specific patterns out of builders.
+
+## Module boundaries
+
+Keep dense model resolution, affine projections, rotary embeddings, attention, decoder assembly and task outputs in the corresponding `models/dense` modules. Preserve the public construction paths and emitted graph semantics when moving helpers.

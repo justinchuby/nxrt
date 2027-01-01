@@ -43,3 +43,7 @@ choice of plugin visibility.
 
 Use the IR layout constraint for declared dense device inputs. Preserve
 separate index bounds, data type and feature width checks.
+
+## Module boundaries
+
+Separate compressed attention admission from state handling, compression and attention arithmetic. Group tests by geometry, state and numerical behavior. Preserve operation order and storage precision when moving an implementation.

@@ -68,3 +68,7 @@ independently of device availability.
 Declare shared layout requirements on prefill families through
 `KernelSpec::PORT_LAYOUT`. Recheck placement, immutable bank geometry
 and the ANE profile on the chosen boundary.
+
+## Module boundaries
+
+Separate prefill region construction, program pooling and projection execution. Keep specialization graph fixtures separate from the assertions that consume them. Name test modules by the admission or numerical property they exercise and avoid shadowing production module names. Keep hardware-only execution explicit.
