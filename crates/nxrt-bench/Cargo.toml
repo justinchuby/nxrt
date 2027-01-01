@@ -18,7 +18,7 @@ required-features = ["fusion-ablation"]
 
 [features]
 fusion-ablation = [
-    "dep:hex", "dep:sha2",
+    "dep:hex", "dep:sha2", "dep:serde",
     "dep:libloading",
     "dep:nxrt-ir", "dep:nxrt-ep-api", "dep:nxrt-session",
     "nxrt-optimizer/fusion-ablation", "nxrt-ep-cpu/fusion-ablation",

@@ -56,6 +56,12 @@ renumbering preserve repeated inputs, holes and fanout. Check boundary
 tensor facts and initializer roles. Keep this stage outside warm and
 startup timing.
 
+For fixed-shape feedback, seed each sequence identically and bind only
+that session's previous results. Never substitute a reference tensor.
+Validate every output at every step, including warmups and fresh replay.
+Report the sum of Session run times for a sequence separately from a
+single call. Keep reference reads, comparison and binding outside timing.
+
 Require committed changes for each credited rule, including grouped
 controls. A proposal can be rejected even when a sibling changes the plan.
 Keep strict Device plugin profiles exclusive in both arms.

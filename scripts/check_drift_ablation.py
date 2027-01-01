@@ -332,6 +332,47 @@ def scatters():
             yield c
 
 
+def scatter_feedback(case, root, steps):
+    """Carry actual K and V separately. Derive every full reference with NumPy."""
+    state = {f"p{i}": f"y{i}" for i in range(2)}
+    caches = [case.data[name].copy() for name in state]
+    batch, _, capacity, _ = caches[0].shape
+    rows = case.data["u0"].shape[2]
+    frames = []
+    for step in range(steps):
+        inputs, outputs = {}, {}
+        # The first invocation uses the same inputs as the single-call matrix.
+        # Later invocations alternate interior, final and overwritten rows.
+        positions = case.data.get("idx")
+        if step and positions is not None:
+            if case.op == "ScatterElementsPair":
+                positions = np.full_like(positions, [-capacity, 1, -1, 1][(step - 1) % 4])
+            elif case.name.endswith("-circular"):
+                positions = np.array([capacity - 1 + step, 2**35 + capacity - step], dtype="<i8")
+            else:
+                ends = [0, capacity - rows]
+                positions = np.array(ends if step % 2 else ends[::-1], dtype="<i8")
+            inputs["idx"] = f"index-{step}.bin"
+            positions.tofile(root / inputs["idx"])
+        for side, cache in enumerate(caches):
+            name = f"u{side}"
+            update = case.data[name]
+            if step:
+                update = update + np.float32(step * (1 if side == 0 else -1))
+                inputs[name] = f"{name}-{step}.bin"
+                update.tofile(root / inputs[name])
+            for b in range(batch):
+                start = 0 if positions is None else int(positions.reshape(-1)[b % positions.size])
+                for row in range(rows):
+                    cache[b, :, (start + row) % capacity] = update[b, :, row]
+            out = f"y{side}"
+            outputs[out] = f"{out}-{step}.bin"
+            cache.tofile(root / outputs[out])
+        frames.append({"inputs": inputs, "outputs": outputs})
+    manifest = root / "feedback.json"
+    manifest.write_text(json.dumps({"state": state, "frames": frames}))
+
+
 def packed_projections():
     for bits, router in [(4, False), (8, False), (8, True)]:
         c = Case("Q8SwiGLURouter" if router else "PackedSwiGLU", f"q{bits}")
@@ -682,6 +723,8 @@ def measure(args, case, path, route):
            "--atol", "0" if case.op in {"PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
     verify = route == "rewrite" or case.source is None
     cmd.extend(case.references)
+    if args.feedback_steps:
+        cmd.extend(["--feedback", path.parent / "feedback.json"])
     if case.op in {"RoundedProjection", "SplitGLU", "ProjectedGLU"}:
         cmd.append("--reference-adjacent")
         # The polynomial erf approximation has a small absolute tail
@@ -720,6 +763,18 @@ def measure(args, case, path, route):
         active, control, *reloads = records
     else:
         active, control, *reloads = map(json.loads, run.stdout.splitlines())
+    if args.feedback_steps and (
+        control.get("feedback_steps") != args.feedback_steps
+        or control.get("timing_scope") != "sum_session_run_ms_per_sequence"
+        or (verify and (not reloads or reloads[0].get("feedback_steps") != args.feedback_steps))
+    ):
+        raise RuntimeError(f"missing complete state feedback evidence: {run.stdout}")
+    if args.feedback_steps and args.runs:
+        for arm in ("default", "disabled"):
+            stats = control["kernel_cache"][arm]
+            if (stats["entries_before"] != stats["entries_after"]
+                    or any(stats[k] for k in ("evictions", "rebinds", "misses"))):
+                raise RuntimeError(f"unstable warm feedback cache for {arm}: {stats}")
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
     if verify:
@@ -806,6 +861,9 @@ def check(args, case, path, route):
         rows = [row for row, _ in trials]
         result.update(paired_timings(rows, sequence, len(case.outputs)) if args.baseline_bench
                       else repeated_timings(rows, args.runs, len(case.outputs)))
+    if args.feedback_steps:
+        result["feedback_steps"] = args.feedback_steps
+        result["timing_scope"] = "sum_session_run_ms_per_sequence"
     print(json.dumps(result), flush=True)
 
 
@@ -838,6 +896,8 @@ def run_suite(args, root):
                   for v in case.inputs}
         case.references = reference_args(reference_model(case, model), arrays,
                                          None if args.fixtures else root)
+        if args.feedback_steps:
+            scatter_feedback(case, root, args.feedback_steps)
         if args.fixtures:
             continue
         routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")
@@ -915,7 +975,11 @@ if __name__ == "__main__":
     parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
     parser.add_argument("--context-memory", action="store_true",
                         help="report ML Drift Metal context bytes in a separate verification run")
+    parser.add_argument("--feedback-steps", type=int, default=0,
+                        help="feed actual cache outputs back for N calls with --scatter-only")
     options = parser.parse_args()
+    if options.feedback_steps and (options.feedback_steps < 2 or not options.scatter_only or options.fixtures):
+        parser.error("--feedback-steps requires --scatter-only and at least two calls without --fixtures")
     if options.context_memory and (options.runs or options.fixtures or options.replay_log):
         parser.error("--context-memory requires a verification run without timing")
     if options.repeat < 1 or (options.repeat > 1 and (

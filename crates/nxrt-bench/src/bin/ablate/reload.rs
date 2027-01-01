@@ -144,6 +144,7 @@ impl Args {
         inputs: &[(&str, &Tensor)],
         expected: Vec<Tensor>,
         original: &[String],
+        trajectory: Option<&feedback::Trajectory>,
     ) -> Result<()> {
         let signature = Signature::capture(source.graph())?;
         let bytes =
@@ -186,6 +187,10 @@ impl Args {
             "reload used a fallback provider"
         );
         let actual = replay.run(inputs)?;
+        if let Some(t) = trajectory {
+            t.follow(&mut replay, inputs, Some(&actual))
+                .context("reloaded feedback")?;
+        }
         catalog.import(&off, id)?;
         signature
             .check(replay.graph())
@@ -214,11 +219,12 @@ impl Args {
                 "reload output {i} differs in dtype, shape or bytes from the original execution"
             );
         }
-        println!(
-            "{}",
-            json!({"status":"reloaded", "bytes":size, "outputs":actual.len(),
-            "plan":reloaded, "stats":report(&off)})
-        );
+        let mut record = json!({"status":"reloaded", "bytes":size, "outputs":actual.len(),
+            "plan":reloaded, "stats":report(&off)});
+        if let Some(t) = trajectory {
+            record["feedback_steps"] = json!(t.len());
+        }
+        println!("{record}");
         Ok(())
     }
 }

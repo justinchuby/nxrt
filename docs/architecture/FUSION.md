@@ -5174,6 +5174,63 @@ sizes to the active arm. The full 190-pair B matrix and 78 independent
 reloads passed. Eleven pairs retained larger intermediate pools than
 their controls, down from 21 before the change.
 
+#### Drift state feedback (#6928 P5, P7–P8)
+
+Use the release bench built with ablate-drift from this revision for
+every leg. Keep the preceding Metal backend and plugin builds A and B
+(B at 9af5783c6). Only the plugin route changes builds. The linked
+rewrite and compiler routes provide coverage only. Run on an idle host
+under the shared timing queue.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+for leg in A1 B1 B2 A2; do
+  python3 scripts/check_drift_ablation.py --scatter-only --feedback-steps 16 \
+    --runs 15 --repeat 2 --bench target/release/nxrt-bench \
+    --library "$PWD/target/flat-${leg%?}/libnxrt_ep_drift.dylib" > "feedback-$leg.jsonl"
+done
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+python3 scripts/check_drift_ablation.py --scatter-only --feedback-steps 16 \
+  --context-memory --bench target/release/nxrt-bench \
+  --library "$PWD/target/flat-B/libnxrt_ep_drift.dylib"
+```
+
+Each sequence starts from the seed. Feed both actual cache outputs
+into the next call. Compare every frame byte for byte against independent
+NumPy writes, including revisits, negative indices and circular wrap.
+The ONNX reference and output hashes cover the first frame. All 21
+routes passed, including seven fresh rewrite reloads in the separate
+diagnostic. Final Metal context counts and reported intermediate and
+constant bytes matched the single-call B snapshots on every route.
+This does not measure peak memory or prove in-place updates.
+
+Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1. Each cell shows
+A → B in ms, four processes per build per plugin fixture. Startup sums
+active provider setup, session construction and first call. Steady
+columns report the median of process medians after five warmup sequences
+and 15 alternating-order samples per arm. Sum only the 16 session run
+durations. Binding, output disposal and comparisons between calls are
+outside the timer but can affect cache state.
+
+| Pair | Startup | Active | Exact disabled |
+|---|---:|---:|---:|
+| ScatterElements shared | 77.029 → 70.948 | 7.296 → 6.940 | 7.318 → 6.999 |
+| ScatterElements separate | 74.242 → 70.726 | 7.562 → 7.110 | 7.562 → 7.261 |
+| ScatterElements half | 70.763 → 70.342 | 6.645 → 7.125 | 6.908 → 7.187 |
+| TensorScatter zero | 73.020 → 70.871 | 7.309 → 6.601 | 7.450 → 6.673 |
+| TensorScatter linear | 73.307 → 68.766 | 7.605 → 6.550 | 7.637 → 6.649 |
+| TensorScatter circular | 74.562 → 68.632 | 7.581 → 6.559 | 7.726 → 6.760 |
+| TensorScatter half | 73.315 → 68.290 | 7.300 → 6.683 | 7.378 → 6.895 |
+
+Every timed plugin arm recorded 240 prebind hits per process. Across
+all 84 route records, entry counts stayed fixed with no misses, rebinds
+or evictions. Six active medians fell. ScatterElements half rose 7.2%
+with leg medians 6.68, 7.70, 6.53 and 6.62 ms. This FP16 case lies
+outside the FP32 layout change. Both directions occurred within the
+same sweep and disabled times also shifted. Repeat before attributing
+a regression or speedup to a rule. Full-model decode remains unmeasured
+by these fixtures.
+
 #### Drift Metal archive lifetime (#6928 P7–P8)
 
 The default-cache failure in the preceding sweep occurred after the
