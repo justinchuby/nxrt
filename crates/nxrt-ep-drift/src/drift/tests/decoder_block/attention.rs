@@ -4,35 +4,78 @@ use super::*;
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
     for rows in [1, 3] {
-        check_paired_l2(rows)?;
+        check_paired_l2(rows, 1, [false, false])?;
+        check_paired_l2(rows, 3, [true, false])?;
+        check_paired_l2(rows, 6, [true, true])?;
     }
     Ok(())
 }
 
-fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
+fn check_paired_l2(rows: usize, heads: usize, flat: [bool; 2]) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
 
     let device = metal_device()?;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
-    let q = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
-    let k = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
-    let v = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
-    let beta = graph.create_value(DataType::Float32, static_shape([1, rows, 1]));
-    let decay = graph.create_value(DataType::Float32, static_shape([1, rows, 1]));
-    let past = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
+    let [q, k] = flat.map(|flat| {
+        if flat {
+            graph.create_value(DataType::Float32, static_shape([1, rows, heads * 128]))
+        } else {
+            graph.create_value(DataType::Float32, static_shape([1, rows, heads, 128]))
+        }
+    });
+    let v = graph.create_value(DataType::Float32, static_shape([1, rows, heads * 4]));
+    let beta = graph.create_value(DataType::Float32, static_shape([1, rows, heads]));
+    let decay = graph.create_value(DataType::Float32, static_shape([1, rows, heads]));
+    let past = graph.create_value(DataType::Float32, static_shape([1, heads, 128, 4]));
     for id in [q, k, v, beta, decay, past] {
         graph.add_input(id);
     }
-    let mut normalize = |input, epsilon: f32| {
-        let constant = |graph: &mut nxrt_ir::Graph, dtype, shape: Vec<usize>, bytes| {
-            let id = graph.create_value(dtype, static_shape(shape.iter().copied()));
-            graph.set_initializer(
-                id,
-                WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
-            );
-            id
+    let constant = |graph: &mut nxrt_ir::Graph, dtype, shape: Vec<usize>, bytes| {
+        let id = graph.create_value(dtype, static_shape(shape.iter().copied()));
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(Arc::new(TensorData::from_raw(dtype, shape, bytes))),
+        );
+        id
+    };
+    let reshape = |graph: &mut nxrt_ir::Graph, input, dims: &[usize]| {
+        let shape = constant(
+            graph,
+            DataType::Int64,
+            vec![dims.len()],
+            dims.iter()
+                .flat_map(|&dim| (dim as i64).to_le_bytes())
+                .collect(),
+        );
+        let output = graph.create_value(DataType::Float32, static_shape(dims.iter().copied()));
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(input), Some(shape)],
+            vec![output],
+        ));
+        output
+    };
+    // Exercise a non-square head permutation to distinguish it from its inverse.
+    let permute_value = heads == 6;
+    let v = if permute_value {
+        let source = reshape(&mut graph, v, &[1, rows, 2, 3, 4]);
+        let target = graph.create_value(DataType::Float32, static_shape([1, rows, 3, 2, 4]));
+        let mut node = Node::new(NodeId(0), "Transpose", vec![Some(source)], vec![target]);
+        node.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+        graph.insert_node(node);
+        reshape(&mut graph, target, &[1, rows, heads * 4])
+    } else {
+        v
+    };
+    let mut normalize = |input, epsilon: f32, flat: bool| {
+        let input = if flat {
+            reshape(&mut graph, input, &[1, rows, heads, 128])
+        } else {
+            input
         };
         let axes = constant(
             &mut graph,
@@ -50,17 +93,17 @@ fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
             &mut graph,
             DataType::Int64,
             vec![3],
-            [1_i64, rows as i64, 128]
+            [1_i64, rows as i64, (heads * 128) as i64]
                 .into_iter()
                 .flat_map(i64::to_le_bytes)
                 .collect(),
         );
-        let square = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
-        let sum = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
-        let shifted = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
-        let norm = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
-        let divided = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
-        let output = graph.create_value(DataType::Float32, static_shape([1, rows, 128]));
+        let square = graph.create_value(DataType::Float32, static_shape([1, rows, heads, 128]));
+        let sum = graph.create_value(DataType::Float32, static_shape([1, rows, heads, 1]));
+        let shifted = graph.create_value(DataType::Float32, static_shape([1, rows, heads, 1]));
+        let norm = graph.create_value(DataType::Float32, static_shape([1, rows, heads, 1]));
+        let divided = graph.create_value(DataType::Float32, static_shape([1, rows, heads, 128]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, rows, heads * 128]));
         for (op, inputs, output) in [
             ("Mul", vec![input, input], square),
             ("ReduceSum", vec![square, axes], sum),
@@ -78,10 +121,10 @@ fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
         }
         output
     };
-    let query = normalize(q, 0.25);
-    let key = normalize(k, 0.50);
-    let output = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
-    let present = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
+    let query = normalize(q, 0.25, flat[0]);
+    let key = normalize(k, 0.50, flat[1]);
+    let output = graph.create_value(DataType::Float32, static_shape([1, rows, heads * 4]));
+    let present = graph.create_value(DataType::Float32, static_shape([1, heads, 128, 4]));
     let mut recurrence = Node::new(
         NodeId(0),
         "LinearAttention",
@@ -96,7 +139,9 @@ fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
         vec![output, present],
     );
     for head in ["q_num_heads", "kv_num_heads"] {
-        recurrence.attributes.insert(head.into(), Attribute::Int(1));
+        recurrence
+            .attributes
+            .insert(head.into(), Attribute::Int(heads as i64));
     }
     recurrence
         .attributes
@@ -110,36 +155,43 @@ fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
     graph.add_output(present);
 
     let executable = crate::drift::graph::compile(&device, &graph)?;
+    let count = rows * heads;
     let mut values = vec![
-        vec![0.; rows * 128],
-        vec![0.; rows * 128],
-        [2., 4., 6., 8.].repeat(rows),
-        vec![0.5; rows],
-        vec![0.0; rows],
-        vec![0.; 128 * 4],
-        vec![f32::NAN; rows * 4],
-        vec![f32::NAN; 128 * 4],
+        vec![0.; count * 128],
+        vec![0.; count * 128],
+        (0..count * 4).map(|i| (i + 1) as f32 / 16.).collect(),
+        vec![0.5; count],
+        vec![0.0; count],
+        vec![0.; heads * 128 * 4],
+        vec![f32::NAN; count * 4],
+        vec![f32::NAN; heads * 128 * 4],
     ];
     // Orthogonal keys write independent state rows. Reading the first
     // token again would change both the update and its readout.
-    for row in 0..rows {
+    for row in 0..count {
         let at = row * 128 + 127 - row;
         values[0][at] = 2.0 + row as f32;
         values[1][at] = -3.0 - row as f32;
     }
     host_run(&executable, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7])?;
-    for row in 0..rows {
+    for row in 0..count {
         let q = 2.0 + row as f32;
         let k = -3.0 - row as f32;
         let query = q / (q * q + 0.25).sqrt();
         let key = k / (k * k + 0.5).sqrt();
+        let source = if permute_value {
+            let head = row % heads;
+            row - head + (head % 2) * 3 + head / 2
+        } else {
+            row
+        };
         for lane in 0..4 {
-            let state = key * 0.5 * values[2][row * 4 + lane];
+            let state = key * 0.5 * values[2][source * 4 + lane];
             assert!((values[6][row * 4 + lane] - query * state).abs() < 1e-6);
-            assert!((values[7][(127 - row) * 4 + lane] - state).abs() < 1e-6);
+            assert!((values[7][((row % heads) * 128 + 127 - row) * 4 + lane] - state).abs() < 1e-6);
         }
     }
-    assert!(values[7][..(128 - rows) * 4].iter().all(|&x| x == 0.0));
+    assert!(values[7][..(128 - count) * 4].iter().all(|&x| x == 0.0));
     Ok(())
 }
 

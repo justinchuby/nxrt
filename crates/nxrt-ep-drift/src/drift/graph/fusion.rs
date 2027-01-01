@@ -1137,7 +1137,8 @@ pub(super) fn permuted_sigmoid_gate(
                 HeadView::Flat => capture_value(&matched, "flat")?,
                 HeadView::Grouped => view,
             };
-            let Some((source, [groups, channels, width])) = head_view(graph, input, layout) else {
+            let Some((source, [groups, channels, width])) = head_view(graph, input, layout, 1)
+            else {
                 return Ok(true);
             };
             let Some(elements) = groups
@@ -1311,10 +1312,23 @@ enum HeadView {
 }
 
 pub(super) fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId, [i32; 3])> {
-    head_view(graph, input, HeadView::Flat)
+    head_view(graph, input, HeadView::Flat, 1)
 }
 
-fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId, [i32; 3])> {
+pub(super) fn row_head_view(
+    graph: &Graph,
+    input: ValueId,
+    rows: usize,
+) -> Option<(ValueId, [i32; 3])> {
+    head_view(graph, input, HeadView::Flat, rows)
+}
+
+fn head_view(
+    graph: &Graph,
+    input: ValueId,
+    layout: HeadView,
+    rows: usize,
+) -> Option<(ValueId, [i32; 3])> {
     let producer = |value| {
         graph
             .value(value)
@@ -1350,12 +1364,14 @@ fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId
         return None;
     }
     let source_shape = logical_shape(graph, *source).ok()?;
-    let [1, 1, groups, channels, width] = source_shape.as_slice() else {
+    let [1, tokens, groups, channels, width] = source_shape.as_slice() else {
         return None;
     };
     let heads = groups.checked_mul(*channels)?;
-    let permuted_shape = [1, 1, *channels, *groups, *width];
-    if *groups < 2
+    let permuted_shape = [1, rows, *channels, *groups, *width];
+    if *tokens != rows
+        || rows == 0
+        || *groups < 2
         || *channels < 2
         || !width.is_multiple_of(4)
         || logical_shape(graph, *permuted).ok()? != permuted_shape
@@ -1365,8 +1381,8 @@ fn head_view(graph: &Graph, input: ValueId, layout: HeadView) -> Option<(ValueId
     let target = constant_i64(graph, reshape, 1).ok()?;
     let actual = logical_shape(graph, input).ok()?;
     let expected = match layout {
-        HeadView::Flat => vec![1, 1, heads.checked_mul(*width)?],
-        HeadView::Grouped => vec![1, 1, heads, *width],
+        HeadView::Flat => vec![1, rows, heads.checked_mul(*width)?],
+        HeadView::Grouped => vec![1, rows, heads, *width],
     };
     if actual != expected
         || nxrt_ir::shape_transform::reshape(&permuted_shape, &target, false).ok()? != expected

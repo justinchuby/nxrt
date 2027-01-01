@@ -823,3 +823,48 @@ measurement. These small differences may reflect system load.
 The next greedy repeat with reused keys measured 147.34 tok/s
 (147.30–147.42), 43.61 ms to first publication and 688.33 ms total.
 Both greedy runs matched the original sequence and publication sizes.
+
+## Read token-major heads directly in recurrent attention
+
+The paired L2 kernel can read Q and K from separate token-major
+buffers, including a mix of flat and already split heads. Linear
+attention can also address V through a private head transpose and
+reshape. The shader selects the physical head within each token.
+These changes preserve the reduction order and keep exposed views
+available to their other consumers.
+
+With the same M5 Ultra setup, the six-token greedy MTP cap-two trace
+gave these medians over 52 target and 104 single-draft calls. GPU time
+excludes host work. None of these runs changed the proposal counts,
+tokens or publication boundaries.
+
+| Layout | Three-row graph nodes | Three-row GPU ms | Single draft GPU ms |
+| --- | ---: | ---: | ---: |
+| 0476027a1 | 1,534 | 10.224 | 1.332 |
+| Direct Q and K | 1,474 | 9.952 | 1.340 |
+| Direct Q, K and V | 1,444 | 9.918 | 1.328 |
+
+The final trace meets the 10 ms and 2 ms GPU targets. The three-row
+margin is only 0.082 ms. The difference between the two optimized
+layouts is small enough that timing variation may explain some of it.
+
+For 96-token generation, compare the earlier 6df925054 runs with each
+layout in separate processes. All six cases reproduced their respective
+token IDs, publication boundaries and proposal counters with both
+layouts. First publication and total time are for the full change.
+
+| Profile | MTP cap | Before tok/s | Q/K tok/s | Q/K/V tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 2 | 148.63 | 152.08 | 152.16 | 49.27 | 673.63 |
+| Greedy | 3 | 158.68 | 157.29 | 160.82 | 49.31 | 640.15 |
+| Thinking | 2 | 140.36 | 142.03 | 141.27 | 107.98 | 780.26 |
+| Thinking | 3 | 123.38 | 123.51 | 124.68 | 107.71 | 870.02 |
+| Non-thinking | 2 | 115.47 | 117.07 | 114.41 | 110.04 | 940.17 |
+| Non-thinking | 3 | 136.85 | 138.03 | 138.11 | 109.08 | 796.54 |
+
+The non-thinking cap-two run was slower than both comparisons. A
+repeat with the same plugin and matching output measured 117.58 tok/s
+(interquartile range 116.58–117.62), 109.78 ms to first publication
+and 917.50 ms total. The first run had a 113.63–114.68 tok/s range.
+Treat this case as variable. The best greedy result still falls 19.6%
+short of 200 tok/s.

@@ -1253,7 +1253,6 @@ impl Spec {
         let mut flat_value = false;
         if let Some(([groups, channels, width], flat)) = value_view {
             if batch != 1
-                || sequence != 1
                 || geom.descriptor[6] != width
                 || groups.checked_mul(channels) != Some(heads)
                 || gates.groups[0] != 1

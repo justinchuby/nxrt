@@ -168,7 +168,18 @@ impl Emitter<'_, '_> {
                 let k = bind_value(graph, &mut self.builder, &mut self.inputs.values, k)?;
                 let heads = target.shape()[2] as u32;
                 let rows = target.shape()[1] as u32;
-                let shader = paired_l2_normalize(q_epsilon, k_epsilon);
+                // A pending split into 128-channel heads can be addressed
+                // directly in token-major storage, independently per port.
+                let flat = target.shape()[2]
+                    .checked_mul(128)
+                    .map(|width| [1, 1, target.shape()[1], width]);
+                let q_storage = q.storage_view()?;
+                let k_storage = k.storage_view()?;
+                let q_flat = Some(q_storage.shape()) == flat;
+                let k_flat = Some(k_storage.shape()) == flat;
+                let q = if q_flat { q_storage } else { q };
+                let k = if k_flat { k_storage } else { k };
+                let shader = paired_l2_normalize(q_epsilon, k_epsilon, q_flat, k_flat);
                 // SAFETY: each 32-thread group reads one complete head and
                 // writes to disjoint channel slices of exactly one port.
                 let outputs = unsafe {
