@@ -151,6 +151,7 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<&'static str> {
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
         super::entailment::CONTRACT => Some(super::entailment::ID),
+        super::text::CONTRACT => Some(super::text::ID),
         super::synthesis::CONTRACT => Some(super::synthesis::ID),
         _ => None,
     }
@@ -192,6 +193,9 @@ pub(crate) fn finite_interface(
             .map(super::Interface::Foreground),
         super::entailment::CONTRACT => super::entailment::EntailmentInterface::read(params, &io)
             .map(super::Interface::Entailment),
+        super::text::CONTRACT => {
+            super::text::TextInterface::read(params, &io).map(super::Interface::Text)
+        }
         super::synthesis::CONTRACT => {
             super::synthesis::SynthesisInterface::read(params, &io).map(super::Interface::Synthesis)
         }

@@ -33,6 +33,41 @@ impl ProgramAudio {
         &self.format
     }
 
+    /// Encode a single committed waveform with its transport metadata.
+    pub fn encode_buffered(
+        &self,
+        waveform: &nxrt_session::Tensor,
+        max_bytes: usize,
+    ) -> anyhow::Result<EncodedAudio> {
+        let f = &self.format;
+        let channels = f.channels.get();
+        let sample_rate_hz = f.sample_rate_hz.get();
+        anyhow::ensure!(
+            f.delivery == MediaDelivery::Buffered,
+            "select a buffered audio interface"
+        );
+        anyhow::ensure!(
+            matches!(&waveform.shape[..], [1,c,_] if *c==usize::from(channels)),
+            "output {}: expected [1,{channels},samples], got {:?}",
+            f.output,
+            waveform.shape
+        );
+        let samples = waveform
+            .try_as_slice_f32()
+            .context("supply host float32 audio samples")?;
+        let format = match (f.container, f.encoding) {
+            (MediaContainer::Wav, _) => AudioOutputFormat::Wav,
+            (_, MediaEncoding::PcmS16Le) => AudioOutputFormat::PcmS16Le,
+            (_, MediaEncoding::PcmF32Le) => AudioOutputFormat::PcmF32Le,
+        };
+        Ok(EncodedAudio {
+            bytes: self.encode(usize::from(channels), samples, max_bytes)?,
+            content_type: format.content_type(sample_rate_hz, channels),
+            sample_rate_hz,
+            channels,
+        })
+    }
+
     /// Exact encoded size for a complete row or committed window. The argument
     /// counts source frames per channel, before any buffered rate conversion.
     pub fn encoded_len(&self, frames: usize) -> anyhow::Result<usize> {
