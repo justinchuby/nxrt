@@ -47,7 +47,11 @@ observations only on verified timed arms. Ignore blank partition evidence
 and reject any control that still commits a disabled implementation.
 
 Use `ablate --verify-reload` to qualify a serialized active graph after
-the control runs. Release the source session before loading its bytes.
+the control runs. When a control declines compilation or shows no
+verified change, still check the enabled graph on reload. Preserve
+explicit control failure and omit timing fields for those arms. Check
+every completed control against available references before reporting
+an unverified change. Release the source session before loading its bytes.
 Disable optional graph rewrites on a fresh provider, keep physical
 selection active and require identical plans and all output bytes.
 Compare the top-level wiring after decode and again after session execution.

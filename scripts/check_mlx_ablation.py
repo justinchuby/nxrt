@@ -266,10 +266,7 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
     cmd = [args.bench, "ablate", "--ep", "mlx", "--library", library,
            "--model", path, "--fusion", key, "--exact", "--atol", "0", "--rtol", "0", *feeds]
     cmd += ["--warmup", "5", "--runs", str(args.runs)] if args.runs else ["--verify-only"]
-    # Rejected and empty controls end the CLI before the reload phase.
-    replayable = kind != "grouped" and not kind.startswith("empty_")
-    if replayable:
-        cmd.append("--verify-reload")
+    cmd.append("--verify-reload")
     if args.baseline_library or args.repeat > 1:
         cmd.append("--output-digest")
     env = os.environ.copy()
@@ -287,23 +284,31 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
                            f"got {active.get('plan')} / {off.get('plan')}")
     if args.runs and active.get("profile") != "release":
         raise RuntimeError(f"{label}: timed MLX evidence requires a release bench")
-    if len(extra) != int(replayable):
+    if len(extra) != 1:
         raise RuntimeError(f"{label}: unexpected reload count {len(extra)}")
-    if replayable:
-        replay, = extra
-        if (replay["status"] != "reloaded" or replay["plan"] != expected
-                or replay["outputs"] != feeds.count("--reference-output") or replay["bytes"] <= 0
-                or replay["stats"][key] != active["stats"][key]):
-            raise RuntimeError(f"{label}: public graph did not recompile identically: {replay}")
+    replay, = extra
+    if (replay["status"] != "reloaded" or replay["plan"] != expected
+            or replay["outputs"] != feeds.count("--reference-output") or replay["bytes"] <= 0
+            or replay["stats"][key] != active["stats"][key]):
+        raise RuntimeError(f"{label}: public graph did not recompile identically: {replay}")
+    if kind == "grouped" or kind.startswith("empty_"):
+        timing = {"speedup", "default_ms", "disabled_ms", "default_startup", "disabled_startup",
+                  "warmup", "runs", "kernel_cache"}
+        if ("1 ablation arms failed validation" not in run.stderr
+                or any(timing.intersection(row) for row in (active, off, replay))):
+            raise RuntimeError(run.stdout + run.stderr)
     if active.get("reference_max_abs") != 0:
         raise RuntimeError(f"{label}: enabled output lacks exact independent parity: {run.stderr}")
     evidence = [(row.get("plan"), row.get("stats", {}).get(key)) for row in (active, off)]
     if kind.startswith("empty_"):
         stat = active["stats"][key]
         if (run.returncode != 1 or off["status"] != "unverified" or off["rules"] != [key]
+                or off["observed_rules"] or off["max_abs"] != 0
+                or off.get("reference_max_abs") != {"default": 0, "disabled": 0}
                 or stat["proposals"] != 1 or stat["changed"]):
             raise RuntimeError(run.stdout + run.stderr)
-        return {"case": label, "rule": key, "dispatch": False, "reference_max_abs": {"default": 0}}, evidence
+        return {"case": label, "rule": key, "dispatch": False, "public_recompile": True,
+                "reference_max_abs": off["reference_max_abs"]}, evidence
     if active["stats"][key]["changed"] != 1:
         raise RuntimeError(run.stdout + run.stderr)
     if kind == "grouped":
@@ -313,7 +318,7 @@ def measure(args, kind, rule, kernel, library, label, path, feeds):
                 or "(DequantizePacked)" not in off["reason"]):
             raise RuntimeError(run.stdout + run.stderr)
         return {"case": label, "rule": key, "kernel": kernel, "disabled": "unsupported",
-                "reference_max_abs": {"default": 0}}, evidence
+                "public_recompile": True, "reference_max_abs": {"default": 0}}, evidence
     if run.returncode:
         raise RuntimeError(run.stdout + run.stderr)
     if (off["status"] != ("ok" if args.runs else "verified")

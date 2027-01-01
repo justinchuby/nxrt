@@ -604,6 +604,13 @@ tq run target/release/nxrt-bench ablate --model net.onnx --fusion all --runs 15
 Add `--verify-reload` to qualify the active graph after the comparison.
 The command appends a `reloaded` JSON record only after a new session
 reproduces the graph calls, execution plan and exact output bytes.
+Inspect the control status separately. An explicit request can produce
+a successful reload record and still exit with an error. For example,
+a provider may decline the disabled graph to keep packed weights bounded.
+A completed control with no verified change must still pass the requested
+output checks. Neither control qualifies for timing. A run error or
+failed reference check can abort before replay.
+
 The [replay check](../../crates/nxrt-bench/src/bin/ablate/reload.rs)
 compares top-level wiring twice, after decoding and after execution.
 It numbers edges from the ordered public ports and then each call's

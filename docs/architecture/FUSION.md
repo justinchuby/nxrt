@@ -5580,7 +5580,7 @@ restore the decoder chain. Empty LUT4 can still lower to Lookup4MatMul
 but cannot report a dispatch. An unsupported grouped control has no
 execution plan and receives no timing.
 
-For comparable pairs, `--verify-reload` serializes the public model,
+For every enabled graph, `--verify-reload` serializes the public model,
 drops the original session and requires a
 fresh compilation to reproduce the partition, target rule counts and
 output bytes. MLX compiler selectors may run again. This check proves
@@ -6032,3 +6032,24 @@ private reload, negative and out-of-range ID refusal and same-session
 retry with duplicate IDs. The full source gate again passed 343 paired
 cases with exact parity and public replay, 29 unsupported controls and
 three empty cases. Only the paired cases establish comparative parity.
+
+### MLX active replay after control refusal (#6928 P4 P5)
+
+Run the [MLX public and private suite](#mlx-public-recompilation-and-private-reload-6928-p3p5)
+with `--runs 11`. The release run on Apple Silicon covered 375 enabled
+public graphs. Each fresh session reproduced the ordered plan, target
+statistics and exact output bytes. All enabled outputs matched their
+independent references. The five separate private Metal tests also passed.
+
+| Control outcome | Cases | What the gate requires |
+| --- | ---: | --- |
+| Changed execution | 343 | Exact agreement in both arms before timing |
+| Grouped bank declined | 29 | Refusal at DequantizePacked without expanding the bank |
+| Empty output | 3 | Zero dispatches and exact references for both arms |
+
+For the last two rows, the script requires an enabled reload record,
+no timing fields and a failing CLI exit for the explicit request.
+The CPU registry smoke checks the same behavior for an unmatched rule
+on a Swish graph. A successful public reload establishes reproducibility
+of compilation. Only the first row supplies timing pairs, and this run
+does not measure model throughput or compare revisions.
