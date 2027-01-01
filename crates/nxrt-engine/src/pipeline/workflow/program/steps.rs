@@ -129,6 +129,8 @@ struct Choice {
 #[derive(Default)]
 pub struct StepBindings {
     choices: Names<Choice>,
+    // Only interfaces validated by the inspecting host for this declaration.
+    pub(crate) adapters: Vec<Interface>,
     disabled: std::collections::BTreeSet<String>,
 }
 impl Environment for StepBindings {
@@ -137,6 +139,9 @@ impl Environment for StepBindings {
             return Err(Issue::Unavailable(format!(
                 "enable application driver {contract} in EngineConfig"
             )));
+        }
+        if self.adapters.contains(view) {
+            return Ok(());
         }
         NativeDrivers.driver(contract, view, programs)
     }

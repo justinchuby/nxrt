@@ -15,7 +15,8 @@ selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. The standalone MNIST, MobileNet, RGB normalization, Kolam,
 NeMo acoustic model, three speech feature stages, Cohere encoder, Starling
 predictor and joiner, and TinyStories use v3.
-The composite speech and RGB workflows still use v2.
+The composite NeMo CTC program uses v3. The paired speech, transducer
+and RGB workflows still use v2.
 Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
@@ -231,7 +232,7 @@ tokens are in ID order with the blank at 1,024. Collapse adjacent repeats
 before dropping blanks, then turn SentencePiece word boundaries into spaces.
 
 Both apps read PCM with platform audio APIs and call `prepareCTC()` on
-the [combined workflow](workflows/nemo/ctc.json). Rust callers can use
+the [v3 program](workflows/nemo/ctc.json). Rust callers can use
 `InspectedModel::prepare_acoustic` and `transcribe`. The same version 1
 `pkg.nxrt.speech.ctc` contract accepts `pcm` (Float32 [1, samples]) and
 `sample_rate` (Int64 [1]) and returns `text` (UInt8 UTF-8 vector) on the
@@ -239,6 +240,18 @@ dynamic endpoint. Each call decodes a complete clip with unpadded logits.
 The token file contains one token per line followed by a space and its
 zero-based decimal ID in ascending order. Consecutive word markers become
 one space and leading and trailing markers are discarded.
+
+To exercise the real clip offline, place the pinned NeMo graph at
+`$NXRT_PCM_CTC/model.onnx`. Export that directory as `NXRT_PCM_CTC` when
+running the iOS Simulator or Android emulator consumer checks. The
+[staging script](../native/stage_ctc.py) verifies its digest and pairs
+it with the bundled feature graph, token table and normalized `brother.wav`.
+For the Rust test, stage the same inputs in a new directory from the repository root.
+
+```sh
+python3 mobile/native/stage_ctc.py "$NXRT_PCM_CTC" /tmp/nxrt-ctc
+NXRT_PCM_CTC=/tmp/nxrt-ctc cargo test -p nxrt-engine --test state_kv_pages pcm_ctc_sample -- --ignored
+```
 
 The workflow starts with the shared ONNX preprocessing graph.
 Its input is a single Float32 waveform normalized by 32,768 from signed PCM16.

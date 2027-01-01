@@ -1,94 +1,74 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "recognize",
+  "components": {
+    "nemoFeatures": {
+      "graph": "features.onnx.textproto"
+    },
+    "nemo": {
+      "graph": "model.onnx"
+    }
+  },
+  "programs": {
+    "recognize": {
       "inputs": {
         "pcm": {
-          "contract": {
-            "dtype": "float32",
-            "shape": [
-              1,
-              "samples"
-            ]
-          },
-          "role": {
-            "kind": "opaque"
-          },
-          "source": {
-            "kind": "application",
-            "name": "pcm"
-          }
+          "dtype": "float32",
+          "shape": [
+            1,
+            "samples"
+          ]
         }
       },
       "outputs": {
         "logprobs": {
-          "family": {
-            "kind": "materialized"
-          },
-          "contract": {
-            "dtype": "float32",
-            "shape": [
-              1,
-              "frames_out",
-              1025
-            ]
-          },
-          "role": "tensor",
-          "stage": "pre_adapter"
+          "dtype": "float32",
+          "shape": [
+            1,
+            "frames_out",
+            1025
+          ]
         }
       },
-      "components": {
-        "nemoFeatures": {
-          "implementation": {
-            "kind": "onnx",
-            "artifact": "features.onnx.textproto"
-          }
-        },
-        "nemo": {
-          "implementation": {
-            "kind": "onnx",
-            "artifact": "model.onnx"
-          }
-        }
-      },
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "nemoFeatures",
-          "inputs": {
-            "pcm": "pcm"
-          },
-          "outputs": {
-            "audio_signal": "r.audio_signal",
-            "length": "r.length"
+          "invoke": {
+            "component": "nemoFeatures",
+            "inputs": {
+              "pcm": "pcm"
+            },
+            "outputs": {
+              "audio_signal": "r.audio_signal",
+              "length": "r.length"
+            }
           }
         },
         {
-          "kind": "invoke",
-          "component": "nemo",
-          "inputs": {
-            "audio_signal": "r.audio_signal",
-            "length": "r.length"
-          },
-          "outputs": {
-            "logprobs": "r.logprobs"
+          "invoke": {
+            "component": "nemo",
+            "inputs": {
+              "audio_signal": "r.audio_signal",
+              "length": "r.length"
+            },
+            "outputs": {
+              "logprobs": "r.logprobs"
+            }
           }
         },
         {
-          "kind": "emit",
-          "value": "r.logprobs",
-          "output": "logprobs",
-          "mode": "replace"
+          "emit": {
+            "output": "logprobs",
+            "value": "r.logprobs"
+          }
         }
       ]
     }
   },
-  "extensions": {
-    "pkg.nxrt.speech.ctc": {
-      "version": "1",
-      "requirement": "ignorable",
-      "config": {
+  "interfaces": {
+    "ctc": {
+      "program": "recognize",
+      "contract": "pkg.nxrt.speech.ctc@1",
+      "parameters": {
         "pcm": "pcm",
         "sample_rate": 16000,
         "logits": "logprobs",

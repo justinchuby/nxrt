@@ -117,6 +117,10 @@ for platform in iphoneos iphonesimulator; do
             if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
                 export SIMCTL_CHILD_NXRT_SPEECH_FIXTURES="$NXRT_SPEECH_FIXTURES"
             fi
+            if [[ "$variant" == workflow && -n "${NXRT_PCM_CTC:-}" ]]; then
+                python3 mobile/native/stage_ctc.py "$NXRT_PCM_CTC" "$dir/pcm-ctc"
+                export SIMCTL_CHILD_NXRT_PCM_CTC="$dir/pcm-ctc"
+            fi
             if [[ "$variant" == workflow && -n "${NXRT_TINY_STORIES:-}" ]]; then
                 python3 mobile/native/stage_stories.py "$NXRT_TINY_STORIES" "$dir/tiny-stories"
                 export SIMCTL_CHILD_NXRT_TINY_STORIES="$dir/tiny-stories"
@@ -126,6 +130,10 @@ for platform in iphoneos iphonesimulator; do
             if [[ "$variant" == workflow && -n "${NXRT_SPEECH_FIXTURES:-}" ]]; then
                 grep -qx 'NXRT speech passed' "$dir/result"
                 unset SIMCTL_CHILD_NXRT_SPEECH_FIXTURES
+            fi
+            if [[ "$variant" == workflow && -n "${NXRT_PCM_CTC:-}" ]]; then
+                grep -qx 'NXRT PCM CTC passed' "$dir/result"
+                unset SIMCTL_CHILD_NXRT_PCM_CTC
             fi
             if [[ "$variant" == workflow && -n "${NXRT_TINY_STORIES:-}" ]]; then
                 grep -qx 'NXRT TinyStories passed' "$dir/result"

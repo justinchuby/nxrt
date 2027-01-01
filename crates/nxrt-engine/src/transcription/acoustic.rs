@@ -1,12 +1,13 @@
 //! Single-clip PCM workflows with unpadded CTC logits. The workflow owns
 //! the frontend and frame count. The same frame decoder handles encoded media.
 use super::{FrameRules, ResolvedVocabulary, TranscriptionLimits, decode_frames};
-use crate::application::{ApplicationIo, Input, TensorModel};
+use crate::application::TensorModel;
 use anyhow::{Context, Result, ensure};
-use nxrt_metadata::TensorDimension::Fixed;
+use nxrt_metadata::program::{Dim, Dtype, Family, Interface, Names, Program};
 use nxrt_session::Tensor;
 use serde::{Deserialize, Serialize};
 
+pub(crate) const CONTRACT: &str = "pkg.nxrt.speech.ctc@1";
 pub const ID: &str = "pkg.nxrt.speech.ctc";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -22,47 +23,37 @@ pub struct AcousticInterface {
     pub max_samples: usize,
 }
 impl AcousticInterface {
-    pub(crate) fn read(
-        metadata: &nxrt_metadata::InferenceMetadata,
-        ports: &ApplicationIo,
-    ) -> Result<Self> {
-        let ext = metadata
-            .extensions
-            .get(ID)
-            .context("declare a PCM CTC extension")?;
+    pub(crate) fn read(view: &Interface, programs: &Names<Program>) -> Result<Self> {
         ensure!(
-            ext.version == "1",
-            "unsupported PCM CTC version {:?}, select version 1",
-            ext.version
+            view.contract.as_deref() == Some(CONTRACT),
+            "select {CONTRACT}"
         );
-        let io: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
+        let key = view.program.as_ref().context("bind one PCM program")?;
+        let program = programs.get(key).context("bind a declared PCM program")?;
+        let io: Self = serde_json::from_value(serde_json::to_value(&view.parameters)?)
             .context("bind PCM, frame logits, vocabulary and sample limits")?;
-        let Some(Input::Tensor {
-            port,
-            required: true,
-            ..
-        }) = ports.inputs.get(&io.pcm)
-        else {
-            anyhow::bail!("bind pcm {:?} to a required tensor", io.pcm)
-        };
+        let port = program
+            .inputs
+            .get(&io.pcm)
+            .with_context(|| format!("bind pcm {:?} to an input of {key}", io.pcm))?;
         ensure!(
-            ports.inputs.len() == 1
-                && port.dtype == "float32"
-                && matches!(
-                    port.shape.as_slice(),
-                    [Fixed(1), nxrt_metadata::TensorDimension::Symbol(_)]
-                ),
-            "PCM CTC needs one float32 [1,samples] input with dynamic samples, got {port:?}"
+            program.inputs.len() == 1
+                && port.default.is_none()
+                && port.dtype == Dtype::Float32
+                && matches!(port.shape.as_slice(), [Dim::Fixed(1), Dim::Symbol(_)]),
+            "PCM CTC needs one required float32 [1,samples] input with dynamic samples, got {port:?}"
         );
-        let out = ports.outputs.get(&io.logits).with_context(|| {
-            format!("bind logits {:?} to a declared workflow output", io.logits)
+        let out = program.outputs.get(&io.logits).with_context(|| {
+            format!("bind logits {:?} to a declared output of {key}", io.logits)
         })?;
         ensure!(
-            out.dtype == "float32"
-                && matches!(out.shape.as_slice(),[Fixed(1),_,Fixed(n)] if *n==i64::from(io.classes))
+            out.dtype == Dtype::Float32
+                && !out.optional
+                && out.family == Family::Materialized
+                && matches!(out.shape.as_slice(),[Dim::Fixed(1),_,Dim::Fixed(n)] if *n == u64::from(io.classes))
                 && io.classes > 1
                 && io.blank_id < io.classes,
-            "supply [1,frames,classes] float32 logits matching {} classes with in-range blank {}, got {out:?}",
+            "supply required unpadded [1,frames,classes] float32 logits matching {} classes with in-range blank {}, got {out:?}",
             io.classes,
             io.blank_id
         );
@@ -72,14 +63,6 @@ impl AcousticInterface {
                 && !io.tokens.is_empty()
                 && io.word_marker.as_ref().is_none_or(|s| !s.is_empty()),
             "choose positive sample_rate and max_samples, a vocabulary path and a nonempty word marker or null"
-        );
-        ensure!(
-            metadata
-                .pipeline
-                .as_ref()
-                .and_then(|p| p.workflow.outputs.get(&io.logits))
-                .is_some_and(|o| o.contract.padding.is_empty()),
-            "PCM CTC v1 needs unpadded logits, trim the valid prefix inside the workflow"
         );
         Ok(io)
     }

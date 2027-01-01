@@ -36,6 +36,9 @@ cp ../native/chat.nxrtpackage "$work/src/workflowChecks/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/workflowChecks/assets/tiny-llm/"
 mkdir -p "$work/src/workflowChecks/assets"
 cp ../native/generation.nxrtpackage "$work/src/workflowChecks/assets/"
+if [[ -n "${NXRT_PCM_CTC:-}" ]]; then
+    python3 ../native/stage_ctc.py "$NXRT_PCM_CTC" "$work/src/workflowChecks/assets/pcm-ctc"
+fi
 if [[ -n "${NXRT_TINY_STORIES:-}" ]]; then
     python3 ../native/stage_stories.py "$NXRT_TINY_STORIES" "$work/src/workflowChecks/assets/tiny-stories"
 fi

@@ -768,6 +768,18 @@ func checkGeneration(_ assets: URL) async throws {
   print("NXRT v3 resident generation passed", draw)
 }
 try await checkGeneration(file.deletingLastPathComponent().appendingPathComponent("tests"))
+if let path = ProcessInfo.processInfo.environment["NXRT_PCM_CTC"] {
+  let directory = URL(fileURLWithPath: path)
+  let bytes = try Data(contentsOf: directory.appendingPathComponent("audio.f32"))
+  let model = try await Model.inspect(directory, maxLoadBytes: 30_000_000)
+  precondition(model.descriptors.contains { $0.entry == "ctc" && $0.contract == "pkg.nxrt.speech.ctc" })
+  let recognizer = try await model.prepareCTC()
+  let clip = Tensor(dataType: 1, shape: [1, Int64(bytes.count / 4)], bytes: bytes)
+  let text = try await recognizer.transcribe(clip, sampleRate: 16_000)
+  precondition(text == "where is my brother now")
+  await model.close()
+  print("NXRT PCM CTC passed")
+}
 if let path = ProcessInfo.processInfo.environment["NXRT_TINY_STORIES"] {
   let model = try await Model.inspect(URL(fileURLWithPath: path), maxLoadBytes: 16_000_000)
   let prepared = try await model.prepareTensors()

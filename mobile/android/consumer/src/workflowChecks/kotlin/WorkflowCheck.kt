@@ -69,6 +69,26 @@ private fun checkProjection(context: Context) {
     }
 }
 
+private fun checkPcmCtc(context: Context) {
+    if (context.assets.list("pcm-ctc").isNullOrEmpty()) return
+    val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "ctc").toFile()
+    try {
+        for (name in listOf("inference_metadata.json", "model.onnx", "features.onnx.textproto", "tokens.txt")) {
+            context.assets.open("pcm-ctc/$name").use { input ->
+                root.resolve(name).outputStream().use { input.copyTo(it) }
+            }
+        }
+        val bytes = context.assets.open("pcm-ctc/audio.f32").use { it.readBytes() }
+        val clip = Tensor(1, longArrayOf(1, bytes.size.toLong() / 4), bytes)
+        Model.inspect(root.path, maxLoadBytes = 30_000_000).use { model ->
+            check(model.descriptors.any { it.entry == "ctc" && it.contract == "pkg.nxrt.speech.ctc" })
+            check(model.prepareCTC().transcribe(clip, 16_000) == "where is my brother now")
+        }
+    } finally {
+        root.deleteRecursively()
+    }
+}
+
 private fun checkTinyStories(context: Context) {
     if (context.assets.list("tiny-stories").isNullOrEmpty()) return
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "stories").toFile()
@@ -231,6 +251,7 @@ private fun checkGeneration(context: Context) {
 
 internal fun checkInspectedTensors(context: Context) {
     checkGeneration(context)
+    checkPcmCtc(context)
     checkTinyStories(context)
     checkProjection(context)
     val root = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "normalize").toFile()

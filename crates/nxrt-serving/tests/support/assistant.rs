@@ -27,9 +27,12 @@ struct Reader(TensorModel, Output, [f32; 3]);
 impl TensorContract for Output {
     const ID: &'static str = "org.example.readout";
     const VERSION: u32 = 3;
-    fn inspect(ext: &nxrt_metadata::MetadataExtension, io: &ApplicationIo) -> anyhow::Result<Self> {
+    fn inspect(
+        parameters: &nxrt_metadata::program::Parameters,
+        io: &ApplicationIo,
+    ) -> anyhow::Result<Self> {
         let source: String =
-            serde_json::from_value(ext.config.get("output").cloned().unwrap_or_default())?;
+            serde_json::from_value(parameters.get("output").cloned().unwrap_or_default())?;
         anyhow::ensure!(
             io.outputs.contains_key(&source),
             "bind output {source} to a declared port"
@@ -81,18 +84,6 @@ fn save(root: &Path, doc: &serde_json::Value) -> Result<()> {
     Ok(())
 }
 fn recognition(root: &Path) -> Result<()> {
-    let mut doc = json!(
-    {"schema_version":"v2","pipeline":{"workflow":{
-      "publication_mode":"commit_only",
-      "inputs":{"signal":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},
-        "contract":{"dtype":"float32","shape":[1,4]}}},
-      "outputs":{"scores":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},
-        "contract":{"dtype":"float32","shape":[1,4]}}},
-      "components":{"activation":{"implementation":{"kind":"onnx","artifact":"model.onnx.textproto"}}},
-      "steps":[{"kind":"invoke","component":"activation","inputs":{"X":"signal"},"outputs":{"Y":"result"}},
-               {"kind":"emit","output":"scores","value":"result","mode":"replace"}]
-    }}}
-    );
     fs::write(
         root.join("model.onnx.textproto"),
         r#"ir_version: 11
@@ -106,16 +97,23 @@ graph {
 }
 "#,
     )?;
-    let flow = &mut doc["pipeline"]["workflow"];
-    flow["inputs"]["signal"]["contract"]["shape"] = json!([1, "samples"]);
-    flow["outputs"]["scores"]["contract"]["shape"] = json!([1, "frames", 3]);
-    doc["extensions"][acoustic::ID] = json!({"version":"1","requirement":"ignorable","config":{
-        "pcm":"pixels","sample_rate":8000,"max_samples":15,"classes":3,"blank_id":0,
-        "logits":"scores","tokens":"table.txt","word_marker":"_"
-    }});
-
-    doc["extensions"][Output::ID] =
-        json!({"version":"3","requirement":"ignorable","config":{"output":"scores"}});
+    let mut doc = json!({
+        "schema_version":"v3", "default":"recognize",
+        "components":{"activation":{"graph":"model.onnx.textproto"}},
+        "programs":{"recognize":{
+            "inputs":{"pixels":{"dtype":"float32","shape":[1,"samples"]}},
+            "outputs":{"scores":{"dtype":"float32","shape":[1,"frames",3]}},
+            "body":[{"invoke":{"component":"activation","inputs":{"X":"pixels"},"outputs":{"Y":"result"}}},
+                    {"emit":{"output":"scores","value":"result"}}]
+        }},
+        "interfaces":{"listen":{"program":"recognize","contract":"pkg.nxrt.speech.ctc@1","parameters":{
+            "pcm":"pixels","sample_rate":8000,"max_samples":15,"classes":3,"blank_id":0,
+            "logits":"scores","tokens":"table.txt","word_marker":"_"
+        }}}
+    });
+    doc["interfaces"]["history"] = json!({
+        "program":"recognize","contract":"org.example.readout@3","parameters":{"output":"scores"}
+    });
     fs::write(root.join("table.txt"), "blank 0\n_a 1\nb 2")?;
     save(root, &doc)
 }

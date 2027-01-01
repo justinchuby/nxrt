@@ -55,6 +55,7 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "nanoEncoder"
                     | "nanoFeatures"
                     | "nemo"
+                    | "nemo-ctc"
                     | "nemoFeatures"
                     | "normalize"
                     | "starlingDecoder"
@@ -65,8 +66,11 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     .parent()
                     .unwrap()
                     .join("../../../../mobile/catalog/workflows")
-                    .join(stage)
-                    .join("inference_metadata.json");
+                    .join(if stage == "nemo-ctc" {
+                        "nemo/ctc.json".to_owned()
+                    } else {
+                        format!("{stage}/inference_metadata.json")
+                    });
                 let mobile = fs::read_to_string(&staged).unwrap();
                 let bundled = parse(&mobile, Limits::default()).unwrap();
                 assert_eq!(

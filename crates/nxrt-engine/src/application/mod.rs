@@ -130,6 +130,19 @@ struct ProgramAssembly {
     steps: crate::pipeline::program::StepBindings,
 }
 
+impl ProgramAssembly {
+    fn tensors(self, target: TensorEntry) -> Result<TensorModel> {
+        ApplicationModel::bind_product(
+            &self.product,
+            self.options,
+            self.resources,
+            Some(target),
+            self.steps,
+        )
+        .map(TensorModel)
+    }
+}
+
 fn validate_drivers(config: &EngineConfig) -> Result<()> {
     for driver in &config.disabled_workflow_drivers {
         nxrt_metadata::program::validate_contract(driver)
@@ -189,7 +202,7 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
-        let assembly = Self::assemble_program(inspection, config)?;
+        let assembly = Self::assemble_program(inspection, config, vec![])?;
         Self::bind_product(
             &assembly.product,
             assembly.options,
@@ -202,14 +215,16 @@ impl ApplicationModel {
     fn assemble_program(
         inspection: nxrt_model_io::program::Inspection,
         config: EngineConfig,
+        adapters: Vec<nxrt_metadata::program::Interface>,
     ) -> Result<ProgramAssembly> {
         validate_drivers(&config)?;
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let steps = config
+        let mut steps = config
             .workflow_steps
             .resolve(inspection.declaration())
             .configure(config.disabled_workflow_drivers);
+        steps.adapters = adapters;
         let product = inspection.prepare_in(
             None,
             &[],

@@ -50,15 +50,17 @@ class Catalog(unittest.TestCase):
 
     def test_ctc_pipeline(self):
         doc = json.loads((CATALOG / "workflows/nemo/ctc.json").read_text())
-        config = doc["extensions"]["pkg.nxrt.speech.ctc"]["config"]
-        workflow = doc["pipeline"]["workflow"]
-        frontend, acoustic, emit = workflow["steps"]
-        self.assertEqual(frontend["outputs"], acoustic["inputs"])
-        self.assertEqual(emit["output"], config["logits"])
+        view = doc["interfaces"]["ctc"]
+        self.assertEqual(view["contract"], "pkg.nxrt.speech.ctc@1")
+        config = view["parameters"]
+        workflow = doc["programs"][view["program"]]
+        frontend, acoustic, emit = workflow["body"]
+        self.assertEqual(frontend["invoke"]["outputs"], acoustic["invoke"]["inputs"])
+        self.assertEqual(emit["emit"]["output"], config["logits"])
         tokens = (CATALOG / "nemo_tokens.txt").read_text().splitlines()
         self.assertEqual(len(tokens), config["classes"])
         self.assertEqual(tokens[config["blank_id"]].split()[0], "<blk>")
-        self.assertEqual(workflow["outputs"][config["logits"]]["contract"]["shape"][-1], len(tokens))
+        self.assertEqual(workflow["outputs"][config["logits"]]["shape"][-1], len(tokens))
 
     def test_paired_programs_match_pinned_graphs(self):
         root = CATALOG / "workflows"

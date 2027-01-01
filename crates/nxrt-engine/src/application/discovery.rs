@@ -102,6 +102,7 @@ pub struct InspectedModel {
     config: EngineConfig,
     descriptors: Vec<Descriptor>,
     adapters: std::collections::BTreeMap<usize, super::registry::Prepare>,
+    proofs: Vec<nxrt_metadata::program::Interface>,
 }
 
 /// A selection owns its inspected source and cannot be applied to another model.
@@ -140,7 +141,8 @@ impl InspectedModel {
                     !descriptor.generation.is_empty(),
                     "declare a generation interface on default program {entry:?}"
                 );
-                let assembly = ApplicationModel::assemble_program(*inspection, self.config)?;
+                let assembly =
+                    ApplicationModel::assemble_program(*inspection, self.config, self.proofs)?;
                 super::generation::check_product(&assembly.product, &entry)
             }
         }
@@ -181,18 +183,19 @@ impl InspectedModel {
             let mut views = super::generation::inspect(doc, &config);
             // Required interface failures reject the entire document in the
             // program resolver, including direct projections.
-            let blocked = views
-                .values()
-                .flat_map(|group| group.iter())
-                .find_map(|(key, view)| match view {
-                    super::GenerationView::Unavailable { reason }
-                        if doc.interfaces[key].requirement
-                            == nxrt_metadata::program::Requirement::Required =>
-                    {
-                        Some((format!("interfaces.{key}"), reason.clone()))
-                    }
-                    _ => None,
-                });
+            let mut blocked =
+                views
+                    .values()
+                    .flat_map(|group| group.iter())
+                    .find_map(|(key, view)| match view {
+                        super::GenerationView::Unavailable { reason }
+                            if doc.interfaces[key].requirement
+                                == nxrt_metadata::program::Requirement::Required =>
+                        {
+                            Some((format!("interfaces.{key}"), reason.clone()))
+                        }
+                        _ => None,
+                    });
             let entries = doc
                 .programs
                 .keys()
@@ -226,13 +229,6 @@ impl InspectedModel {
                 } else {
                     Default::default()
                 };
-                let availability = match &blocked {
-                    Some((field, reason)) => Availability::Unavailable {
-                        field: field.clone(),
-                        reason: reason.clone(),
-                    },
-                    None => availability,
-                };
                 descriptors.push(Descriptor {
                     generation,
                     entry: Some(entry),
@@ -242,11 +238,87 @@ impl InspectedModel {
                     availability,
                 });
             }
+            let mut adapters = std::collections::BTreeMap::new();
+            for (key, view) in &doc.interfaces {
+                let Some(id) = view.contract.as_deref() else {
+                    continue;
+                };
+                let (contract, version, inspect) = if id == acoustic::CONTRACT {
+                    (acoustic::ID, 1, None)
+                } else if let Some(&(name, revision, inspect)) = registry.entries.get(id) {
+                    (name, revision, Some(inspect))
+                } else {
+                    use nxrt_metadata::program::resolve::Environment;
+                    if view.requirement == nxrt_metadata::program::Requirement::Required {
+                        let reason = if config.disabled_workflow_drivers.contains(id) {
+                            Some(format!("enable application driver {id} in EngineConfig"))
+                        } else {
+                            crate::pipeline::program::NativeDrivers
+                                .driver(id, view, &doc.programs)
+                                .err()
+                                .map(|error| format!("{id}: {error}"))
+                        };
+                        if let Some(reason) = reason {
+                            blocked.get_or_insert((format!("interfaces.{key}"), reason));
+                        }
+                    }
+                    continue;
+                };
+                let io = view
+                    .program
+                    .as_ref()
+                    .context("bind one public tensor program")
+                    .and_then(|entry| {
+                        super::finite::declared_io(&super::TensorEntry::Program(entry.clone()), doc)
+                    });
+                let execution = super::Execution::program(io.as_ref().ok(), &config, request);
+                let result = io.and_then(|io| {
+                    ensure!(
+                        !config.disabled_workflow_drivers.contains(id),
+                        "enable application driver {id} in EngineConfig"
+                    );
+                    if let Some(inspect) = inspect {
+                        let (facts, prepare) =
+                            inspect(view.parameters.as_ref().unwrap_or(&Default::default()), &io)?;
+                        adapters.insert(descriptors.len(), prepare);
+                        Ok(Interface::Registered(facts))
+                    } else {
+                        AcousticInterface::read(view, &doc.programs).map(Interface::Acoustic)
+                    }
+                });
+                let availability = match result {
+                    Ok(io) => Availability::NeedsPreparation { io },
+                    Err(error) => {
+                        let field = format!("interfaces.{key}");
+                        let reason = format!("{error:#}");
+                        if view.requirement == nxrt_metadata::program::Requirement::Required {
+                            blocked.get_or_insert((field.clone(), reason.clone()));
+                        }
+                        Availability::Unavailable { field, reason }
+                    }
+                };
+                descriptors.push(Descriptor {
+                    generation: Default::default(),
+                    entry: Some(key.clone()),
+                    contract,
+                    version,
+                    execution,
+                    availability,
+                });
+            }
+            if let Some((field, reason)) = blocked {
+                for descriptor in &mut descriptors {
+                    descriptor.availability = Availability::Unavailable {
+                        field: field.clone(),
+                        reason: reason.clone(),
+                    };
+                }
+            }
             return Ok(Self::finish(
                 Source::Program(Box::new(inspection)),
                 config,
                 descriptors,
-                Default::default(),
+                adapters,
             ));
         }
         let package = InspectedPackage::open(path, &config.onnx_load_limits)
@@ -336,9 +408,6 @@ impl InspectedModel {
             (entailment::ID, |m, io| {
                 EntailmentInterface::read(m, io).map(Interface::Entailment)
             }),
-            (acoustic::ID, |m, io| {
-                AcousticInterface::read(m, io).map(Interface::Acoustic)
-            }),
             (classification::ID, |m, io| {
                 ClassificationInterface::read(m, io).map(Interface::Classification)
             }),
@@ -349,19 +418,8 @@ impl InspectedModel {
                 ForegroundInterface::read(m, io).map(Interface::Foreground)
             }),
         ];
-        let mut adapters = std::collections::BTreeMap::new();
-        enum Driver {
-            BuiltIn(Project),
-            Registered(super::registry::Inspect),
-        }
-        let builtin = drivers
-            .iter()
-            .map(|&(id, bind)| (id, 1, Driver::BuiltIn(bind)));
-        let registered = registry
-            .entries
-            .iter()
-            .map(|(&(id, version), &inspect)| (id, version, Driver::Registered(inspect)));
-        for (id, version, driver) in builtin.chain(registered) {
+        for &(id, bind) in drivers {
+            let version = 1;
             if !metadata.extensions.contains_key(id) {
                 continue;
             }
@@ -369,15 +427,7 @@ impl InspectedModel {
             let result = match &root.availability {
                 Availability::NeedsPreparation {
                     io: Interface::Application(io),
-                } if root.contract == "nxrt.tensor" => match driver {
-                    Driver::BuiltIn(bind) => bind(metadata, io),
-                    Driver::Registered(inspect) => {
-                        inspect(&metadata.extensions[id], io).map(|(facts, prepare)| {
-                            adapters.insert(descriptors.len(), prepare);
-                            Interface::Registered(facts)
-                        })
-                    }
-                },
+                } if root.contract == "nxrt.tensor" => bind(metadata, io),
                 Availability::Unavailable { reason, .. } => {
                     Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
                 }
@@ -438,7 +488,7 @@ impl InspectedModel {
             Source::Workflow(Box::new(package)),
             config,
             descriptors,
-            adapters,
+            Default::default(),
         ))
     }
 
@@ -458,11 +508,27 @@ impl InspectedModel {
                 };
             }
         }
+        let proofs = match &package {
+            Source::Workflow(_) => vec![],
+            Source::Program(inspection) => adapters
+                .keys()
+                .filter_map(|&index| {
+                    let key = descriptors[index].entry.as_ref()?;
+                    inspection
+                        .declaration()
+                        .document()
+                        .interfaces
+                        .get(key)
+                        .cloned()
+                })
+                .collect(),
+        };
         Self {
             package,
             config,
             descriptors,
             adapters,
+            proofs,
         }
     }
 
@@ -574,7 +640,8 @@ impl Selection {
     pub fn prepare_finite(mut self) -> Result<FiniteModel> {
         if let Some(prepare) = self.model.adapters.remove(&self.index) {
             let id = self.descriptor().contract;
-            return prepare(self.model.prepare_tensors(None)?)
+            let (assembly, target, _) = self.driver_program()?;
+            return prepare(assembly.tensors(target)?)
                 .with_context(|| format!("prepare tensor adapter {id}"))
                 .map(FiniteModel::Registered);
         }
@@ -621,19 +688,60 @@ impl Selection {
         io.bind(&text, || self.model.prepare_tensors(None))
     }
 
-    pub fn prepare_acoustic(mut self) -> Result<AcousticModel> {
+    fn driver_program(
+        mut self,
+    ) -> Result<(super::ProgramAssembly, super::TensorEntry, Availability)> {
+        let key = self
+            .descriptor()
+            .entry
+            .clone()
+            .context("select a named interface")?;
+        let Source::Program(inspection) = self.model.package else {
+            bail!("select a v3 program interface")
+        };
+        let entry = inspection.declaration().document().interfaces[&key]
+            .program
+            .clone()
+            .context("select an interface on one public program")?;
+        let assembly =
+            ApplicationModel::assemble_program(*inspection, self.model.config, self.model.proofs)?;
+        assembly
+            .product
+            .metadata()
+            .context("missing checked declaration")?
+            .interfaces()[&key]
+            .as_ref()
+            .map_err(Clone::clone)?;
+        Ok((
+            assembly,
+            super::TensorEntry::Program(entry),
+            self.model.descriptors.swap_remove(self.index).availability,
+        ))
+    }
+
+    pub fn prepare_acoustic(self) -> Result<AcousticModel> {
+        ensure!(
+            self.descriptor().contract == acoustic::ID,
+            "select the PCM transcription interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
         let Availability::NeedsPreparation {
             io: Interface::Acoustic(io),
-        } = self.model.descriptors.remove(self.index).availability
+        } = availability
         else {
-            bail!("select the PCM transcription interface before preparing an acoustic model")
+            bail!(
+                "select an available PCM transcription interface before preparing an acoustic model"
+            )
         };
-        let text = self
-            .model
-            .package
-            .workflow()?
-            .text_artifact(&io.tokens, "acoustic vocabulary")?;
-        io.bind(&text, || self.model.prepare_tensors(None))
+        let bytes = assembly
+            .product
+            .assets()
+            .get(&io.tokens)
+            .with_context(|| format!("include acoustic vocabulary {:?}", io.tokens))?
+            .clone();
+        let text = std::str::from_utf8(bytes.as_slice())
+            .context("encode the acoustic vocabulary as UTF-8")?;
+        io.bind(text, || assembly.tensors(target))
     }
 
     pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
@@ -798,11 +906,12 @@ impl Selection {
                     "nxrt.projection" => super::TensorEntry::Projection(key),
                     _ => bail!("select a tensor program or direct projection"),
                 };
-                return ApplicationModel::prepare_program(
+                let assembly = ApplicationModel::assemble_program(
                     *inspection,
                     self.model.config,
-                    Some(target),
-                );
+                    self.model.proofs,
+                )?;
+                return Ok(assembly.tensors(target)?.0);
             }
             Source::Workflow(package) => package,
         };
