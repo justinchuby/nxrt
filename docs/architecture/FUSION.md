@@ -1171,6 +1171,40 @@ The maximum absolute error was 2.325e-6 against independent prefill
 and 1.431e-6 against CPU continuation. Drift compiled one partition
 per case and MLX compiled one or three.
 
+### Drift routed GGUF calls (#6928 P3 P5)
+
+In a routed session the export graph contains source nodes. Match each
+verified GGUF function to its assigned node ID and the corresponding
+`execution_region` provider. Direct executors expose compiled plugin
+artifacts instead. The dynamic-depth negative control must expand the
+function. Check the two distinct routed operators rather than a count
+of nodes with the GGUF domain.
+
+The whole-graph route shader now accepts exactly signed −1 when
+`skip_minus_one` is set. For INT64 both words must equal −1. Invalid
+routes set the failure status and cannot address a bank. A skipped
+expert contributes a zero vector before weighting. Q4_K binning omits
+the row, so its reduction checks the route before reading scratch.
+Local TopK and fused routers prove nonnegative indices and keep their
+existing reduction inputs. Both down-mixture kernels round the number
+of 256-element spans up and the codec clips the last span to live
+blocks. Previously a 32-element Q8_0 projection processed zero blocks.
+
+Use the `gguf_tests` array and plugin environment in
+[Drift CI](../../.github/workflows/drift-ep.yml) with the release
+`ggml_projection` integration test. On Metal the packed MLP rejected
+−2, the expert count, 4294967295 and 4294967296, then accepted [0, −1]
+on the same session and returned the expected 24 × SiLU(1). The ordinary
+packed route test still rejects −1. No external weights are required.
+
+The 40-token Q4_K test keeps its original cross-kernel 1e-5 normalized
+tolerance on ordinary routes. For skipped routes each kernel also
+matches its own zero-coefficient control exactly, including a fully
+skipped token. A separate comparison between binned and single-token
+execution on the skipped fixture reached 2.2144e-5 normalized difference
+at token 15, column 12 (−238.79207 versus −238.79738). Cross-kernel
+parity at 1e-5 remains open for this case.
+
 ### Drift runtime registrations and direct replay (P2, P3, P5, P7)
 
 [MetadataOp](../../crates/nxrt-ep-drift/src/registry.rs) pairs a domain and

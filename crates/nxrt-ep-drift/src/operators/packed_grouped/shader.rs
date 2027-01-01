@@ -98,6 +98,7 @@ pub(super) fn separate_swiglu(
     k: usize,
     route_row: RouteRow,
     subgroup: bool,
+    skip: bool,
 ) -> String {
     let (gate_format, gate_bytes) = gate;
     let (up_format, up_bytes) = up;
@@ -118,7 +119,7 @@ pub(super) fn separate_swiglu(
             .replace("args.weights.", "args.up_weights.");
         format!("{gate}\n{up}")
     };
-    projection_source(&projections, true, 1, n, k, route_row, subgroup, false)
+    projection_source(&projections, true, 1, n, k, route_row, subgroup, skip)
 }
 
 pub(super) fn q4k_bin_routes(
@@ -597,7 +598,13 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-pub(super) fn weighted_mixture_reduce(selections: usize) -> String {
+pub(super) fn weighted_mixture_reduce(selections: usize, skip: bool) -> String {
+    // Binning omits skipped rows. Do not read their unwritten scratch.
+    let read = if skip {
+        "args.routes.Read(0, 0, row / 2)[2 * (row % 2)] < 0 ? float4(0.0f) : args.x.Read(row, 0, slice)"
+    } else {
+        "args.x.Read(row, 0, slice)"
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -609,7 +616,9 @@ MAIN_FUNCTION($0) {{
     float4 coef = args.coefficients.Read(token_id, 0, pack / 4);
     int valid_count = min({selections} - pack, 4);
     for (int slot = 0; slot < valid_count; ++slot) {{
-      total = fma(args.x.Read(token_id * {selections} + pack + slot, 0, slice), float4(coef[slot]), total);
+      int row = token_id * {selections} + pack + slot;
+      float4 projected = {read};
+      total = fma(projected, float4(coef[slot]), total);
     }}
   }}
   args.output.Write(total, token_id, 0, slice);
@@ -624,8 +633,14 @@ pub(super) fn fast_q4k_swiglu(
     k: usize,
     route_row: RouteRow,
     sg_per_wg: usize,
+    skip: bool,
     fused_router: Option<(usize, usize, f32)>,
 ) -> String {
+    let skip_row = if skip {
+        "if (expert < 0) { if (tid == 0) args.output.Write(float4(0.0f), row, 0, slice); return; }"
+    } else {
+        ""
+    };
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
@@ -730,6 +745,7 @@ MAIN_FUNCTION($0) {{
   int sg = local >> 5;
   int row = ucl::GetGlobalId<1>();
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;{expert_prelude}
+  {skip_row}
   int token = {token};
   int base_col = slice * 4;
   int c0 = base_col;
@@ -847,7 +863,15 @@ pub(super) fn fast_q4k_down_mixture(
     bytes: usize,
     selections: usize,
     shared_q8_blocks: Option<usize>,
+    skip: bool,
 ) -> String {
+    // Four independent teams share subgroup shuffles. Keep skipped lanes
+    // active with zero accumulators and never form an invalid bank pointer.
+    let (offset, limit) = if skip {
+        ("max(expert, 0)", "expert >= 0 && ")
+    } else {
+        ("expert", "")
+    };
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
@@ -925,9 +949,9 @@ MAIN_FUNCTION($0) {{
     int token = token_id * {selections} + selection;
     int4 route = args.routes.Read(0, 0, token / 2);
     int expert = route[2 * (token % 2)];
-    device const uchar* w_exp = base_weights + expert * {bytes};
+    device const uchar* w_exp = base_weights + {offset} * {bytes};
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int idx = lane8; idx < {total_pairs}; idx += 8) {{
+    for (int idx = lane8; {limit}idx < {total_pairs}; idx += 8) {{
       int block = idx / 4;
       int pair = idx % 4;
       int s_off = (pair & 1) * 2;
@@ -1022,7 +1046,12 @@ MAIN_FUNCTION($0) {{
 }
 
 // Preserve a four-lane multiply-add per selection, as in the separate mixture shader.
-pub(super) fn down_mixture(format: Format, n: usize, k: usize, bytes: usize) -> String {
+pub(super) fn down_mixture(format: Format, n: usize, k: usize, bytes: usize, skip: bool) -> String {
+    let skip_row = if skip {
+        "if (expert < 0) { total += ucl::Init<float4>(0.0f) * coefficients[slot]; continue; }"
+    } else {
+        ""
+    };
     let projection = dot(format, k, bytes, 0, 0, &["gate"], true, false);
     format!(
         r#"
@@ -1033,7 +1062,7 @@ MAIN_FUNCTION($0) {{
   if (token_id >= args.output.Width() || slice >= args.output.Slices()) return;
   int column = slice * 4 + thread_lane / 8;
   int first_block = 0;
-  int end_block = column < {n} ? {k} / 256 : 0;
+  int end_block = column < {n} ? ({k} + 255) / 256 : 0;
   float4 total = ucl::Init<float4>(0.0f);
   int count = args.coefficients.Channels();
   for (int pack = 0; pack < count; pack += 4) {{
@@ -1044,6 +1073,7 @@ MAIN_FUNCTION($0) {{
       int token = token_id * count + pack + slot;
       if (slot == 0 || token % 2 == 0) route = args.routes.Read(0, 0, token / 2);
       int expert = route[2 * (token % 2)];
+      {skip_row}
       {projection}
       float4 projected;
       projected.x = ucl::SubGroupBroadcast(gate, 0u);
@@ -1066,7 +1096,13 @@ pub(super) fn parallel_down_mixture(
     bytes: usize,
     selections: usize,
     groups: usize,
+    skip: bool,
 ) -> String {
+    let skip_row = if skip {
+        "if (expert < 0) { if (thread_lane == 0) expert_output[selection] = ucl::Init<float4>(0.0f); continue; }"
+    } else {
+        ""
+    };
     let projection = dot(format, k, bytes, 0, 0, &["gate"], true, false);
     format!(
         r#"
@@ -1080,11 +1116,12 @@ MAIN_FUNCTION($0) {{
   if (token_id >= args.output.Width() || slice >= args.output.Slices()) return;
   int column = slice * 4 + thread_lane / 8;
   int first_block = 0;
-  int end_block = column < {n} ? {k} / 256 : 0;
+  int end_block = column < {n} ? ({k} + 255) / 256 : 0;
   for (int selection = subgroup; selection < {selections}; selection += {groups}) {{
     int token = token_id * {selections} + selection;
     int4 route = args.routes.Read(0, 0, token / 2);
     int expert = route[2 * (token % 2)];
+    {skip_row}
     {projection}
     float4 projected;
     projected.x = ucl::SubGroupBroadcast(gate, 0u);
