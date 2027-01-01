@@ -136,7 +136,13 @@ fn metal_v5_q8_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     let blocks = depth / 32;
     // Cross the tiled dispatch boundary and both sides of the 256-tile
     // cutoff. Partial rows and columns must agree with scalar FP32.
-    for (cols, cases) in [(40usize, &[16usize, 63, 64, 100][..]), (964, &[960, 961])] {
+    for (cols, cases) in [
+        (
+            40usize,
+            &[3usize, 4, 5, 6, 7, 8, 9, 10, 16, 63, 64, 100][..],
+        ),
+        (964, &[960, 961]),
+    ] {
         let mut weights_bytes = Vec::with_capacity(cols * blocks * 34);
         let mut weights_f32 = vec![0.0f32; cols * depth];
         for c in 0..cols {

@@ -602,3 +602,37 @@ and do not directly count compiler invocations.
 | Greedy | 44/109 | 47 | 52.80 | 91.68 | 47.77 | 1846.24 | 1084.07 |
 | Thinking | 44/116 | 47 | 35.46 | 87.87 | 99.17 | 2779.32 | 1179.77 |
 | Non-thinking | 47/122 | 48 | 82.53 | 82.77 | 101.31 | 1250.59 | 1248.94 |
+
+## Balanced short Q8_0 projections
+
+With five input rows, two four-row tiles previously computed eight
+dot products per output column and discarded three. Two three-row
+tiles compute six and discard one. This reuses the K-format projection
+geometry, preserves the number of weight passes and leaves the FP32
+accumulation order unchanged. The change affects five, six and nine
+rows. One through four rows keep their existing geometry.
+
+On the M5 Ultra with the same raw greedy prompt, use MTP cap four,
+11 generated tokens and `NXRT_SPEC_DYNAMIC_K=0` to isolate full-width
+verification. Across 78 five-row calls per build, median GPU time fell
+from 15.678 ms on 2a13e06e5 to 14.217 ms. Two-row suffix calls went
+from 9.645 to 9.692 ms (52 each). A prototype using a single five-row
+tile for wide projections measured 14.294 ms. These diagnostics include
+Metal timing and submission counts can vary across runs.
+
+With adaptive width restored and timing disabled, the two three-row
+tiles gave 130.28 tok/s versus 125.31 for greedy MTP cap four. Median
+total time fell from 807.74 to 779.01 ms, with 67/101 accepted across
+28 verification calls. Cap three remains faster on this prompt.
+
+For adaptive DFlash2 cap four with the same Q8_0 sidecar, the results
+below use 12 warm Function samples per profile. In all four adaptive
+comparisons, the 96 token IDs, publication boundaries and counters
+matched each profile's baseline. Small differences can reflect run
+variation. These results do not predict a gain for narrower caps.
+
+| Profile | Before tok/s | After tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 91.68 | 92.60 | 47.05 | 1075.03 |
+| Thinking | 87.87 | 88.96 | 98.98 | 1166.84 |
+| Non-thinking | 82.77 | 85.91 | 100.34 | 1206.40 |

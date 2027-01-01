@@ -665,8 +665,7 @@ pub(crate) fn emit_matrix(
     }
     // Smaller or gated prefill shares each weight load across up to four rows.
     if subgroup && rows >= 2 && head_view.is_none() && input_gate.is_none() {
-        let tile_m = rows.min(4);
-        let row_tiles = rows.div_ceil(tile_m);
+        let (tile_m, row_tiles) = projection_rows(rows);
         let slices = columns.div_ceil(4);
         let has_gate = scalar_sigmoid_gate.is_some();
         let sg_per_slice = if row_tiles > 1 || slices > 256 || blocks < 32 {

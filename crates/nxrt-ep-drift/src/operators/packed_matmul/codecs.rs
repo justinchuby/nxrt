@@ -92,6 +92,14 @@ MAIN_FUNCTION($0) {{
 }
 
 // Each SIMD group computes four columns and up to four activation rows.
+// Minimize the number of register rows while keeping the minimum
+// number of weight passes for a four-row tile. Five rows use two
+// three-row tiles, so only one clamped row needs a redundant dot.
+pub(super) fn projection_rows(rows: usize) -> (usize, usize) {
+    let groups = rows.div_ceil(4);
+    (rows.div_ceil(groups), groups)
+}
+
 // A lane owns two sets of four codes in each 256-value superblock. Decode
 // the same bytes once for all rows and keep every partial sum in registers.
 pub(super) fn metal_k_projection(
@@ -101,9 +109,7 @@ pub(super) fn metal_k_projection(
     blocks: usize,
     sg_per_wg: usize,
 ) -> (String, usize) {
-    // Balance partial tiles without adding any workgroups. In particular
-    // nine rows now evaluate three groups of three instead of twelve rows.
-    let tile = rows.div_ceil(rows.div_ceil(4));
+    let (tile, groups) = projection_rows(rows);
     let bytes = format.block().1;
     let scales = r#"
       float2 factors = float2(*reinterpret_cast<device const half2*>(p));
@@ -266,7 +272,7 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     );
-    (source, rows.div_ceil(tile))
+    (source, groups)
 }
 
 pub(super) fn codec_dot(format: Format, row_bytes: usize) -> String {
