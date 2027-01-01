@@ -207,8 +207,9 @@ Dynamic AnimateDiff packages exposing `decode_batch_size` accept
 to minimize decoder memory, or `--decode-batch-size 2` to process pairs.
 This sets the maximum frames per decoder call and preserves frame order.
 
-Dance Diffusion produces one buffered PCM16 WAV at the checkpoint sample
-rate. Use `--audio-seconds` (rounded down to whole samples) or
+Dance Diffusion publishes V3 audio interfaces. Use `--seed` for `seeded`
+or `--noise` for `supplied` with FP32 [1,channels,samples] noise. Each
+produces one buffered PCM16 WAV at the checkpoint sample rate. Use `--audio-seconds` (rounded down to whole samples) or
 `--audio-samples` (per channel) to change the clip length. The default and
 upper bound are the checkpoint sample size. Use `--max-audio-samples` at
 import to raise the bound. See [waveform alignment](../onnx-diffusers-importer/README.md#dance-diffusion-music-and-sound)

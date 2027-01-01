@@ -67,36 +67,6 @@ pub(super) fn scalar_default(
         }))
 }
 
-pub(super) fn waveform(
-    limits: GraphLimits,
-    wave: TensorContract,
-    profile: nxrt_mobius::models::diffusion::policy::geometry::WaveGeometry,
-    default: usize,
-) -> Result<(WorkflowBuilder, Stage)> {
-    let wf = WorkflowBuilder::new().optional_application_input(
-        "audio_samples",
-        "audio_samples",
-        contract("int64", &[])?,
-        "samples_present",
-    );
-    let wf = extent_default(
-        wf,
-        "audio_samples",
-        "samples_present".into(),
-        default,
-        "requested_audio_samples".into(),
-    )?;
-    select(
-        wf,
-        wave,
-        profile.draw(limits)?,
-        vec![
-            ("seed", "seed"),
-            ("audio_samples", "requested_audio_samples"),
-        ],
-    )
-}
-
 pub(super) fn latent_contract(latent: &[usize; 4], batch: ImageBatch) -> Result<TensorContract> {
     let mut port = spatial_contract(latent, "latent", batch.dynamic())?;
     if batch.frame_limit().is_some() {

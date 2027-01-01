@@ -489,11 +489,14 @@ Call `inspect_dance_diffusion(root, limits)` on a local
 analytic `IPNDMScheduler`. Use the resulting inventory's `sample_rate()`,
 `sample_size()` and `channels()` for the audio contract. Call
 `import_pipeline(steps, weight_limits, graph_limits, admission)` to assemble
-the Native workflow. It takes a UINT64 `seed` or standard normal FP32 `noise` and returns
-clipped FP32 `audio` in [-1, 1]. Noise and audio have shape [1,channels,samples]. Each invocation
-starts fresh. The audio contract carries the checkpoint rate and channel
-count. Use `engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
-to obtain a buffered PCM16 WAV from the emitted waveform.
+a V3 product. Its default `seeded` program takes a UINT64 scalar `seed`.
+The `supplied` program takes standard normal FP32 `noise`. Both emit clipped
+FP32 `audio` in [-1, 1]. Noise and audio have shape [1,channels,samples].
+Each invocation starts with fresh solver history. Select a program with
+`ApplicationModel::open_tensors` and `TensorEntry::Program`. Call
+`model.run(inputs)` for the waveform or `model.render_audio(entry, inputs)`
+for a buffered PCM16 WAV. The audio interface has the same name as the
+program and carries the checkpoint rate and channel count.
 The `steps` scalar overrides the exported default for one request (1 to
 10,000). The ONNX sampling grid computes all IPNDM coordinates before the
 loop. This unconditional profile uses original FP32 SafeTensors weights.
@@ -955,11 +958,10 @@ are still the caller's responsibility for this entry point.
 
 Call `import_oobleck_decoder(dir, config_limits, weight_limits, graph_limits, admission)`
 on a local Diffusers `AutoencoderOobleck` VAE directory. The returned
-workflow takes a FP32 `latent` tensor of shape
+V3 product exposes a `decode` program with one FP32 `latent` tensor of shape
 `[1, decoder_input_channels, frames]`. It returns raw FP32 `audio` with
 shape `[1, audio_channels, samples]`. Use
-`engine.encode_audio_output(&outputs, "audio", AudioOutputFormat::Wav)`
-for PCM16 at the checkpoint sample rate.
+`model.render_audio("wav", inputs)` on this program for a PCM16 WAV at the checkpoint sample rate.
 
 Vary the number of frames between requests. Each upsampling stage of
 stride S maps length L to L × S − (S mod 2). The workflow binds original

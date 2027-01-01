@@ -517,6 +517,37 @@ impl ApplicationModel {
             .run_revising(key, inputs, budget, cancelled, id, sink)
     }
 
+    /// Resolve delivery only for the selected tensor program.
+    pub fn audio(&self, key: &str) -> Result<crate::pipeline::ProgramAudio> {
+        let Backend::Program(owner) = &self.backend else {
+            bail!("select a V3 tensor program for audio delivery")
+        };
+        let audio = owner.runtime.audio(key)?;
+        owner.authorize(&TensorEntry::Program(audio.program().to_owned()))?;
+        Ok(audio)
+    }
+
+    /// Encode a committed waveform using the program's resource limit.
+    pub fn render_audio(&mut self, key: &str, args: Inputs) -> Result<crate::EncodedAudio> {
+        let audio = self.audio(key)?;
+        ensure!(
+            audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered,
+            "interfaces.{key}: select buffered audio"
+        );
+        let Backend::Program(owner) = &self.backend else {
+            bail!("select a V3 tensor program for audio delivery")
+        };
+        let budget = owner.finite_budget();
+        let fields = self.run(args)?;
+        let name = &audio.format().output;
+        audio.encode_buffered(
+            fields
+                .get(name)
+                .with_context(|| format!("interfaces.{key}: program omitted waveform {name}"))?,
+            budget.bytes,
+        )
+    }
+
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
         let (engine, io, program) = match &mut self.backend {
             Backend::Workflow {
