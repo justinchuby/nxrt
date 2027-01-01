@@ -201,12 +201,12 @@ pub fn import_oobleck_decoder(
 use nxrt_metadata::{
     MetadataError,
     program::{
-        Constant, Dtype, Input, Scalar, TensorType,
+        Constant, Dtype, Scalar, TensorType,
         builder::{Body, Value},
     },
 };
 use nxrt_mobius::models::diffusion::policy::edm;
-use sampling::Components;
+use sampling::{Components, checked_scale};
 
 const SCHEDULERS: &[&str] = &[
     "EDMDPMSolverMultistepScheduler",
@@ -377,15 +377,7 @@ fn sample(
                 "audio",
                 sampling::result(waveform_shape(decoder.channels, "samples")),
             )?;
-            let scale = body.input_spec(
-                "guidance_scale",
-                Input {
-                    dtype: Dtype::Float32,
-                    shape: vec![],
-                    default: Some(Scalar::Number(scale.clone())),
-                    present_as: None,
-                },
-            )?;
+            let scale = sampling::guidance_input(body, &scale)?;
             let (steps, repeat) = sampling::controls(body, count as i64)?;
             let seeded = entry == "seeded";
             let source = sampling::source(body, seeded, &shape)?;
@@ -421,16 +413,7 @@ fn sample(
                     window: None,
                 }
             };
-            let initial = if seeded {
-                body.invoke(
-                    &parts["draw_noise"],
-                    bind([("seed", &source)]),
-                    ["samples".into()],
-                )?["samples"]
-                    .clone()
-            } else {
-                source
-            };
+            let initial = sampling::initial_noise(body, &parts, seeded, source)?;
             let grid = bind([("steps", &steps), ("noise", &initial)]);
             let schedule = body.invoke(
                 &parts["sampling_grid"],
@@ -447,7 +430,7 @@ fn sample(
                 nxrt_metadata::program::prompts::PromptRows {
                     tokenizer: "tokenizer.json".into(),
                     tokens: "input_ids".into(),
-                    negative_present: "negative_present".into(),
+                    negative_present: Some("negative_present".into()),
                 }
                 .interface(entry)?,
             )?;
@@ -459,19 +442,6 @@ fn sample(
         model
     };
     Ok(model.finish_program(doc.finish(Default::default())?)?)
-}
-
-fn checked_scale(
-    body: &mut Body,
-    parts: &Components,
-    scale: &Value,
-) -> Result<Value, MetadataError> {
-    Ok(body.invoke(
-        &parts["finite_guidance"],
-        bind([("guidance_scale", scale)]),
-        ["scale".into()],
-    )?["scale"]
-        .clone())
 }
 
 struct Conditioning {

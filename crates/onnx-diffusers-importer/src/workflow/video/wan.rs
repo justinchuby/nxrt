@@ -78,56 +78,6 @@ fn schedule(config: Value, steps: usize) -> Result<unipc::Flow> {
     Ok(flow)
 }
 
-fn sample(mut wf: WorkflowBuilder, dims: &[usize], guided: bool) -> Result<WorkflowBuilder> {
-    let prep = invoke(
-        "prepare",
-        [
-            ("state", "state"),
-            ("schedule", "schedule"),
-            ("step", "index"),
-        ],
-        [("sample", "sample"), ("timestep", "time"), ("row", "row")],
-    );
-    let (mut body, estimate) = if guided {
-        guided_prediction(prep, [prediction()], None, "guidance_scale", [])
-    } else {
-        (vec![prep, prediction()], "prediction")
-    };
-    body.push(invoke(
-        "solver",
-        [
-            ("state", "state"),
-            ("estimate", estimate),
-            ("row", "row"),
-            ("previous", "previous"),
-            ("delta", "delta"),
-        ],
-        [
-            ("next_state", "updated"),
-            ("current", "current"),
-            ("difference", "difference"),
-        ],
-    ));
-    let mut carried = Vec::new();
-    // The initial row has no history terms. Alias the initial noise until the first update.
-    for (cell, next) in [
-        ("state", "updated"),
-        ("previous", "current"),
-        ("delta", "difference"),
-    ] {
-        wf = wf.state(
-            cell,
-            state_cell(contract("float32", dims)?, "initial_noise"),
-        );
-        carried.push(WorkflowCarry {
-            cell: cell.into(),
-            initial: Some("initial_noise".into()),
-            next: next.into(),
-        });
-    }
-    Ok(wf.step(sampling_loop(body, carried)?))
-}
-
 fn unscale(limits: GraphLimits, dims: [usize; 5], std: &[f32], mean: &[f32]) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
     let x = g.input("x", DataType::Float32, dims.map(Into::into).to_vec())?;
@@ -153,7 +103,7 @@ pub(super) fn assemble(
     captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     let (Captions::States(frames) | Captions::Prompt(Some(frames))) = captions else {
         bail!("use import_text_video to specify the Wan latent frame count")
     };
@@ -221,15 +171,8 @@ pub(super) fn assemble(
         width,
     };
     let dims = [1, channels, frames, height, width];
-    let (wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &dims)?;
-    let mut wf = step_control(wf, o.steps)?.step(invoke(
-        "sampling_grid",
-        [("steps", "steps")],
-        [("rows", "schedule"), ("evaluations", "count")],
-    ));
     let f = DataType::Float32;
     let mut stages = vec![
-        draw,
         Stage::policy("sampling_grid", flow.grid(limits)?),
         Stage::policy("prepare", unipc::prepare(shape, limits, guided)?),
         Stage::policy("solver", unipc::update(shape, limits)?),
@@ -237,17 +180,16 @@ pub(super) fn assemble(
     ];
     if let Some(scale) = o.guidance_scale {
         ensure!(scale.is_finite(), "expected finite guidance");
-        wf = guidance_control(wf, scale)?;
         stages.push(Stage::policy("guidance", shape.guidance(limits, f)?));
     }
-    let (wf, assets) = VideoCaption {
+    let caption = VideoCaption {
         root,
         encoder_class,
         tokenizer_class,
         dimensions: [batch, tokens, joint],
         mask_padding: true,
     }
-    .attach(captions, wf, &mut stages, &o, admission.clone())?;
+    .attach(captions, &mut stages, &o, admission.clone())?;
     let primary = Stage::learned(
         "transformer",
         VideoDenoiser::Wan { extent }.import(
@@ -263,13 +205,58 @@ pub(super) fn assemble(
         "vae",
         profile.build(o.weight_limits, limits, admission)?,
     )?);
-    finish_video(
-        sample(wf, &dims, guided)?,
-        primary,
-        stages,
+    Video {
+        dims,
         image,
-        f,
-        limits,
-        assets,
-    )
+        dtype: f,
+        caption,
+        solver: Solver::UniPc,
+    }
+    .finish(primary, stages, &o)
+}
+
+/// UniPC reads the previous estimate and first difference after the initial row.
+pub(super) fn denoise(
+    body: &mut Body,
+    parts: &Components,
+    schedule: &Names<Handle>,
+    repeat: &Handle,
+    initial: &Handle,
+    predict: impl FnOnce(&mut Body, &Handle, &Handle) -> Result<Handle, MetadataError>,
+) -> Result<Handle, MetadataError> {
+    let result = body.repeat_indexed(
+        &schedule["evaluations"],
+        repeat,
+        bind([
+            ("state", initial),
+            ("previous", initial),
+            ("delta", initial),
+        ]),
+        |b, carry, i| {
+            let index = b.invoke(&parts["index"], bind([("iteration", i)]), ["step".into()])?;
+            let x = b.invoke(
+                &parts["prepare"],
+                bind([
+                    ("state", &carry["state"]),
+                    ("schedule", &schedule["rows"]),
+                    ("step", &index["step"]),
+                ]),
+                ["sample", "timestep", "row"].map(String::from),
+            )?;
+            let estimate = predict(b, &x["sample"], &x["timestep"])?;
+            let mut inputs = carry.clone();
+            inputs.extend(bind([("estimate", &estimate), ("row", &x["row"])]));
+            let next = b.invoke(
+                &parts["solver"],
+                inputs,
+                ["next_state", "current", "difference"].map(String::from),
+            )?;
+            Ok(bind([
+                ("state", &next["next_state"]),
+                ("previous", &next["current"]),
+                ("delta", &next["difference"]),
+            ]))
+        },
+    )?;
+    Ok(result["state"].clone())
 }

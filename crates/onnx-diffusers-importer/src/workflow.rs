@@ -271,7 +271,7 @@ pub fn import_with_audio_limit(
     let workflow = |model| DiffusersExport::Workflow(Box::new(model));
     if class == "CogVideoXPipeline" {
         return video::assemble(root, video::Captions::Prompt(None), admission, options)
-            .map(workflow);
+            .map(|model| DiffusersExport::Program(Box::new(model)));
     }
     if let Some(family) = recipe::motion_family(class) {
         let xl = family == Pipeline::StableDiffusionXLPipeline;

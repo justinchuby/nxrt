@@ -498,7 +498,6 @@ pub(super) fn render(
             _ => None,
         };
         let options = &args.media_generation;
-        playback_rate(path, false, options.fps)?;
         let entry = args
             .workflow
             .as_deref()
@@ -515,49 +514,68 @@ pub(super) fn render(
             .with_context(|| {
                 format!("select a media interface with --workflow, missing {entry}")
             })?;
-        if view.contract.as_deref() == Some(nxrt_metadata::program::audio::CONTRACT) {
-            let program = view
-                .program
-                .clone()
-                .context("select a single program audio interface")?;
-            let mut adapters = inspection
-                .declaration()
-                .document()
-                .interfaces
-                .iter()
-                .filter(|(_, v)| {
-                    v.program.as_ref() == Some(&program)
-                        && v.contract.as_deref() == Some(nxrt_metadata::program::prompts::CONTRACT)
-                });
-            let adapter = adapters.next().map(|(id, _)| id.clone());
-            ensure!(
-                adapters.next().is_none(),
-                "ambiguous prompt interfaces for {program}"
-            );
-            let prompt = media_prompt(prompt, adapter.is_some())?;
-            let mut app = ApplicationModel::prepare_program(
-                inspection,
-                config,
-                Some(TensorEntry::Program(program)),
-            )?;
-            let audio = app.audio(entry)?;
+        let program = view
+            .program
+            .clone()
+            .context("select a single media program")?;
+        let audio = view.contract.as_deref() == Some(nxrt_metadata::program::audio::CONTRACT);
+        let exposes = |key: &str| {
+            view.outputs
+                .as_ref()
+                .is_some_and(|outputs| outputs.contains_key(key))
+        };
+        let video = exposes("rgb_tchw_01");
+        ensure!(
+            audio || (video ^ exposes("rgb_nchw_01")),
+            "projection {entry} must expose one RGB image batch or ordered video"
+        );
+        let fps = playback_rate(path, video, options.fps)?;
+        ensure!(
+            !video || options.batch.is_none(),
+            "a video contains ordered frames, omit --batch"
+        );
+        let mut adapters = inspection
+            .declaration()
+            .document()
+            .interfaces
+            .iter()
+            .filter(|(_, v)| {
+                v.program.as_ref() == Some(&program)
+                    && v.contract.as_deref() == Some(nxrt_metadata::program::prompts::CONTRACT)
+            });
+        let adapter = adapters.next().map(|(id, _)| id.clone());
+        ensure!(
+            adapters.next().is_none(),
+            "ambiguous prompt interfaces for {program}"
+        );
+        let prompt = media_prompt(prompt, adapter.is_some())?;
+        let target = if audio {
+            TensorEntry::Program(program)
+        } else {
+            TensorEntry::Projection(entry.into())
+        };
+        let mut app = ApplicationModel::prepare_program(inspection, config, Some(target))?;
+        let delivery = audio.then(|| app.audio(entry)).transpose()?;
+        if let Some(audio) = &delivery {
             ensure!(
                 audio.output_format() == nxrt_engine::AudioOutputFormat::Wav,
                 "--output requires a buffered PCM16 WAV interface"
             );
-            let mut inputs = options.sampling_inputs(
-                Some(audio.format()),
-                noise_shape(&app).as_deref(),
-                adapter.is_some(),
-            )?;
-            if let (Some(key), GeneratePrompt::Text(text)) = (adapter, prompt) {
-                inputs.extend(
-                    app.prompts(&key)?
-                        .encode(&text, options.negative_prompt.as_deref())?,
-                );
-            }
-            profile.phase("model load", start.elapsed());
-            let start = Instant::now();
+        }
+        let mut inputs = options.sampling_inputs(
+            delivery.as_ref().map(|a| a.format()),
+            noise_shape(&app).as_deref(),
+            adapter.is_some(),
+        )?;
+        if let (Some(key), GeneratePrompt::Text(text)) = (adapter, prompt) {
+            inputs.extend(
+                app.prompts(&key)?
+                    .encode(&text, options.negative_prompt.as_deref())?,
+            );
+        }
+        profile.phase("model load", start.elapsed());
+        let start = Instant::now();
+        if audio {
             let wav = app.render_audio(entry, inputs).with_context(||{
                 let duration=match (options.audio_samples,options.audio_seconds){
                     (Some(n),_)=>format!("--audio-samples {n}"),
@@ -570,26 +588,12 @@ pub(super) fn render(
             std::fs::File::create_new(path)?.write_all(&wav.bytes)?;
             return profiling.emit(&mut profile);
         }
-        ensure!(
-            view.outputs
-                .as_ref()
-                .is_some_and(|outputs| outputs.contains_key("rgb_nchw_01")),
-            "projection {entry} must expose rgb_nchw_01 for PNG output"
-        );
-        let mut app = ApplicationModel::prepare_program(
-            inspection,
-            config,
-            Some(TensorEntry::Projection(entry.into())),
-        )?;
-        profile.phase("model load", start.elapsed());
-        let start = Instant::now();
-        media_prompt(prompt, false)?;
-        let result =
-            app.run(options.sampling_inputs(None, noise_shape(&app).as_deref(), false)?)?;
+        let result = app.run(inputs)?;
         profile.phase("program", start.elapsed());
+        let key = if video { "rgb_tchw_01" } else { "rgb_nchw_01" };
         let rgb = result
-            .get("rgb_nchw_01")
-            .context("projection omitted rgb_nchw_01")?;
+            .get(key)
+            .with_context(|| format!("projection {entry} omitted {key}"))?;
         let shape = rgb
             .shape
             .iter()
@@ -597,13 +601,12 @@ pub(super) fn render(
             .map(i64::try_from)
             .collect::<Result<Vec<_>, _>>()?;
         let values = rgb.try_as_slice_f32().context("expected FP32 RGB output")?;
-        write_rgb(
-            path,
-            shape,
-            values,
-            nxrt_metadata::PixelValueRange::ZeroToOne,
-            false,
-        )?;
+        let range = nxrt_metadata::PixelValueRange::ZeroToOne;
+        if let Some(fps) = fps {
+            write_mp4(path, &shape, values, range, fps)?;
+        } else {
+            write_rgb(path, shape, values, range, video)?;
+        }
         return profiling.emit(&mut profile);
     }
     let mut engine = Engine::from_dir(model, config)?;
@@ -728,13 +731,21 @@ fn write_video(
     range: nxrt_metadata::PixelValueRange,
     fps: f32,
 ) -> Result<()> {
+    write_mp4(path, image.shape(), image.as_slice_f32()?, range, fps)
+}
+fn write_mp4(
+    path: &Path,
+    shape: &[i64],
+    values: &[f32],
+    range: nxrt_metadata::PixelValueRange,
+    fps: f32,
+) -> Result<()> {
     use nxrt_preprocess::video::{extract_rgb_frames, mux_mp4};
-    let shape = image.shape();
     ensure!(
         matches!(shape, [_, 3, _, _] | [1, _, _, _, _]),
         "expected one video clip, got {shape:?}"
     );
-    let frames = extract_rgb_frames(image.as_slice_f32()?, shape, range)?;
+    let frames = extract_rgb_frames(values, shape, range)?;
     let bytes = mux_mp4(&frames, fps, None)?;
     std::fs::File::create_new(path)?.write_all(&bytes)?;
     Ok(())

@@ -1,6 +1,7 @@
 //! Stable Audio text and timing inputs.
 use super::*;
 use crate::recipe::declared_class;
+use nxrt_metadata::program::Input;
 use nxrt_mobius::models::diffusion::policy::geometry::{audio_window, crop_audio};
 
 #[derive(Deserialize)]

@@ -678,9 +678,10 @@ impl TextModel {
     }
 }
 
-/// Fixed-width paired token inputs for a selected tensor program.
+/// Fixed-width token inputs for a selected tensor program.
 pub struct PromptEncoder {
     binding: nxrt_metadata::program::prompts::PromptRows,
+    paired: bool,
     width: usize,
     tokenizer: TokenizerProgram,
 }
@@ -700,11 +701,40 @@ impl super::ApplicationModel {
             .map_err(Clone::clone)?;
         let doc = package.declaration().document();
         let view = &doc.interfaces[key];
-        let (binding, width) =
+        let (mut binding, [rows, width]) =
             nxrt_metadata::program::prompts::PromptRows::bind(view, &doc.programs)?;
-        owner.authorize(&super::TensorEntry::Program(
-            view.program.clone().context("select a prompt program")?,
-        ))?;
+        let program = view.program.as_ref().context("select a prompt program")?;
+        if let super::PublicPlan::Tensor {
+            entry: super::TensorEntry::Projection(projection),
+            ..
+        } = &owner.plan
+        {
+            let projected = package.projection(projection)?.0;
+            ensure!(
+                projected.program.as_ref() == Some(program),
+                "prompt adapter belongs to another program"
+            );
+            let alias = |port: &str| -> Result<String> {
+                let mut keys = projected
+                    .inputs
+                    .iter()
+                    .flatten()
+                    .filter(|(_, target)| target.as_str() == port);
+                let (name, _) = keys.next().with_context(|| {
+                    format!("projection {projection} must expose prompt input {port}")
+                })?;
+                ensure!(
+                    keys.next().is_none(),
+                    "projection {projection} has ambiguous aliases for {port}"
+                );
+                Ok(name.clone())
+            };
+            binding.tokens = alias(&binding.tokens)?;
+            binding.negative_present =
+                binding.negative_present.as_deref().map(alias).transpose()?;
+        } else {
+            owner.authorize(&super::TensorEntry::Program(program.clone()))?;
+        }
         let bytes = owner.prompts.get(key).with_context(|| {
             format!(
                 "interfaces.{key}: enable prompt rows and include {:?}",
@@ -714,6 +744,7 @@ impl super::ApplicationModel {
         let tokenizer = TokenizerProgram::from_bytes(bytes.as_slice())
             .map_err(|e| anyhow::anyhow!("interfaces.{key}: parse tokenizer: {e}"))?;
         Ok(PromptEncoder {
+            paired: rows == 2,
             binding,
             width: width.try_into()?,
             tokenizer,
@@ -725,7 +756,16 @@ impl PromptEncoder {
     pub fn encode(&self, prompt: &str, negative: Option<&str>) -> Result<super::Inputs> {
         use super::Argument;
         let mut ids = Vec::new();
-        for row in [negative.unwrap_or_default(), prompt] {
+        ensure!(
+            self.paired || negative.is_none(),
+            "single-row prompt does not accept negative text"
+        );
+        for row in self
+            .paired
+            .then_some(negative.unwrap_or_default())
+            .into_iter()
+            .chain([prompt])
+        {
             let encoded = self
                 .tokenizer
                 .encode(row, true)
@@ -738,21 +778,23 @@ impl PromptEncoder {
             );
             ids.extend(encoded.get_ids().iter().copied().map(i64::from));
         }
-        Ok([
-            (
-                self.binding.tokens.clone(),
-                Argument::Tensor(Tensor::from_i64(&[2, self.width], &ids)?),
-            ),
-            (
-                self.binding.negative_present.clone(),
+        let mut args = super::Inputs::new();
+        let rows = if self.paired { 2 } else { 1 };
+        args.insert(
+            self.binding.tokens.clone(),
+            Argument::Tensor(Tensor::from_i64(&[rows, self.width], &ids)?),
+        );
+        if let Some(flag) = &self.binding.negative_present {
+            args.insert(
+                flag.clone(),
                 Argument::Tensor(Tensor::from_raw(
                     nxrt_ir::DataType::Bool,
                     vec![],
                     &[u8::from(negative.is_some())],
                 )?),
-            ),
-        ]
-        .into())
+            );
+        }
+        Ok(args)
     }
 }
 

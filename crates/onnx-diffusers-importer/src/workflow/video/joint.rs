@@ -8,7 +8,7 @@ pub(super) fn assemble(
     captions: Captions,
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     let Captions::States(frames) = captions else {
         bail!("use import_conditioned_video with Llama and CLIP states for HunyuanVideo")
     };
@@ -107,28 +107,6 @@ pub(super) fn assemble(
         width,
     };
     let dims = [1, channels, frames, height, width];
-    let (wf, draw) = noise::choice(WorkflowBuilder::new(), limits, &dims)?;
-    let wf = scheduled(wf, o.steps, &grid, None, None, "sampling_grid")?;
-    let wf = guidance_control(wf, scale)?
-        .application_input(
-            "encoder_hidden_states",
-            "encoder_hidden_states",
-            contract("float32", &[1, tokens, joint])?,
-        )
-        .application_input(
-            "pooled_projections",
-            "pooled_projections",
-            contract("float32", &[1, pooled])?,
-        )
-        .state(
-            "state",
-            state_cell(contract("float32", &dims)?, "initial_noise"),
-        )
-        .step(invoke(
-            "distill",
-            [("scale", "guidance_scale")],
-            [("guidance", "guidance")],
-        ));
     let mut g = GraphBuilder::new(limits);
     let scale = g.input("scale", f, vec![])?;
     let embedded = g
@@ -138,7 +116,6 @@ pub(super) fn assemble(
     g.output("guidance", &embedded)?;
     let step = grid.step(shape);
     let mut stages = vec![
-        draw,
         Stage::policy("sampling_grid", grid.build(limits, None)?),
         Stage::policy("distill", g.finish()?),
         Stage::policy("prepare", shape.prepare_flow(limits, time_scale)?),
@@ -176,17 +153,15 @@ pub(super) fn assemble(
     g.output("latent", &x)?;
     stages.push(Stage::policy("unscale", g.finish()?));
     stages.push(Stage::learned("vae", decoder.component)?);
-    let prediction = invoke(
-        "transformer",
-        [
-            ("sample", "sample"),
-            ("timestep", "time"),
-            ("encoder_hidden_states", "encoder_hidden_states"),
-            ("pooled_projections", "pooled_projections"),
-            ("guidance", "guidance"),
-        ],
-        [("noise_pred", "prediction")],
-    );
-    let wf = wf.step(denoising_loop(prediction, None, None, false)?);
-    finish_video(wf, primary, stages, image, f, limits, None)
+    Video {
+        dims,
+        image,
+        dtype: f,
+        caption: Caption {
+            dimensions: [1, tokens, joint],
+            tower: None,
+        },
+        solver: Solver::Distilled { pooled },
+    }
+    .finish(primary, stages, &o)
 }
