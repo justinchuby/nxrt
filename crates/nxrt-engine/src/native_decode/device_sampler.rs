@@ -6,6 +6,7 @@
 //! MinP`) decode execute on the accelerator directly from the pooled shared
 //! logits buffer instead of scanning the full vocabulary on CPU.
 
+mod verify;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -22,6 +23,7 @@ use crate::logits::TokenId;
 pub(super) struct DeviceLogitsSampler {
     ep: Arc<dyn ExecutionProvider>,
     state: std::sync::Mutex<DeviceLogitsSamplerState>,
+    verifier: verify::Cache,
 }
 
 struct DeviceLogitsSamplerState {
@@ -34,6 +36,7 @@ impl DeviceLogitsSampler {
     pub(super) fn new(ep: Arc<dyn ExecutionProvider>) -> Self {
         Self {
             ep,
+            verifier: Default::default(),
             state: std::sync::Mutex::new(DeviceLogitsSamplerState {
                 compiled: None,
                 params_tensor: None,

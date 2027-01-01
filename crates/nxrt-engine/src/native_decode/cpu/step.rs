@@ -140,14 +140,17 @@ impl NativeDecodeSession {
             .checked_add(sequence_rows)
             .context("native decode context length overflow")?;
         let prepare_span = nxrt_tracer::prof_span!("native.prepare_inputs");
-        let logits_rows = if last_logits
-            && self
-                .step_input_name(NativeStepInputSource::LogitsIndices)
-                .is_some()
+        // Only the explicit index vector certifies a multi-row output.
+        // Other decoders can return just the last row for a long input.
+        let logits_rows = if self
+            .step_input_name(NativeStepInputSource::LogitsIndices)
+            .is_some()
         {
+            if last_logits { 1 } else { sequence_rows }
+        } else if sequence_rows == 1 {
             1
         } else {
-            sequence_rows
+            0
         };
         let use_step_cache = !matches!(purpose, NativeCpuForwardPurpose::HistoricalReplay(_));
         let mut owned = self.prepare_cpu_step_inputs_with_cache(

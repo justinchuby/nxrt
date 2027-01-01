@@ -1428,20 +1428,27 @@ fn fixed_hidden_shape(declared: &[nxrt_ir::Dim], rows: usize) -> Option<Vec<usiz
         .then(|| vec![1, rows, *width])
 }
 
-fn single_row_logits_shape(declared: &[nxrt_ir::Dim]) -> Option<Vec<usize>> {
+fn shared_logits_shape(declared: &[nxrt_ir::Dim], rows: usize) -> Option<Vec<usize>> {
     use nxrt_ir::Dim;
     match declared {
-        [
-            Dim::Static(1),
-            Dim::Symbolic(_) | Dim::Static(1),
-            Dim::Static(vocab),
-        ] if *vocab > 0 => Some(vec![1, 1, *vocab]),
-        [Dim::Symbolic(_) | Dim::Static(1), Dim::Static(vocab)] if *vocab > 0 => {
-            Some(vec![1, *vocab])
+        [Dim::Static(1), _, _] => fixed_hidden_shape(declared, rows),
+        [tokens, Dim::Static(vocab)]
+            if rows > 0 && *vocab > 0 && tokens.as_static().is_none_or(|n| n == rows) =>
+        {
+            Some(vec![rows, *vocab])
         }
-        [Dim::Static(vocab)] if *vocab > 0 => Some(vec![*vocab]),
+        [Dim::Static(vocab)] if rows == 1 && *vocab > 0 => Some(vec![*vocab]),
         _ => None,
     }
+}
+
+#[test]
+fn shared_logits_require_exact_row_geometry() {
+    let shape = nxrt_ir::static_shape([1, 3, 123]);
+    assert_eq!(shared_logits_shape(&shape, 3), Some(vec![1, 3, 123]));
+    assert_eq!(shared_logits_shape(&shape, 1), None);
+    assert_eq!(shared_logits_shape(&shape, 0), None);
+    assert_eq!(shared_logits_shape(&nxrt_ir::static_shape([123]), 3), None);
 }
 
 fn has_non_finite_logits(logits: &LogitsBatch) -> bool {

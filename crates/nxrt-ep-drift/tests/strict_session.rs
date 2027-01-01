@@ -27882,3 +27882,61 @@ fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_arg_reduction_split_rows() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    let width = 8195;
+    let mut data = vec![0.; width * 4];
+    for row in data.chunks_exact_mut(width) {
+        row[1] = -0.;
+        row[width - 1] = -0.;
+    }
+    data[width + 127] = f32::INFINITY;
+    data[2 * width - 1] = f32::INFINITY;
+    data[width + 128] = f32::NEG_INFINITY;
+    data[2 * width - 2] = f32::NEG_INFINITY;
+    data[2 * width] = f32::NAN;
+    data[3 * width + 3] = f32::NAN;
+    data[4 * width - 1] = f32::NAN;
+    let scores = Tensor::from_f32(&[4, width], &data)?;
+    for (op, last, expected) in [
+        ("ArgMax", 0, [0, 127, 0, 0]),
+        ("ArgMax", 1, [8194, 8194, 0, 8193]),
+        ("ArgMin", 0, [0, 128, 0, 0]),
+        ("ArgMin", 1, [8194, 8193, 0, 8193]),
+    ] {
+        let mut graph = Graph::new();
+        graph.set_opset_import("", 29);
+        let x = graph.create_named_value("x", DataType::Float32, static_shape([4, width]));
+        let y = graph.create_named_value("y", DataType::Int64, static_shape([4, 1]));
+        // Consume the index in the same graph to exercise the graph emitter.
+        let target = graph.create_named_value("target", DataType::Int64, static_shape([4, 1]));
+        let check = graph.create_named_value("check", DataType::Bool, static_shape([4, 1]));
+        graph.set_inputs(vec![x, target]);
+        let result = graph.create_named_value("result", DataType::Float32, static_shape([4, 1]));
+        graph.set_outputs(vec![result]);
+        let mut node = Node::new(NodeId(0), op, vec![Some(x)], vec![y]);
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        node.attributes
+            .insert("select_last_index".into(), Attribute::Int(last));
+        graph.insert_node(node);
+        graph.insert_node(Node::new(
+            NodeId(1),
+            "Equal",
+            vec![Some(y), Some(target)],
+            vec![check],
+        ));
+        let mut cast = Node::new(NodeId(2), "Cast", vec![Some(check)], vec![result]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        graph.insert_node(cast);
+        let mut session = build(graph)?;
+        let target = Tensor::from_i64(&[4, 1], &expected)?;
+        assert_eq!(
+            session.run(&[("x", &scores), ("target", &target)])?[0].to_vec_f32(),
+            [1.; 4]
+        );
+    }
+    Ok(())
+}

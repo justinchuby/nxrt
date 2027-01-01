@@ -224,6 +224,7 @@ impl Emitter<'_, '_> {
                     &input,
                     graph.value(*x).dtype(),
                     &logical_shape(graph, *y)?,
+                    self.plan.subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
             self.inputs.values.insert(*y, indices);

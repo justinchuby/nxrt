@@ -2462,6 +2462,14 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 chain,
             )?;
             (0usize, bonus)
+        } else if let Some(result) = self.session.verify_on_device(
+            &rows,
+            &draft_tokens,
+            options,
+            crate::processors::device_portable_temperature_last(chain).unwrap_or(false),
+            &mut state.rng,
+        )? {
+            result
         } else if options.selects_greedily() {
             let mut accepted = 0usize;
             while accepted < k && sample_greedy(&rows[accepted]) == draft_tokens[accepted] {
