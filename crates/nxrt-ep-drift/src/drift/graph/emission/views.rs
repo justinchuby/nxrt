@@ -14,7 +14,11 @@ impl Emitter<'_, '_> {
             && let [(reshape, 0)] = graph.uses(*permuted).as_slice()
             && let [Some(flattened)] = graph.node(*reshape).outputs()
             && !graph.outputs().contains(flattened)
-            && let Some((source, [groups, channels, width])) = packed_head_view(graph, *flattened)
+            && let Ok(shape) = logical_shape(graph, *flattened)
+            && let [1, rows, _] = shape.as_slice()
+            && let Some((source, [groups, channels, width])) =
+                row_head_view(graph, *flattened, *rows)
+            && let Ok(rows) = i32::try_from(*rows)
             && let consumers = graph.uses(*flattened)
             && !consumers.is_empty()
         {
@@ -31,18 +35,20 @@ impl Emitter<'_, '_> {
                     )
                     .is_ok_and(|spec| spec.admits_value_head_view(groups, channels))
             });
-            let packed_projection = consumers.iter().all(|&(consumer, slot)| {
-                let projection = graph.node(consumer);
-                slot == 0
-                    && crate::packed_matmul::accepts_graph_at(
-                        projection,
-                        graph.effective_opset(projection).unwrap_or_default(),
-                    )
-                    && matches!(projection.inputs(), [Some(_), Some(weights)]
+            let packed_projection = rows == 1
+                && consumers.iter().all(|&(consumer, slot)| {
+                    let projection = graph.node(consumer);
+                    slot == 0
+                        && crate::packed_matmul::accepts_graph_at(
+                            projection,
+                            graph.effective_opset(projection).unwrap_or_default(),
+                        )
+                        && matches!(projection.inputs(), [Some(_), Some(weights)]
                         if graph.value(*weights).dtype() == DataType::Uint8)
-                    && nxrt_ir::dequantize_packed::Metadata::from_node(projection)
-                        .is_ok_and(|meta| meta.format() == nxrt_ir::dequantize_packed::Format::Q8_0)
-            });
+                        && nxrt_ir::dequantize_packed::Metadata::from_node(projection).is_ok_and(
+                            |meta| meta.format() == nxrt_ir::dequantize_packed::Format::Q8_0,
+                        )
+                });
             if recurrent_value || packed_projection {
                 let backing =
                     bind_value(graph, &mut self.builder, &mut self.inputs.values, source)?
@@ -52,9 +58,9 @@ impl Emitter<'_, '_> {
                     .ok_or_else(|| invalid("recurrent value head count exceeds Drift limits"))?;
                 let flat = heads
                     .checked_mul(width)
-                    .is_some_and(|words| backing.shape() == [1, 1, 1, words]);
+                    .is_some_and(|words| backing.shape() == [1, 1, rows, words]);
                 if recurrent_value
-                    && (flat || backing.shape() == [1, 1, heads, width])
+                    && (flat || backing.shape() == [1, rows, heads, width])
                     && admit!(
                         DriftRecurrentView,
                         api,

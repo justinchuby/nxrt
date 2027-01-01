@@ -309,7 +309,7 @@ pub(super) fn recurrent_program_with_gate_storage(
         port(
             c"v",
             if flat_value {
-                [1, 1, 1, product(state_heads, value_width)?]
+                [1, 1, tokens, product(state_heads, value_width)?]
             } else {
                 [1, tokens, state_heads, value_width]
             },
@@ -323,7 +323,6 @@ pub(super) fn recurrent_program_with_gate_storage(
     let prefill_simd_sum = tiled_state
         && sequence > 1
         && window == 0
-        && !flat_value
         && activation.is_none()
         && state_format.is_none()
         && decay == 1
@@ -510,7 +509,9 @@ MAIN_FUNCTION($0) {{
         let read = read_gate("decay", &decay_head, decay_storage);
         source.push_str(&format!("    float factor = exp({read});\n"));
     }
-    let value_read = if flat_value {
+    let value_read = if flat_value && sequence > 1 {
+        format!("args.v.Read(token_row, 0, ({value_head}) * {slices} + slice)")
+    } else if flat_value {
         format!("args.v.Read(0, 0, ({value_head}) * args.dst.Slices() + slice)")
     } else {
         format!("args.v.Read({value_head}, token_row, slice)")
@@ -1110,7 +1111,6 @@ MAIN_FUNCTION($0) {{
         && sequence > 1
         && window == 0
         && !trajectory
-        && !flat_value
         && activation.is_none()
         && state_format.is_none()
         && decay == 1

@@ -491,7 +491,21 @@ MAIN_FUNCTION($0) {
 }
 "#;
 
-pub(super) fn paired_l2_normalize(q_epsilon: u32, k_epsilon: u32) -> String {
+pub(super) fn paired_l2_normalize(
+    q_epsilon: u32,
+    k_epsilon: u32,
+    q_flat: bool,
+    k_flat: bool,
+) -> String {
+    let coords = |flat| {
+        if flat {
+            "row, 0, head * 32 + slice"
+        } else {
+            "head, row, slice"
+        }
+    };
+    let q = coords(q_flat);
+    let k = coords(k_flat);
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -502,8 +516,8 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGroupId<1>();
   int port = ucl::GetGlobalId<2>();
   float4 value;
-  if (port == 0) value = args.q.Read(head, row, slice);
-  else value = args.k.Read(head, row, slice);
+  if (port == 0) value = args.q.Read({q});
+  else value = args.k.Read({k});
   partial[slice] = value * value;
   ucl::SyncThreads<WorkGroup, Local>();
   if (slice < 8) {{
