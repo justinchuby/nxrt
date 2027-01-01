@@ -14,6 +14,11 @@ struct Tokenizer {
     tokenizer: String,
 }
 #[derive(Deserialize)]
+struct TextAssembly {
+    tokenizer: String,
+    processor: String,
+}
+#[derive(Deserialize)]
 struct Tokens {
     tokens: String,
 }
@@ -99,6 +104,11 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                         add(tool, format!("{field}.chat.tool_template"))?;
                     }
                 }
+            }
+            Some("pkg.nxrt.text.assembly@1") => {
+                let files = decode::<TextAssembly>(p, &field)?;
+                add(files.tokenizer, format!("{field}.tokenizer"))?;
+                add(files.processor, format!("{field}.processor"))?;
             }
             Some("pkg.nxrt.text.entailment@1") => {
                 add(

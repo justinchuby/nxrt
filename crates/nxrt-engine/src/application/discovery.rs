@@ -4,6 +4,7 @@ use super::classification::{self, ClassificationInterface, Classifier};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
+use super::text::{self, TextInterface, TextModel};
 use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel, program as speech};
@@ -38,6 +39,7 @@ pub enum Interface {
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
     Synthesis(SynthesisInterface),
+    Text(TextInterface),
 }
 
 #[derive(Debug, Serialize)]
@@ -605,6 +607,7 @@ pub enum FiniteModel {
     Classification(Classifier),
     Foreground(ForegroundModel),
     Synthesis(Synthesizer),
+    Text(Box<TextModel>),
 }
 impl FiniteModel {
     /// Select a direct projection of the prepared program for this call only.
@@ -632,6 +635,7 @@ impl FiniteModel {
             Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
+            Self::Text(model) => model.dynamic(inputs, outputs),
             Self::Synthesis(model) => model.run(inputs, outputs),
         }
     }
@@ -702,6 +706,7 @@ impl Selection {
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            text::ID => self.prepare_text().map(Box::new).map(FiniteModel::Text),
             synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
             id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
         }
@@ -775,6 +780,21 @@ impl Selection {
             },
             assembly.resources,
         )
+    }
+
+    pub fn prepare_text(self) -> Result<TextModel> {
+        ensure!(
+            self.descriptor().contract == text::ID,
+            "select a text assembly interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Text(binding),
+        } = availability
+        else {
+            bail!("select an available text assembly interface")
+        };
+        binding.bind(assembly, target)
     }
 
     pub fn prepare_entailment(self) -> Result<EntailmentModel> {
@@ -1105,6 +1125,10 @@ impl InspectedModel {
     pub fn prepare_transducer(self) -> Result<Transducer> {
         self.resolve(None, Some((transducer::ID, 1)))?
             .prepare_transducer()
+    }
+
+    pub fn prepare_text(self) -> Result<TextModel> {
+        self.resolve(None, Some((text::ID, 1)))?.prepare_text()
     }
 
     pub fn prepare_entailment(self) -> Result<EntailmentModel> {

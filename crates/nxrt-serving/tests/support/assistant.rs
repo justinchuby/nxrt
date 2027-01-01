@@ -1014,3 +1014,65 @@ async fn one_resident_serves_logits_and_cancellable_generation() -> Result<()> {
     assert_eq!(held.token, 1);
     host.shutdown().await
 }
+
+#[cfg(test)]
+#[tokio::test]
+async fn named_audio_uses_both_prompt_rows_and_retries_after_budget_failure() -> Result<()> {
+    let dir = tempfile::tempdir()?;
+    let root = dir.path();
+    language_assets(root)?;
+    fs::write(
+        root.join("prompt.json"),
+        serde_json::to_vec(&json!({
+            "segments":[{"field":"instructions"},{"literal":" "},{"field":"input","required":true}],
+            "max_input_tokens":4,"max_output_units":4,
+            "guidance_rows":{"replace_from":1,"preserve_trailing":0,"unconditional_token_id":2}
+        }))?,
+    )?;
+    fs::write(
+        root.join("voice.onnx.textproto"),
+        r#"ir_version: 11
+opset_import { version: 29 }
+graph {
+ name:"rows"
+ input {name:"X" type {tensor_type {elem_type:7 shape {dim {dim_value:2} dim {dim_param:"seq"}}}}}
+ initializer {name:"axes" data_type:7 dims:1 int64_data:0}
+ node {input:"X" output:"F" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+ node {input:"F" input:"axes" output:"Y" op_type:"Unsqueeze"}
+ output {name:"Y" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:2} dim {dim_param:"seq"}}}}}
+}"#,
+    )?;
+    let say = json!({"program":"render","contract":"pkg.nxrt.text.assembly@1",
+        "parameters":{"tokens":"ids","tokenizer":"text.json","processor":"prompt.json",
+        "add_special_tokens":false,"max_utf8_bytes":128}});
+    save(
+        root,
+        &json!({
+            "schema_version":"v3","default":"render","components":{"sound":{"graph":"voice.onnx.textproto"}},
+            "programs":{"render":{"inputs":{"ids":{"dtype":"int64","shape":[2,"seq"]}},
+                "outputs":{"samples":{"dtype":"float32","shape":[1,2,"seq"]}},
+                "body":[{"invoke":{"component":"sound","inputs":{"X":"ids"},"outputs":{"Y":"wave"}}},
+                        {"emit":{"output":"samples","value":"wave"}}]}},
+            "interfaces":{"say":say,"other":say,"listen":{"program":"render","contract":"pkg.nxrt.audio@1",
+              "parameters":{"output":"samples","delivery":"buffered","channels":2,"sample_rate_hz":24000,
+              "container":"raw","encoding":"pcm_f32_le"}}}
+        }),
+    )?;
+    let host = Runtime::builder().memory_limit(600 << 20).build().await?;
+    let inspect = || host.inspect_package(root, &TensorRegistry::default());
+    let contract = (nxrt_engine::application::text::ID, 1);
+    assert!(inspect()?.resolve(None, contract).is_err());
+    let model = inspect()?.resolve(Some("say"), contract)?.finite().await?;
+    let render = |limit| model.render_audio("a".into(), "k".into(), "listen".into(), limit);
+    assert!(render(15).await.is_err());
+    let audio = render(16).await?;
+    assert_eq!(
+        audio.bytes,
+        [1f32, 1., 0., 2.]
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect::<Vec<_>>()
+    );
+    model.unload().await?;
+    host.shutdown().await
+}

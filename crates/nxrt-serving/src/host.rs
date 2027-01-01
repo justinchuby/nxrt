@@ -354,6 +354,26 @@ impl PreparedModel {
             })
             .await
     }
+    /// Assemble text and encode the selected audio interface on the resident owner.
+    pub async fn render_audio(
+        &self,
+        input: String,
+        instructions: String,
+        interface: String,
+        max_bytes: usize,
+    ) -> Result<nxrt_engine::EncodedAudio> {
+        self.0
+            .with(move |worker| {
+                worker.call(move |model| {
+                    let FiniteModel::Text(model) = model else {
+                        bail!("select a text assembly contract before rendering audio")
+                    };
+                    model.render_audio(&input, &instructions, &interface, max_bytes)
+                })
+            })
+            .await
+    }
+
     pub async fn synthesize(&self, text: String) -> Result<Waveform> {
         self.0
             .with(move |worker| {

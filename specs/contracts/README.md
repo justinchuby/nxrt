@@ -15,6 +15,7 @@ ship a driver, grant access to assets or certify an implementation.
 | [Speculation](SPECULATIVE_DECODING.md) | Application driver | Select a consistent accepted prefix across resources |
 | [Parameter adapters](ADAPTERS.md) | Host step | Apply explicitly selected weights |
 | [Transcription](TRANSCRIPTION.md) | Application driver | Interpret frame lengths, feedback, clock and text |
+| [Text assembly](TEXT_ASSEMBLY.md) | Application driver | Assemble text and bind token rows to a program |
 | [Audio](AUDIO.md) | Application driver and output protocol | Distinguish PCM, encoding and playback |
 | [Tools](TOOL_PROTOCOLS.md) | Application driver | Pair rendering and incremental parsing |
 | [Catalogue capabilities](CATALOGUE.md) | Drivers, steps and hints | Image, text, segmentation, synthesis and reusable host steps |

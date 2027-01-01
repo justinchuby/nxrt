@@ -1,0 +1,573 @@
+//! Assemble application text into a program input. This driver does not
+//! implement a tensor step or infer tokenization from graph port names.
+use super::{ApplicationIo, Input, TensorModel};
+use anyhow::{Context, Result, bail, ensure};
+use nxrt_metadata::TensorDimension::{Fixed, Symbol};
+use nxrt_model_io::TokenizerProgram;
+use nxrt_session::Tensor;
+use regex::Regex;
+use serde::{Deserialize, Serialize};
+
+pub const ID: &str = "pkg.nxrt.text.assembly";
+pub const CONTRACT: &str = "pkg.nxrt.text.assembly@1";
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct PromptProcessor {
+    pub max_input_tokens: usize,
+    pub max_output_units: usize,
+    #[serde(default)]
+    pub state_advance_units: usize,
+    segments: Vec<TextSegment>,
+    #[serde(default)]
+    guidance_rows: Option<GuidanceRows>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GuidanceRows {
+    unconditional_token_id: u32,
+    replace_from: usize,
+    preserve_trailing: usize,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct TextSegment {
+    #[serde(default)]
+    literal: Option<String>,
+    #[serde(default)]
+    field: Option<TextField>,
+    #[serde(default)]
+    transforms: Vec<TextTransform>,
+    #[serde(default)]
+    required: bool,
+    #[serde(default)]
+    forbidden: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum TextField {
+    Input,
+    Instructions,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum TextTransform {
+    RewriteDelimitedTags { open: String, close: String },
+    StripMarkdown,
+    KeepLeadingBracketTags,
+    Replace { from: String, to: String },
+    LowercaseBracketTags,
+    CollapseNewlines,
+    Prefix { value: String },
+}
+
+impl PromptProcessor {
+    pub fn parse(bytes: &[u8]) -> Result<Self> {
+        let processor: Self =
+            serde_json::from_slice(bytes).context("parse text-assembly processor JSON")?;
+        ensure!(
+            processor.max_input_tokens > 0 && processor.max_output_units > 0,
+            "text-assembly limits must be greater than zero"
+        );
+        ensure!(
+            processor
+                .max_output_units
+                .checked_add(processor.state_advance_units)
+                .is_some(),
+            "text-assembly output and state unit limits overflow"
+        );
+        ensure!(
+            !processor.segments.is_empty(),
+            "text-assembly requires at least one segment"
+        );
+        for (index, segment) in processor.segments.iter().enumerate() {
+            ensure!(
+                segment.literal.is_some() != segment.field.is_some(),
+                "segments[{index}]: declare exactly one of literal or field"
+            );
+        }
+        if let Some(g) = &processor.guidance_rows {
+            ensure!(
+                g.replace_from
+                    .checked_add(g.preserve_trailing)
+                    .is_some_and(|n| n <= processor.max_input_tokens),
+                "guidance_rows: replacement bounds exceed max_input_tokens"
+            );
+        }
+        Ok(processor)
+    }
+
+    pub fn assemble(&self, input: &str, instructions: &str) -> anyhow::Result<String> {
+        self.assemble_bounded(input, instructions, usize::MAX)
+    }
+
+    fn assemble_bounded(&self, input: &str, instructions: &str, limit: usize) -> Result<String> {
+        let mut prompt = String::new();
+        let mut append = |part: &str| -> Result<()> {
+            ensure!(
+                part.len() <= limit - prompt.len(),
+                "assembled prompt exceeds {limit} UTF-8 bytes"
+            );
+            prompt.push_str(part);
+            Ok(())
+        };
+        for segment in &self.segments {
+            match (&segment.literal, segment.field) {
+                (Some(literal), None) => append(literal)?,
+                (None, Some(field)) => {
+                    let mut value = match field {
+                        TextField::Input => input.to_string(),
+                        TextField::Instructions => instructions.to_string(),
+                    };
+                    for transform in &segment.transforms {
+                        value = transform.apply(value, limit)?;
+                        ensure!(
+                            value.len() <= limit,
+                            "transformed field exceeds {limit} UTF-8 bytes"
+                        );
+                    }
+                    let name = match field {
+                        TextField::Input => "input",
+                        TextField::Instructions => "instructions",
+                    };
+                    if segment.required && value.trim().is_empty() {
+                        bail!(
+                            "the speech processor requires nonempty {name}. Supply text in the {name} field"
+                        );
+                    }
+                    if let Some(marker) = segment
+                        .forbidden
+                        .iter()
+                        .find(|m| value.contains(m.as_str()))
+                    {
+                        bail!(
+                            "speech {name} contains reserved delimiter {marker:?}. Remove it before retrying"
+                        );
+                    }
+                    append(&value)?;
+                }
+                _ => bail!("text-assembly segment must declare exactly one of literal or field"),
+            }
+        }
+        Ok(prompt)
+    }
+
+    pub fn token_rows(&self, tokens: Vec<u32>) -> anyhow::Result<Vec<Vec<u32>>> {
+        let Some(guidance) = &self.guidance_rows else {
+            return Ok(vec![tokens]);
+        };
+        anyhow::ensure!(
+            guidance
+                .replace_from
+                .checked_add(guidance.preserve_trailing)
+                .is_some_and(|n| n <= tokens.len()),
+            "tokenized prompt is too short for the declared guidance-row replacement"
+        );
+        let mut unconditional = tokens.clone();
+        let end = unconditional.len() - guidance.preserve_trailing;
+        unconditional[guidance.replace_from..end].fill(guidance.unconditional_token_id);
+        Ok(vec![tokens, unconditional])
+    }
+}
+
+impl TextTransform {
+    fn apply(&self, value: String, limit: usize) -> anyhow::Result<String> {
+        match self {
+            Self::RewriteDelimitedTags { open, close } => {
+                let pattern = format!("{}(.*?){}", regex::escape(open), regex::escape(close));
+                let regex = Regex::new(&pattern)?;
+                Ok(regex
+                    .replace_all(&value, |captures: &regex::Captures<'_>| {
+                        let inner = captures[1].trim();
+                        let mut parts = inner.splitn(2, char::is_whitespace);
+                        let head = parts.next().unwrap_or_default();
+                        parts.next().map_or_else(
+                            || head.to_string(),
+                            |tail| format!("{head} is {}", tail.trim()),
+                        )
+                    })
+                    .into_owned())
+            }
+            Self::StripMarkdown => strip_markdown(&value),
+            Self::KeepLeadingBracketTags => {
+                let tags = Regex::new(r"^[ \t]*((?:\[[^\]]+\][ \t]*)+)")?;
+                Ok(value
+                    .split('\n')
+                    .map(|line| {
+                        tags.captures(line).map_or_else(
+                            || line.to_string(),
+                            |capture| capture[1].trim().to_string(),
+                        )
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n"))
+            }
+            Self::Replace { from, to } => {
+                if to.len() > from.len() {
+                    let available = limit.saturating_sub(value.len());
+                    ensure!(
+                        value.matches(from.as_str()).count() <= available / (to.len() - from.len()),
+                        "replacement exceeds {limit} UTF-8 bytes"
+                    );
+                }
+                Ok(value.replace(from, to))
+            }
+            Self::LowercaseBracketTags => {
+                let tags = Regex::new(r"\[([^\]]+)\]")?;
+                Ok(tags
+                    .replace_all(&value, |captures: &regex::Captures<'_>| {
+                        format!("[{}]", captures[1].to_lowercase())
+                    })
+                    .into_owned())
+            }
+            Self::CollapseNewlines => Ok(Regex::new(r"\n{2,}")?
+                .replace_all(&value, "\n")
+                .into_owned()),
+            Self::Prefix { value: prefix } => {
+                ensure!(
+                    prefix.len() <= limit.saturating_sub(value.len()),
+                    "prefix exceeds {limit} UTF-8 bytes"
+                );
+                Ok(format!("{prefix}{value}"))
+            }
+        }
+    }
+}
+
+fn strip_markdown(value: &str) -> anyhow::Result<String> {
+    let heading = Regex::new(r"^\s{0,3}#{1,6}\s+")?;
+    let bullet = Regex::new(r"^\s*[*+-]\s+")?;
+    let bold = Regex::new(r"\*\*([^*]+)\*\*")?;
+    let italic = Regex::new(r"(?m)(?P<prefix>^|[^*])\*(?P<text>[^*\n]+)\*(?P<suffix>[^*]|$)")?;
+    let rule = Regex::new(r"^\s*[-*_]{3,}\s*$")?;
+    let lines = value
+        .split('\n')
+        .map(|line| {
+            let line = heading.replace(line, "");
+            let line = bullet.replace(&line, "");
+            let mut line = line.into_owned();
+            loop {
+                let updated = bold.replace_all(&line, "$1").into_owned();
+                if updated == line {
+                    break;
+                }
+                line = updated;
+            }
+            italic
+                .replace_all(&line, "${prefix}${text}${suffix}")
+                .trim_end()
+                .to_string()
+        })
+        .filter(|line| !rule.is_match(line))
+        .collect::<Vec<_>>()
+        .join("\n");
+    Ok(lines.replace("• ", "").replace("    ", ""))
+}
+
+#[derive(Debug, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct TextInterface {
+    pub tokens: String,
+    pub tokenizer: String,
+    pub processor: String,
+    pub add_special_tokens: bool,
+    pub max_utf8_bytes: usize,
+    #[serde(skip)]
+    fixed_rows: Option<usize>,
+}
+
+impl TextInterface {
+    pub(super) fn read(
+        parameters: Option<&nxrt_metadata::program::Parameters>,
+        io: &ApplicationIo,
+    ) -> Result<Self> {
+        let mut binding: Self = serde_json::from_value(serde_json::to_value(parameters)?).context(
+            "bind token input, processor, tokenizer, special token policy and text size",
+        )?;
+        ensure!(
+            binding.max_utf8_bytes > 0,
+            "max_utf8_bytes must be positive"
+        );
+        let Some(Input::Tensor {
+            port,
+            required: true,
+            ..
+        }) = io.inputs.get(&binding.tokens)
+        else {
+            bail!("tokens: bind a required input, got {:?}", binding.tokens)
+        };
+        ensure!(
+            io.inputs.len() == 1
+                && port.dtype == "int64"
+                && matches!(&port.shape[..], [Fixed(1 | 2) | Symbol(_), Symbol(_)]),
+            "tokens: bind one required int64 [rows, sequence] input with a dynamic sequence"
+        );
+        if let Fixed(n) = port.shape[0] {
+            binding.fixed_rows = Some(n as usize);
+        }
+        Ok(binding)
+    }
+
+    pub(super) fn bind(
+        self,
+        assembly: super::ProgramAssembly,
+        target: super::TensorEntry,
+    ) -> Result<TextModel> {
+        let assets = assembly.product.assets();
+        let processor = PromptProcessor::parse(
+            assets
+                .get(&self.processor)
+                .with_context(|| format!("include text processor {:?}", self.processor))?
+                .as_slice(),
+        )
+        .with_context(|| format!("check text processor {:?}", self.processor))?;
+        let bytes = assets
+            .get(&self.tokenizer)
+            .with_context(|| format!("include tokenizer {:?}", self.tokenizer))?
+            .as_slice();
+        #[derive(Deserialize)]
+        struct Options {
+            truncation: Option<serde::de::IgnoredAny>,
+            padding: Option<serde::de::IgnoredAny>,
+        }
+        let options: Options = serde_json::from_slice(bytes).context("read tokenizer settings")?;
+        ensure!(
+            options.truncation.is_none() && options.padding.is_none(),
+            "tokenizer {:?}: disable truncation and padding for variable-length token rows",
+            self.tokenizer
+        );
+        let tokenizer = TokenizerProgram::from_bytes(bytes)
+            .map_err(|e| anyhow::anyhow!("read tokenizer {:?}: {e}", self.tokenizer))?;
+        if let Some(g) = &processor.guidance_rows {
+            ensure!(
+                tokenizer.id_to_token(g.unconditional_token_id).is_some(),
+                "guidance_rows.unconditional_token_id {} is outside the tokenizer",
+                g.unconditional_token_id
+            );
+        }
+        if let Some(count) = self.fixed_rows {
+            let rows = if processor.guidance_rows.is_some() {
+                2
+            } else {
+                1
+            };
+            ensure!(
+                count == rows,
+                "tokens: processor supplies {rows} rows, check guidance_rows and the input shape"
+            );
+        }
+        let model = assembly.tensors(target)?;
+        Ok(TextModel {
+            binding: self,
+            processor,
+            tokenizer,
+            model,
+        })
+    }
+}
+
+/// One prepared text interface and its underlying tensor program.
+pub struct TextModel {
+    binding: TextInterface,
+    processor: PromptProcessor,
+    tokenizer: TokenizerProgram,
+    model: TensorModel,
+}
+
+impl TextModel {
+    /// Assemble the request and produce all conditional and guidance rows.
+    pub fn encode(&self, input: &str, instructions: &str) -> Result<Tensor> {
+        let limit = self.binding.max_utf8_bytes;
+        ensure!(
+            input.len().saturating_add(instructions.len()) <= limit,
+            "input and instructions exceed {limit} UTF-8 bytes"
+        );
+        let text = self
+            .processor
+            .assemble_bounded(input, instructions, limit)?;
+        let encoding = self
+            .tokenizer
+            .encode(text, self.binding.add_special_tokens)
+            .map_err(|e| anyhow::anyhow!("encode assembled text: {e}"))?;
+        let ids = encoding.get_ids();
+        ensure!(
+            (1..=self.processor.max_input_tokens).contains(&ids.len()),
+            "assembled prompt contains {} tokens, expected 1 to {}",
+            ids.len(),
+            self.processor.max_input_tokens
+        );
+        let rows = self.processor.token_rows(ids.to_vec())?;
+        let shape = [rows.len(), ids.len()];
+        let values = rows
+            .into_iter()
+            .flatten()
+            .map(i64::from)
+            .collect::<Vec<_>>();
+        Ok(Tensor::from_i64(&shape, &values)?)
+    }
+
+    pub fn run(
+        &mut self,
+        input: &str,
+        instructions: &str,
+        outputs: &[&str],
+    ) -> Result<Vec<Tensor>> {
+        self.model.validate_outputs(outputs)?;
+        let tokens = self.encode(input, instructions)?;
+        self.model.run(&[(&self.binding.tokens, &tokens)], outputs)
+    }
+
+    /// Select an audio delivery contract only for this program.
+    pub fn audio(&self, key: &str) -> Result<crate::pipeline::ProgramAudio> {
+        let super::Backend::Program(owner) = &self.model.0.backend else {
+            bail!("text assembly requires a v3 program")
+        };
+        let audio = owner.runtime.audio(key)?;
+        owner.authorize(&super::TensorEntry::Program(audio.program().to_owned()))?;
+        Ok(audio)
+    }
+
+    /// Render one buffered response using a named format on the same program.
+    pub fn render_audio(
+        &mut self,
+        input: &str,
+        instructions: &str,
+        interface: &str,
+        max_bytes: usize,
+    ) -> Result<crate::EncodedAudio> {
+        let audio = self.audio(interface)?;
+        ensure!(
+            audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered,
+            "interfaces.{interface}: select buffered audio"
+        );
+        let waveform = self
+            .run(input, instructions, &[&audio.format().output])?
+            .pop()
+            .context("missing audio output")?;
+        audio.encode_buffered(&waveform, max_bytes)
+    }
+
+    pub(super) fn dynamic(
+        &mut self,
+        inputs: &[(&str, &Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<Tensor>> {
+        let mut input = None;
+        let mut instructions = None;
+        for &(name, value) in inputs {
+            let field = match name {
+                "input" => &mut input,
+                "instructions" => &mut instructions,
+                _ => bail!("unknown text field {name:?}, supply input and optional instructions"),
+            };
+            ensure!(field.is_none(), "duplicate text field {name:?}");
+            ensure!(
+                value.dtype == nxrt_ir::DataType::Uint8 && value.shape.len() == 1,
+                "{name}: supply a rank-one uint8 vector"
+            );
+            *field = Some(
+                std::str::from_utf8(value.try_as_host_bytes()?)
+                    .with_context(|| format!("{name}: supply UTF-8 text"))?,
+            );
+        }
+        self.run(
+            input.context("supply input text")?,
+            instructions.unwrap_or(""),
+            outputs,
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn byte_limit_covers_intermediate_expansion_and_literals() -> Result<()> {
+        let p = PromptProcessor::parse(
+            br#"{"max_input_tokens":8,"max_output_units":1,
+          "segments":[{"field":"input","transforms":[{"kind":"replace","from":"a","to":"aaa"},
+          {"kind":"prefix","value":"+"}]},{"literal":"!"}]}"#,
+        )?;
+        for limit in [5, 6, 7] {
+            assert!(p.assemble_bounded("aa", "", limit).is_err());
+        }
+        assert_eq!(p.assemble_bounded("aa", "", 8)?, "+aaaaaa!");
+        Ok(())
+    }
+
+    #[test]
+    fn required_fields_reject_empty_text_and_embedded_separators() {
+        let p: PromptProcessor = serde_json::from_str(r#"{
+          "max_input_tokens":256,"max_output_units":64,
+          "segments":[{"field":"input","required":true,"forbidden":["<sep>"]},
+                      {"literal":"<sep>"},{"field":"instructions","required":true,"forbidden":["<sep>"]}]
+        }"#).unwrap();
+        assert_eq!(p.assemble("piano", "春天").unwrap(), "piano<sep>春天");
+        for (a, b, field) in [
+            ("piano", "  ", "instructions"),
+            ("", "lyrics", "input"),
+            ("a<sep>b", "c", "input"),
+            ("a", "b<sep>", "instructions"),
+        ] {
+            assert!(p.assemble(a, b).unwrap_err().to_string().contains(field));
+        }
+    }
+
+    #[test]
+    fn config_driven_program_reproduces_caption_and_lyrics_contract() {
+        let processor: PromptProcessor = serde_json::from_str(
+            r#"{
+              "max_input_tokens": 5000,
+              "max_output_units": 9000,
+              "state_advance_units": 1,
+              "guidance_rows": {
+                "unconditional_token_id": 151654,
+                "replace_from": 1,
+                "preserve_trailing": 2
+              },
+              "segments": [
+                {"literal":"<c>"},
+                {"field":"instructions","transforms":[
+                  {"kind":"rewrite_delimited_tags","open":"<|","close":"|>"},
+                  {"kind":"strip_markdown"},
+                  {"kind":"collapse_newlines"}
+                ]},
+                {"literal":"</c><l>"},
+                {"field":"input","transforms":[
+                  {"kind":"keep_leading_bracket_tags"},
+                  {"kind":"replace","from":"] ","to":"]\n"},
+                  {"kind":"replace","from":" [","to":"\n["},
+                  {"kind":"replace","from":" ^ ","to":"\n"},
+                  {"kind":"lowercase_bracket_tags"},
+                  {"kind":"prefix","value":"[start]\n"}
+                ]},
+                {"literal":"</l>"}
+              ]
+            }"#,
+        )
+        .expect("processor");
+        let prompt = processor
+            .assemble(
+                "[VERSE] text discarded\nHello [CHORUS]\nWorld",
+                "## Genre\n<|BPM 96|>\n\n**Warm**",
+            )
+            .expect("assembly");
+        assert_eq!(
+            prompt,
+            "<c>Genre\nBPM is 96\nWarm</c><l>[start]\n[verse]\nHello\n[chorus]\nWorld</l>"
+        );
+        let rows = processor
+            .token_rows(vec![10, 11, 12, 13, 14])
+            .expect("guidance rows");
+        assert_eq!(
+            rows,
+            vec![vec![10, 11, 12, 13, 14], vec![10, 151654, 151654, 13, 14]]
+        );
+        assert_eq!(processor.state_advance_units, 1);
+    }
+}
