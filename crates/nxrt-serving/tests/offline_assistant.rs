@@ -337,3 +337,70 @@ async fn committed_pcm_outlives_the_host_and_failed_windows_never_escape() -> an
     }
     Ok(())
 }
+
+#[tokio::test]
+async fn decision_set_resident_rejects_wrong_revision_and_retries() -> anyhow::Result<()> {
+    use nxrt_engine::application::{TensorPacket, TensorRegistry};
+    use nxrt_session::Tensor;
+    let root = tempfile::tempdir()?;
+    let fixtures = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/decision_sets");
+    for name in ["model.onnx.textproto", "tokenizer.json"] {
+        std::fs::copy(fixtures.join(name), root.path().join(name))?;
+    }
+    std::fs::write(
+        root.path().join("inference_metadata.yaml"),
+        include_str!("../../../specs/contracts/examples/decision.yaml"),
+    )?;
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let select = |version| {
+        host.inspect_package(root.path(), &TensorRegistry::default())?
+            .resolve(Some("decide"), ("pkg.nxrt.decision", version))
+    };
+    assert!(select(1).is_err());
+    let model = select(4)?.finite().await?;
+    let packet = |bytes: &[u8]| {
+        TensorPacket::copy(&Tensor::from_raw(
+            nxrt_model_io::DataType::Uint8,
+            vec![bytes.len()],
+            bytes,
+        )?)
+    };
+    let run = |questions: TensorPacket| {
+        model.run(
+            vec![
+                ("state".into(), packet(br#""hello""#).unwrap()),
+                ("questions".into(), questions),
+            ],
+            vec![
+                "option_counts".into(),
+                "prompt_tokens".into(),
+                "probabilities".into(),
+            ],
+        )
+    };
+    assert!(run(packet(b"[]")?).await.is_err());
+    let questions = br#"[
+        {"type":"choice","instructions":"world","criteria":{"a":"hello","b":"world"}},
+        {"type":"score","instructions":"world","criteria":["hello","world","the"]},
+        {"type":"noul","instructions":"world","criteria":{"false":"hello","true":"world"}}
+    ]"#;
+    let results = run(packet(questions)?).await?;
+    assert_eq!(results[0].tensor().to_vec_i64(), [2, 3, 2]);
+    assert_eq!(results[1].tensor().to_vec_i64(), [15]);
+    let probabilities = results[2].tensor().to_vec_f32();
+    assert_eq!(probabilities.len(), 7);
+    for row in [
+        &probabilities[..2],
+        &probabilities[2..5],
+        &probabilities[5..],
+    ] {
+        assert!((row.iter().sum::<f32>() - 1.0).abs() < 1e-6);
+    }
+    model.unload().await?;
+    assert!(run(packet(questions)?).await.is_err());
+    host.shutdown().await
+}

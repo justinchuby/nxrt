@@ -3,29 +3,11 @@ use super::*;
 use crate::{DecisionPieceText, DecisionSetMediaOrder, DecisionVariants, TensorContract};
 use std::collections::BTreeSet;
 
-pub(super) fn resolve_set_contract(
+pub(super) fn validate_recipe(
     name: &str,
-    profile: &crate::TaskProfile,
     spec: &DecisionSpec,
-    workflow: &crate::WorkflowSpec,
-    used: &mut BTreeSet<String>,
-) -> Result<Option<(String, usize)>, DecisionContractError> {
-    let Some(set) = &spec.set else {
-        return Ok(None);
-    };
-    if workflow.storage_policy != crate::WorkflowStoragePolicy::PrivateHost {
-        return Err(invalid(format!(
-            "profiles.{name}.decision.set requires pipeline.workflow.storage_policy: private_host; declare the actual private Host invocation storage capability"
-        )));
-    }
-    if workflow.has_state()
-        || !workflow.effects.is_empty()
-        || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly
-    {
-        return Err(invalid(format!(
-            "profiles.{name}.decision.set requires a stateless commit_only workflow without external effects; expose a separate decision-head workflow"
-        )));
-    }
+    set: &crate::DecisionSetSpec,
+) -> Result<(), DecisionContractError> {
     if spec.variants != DecisionVariants::Direct {
         return Err(invalid(format!(
             "profiles.{name}.decision.set currently requires variants: direct; author calibration/ensembling in the actual set workflow"
@@ -86,6 +68,33 @@ pub(super) fn resolve_set_contract(
             }
         }
     }
+    Ok(())
+}
+
+pub(super) fn resolve_set_contract(
+    name: &str,
+    profile: &crate::TaskProfile,
+    spec: &DecisionSpec,
+    workflow: &crate::WorkflowSpec,
+    used: &mut BTreeSet<String>,
+) -> Result<Option<(String, usize)>, DecisionContractError> {
+    let Some(set) = &spec.set else {
+        return Ok(None);
+    };
+    if workflow.storage_policy != crate::WorkflowStoragePolicy::PrivateHost {
+        return Err(invalid(format!(
+            "profiles.{name}.decision.set requires pipeline.workflow.storage_policy: private_host; declare the actual private Host invocation storage capability"
+        )));
+    }
+    if workflow.has_state()
+        || !workflow.effects.is_empty()
+        || workflow.publication_mode != crate::WorkflowPublicationMode::CommitOnly
+    {
+        return Err(invalid(format!(
+            "profiles.{name}.decision.set requires a stateless commit_only workflow without external effects; expose a separate decision-head workflow"
+        )));
+    }
+    validate_recipe(name, spec, set)?;
     let names = set.inputs.names();
     for endpoint in names {
         if endpoint.is_empty() || !used.insert(endpoint.to_owned()) {

@@ -106,6 +106,19 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                             "duplicate target",
                         );
                         rejects(
+                            &source.replace("label_tokens", "offered"),
+                            "distinct dynamic",
+                        );
+                        rejects(&source.replace("- world", "- ''"), "nonempty");
+                        rejects(
+                            &source.replace("variants: direct", "variants: reverse_average"),
+                            "variants: direct",
+                        );
+                        rejects(
+                            &source.replace("option: 4, answer: 5", "option: 4, answer: 4"),
+                            "distinct",
+                        );
+                        rejects(
                             &source.replace("[questions, 32]", "[questions, 31]"),
                             "results",
                         );

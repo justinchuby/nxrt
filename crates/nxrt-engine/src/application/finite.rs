@@ -185,8 +185,9 @@ fn program_io(
     Ok(io)
 }
 
-pub(crate) fn finite_driver_id(contract: &str) -> Option<&'static str> {
-    match contract {
+pub(crate) fn finite_driver_id(contract: &str) -> Option<(&'static str, u32)> {
+    let name = match contract {
+        nxrt_metadata::program::DECISION_SET => return Some((crate::decision::ID, 4)),
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
         nxrt_metadata::program::text_decision::CONTRACT => Some(crate::decision::ID),
@@ -195,7 +196,8 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<&'static str> {
         super::text::CONTRACT => Some(super::text::ID),
         super::synthesis::CONTRACT => Some(super::synthesis::ID),
         _ => None,
-    }
+    }?;
+    Some((name, 1))
 }
 
 /// Validate application roles against the same ports used by direct execution.
@@ -238,6 +240,9 @@ pub(crate) fn finite_interface(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
+        nxrt_metadata::program::DECISION_SET => Ok(super::Interface::DecisionSet(Box::new(
+            serde_json::from_value(serde_json::to_value(params)?)?,
+        ))),
         nxrt_metadata::program::text_decision::CONTRACT => Ok(super::Interface::Decision(
             Box::new(serde_json::from_value(serde_json::to_value(params)?)?),
         )),

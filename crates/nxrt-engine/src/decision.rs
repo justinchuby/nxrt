@@ -18,6 +18,7 @@ mod set_layout;
 pub use input::DecisionQuestion;
 pub use set::{
     DecisionBatchAnswer, DecisionBatchQuestion, DecisionBatchRequest, DecisionBatchResult,
+    DecisionSetModel,
 };
 use std::{collections::BTreeMap, num::NonZeroUsize};
 

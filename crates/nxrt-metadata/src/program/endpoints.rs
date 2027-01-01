@@ -2,12 +2,11 @@
 use super::{assets::decode, check::error, *};
 use crate::{
     MetadataError,
-    schema::{DecisionSetSpec, TokenizerFacts},
+    schema::{DecisionSpec, TokenizerFacts},
 };
-use std::collections::BTreeSet;
 
 pub(super) const TOOLS: &str = "pkg.nxrt.chat.tools@1";
-pub(super) const DECISION: &str = "pkg.nxrt.decision@4";
+pub const DECISION_SET: &str = "pkg.nxrt.decision@4";
 
 #[derive(Deserialize)]
 struct Tools {
@@ -65,19 +64,21 @@ pub(super) fn tools(
     Ok(t.tokenizer)
 }
 
-#[derive(Deserialize)]
-struct Decision {
-    tokens: String,
-    tokenizer: TokenizerFacts,
-    set: DecisionSetSpec,
-    results: Results,
-    max_options: std::num::NonZeroUsize,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DecisionSetBinding {
+    pub tokens: String,
+    pub tokenizer: TokenizerFacts,
+    pub results: DecisionSetResults,
+    #[serde(flatten)]
+    pub policy: DecisionSpec,
 }
-#[derive(Deserialize)]
-struct Results {
-    probabilities: String,
-    label_logits: String,
-    prompt_tokens: String,
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct DecisionSetResults {
+    pub probabilities: String,
+    pub label_logits: String,
+    pub prompt_tokens: String,
 }
 
 pub(super) fn decision(
@@ -87,19 +88,13 @@ pub(super) fn decision(
     field: &str,
 ) -> Result<TokenizerFacts, MetadataError> {
     let program = entry(doc, view, field)?;
-    let d: Decision = decode(params, field)?;
-    let inputs = &d.set.inputs;
-    let mut seen = BTreeSet::from([d.tokens.as_str()]);
-    for name in inputs.names() {
-        if !seen.insert(name) {
-            return Err(error(format!(
-                "{field}.set.inputs: duplicate target {name:?}, bind distinct structural ports"
-            )));
-        }
-    }
-    if d.set.labels.len() != d.max_options.get() || d.set.labels.iter().any(String::is_empty) {
+    let d: DecisionSetBinding = decode(params, field)?;
+    if view.inputs.is_some()
+        || view.outputs.is_some()
+        || program.publication != Publication::CommitOnly
+    {
         return Err(error(format!(
-            "{field}.set.labels: supply one nonempty label per admitted option"
+            "{field}: bind a commit_only set program through parameters"
         )));
     }
     let width = d
@@ -111,11 +106,19 @@ pub(super) fn decision(
                 "{field}.tokenizer: supply a positive vocabulary size and local artifacts"
             ))
         })?;
+    crate::decision::DecisionContract::set_program(&d, program)
+        .map_err(|e| error(format!("{field}: {e}")))?;
+    let inputs = &d
+        .policy
+        .set
+        .as_ref()
+        .ok_or_else(|| error(format!("{field}: missing set")))?
+        .inputs;
     let input = |name: &str, dtype, rank| {
         program
             .inputs
             .get(name)
-            .filter(|p| p.dtype == dtype && p.shape.len() == rank)
+            .filter(|p| p.dtype == dtype && p.shape.len() == rank && p.default.is_none())
             .map(|p| p.shape.as_slice())
             .ok_or_else(|| {
                 error(format!(
@@ -130,6 +133,16 @@ pub(super) fn decision(
     let questions = input(&inputs.answer_positions, Int64, 1)?[0].clone();
     let labels = input(&inputs.label_ids, Int64, 2)?;
     let offered = labels[0].clone();
+    let axes = [&sequence, &questions, &offered, &labels[1]];
+    if axes
+        .iter()
+        .enumerate()
+        .any(|(index, axis)| !matches!(axis, Dim::Symbol(_)) || axes[..index].contains(axis))
+    {
+        return Err(error(format!(
+            "{field}: bind distinct dynamic sequence, question, option and label axes"
+        )));
+    }
     if tokens[0] != Fixed(1)
         || input(&inputs.token_spans, Int64, 2)? != [sequence.clone(), Fixed(4)]
         || input(&inputs.attention_bias, Float32, 4)?
@@ -151,7 +164,11 @@ pub(super) fn decision(
         (d.results.prompt_tokens, Int64, vec![]),
     ] {
         if !program.outputs.get(&name).is_some_and(|p| {
-            p.dtype == dtype && p.shape == shape && !p.optional && p.family == Family::Materialized
+            p.dtype == dtype
+                && p.shape == shape
+                && !p.optional
+                && p.protocol.is_none()
+                && p.family == Family::Materialized
         }) {
             return Err(error(format!(
                 "{field}.results: bind {name:?} to a required materialized {dtype:?} output with shape {shape:?}"

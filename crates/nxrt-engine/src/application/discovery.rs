@@ -41,6 +41,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    DecisionSet(Box<nxrt_metadata::program::DecisionSetBinding>),
     Decision(Box<nxrt_metadata::program::text_decision::TextDecision>),
     Embedding(nxrt_metadata::program::embedding::Embedding),
     Entailment(EntailmentInterface),
@@ -367,8 +368,8 @@ impl InspectedModel {
             };
             let (contract, version, inspect) = if id == acoustic::CONTRACT {
                 (acoustic::ID, 1, None)
-            } else if let Some(name) = super::finite_driver_id(id) {
-                (name, 1, None)
+            } else if let Some((name, revision)) = super::finite_driver_id(id) {
+                (name, revision, None)
             } else if id == speech::CONTRACT {
                 (paired::ID, 1, None)
             } else if id == nxrt_metadata::program::SPECULATION {
@@ -728,6 +729,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    DecisionSet(Box<crate::decision::DecisionSetModel>),
     Decision(Box<crate::decision::DecisionModel>),
     Embedding(Box<EmbeddingModel>),
     Entailment(Box<EntailmentModel>),
@@ -759,6 +761,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::DecisionSet(model) => model.run(inputs, outputs),
             Self::Decision(model) => model.run(inputs, outputs),
             Self::Embedding(model) => model.run(inputs, outputs),
             Self::Entailment(model) => model.run(inputs, outputs),
@@ -828,6 +831,10 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" | "nxrt.projection" => self.prepare_tensors().map(FiniteModel::Tensors),
+            crate::decision::ID if self.descriptor().version == 4 => self
+                .prepare_decision_set()
+                .map(Box::new)
+                .map(FiniteModel::DecisionSet),
             crate::decision::ID => self
                 .prepare_decision()
                 .map(Box::new)
@@ -1077,9 +1084,47 @@ impl Selection {
         Ok((binding, assembly, target))
     }
 
+    pub fn prepare_decision_set(self) -> Result<crate::decision::DecisionSetModel> {
+        ensure!(
+            self.descriptor().contract == crate::decision::ID && self.descriptor().version == 4,
+            "select a decision set interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::DecisionSet(binding),
+        } = availability
+        else {
+            bail!("select a supported decision set")
+        };
+        let super::TensorEntry::Program(key) = &target else {
+            bail!("select a decision program")
+        };
+        let program = &assembly
+            .product
+            .metadata()
+            .context("missing decision declaration")?
+            .declaration()
+            .document()
+            .programs[key];
+        let contract = nxrt_metadata::decision::DecisionContract::set_program(&binding, program)?;
+        let tokenizer =
+            nxrt_model_io::program::decision_set_tokenizer(&assembly.product, &binding)?;
+        let model = assembly.tensors(target)?;
+        let super::Backend::Program(owner) = &model.0.backend else {
+            bail!("select a decision program")
+        };
+        Ok(crate::decision::DecisionSetModel::bind(
+            contract,
+            binding.tokens,
+            tokenizer,
+            owner.resources.clone(),
+            model,
+        ))
+    }
+
     pub fn prepare_decision(self) -> Result<crate::decision::DecisionModel> {
         ensure!(
-            self.descriptor().contract == crate::decision::ID,
+            self.descriptor().contract == crate::decision::ID && self.descriptor().version == 1,
             "select the text decision interface"
         );
         let (assembly, target, availability) = self.driver_program()?;
@@ -1453,6 +1498,10 @@ impl InspectedModel {
         self.resolve(None, Some((text::ID, 1)))?.prepare_text()
     }
 
+    pub fn prepare_decision_set(self) -> Result<crate::decision::DecisionSetModel> {
+        self.resolve(None, Some((crate::decision::ID, 4)))?
+            .prepare_decision_set()
+    }
     pub fn prepare_decision(self) -> Result<crate::decision::DecisionModel> {
         self.resolve(None, Some((crate::decision::ID, 1)))?
             .prepare_decision()
@@ -1499,6 +1548,43 @@ impl InspectedModel {
 /// Proven finite tensor interface. Independent calls have fresh private state.
 pub struct TensorModel(pub(crate) ApplicationModel);
 impl TensorModel {
+    pub(crate) fn call_host(
+        &mut self,
+        values: Vec<(String, nxrt_model_io::Value)>,
+        control: &crate::GenerationControl,
+    ) -> Result<crate::pipeline::PipelineTensors> {
+        let super::Backend::Program(owner) = &self.0.backend else {
+            bail!("select a tensor program")
+        };
+        let super::PublicPlan::Tensor { entry, .. } = &owner.plan else {
+            bail!("select a tensor program")
+        };
+        let entry = entry.clone();
+        let allocator = owner.runtime.allocator();
+        let budget = owner.finite_budget();
+        let feeds = values
+            .into_iter()
+            .map(|(key, value)| {
+                let tensor =
+                    crate::pipeline::value_to_native_tensor("program", &key, &value, &allocator)?;
+                Ok((key, tensor))
+            })
+            .collect::<Result<_>>()?;
+        self.0
+            .call(&entry, feeds, budget, &|| control.cancellation_requested())?
+            .values
+            .into_iter()
+            .map(|(key, value)| {
+                let tensor = match std::sync::Arc::try_unwrap(value) {
+                    Ok(v) => v,
+                    Err(v) => v.try_clone()?,
+                };
+                let value = crate::pipeline::native_tensor_to_value("program", &key, tensor)?;
+                Ok((key, value))
+            })
+            .collect()
+    }
+
     fn arguments(
         io: &ApplicationIo,
         inputs: &[(&str, &nxrt_session::Tensor)],

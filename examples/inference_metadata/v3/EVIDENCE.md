@@ -124,9 +124,11 @@ With the driver disabled it checks frame counts and replay of all score bytes.
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
 and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
 The tools case uses an identity graph.
-The decision case uses the repository's packed head. Neither executes an
-application driver. The two-write scatter fixture uses a single head with
-one scalar per position. These results establish tensor behavior only.
+The decision case uses the repository's packed head. These catalogue probes
+exercise tensor behavior only, as does the two-write scatter fixture with
+one scalar per position. A separate [SDK test](../../../crates/nxrt-engine/src/decision/set/tests.rs)
+runs the decision driver with joint bidirectional and packed causal attention,
+comparing the three probability rows and total usage against an F64 oracle.
 
 | Document | Program | Structure | First dependency | Resolved | Native CPU | Parity |
 | --- | --- | --- | --- | --- | --- | --- |

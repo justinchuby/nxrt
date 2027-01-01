@@ -34,6 +34,14 @@ pub struct EncodedMediaInput {
     encoded_bytes: Option<usize>,
 }
 impl EncodedMediaInput {
+    pub(crate) fn program_bytes(endpoint: String, encoded_bytes: Option<usize>) -> Self {
+        Self {
+            endpoint,
+            encoded_bytes,
+            required: true,
+        }
+    }
+
     pub fn endpoint(&self) -> &str {
         &self.endpoint
     }
