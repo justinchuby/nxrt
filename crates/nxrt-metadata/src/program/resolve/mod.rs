@@ -84,6 +84,7 @@ pub struct ResolvedPackage {
     checked: CheckedDocument,
     components: Vec<(String, Outcome<Signature>)>,
     programs: Names<Outcome<TypedPlan>>,
+    guards: Names<(String, usize, Instruction)>,
     views: Names<Outcome<()>>,
     extensions: Names<Outcome<()>>,
 }
@@ -112,6 +113,25 @@ impl ResolvedPackage {
             })?
             .as_ref()
             .map_err(Clone::clone)
+    }
+
+    /// Apply the selected interface's runtime constraints to its private
+    /// instance. Ordinary program preparation never installs an optional guard.
+    pub fn bind_interface(&mut self, key: &str) -> Outcome<()> {
+        self.views
+            .get(key)
+            .ok_or_else(|| Issue::Invalid(format!("unknown interface {key:?}")))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        if let Some((role, index, guard)) = self.guards.remove(key) {
+            let plan = self
+                .programs
+                .get_mut(&role)
+                .and_then(|p| p.as_mut().ok())
+                .ok_or_else(|| Issue::Invalid(format!("missing resolved program {role:?}")))?;
+            plan.body.insert(index, guard);
+        }
+        Ok(())
     }
 
     pub fn projection(&self, id: &str) -> Outcome<(&Interface, &TypedPlan)> {
@@ -247,6 +267,7 @@ impl CheckedDocument {
             .map_err(|e: Issue| e.at(&format!("programs.{key}")));
             programs.insert(key.clone(), optional(plan, false)?);
         }
+        let mut guards = Names::new();
         let mut views = Names::new();
         for (key, view) in &doc.interfaces {
             let result = (|| {
@@ -256,6 +277,12 @@ impl CheckedDocument {
                     .chain(view.programs.iter().flat_map(|roles| roles.values()))
                 {
                     let plan = programs[role].as_ref().map_err(Clone::clone)?;
+                    if let Some(binding) = self.graph_acceptance(key)
+                        && let Some(guard) = binding.prove(plan, &components)?
+                    {
+                        // The validated proposal is produced by the first instruction.
+                        guards.insert(key.clone(), (role.clone(), 1, guard));
+                    }
                     if let Some(contract @ (crate::application::REGULAR_GRID | endpoints::DECISION | SPECULATION)) = view.contract.as_deref() {
                         for id in &plan.components {
                             let (component, signature) = &components[id.0];
@@ -284,6 +311,7 @@ impl CheckedDocument {
             checked: self,
             components,
             programs,
+            guards,
             views,
             extensions,
         })

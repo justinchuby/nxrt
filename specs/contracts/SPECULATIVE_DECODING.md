@@ -16,6 +16,22 @@ references are static proof obligations. Trace the specified accepted
 output to the actual public emit. Reject mismatches. Never sample again.
 A distribution-preserving claim requires evidence for acceptance and RNG.
 
+The Native SDK supports one required int64 prompt matrix and one int64
+`tokens` matrix with the same batch. After function expansion, two
+stateless, effect-free graph calls share the prompt. One int64 draft
+matrix flows directly to the verifier. The final emit must use the named
+verifier output. Check fixed proposal widths at resolution. Check symbolic
+widths in `1..=max_proposal_width` before verification on the selected
+interface only. The optional driver's constraints do not modify a separately
+prepared tensor program.
+
+Use `inspected.prepare_accepted_tokens()?.run(&prompt)` for typed execution.
+For dynamic execution, select the interface and call `prepare_finite()`.
+Pass the declared prompt port and request `tokens` when running the model.
+Both APIs consume graph-selected IDs.
+The reader checks data flow. It cannot prove the verifier's probability
+law from `distribution_preserving: true`.
+
 ## Two program roles
 
 ```text
@@ -110,9 +126,9 @@ and the exact column count against draft scores. Both the mapping and
 `shared_weight` are package-relative dependencies. The driver requires a
 nonempty weight asset and leaves embedding lookup to the graph.
 
-The Rust driver handles one row, greedy selection, host int64 tokens and
-float16 or float32 scores. Graph acceptance and stochastic acceleration
-remain outside this implementation.
+The split-role Rust driver handles one row, greedy selection, host int64
+tokens and float16 or float32 scores. Stochastic acceleration remains
+unsupported.
 
 ### Stochastic acceleration
 

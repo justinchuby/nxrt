@@ -74,6 +74,10 @@ impl Environment for NativeDrivers {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
         }
+        if contract == SPECULATION && view.program.is_some() {
+            // The checked document owns the single-program binding.
+            return Ok(());
+        }
         if contract == SPECULATION {
             return crate::application::speculation::Roles::read(view, programs)
                 .map(|_| ())
@@ -407,6 +411,9 @@ impl ProgramRuntime {
         crate::pipeline::ProgramAudio::bind(self.resolved.declaration(), key)
     }
 
+    pub(crate) fn bind_interface(&mut self, key: &str) -> Result<()> {
+        Ok(self.resolved.bind_interface(key)?)
+    }
     pub fn package(&self) -> &ResolvedPackage {
         &self.resolved
     }

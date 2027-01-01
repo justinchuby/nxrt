@@ -42,6 +42,7 @@ pub enum Interface {
     Synthesis(SynthesisInterface),
     Text(TextInterface),
     Speculation(Box<speculation::Roles>),
+    AcceptedTokens(nxrt_metadata::program::GraphAcceptance),
 }
 
 #[derive(Debug, Serialize)]
@@ -366,6 +367,9 @@ impl InspectedModel {
                             .map(|roles| Interface::Speech(roles.profile.into()));
                     }
                     if id == nxrt_metadata::program::SPECULATION {
+                        if let Some(binding) = inspection.declaration().graph_acceptance(key) {
+                            return Ok(Interface::AcceptedTokens(binding.clone()));
+                        }
                         return speculation::Roles::read(view, &doc.programs)
                             .map(Box::new)
                             .map(Interface::Speculation);
@@ -752,6 +756,9 @@ impl Selection {
                 .prepare_entailment()
                 .map(Box::new)
                 .map(FiniteModel::Entailment),
+            speculation::ID => self
+                .prepare_accepted_tokens()
+                .map(|m| FiniteModel::Registered(Box::new(m))),
             feedback::ID => self.prepare_feedback(),
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
@@ -830,6 +837,31 @@ impl Selection {
             },
             assembly.resources,
         )
+    }
+
+    pub fn prepare_accepted_tokens(self) -> Result<speculation::AcceptedTokens> {
+        ensure!(
+            matches!(
+                &self.descriptor().availability,
+                Availability::NeedsPreparation {
+                    io: Interface::AcceptedTokens(_)
+                }
+            ),
+            "select graph acceptance, use prepare_speculation for split program roles"
+        );
+        let key = self
+            .descriptor()
+            .entry
+            .clone()
+            .context("select a graph acceptance interface")?;
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::AcceptedTokens(binding),
+        } = availability
+        else {
+            bail!("expected a graph acceptance binding")
+        };
+        speculation::AcceptedTokens::new(assembly.tensors(target)?, binding, &key)
     }
 
     pub fn prepare_speculation(mut self) -> Result<SpeculativeDecoder> {
@@ -1187,6 +1219,11 @@ impl InspectedModel {
     pub fn describe_json(&self) -> Result<String> {
         serde_json::to_string(self.descriptors())
             .context("serialize inspected application interfaces")
+    }
+
+    pub fn prepare_accepted_tokens(self) -> Result<speculation::AcceptedTokens> {
+        self.resolve(None, Some((speculation::ID, 1)))?
+            .prepare_accepted_tokens()
     }
 
     pub fn prepare_speculation(self) -> Result<SpeculativeDecoder> {

@@ -271,3 +271,6 @@ fn chained_roles_require_public_exports() -> Result<()> {
 
 #[path = "chained_tests.rs"]
 mod chained;
+
+#[path = "acceptance_tests.rs"]
+mod acceptance;

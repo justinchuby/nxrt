@@ -319,6 +319,19 @@ impl<'a> Frame<'a> {
         for op in block {
             self.tick()?;
             match op {
+                Instruction::CheckExtent {
+                    value,
+                    axis,
+                    min,
+                    max,
+                    field,
+                } => {
+                    let extent = self.get(*value)?.shape[*axis];
+                    ensure!(
+                        (*min..=*max).contains(&extent),
+                        "{field}: axis {axis} extent {extent} outside {min}..={max}"
+                    );
+                }
                 Instruction::Invoke {
                     component,
                     inputs,
