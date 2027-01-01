@@ -875,6 +875,11 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
         (1, 64, 6),
         (3, 64, 6),
         (3, 512, 6),
+        // Single row tile with two and four subgroups per output slice.
+        // Cover an incomplete K iteration and both sides of the width limit.
+        (2, 1056, 1026),
+        (3, 4128, 2048),
+        (4, 4128, 2050),
         (17, 64, 6),
         // Split K over eight subgroups. Cover complete and partial K
         // iterations, then a padded output slice with a linked bias.

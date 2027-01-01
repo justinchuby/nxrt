@@ -1065,3 +1065,45 @@ from 40 to 3,128 bytes. Both had five median command submissions and
 zero explicit output copies. The new path avoids host processing of
 the full score row on eligible steps. This does not establish a
 reduction in bus traffic on unified memory.
+
+### Split K for medium-width Q8_0 projections
+
+Use the [sampling benchmark](qwen4-sampling.md) at 5971641fd and
+replace only the release Drift plugin. For a single tile of two to
+four rows, allow split K up to 512 four-column slices. At 128 or more
+32-element blocks, allow four subgroups across that range. Keep the
+existing eight-subgroup choice for narrow, deep projections and check
+the device thread limit before each split. Multiple tiles and wider
+outputs expose more independent work. Single-row decoding is unchanged.
+Changing the FP32 reduction order can affect rounding.
+
+Reproduce the [separate GPU timing check](qwen4-sampling.md#separate-gpu-timing-check)
+with the connected loop disabled. Each run measures 48 warm three-row
+verification calls. In the initial sweep, reordering Q8 loads for reuse
+measured 10.026 ms median and using two subgroups per workgroup for
+unsplit projections measured 9.955 ms. Two routed Q4_K gate variants
+using wider loads or vector shifts both exceeded 10.1 ms. Retaining
+the old four-subgroup cutoff while expanding the two-subgroup range
+measured 9.869 ms. Only the expanded multirow split with the higher
+four-subgroup cutoff is included here.
+
+| Plugin | Median ms | p95 ms | Maximum ms | Above 10 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Before | 9.965 | 10.060 | 10.083 | 10 |
+| After | 9.848 | 9.965 | 9.980 | 0 |
+| After repeat | 9.800 | 9.890 | 9.924 | 0 |
+| Before repeat | 9.928 | 10.011 | 10.055 | 5 |
+
+For end-to-end measurements, restore 96 tokens, turn off tracing and
+set the connected loop limit to the MTP cap. Compare the median of 12 warm Function
+samples per configuration with the pinned baseline above. Each run
+matched the corresponding IDs, publication sizes and proposal counters.
+
+| Profile | Cap | Before → after tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 2 | 156.62 → 157.10 | 49.30 | 653.95 |
+| Greedy | 3 | 165.24 → 169.30 | 49.12 | 610.13 |
+| Thinking | 2 | 146.83 → 148.07 | 107.85 | 749.42 |
+| Thinking | 3 | 130.38 → 132.33 | 107.25 | 825.22 |
+| Non-thinking | 2 | 120.80 → 122.11 | 109.50 | 887.26 |
+| Non-thinking | 3 | 142.17 → 145.04 | 108.90 | 763.54 |
