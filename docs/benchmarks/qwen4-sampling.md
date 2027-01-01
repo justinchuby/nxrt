@@ -95,6 +95,37 @@ for separate comparisons against the same proposal width with the
 connection disabled. The Function and Inline columns here are two ways
 to dispatch the same backend work.
 
+## Connected chat profiles after the two-step sampling change
+
+The [two-step presence sampler](device-verification.md#two-step-presence-sampling)
+lets both recommended profiles use the same ordinary window. This rerun
+uses the 6ee4c84a4 CLI and unchanged c38dcc6f4 Drift plugin. To reproduce
+with the script below, select modes `high` and `off`, keep only plain
+and MTP caps two and three, and set `NXRT_DEVICE_TOKEN_LOOP` to
+`str(cap or 2)`. The draft cap is an upper bound. The ordinary window
+does not generate drafts.
+
+[All 144 warm samples](qwen4-sampling-window.csv) use the same columns
+and timing interval as the original matrix. Each configuration reproduced
+the original token and publication hashes and verification, proposal and
+acceptance counts. First publication and total times are Function medians
+in ms.
+
+| Profile | Strategy | Draft cap | Accepted/proposed | Function tok/s | Inline tok/s | First publication | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | Ordinary | — | — | 144.46 | 144.42 | 95.27 | 753.56 |
+| Thinking | MTP | 2 | 55/73 | 154.10 | 153.92 | 108.12 | 724.63 |
+| Thinking | MTP | 3 | 56/97 | 137.55 | 137.61 | 108.06 | 798.74 |
+| Non-thinking | Ordinary | — | — | 142.52 | 142.46 | 96.57 | 763.81 |
+| Non-thinking | MTP | 2 | 46/78 | 126.92 | 126.96 | 109.79 | 858.34 |
+| Non-thinking | MTP | 3 | 61/92 | 149.90 | 149.77 | 109.19 | 742.36 |
+
+For this question and seed, Thinking at cap two saved 28.93 ms overall
+despite publishing the first token 12.85 ms later. Non-thinking at cap
+three saved 21.45 ms overall with a 12.62 ms delay to first publication.
+At cap two, Non-thinking took 94.53 ms longer than ordinary decoding.
+These comparisons do not establish a default cap for other prompts.
+
 ## Separate GPU timing check
 
 Repeat greedy MTP cap two with six generated tokens,
