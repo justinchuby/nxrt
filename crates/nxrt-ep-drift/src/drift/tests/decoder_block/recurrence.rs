@@ -249,7 +249,15 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
         id
     };
 
-    let conv_x = g.create_value(DataType::Float32, static_shape([1, total_ch, 1]));
+    let input_channels = if permuted { total_ch + 16 } else { total_ch };
+    let conv_input = g.create_value(
+        DataType::Float32,
+        if permuted {
+            static_shape([1, 1, input_channels])
+        } else {
+            static_shape([1, total_ch, 1])
+        },
+    );
     let conv_w = g.create_value(DataType::Float32, static_shape([total_ch, 1, taps]));
     let conv_past = g.create_value(DataType::Float32, static_shape([1, total_ch, history]));
     let la_past = g.create_value(DataType::Float32, static_shape([1, sh, dk, dv]));
@@ -263,11 +271,31 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
     };
     let gate = g.create_value(DataType::Float32, gate_shape);
     for id in [
-        conv_x, conv_w, conv_past, la_past, decay, beta, rms_scale, gate,
+        conv_input, conv_w, conv_past, la_past, decay, beta, rms_scale, gate,
     ] {
         g.add_input(id);
     }
 
+    let conv_x = if permuted {
+        let start = c_i64(&mut g, &[0]);
+        let end = c_i64(&mut g, &[total_ch as i64]);
+        let axis = c_i64(&mut g, &[-1]);
+        let prefix = g.create_value(DataType::Float32, static_shape([1, 1, total_ch]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Slice",
+            vec![Some(conv_input), Some(start), Some(end), Some(axis)],
+            vec![prefix],
+        ));
+        let x = g.create_value(DataType::Float32, static_shape([1, total_ch, 1]));
+        let mut tp = Node::new(NodeId(0), "Transpose", vec![Some(prefix)], vec![x]);
+        tp.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+        g.insert_node(tp);
+        x
+    } else {
+        conv_input
+    };
     let conv_y = g.create_value(DataType::Float32, static_shape([1, total_ch, 1]));
     let conv_present = g.create_value(DataType::Float32, static_shape([1, total_ch, history]));
     let conv_tp = g.create_value(DataType::Float32, static_shape([1, 1, total_ch]));
@@ -485,7 +513,7 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
     let g = crate::drift::graph::replay::planned(g, "LinearAttention")?;
     let exec = crate::drift::graph::compile(&device, &g)?;
-    let cxv: Vec<f32> = (0..total_ch)
+    let cxv: Vec<f32> = (0..input_channels)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.08)
         .collect();
     let cwv: Vec<f32> = (0..total_ch * taps)

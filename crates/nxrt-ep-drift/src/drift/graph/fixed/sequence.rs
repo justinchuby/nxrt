@@ -470,10 +470,13 @@ impl Operator<'_> for State {
             let mut outs = p.outputs().to_vec();
             let conv_present = outs.pop()??;
             p.set_outputs(outs);
+            let x = logical_shape(g, conv_x).ok()?;
+            let prefix =
+                matches!(x.as_slice(), [1, 1, full] if *full > c && i32::try_from(*full).is_ok());
             if c == 0
                 || c % 4 != 0
                 || c > i32::MAX as usize / 4
-                || num(conv_x)? != c
+                || (!prefix && nxrt_ir::checked_numel(&x)? != c)
                 || num(conv_w)? != 4 * c
                 || num(conv_past)? != 3 * c
                 || num(conv_present)? != 3 * c
