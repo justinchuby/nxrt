@@ -1007,7 +1007,23 @@ fn run_probe() -> anyhow::Result<()> {
     } else {
         &prompt[..]
     };
-    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({"scope":"actual_compiled_native_graph_before_forward","placement":placement,"load_wall_s":load_wall_s,"benchmark":benchmark,"provider":provider,"context_ceiling":context.get(),"gguf_kv_storage":gguf_kv_storage,"gguf_packed_activation_preference":packed_preference,"state_inputs":state_inputs,"state_outputs":state_outputs,"planned_prompt_len":prompt.len(),"planned_prompt_ids":reported_prompt_ids,"planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),"operators":operators,"packed_operators":packed,"plugin_partitions":partitions}))?)?;
+    // A requested provider can leave part or all of the graph on CPU.
+    // Keep its identity separate from the actual claims in every run mode.
+    let requested_plugin = match &device {
+        NativeDecodeDevice::Plugin { provider_name, .. } => Some(provider_name.as_str()),
+        _ => None,
+    };
+    plan_file.write_all(&serde_json::to_vec_pretty(&serde_json::json!({
+        "scope":"actual_compiled_native_graph_before_forward",
+        "placement":placement, "load_wall_s":load_wall_s, "benchmark":benchmark,
+        "provider":provider, "requested_plugin":requested_plugin,
+        "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage,
+        "gguf_packed_activation_preference":packed_preference,
+        "state_inputs":state_inputs, "state_outputs":state_outputs,
+        "planned_prompt_len":prompt.len(), "planned_prompt_ids":reported_prompt_ids,
+        "planned_teacher_forced_id":(!greedy_feedback).then_some(teacher),
+        "operators":operators, "packed_operators":packed, "plugin_partitions":partitions
+    }))?)?;
     plan_file.flush()?;
     if plan_only {
         println!(
@@ -1022,7 +1038,16 @@ fn run_probe() -> anyhow::Result<()> {
     if let Some((warmups, runs, steps)) = benchmark {
         println!(
             "{}",
-            serde_json::json!({"phase":"load", "wall_s":load_wall_s, "placement":placement, "provider":provider, "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage,"gguf_packed_activation_preference":packed_preference, "prompt_len":prompt.len(), "warmups":warmups,"runs":runs,"decode_steps":steps,"greedy_feedback":greedy_feedback,"prompt_ids":reported_prompt_ids})
+            serde_json::json!({
+                "phase":"load", "wall_s":load_wall_s, "placement":placement,
+                "provider":provider, "requested_plugin":requested_plugin,
+                "compiled_plugin_partitions":partitions.len(),
+                "context_ceiling":context.get(), "gguf_kv_storage":gguf_kv_storage,
+                "gguf_packed_activation_preference":packed_preference,
+                "prompt_len":prompt.len(), "warmups":warmups, "runs":runs,
+                "decode_steps":steps, "greedy_feedback":greedy_feedback,
+                "prompt_ids":reported_prompt_ids
+            })
         );
         let sweep = !lengths.is_empty();
         if !sweep {
@@ -1134,18 +1159,13 @@ fn run_probe() -> anyhow::Result<()> {
         // implementations consume identical IDs even if their argmax differs.
         next = vec![teacher];
     }
-    // A plugin request can still leave part or all of the graph on CPU.
-    // Report actual partition count separately from the requested placement.
-    let (scope, requested_plugin) = match &device {
-        _ if ane_mode.is_some() => ("native_ane_actual_checkpoint_forward", None),
-        _ if qnn_target.is_some() => ("native_qnn_actual_checkpoint_forward", None),
-        NativeDecodeDevice::Cpu => ("native_cpu_actual_checkpoint_forward", None),
-        NativeDecodeDevice::Plugin { provider_name, .. } => (
-            "native_plugin_actual_checkpoint_forward",
-            Some(provider_name.as_str()),
-        ),
+    let scope = match &device {
+        _ if ane_mode.is_some() => "native_ane_actual_checkpoint_forward",
+        _ if qnn_target.is_some() => "native_qnn_actual_checkpoint_forward",
+        NativeDecodeDevice::Cpu => "native_cpu_actual_checkpoint_forward",
+        NativeDecodeDevice::Plugin { .. } => "native_plugin_actual_checkpoint_forward",
         NativeDecodeDevice::HybridExperts { .. } => {
-            ("native_hybrid_expert_actual_checkpoint_forward", None)
+            "native_hybrid_expert_actual_checkpoint_forward"
         }
         _ => anyhow::bail!("unsupported checkpoint probe placement {placement}"),
     };
