@@ -6,7 +6,7 @@ The rule
 Every ``static ...TEST_HITS`` / ``...TEST_CALLS`` / ``...TEST_DISPATCHES``
 ``AtomicUsize`` counter in the CPU EP kernel code
 must be read (via ``.load(...)``) inside a ``#[test]`` function in the same
-file. A counter with no test proves nothing — the dispatch path it instruments
+kernel module. A counter with no test proves nothing — the dispatch path it instruments
 is *claimed* to be covered but actually never exercised in CI.
 
 Conversely, every ``fetch_add`` to a ``TEST_HITS`` counter (the dispatch-side
@@ -142,6 +142,37 @@ def find_test_region_lines(text: str) -> set[int]:
     return test_lines
 
 
+# Only follow declared child modules. Directory-wide scanning lets a stale
+# file or a different operator with a similarly named counter satisfy a claim.
+_CHILD_MOD = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod (\w+);", re.MULTILINE)
+
+
+def child_modules(path: Path, text: str) -> list[Path]:
+    directory = path.with_suffix("")
+    return [
+        child
+        for name in _CHILD_MOD.findall(text)
+        if (child := directory / f"{name}.rs").is_file()
+    ]
+
+
+def module_root(path: Path) -> Path:
+    while (parent := path.parent.with_suffix(".rs")).is_file():
+        if path not in child_modules(parent, parent.read_text()):
+            break
+        path = parent
+    return path
+
+
+def test_sources(root: Path) -> str:
+    """Read the declared tests module and its out-of-line test files."""
+    tests = root.with_suffix("") / "tests.rs"
+    if tests not in child_modules(root, root.read_text()):
+        return ""
+    text = tests.read_text()
+    return "\n".join([text, *(child.read_text() for child in child_modules(tests, text))])
+
+
 def check_file(path: Path) -> list[str]:
     """Check one .rs file for counter/test pairing violations."""
     text = path.read_text()
@@ -150,9 +181,13 @@ def check_file(path: Path) -> list[str]:
     # Find all counter declarations
     counters = COUNTER_DECL_RE.findall(text)
     unknown = [n for n in UNKNOWN_SUFFIX_RE.findall(text) if not n.endswith(COUNTER_SUFFIXES)]
-    if not counters and not unknown:
+    fetch_re = re.compile(rf"\b(\w+(?:{_SUFFIX_ALT}))\.fetch_add\s*\(")
+    all_fetch_names = set(fetch_re.findall(re.sub(r"//[^\n]*", "", text)))
+    if not counters and not unknown and not all_fetch_names:
         return []
 
+    root = module_root(path)
+    external_tests = re.sub(r"//[^\n]*", "", test_sources(root))
     rel = path.relative_to(REPO)
 
     # Find test regions (lines inside #[cfg(test)] or #[test])
@@ -173,7 +208,7 @@ def check_file(path: Path) -> list[str]:
                     has_test_read = True
                     break
 
-        if not has_test_read:
+        if not has_test_read and not load_pat.search(external_tests):
             # Find the declaration line for the error message
             for i, line in enumerate(lines):
                 if re.search(rf"^[ \t]*(?:pub(?:\([^)]*\))?\s+)?static\s+{re.escape(counter)}\b", line):
@@ -223,14 +258,14 @@ def check_file(path: Path) -> list[str]:
         )
 
     # Also check: are there fetch_add calls to names that aren't declared?
-    fetch_re = re.compile(rf"\b(\w+(?:{_SUFFIX_ALT}))\.fetch_add\s*\(")
-    all_fetch_names = set(fetch_re.findall(text))
     counter_set = set(counters)
+    if root != path:
+        counter_set.update(COUNTER_DECL_RE.findall(root.read_text()))
     orphan_fetches = all_fetch_names - counter_set
     for name in sorted(orphan_fetches):
         problems.append(
             f"  {rel}: `{name}.fetch_add(...)` found but no matching\n"
-            f"    `static {name}: AtomicUsize` declaration in this file.\n"
+            f"    `static {name}: AtomicUsize` declaration in this file or its kernel root.\n"
             f"    Either declare the counter or remove the stale instrumentation."
         )
 

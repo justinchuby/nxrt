@@ -414,7 +414,7 @@ variant = "generic_borrowed_column_strips"
 platform = "all"
 minimum_tier = "tier3"
 counter = "GENERIC_BORROWED_COLS_TEST_HITS"
-file = "crates/nxrt-ep-cpu/src/kernels/matmul.rs"
+file = "crates/nxrt-ep-cpu/src/kernels/matmul/gemm.rs"
 description = "Generic f32 GEMM parallel column strips borrow source B and caller output rows; only row-reference metadata is allocated, with the existing scalar register tile and K-panel accumulation order"
 
 [[claim]]

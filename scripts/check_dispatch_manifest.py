@@ -83,7 +83,7 @@ import re
 import sys
 from pathlib import Path
 
-from check_dispatch_reachability import COUNTER_TYPE
+from check_dispatch_reachability import COUNTER_TYPE, check_file, child_modules
 
 try:
     import tomllib  # Python 3.11+
@@ -159,7 +159,7 @@ def load_manifest() -> dict:
 def check_counter_in_file(
     counter: str, file_path: Path
 ) -> tuple[bool, bool, str]:
-    """Check if a counter is declared and incremented in the given file.
+    """Check if a counter is declared in the given file and incremented in its implementation.
 
     Returns (declared, incremented, detail_message).
     """
@@ -189,6 +189,12 @@ def check_counter_in_file(
             f"counter `{counter}` not found as a static atomic or thread-local usize counter "
             f"in {file_path.relative_to(REPO)}"
         )
+
+    # Keep declaration ownership exact. A dispatch site may live in a
+    # production child module, but a test increment cannot prove dispatch.
+    for child in child_modules(file_path, text):
+        if child.stem != "tests" and not child.stem.endswith("_tests"):
+            text += "\n" + re.sub(r"//[^\n]*", "", child.read_text())
 
     if "Cell" in declaration["ty"]:
         # A reset or a copy from a different thread-local proves no dispatch.
@@ -492,6 +498,26 @@ def self_test() -> int:
                     f"    got      declared={declared} incremented={incremented}"
                 )
 
+        # A split kernel still needs both a production increment and a test
+        # read. An undeclared file on disk must satisfy neither requirement.
+        source = Path(tmp) / "kernel.rs"
+        module = source.with_suffix("")
+        module.mkdir()
+        source.write_text(local + "mod execute;\n#[cfg(test)]\nmod tests;\n")
+        (module / "tests.rs").write_text("mod coverage;\n")
+        tests = module / "tests"
+        tests.mkdir()
+        read = "#[test]\nfn read() { assert!(C_TEST_HITS.get() > 0); }\n"
+        update = "fn execute() { C_TEST_HITS.set(C_TEST_HITS.get() + 1); }\n"
+        (module / "stale.rs").write_text(update)
+        (tests / "unused.rs").write_text(read)
+        if check_counter_in_file("C_TEST_HITS", source)[1] or not check_file(source):
+            failures.append("Unlinked kernel files satisfied a dispatch check")
+        (module / "execute.rs").write_text(update)
+        (tests / "coverage.rs").write_text(read)
+        if not check_counter_in_file("C_TEST_HITS", source)[1] or check_file(source):
+            failures.append("Linked kernel files failed a dispatch check")
+
     if failures:
         print("dispatch-manifest lint SELF-TEST FAILED:\n")
         print("\n".join(failures))
@@ -501,7 +527,7 @@ def self_test() -> int:
         )
         return 1
 
-    print(f"dispatch-manifest lint self-test: {len(cases)} case(s) passed ✓")
+    print(f"dispatch-manifest lint self-test: {len(cases)} regex cases and split-module checks passed ✓")
     return 0
 
 

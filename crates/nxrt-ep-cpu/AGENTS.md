@@ -127,3 +127,9 @@ of emitted calls independent of the loading pool. Use
 `scripts/check_cpu_ablation.py --q8-selection` on AArch64 FP16+dotprod
 to compare the chosen program with the previous sibling control. Keep
 plan-changing comparisons separate from same-plan kernel timings.
+
+## Module boundaries
+
+Keep the kernel entry point and dispatch policy discoverable from the parent. Separate weight preparation, ISA-specific arithmetic, worker placement and test fixtures. When moving a dispatch probe, keep its manifest declaration path, the lock audit and the reachability check in sync.
+
+Aim for focused modules around 500 lines. Review responsibilities around 1,000 lines and prefer splitting independent concerns above 1,500. For files over 3,000 lines, document why the unit belongs together, such as a generated table or a single shader source. Preserve public paths and keep shared test fixtures under the owning module.
