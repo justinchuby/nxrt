@@ -26,7 +26,7 @@ moves. A generic SDK caller cannot assume them for another package.
 
 ## Catalog caption adapters
 
-- Nano Q4 uses the [paired speech declaration](workflows/nanoFeatures/paired.json).
+- Nano Q4 uses the [v3 paired speech declaration](workflows/nanoFeatures/paired.json).
   Rust binds the pinned graphs, initializes each decoder carry on its declared
   growth axis, and owns the automatic verbatim prompt, 192-step limit,
   tokenizer pairing, feature extraction and timing. The separate

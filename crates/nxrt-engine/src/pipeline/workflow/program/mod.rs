@@ -76,6 +76,11 @@ impl Environment for NativeDrivers {
         if contract == generation::CONTRACT {
             return crate::application::generation::support(view, programs);
         }
+        if contract == crate::transcription::paired::program::CONTRACT {
+            return crate::transcription::paired::program::Roles::read(view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Unavailable(format!("{e:#}")));
+        }
         if contract == crate::transcription::transducer::CONTRACT {
             return crate::transcription::transducer::Profile::read(view, programs)
                 .map(|_| ())

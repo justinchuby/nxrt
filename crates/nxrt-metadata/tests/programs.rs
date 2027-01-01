@@ -55,6 +55,7 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "nanoEncoder"
                     | "nanoDecoder"
                     | "nanoFeatures"
+                    | "nanoFeatures-paired"
                     | "nemo"
                     | "nemo-ctc"
                     | "nemoFeatures"
@@ -71,6 +72,8 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     .join("../../../../mobile/catalog/workflows")
                     .join(if stage == "nemo-ctc" {
                         "nemo/ctc.json".to_owned()
+                    } else if stage == "nanoFeatures-paired" {
+                        "nanoFeatures/paired.json".to_owned()
                     } else if stage == "starlingEncoder-transducer" {
                         "starlingEncoder/transducer.json".to_owned()
                     } else {

@@ -3174,6 +3174,112 @@ graph {
 }
 
 #[test]
+fn paired_speech_checks_roles_axes_and_driver_requirements_before_loading() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    use nxrt_metadata::transcription::paired::ID;
+    let source =
+        include_str!("../../../../../../../mobile/catalog/workflows/nanoFeatures/paired.json");
+    let mut doc: serde_json::Value = serde_json::from_str(source)?;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    let inspect = |doc: &serde_json::Value, disabled: bool| -> anyhow::Result<_> {
+        save(root, doc)?;
+        let mut config = nxrt_engine::EngineConfig::default();
+        if disabled {
+            config.disabled_workflow_drivers.insert(format!("{ID}@1"));
+        }
+        InspectedModel::inspect(root, config)
+    };
+    doc["default"] = json!("decode");
+    inspect(&doc, false)?.resolve(None, Some((ID, 1)))?;
+    for (field, replacement) in [
+        (
+            "/interfaces/encoder_decoder/programs/decode",
+            json!("encode"),
+        ),
+        (
+            "/interfaces/encoder_decoder/parameters/epoch/feedback/cache0",
+            json!(1),
+        ),
+        (
+            "/interfaces/encoder_decoder/parameters/vocab_size",
+            json!(16383),
+        ),
+        ("/interfaces/encoder_decoder/parameters/eos", json!(16384)),
+        (
+            "/interfaces/encoder_decoder/parameters/alignment/component",
+            json!("unknown"),
+        ),
+        (
+            "/interfaces/encoder_decoder/parameters/alignment/classes",
+            json!(14960),
+        ),
+        (
+            "/programs/decode/inputs/encoder_hidden_states/shape/2",
+            json!(32),
+        ),
+    ] {
+        let mut invalid = doc.clone();
+        *invalid.pointer_mut(field).unwrap() = replacement;
+        assert!(
+            inspect(&invalid, false)?
+                .resolve(None, Some((ID, 1)))
+                .is_err(),
+            "{field}"
+        );
+        inspect(&invalid, false)?.resolve(Some("encode"), Some(("nxrt.tensor", 1)))?;
+    }
+    assert!(inspect(&doc, true)?.resolve(None, Some((ID, 1))).is_err());
+    inspect(&doc, true)?.resolve(Some("decode"), Some(("nxrt.tensor", 1)))?;
+    doc["interfaces"]["encoder_decoder"]["requirement"] = json!("required");
+    assert!(
+        inspect(&doc, true)?
+            .resolve(Some("decode"), Some(("nxrt.tensor", 1)))
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the staged paired speech package and 16 kHz samples"]
+fn paired_audio_epochs() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    let root = std::path::PathBuf::from(std::env::var("NXRT_PAIRED")?);
+    let open = || InspectedModel::inspect(&root, Default::default())?.prepare_speech();
+    let mut model = open()?;
+    let pcm = |lang: &str| -> anyhow::Result<Vec<f32>> {
+        let bytes = fs::read(root.join(format!("{lang}.f32")))?;
+        Ok(bytes
+            .chunks_exact(4)
+            .map(|x| f32::from_le_bytes(x.try_into().unwrap()))
+            .collect())
+    };
+    let a = model.encode(&pcm("en")?, 16000)?;
+    let b = model.encode(&pcm("zh")?, 16000)?;
+    let mut first = model.start(&a, Some("en"), None)?;
+    let mut second = model.start(&b, Some("zh"), None)?;
+    while first.stop().is_none() || second.stop().is_none() {
+        model.step(&mut first)?;
+        model.step(&mut second)?;
+    }
+    for (cursor, lang) in [(&first, "en"), (&second, "zh")] {
+        let text = model.text(cursor)?;
+        let units = model.timestamps(cursor)?;
+        eprintln!("{lang}: {text} ({} units)", units.len());
+        assert!(!text.trim().is_empty() && !units.is_empty());
+    }
+    let replay = model.transcribe(&a, Some("en"), None)?;
+    assert_eq!(first.tokens(), replay.tokens());
+    assert_eq!(model.text(&first)?, model.text(&replay)?);
+    drop(model);
+    let mut other = open()?;
+    assert!(other.start(&a, Some("en"), None).is_err());
+    assert!(other.step(&mut first).is_err());
+    assert!(other.text(&replay).is_err());
+    Ok(())
+}
+
+#[test]
 fn transducer_roles_resolve_independently_of_default_and_fail_closed() -> anyhow::Result<()> {
     use nxrt_engine::application::InspectedModel;
     use nxrt_engine::transcription::transducer::ID;

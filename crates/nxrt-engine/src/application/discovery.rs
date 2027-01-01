@@ -6,7 +6,7 @@ use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPackage, interface};
 use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
-use crate::transcription::paired::{SpeechContract, SpeechModel};
+use crate::transcription::paired::{SpeechContract, SpeechModel, program as speech};
 use crate::transcription::transducer::{self, Profile, Transducer};
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
@@ -54,6 +54,23 @@ pub struct SpeechInterface {
     pub timing: &'static str,
 }
 
+impl From<paired::Profile> for SpeechInterface {
+    fn from(p: paired::Profile) -> Self {
+        let rate = p.frontend.sampling_rate as usize;
+        SpeechInterface {
+            required_capacity: p.required_capacity(),
+            decoder: p.decode_program,
+            languages: p.languages.into_keys().collect(),
+            modes: p.modes.into_keys().collect(),
+            default_mode: p.default_mode,
+            sample_rate: p.frontend.sampling_rate,
+            window_samples: p.frontend.max_audio_clip_s * rate,
+            overlap_samples: p.frontend.overlap_chunk_second * rate,
+            delivery: "windowed",
+            timing: "aligned_units_in_source_samples",
+        }
+    }
+}
 use std::path::Path;
 
 #[derive(Debug, Serialize)]
@@ -250,6 +267,8 @@ impl InspectedModel {
                 };
                 let (contract, version, inspect) = if id == acoustic::CONTRACT {
                     (acoustic::ID, 1, None)
+                } else if id == speech::CONTRACT {
+                    (paired::ID, 1, None)
                 } else if id == feedback::CONTRACT {
                     (feedback::ID, 1, None)
                 } else if id == transducer::CONTRACT {
@@ -290,6 +309,10 @@ impl InspectedModel {
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"
                     );
+                    if id == speech::CONTRACT {
+                        return speech::Roles::read(view, &doc.programs)
+                            .map(|roles| Interface::Speech(roles.profile.into()));
+                    }
                     if id == feedback::CONTRACT {
                         use nxrt_metadata::program::resolve::Environment;
                         crate::pipeline::program::NativeDrivers.driver(id, view, &doc.programs)?;
@@ -487,24 +510,9 @@ impl InspectedModel {
         }
         if metadata.extensions.contains_key(paired::ID) {
             let availability = match SpeechContract::read(metadata) {
-                Ok(contract) => {
-                    let p = contract.profile;
-                    let rate = p.frontend.sampling_rate as usize;
-                    Availability::NeedsPreparation {
-                        io: Interface::Speech(SpeechInterface {
-                            required_capacity: p.required_capacity(),
-                            decoder: p.decode_program,
-                            languages: p.languages.into_keys().collect(),
-                            modes: p.modes.into_keys().collect(),
-                            default_mode: p.default_mode,
-                            sample_rate: p.frontend.sampling_rate,
-                            window_samples: p.frontend.max_audio_clip_s * rate,
-                            overlap_samples: p.frontend.overlap_chunk_second * rate,
-                            delivery: "windowed",
-                            timing: "aligned_units_in_source_samples",
-                        }),
-                    }
-                }
+                Ok(contract) => Availability::NeedsPreparation {
+                    io: Interface::Speech(contract.profile.into()),
+                },
                 Err(e) => Availability::Unavailable {
                     field: format!("extensions.{}", paired::ID),
                     reason: format!("{e:#}"),
@@ -940,6 +948,36 @@ impl Selection {
             self.descriptor().contract == paired::ID,
             "select the paired speech interface before preparing speech"
         );
+        let key = self.descriptor().entry.clone();
+        if let Source::Program(inspection) = self.model.package {
+            let key = key.context("select a paired speech interface")?;
+            let assembly = ApplicationModel::assemble_program(
+                *inspection,
+                self.model.config,
+                self.model.proofs,
+            )?;
+            let doc = assembly
+                .product
+                .metadata()
+                .context("missing speech declaration")?
+                .declaration()
+                .document();
+            let roles = speech::Roles::read(&doc.interfaces[&key], &doc.programs)?;
+            return roles.bind(
+                &assembly.product,
+                |entries| {
+                    assembly.steps.prepare(
+                        &assembly.product,
+                        entries,
+                        &assembly.options.resources,
+                        &Default::default(),
+                        Default::default(),
+                        assembly.options.allocator,
+                    )
+                },
+                assembly.resources,
+            );
+        }
         let contract = SpeechContract::read(self.model.package.workflow()?.metadata())?;
         let capacity = contract
             .profile

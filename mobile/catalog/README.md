@@ -18,9 +18,8 @@ encoder, predictor and joiner, and TinyStories use v3.
 For standalone Starling encoding and Cohere decoding, the optional
 `pkg.nxrt.tensor_feedback@1` driver owns one sequence per preparation.
 Use the tensor program directly for explicit cache inputs and outputs.
-The NeMo CTC and Starling transducer packages also use v3.
-Paired speech, RGB classification, segmentation, entailment and synthesis
-still use v2.
+The NeMo CTC, Starling transducer and paired speech packages also use v3.
+RGB classification, segmentation, entailment and synthesis still use v2.
 Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
@@ -160,7 +159,11 @@ The displayed precision is a grid resolution, not an accuracy guarantee.
 Add the original PCM offset including skipped silence, independent of inference latency.
 
 [Swift](../apple/Playground/Cohere.swift) and [Kotlin](../android/playground/src/main/kotlin/ai/nxrt/playground/Cohere.kt)
-prepare the same [paired speech program](workflows/nanoFeatures/paired.json).
+prepare the same [paired speech package](workflows/nanoFeatures/paired.json).
+`pkg.nxrt.speech.encoder_decoder@1` selects two public entries by role.
+Each call to `prepareSpeech` loads both entries and their tokenizers together.
+The direct `encode` and `decode` programs remain available with explicit inputs
+when the optional speech driver is disabled.
 Rust runs the 128-bin log-mel frontend without random dither, the audio
 encoder and a greedy decoder. Nano has no streaming encoder
 cache in this export. Each draft re-encodes the current utterance at 2, 5 and
@@ -171,6 +174,26 @@ words. Compute RTF divides cumulative prediction time (including draft revisions
 by audio consumed through the latest prediction, excluding capture wait and setup.
 An RTF above 1 means inference is behind the input. A full microphone queue
 ends the run with an error.
+
+To reproduce the paired speech test, set `NXRT_COHERE` to the local
+[snapshot](cohere.json) with original paths and `NXRT_TRANSDUCER` to the
+staged package below. Start with a new temporary directory.
+
+```sh
+export NXRT_PAIRED="$(mktemp -d)"
+cp "$NXRT_COHERE"/onnx/encoder_model_q4.onnx{,_data} "$NXRT_PAIRED/"
+cp "$NXRT_COHERE"/onnx/decoder_model_merged_q4.onnx{,_data} "$NXRT_PAIRED/"
+cp "$NXRT_COHERE/tokenizer.json" "$NXRT_PAIRED/"
+cp "$NXRT_COHERE/alignment_tokenizer/tokenizer.json" "$NXRT_PAIRED/alignment_tokenizer.json"
+cp "$NXRT_TRANSDUCER"/{en,zh}.f32 "$NXRT_PAIRED/"
+cp mobile/catalog/workflows/nanoFeatures/paired.json "$NXRT_PAIRED/inference_metadata.json"
+cargo test --release -p nxrt-engine --test state_kv_pages paired_audio_epochs -- --ignored --nocapture
+```
+
+The test interleaves two decoder histories, requests timing for both,
+replays the first clip and rejects cursors and recordings from a different
+preparation. The [program tests](../../crates/nxrt-python/tests/test_program_catalogue.py)
+verify the six pins and compare explicit tensor results.
 
 ### Starling with streaming encoder cache
 
