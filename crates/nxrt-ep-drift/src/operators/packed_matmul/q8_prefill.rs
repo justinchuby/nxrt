@@ -121,7 +121,7 @@ pub(super) fn q8_gate(enabled: bool, row: &str) -> impl std::fmt::Display + '_ {
 }
 
 #[test]
-fn k_projection_balances_rows_without_extra_weight_reads() {
+fn packed_projection_balances_rows_without_extra_weight_reads() {
     for (rows, tile, groups) in [
         (1, 1, 1),
         (4, 4, 1),
@@ -134,6 +134,7 @@ fn k_projection_balances_rows_without_extra_weight_reads() {
         (16, 4, 4),
         (33, 4, 9),
     ] {
+        assert_eq!(projection_rows(rows), (tile, groups));
         let (source, actual) = metal_k_projection(Format::Q4K, rows, 13, 2, 1);
         assert_eq!(actual, groups);
         assert!(source.contains(&format!("float4 acc[{tile}]")));
