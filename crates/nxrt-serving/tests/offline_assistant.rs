@@ -286,3 +286,54 @@ async fn registry_retires_lazy_programs_and_rejects_stale_speech() -> anyhow::Re
     assert!(!render(&voice).await);
     Ok(())
 }
+
+#[tokio::test]
+async fn committed_pcm_outlives_the_host_and_failed_windows_never_escape() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        AudioOutputFormat,
+        application::{TensorRegistry, text},
+        pipeline::program::RevisionId,
+    };
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/programs/speech_pcm_stream");
+    let selected = host
+        .inspect_package(root, &TensorRegistry::default())?
+        .resolve(None, (text::ID, 1))?;
+    let interface = selected
+        .find_audio(
+            AudioOutputFormat::PcmS16Le,
+            nxrt_metadata::MediaDelivery::Streaming,
+        )?
+        .unwrap();
+    let mut owners = selected.text_workers(1.try_into()?).await?;
+    let owner = owners.pop().unwrap();
+    let render = |transaction, bytes| {
+        owner.render_pcm(
+            AudioRender::new(
+                "hello world".into(),
+                String::new(),
+                interface.clone(),
+                bytes,
+            ),
+            RevisionId {
+                lineage: 1,
+                transaction,
+            },
+        )
+    };
+    assert!(render(1, 767).await.is_err());
+    let (format, windows) = render(2, 768).await?;
+    assert_eq!(format.sample_rate_hz(), 48000);
+    assert_eq!(windows.len(), 3);
+    host.shutdown().await?;
+    assert!(render(3, 768).await.is_err());
+    for window in &windows {
+        assert_eq!(window.as_ref().len(), 256);
+        assert_eq!(window.as_ref(), windows[0].as_ref());
+    }
+    Ok(())
+}

@@ -1,6 +1,7 @@
 //! Own one SDK model per serving worker. The pool retains admission, eviction,
 //! package leases and exit accounting for the full lifetime of each owner.
 use super::*;
+use crate::speech::Speech;
 use crate::{media_input::TaskError, speech::SpeechSampling, types::AudioSpeechRequest};
 use nxrt_engine::{
     AudioOutputFormat,
@@ -9,12 +10,15 @@ use nxrt_engine::{
         text::{self, AudioRender, Prompt},
     },
 };
+use nxrt_metadata::MediaDelivery;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 pub(crate) struct ProgramDriver {
     pub workers: WorkerPool,
     pub parallel_policy: WorkerPolicyResolution,
     pub resources: Arc<nxrt_engine::EngineResources>,
-    formats: Vec<(AudioOutputFormat, String)>,
+    formats: Vec<(AudioOutputFormat, MediaDelivery, String)>,
+    next_transaction: AtomicU64,
     capacity: Arc<Semaphore>,
     metrics: Arc<nxrt_engine::execution_metrics::ExecutionMetrics>,
 }
@@ -34,13 +38,15 @@ impl ProgramDriver {
             AudioOutputFormat::PcmS16Le,
             AudioOutputFormat::PcmF32Le,
         ] {
-            if let Some(key) = selected.find_buffered_audio(format)? {
-                formats.push((format, key));
+            for delivery in [MediaDelivery::Buffered, MediaDelivery::Streaming] {
+                if let Some(key) = selected.find_audio(format, delivery)? {
+                    formats.push((format, delivery, key));
+                }
             }
         }
         anyhow::ensure!(
             !formats.is_empty(),
-            "declare a buffered audio interface on the text program"
+            "declare a buffered or streaming audio interface on the text program"
         );
         let depth = config.max_queue_depth;
         anyhow::ensure!(
@@ -86,19 +92,36 @@ impl ProgramDriver {
                     while let Some(command) = rx.blocking_recv() {
                         match command {
                             DriverCommand::Shutdown => break,
-                            DriverCommand::SynthesizeSpeech {
-                                input: SpeechInput::Program(request),
+                            DriverCommand::RenderAudio {
+                                request,
+                                revision,
                                 reply,
                                 mut permit,
                             } => {
                                 permit.start();
                                 let _metrics = crate::metrics::GenerationMetrics::start();
                                 if !reply.is_closed() {
-                                    let _ = reply.send(model.render_audio(request));
+                                    let result = match revision {
+                                        Some(id) => model
+                                            .revision_budget()
+                                            .and_then(|budget| {
+                                                model.render_pcm(
+                                                    request,
+                                                    budget,
+                                                    &|| reply.is_closed(),
+                                                    id,
+                                                )
+                                            })
+                                            .map(|(format, windows)| {
+                                                Speech::Windows(format, windows)
+                                            }),
+                                        None => model.render_audio(request).map(Speech::Buffered),
+                                    };
+                                    let _ = reply.send(result);
                                 }
                             }
                             _ => tracing::error!(
-                                "unexpected command routed to a buffered audio worker"
+                                "unexpected command routed to a program audio worker"
                             ),
                         }
                     }
@@ -113,6 +136,7 @@ impl ProgramDriver {
             parallel_policy,
             resources: factory.resources(),
             formats,
+            next_transaction: AtomicU64::new(1),
             capacity: Arc::new(Semaphore::new(depth)),
             metrics: config.execution_metrics.clone(),
         })
@@ -135,8 +159,13 @@ impl ProgramDriver {
         request: AudioSpeechRequest,
         format: AudioOutputFormat,
         sampling: SpeechSampling,
-    ) -> Result<EncodedAudio, TaskError> {
-        if request.stream {
+    ) -> Result<Speech, TaskError> {
+        if request.stream
+            && !self
+                .formats
+                .iter()
+                .any(|(_, delivery, _)| *delivery == MediaDelivery::Streaming)
+        {
             return Err(TaskError::invalid_request(
                 "buffered-only program, stream=true requires a declared raw streaming PCM output",
             ));
@@ -146,14 +175,19 @@ impl ProgramDriver {
                 "a graph-owned waveform has no token-policy control, omit sampling fields",
             ));
         }
+        let delivery = if request.stream {
+            MediaDelivery::Streaming
+        } else {
+            MediaDelivery::Buffered
+        };
         let interface = self
             .formats
             .iter()
-            .find(|(f, _)| *f == format)
-            .map(|(_, key)| key.clone())
+            .find(|(f, d, _)| *f == format && *d == delivery)
+            .map(|(_, _, key)| key.clone())
             .ok_or_else(|| {
                 TaskError::invalid_request(format!(
-                    "select a declared buffered audio format, {format:?} is unavailable"
+                    "select a declared audio format, {delivery:?} {format:?} is unavailable"
                 ))
             })?;
         let prompt = if request.raw_prompt {
@@ -171,12 +205,28 @@ impl ProgramDriver {
         };
         let max_bytes = usize::try_from(self.resources.snapshot().resolved_limits.host_ram_bytes)
             .unwrap_or(usize::MAX);
-        let input = SpeechInput::Program(AudioRender {
+        let revision = if request.stream {
+            let transaction = self
+                .next_transaction
+                .try_update(Ordering::Relaxed, Ordering::Relaxed, |n| n.checked_add(1))
+                .map_err(|_| {
+                    TaskError::submit(GenerateSubmitError::Failed(DriverFailure::internal(
+                        "audio transaction space exhausted, reload this program",
+                    )))
+                })?;
+            Some(nxrt_engine::pipeline::program::RevisionId {
+                transaction,
+                lineage: self.workers.model_instance().lineage(),
+            })
+        } else {
+            None
+        };
+        let request = AudioRender {
             prompt,
             interface,
             max_bytes,
             max_output_units: request.max_output_units,
-        });
+        };
         let fail = |e| TaskError::submit(generate_submit_worker_error(e));
         let (id, turn) = self.workers.reserve_stateless_turn().map_err(fail)?;
         let admission = self
@@ -190,8 +240,9 @@ impl ProgramDriver {
         let stopped = || TaskError::submit(GenerateSubmitError::DriverStopped);
         let slot = sender.reserve().await.map_err(|_| stopped())?;
         crate::metrics::generation_queued();
-        slot.send(DriverCommand::SynthesizeSpeech {
-            input,
+        slot.send(DriverCommand::RenderAudio {
+            request,
+            revision,
             reply,
             permit,
         });

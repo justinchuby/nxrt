@@ -78,6 +78,15 @@ For raw [audio](AUDIO.md), use `find_audio(format, MediaDelivery::Streaming)`
 before preparation and `TextModel::audio` to bind the selected encoder.
 Commit all windows before irreversible playback.
 
+For playback after a single terminal commit, `TextModel::render_pcm` stages
+the selected output under the caller's event, tensor and aggregate encoded
+byte limits. Each nonempty append on axis 2 yields one interleaved
+`PcmWindow`. Invalid shapes, insufficient capacity or cancellation abort
+the entire batch. An empty finalized response returns its format and zero
+windows. The [Model Host](../../docs/server/RUST_SERVING.md#route-speech)
+and both HTTP routes keep the corresponding Host capacity reserved for
+the lifetime of each window.
+
 ## Independent workers
 
 Use `Selection::text_worker_factory` to pin the product, step bindings,

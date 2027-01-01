@@ -1,0 +1,138 @@
+{
+  "schema_version": "v3",
+  "default": "render",
+  "components": {
+    "sound": {
+      "graph": "render.onnx.textproto"
+    }
+  },
+  "programs": {
+    "render": {
+      "inputs": {
+        "prompt": {
+          "dtype": "int64",
+          "shape": [
+            "batch",
+            "sequence"
+          ]
+        }
+      },
+      "outputs": {
+        "samples": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            2,
+            "frames"
+          ],
+          "family": "revisions",
+          "protocol": "org.example.chunks@1"
+        }
+      },
+      "body": [
+        {
+          "emit": {
+            "output": "samples",
+            "value": "empty"
+          }
+        },
+        {
+          "loop": {
+            "limit": "count",
+            "while": "active",
+            "body": [
+              {
+                "invoke": {
+                  "component": "sound",
+                  "inputs": {
+                    "prompt_tokens": "prompt"
+                  },
+                  "outputs": {
+                    "audio": "result.samples"
+                  }
+                }
+              },
+              {
+                "emit": {
+                  "output": "samples",
+                  "value": "result.samples",
+                  "mode": "append",
+                  "axis": 2
+                }
+              }
+            ]
+          }
+        },
+        {
+          "emit": {
+            "output": "samples",
+            "mode": "finalize"
+          }
+        }
+      ],
+      "publication": "provisional_revisions",
+      "constants": {
+        "count": {
+          "dtype": "int64",
+          "shape": [
+            1
+          ],
+          "fill": 3
+        },
+        "active": {
+          "dtype": "bool",
+          "shape": [],
+          "fill": true
+        },
+        "empty": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            2,
+            0
+          ],
+          "fill": 0.0
+        }
+      }
+    }
+  },
+  "interfaces": {
+    "speak": {
+      "program": "render",
+      "contract": "pkg.nxrt.text.assembly@1",
+      "parameters": {
+        "tokens": "prompt",
+        "tokenizer": "words.json",
+        "processor": "prompt.json",
+        "add_special_tokens": true,
+        "max_utf8_bytes": 8192
+      }
+    },
+    "speaker": {
+      "program": "render",
+      "contract": "pkg.nxrt.audio@1",
+      "parameters": {
+        "output": "samples",
+        "delivery": "streaming",
+        "channels": 2,
+        "sample_rate_hz": 48000,
+        "source_sample_rate_hz": 48000,
+        "container": "raw",
+        "encoding": "pcm_s16_le"
+      }
+    },
+    "edit": {
+      "program": "render",
+      "contract": "pkg.nxrt.audio@1",
+      "parameters": {
+        "output": "samples",
+        "delivery": "streaming",
+        "channels": 2,
+        "sample_rate_hz": 48000,
+        "source_sample_rate_hz": 48000,
+        "container": "raw",
+        "encoding": "pcm_f32_le"
+      }
+    }
+  }
+}

@@ -2270,11 +2270,9 @@ impl EngineDriver {
         crate::metrics::generation_queued();
         if commands
             .send(DriverCommand::SynthesizeSpeech {
-                input: SpeechInput::Generation {
-                    request: Box::new(request),
-                    audio_output,
-                    format,
-                },
+                request: Box::new(request),
+                audio_output,
+                format,
                 reply,
                 permit,
             })

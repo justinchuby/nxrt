@@ -245,15 +245,6 @@ pub struct RestoreProbe {
     pub(super) instance: ModelInstanceId,
 }
 
-pub enum SpeechInput {
-    Generation {
-        request: Box<GenerateRequest>,
-        audio_output: String,
-        format: nxrt_engine::AudioOutputFormat,
-    },
-    Program(nxrt_engine::application::text::AudioRender),
-}
-
 pub enum DriverCommand {
     Shutdown,
     SpeculativeControl {
@@ -356,8 +347,16 @@ pub enum DriverCommand {
         events: mpsc::Sender<SpeechEvent>,
         permit: WorkerPermit,
     },
+    RenderAudio {
+        request: nxrt_engine::application::text::AudioRender,
+        revision: Option<nxrt_engine::pipeline::program::RevisionId>,
+        reply: oneshot::Sender<anyhow::Result<crate::speech::Speech>>,
+        permit: WorkerPermit,
+    },
     SynthesizeSpeech {
-        input: SpeechInput,
+        request: Box<GenerateRequest>,
+        audio_output: String,
+        format: nxrt_engine::AudioOutputFormat,
         reply: oneshot::Sender<anyhow::Result<EncodedAudio>>,
         permit: WorkerPermit,
     },

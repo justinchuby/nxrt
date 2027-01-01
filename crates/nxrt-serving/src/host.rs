@@ -241,6 +241,14 @@ impl Selected {
     pub fn descriptor(&self) -> &Descriptor {
         self.selection.descriptor()
     }
+    /// Resolve a delivery contract before allocating a text worker.
+    pub fn find_audio(
+        &self,
+        format: nxrt_engine::AudioOutputFormat,
+        delivery: nxrt_metadata::MediaDelivery,
+    ) -> Result<Option<String>> {
+        self.selection.find_audio(format, delivery)
+    }
     /// Select a unique buffered audio view before allocating a resident.
     pub fn buffered_audio_interface(
         &self,
@@ -392,6 +400,37 @@ impl PreparedModel {
             })
             .await
     }
+    /// Stage raw PCM under an aggregate response limit. Dropping the future
+    /// cancels uncommitted work at the next program cancellation boundary.
+    pub async fn render_pcm(
+        &self,
+        request: nxrt_engine::application::text::AudioRender,
+        id: nxrt_engine::pipeline::program::RevisionId,
+    ) -> Result<(
+        nxrt_engine::pipeline::AudioStreamFormat,
+        Vec<nxrt_engine::pipeline::PcmWindow>,
+    )> {
+        let (cancel, receiver) = tokio::sync::oneshot::channel::<()>();
+        let result = self
+            .0
+            .with(move |worker| {
+                worker.call(move |model| {
+                    let FiniteModel::Text(model) = model else {
+                        bail!("select a text assembly contract before rendering PCM")
+                    };
+                    model.render_pcm(
+                        request,
+                        model.revision_budget()?,
+                        &|| cancel.is_closed(),
+                        id,
+                    )
+                })
+            })
+            .await;
+        drop(receiver);
+        result
+    }
+
     /// Assemble text and encode the selected audio interface on the resident owner.
     pub async fn render_audio(
         &self,

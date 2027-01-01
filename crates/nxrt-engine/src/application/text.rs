@@ -573,6 +573,46 @@ impl TextModel {
         )
     }
 
+    /// One emission can stage at most one update per executed instruction.
+    pub fn revision_budget(&self) -> Result<crate::pipeline::program::Budget> {
+        let super::Backend::Program(owner) = &self.model.0.backend else {
+            bail!("select a v3 text program")
+        };
+        let mut budget = owner.finite_budget();
+        budget.events = budget.instructions;
+        Ok(budget)
+    }
+
+    /// Return raw PCM windows only after all outputs commit. Encoding or
+    /// admission failure on any append aborts the entire response.
+    pub fn render_pcm<S: AsRef<str>>(
+        &mut self,
+        request: AudioRender<S>,
+        budget: crate::pipeline::program::Budget,
+        cancelled: &dyn Fn() -> bool,
+        id: crate::pipeline::program::RevisionId,
+    ) -> Result<(
+        crate::pipeline::AudioStreamFormat,
+        Vec<crate::pipeline::PcmWindow>,
+    )> {
+        let audio = self.audio(request.interface.as_ref())?;
+        self.frontend
+            .processor
+            .output_units(request.max_output_units)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        let super::Backend::Program(owner) = &self.model.0.backend else {
+            bail!("select a v3 text program")
+        };
+        let scope = crate::ProcessorAllocationScope::external_host(
+            Arc::new(owner.resources.memory().clone()),
+            &owner.resources.allocation_registry(),
+        )?;
+        audio.commit_windows(&scope, request.max_bytes, |sink| {
+            self.call_revising(request.prompt, budget, cancelled, id, sink)?;
+            Ok(())
+        })
+    }
+
     /// Select an audio delivery contract only for this program.
     pub fn audio(&self, key: &str) -> Result<crate::pipeline::ProgramAudio> {
         let super::Backend::Program(owner) = &self.model.0.backend else {

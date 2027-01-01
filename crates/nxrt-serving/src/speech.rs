@@ -174,6 +174,11 @@ fn prepare_speech(
 pub enum Speech {
     Buffered(nxrt_engine::EncodedAudio),
     Stream(crate::driver::DriverSpeechStream),
+    /// Windows of a single committed response, each carrying its Host admission.
+    Windows(
+        nxrt_engine::pipeline::AudioStreamFormat,
+        Vec<nxrt_engine::pipeline::PcmWindow>,
+    ),
 }
 
 /// Submit prepared guidance to the model owner. For a stream, await admission
@@ -187,11 +192,7 @@ pub async fn synthesize(
     let handle = match resident {
         crate::registry::LoadedModel::Engine(handle) => handle,
         crate::registry::LoadedModel::Program(handle) => {
-            return handle
-                .driver
-                .render(request, format, sampling)
-                .await
-                .map(Speech::Buffered);
+            return handle.driver.render(request, format, sampling).await;
         }
     };
     let (generation, audio_output) = prepare_speech(handle, &request, format, sampling)?;
