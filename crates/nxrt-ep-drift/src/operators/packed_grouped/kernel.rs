@@ -16,6 +16,7 @@ const GEMM_THREADS: u32 = 128;
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum Gate {
     Binned,
+    SplitBanks,
     FourSubgroups,
     OneSubgroup,
     General,
@@ -44,7 +45,7 @@ impl Gate {
             && layout.k.is_multiple_of(Format::Q4K.block().0);
         use Gate::*;
         *select_kernel(
-            &[Binned, FourSubgroups, OneSubgroup, General],
+            &[Binned, SplitBanks, FourSubgroups, OneSubgroup, General],
             |kernel| match kernel {
                 Binned => {
                     aligned
@@ -59,6 +60,14 @@ impl Gate {
                         })
                         && supports_x(device, BIN_THREADS)
                         && device.max_workgroup_bytes >= GATE_BYTES.max(DOWN_BYTES)
+                }
+                // One workgroup per output slice. Each subgroup reads one
+                // bank and exchanges only the four reduced FP32 values.
+                SplitBanks => {
+                    aligned
+                        && tokens > 1
+                        && supports_x(device, 64)
+                        && device.max_workgroup_bytes >= 16
                 }
                 FourSubgroups => aligned && layout.n.div_ceil(4) >= 4 && supports_x(device, 128),
                 OneSubgroup => aligned,
@@ -112,4 +121,44 @@ impl Mixture {
 pub(crate) fn supports_shared(device: &Device, selections: i64) -> bool {
     (1..=8).contains(&selections)
         && Mixture::select(device, true, selections as usize, true).is_some()
+}
+
+#[test]
+fn split_banks_require_two_subgroups_and_one_shared_vector() {
+    let layout = GroupLayout {
+        k: 256,
+        n: 17,
+        groups: 4,
+        selections: 2,
+        routes: 6,
+        lanes: 102,
+        transposed: false,
+        bias: false,
+    };
+    let weights =
+        Metadata::from_parts(Format::Q4K, vec![4, 17, 256], nxrt_ir::DataType::Float32).unwrap();
+    let choose = |tokens, threads, x, bytes| {
+        let device = Device {
+            capabilities: 0,
+            subgroup_width: 32,
+            max_threads_per_group: threads,
+            max_group_size: [x, 1, 1],
+            max_buffer_arguments: 16,
+            max_workgroup_bytes: bytes,
+        };
+        Gate::select(
+            &device,
+            layout,
+            tokens,
+            &weights,
+            Some(&weights),
+            None,
+            true,
+        )
+    };
+    assert_eq!(choose(3, 64, 64, 16), Gate::SplitBanks);
+    assert_eq!(choose(3, 64, 64, 15), Gate::OneSubgroup);
+    assert_eq!(choose(3, 63, 64, 16), Gate::OneSubgroup);
+    assert_eq!(choose(3, 64, 63, 16), Gate::OneSubgroup);
+    assert_eq!(choose(1, 128, 128, 16), Gate::FourSubgroups);
 }

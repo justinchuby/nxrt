@@ -205,7 +205,11 @@ impl TopK {
             && builder.supports_x_workgroup(SORT_THREADS)?
         {
             let max_splits = (eff_channels as u32) / (slot_k * 2);
-            let target_splits = if w == 1 {
+            // For small candidate lists use the same tree on short batches
+            // as on a single wide row. Bound the first stage to 512 blocks
+            // (256 KiB for 64 key/index pairs per block).
+            let short_batch = w <= 4 && slot_k == 64 && eff_channels >= 65_536;
+            let target_splits = if w == 1 || short_batch {
                 if eff_channels >= 65_536 { 128 } else { 64 }
             } else {
                 16
@@ -216,7 +220,7 @@ impl TopK {
                     .checked_mul(splits)
                     .is_some_and(|wg| wg <= u32::MAX / SORT_THREADS)
             {
-                let (stage1, stage2_opt, stage_final) = if w == 1 && splits >= 32 {
+                let (stage1, stage2_opt, stage_final) = if splits >= 32 {
                     // 3-stage tree reduction (splits -> mid_splits -> 1) cuts
                     // single-workgroup sequential merges by ~4-6x at 768K..1M.
                     let mid_splits = 8u32;
@@ -1332,8 +1336,8 @@ MAIN_FUNCTION($0) {{
     (stage1, stage2)
 }
 
-/// Three-stage tree Split-TopK (`splits -> mid_splits -> 1`) for ultra-long
-/// single-query decode (`768K..1M`): Stage 1 uses up to 128 parallel workgroups,
+/// Three-stage tree Split-TopK for wide rows. Stage 1 uses up to 128
+/// parallel workgroups per row.
 /// Stage 2a reduces into `mid_splits` (8) sorted blocks in parallel, and
 /// Stage 2b merges only `mid_splits` blocks into the final output.
 fn workgroup_tree_topk_sources(

@@ -676,7 +676,10 @@ pub(crate) fn emit_graph(
         }?;
         return Ok((graph.reshape(&mixed[0], output.shape())?, failed));
     }
-    let fast_q4k = matches!(kernel, Gate::OneSubgroup | Gate::FourSubgroups);
+    let fast_q4k = matches!(
+        kernel,
+        Gate::OneSubgroup | Gate::FourSubgroups | Gate::SplitBanks
+    );
     if let Some(fr) = &fused_router
         && (!fast_q4k
             || tokens != 1
@@ -695,10 +698,10 @@ pub(crate) fn emit_graph(
         ));
     }
     let slices = (columns as u32).div_ceil(4);
-    let sg_per_wg = if kernel == Gate::FourSubgroups {
-        4usize
-    } else {
-        1usize
+    let (threads, slices_per_group) = match kernel {
+        Gate::FourSubgroups => (128, 4),
+        Gate::SplitBanks => (64, 1),
+        _ => (32, 1),
     };
     let source = if fast_q4k {
         shader::fast_q4k_swiglu(
@@ -706,7 +709,7 @@ pub(crate) fn emit_graph(
             layout.n,
             layout.k,
             route_row,
-            sg_per_wg,
+            kernel,
             skip,
             fused_router
                 .as_ref()
@@ -756,11 +759,8 @@ pub(crate) fn emit_graph(
         ));
     }
     let (grid, group) = if fast_q4k {
-        let groups_z = slices.div_ceil(sg_per_wg as u32);
-        (
-            [32 * sg_per_wg as u32, rows as u32, groups_z],
-            Some([32 * sg_per_wg as u32, 1, 1]),
-        )
+        let groups_z = slices.div_ceil(slices_per_group);
+        ([threads, rows as u32, groups_z], Some([threads, 1, 1]))
     } else if subgroup {
         ([32, rows as u32, slices], Some([32, 1, 1]))
     } else {

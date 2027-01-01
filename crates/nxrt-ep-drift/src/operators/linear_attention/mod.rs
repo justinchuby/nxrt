@@ -1285,6 +1285,13 @@ impl Spec {
         } else {
             shader::TILED_STATE_WORKGROUP
         };
+        let tiled_threads = if !subgroup || !builder.supports_x_workgroup(wg_needed)? {
+            0
+        } else if sequence > 1 && builder.supports_x_workgroup(256)? {
+            256
+        } else {
+            wg_needed
+        };
         let valid_tokens_active = valid_tokens.is_some() && sequence > 1;
         let program = shader::recurrent_program_with_gate_storage(
             geom.descriptor,
@@ -1292,7 +1299,7 @@ impl Spec {
             gates,
             [&decay_storage, &beta_storage].map(|gate| gate.as_ref().map(|(_, storage)| *storage)),
             flat_value,
-            subgroup && builder.supports_x_workgroup(wg_needed)?,
+            tiled_threads,
             rms_shader,
             conv_shader,
             valid_tokens_active,

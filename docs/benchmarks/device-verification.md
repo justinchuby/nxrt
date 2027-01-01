@@ -636,3 +636,106 @@ variation. These results do not predict a gain for narrower caps.
 | Greedy | 91.68 | 92.60 | 47.05 | 1075.03 |
 | Thinking | 87.87 | 88.96 | 98.98 | 1166.84 |
 | Non-thinking | 82.77 | 85.91 | 100.34 | 1206.40 |
+
+## Separate gate and up subgroups for routed Q4_K
+
+On multi-row projections outside the binned GEMM path, two 32-lane
+subgroups can share one four-column output slice. One computes the gate
+and the other computes the up projection. This halves the number of
+live dot accumulators per lane at the cost of a second activation read,
+one 16-byte shared vector and a barrier. Both subgroups have the same
+route, including the skip decision. Only one lane writes a skipped slice.
+The lane-to-weight assignment, FP32 accumulation and SwiGLU are unchanged.
+Single-row execution keeps both banks in each subgroup.
+
+In a separate diagnostic with per-dispatch timing, two sampled routed
+gate kernels took 42.5 and 41 microseconds on the combined path. A
+split prototype measured 35 and 33.5 microseconds on the same kernels.
+With only graph timing enabled, the six-token greedy cap-two trace
+measured 10.381 ms per three-row verification (52 calls), down from
+10.659 ms. The median single draft remained 1.337 ms (104 calls).
+A separate trace of the combined path timed the vocabulary projection
+at 0.469 ms for one row and 0.475 ms for three.
+
+The following 96-token runs use the protocol above without timing
+instrumentation. The baseline is the paired projection build with the
+same widths. The intervening five-row optimization leaves these decode
+widths unchanged. Prefill and cache behavior can still differ.
+
+| Profile | Before tok/s | After tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary greedy | 146.51 | 146.64 | 43.56 | 691.34 |
+| MTP 2 greedy | 145.95 | 148.67 | 49.40 | 688.39 |
+| MTP 3 greedy | 154.15 | 156.73 | 49.62 | 655.86 |
+| MTP 2 thinking | 135.45 | 137.38 | 108.02 | 799.89 |
+| MTP 2 non-thinking | 111.48 | 108.51 | 109.91 | 985.89 |
+
+Each run reproduced all token IDs, publication boundaries and counters
+for its own baseline. Ordinary greedy is effectively unchanged. The
+non-thinking result was lower, with a wide 107.87–113.32 tok/s
+interquartile range.
+A repeat with the same CLI and Q8_0 tile policy on both sides gave
+110.76 tok/s combined and 108.62 split. Treat this as a possible
+regression for this workload.
+
+### Group adjacent recurrent state slices
+
+Each 32-lane subgroup handles one four-channel value slice of the
+recurrent state. Consecutive slices access neighboring vectors in the
+same state row. In the greedy cap-two trace, changing the number of
+subgroups per workgroup gave these median verification times across
+52 calls per run.
+
+| Subgroups | 1 | 2 | 4 | 8 | 16 |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three-row GPU ms | 10.538 | 10.381 | 10.223 | 10.166 | 10.165 |
+
+The selected geometry uses up to eight subgroups, limited by the number
+of value slices and device support for 256 threads. Devices supporting
+only the existing 128-thread geometry use at most four. Each subgroup
+still reduces over the same key lanes. The final build measured
+10.194 ms per three-row verification and 1.333 ms per single draft.
+
+With both subgroup changes the 96-token greedy MTP runs measured
+146.40 tok/s at cap two and 155.98 at cap three. The interquartile
+ranges were 142.60–149.93 and 151.86–156.08 tok/s. The cap-two chat
+runs measured 138.23 tok/s thinking and 109.82 non-thinking. Each
+matched the baseline IDs, publication boundaries and proposal counts.
+The shorter three-row GPU time did not consistently translate to
+higher end-to-end throughput than splitting the banks alone.
+
+### Parallel TopK for short batches
+
+For two to four rows with at least 65,536 effective columns and K in
+4–64, use the same three-stage merge as for a single wide row. At four
+rows the two first-stage buffers hold 256 KiB in total, up from 32 KiB.
+The middle stage adds 16 KiB. Each row has its own keys and indices.
+
+On the eight-token non-thinking cap-two diagnostic, time each dispatch
+in the final 96 dispatches and sum the TopK stages within each call.
+The median across 52 calls went from 342 microseconds with 16 splits
+and two stages to 192 with 64 splits and three stages, and 142 with
+128 splits and three stages. Each trace reproduced the baseline.
+These measurements include profiling overhead. A separate scatter
+prototype reduced that dispatch from 107 to 42 microseconds but
+saved only 0.071 ms per verification in a graph trace. The following
+runs retain the existing scatter implementation.
+
+With all three changes enabled, the recommended chat profiles gave the
+following results on MTP. Each row uses the same 96-token prompt setup
+and 12 warm Function measurements as the earlier table. The comparison
+uses the paired projection baseline. Before and after results are from
+separate processes. All token IDs, publication boundaries and proposal
+counts matched within each row.
+
+| Profile | Cap | Accepted/proposed | Verify calls | Before tok/s | After tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 2 | 55/73 | 39 | 135.45 | 140.36 | 107.66 | 784.71 |
+| Thinking | 3 | 56/97 | 39 | 119.66 | 123.38 | 107.31 | 877.63 |
+| Non-thinking | 2 | 46/78 | 46 | 111.48 | 115.47 | 109.83 | 931.83 |
+| Non-thinking | 3 | 61/92 | 34 | 132.00 | 136.85 | 109.26 | 804.08 |
+
+On this turn the higher cap saved 12 verifications with thinking off.
+With thinking on it saved none. This does not establish the best cap
+for other prompts. Even the faster greedy trace remains 0.194 ms over
+the 10 ms target for three rows.
