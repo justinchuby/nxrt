@@ -175,6 +175,15 @@ def test_pinned_program(tmp_path, stage, logical, physical, shape, output, port)
         np.testing.assert_allclose(result[output], expected, rtol=1e-5, atol=1e-5)
 
 
+def verify_pin(path, pin):
+    assert path.stat().st_size == pin["bytes"]
+    with path.open("rb") as stream:
+        digest = hashlib.sha256()
+        for chunk in iter(lambda: stream.read(1 << 20), b""):
+            digest.update(chunk)
+    assert digest.hexdigest() == pin["sha256"]
+
+
 def speech_stage(tmp_path, stage, group, index):
     """Bind a pinned graph and its external data under the standalone program."""
     root = os.getenv("NXRT_CATALOG_ROOT")
@@ -191,12 +200,7 @@ def speech_stage(tmp_path, stage, group, index):
     graph = source / Path(pins[index]["filename"]).name
     for pin in pins[index : index + (2 if group == "cohere" else 1)]:
         member = source / Path(pin["filename"]).name
-        assert member.stat().st_size == pin["bytes"]
-        digest = hashlib.sha256()
-        with member.open("rb") as stream:
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(chunk)
-        assert digest.hexdigest() == pin["sha256"]
+        verify_pin(member, pin)
         shutil.copyfile(member, package / ("model.onnx" if member == graph else member.name))
     return nxrt.load(graph), nxrt.load(package, program="main")
 
@@ -230,12 +234,7 @@ def transducer_peers():
     pins = [json.loads(p) for p in json.loads((catalog / "starling.json").read_text())]
     for name, pin in zip(("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"), pins[:4], strict=True):
         path = root / name
-        assert path.stat().st_size == pin["bytes"]
-        with path.open("rb") as stream:
-            digest = hashlib.sha256()
-            for chunk in iter(lambda: stream.read(1 << 20), b""):
-                digest.update(chunk)
-        assert digest.hexdigest() == pin["sha256"]
+        verify_pin(path, pin)
     assert (root / "features.onnx.textproto").read_bytes() == (catalog / "starling_features.onnx.textproto").read_bytes()
     assert json.loads((root / "inference_metadata.json").read_text()) == json.loads(
         (catalog / "workflows/starlingEncoder/transducer.json").read_text()
@@ -283,20 +282,57 @@ def test_starling_stages(tmp_path, combined):
         assert scores["logit"].shape == (1, 16000)
 
 
-def test_cohere_stages(tmp_path):
-    encoder = speech_stage(tmp_path, "nanoEncoder", "cohere", 0)
-    decoder = speech_stage(tmp_path, "nanoDecoder", "cohere", 2)
-    features = np.random.default_rng(7007).standard_normal((1, 80, 128), dtype=np.float32)
-    encoded, _ = compare_turn(encoder, {"input_features": features})
-    assert set(encoded) == {"last_hidden_state", "word_timestamp_logits", "word_boundary_logits"}
-    names = [f"{i}.{part}.{kind}" for i in range(4)
-             for part in ("decoder", "encoder") for kind in ("key", "value")]
-    inputs = ["past_key_values." + name for name in names]
-    outputs = ["present." + name for name in names]
-    initial = [np.zeros((1, 4 if "decoder" in name else 8, 0, 128), np.float32) for name in names]
-    state = (initial, initial)
-    for tokens, length in [([1, 2, 3], 3), ([4], 4)]:
-        feeds = {"encoder_hidden_states": encoded["last_hidden_state"], "input_ids": np.array([tokens], np.int64)}
-        decoded, state = compare_turn(decoder, feeds, state, inputs, outputs)
-        assert decoded["logits"].shape[-1] == 16384
-        assert decoded["cache0"].shape[2] == length
+def paired_peers(package):
+    source = os.getenv("NXRT_COHERE")
+    if not source:
+        pytest.skip("Set NXRT_COHERE to the offline snapshot with original relative paths")
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    pins = [json.loads(p) for p in json.loads((catalog / "cohere.json").read_text())]
+    for pin in pins:
+        path = Path(source) / pin["filename"]
+        verify_pin(path, pin)
+        name = "alignment_tokenizer.json" if path.parent.name == "alignment_tokenizer" else path.name
+        shutil.copyfile(path, package / name)
+    shutil.copyfile(CATALOGUE / "mobile/nanoFeatures-paired.yaml", package / "inference_metadata.yaml")
+    return [
+        (nxrt.load(package / graph), nxrt.load(package, program=role))
+        for graph, role in (("encoder_model_q4.onnx", "encode"), ("decoder_model_merged_q4.onnx", "decode"))
+    ]
+
+
+@pytest.mark.parametrize("combined", [False, True], ids=["standalone", "paired"])
+def test_cohere_stages(tmp_path, combined):
+    if combined:
+        encoder, decoder = paired_peers(tmp_path)
+    else:
+        encoder = speech_stage(tmp_path, "nanoEncoder", "cohere", 0)
+        decoder = speech_stage(tmp_path, "nanoDecoder", "cohere", 2)
+    rng = np.random.default_rng(7007)
+
+    def epoch(features):
+        encoded, _ = compare_turn(encoder, {"input_features": features})
+        assert set(encoded) == {"last_hidden_state", "word_timestamp_logits", "word_boundary_logits"}
+        names = [f"{i}.{part}.{kind}" for i in range(4)
+                 for part in ("decoder", "encoder") for kind in ("key", "value")]
+        inputs = ["past_key_values." + name for name in names]
+        outputs = ["present." + name for name in names]
+        initial = [np.zeros((1, 4 if "decoder" in name else 8, 0, 128), np.float32) for name in names]
+        state = (initial, initial)
+        for tokens, length in [([1, 2, 3], 3), ([4], 4)]:
+            feeds = {"encoder_hidden_states": encoded["last_hidden_state"], "input_ids": np.array([tokens], np.int64)}
+            decoded, state = compare_turn(decoder, feeds, state, inputs, outputs)
+            assert decoded["logits"].shape[-1] == 16384
+            assert decoded["cache0"].shape[2] == length
+            if length == 3:
+                prompt = decoded
+        return prompt, decoded
+
+    a = rng.standard_normal((1, 80, 128), dtype=np.float32)
+    first = epoch(a)
+    if combined:
+        other = epoch(rng.standard_normal((1, 96, 128), dtype=np.float32))
+        assert first[0]["cache2"].shape[2] != other[0]["cache2"].shape[2]
+        assert not np.array_equal(first[0]["logits"], other[0]["logits"])
+        for original, replay in zip(first, epoch(a), strict=True):
+            for name, array in original.items():
+                np.testing.assert_allclose(replay[name], array, rtol=1e-5, atol=1e-5, err_msg=name)

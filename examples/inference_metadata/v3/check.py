@@ -292,6 +292,15 @@ def check(path):
         decoder = programs["decode"]
         feedback = decoder["inputs"].keys() & decoder["outputs"].keys()
         params = doc["interfaces"]["encoder_decoder"]["parameters"]
+        assert params["vocab_size"] == decoder["outputs"]["logits"]["shape"][-1]
+        assert 0 <= params["eos"] < params["vocab_size"]
+        if authored["schema_version"] == "v2":
+            tokenizer = authored["package"]["tokenizer"]
+            assert params["vocab_size"] == tokenizer["vocab_size"]
+            assert [params["eos"]] == tokenizer["special_tokens"]["eos_token_id"]
+            assert [params["tokenizer"], params["alignment"]["tokenizer"]] == [
+                asset["location"] for asset in tokenizer["artifacts"]
+            ]
         assert len(feedback) == 16 and feedback == params["epoch"]["feedback"].keys()
     for extension in doc.get("extensions", {}).values():
         params = extension["parameters"]

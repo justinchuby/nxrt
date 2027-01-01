@@ -31,6 +31,7 @@ struct Labels {
 }
 #[derive(Deserialize)]
 struct Speech {
+    tokenizer: String,
     alignment: Option<Tokenizer>,
 }
 #[derive(Deserialize)]
@@ -123,7 +124,9 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                 }
             }
             Some("pkg.nxrt.speech.encoder_decoder@1") => {
-                if let Some(alignment) = decode::<Speech>(p, &field)?.alignment {
+                let speech = decode::<Speech>(p, &field)?;
+                add(speech.tokenizer, format!("{field}.tokenizer"))?;
+                if let Some(alignment) = speech.alignment {
                     add(alignment.tokenizer, format!("{field}.alignment.tokenizer"))?;
                 }
             }

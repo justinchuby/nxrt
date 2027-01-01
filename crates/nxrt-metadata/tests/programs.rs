@@ -203,6 +203,7 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     );
                 }
                 "nanoFeatures-paired.yaml" => {
+                    assert!(checked.assets().contains_key("tokenizer.json"));
                     assert!(checked.assets().contains_key("alignment_tokenizer.json"))
                 }
                 _ => {}
