@@ -195,3 +195,28 @@ Use `dflash2-Qwen4-35B-A3B-Q8_0.gguf` from
 greedy sequence with 44 of 109 proposals accepted over 47 verifications,
 40.96 tok/s, 48.63 ms to first publication and 2368 ms total. This
 short-context prompt favors ordinary greedy decoding (126.53 tok/s).
+
+## Fuse attention over a live KV prefix
+
+With the same prompt, settings and device, a single workgroup handled
+scores, softmax and the value reduction for each query and head. A live
+length bounds the cache reads. A causal query excludes the following
+query rows. For the 128-position cache, the ordinary single-token graph
+went from 776 to 746 nodes and the three-row target from 2146 to 2126.
+The latter took 12.62 ms on the GPU in a separate six-token trace.
+
+| Mode | Before tok/s | After tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary greedy | 126.53 | 137.64 | 45.27 | 736 |
+| Ordinary categorical | 123.96 | 131.70 | 45.56 | 296 |
+| MTP greedy | 104.41 | 107.19 | 51.60 | 938 |
+| MTP categorical | 91.99 | 96.87 | 51.52 | 1032 |
+
+The before column uses the earlier ordinary runs and the routed-bank
+MTP runs above. These are separate runs, so small differences may
+reflect system load. Each mode matched its earlier IDs, publication
+boundaries and counters. Ordinary categorical stopped after 34 tokens.
+The other runs produced 96. Results are specific to this prefix length
+and prompt. A separate experiment pairing repeated routes in the Q4_K
+gate raised three-row GPU time from 13.49 to 14.27 ms before attention
+fusion. That experiment was discarded.
