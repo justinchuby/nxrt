@@ -493,7 +493,7 @@ pub fn audio_window(
     )?;
     let end = op.add(&end, &guard)?;
     // Diffusers disables classifier-free guidance for scales <= 1.
-    let (enabled, indices) = cfg_rows(&mut op, &scale, Input::I64(1))?;
+    let enabled = op.onnx("Greater", &[(&scale).into(), Input::F32(1.)], &[])?;
     let encode = op.onnx("And", &[(&negative).into(), (&enabled).into()], &[])?;
 
     for (i, tokens, attention) in [(0, "neg_ids", "neg_mask"), (1, "pos_ids", "pos_mask")] {
@@ -506,7 +506,6 @@ pub fn audio_window(
     }
     g.output("mask", &mask)?;
     g.output("enabled", &enabled)?;
-    g.output("indices", &indices)?;
     g.output("encode_negative", &encode)?;
     g.output("start", &start)?;
     g.output("end", &end)?;

@@ -678,6 +678,84 @@ impl TextModel {
     }
 }
 
+/// Fixed-width paired token inputs for a selected tensor program.
+pub struct PromptEncoder {
+    binding: nxrt_metadata::program::prompts::PromptRows,
+    width: usize,
+    tokenizer: TokenizerProgram,
+}
+
+impl super::ApplicationModel {
+    /// Resolve a prompt adapter without requiring it for raw tensor calls.
+    pub fn prompts(&self, key: &str) -> Result<PromptEncoder> {
+        let super::Backend::Program(owner) = &self.backend else {
+            bail!("select a V3 prompt program")
+        };
+        let package = owner.runtime.package();
+        package
+            .interfaces()
+            .get(key)
+            .with_context(|| format!("interfaces.{key}: select a prompt adapter"))?
+            .as_ref()
+            .map_err(Clone::clone)?;
+        let doc = package.declaration().document();
+        let view = &doc.interfaces[key];
+        let (binding, width) =
+            nxrt_metadata::program::prompts::PromptRows::bind(view, &doc.programs)?;
+        owner.authorize(&super::TensorEntry::Program(
+            view.program.clone().context("select a prompt program")?,
+        ))?;
+        let bytes = owner.prompts.get(key).with_context(|| {
+            format!(
+                "interfaces.{key}: enable prompt rows and include {:?}",
+                binding.tokenizer
+            )
+        })?;
+        let tokenizer = TokenizerProgram::from_bytes(bytes.as_slice())
+            .map_err(|e| anyhow::anyhow!("interfaces.{key}: parse tokenizer: {e}"))?;
+        Ok(PromptEncoder {
+            binding,
+            width: width.try_into()?,
+            tokenizer,
+        })
+    }
+}
+
+impl PromptEncoder {
+    pub fn encode(&self, prompt: &str, negative: Option<&str>) -> Result<super::Inputs> {
+        use super::Argument;
+        let mut ids = Vec::new();
+        for row in [negative.unwrap_or_default(), prompt] {
+            let encoded = self
+                .tokenizer
+                .encode(row, true)
+                .map_err(|e| anyhow::anyhow!("encode prompt row: {e}"))?;
+            ensure!(
+                encoded.get_ids().len() == self.width,
+                "tokenizer produced {} tokens, expected a padded row of {}",
+                encoded.get_ids().len(),
+                self.width
+            );
+            ids.extend(encoded.get_ids().iter().copied().map(i64::from));
+        }
+        Ok([
+            (
+                self.binding.tokens.clone(),
+                Argument::Tensor(Tensor::from_i64(&[2, self.width], &ids)?),
+            ),
+            (
+                self.binding.negative_present.clone(),
+                Argument::Tensor(Tensor::from_raw(
+                    nxrt_ir::DataType::Bool,
+                    vec![],
+                    &[u8::from(negative.is_some())],
+                )?),
+            ),
+        ]
+        .into())
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

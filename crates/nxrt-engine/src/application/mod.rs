@@ -92,6 +92,7 @@ struct ProgramOwner {
     runtime: crate::pipeline::program::ProgramRuntime,
     plan: PublicPlan,
     generation: generation::GenerationAssets,
+    prompts: BTreeMap<String, nxrt_ir::TensorBytes>,
     scope: crate::ProcessorAllocationScope,
     resources: Arc<crate::EngineResources>,
 }
@@ -400,6 +401,18 @@ impl ApplicationModel {
             }
         };
         let with_generation = steps.enabled(nxrt_metadata::program::generation::CONTRACT);
+        let mut prompts = BTreeMap::new();
+        if steps.enabled(nxrt_metadata::program::prompts::CONTRACT) {
+            for (key, view) in &doc.interfaces {
+                if view.program.as_ref() == Some(selected)
+                    && let Ok((binding, _)) =
+                        nxrt_metadata::program::prompts::PromptRows::bind(view, &doc.programs)
+                    && let Some(bytes) = product.assets().get(&binding.tokenizer)
+                {
+                    prompts.insert(key.clone(), bytes.clone());
+                }
+            }
+        }
         let runtime = steps.prepare(
             product,
             &[selected],
@@ -426,6 +439,7 @@ impl ApplicationModel {
                 runtime,
                 plan,
                 generation,
+                prompts,
                 scope: options.scope,
                 resources: resources.into(),
             })),

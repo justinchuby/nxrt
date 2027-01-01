@@ -123,6 +123,12 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                     }
                 }
             }
+            Some(prompts::CONTRACT) => {
+                add(
+                    decode::<Tokenizer>(p, &field)?.tokenizer,
+                    format!("{field}.tokenizer"),
+                )?;
+            }
             Some("pkg.nxrt.text.assembly@1") => {
                 let files = decode::<TextAssembly>(p, &field)?;
                 add(files.tokenizer, format!("{field}.tokenizer"))?;

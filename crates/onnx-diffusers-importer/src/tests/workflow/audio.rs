@@ -418,6 +418,32 @@ fn oobleck(dir: &Path, dtype: &str, modern: bool, channels: usize) -> serde_json
     cfg
 }
 
+use nxrt_engine::application::{
+    ApplicationModel, Argument, Inputs, Tensor as NativeTensor, TensorEntry,
+};
+
+fn noise_input() -> Result<Argument> {
+    Ok(Argument::Tensor(NativeTensor::from_f32(
+        &[1, 4, 8],
+        &values(32),
+    )?))
+}
+fn integer(mut inputs: Inputs, key: &str, n: i64) -> Result<Inputs> {
+    inputs.insert(
+        key.into(),
+        Argument::Tensor(NativeTensor::from_i64(&[], &[n])?),
+    );
+    Ok(inputs)
+}
+fn supplied(path: &Path, model: nxrt_model_io::program::Product) -> Result<ApplicationModel> {
+    check_components(&model);
+    nxrt_model_io::program::write(&model, path, ModelFormat::Binary, WeightExport::External)?;
+    ApplicationModel::open_tensors(
+        path,
+        Default::default(),
+        TensorEntry::Program("supplied".into()),
+    )
+}
 #[test]
 fn stable_audio_sampling_replays_after_step_overrides() -> Result<()> {
     let root = snapshot();
@@ -435,33 +461,29 @@ fn stable_audio_sampling_replays_after_step_overrides() -> Result<()> {
             Arc::new(Admission),
         )
     };
-    let mut engine = package(root.path(), build()?)?;
-    let request = |steps: Option<i64>| -> Result<_> {
-        let mut req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input("noise", Tensor::from_slice_f32(&values(32), &[1, 4, 8])?)
-                .with_input(
-                    "global_hidden_states",
-                    Tensor::from_slice_f32(&values(12), &[2, 1, 6])?,
-                )
-                .with_input(
-                    "encoder_hidden_states",
-                    Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-                );
+
+    let mut engine = supplied(&root.path().join("conditioned"), build()?)?;
+    let mut render = |steps: Option<i64>| -> Result<_> {
+        let mut req: Inputs = [
+            ("noise".into(), noise_input()?),
+            (
+                "global_hidden_states".into(),
+                Argument::Tensor(NativeTensor::from_f32(&[2, 1, 6], &values(12))?),
+            ),
+            (
+                "encoder_hidden_states".into(),
+                Argument::Tensor(NativeTensor::from_f32(&[2, 3, 10], &values(60))?),
+            ),
+        ]
+        .into();
         if let Some(n) = steps {
-            req = req.with_input("steps", Tensor::from_slice_i64(&[n], &[])?);
+            req = integer(req, "steps", n)?;
         }
-        Ok(req)
-    };
-    let mut render = |steps| -> Result<_> {
-        let outputs = engine.run_pipeline_outputs(request(steps)?)?;
-        let wave = outputs.aggregate("audio").unwrap();
-        assert_eq!(wave.shape(), [1, 2, 46]);
-        let pcm = wave.to_vec_f32()?;
-        assert!(pcm.iter().all(|x| x.is_finite()));
-        let wav =
-            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
-        assert_eq!(&wav.bytes[..4], b"RIFF");
+        let outputs = engine.run(req)?;
+        let wave = &outputs["audio"];
+        assert_eq!(wave.shape, [1, 2, 46]);
+        let pcm = wave.to_vec_f32();
+        assert!(pcm.iter().all(|v| v.is_finite()));
         Ok(pcm)
     };
     let first = render(None)?;
@@ -589,46 +611,67 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
         opts.latent_height = None;
         opts.latent_width = None;
         opts.t5_tokens = std::num::NonZeroUsize::new(tokens);
-        import_diffusers(path, Arc::new(Admission), opts)
+
+        let DiffusersExport::Program(model) =
+            crate::import_diffusers(path, Arc::new(Admission), opts)?
+        else {
+            panic!("expected audio programs")
+        };
+        Ok::<_, anyhow::Error>(*model)
     };
     let model = build(0)?;
-    let mut engine = package(path, model)?;
+    let disabled = nxrt_engine::EngineConfig {
+        disabled_workflow_drivers: [nxrt_metadata::program::prompts::CONTRACT.to_owned()].into(),
+        ..Default::default()
+    };
+    let mut raw = ApplicationModel::from_product(
+        &model,
+        disabled,
+        Some(TensorEntry::Program("supplied".into())),
+    )?;
+    assert!(raw.prompts("supplied_prompts").is_err());
+    let mut engine = supplied(&path.join("stable"), model)?;
+    assert!(engine.prompts("seeded_prompts").is_err());
+    let encoder = engine.prompts("supplied_prompts")?;
     let request = |text: &str| -> Result<_> {
-        Ok(
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
-                .with_input("noise", Tensor::from_slice_f32(&values(32), &[1, 4, 8])?),
+        let mut args = encoder.encode(text, None)?;
+        args.insert("noise".into(), noise_input()?);
+        Ok(args)
+    };
+    let negative = |mut args: Inputs, text: &str| -> Result<_> {
+        args.extend(encoder.encode("ab", Some(text))?);
+        Ok(args)
+    };
+    let window = |a, b| {
+        integer(
+            integer(request("ab")?, "start_sample", a)?,
+            "audio_samples",
+            b - a,
         )
     };
-    let window = |a, b| -> Result<_> {
-        Ok(request("ab")?
-            .with_input("start_sample", Tensor::from_slice_i64(&[a], &[])?)
-            .with_input("audio_samples", Tensor::from_slice_i64(&[b - a], &[])?))
-    };
+    let wav = engine.render_audio("supplied", request("ab")?)?;
+    assert_eq!(&wav.bytes[..4], b"RIFF");
+    assert_eq!(wav.bytes.len(), 44 + 92 * 2);
+    assert_eq!(
+        raw.render_audio("supplied", request("ab")?)?.bytes,
+        wav.bytes
+    );
     let mut render = |req| -> Result<_> {
-        let outputs = engine.run_pipeline_outputs(req)?;
-        let wave = outputs.aggregate("audio").unwrap();
-        let pcm = wave.to_vec_f32()?;
+        let outputs = engine.run(req)?;
+        let pcm = outputs["audio"].to_vec_f32();
         assert!(pcm.iter().all(|x| x.is_finite()));
-        let wav =
-            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
-        assert_eq!(wav.bytes.len(), 44 + pcm.len() * 2);
         Ok(pcm)
     };
     let full = render(request("ab")?)?;
     assert_eq!(full.len(), 92);
     assert_ne!(full, render(request("ba")?)?);
-    assert_ne!(full, render(request("ab")?.with_negative_prompt("b"))?);
-    let tokens = |req: PipelineGenerateRequest, n| -> Result<_> {
-        Ok(req.with_input("t5_tokens", Tensor::from_slice_i64(&[n], &[])?))
-    };
+    assert_ne!(full, render(negative(request("ab")?, "b")?)?);
+    let tokens = |req, n| integer(req, "t5_tokens", n);
     let truncated = render(tokens(request("ab")?, 2)?)?;
     assert_eq!(truncated, render(tokens(request("a")?, 2)?)?);
     assert_ne!(truncated, full);
-    let paired = render(tokens(window(3, 30)?.with_negative_prompt("ba"), 2)?)?;
-    assert_eq!(
-        paired,
-        render(tokens(window(3, 30)?.with_negative_prompt("b"), 2)?)?
-    );
+    let paired = render(tokens(negative(window(3, 30)?, "ba")?, 2)?)?;
+    assert_eq!(paired, render(tokens(negative(window(3, 30)?, "b")?, 2)?)?);
     assert_eq!(paired.len(), 54);
     for n in [0, 1, 9, i64::MAX] {
         assert!(render(tokens(request("ab")?, n)?).is_err());
@@ -653,12 +696,17 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     }
     assert_eq!(full, render(request("ab")?)?);
     let gain = |v| -> Result<_> {
-        Ok(request("ab")?.with_input("guidance_scale", Tensor::from_slice_f32(&[v], &[])?))
+        let mut args = request("ab")?;
+        args.insert(
+            "guidance_scale".into(),
+            Argument::Tensor(NativeTensor::from_f32(&[], &[v])?),
+        );
+        Ok(args)
     };
     let positive = render(gain(1.)?)?;
     assert_ne!(positive, full);
     for scale in [-2., 0., 1.] {
-        assert_eq!(render(gain(scale)?.with_negative_prompt("b"))?, positive);
+        assert_eq!(render(negative(gain(scale)?, "b")?)?, positive);
     }
     for scale in [f32::NAN, f32::INFINITY, f32::NEG_INFINITY] {
         let err = render(gain(scale)?).unwrap_err();
@@ -667,13 +715,15 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     // An out-of-vocabulary negative row makes an accidental second T5
     // invocation observable even when the guidance result is discarded.
     let ids = |scale| -> Result<_> {
-        Ok(gain(scale)?.with_input(
-            "input_ids",
-            Tensor::from_slice_i64(
-                &[12345, 1, 0, 0, 0, 0, 0, 0, 3, 4, 1, 0, 0, 0, 0, 0],
+        let mut args = negative(gain(scale)?, "b")?;
+        args.insert(
+            "input_ids".into(),
+            Argument::Tensor(NativeTensor::from_i64(
                 &[2, 8],
-            )?,
-        ))
+                &[12345, 1, 0, 0, 0, 0, 0, 0, 3, 4, 1, 0, 0, 0, 0, 0],
+            )?),
+        );
+        Ok(args)
     };
     assert_eq!(render(ids(1.)?)?, positive);
     assert!(render(ids(2.)?).is_err());
@@ -703,22 +753,31 @@ fn stable_audio_text_and_window_share_the_sampler() -> Result<()> {
     cfg["sample_size"] = json!(8.0);
     write(path, transformer, cfg);
     let cosine_dir = tempdir()?;
-    let mut cosine = package(cosine_dir.path(), build(0)?)?;
+
+    let archive = cosine_dir.path().join("cosine.nxrtpackage");
+    let mut cosine = supplied(&archive, build(0)?)?;
+    let mut seeded_app = ApplicationModel::open_tensors(
+        &archive,
+        Default::default(),
+        TensorEntry::Program("seeded".into()),
+    )?;
+    let seeded_encoder = seeded_app.prompts("seeded_prompts")?;
     let mut replay = |seed: Option<u64>, steps: i64| -> Result<_> {
-        let mut req = request("ab")?.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
-        if let Some(seed) = seed {
-            req.inputs.remove("noise");
-            req = req.with_input(
-                "seed",
-                Tensor::from_raw_bytes(
-                    seed.to_le_bytes().to_vec(),
-                    &[],
-                    nxrt_model_io::DataType::Uint64,
-                )?,
+        let (engine, args) = if let Some(seed) = seed {
+            let mut args = seeded_encoder.encode("ab", None)?;
+            args.insert(
+                "seed".into(),
+                Argument::Tensor(NativeTensor::from_raw(
+                    nxrt_ir::DataType::Uint64,
+                    vec![],
+                    &seed.to_le_bytes(),
+                )?),
             );
-        }
-        let output = cosine.run_pipeline_outputs(req)?;
-        let pcm = output.aggregate("audio").unwrap().to_vec_f32()?;
+            (&mut seeded_app, args)
+        } else {
+            (&mut cosine, request("ab")?)
+        };
+        let pcm = engine.run(integer(args, "steps", steps)?)?["audio"].to_vec_f32();
         assert!(pcm.iter().all(|v| v.is_finite()));
         Ok(pcm)
     };

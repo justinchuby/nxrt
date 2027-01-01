@@ -296,7 +296,8 @@ pub fn import_with_audio_limit(
             .map(workflow);
     }
     if class == "StableAudioPipeline" {
-        return audio::import_text_audio(root, options, admission).map(workflow);
+        return audio::import_text_audio(root, options, admission)
+            .map(|model| DiffusersExport::Program(Box::new(model)));
     }
     if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
         return assemble(root, admission, options, true, None).map(workflow);

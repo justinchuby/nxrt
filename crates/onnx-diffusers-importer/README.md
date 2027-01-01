@@ -903,6 +903,17 @@ nxrt generate ./audio "A soft rain shower" --seed 42 --audio-seconds 5 --output 
 nxrt generate ./audio "A soft rain shower" --seed 42 --steps 20 --guidance-scale 4 --negative-prompt "traffic" --audio-samples 44100 --output preview.wav
 ```
 
+The V3 package exposes `seeded` and `supplied` programs over the same components.
+Select the corresponding audio interface for WAV delivery. In Rust,
+`app.prompts("seeded_prompts")?.encode("rain", Some("traffic"))?` returns
+the token matrix and presence flag for the seeded program. Add a scalar
+UINT64 `seed`, then call `app.render_audio("seeded", inputs)`. For the
+`supplied` program use `supplied_prompts` and FP32 latent `noise`.
+The optional `pkg.nxrt.prompt_rows@1` adapter uses the packaged tokenizer's
+special tokens, truncation and padding. Tensor callers can supply INT64
+`input_ids` with two fixed-width rows (negative, positive) and a boolean
+`negative_present` scalar directly.
+
 `StableAudioPipeline` packages a T5 encoder and its Unigram `tokenizer.json`,
 the text and timing projection, the transformer, the configured sampler
 described below and the Oobleck decoder. The tokenizer must declare its
@@ -933,7 +944,8 @@ Audio-to-audio initialization is unsupported.
 
 ### Stable Audio from projected conditioning
 
-Call `import_conditioned_stable_audio` on a snapshot containing `transformer/`,
+Call `import_conditioned_stable_audio` to build V3 `seeded` and `supplied`
+programs from a snapshot containing `transformer/`,
 `scheduler/` and `vae/`. Supply FP32 `encoder_hidden_states` of shape
 `[2, tokens, context_width]` and `global_hidden_states` of shape
 `[2, 1, global_width]`, in negative then positive order. These are the

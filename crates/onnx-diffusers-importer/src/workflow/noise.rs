@@ -9,18 +9,22 @@ pub(super) fn choice(
     limits: GraphLimits,
     shape: &[usize],
 ) -> Result<(WorkflowBuilder, Stage)> {
+    select(
+        wf,
+        contract("float32", shape)?,
+        draw(limits, shape)?,
+        vec![("seed", "seed")],
+    )
+}
+
+pub(super) fn draw(limits: GraphLimits, shape: &[usize]) -> Result<Graph> {
     let mut graph = GraphBuilder::new(limits);
     let seed = graph.input("seed", DataType::Uint64, vec![])?;
     let mut op = graph.ops();
     let root = op.philox_root(&seed)?;
     let samples = op.philox_samples(&root, shape, RngDistribution::Normal)?;
     graph.output("samples", &samples)?;
-    select(
-        wf,
-        contract("float32", shape)?,
-        graph.finish()?,
-        vec![("seed", "seed")],
-    )
+    Ok(graph.finish()?)
 }
 
 pub(super) fn extent_default(
