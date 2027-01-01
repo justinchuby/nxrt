@@ -1,73 +1,405 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
-      "inputs": {"input_features": {"contract": {"dtype": "float32", "shape": [1, "frames", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "input_features"}}},
-      "outputs": {
-        "last_hidden_state": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["MatMullast_hidden_state_dim_0", "encoder_sequence_length", 1024]}, "role": "tensor", "stage": "pre_adapter"},
-        "word_timestamp_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["LogSoftmaxword_timestamp_logits_dim_0", "encoder_sequence_length", 14965]}, "role": "tensor", "stage": "pre_adapter"},
-        "word_boundary_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["Transposeword_boundary_logits_dim_0", "frames", 2]}, "role": "tensor", "stage": "pre_adapter"}
+  "schema_version": "v3",
+  "default": "encode",
+  "components": {
+    "nanoEncoder": {
+      "graph": "encoder_model_q4.onnx"
+    },
+    "nanoDecoder": {
+      "graph": "decoder_model_merged_q4.onnx"
+    }
+  },
+  "programs": {
+    "encode": {
+      "inputs": {
+        "input_features": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            "frames",
+            128
+          ]
+        }
       },
-      "components": {"nanoEncoder": {"implementation": {"kind": "onnx", "artifact": "encoder_model_q4.onnx"}}, "nanoDecoder": {"implementation": {"kind": "onnx", "artifact": "decoder_model_merged_q4.onnx"}}},
-      "steps": [
-        {
-          "kind": "invoke",
-          "component": "nanoEncoder",
-          "inputs": {"input_features": "input_features"},
-          "outputs": {"last_hidden_state": "r.last_hidden_state", "word_timestamp_logits": "r.word_timestamp_logits", "word_boundary_logits": "r.word_boundary_logits"}
+      "outputs": {
+        "last_hidden_state": {
+          "dtype": "float32",
+          "shape": [
+            "MatMullast_hidden_state_dim_0",
+            "encoder_sequence_length",
+            1024
+          ]
         },
-        {"kind": "emit", "value": "r.last_hidden_state", "output": "last_hidden_state", "mode": "replace"},
-        {"kind": "emit", "value": "r.word_timestamp_logits", "output": "word_timestamp_logits", "mode": "replace"},
-        {"kind": "emit", "value": "r.word_boundary_logits", "output": "word_boundary_logits", "mode": "replace"}
+        "word_timestamp_logits": {
+          "dtype": "float32",
+          "shape": [
+            "LogSoftmaxword_timestamp_logits_dim_0",
+            "encoder_sequence_length",
+            14965
+          ]
+        },
+        "word_boundary_logits": {
+          "dtype": "float32",
+          "shape": [
+            "Transposeword_boundary_logits_dim_0",
+            "frames",
+            2
+          ]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
+            "component": "nanoEncoder",
+            "inputs": {
+              "input_features": "input_features"
+            },
+            "outputs": {
+              "last_hidden_state": "r.last_hidden_state",
+              "word_timestamp_logits": "r.word_timestamp_logits",
+              "word_boundary_logits": "r.word_boundary_logits"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "last_hidden_state",
+            "value": "r.last_hidden_state"
+          }
+        },
+        {
+          "emit": {
+            "output": "word_timestamp_logits",
+            "value": "r.word_timestamp_logits"
+          }
+        },
+        {
+          "emit": {
+            "output": "word_boundary_logits",
+            "value": "r.word_boundary_logits"
+          }
+        }
       ]
     },
-    "additional_workflows": {
-      "decode": {
-        "publication_mode": "commit_only",
-        "inputs": {
-          "input_ids": {"contract": {"dtype": "int64", "shape": [1, "decoder_sequence_length"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "input_ids"}},
-          "encoder_hidden_states": {"contract": {"dtype": "float32", "shape": [1, "encoder_sequence_length", 1024]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "encoder_hidden_states"}},
-          "cache0": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache0"}},
-          "cache1": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache1"}},
-          "cache2": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache2"}},
-          "cache3": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache3"}},
-          "cache4": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache4"}},
-          "cache5": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache5"}},
-          "cache6": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache6"}},
-          "cache7": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache7"}},
-          "cache8": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache8"}},
-          "cache9": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache9"}},
-          "cache10": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache10"}},
-          "cache11": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache11"}},
-          "cache12": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache12"}},
-          "cache13": {"contract": {"dtype": "float32", "shape": [1, 4, "past_decoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache13"}},
-          "cache14": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache14"}},
-          "cache15": {"contract": {"dtype": "float32", "shape": [1, 8, "past_encoder_sequence_length", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "cache15"}}
+    "decode": {
+      "inputs": {
+        "input_ids": {
+          "dtype": "int64",
+          "shape": [
+            1,
+            "decoder_sequence_length"
+          ]
         },
-        "outputs": {
-          "logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["MatMullogits_dim_0", "MatMullogits_dim_1", 16384]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache0": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache1": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache2": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache3": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache4": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache5": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache6": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache7": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache8": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache9": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache10": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache11": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache12": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache13": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 4, "present_decoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache14": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"},
-          "cache15": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 8, "present_encoder_sequence_length", 128]}, "role": "tensor", "stage": "pre_adapter"}
+        "encoder_hidden_states": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            "encoder_sequence_length",
+            1024
+          ]
         },
-        "components": {},
-        "steps": [
-          {
-            "kind": "invoke",
+        "cache0": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache1": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache2": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache3": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache4": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache5": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache6": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache7": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache8": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache9": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache10": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache11": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache12": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache13": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "past_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache14": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache15": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "past_encoder_sequence_length",
+            128
+          ]
+        }
+      },
+      "outputs": {
+        "logits": {
+          "dtype": "float32",
+          "shape": [
+            "MatMullogits_dim_0",
+            "MatMullogits_dim_1",
+            16384
+          ]
+        },
+        "cache0": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache1": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache2": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache3": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache4": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache5": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache6": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache7": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache8": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache9": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache10": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache11": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache12": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache13": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            4,
+            "present_decoder_sequence_length",
+            128
+          ]
+        },
+        "cache14": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        },
+        "cache15": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            8,
+            "present_encoder_sequence_length",
+            128
+          ]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
             "component": "nanoDecoder",
             "inputs": {
               "input_ids": "input_ids",
@@ -108,48 +440,156 @@
               "present.3.encoder.key": "r.cache14",
               "present.3.encoder.value": "r.cache15"
             }
-          },
-          {"kind": "emit", "value": "r.logits", "output": "logits", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache0", "output": "cache0", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache1", "output": "cache1", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache2", "output": "cache2", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache3", "output": "cache3", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache4", "output": "cache4", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache5", "output": "cache5", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache6", "output": "cache6", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache7", "output": "cache7", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache8", "output": "cache8", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache9", "output": "cache9", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache10", "output": "cache10", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache11", "output": "cache11", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache12", "output": "cache12", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache13", "output": "cache13", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache14", "output": "cache14", "mode": "replace"},
-          {"kind": "emit", "value": "r.cache15", "output": "cache15", "mode": "replace"}
-        ]
-      }
+          }
+        },
+        {
+          "emit": {
+            "output": "logits",
+            "value": "r.logits"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache0",
+            "value": "r.cache0"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache1",
+            "value": "r.cache1"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache2",
+            "value": "r.cache2"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache3",
+            "value": "r.cache3"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache4",
+            "value": "r.cache4"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache5",
+            "value": "r.cache5"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache6",
+            "value": "r.cache6"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache7",
+            "value": "r.cache7"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache8",
+            "value": "r.cache8"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache9",
+            "value": "r.cache9"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache10",
+            "value": "r.cache10"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache11",
+            "value": "r.cache11"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache12",
+            "value": "r.cache12"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache13",
+            "value": "r.cache13"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache14",
+            "value": "r.cache14"
+          }
+        },
+        {
+          "emit": {
+            "output": "cache15",
+            "value": "r.cache15"
+          }
+        }
+      ]
     }
   },
-  "package": {
-    "tokenizer": {
-      "algorithm": "bpe",
-      "vocab_size": 16384,
-      "byte_level": false,
-      "artifacts": [{"location": "tokenizer.json", "format": "hugging_face_json"}, {"location": "alignment_tokenizer.json", "format": "hugging_face_json"}],
-      "special_tokens": {"pad_token_id": 2, "bos_token_id": 4, "eos_token_id": [3]}
-    }
-  },
-  "extensions": {
-    "pkg.nxrt.speech.encoder_decoder": {
-      "version": "1",
-      "requirement": "ignorable",
-      "config": {
-        "alignment": {"component": "nanoEncoder", "tokenizer": "alignment_tokenizer.json", "blank": 14964, "classes": 14965, "window_frames": 48, "penalty": 0.05000000074505806, "min_duration_frames": 6},
+  "interfaces": {
+    "encoder_decoder": {
+      "programs": {
+        "encode": "encode",
+        "decode": "decode"
+      },
+      "contract": "pkg.nxrt.speech.encoder_decoder@1",
+      "parameters": {
+        "tokenizer": "tokenizer.json",
+        "vocab_size": 16384,
+        "eos": 3,
+        "alignment": {
+          "component": "nanoEncoder",
+          "tokenizer": "alignment_tokenizer.json",
+          "blank": 14964,
+          "classes": 14965,
+          "window_frames": 48,
+          "penalty": 0.05000000074505806,
+          "min_duration_frames": 6
+        },
         "auto_language": 21,
         "context_capacity": 4096,
-        "decode_program": "decode",
         "default_mode": "verbatim",
-        "epoch": {"feedback": {"cache0": 2, "cache1": 2, "cache10": 2, "cache11": 2, "cache12": 2, "cache13": 2, "cache14": 2, "cache15": 2, "cache2": 2, "cache3": 2, "cache4": 2, "cache5": 2, "cache6": 2, "cache7": 2, "cache8": 2, "cache9": 2}},
+        "epoch": {
+          "feedback": {
+            "cache0": 2,
+            "cache1": 2,
+            "cache10": 2,
+            "cache11": 2,
+            "cache12": 2,
+            "cache13": 2,
+            "cache14": 2,
+            "cache15": 2,
+            "cache2": 2,
+            "cache3": 2,
+            "cache4": 2,
+            "cache5": 2,
+            "cache6": 2,
+            "cache7": 2,
+            "cache8": 2,
+            "cache9": 2
+          }
+        },
         "frontend": {
           "feature_size": 128,
           "sampling_rate": 16000,
@@ -163,12 +603,60 @@
           "normalization": "per_bin_sample_std_plus_1e-5",
           "dither": 0.0
         },
-        "languages": {"ar": 28, "de": 76, "el": 77, "en": 62, "es": 169, "fr": 69, "it": 97, "ja": 98, "ko": 110, "nl": 60, "pl": 148, "pt": 149, "vi": 194, "zh": 50},
+        "languages": {
+          "ar": 28,
+          "de": 76,
+          "el": 77,
+          "en": 62,
+          "es": 169,
+          "fr": 69,
+          "it": 97,
+          "ja": 98,
+          "ko": 110,
+          "nl": 60,
+          "pl": 148,
+          "pt": 149,
+          "vi": 194,
+          "zh": 50
+        },
         "max_length": 198,
-        "modes": {"clean": 222, "verbatim": 221},
+        "modes": {
+          "clean": 222,
+          "verbatim": 221
+        },
         "no_speech": 1,
-        "prompt_prefix": [13764, 7, 4, 5],
+        "prompt_prefix": [
+          13764,
+          7,
+          4,
+          5
+        ],
         "subsampling_factor": 8
+      }
+    },
+    "captions": {
+      "programs": {
+        "encode": "encode",
+        "decode": "decode"
+      },
+      "contract": "org.example.utterances@1",
+      "parameters": {
+        "recognizer": "encoder_decoder",
+        "segments": {
+          "version": 1,
+          "sample_rate": 16000,
+          "frame_samples": 1600,
+          "silence_mean_square": 6.25e-06,
+          "silence_samples": 12800,
+          "keep_silence_samples": 2400,
+          "minimum_samples": 4800,
+          "maximum_samples": 240000,
+          "draft_samples": [
+            32000,
+            80000,
+            160000
+          ]
+        }
       }
     }
   }

@@ -7,22 +7,6 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
-    def assert_stage_bindings(self, stage, peer):
-        program = stage["programs"][stage["default"]]
-        for side in ("inputs", "outputs"):
-            contracts = {key: value["contract"] for key, value in peer[side].items()}
-            self.assertEqual(program[side], contracts)
-        invoke, *emits = peer["steps"]
-        self.assertEqual(invoke["kind"], "invoke")
-        self.assertEqual(program["body"][0]["invoke"],
-                         {key: invoke[key] for key in ("component", "inputs", "outputs")})
-        self.assertEqual(peer["publication_mode"], "commit_only")
-        for step in emits:
-            self.assertEqual((step["kind"], step["mode"]), ("emit", "replace"))
-        self.assertEqual(program["body"][1:], [
-            {"emit": {"value": step["value"], "output": step["output"]}} for step in emits
-        ])
-
     def test_transducer_programs(self):
         root = CATALOG / "workflows"
         doc = json.loads((root / "starlingEncoder/transducer.json").read_text())
@@ -73,29 +57,27 @@ class Catalog(unittest.TestCase):
         root = CATALOG / "workflows"
         doc = json.loads((root / "nanoFeatures/paired.json").read_text())
         pins = [json.loads(p) for p in json.loads((CATALOG / "cohere.json").read_text())]
-        profile = doc["extensions"]["pkg.nxrt.speech.encoder_decoder"]["config"]
-        pipeline = doc["pipeline"]
-        encoder = pipeline["workflow"]
-        decoder = pipeline["additional_workflows"][profile["decode_program"]]
-        self.assertEqual(set(encoder["components"]), {"nanoEncoder", "nanoDecoder"})
-        for name, index in [("nanoEncoder", 0), ("nanoDecoder", 2)]:
-            component = encoder["components"][name]
-            self.assertEqual(component, {"implementation": {
-                "kind": "onnx", "artifact": Path(pins[index]["filename"]).name,
-            }})
-        stage = json.loads((root / "nanoEncoder/inference_metadata.json").read_text())
-        self.assert_stage_bindings(stage, encoder)
-        stage = json.loads((root / "nanoDecoder/inference_metadata.json").read_text())
-        self.assert_stage_bindings(stage, decoder)
-        self.assertFalse(decoder["components"])
+        self.assertEqual(doc["schema_version"], "v3")
+        view = doc["interfaces"]["encoder_decoder"]
+        self.assertEqual(view["contract"], "pkg.nxrt.speech.encoder_decoder@1")
+        profile = view["parameters"]
+        self.assertEqual(doc["interfaces"]["captions"]["parameters"]["segments"],
+                         json.loads((root / "nanoFeatures/utterances.json").read_text()))
+        self.assertEqual(set(doc["components"]), {"nanoEncoder", "nanoDecoder"})
+        for name, role, index in [("nanoEncoder", "encode", 0), ("nanoDecoder", "decode", 2)]:
+            self.assertEqual(doc["components"][name], {"graph": Path(pins[index]["filename"]).name})
+            stage = json.loads((root / name / "inference_metadata.json").read_text())
+            self.assertEqual(stage["programs"][stage["default"]], doc["programs"][view["programs"][role]])
+        decoder = doc["programs"][view["programs"]["decode"]]
+        self.assertEqual(profile["tokenizer"], "tokenizer.json")
+        self.assertEqual(profile["alignment"]["tokenizer"], "alignment_tokenizer.json")
         feedback = stage["interfaces"]["feedback"]["parameters"]["bindings"]
         for name, axis in profile["epoch"]["feedback"].items():
             self.assertEqual(feedback[name]["initial"], "zeros")
             self.assertEqual(feedback[name]["hints"]["recurrence"]["axis"], axis)
         carries = decoder["inputs"].keys() & decoder["outputs"].keys()
         self.assertEqual(carries, profile["epoch"]["feedback"].keys())
-        self.assertEqual(doc["package"]["tokenizer"]["vocab_size"],
-                         decoder["outputs"]["logits"]["contract"]["shape"][-1])
+        self.assertEqual(profile["vocab_size"], decoder["outputs"]["logits"]["shape"][-1])
 
     def test_all_graphs_have_workflows(self):
         # Multi-file downloads are ordered by their signed descriptors.

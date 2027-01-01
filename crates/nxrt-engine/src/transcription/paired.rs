@@ -1,5 +1,6 @@
 //! Clip-conditioned speech inference. Audio snapshots can serve multiple
 //! independent prompts. A text cursor cannot swap its mask or acoustic memory.
+pub(crate) mod program;
 mod stream;
 pub use stream::{SpeechControl, SpeechRequest};
 mod pump;
@@ -11,16 +12,44 @@ use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, Pro
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::transcription::paired::{self, Alignment, Epoch, Profile};
 use nxrt_model_io::{DataType, Tokenizer, Value};
+use nxrt_session::Tensor;
 use std::path::Path;
+use std::sync::Arc;
 pub use timing::TimedUnit;
 pub use window::{CaptionWindow, SampleUnit, SpeechOptions, SpeechStream};
-/// Reusable executors for one loaded package.
-pub struct SpeechModel {
+
+enum Programs {
+    Managed(Box<Managed>),
+    Native(Box<program::Native>),
+}
+struct Managed {
     encoder: ManagedWorkflow,
     decoder: ManagedWorkflow,
+    feature_dtype: DataType,
+}
+enum Source {
+    Managed {
+        state: Box<ProgramState>,
+        conditioning: Value,
+    },
+    Native {
+        owner: Arc<()>,
+        hidden: Arc<Tensor>,
+    },
+}
+enum History {
+    Managed {
+        state: Box<ProgramState>,
+        feedback: crate::pipeline::PipelineTensors,
+    },
+    Native(nxrt_metadata::program::Names<Arc<Tensor>>),
+}
+
+/// Reusable executors for one loaded package.
+pub struct SpeechModel {
+    programs: Programs,
     profile: Profile,
     frontend: nxrt_preprocess::audio::SpeechFrontend,
-    feature_dtype: DataType,
     tokenizer: Tokenizer,
     alignment: Tokenizer,
     eos: u32,
@@ -28,8 +57,7 @@ pub struct SpeechModel {
 }
 /// One immutable clip. Dropping it releases its acoustic state and timing evidence.
 pub struct EncodedAudio {
-    state: ProgramState,
-    conditioning: Value,
+    source: Source,
     ctc: Value,
     boundaries: Value,
     frames: usize,
@@ -38,8 +66,7 @@ pub struct EncodedAudio {
 pub struct SpeechCursor<'a> {
     audio: &'a EncodedAudio,
     no_space: Option<bool>,
-    feedback: crate::pipeline::PipelineTensors,
-    state: ProgramState,
+    history: History,
     position: usize,
     input: Vec<i64>,
     tokens: Vec<u32>,
@@ -174,9 +201,11 @@ impl SpeechContract {
             "alignment blank does not match tokenizer"
         );
         Ok(SpeechModel {
-            feature_dtype,
-            encoder,
-            decoder,
+            programs: Programs::Managed(Box::new(Managed {
+                feature_dtype,
+                encoder,
+                decoder,
+            })),
             frontend: nxrt_preprocess::audio::SpeechFrontend::new(&p.frontend)?,
             profile: p,
             tokenizer,
@@ -214,14 +243,18 @@ impl SpeechModel {
                 && mel.iter().all(|x| x.is_finite()),
             "invalid log-Mel clip"
         );
-        let mut state = self.encoder.start_program()?;
+        let managed = match &mut self.programs {
+            Programs::Native(native) => return native.encode(&self.profile, mel, frames),
+            Programs::Managed(managed) => managed,
+        };
+        let mut state = managed.encoder.start_program()?;
         let n = frames as i64;
         let conditioning = match &self.profile.epoch {
             Epoch::Slots { mask, .. } => mask.as_str(),
             Epoch::Tensors { .. } => "last_hidden_state",
         };
         let features =
-            Value::from_f32_slice_as(mel, &[1, n, f.feature_size as i64], self.feature_dtype)?;
+            Value::from_f32_slice_as(mel, &[1, n, f.feature_size as i64], managed.feature_dtype)?;
         let mut inputs =
             crate::pipeline::PipelineTensors::from([("input_features".into(), features)]);
         if matches!(self.profile.epoch, Epoch::Slots { .. }) {
@@ -230,7 +263,10 @@ impl SpeechModel {
                 Value::from_raw_bytes(vec![1; frames], &[1, n], DataType::Bool)?,
             );
         }
-        let mut out = self.encoder.run_program(&mut state, inputs)?.into_tensors();
+        let mut out = managed
+            .encoder
+            .run_program(&mut state, inputs)?
+            .into_tensors();
         let mut take = |k: &str| {
             out.remove(k)
                 .with_context(|| format!("missing speech output {k}"))
@@ -251,8 +287,10 @@ impl SpeechModel {
             boundaries.shape()
         );
         Ok(EncodedAudio {
-            state,
-            conditioning,
+            source: Source::Managed {
+                state: Box::new(state),
+                conditioning,
+            },
             ctc,
             boundaries,
             frames,
@@ -291,7 +329,6 @@ impl SpeechModel {
         language: Option<&str>,
         mode: Option<&str>,
     ) -> Result<SpeechCursor<'a>> {
-        self.encoder.check_program(&audio.state)?;
         let p = &self.profile;
         let lang = match language {
             Some(l) => *p.languages.get(l).context("unknown speech language")?,
@@ -308,56 +345,86 @@ impl SpeechModel {
             .chain([mode, lang])
             .map(i64::from)
             .collect();
-        let mut feedback = crate::pipeline::PipelineTensors::new();
-        let state = match &p.epoch {
-            Epoch::Slots {
-                immutable_group, ..
-            } => self
-                .decoder
-                .start_program_with_readers(&audio.state, immutable_group)?,
-            Epoch::Tensors { feedback: ports } => {
-                let spec = &self.decoder.assets().directory.spec.workflow;
-                for key in ports.keys() {
-                    let input = spec
-                        .inputs
-                        .get(key)
-                        .context("missing validated speech carry")?;
-                    let shape = input
-                        .contract
-                        .shape
-                        .iter()
-                        .map(|d| match d {
-                            nxrt_metadata::TensorDimension::Fixed(n) => *n,
-                            _ => 0,
-                        })
-                        .collect::<Vec<_>>();
-                    feedback.insert(
-                        key.clone(),
-                        Value::from_raw_bytes(
-                            vec![],
-                            &shape,
-                            nxrt_model_io::dtype::workflow_value_dtype(key, &input.contract.dtype)?,
-                        )?,
-                    );
-                }
-                self.decoder.start_program()?
+        let history = match (&self.programs, &audio.source) {
+            (Programs::Native(native), Source::Native { owner, .. }) => {
+                native.check(owner)?;
+                History::Native(native.start()?)
             }
+            (Programs::Managed(managed), Source::Managed { state: clip, .. }) => {
+                managed.encoder.check_program(clip)?;
+                let mut feedback = crate::pipeline::PipelineTensors::new();
+                let state = match &p.epoch {
+                    Epoch::Slots {
+                        immutable_group, ..
+                    } => managed
+                        .decoder
+                        .start_program_with_readers(clip, immutable_group)?,
+                    Epoch::Tensors { feedback: ports } => {
+                        let spec = &managed.decoder.assets().directory.spec.workflow;
+                        for key in ports.keys() {
+                            let input = spec
+                                .inputs
+                                .get(key)
+                                .context("missing validated speech carry")?;
+                            let shape = input
+                                .contract
+                                .shape
+                                .iter()
+                                .map(|d| match d {
+                                    nxrt_metadata::TensorDimension::Fixed(n) => *n,
+                                    _ => 0,
+                                })
+                                .collect::<Vec<_>>();
+                            feedback.insert(
+                                key.clone(),
+                                Value::from_raw_bytes(
+                                    vec![],
+                                    &shape,
+                                    nxrt_model_io::dtype::workflow_value_dtype(
+                                        key,
+                                        &input.contract.dtype,
+                                    )?,
+                                )?,
+                            );
+                        }
+                        managed.decoder.start_program()?
+                    }
+                };
+
+                History::Managed {
+                    state: Box::new(state),
+                    feedback,
+                }
+            }
+            _ => anyhow::bail!("use audio from this speech model"),
         };
         Ok(SpeechCursor {
             audio,
             no_space: language.map(|s| matches!(s, "zh" | "ja")),
-            state,
-            feedback,
+            history,
             input,
             position: 0,
             tokens: vec![],
             stop: None,
         })
     }
+    fn check_cursor(&self, c: &SpeechCursor<'_>) -> Result<()> {
+        match (&self.programs, &c.audio.source, &c.history) {
+            (Programs::Native(native), Source::Native { owner, .. }, History::Native(_)) => {
+                native.check(owner)
+            }
+            (
+                Programs::Managed(managed),
+                Source::Managed { .. },
+                History::Managed { state, .. },
+            ) => managed.decoder.check_program(state),
+            _ => anyhow::bail!("use a cursor from this speech model"),
+        }
+    }
     /// A failed workflow turn can be retried. If output inspection fails after
     /// a commit, seal this cursor so the same input can never be appended twice.
     pub fn step(&mut self, c: &mut SpeechCursor<'_>) -> Result<Option<u32>> {
-        self.decoder.check_program(&c.state)?;
+        self.check_cursor(c)?;
         ensure!(
             c.stop != Some(Stop::InvalidOutput),
             "invalid decoder output, restart from the encoded clip"
@@ -367,36 +434,56 @@ impl SpeechModel {
         }
         let end = c.position + c.input.len();
         let shape = [1, c.input.len() as i64];
-        let mut inputs = crate::pipeline::PipelineTensors::from([(
-            "input_ids".into(),
-            Value::from_slice_i64(&c.input, &shape)?,
-        )]);
-        let borrow = |v: &Value| v.try_alias_clone().unwrap_or_else(|| v.clone_owned());
-        match &self.profile.epoch {
-            Epoch::Slots { mask, .. } => {
-                let positions = (c.position as i64..end as i64).collect::<Vec<_>>();
-                inputs.insert(
-                    "position_ids".into(),
-                    Value::from_slice_i64(&positions, &shape)?,
-                );
-                inputs.insert(mask.clone(), borrow(&c.audio.conditioning)?);
+        let logits = match (&mut self.programs, &c.audio.source, &mut c.history) {
+            (
+                Programs::Native(native),
+                Source::Native { hidden, .. },
+                History::Native(feedback),
+            ) => {
+                let (logits, next) = native.decode(&self.profile, hidden, feedback, &c.input)?;
+                *feedback = next;
+                logits
             }
-            Epoch::Tensors { .. } => {
-                inputs.insert(
-                    "encoder_hidden_states".into(),
-                    borrow(&c.audio.conditioning)?,
-                );
-                for (key, value) in &c.feedback {
-                    inputs.insert(key.clone(), borrow(value)?);
+            (
+                Programs::Managed(managed),
+                Source::Managed { conditioning, .. },
+                History::Managed { state, feedback },
+            ) => {
+                let mut inputs = crate::pipeline::PipelineTensors::from([(
+                    "input_ids".into(),
+                    Value::from_slice_i64(&c.input, &shape)?,
+                )]);
+                let borrow = |v: &Value| v.try_alias_clone().unwrap_or_else(|| v.clone_owned());
+                match &self.profile.epoch {
+                    Epoch::Slots { mask, .. } => {
+                        let positions = (c.position as i64..end as i64).collect::<Vec<_>>();
+                        inputs.insert(
+                            "position_ids".into(),
+                            Value::from_slice_i64(&positions, &shape)?,
+                        );
+                        inputs.insert(mask.clone(), borrow(conditioning)?);
+                    }
+                    Epoch::Tensors { .. } => {
+                        inputs.insert("encoder_hidden_states".into(), borrow(conditioning)?);
+                        for (key, value) in feedback.iter() {
+                            inputs.insert(key.clone(), borrow(value)?);
+                        }
+                    }
                 }
+                let mut output = managed.decoder.run_program(state, inputs)?.into_tensors();
+
+                c.stop = Some(Stop::InvalidOutput);
+                for (key, value) in feedback {
+                    *value = output.remove(key).with_context(|| {
+                        format!("missing feedback {key}, restart from the encoded clip")
+                    })?;
+                }
+
+                output.remove("logits").context("missing decoder logits")?
             }
-        }
-        let mut output = self
-            .decoder
-            .run_program(&mut c.state, inputs)?
-            .into_tensors();
+            _ => anyhow::bail!("use a cursor from this speech model"),
+        };
         c.stop = Some(Stop::InvalidOutput);
-        let logits = output.get("logits").context("missing decoder logits")?;
         ensure!(
             matches!(logits.shape(), [1, rows, classes] if (*rows == 1 || *rows == shape[1]) && *classes == self.classes as i64),
             "expected final-row or per-token logits for {} tokens and {} classes, got {:?}",
@@ -405,11 +492,6 @@ impl SpeechModel {
             logits.shape()
         );
         let next = logits.argmax_last_row()?;
-        for (key, value) in &mut c.feedback {
-            *value = output.remove(key).with_context(|| {
-                format!("missing feedback {key}, restart from the encoded clip")
-            })?;
-        }
         c.stop = None;
         c.position = end;
         if next == self.eos || next == self.profile.no_speech {
@@ -429,7 +511,7 @@ impl SpeechModel {
         Ok(Some(next))
     }
     pub fn text(&self, c: &SpeechCursor<'_>) -> Result<String> {
-        self.decoder.check_program(&c.state)?;
+        self.check_cursor(c)?;
         Ok(self.tokenizer.decode(&c.tokens)?)
     }
 }

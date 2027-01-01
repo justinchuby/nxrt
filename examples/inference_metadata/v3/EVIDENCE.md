@@ -56,6 +56,13 @@ The caller starts with empty decoder feedback for each clip. Feature lengths
 input. Each prompt and continuation uses independent reference and program
 histories. This checks explicit epoch boundaries at the program API.
 
+The [paired speech test](../../../mobile/catalog/README.md#cohere-transcribe-2-nano)
+interleaved two decoder cursors in Rust and verified independent replay.
+Temporary iOS and Android simulator consumers used `prepareSpeech` on the
+same package for English, Chinese and English again. The transcripts
+matched Rust, including punctuation. The reported timing unit counts
+were 18, 28 and 18. Individual sample ranges were not compared.
+
 The [Starling package](../../../mobile/catalog/README.md#starling-with-streaming-encoder-cache)
 uses the same three programs with explicit roles. Set `NXRT_TRANSDUCER`
 to the staged directory and run the catalogue test with `-k transducer`.
