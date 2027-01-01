@@ -483,3 +483,33 @@ do not establish a speedup across devices or prompts.
 With the recommended chat sampling profiles and cap two, thinking
 measured 130.27 tok/s and non-thinking 105.30 tok/s. Both reproduced
 the earlier token IDs, publication boundaries and acceptance counts.
+
+## Sharing scatter indices within an output slice
+
+For last-axis FP32 ScatterElements with matching outer dimensions and
+complete four-channel slices, Drift reads each index once per slice.
+All four destinations share the index stream. The first slice in each
+row reports invalid indices, so status storage takes four floats per
+row regardless of row width. Updates to duplicate destinations retain
+their order.
+
+In the eight-token non-thinking cap-two trace, three-row verification
+took 12.757 ms with the previous scatter, 12.465 ms with shared indices
+and 12.261 ms with per-row status (52 calls per variant). These times
+include the target forward and sampling. They do not measure scatter
+in isolation. All three traces used 9,360 Host input bytes per block.
+
+The 96-token non-thinking benchmark used the recommended settings above.
+Each before/after pair reproduced token IDs, boundaries and proposal
+counters. Values are medians of 12 warm Function runs.
+
+| MTP cap | Accepted/proposed | Before tok/s | After tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 2 | 46/78 | 105.30 | 107.80 | 109.05 | 990.66 |
+| 3 | 61/92 | 124.34 | 128.00 | 108.46 | 850.56 |
+
+An ordinary decode control on the parent build measured 128.35 tok/s,
+92.48 ms to first publication and 831.93 ms total. Its interquartile
+range (127.90–128.77 tok/s) overlaps the optimized cap-three interval
+(127.83–128.30 tok/s). The scatter change improved both speculative
+configurations. Ordinary decoding still finished earlier on this turn.

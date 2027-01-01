@@ -428,10 +428,26 @@ MAIN_FUNCTION($0) {{
         let failed = values.pop_if(|_| report_invalid);
         return Ok((graph.reshape(&values[0], output.shape())?, failed));
     }
+    // A row-aligned slice shares the same index stream across all four
+    // destinations. Traverse once and preserve duplicate update order.
+    let channel_scatter = axis == 3
+        && dtype == DataType::Float32
+        && extent % 4 == 0
+        && index_shape == update_shape
+        && source_shape[..3] == update_wire[..3];
     // Every position on the scatter axis checks the same list of indices.
     // If a four-word invocation cannot straddle that axis, only the first
     // position needs to materialize its flags.
-    let (status_words, write_status) = if extent > 1 && stride_words % 4 == 0 {
+    let (status_words, write_status) = if channel_scatter {
+        // Only the first slice writes status. Each slice validates all updates.
+        (
+            output_count / extent * 4,
+            format!(
+                "if (target == 0) {{ args.failed.Write(failed, 0, 0, slice / {}); }}",
+                extent / 4
+            ),
+        )
+    } else if extent > 1 && stride_words % 4 == 0 {
         let stride_slices = stride_words / 4;
         (
             output_count * word_width / extent,
@@ -470,7 +486,12 @@ MAIN_FUNCTION($0) {{
             checked_index.replace("element * 2", "index_element * 2"),
         )
     };
-    let mut shader = SCATTER_CHECKED
+    let source = if channel_scatter {
+        SCATTER_CHANNELS
+    } else {
+        SCATTER_CHECKED
+    };
+    let mut shader = source
         .replace("READ_INDEX", &read_index)
         .replace("UPDATE_VALUE", &update)
         .replace(
@@ -1041,3 +1062,28 @@ MAIN_FUNCTION($0) {{
     let res_b = graph.reshape(&values[1], output_b.shape())?;
     Ok((res_a, res_b, status))
 }
+
+const SCATTER_CHANNELS: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  if (gx >= GRID_X || gy >= GRID_Y) return;
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  float4 result = args.data.Read(0, 0, slice);
+  float4 failed = ucl::Init<float4>(0.0f);
+  int base = (slice * 4 / AXIS_EXTENT) * AXIS_LENGTH;
+  int target = slice * 4 % AXIS_EXTENT;
+  for (int i = 0; i < AXIS_LENGTH; ++i) {
+    int element = base + i;
+    int lane = 0;
+    READ_INDEX
+    if (selected >= target && selected < target + 4) {
+      lane = selected - target;
+      UPDATE_VALUE
+    }
+  }
+  args.output.Write(result, 0, 0, slice);
+  WRITE_STATUS
+}
+"#;
