@@ -120,3 +120,9 @@ symbolic batches. Keep bounded output geometry checks for NMS and Unique.
 Preserve the final narrow store when folding FP32 RMS wrappers. Use the
 native CUDA signature for a result that follows the activation dtype.
 Test reloaded residual consumers and keep portable export unchanged.
+
+## Module boundaries
+
+Keep the optimizer pass order explicit in the parent. Group pattern implementations by rewrite family. Keep runtime allocation, transfers, fences and capture separate. Store long CUDA literals alongside the owning kernel and preserve the exact bytes and include order passed to the compiler.
+
+Aim for focused modules around 500 lines. Review responsibilities around 1,000 lines and prefer splitting independent concerns above 1,500. For files over 3,000 lines, document why the unit belongs together, such as a generated table or a single shader source. Preserve public paths and keep shared test fixtures under the owning module.

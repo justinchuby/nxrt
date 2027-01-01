@@ -1886,7 +1886,32 @@ mod raw_workspace_allocation_guard {
             ("fused_gemm.rs", include_str!("kernels/fused_gemm.rs")),
             ("gemm.rs", include_str!("kernels/gemm.rs")),
             ("matmul.rs", include_str!("kernels/matmul.rs")),
-            ("matmul_nbits.rs", include_str!("kernels/matmul_nbits.rs")),
+            (
+                "matmul_nbits.rs",
+                concat!(
+                    include_str!("kernels/matmul_nbits/geometry.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/variants.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/workspace.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/half_dispatch.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/marlin.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/prefill.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/swiglu.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/gemv.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/accuracy.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits/dequant.rs"),
+                    "\n",
+                    include_str!("kernels/matmul_nbits.rs")
+                ),
+            ),
         ];
         for (name, source) in sites {
             let lines = source.lines().collect::<Vec<_>>();

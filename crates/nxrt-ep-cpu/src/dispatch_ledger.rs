@@ -448,8 +448,30 @@ mod tests {
     #[test]
     fn production_dispatch_sites_record_lazily_without_host_isa_guesses() {
         for (name, source) in [
-            ("matmul", include_str!("kernels/matmul.rs")),
-            ("activations", include_str!("kernels/simd_activations.rs")),
+            (
+                "matmul",
+                concat!(
+                    include_str!("kernels/matmul/packing.rs"),
+                    "\n",
+                    include_str!("kernels/matmul/gemm.rs"),
+                    "\n",
+                    include_str!("kernels/matmul/panels.rs"),
+                    "\n",
+                    include_str!("kernels/matmul/execute.rs"),
+                    "\n",
+                    include_str!("kernels/matmul/half_product.rs"),
+                    "\n",
+                    include_str!("kernels/matmul.rs")
+                ),
+            ),
+            (
+                "activations",
+                concat!(
+                    include_str!("kernels/simd_activations.rs"),
+                    "\n",
+                    include_str!("kernels/simd_activations/avx2.rs")
+                ),
+            ),
             ("softmax", include_str!("kernels/softmax.rs")),
         ] {
             assert!(

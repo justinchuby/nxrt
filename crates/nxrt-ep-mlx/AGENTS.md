@@ -109,3 +109,9 @@ Keep independent private call reload and invalid contract tests in the strict Me
 Do not credit a capture receipt as an individual kernel launch or a
 private artifact reload. When adding an exact libtest filter, verify it
 matches a test before treating a successful process exit as evidence.
+
+## Module boundaries
+
+Separate input lifetime, capture, evaluation and publication within the engine. Group attention tests by numerical contract. Keep host-only checks independent of Metal initialization when possible.
+
+Aim for focused modules around 500 lines. Review responsibilities around 1,000 lines and prefer splitting independent concerns above 1,500. For files over 3,000 lines, document why the unit belongs together, such as a generated table or a single shader source. Preserve public paths and keep shared test fixtures under the owning module.

@@ -365,3 +365,9 @@ Select packed expert gate and mixture implementations in
 Account for threadgroup arrays and X-axis limits at discovery and replay.
 When changing tiles, update the exact-boundary dispatch checks and run
 the FP64 Metal comparison with normal and restricted storage.
+
+## Module boundaries
+
+Keep admission, region construction, lowering and kernel generation in their owning modules. Group decoder and graph tests by operator family. After moving tests, compare workflow filters with the test binary’s `--list` output.
+
+Aim for focused modules around 500 lines. Review responsibilities around 1,000 lines and prefer splitting independent concerns above 1,500. For files over 3,000 lines, document why the unit belongs together, such as a generated table or a single shader source. Preserve public paths and keep shared test fixtures under the owning module.
