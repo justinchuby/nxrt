@@ -41,7 +41,7 @@ so the pool codes `talker.output_codes` are
 `input_ids`-driven `tiny-tts-nested` fixture (`[[1,2,3,4],[2,3,4,5],[3,4,5,6]]`),
 which proves the pre-embedder path is exercised.
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -59,10 +59,10 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
     from .tiny_tts_tokenizer import write_tokenizer
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
     from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 64
@@ -527,19 +527,19 @@ def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     step_embedder = ort.InferenceSession(
-        textproto_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     talker = ort.InferenceSession(
-        textproto_bytes(output_dir / "talker.onnx.textproto"),
+        ort_reference_bytes(output_dir / "talker.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     code_predictor = ort.InferenceSession(
-        textproto_bytes(output_dir / "code_predictor.onnx.textproto"),
+        ort_reference_bytes(output_dir / "code_predictor.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     vocoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "vocoder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "vocoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

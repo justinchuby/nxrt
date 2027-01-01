@@ -44,7 +44,7 @@ The decoder additionally emits a contract-only growing KV cache built from
 ``combined`` (mirrors the tiny-gemma4 decoder), so the autoregressive loop
 exercises real prefill + KV-append decode.
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -63,9 +63,9 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
 
 HIDDEN = 8
 VOCAB = 8
@@ -316,11 +316,11 @@ def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) 
     import onnxruntime as ort
 
     embedding = ort.InferenceSession(
-        textproto_bytes(output_dir / "embedding.onnx.textproto"),
+        ort_reference_bytes(output_dir / "embedding.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     decoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "decoder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "decoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

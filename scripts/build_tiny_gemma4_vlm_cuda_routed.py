@@ -1,23 +1,16 @@
 #!/usr/bin/env python3
 """Routed-port variant of the CUDA Gemma4-style VLM fixture (Inc3b).
 
-Extends ``tiny-gemma4-vlm-cuda`` with a **generic routed port**: the every_step
-``embedding`` component emits a *second* output ``router_state`` that a pipeline
-dataflow edge routes to a ``router_state`` input on the decoder. That port has no
-generated role and no ``inputs_embeds`` role — it is a `NativeStepInputSource::
-Routed` input, exactly the class Inc3a refused on CUDA. The decoder consumes it
-through a real ``MatMul`` by a zero matrix (so it genuinely flows through a CUDA
-op) with zero contribution to the logits, keeping the closed-form tokens
-``[0, 5, 6, 7]`` identical to the base fixture.
-
-Used by ``native_cuda_routed_pipeline_decoder_parity.rs`` to prove the native
-CUDA decoder binds an arbitrary routed port on-device per step (KV stays device-
-resident) with token parity vs the native CPU path.
+The embedding component emits both token embeddings and router state.
+The decoder uses the second port for a private block-quantized expert
+with zero weights. Its residual preserves the base fixture's closed-form
+tokens [0, 5, 6, 7]. The optional validation runs the composed v3 program
+through the Native Python binding on CPU with explicit past and present.
 
 Usage:
     python scripts/build_tiny_gemma4_vlm_cuda_routed.py [out_dir] [--no-validate]
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -48,7 +41,7 @@ from build_tiny_gemma4_vlm import (  # type: ignore
 )
 from build_tiny_gemma4_vlm import build_embedding as _base_build_embedding  # noqa: F401
 from onnxscript import ir
-from tiny_onnx import save_model, textproto_bytes
+from tiny_onnx import save_model
 
 
 def build_embedding_routed(path: Path) -> None:
@@ -190,7 +183,8 @@ def build_decoder_routed(path: Path) -> None:
             "activation_type": ir.AttrString("activation_type", "identity"),
             "normalize_routing_weights": ir.AttrInt64("normalize_routing_weights", 0),
             "swiglu_fusion": ir.AttrInt64("swiglu_fusion", 0),
-            "format": ir.AttrString("format", "mxfp4"),
+            "fc1_format": ir.AttrString("fc1_format", "mxfp4"),
+            "fc2_format": ir.AttrString("fc2_format", "mxfp4"),
             "block_layout_version": ir.AttrInt64("block_layout_version", 1),
         },
         outputs=[ir.Value(name="qmoe_output")],
@@ -286,47 +280,31 @@ def build_decoder_routed(path: Path) -> None:
     )
 
 
-def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) -> list[int]:
-    """ORT reference decode (supplies mask + position + the routed port)."""
-    import onnxruntime as ort
+def validate_native(output_dir: Path, prompt: list[int], max_new_tokens: int) -> list[int]:
+    """Execute the composed program, including the private MoE operator."""
+    import nxrt
 
-    vision = ort.InferenceSession(textproto_bytes(output_dir / "vision_encoder.onnx.textproto"), providers=["CPUExecutionProvider"])
-    embedding = ort.InferenceSession(textproto_bytes(output_dir / "embedding.onnx.textproto"), providers=["CPUExecutionProvider"])
-    decoder = ort.InferenceSession(textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"])
-
-    pixels = tiny_pixels()
-    image_features = vision.run(None, {"pixel_values": pixels})[0]
-
-    def embed(ids: list[int]):
-        embeds, router = embedding.run(None, {"input_ids": np.array([ids], dtype=np.int64), "image_features": image_features})
-        return embeds, router
-
-    def decode(embeds, router, past_k, past_v, past_len):
-        seq = embeds.shape[1]
-        total = past_len + seq
-        return decoder.run(
-            None,
-            {
-                "inputs_embeds": embeds.astype(np.float32),
-                "router_state": router.astype(np.float32),
-                "attention_mask": np.ones((1, total), dtype=np.int64),
-                "position_ids": np.array([list(range(past_len, total))], dtype=np.int64),
-                "past_key_values.0.key": past_k,
-                "past_key_values.0.value": past_v,
-            },
-        )
-
+    model = nxrt.load(output_dir, program="main")
     past_k = np.zeros((1, 1, 0, HIDDEN), dtype=np.float32)
-    past_v = np.zeros((1, 1, 0, HIDDEN), dtype=np.float32)
-    embeds, router = embed(prompt)
-    logits, past_k, past_v = decode(embeds, router, past_k, past_v, 0)
-    past_len = len(prompt)
-    generated = [int(logits[0, -1].argmax())]
-    for _ in range(1, max_new_tokens):
-        embeds, router = embed([generated[-1]])
-        logits, past_k, past_v = decode(embeds, router, past_k, past_v, past_len)
-        past_len += 1
-        generated.append(int(logits[0, -1].argmax()))
+    past_v = np.zeros_like(past_k)
+    generated = []
+    ids = prompt
+    for _ in range(max_new_tokens):
+        past_len = past_k.shape[2]
+        total = past_len + len(ids)
+        values = model.run({
+            "pixel_values": tiny_pixels(),
+            "input_ids": np.array([ids], dtype=np.int64),
+            "attention_mask": np.ones((1, total), dtype=np.int64),
+            "position_ids": np.arange(past_len, total, dtype=np.int64)[None, :],
+            "past_key_values.0.key": past_k,
+            "past_key_values.0.value": past_v,
+        })
+        past_k = values["present.0.key"]
+        past_v = values["present.0.value"]
+        token = int(values["logits"][0, -1].argmax())
+        generated.append(token)
+        ids = [token]
     return generated
 
 
@@ -359,9 +337,9 @@ def main() -> None:
     expected, _ = compute_expected_tokens(prompt, max_new_tokens)
     print(f"closed-form expected tokens: {expected}")
     if not args.no_validate:
-        got = validate_with_ort(out_dir, prompt, max_new_tokens)
-        assert got == expected, f"ORT decode {got} != closed form {expected}"
-        print(f"ORT validation passed: {got}")
+        got = validate_native(out_dir, prompt, max_new_tokens)
+        assert got == expected, f"Native decode {got} != closed form {expected}"
+        print(f"Native validation passed: {got}")
     print(f"wrote routed-port CUDA fixture to {out_dir}")
 
 

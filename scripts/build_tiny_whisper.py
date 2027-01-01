@@ -11,7 +11,7 @@ The real model is roughly 39M parameters, so this script uses onnx-ir to create
 the smallest encoder/decoder pair with Mobius' exact Whisper port names and KV
 layout. It intentionally tests the pipeline contract, not ASR quality.
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -31,9 +31,9 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -358,10 +358,10 @@ def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     encoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     decoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     features = np.zeros((1, 80, 8), dtype=np.float32)
     hidden = encoder.run(None, {"input_features": features})[0]

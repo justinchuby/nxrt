@@ -20,10 +20,10 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
     from .tiny_tts_tokenizer import write_tokenizer
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
     from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 16
@@ -258,10 +258,10 @@ def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     decoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     vocoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "vocoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "vocoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
 
     # Greedy decode from a 1-token prompt at position 0; argmax == position, so

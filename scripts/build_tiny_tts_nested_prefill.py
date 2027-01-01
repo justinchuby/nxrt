@@ -40,7 +40,7 @@ so the pool codes `talker.output_codes` are `[[9,10,11,12],[43,44,45,46]]` —
 clearly distinct from the ZERO-SEED (no-prefill) path (`[[1,2,3,4],[10,11,12,13]]`),
 proving the prefill + trailing-text path is exercised.
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -58,10 +58,10 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
     from .tiny_tts_tokenizer import write_tokenizer
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
     from tiny_tts_tokenizer import write_tokenizer
 
 VOCAB = 64
@@ -628,23 +628,23 @@ def validate_with_ort(output_dir: Path) -> None:
     prompt_ids = [8]
 
     prefill_embedder = ort.InferenceSession(
-        textproto_bytes(output_dir / "talker_prefill_embedder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "talker_prefill_embedder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     step_embedder = ort.InferenceSession(
-        textproto_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "talker_step_embedder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     talker = ort.InferenceSession(
-        textproto_bytes(output_dir / "talker.onnx.textproto"),
+        ort_reference_bytes(output_dir / "talker.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     code_predictor = ort.InferenceSession(
-        textproto_bytes(output_dir / "code_predictor.onnx.textproto"),
+        ort_reference_bytes(output_dir / "code_predictor.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
     vocoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "vocoder.onnx.textproto"),
+        ort_reference_bytes(output_dir / "vocoder.onnx.textproto"),
         providers=["CPUExecutionProvider"],
     )
 

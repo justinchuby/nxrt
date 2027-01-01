@@ -7,10 +7,10 @@ import onnx_ir as ir
 
 if __package__:
     from .build_tiny_diffusion import build_denoiser
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import ort_reference_bytes, save_model, textproto_bytes
 else:
     from build_tiny_diffusion import build_denoiser
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import ort_reference_bytes, save_model, textproto_bytes
 
 
 class TinyOnnxTests(unittest.TestCase):
@@ -24,6 +24,11 @@ class TinyOnnxTests(unittest.TestCase):
             self.assertEqual(actual.graph.node, expected.graph.node)
             self.assertEqual(actual.graph.initializer, expected.graph.initializer)
             self.assertEqual(actual.opset_import, expected.opset_import)
+            original = path.read_bytes()
+            reference = onnx.load_from_string(ort_reference_bytes(path))
+            self.assertEqual(reference.opset_import[0].version, 28)
+            self.assertEqual(actual.opset_import[0].version, 29)
+            self.assertEqual(path.read_bytes(), original)
 
     def test_invalid_onnx_is_rejected(self):
         with tempfile.TemporaryDirectory() as directory:

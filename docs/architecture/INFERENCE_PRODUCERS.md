@@ -25,11 +25,27 @@ catalogue parsing do not establish end-to-end support.
 | Diffusers | — | — | — | — | Migrate [workflow helpers](../../crates/onnx-diffusers-importer/src/workflow.rs) for audio, ACE, image, pixel, inpainting, noise and video. Check solver order, guidance, latents, rendering and RNG. |
 | ComfyUI | — | — | — | — | Exercise the [actual converter](../../crates/nxrt-comfyui-config/src/lib.rs) with the [fixture builder](../../scripts/build_comfyui_workflow_fixture.py) and matching final graphs. |
 | ACE scripts | — | — | — | — | Audit `build_ace_music*` and [Mobius conversion](../../scripts/convert_ace_music_v1_flash_mobius_opset29.py) for multi-pass state and audio publication. |
-| Tiny graph and speech generators | — | — | — | — | [Graph](../../scripts/tiny_graph_workflows.py) and [WAV](../../scripts/build_tiny_speech_wav.py) helpers still emit v2. Regenerate maintained fixtures. |
+| Tiny graph generators | Pass | Pass | Pass | Pass | [18 builders](../../scripts/test_tiny_graph_workflows.py) use [one writer](../../scripts/tiny_graph_workflows.py) for independent stages and explicit links. Native CPU executes all 62 generated programs after relocation. These are synthetic fixtures, separate from the model catalogue. |
+| Speech WAV generator | — | — | — | — | [WAV](../../scripts/build_tiny_speech_wav.py) still emits v2. Regenerate the speech fixtures and check their consumers. |
 | Axis rewriting and mobile staging | — | — | — | — | [Axis naming](../../scripts/name_sequence_axes.py) and [chat fixture](../../mobile/native/chat_fixture.py) still access the workflow tree. Check downstream staging on simulators. |
 | Gemma assistant | — | — | — | — | [Standard](../../scripts/build_tiny_gemma4_assistant.py) and [mixed](../../scripts/build_tiny_gemma4_assistant_mixed.py) builders expect separately authored documents. Check each graph against those declarations. |
 | External data repacker | Preserve | Partial | Partial | — | [Six offline cases](../../scripts/test_repack_external_data.py) cover shared ranges, nested attributes, missing data, output equivalence and overwrite refusal. Repeat through Native. |
 | Legacy migration tools | — | — | — | — | Remove [migrate_model_io](../../crates/nxrt-engine/src/bin/migrate_model_io.rs) and v2-only rewriters at cutover. |
+
+## Reproduce the graph fixture checks
+
+Install the Native Python extension and the CI Python dependencies, then run
+`NXRT_CHECK_TINY_NATIVE=1 NXRT_VALIDATE_METADATA=target/debug/validate_metadata python scripts/test_tiny_graph_workflows.py`
+with the built validator. Each builder writes to a temporary directory.
+The test runs the graphs directly, moves an archive, removes the source
+directory and compares every named output in a new process. The routed
+decoder also compares four generated tokens against a closed-form result.
+CUDA-oriented fixtures use CPU here. This check does not measure GPU execution.
+
+The [export helper](../../scripts/tiny_onnx.py) converts standard operators to
+opset 29 and checks the resulting graph. For the scripts with an optional
+ORT reference, ORT 1.32 supports through opset 28. Only its in-memory
+reference copy goes through the ONNX version converter to 28.
 
 ## Numerical checks
 
