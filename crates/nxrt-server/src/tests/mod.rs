@@ -1703,7 +1703,7 @@ fn tiny_wav_base64() -> String {
 }
 
 fn multipart_audio_body(response_format: &str) -> (String, Vec<u8>) {
-    multipart_audio_body_for_model("tiny-whisper", response_format)
+    multipart_audio_body_for_model("tiny-asr", response_format)
 }
 
 fn multipart_audio_body_for_model(model: &str, response_format: &str) -> (String, Vec<u8>) {
@@ -1751,7 +1751,7 @@ fn multimodal_message_parses_text_and_data_image_parts() {
 #[test]
 fn multimodal_message_parses_base64_wav_input_audio_part() {
     let request: ChatCompletionRequest = serde_json::from_value(json!({
-        "model": "tiny-whisper",
+        "model": "tiny-asr",
         "messages": [{
             "role": "user",
             "content": [
@@ -3057,19 +3057,18 @@ fn speech_load_rejects_multiple_text_assembly_adapters() {
 }
 
 #[tokio::test]
-#[ignore = "synthetic Whisper-contract smoke test; run explicitly for audio server validation"]
-async fn audio_endpoints_route_through_tiny_whisper_pipeline() {
-    let model_dir =
-        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/tiny-whisper");
+async fn audio_endpoints_route_through_feature_transcription() {
+    let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/onnx_genai_workflows/transcription_features");
     let router = app(AppState::load_with_config(
         &model_dir,
-        Some("tiny-whisper".to_string()),
+        Some("tiny-asr".to_string()),
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
             ..Default::default()
         },
     )
-    .expect("load Whisper fixture"));
+    .expect("load feature transcription fixture"));
 
     let chat_response = router
         .clone()
@@ -3080,7 +3079,7 @@ async fn audio_endpoints_route_through_tiny_whisper_pipeline() {
                 .header(header::CONTENT_TYPE, "application/json")
                 .body(Body::from(
                     json!({
-                        "model": "tiny-whisper",
+                        "model": "tiny-asr",
                         "messages": [{
                             "role": "user",
                             "content": [{
@@ -3100,10 +3099,16 @@ async fn audio_endpoints_route_through_tiny_whisper_pipeline() {
         )
         .await
         .unwrap();
-    assert_eq!(chat_response.status(), StatusCode::OK);
+    let status = chat_response.status();
     let chat_body = to_bytes(chat_response.into_body(), usize::MAX)
         .await
         .unwrap();
+    assert_eq!(
+        status,
+        StatusCode::OK,
+        "{}",
+        String::from_utf8_lossy(&chat_body)
+    );
     let chat_body: Value = serde_json::from_slice(&chat_body).unwrap();
     assert!(chat_body["choices"][0]["message"]["content"].is_string());
 
@@ -4300,16 +4305,30 @@ fn prometheus_sample(body: &str, metric: &str) -> u64 {
         .unwrap_or(0)
 }
 
+fn image_chat_package() -> tempfile::TempDir {
+    let scratch = tempfile::tempdir().unwrap();
+    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
+    let package = scratch.path();
+    copy_tree(&fixtures.join("onnx_genai_workflows/vlm"), package);
+    install_workflow_text_tokenizer(&fixtures, package);
+    let tokenizer_path = package.join("tokenizer.json");
+    let mut tokenizer: Value =
+        serde_json::from_str(&std::fs::read_to_string(&tokenizer_path).unwrap()).unwrap();
+    tokenizer["added_tokens"] = json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
+    std::fs::write(&tokenizer_path, serde_json::to_string(&tokenizer).unwrap()).unwrap();
+    let metadata_path = package.join("inference_metadata.yaml");
+    let mut metadata: Value =
+        serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
+    metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
+    std::fs::write(&metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+    scratch
+}
+
 #[tokio::test]
-#[ignore = "requires gitignored models/tiny-vlm; run scripts/build_tiny_vlm.py first"]
 async fn vision_request_routes_through_tiny_vlm_pipeline() {
-    let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../models/tiny-vlm");
-    if !model_dir.is_dir() {
-        eprintln!("skipping tiny VLM server test: fixture is absent");
-        return;
-    }
+    let model_dir = image_chat_package();
     let state = AppState::load_with_config(
-        &model_dir,
+        model_dir.path(),
         Some("tiny-vlm".to_string()),
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
@@ -4317,34 +4336,47 @@ async fn vision_request_routes_through_tiny_vlm_pipeline() {
         },
     )
     .expect("load fixture");
-    let response = app(state)
-        .oneshot(
-            Request::builder()
-                .method("POST")
-                .uri("/v1/chat/completions")
-                .header(header::CONTENT_TYPE, "application/json")
-                .body(Body::from(
-                    json!({
-                        "model": "tiny-vlm",
-                        "messages": [{
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": "describe"},
-                                {"type": "image_url", "image_url": {"url": tiny_png_data_uri()}}
-                            ]
-                        }],
-                        "max_tokens": 1,
-                        "temperature": 0.0
-                    })
-                    .to_string(),
-                ))
-                .unwrap(),
-        )
+    let router = app(state);
+    let request = |image: String| {
+        Request::builder()
+            .method("POST")
+            .uri("/v1/chat/completions")
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(
+                json!({
+                    "model": "tiny-vlm",
+                    "messages": [{
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": "describe"},
+                            {"type": "image_url", "image_url": {"url": image}}
+                        ]
+                    }],
+                    "max_tokens": 1,
+                    "temperature": 0.0
+                })
+                .to_string(),
+            ))
+            .unwrap()
+    };
+    // This package requires four patches. The 3x4 input produces only two.
+    let invalid = router
+        .clone()
+        .oneshot(request(tiny_png_data_uri()))
         .await
         .unwrap();
-
-    assert_eq!(response.status(), StatusCode::OK);
+    let status = invalid.status();
+    let error = to_bytes(invalid.into_body(), usize::MAX).await.unwrap();
+    let error = String::from_utf8_lossy(&error);
+    assert_eq!(status, StatusCode::BAD_REQUEST, "{error}");
+    assert!(
+        error.contains("image.pixel_values") && error.contains("shape"),
+        "{error}"
+    );
+    let response = router.oneshot(request(png_data_uri(1, 1))).await.unwrap();
+    let status = response.status();
     let body = to_bytes(response.into_body(), usize::MAX).await.unwrap();
+    assert_eq!(status, StatusCode::OK, "{}", String::from_utf8_lossy(&body));
     let body: Value = serde_json::from_slice(&body).unwrap();
     assert!(body["choices"][0]["message"]["content"].is_string());
 }
