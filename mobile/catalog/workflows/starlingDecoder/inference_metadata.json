@@ -1,27 +1,49 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "starlingDecoder": {
+      "graph": "model.onnx"
+    }
+  },
+  "programs": {
+    "main": {
       "inputs": {
-        "y": {"contract": {"dtype": "int64", "shape": [1, 2]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "y"}}
+        "y": {
+          "dtype": "int64",
+          "shape": [
+            1,
+            2
+          ]
+        }
       },
       "outputs": {
-        "decoder_out": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 512]}, "role": "tensor", "stage": "pre_adapter"}
+        "decoder_out": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            512
+          ]
+        }
       },
-      "components": {"starlingDecoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "starlingDecoder",
-          "inputs": {
-            "y": "y"
-          },
-          "outputs": {
-            "decoder_out": "r.decoder_out"
+          "invoke": {
+            "component": "starlingDecoder",
+            "inputs": {
+              "y": "y"
+            },
+            "outputs": {
+              "decoder_out": "r.decoder_out"
+            }
           }
         },
-        {"kind": "emit", "value": "r.decoder_out", "output": "decoder_out", "mode": "replace"}
+        {
+          "emit": {
+            "output": "decoder_out",
+            "value": "r.decoder_out"
+          }
+        }
       ]
     }
   }

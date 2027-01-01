@@ -1,33 +1,81 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "nanoEncoder": {
+      "graph": "model.onnx"
+    }
+  },
+  "programs": {
+    "main": {
       "inputs": {
-        "input_features": {"contract": {"dtype": "float32", "shape": [1, "frames", 128]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "input_features"}}
+        "input_features": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            "frames",
+            128
+          ]
+        }
       },
       "outputs": {
-        "last_hidden_state": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["MatMullast_hidden_state_dim_0", "encoder_sequence_length", 1024]}, "role": "tensor", "stage": "pre_adapter"},
-        "word_timestamp_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["LogSoftmaxword_timestamp_logits_dim_0", "encoder_sequence_length", 14965]}, "role": "tensor", "stage": "pre_adapter"},
-        "word_boundary_logits": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["Transposeword_boundary_logits_dim_0", "frames", 2]}, "role": "tensor", "stage": "pre_adapter"}
+        "last_hidden_state": {
+          "dtype": "float32",
+          "shape": [
+            "MatMullast_hidden_state_dim_0",
+            "encoder_sequence_length",
+            1024
+          ]
+        },
+        "word_timestamp_logits": {
+          "dtype": "float32",
+          "shape": [
+            "LogSoftmaxword_timestamp_logits_dim_0",
+            "encoder_sequence_length",
+            14965
+          ]
+        },
+        "word_boundary_logits": {
+          "dtype": "float32",
+          "shape": [
+            "Transposeword_boundary_logits_dim_0",
+            "frames",
+            2
+          ]
+        }
       },
-      "components": {"nanoEncoder": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "nanoEncoder",
-          "inputs": {
-            "input_features": "input_features"
-          },
-          "outputs": {
-            "last_hidden_state": "r.last_hidden_state",
-            "word_timestamp_logits": "r.word_timestamp_logits",
-            "word_boundary_logits": "r.word_boundary_logits"
+          "invoke": {
+            "component": "nanoEncoder",
+            "inputs": {
+              "input_features": "input_features"
+            },
+            "outputs": {
+              "last_hidden_state": "r.last_hidden_state",
+              "word_timestamp_logits": "r.word_timestamp_logits",
+              "word_boundary_logits": "r.word_boundary_logits"
+            }
           }
         },
-        {"kind": "emit", "value": "r.last_hidden_state", "output": "last_hidden_state", "mode": "replace"},
-        {"kind": "emit", "value": "r.word_timestamp_logits", "output": "word_timestamp_logits", "mode": "replace"},
-        {"kind": "emit", "value": "r.word_boundary_logits", "output": "word_boundary_logits", "mode": "replace"}
+        {
+          "emit": {
+            "output": "last_hidden_state",
+            "value": "r.last_hidden_state"
+          }
+        },
+        {
+          "emit": {
+            "output": "word_timestamp_logits",
+            "value": "r.word_timestamp_logits"
+          }
+        },
+        {
+          "emit": {
+            "output": "word_boundary_logits",
+            "value": "r.word_boundary_logits"
+          }
+        }
       ]
     }
   }

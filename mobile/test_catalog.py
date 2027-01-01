@@ -7,6 +7,22 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
+    def assert_stage_bindings(self, stage, peer):
+        program = stage["programs"][stage["default"]]
+        for side in ("inputs", "outputs"):
+            contracts = {key: value["contract"] for key, value in peer[side].items()}
+            self.assertEqual(program[side], contracts)
+        invoke, *emits = peer["steps"]
+        self.assertEqual(invoke["kind"], "invoke")
+        self.assertEqual(program["body"][0]["invoke"],
+                         {key: invoke[key] for key in ("component", "inputs", "outputs")})
+        self.assertEqual(peer["publication_mode"], "commit_only")
+        for step in emits:
+            self.assertEqual((step["kind"], step["mode"]), ("emit", "replace"))
+        self.assertEqual(program["body"][1:], [
+            {"emit": {"value": step["value"], "output": step["output"]}} for step in emits
+        ])
+
     def test_transducer_programs(self):
         root = CATALOG / "workflows"
         doc = json.loads((root / "starlingEncoder/transducer.json").read_text())
@@ -16,13 +32,15 @@ class Catalog(unittest.TestCase):
         self.assertEqual(set(programs), {profile["predictor"], profile["joiner"]})
         pins = [json.loads(p) for p in json.loads((CATALOG / "starling.json").read_text())]
         for index, name in enumerate(["starlingEncoder", "starlingDecoder", "starlingJoiner"]):
-            expected = json.loads((root / name / "inference_metadata.json").read_text())["pipeline"]["workflow"]
+            expected = json.loads((root / name / "inference_metadata.json").read_text())
             artifact = encoder["components"][name]["implementation"]["artifact"]
             self.assertEqual(artifact.split(".")[0], Path(pins[index]["filename"]).name.split("-")[0].split(".")[0])
             if index:
                 program = programs[profile["predictor" if index == 1 else "joiner"]]
-                self.assertEqual(program, dict(expected, components={}))
+                self.assertFalse(program["components"])
+                self.assert_stage_bindings(expected, program)
             else:
+                expected = expected["pipeline"]["workflow"]
                 self.assertEqual(encoder["steps"][2:], expected["steps"][1:])
                 self.assertEqual(encoder["steps"][0]["outputs"]["x"], encoder["steps"][1]["inputs"]["x"])
                 self.assertEqual(encoder["inputs"].keys() - {profile["pcm"]},
@@ -50,15 +68,18 @@ class Catalog(unittest.TestCase):
         pipeline = doc["pipeline"]
         encoder = pipeline["workflow"]
         decoder = pipeline["additional_workflows"][profile["decode_program"]]
-        components = {}
-        for name, index, program in [("nanoEncoder", 0, encoder), ("nanoDecoder", 2, decoder)]:
-            stage = json.loads((root / name / "inference_metadata.json").read_text())
-            expected = stage["pipeline"]["workflow"]
-            component = expected.pop("components")[name]
-            component["implementation"]["artifact"] = Path(pins[index]["filename"]).name
-            components[name] = component
-            self.assertEqual(expected, {k: v for k, v in program.items() if k != "components"})
-        self.assertEqual(encoder["components"], components)
+        self.assertEqual(set(encoder["components"]), {"nanoEncoder", "nanoDecoder"})
+        for name, index in [("nanoEncoder", 0), ("nanoDecoder", 2)]:
+            component = encoder["components"][name]
+            self.assertEqual(component, {"implementation": {
+                "kind": "onnx", "artifact": Path(pins[index]["filename"]).name,
+            }})
+        stage = json.loads((root / "nanoEncoder/inference_metadata.json").read_text())
+        self.assert_stage_bindings(stage, encoder)
+        stage = json.loads((root / "nanoDecoder/inference_metadata.json").read_text())
+        expected = stage["pipeline"]["workflow"]
+        expected["components"] = {}
+        self.assertEqual(expected, decoder)
         self.assertFalse(decoder["components"])
         carries = decoder["inputs"].keys() & decoder["outputs"].keys()
         self.assertEqual(carries, profile["epoch"]["feedback"].keys())
