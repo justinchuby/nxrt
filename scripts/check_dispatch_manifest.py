@@ -517,6 +517,12 @@ def self_test() -> int:
         (tests / "coverage.rs").write_text(read)
         if not check_counter_in_file("C_TEST_HITS", source)[1] or check_file(source):
             failures.append("Linked kernel files failed a dispatch check")
+        # A mod.rs root resolves children beside itself.
+        module_root = module / "mod.rs"
+        source.rename(module_root)
+        if not check_counter_in_file("C_TEST_HITS", module_root)[1]:
+            failures.append("A mod.rs root lost its sibling dispatch implementation")
+
 
     if failures:
         print("dispatch-manifest lint SELF-TEST FAILED:\n")

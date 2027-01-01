@@ -25,3 +25,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## [Prepared execution](../../docs/architecture/FUSION.md#execution-roadmap-after-lowering)
 
 Reuse guarded decisions in the existing NodePlan and bounded kernel cache. Bind fresh views and output leases each call. Check guards before effects, retain owners through completion and never retry submitted state transitions. Compare warmed dispatch against the same production kernels.
+
+## Module boundaries
+
+Keep shared selected-executor test fixtures in the test parent. Capture and capacity graph builders live in their fixture modules. Group cases around weight delivery, memo invalidation, binding lifetimes and workspace ownership. Maintain source-relative paths for the existing included test files and verify named test filters select cases after moving them.

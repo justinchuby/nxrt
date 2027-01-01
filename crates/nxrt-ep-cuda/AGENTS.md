@@ -123,6 +123,8 @@ Test reloaded residual consumers and keep portable export unchanged.
 
 ## Module boundaries
 
+Keep residency constructors in the parent so paging initialization remains auditable. Split reservation, prefetch, mapped access, VMM and rollback by ownership boundary. Keep GQA preparation source bytes and prelude order stable.
+
 Keep the optimizer pass order explicit in the parent. Group pattern implementations by rewrite family. Keep runtime allocation, transfers, fences and capture separate. Store long CUDA literals alongside the owning kernel and preserve the exact bytes and include order passed to the compiler.
 
 Aim for focused modules around 500 lines. Review responsibilities around 1,000 lines and prefer splitting independent concerns above 1,500. For files over 3,000 lines, document why the unit belongs together, such as a generated table or a single shader source. Preserve public paths and keep shared test fixtures under the owning module.

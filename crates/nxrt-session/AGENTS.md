@@ -87,3 +87,7 @@ check teardown returns provider grants to baseline.
 When changing Host cover reuse, check both original graph ownership and
 provider identity even if numeric IDs match. Exercise an escaping projection
 sum, compiler failure and concurrent sibling replay in `projection_cover`.
+
+## Module boundaries
+
+Keep the session API in the crate root and place provider resolution, prepared builds, compiled builds, diagnostics and execution controls in focused child modules. Keep plugin offers and region proofs separate from provider execution and fusion. Preserve the order of admission checks.

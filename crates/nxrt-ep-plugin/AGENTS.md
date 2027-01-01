@@ -36,3 +36,7 @@ Allow an opted-in strict Device factory to declare a diagnostics catalog.
 Own its registration in each fresh adapter. Discard capability stages and
 publish accepted rewrites only after every partition and weight binding
 in the Compile call succeeds.
+
+## Module boundaries
+
+Keep the compute callback orchestration separate from placement, input staging, scratch and output materialization. When adding a compute source, include it in `COMPUTE_SOURCES` so FFI accounting and scratch audits cover the same implementation. Keep the original callback names and calling conventions. Run both audits when moving code.

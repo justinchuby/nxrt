@@ -76,3 +76,9 @@ separate sessions. Prompt-only evaluation uses Native turn admission.
 ## KV storage boundary
 
 Resolve independent K/V storage from execution policy. Bind by semantic state roles, specialize a private execution graph and its derived contracts together, and include both types in execution identities. Use the actual per-port byte width for allocation, migration, rollback, connectors and speculative history. Preserve the reusable logical source.
+
+## Module boundaries
+
+Keep the public session and orchestration entry points in their parent modules. Group Native operations by the state they own. Snapshot and restore belong together. Keep verification, prefix transfer, batch rows and CPU or CUDA storage mechanics separate. In speculative decoding, share transaction semantics while keeping candidate-tree, DFlash and chained proposals in their own modules. Keep grammar parsing, sampling algorithms and ranking helpers under `logits` and response completion under `response_constraint`.
+
+Use small shared fixtures and group tests by observable contract. Preserve qualified names used by subprocesses and workflow filters when splitting suites.

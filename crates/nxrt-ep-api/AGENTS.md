@@ -64,3 +64,7 @@ For detached leaf dispatch, bind exact private revisions to a
 slot checks. Use `lookup_node` for calls and `lookup` for catalog queries.
 Preserve version ranges for standard schemas. Keep the concrete operator
 contracts in the owning EP or shared operator crate.
+
+## Module boundaries
+
+Keep provider contracts in `provider` with buffers, capture, artifact ownership and regions in focused modules. Keep ABI partition geometry separate from transfers. The resident handoff test intentionally follows one owner through failure, rollback and teardown. Keep mock callbacks separate and preserve this transaction order.

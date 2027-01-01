@@ -148,7 +148,7 @@ _CHILD_MOD = re.compile(r"^(?:pub(?:\([^)]*\))?\s+)?mod (\w+);", re.MULTILINE)
 
 
 def child_modules(path: Path, text: str) -> list[Path]:
-    directory = path.with_suffix("")
+    directory = path.parent if path.name == "mod.rs" else path.with_suffix("")
     return [
         child
         for name in _CHILD_MOD.findall(text)

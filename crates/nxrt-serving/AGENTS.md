@@ -30,3 +30,7 @@ Use `onnx-model-package` directly for package selection and `nxrt-tracer` for pr
 Production dependencies flow down to Engine, Model I/O and shared policy crates. Applications consume this library through public Rust APIs. Keep HTTP fixtures behind test-only configuration. Leave deployment-specific provider selection with the caller.
 
 Keep command and preset configuration Native. Expose device selection without a decoder switch. Run ORT comparisons in dedicated reference tests.
+
+## Module boundaries
+
+Keep registry loading, reload and shutdown transitions under the same registry owner. Group driver admission tests by lifecycle event, keeping worker, backpressure and delivery fixtures reusable. Keep transport details out of these modules.
