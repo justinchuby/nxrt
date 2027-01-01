@@ -363,7 +363,12 @@ impl Emitter<'_, '_> {
         };
         let fused_conv = if let Some(cf) = conv_la_fusion {
             let raw = bind_value(graph, &mut self.builder, &mut self.inputs.values, cf.conv_x)?;
-            let conv_x = self.builder.reshape(&raw, [1, 1, 1, cf.channels])?;
+            let words = raw
+                .shape()
+                .into_iter()
+                .try_fold(1i32, i32::checked_mul)
+                .ok_or_else(|| unsupported(node, "convolution input too large"))?;
+            let conv_x = self.builder.reshape(&raw, [1, 1, 1, words])?;
             let raw_w = bind_value(graph, &mut self.builder, &mut self.inputs.values, cf.conv_w)?;
             let stored_w = raw_w.storage_view()?;
             let channel_weights = stored_w.shape() == [1, 1, cf.channels, 4];

@@ -868,3 +868,31 @@ repeat with the same plugin and matching output measured 117.58 tok/s
 and 917.50 ms total. The first run had a 113.63–114.68 tok/s range.
 Treat this case as variable. The best greedy result still falls 19.6%
 short of 200 tok/s.
+
+## Reuse the packed convolution input in single-token attention
+
+The fused convolution and recurrent attention kernel reads only the
+first Q/K/V channels from its input. For a private leading Slice and
+unit-axis Transpose, bind the full projection directly. Keep the
+convolution weights and history sized to the consumed prefix. The
+single-token graph dropped from 598 to 568 nodes in a separate
+instrumented six-token run.
+
+The table compares ordinary generation at 0476027a1 with the packed
+input change on top of 49680b99d. The earlier multi-row change can
+also affect prompt processing. The prototype and final build differ
+in validation of the wider input on replay. Each used the same
+96-token protocol with tracing disabled. The last two columns refer
+to the final build.
+
+| Profile | Before tok/s | Prototype tok/s | Final tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 147.71 | 149.01 | 148.41 | 43.41 | 683.51 |
+| Thinking | 136.95 | 138.15 | 137.53 | 90.42 | 781.26 |
+| Non-thinking | 128.96 | 128.81 | 128.73 | 92.24 | 829.95 |
+
+All three profiles matched their original tokens and publication
+boundaries in both runs. The non-thinking interquartile ranges overlap
+(128.46–129.40 before and 128.61–129.25 after). The dispatch reduction
+gave a small improvement on greedy and thinking in these runs. Ordinary
+greedy still needs to save about 1.18 ms per token to reach 180 tok/s.

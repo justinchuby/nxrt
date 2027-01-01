@@ -361,10 +361,25 @@ impl Discovery<'_> {
                 {
                     continue;
                 }
+                // Single-token [1, C, 1] can come from a private prefix of
+                // a wider packed projection. The shader reads only Q/K/V.
+                let mut source = *conv_x;
+                if let Some(view) = graph.value(source).producer()
+                    && let Some(prefix) = graph.node(view).inputs().first().copied().flatten()
+                    && let Some(slice) = graph.value(prefix).producer()
+                    && let Some((conv, transpose, parent)) =
+                        conv_input_prefix(graph, graph.node(slice))
+                    && (conv, transpose) == (conv_id, view)
+                    && !self.layout.skipped_views.contains(&slice)
+                    && !self.layout.skipped_views.contains(&view)
+                {
+                    extra_skip.extend([slice, view]);
+                    source = parent;
+                }
                 matched_conv_la.push((
                     la_id,
                     FusedConvLa {
-                        conv_x: *conv_x,
+                        conv_x: source,
                         conv_w: *conv_w,
                         conv_past: *conv_past,
                         conv_present: *conv_present,
