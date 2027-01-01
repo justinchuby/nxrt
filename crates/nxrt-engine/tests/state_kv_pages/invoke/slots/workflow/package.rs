@@ -2793,11 +2793,11 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
         const ID: &'static str = "org.example.readout";
         const VERSION: u32 = 3;
         fn inspect(
-            ext: &nxrt_metadata::MetadataExtension,
+            parameters: &nxrt_metadata::program::Parameters,
             io: &ApplicationIo,
         ) -> anyhow::Result<Self> {
             let source: String =
-                serde_json::from_value(ext.config.get("output").cloned().unwrap_or_default())?;
+                serde_json::from_value(parameters.get("output").cloned().unwrap_or_default())?;
             anyhow::ensure!(
                 io.outputs.contains_key(&source),
                 "bind output {source} to a declared port"
@@ -2820,7 +2820,23 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
     }
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let mut doc = write_activation(root)?;
+    write_activation(root)?;
+    let mut doc = json!({
+        "schema_version":"v3", "default":"raw",
+        "components":{"activation":{"graph":"model.onnx.textproto"}},
+        "programs":{"raw":{
+            "inputs":{"X":{"dtype":"float32","shape":[1,4]}},
+            "outputs":{"Y":{"dtype":"float32","shape":[1,4]}},
+            "body":[{"invoke":{"component":"activation","inputs":{"X":"X"},"outputs":{"Y":"out"}}},
+                    {"emit":{"output":"Y","value":"out"}}]
+        }, "recognize":{
+            "inputs":{"pixels":{"dtype":"float32","shape":[1,4]}},
+            "outputs":{"scores":{"dtype":"float32","shape":[1,4]}},
+            "body":[{"invoke":{"component":"activation","inputs":{"X":"pixels"},"outputs":{"Y":"result"}}},
+                    {"emit":{"output":"scores","value":"result"}}]
+        }},
+        "interfaces":{}
+    });
     let mut registry = TensorRegistry::default();
     registry.register::<Output>()?;
     assert!(
@@ -2833,12 +2849,12 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
     let inspect = || InspectedModel::inspect_with(root, Default::default(), &registry);
     let contract = Some((Output::ID, Output::VERSION));
     for (version, key, error) in [
-        ("03", "scores", "declared version"),
+        ("4", "scores", "no workflow"),
         ("3", "missing", "bind output"),
         ("3", "scores", ""),
     ] {
-        doc["extensions"][Output::ID] =
-            json!({"version":version,"requirement":"ignorable","config":{"output":key}});
+        doc["interfaces"]["read"] = json!({"program":"recognize",
+            "contract":format!("{}@{version}", Output::ID),"parameters":{"output":key}});
         save(root, &doc)?;
         assert!(
             InspectedModel::inspect(root, Default::default())?
@@ -2857,6 +2873,14 @@ fn host_tensor_adapters_are_local_versioned_and_bound_once() -> anyhow::Result<(
             inspect()?.prepare_tensors(None)?;
         }
     }
+    doc["interfaces"]["read"]["requirement"] = json!("required");
+    save(root, &doc)?;
+    assert!(
+        InspectedModel::inspect(root, Default::default())?
+            .prepare_tensors(None)
+            .is_err()
+    );
+    inspect()?.prepare_tensors(None)?;
     let inspected = inspect()?;
     assert!(inspected.describe_json()?.contains(r#""source":"scores""#));
     let selection = inspected.resolve(None, contract)?;
@@ -2974,6 +2998,22 @@ fn pcm_ctc_sample() -> anyhow::Result<()> {
         .prepare_acoustic()?;
     assert!(model.transcribe(&pcm, 8000).is_err());
     assert_eq!(model.transcribe(&pcm, 16000)?, "where is my brother now");
+    let silence = Tensor::from_f32(&[1, 8000], &vec![0.; 8000])?;
+    assert!(model.transcribe(&silence, 16000)?.is_empty());
+    assert_eq!(model.transcribe(&pcm, 16000)?, "where is my brother now");
+    let mut config = nxrt_engine::EngineConfig::default();
+    config
+        .disabled_workflow_drivers
+        .insert("pkg.nxrt.speech.ctc@1".into());
+    let mut direct = InspectedModel::inspect(&root, config)?.prepare_tensors(Some("recognize"))?;
+    let run = |model: &mut nxrt_engine::application::TensorModel, clip: &Tensor| {
+        model.run(&[("pcm", clip)], &["logprobs"])
+    };
+    let scores = run(&mut direct, &pcm)?;
+    let quiet = run(&mut direct, &silence)?;
+    assert_eq!(scores[0].shape[2], 1025);
+    assert!(quiet[0].shape[1] > 0 && quiet[0].shape[1] < scores[0].shape[1]);
+    assert_eq!(scores[0].as_bytes(), run(&mut direct, &pcm)?[0].as_bytes());
     Ok(())
 }
 
@@ -2983,7 +3023,6 @@ fn pcm_ctc_binds_blank_marker_and_vocabulary_before_inference() -> anyhow::Resul
     use nxrt_session::Tensor;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let mut doc = write_activation(root)?;
     fs::write(
         root.join("model.onnx.textproto"),
         r#"ir_version: 11
@@ -2997,21 +3036,43 @@ graph {
 }
 "#,
     )?;
-    let flow = &mut doc["pipeline"]["workflow"];
-    flow["inputs"]["signal"]["contract"]["shape"] = json!([1, "samples"]);
-    flow["outputs"]["scores"]["contract"]["shape"] = json!([1, "frames", 3]);
-    doc["extensions"][acoustic::ID] = json!({"version":"1","requirement":"ignorable","config":{
-        "pcm":"pixels","sample_rate":8000,"max_samples":15,"classes":3,"blank_id":3,
-        "logits":"scores","tokens":"table.txt","word_marker":"_"
-    }});
+    let mut doc = json!({
+        "schema_version":"v3", "default":"recognize",
+        "components":{"activation":{"graph":"model.onnx.textproto"}},
+        "programs":{"recognize":{
+            "inputs":{"pixels":{"dtype":"float32","shape":[1,"samples"]}},
+            "outputs":{"scores":{"dtype":"float32","shape":[1,"frames",3]}},
+            "body":[{"invoke":{"component":"activation","inputs":{"X":"pixels"},"outputs":{"Y":"result"}}},
+                    {"emit":{"output":"scores","value":"result"}}]
+        }},
+        "interfaces":{"listen":{"program":"recognize","contract":"pkg.nxrt.speech.ctc@1","parameters":{
+            "pcm":"pixels","sample_rate":8000,"max_samples":15,"classes":3,"blank_id":3,
+            "logits":"scores","tokens":"table.txt","word_marker":"_"
+        }}}
+    });
     let inspect = || InspectedModel::inspect(root, Default::default());
     save(root, &doc)?;
     assert!(inspect()?.prepare_acoustic().is_err());
-    doc["extensions"][acoustic::ID]["config"]["blank_id"] = json!(0);
+    doc["interfaces"]["listen"]["parameters"]["blank_id"] = json!(0);
     save(root, &doc)?;
     fs::write(root.join("table.txt"), "blank 0\n_a 1\nb 1")?;
     assert!(inspect()?.prepare_acoustic().is_err());
     fs::write(root.join("table.txt"), "blank 0\n_a 1\nb 2")?;
+    let mut config = nxrt_engine::EngineConfig::default();
+    config
+        .disabled_workflow_drivers
+        .insert("pkg.nxrt.speech.ctc@1".into());
+    let restricted = || InspectedModel::inspect(root, config.clone());
+    assert!(restricted()?.prepare_acoustic().is_err());
+    let mut scores = restricted()?.prepare_tensors(Some("recognize"))?;
+    let signal = Tensor::from_f32(&[1, 3], &[0., 1., 0.])?;
+    assert_eq!(
+        scores.run(&[("pixels", &signal)], &["scores"])?[0].shape,
+        [1, 1, 3]
+    );
+    doc["interfaces"]["listen"]["requirement"] = json!("required");
+    save(root, &doc)?;
+    assert!(restricted()?.prepare_tensors(None).is_err());
     let mut model = inspect()?.prepare_acoustic()?;
     let clip = Tensor::from_f32(
         &[1, 15],

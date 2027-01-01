@@ -1,16 +1,16 @@
 //! Host-owned finite tensor adapters. Packages supply data, never executable code.
 use super::{ApplicationIo, TensorModel};
 use anyhow::{Result, ensure};
-use nxrt_metadata::MetadataExtension;
+use nxrt_metadata::program::Parameters;
 use nxrt_session::Tensor;
 use std::collections::BTreeMap;
 
-/// A trusted adapter validates its extension and root tensor ports once.
+/// A trusted adapter validates its parameters and selected program ports once.
 /// Serialize only public interface facts. Private bindings can use serde(skip).
 pub trait TensorContract: serde::Serialize + Send + Sized + 'static {
     const ID: &'static str;
     const VERSION: u32;
-    fn inspect(extension: &MetadataExtension, ports: &ApplicationIo) -> Result<Self>;
+    fn inspect(parameters: &Parameters, ports: &ApplicationIo) -> Result<Self>;
     fn prepare(self, model: TensorModel) -> Result<Box<dyn TensorExecutor>>;
 }
 
@@ -20,13 +20,12 @@ pub trait TensorExecutor {
 }
 
 pub(super) type Prepare = Box<dyn FnOnce(TensorModel) -> Result<Box<dyn TensorExecutor>> + Send>;
-pub(super) type Inspect =
-    fn(&MetadataExtension, &ApplicationIo) -> Result<(serde_json::Value, Prepare)>;
+pub(super) type Inspect = fn(&Parameters, &ApplicationIo) -> Result<(serde_json::Value, Prepare)>;
 
 /// Explicit per-host registrations. No shared mutable state or package-driven loading.
 #[derive(Default)]
 pub struct TensorRegistry {
-    pub(super) entries: BTreeMap<(&'static str, u32), Inspect>,
+    pub(super) entries: BTreeMap<String, (&'static str, u32, Inspect)>,
 }
 
 impl TensorRegistry {
@@ -40,26 +39,21 @@ impl TensorRegistry {
             "invalid adapter {id:?} v{}, choose a non-reserved extension name and positive revision",
             C::VERSION
         );
-        let std::collections::btree_map::Entry::Vacant(slot) = self.entries.entry((id, C::VERSION))
+        let std::collections::btree_map::Entry::Vacant(slot) =
+            self.entries.entry(format!("{id}@{}", C::VERSION))
         else {
             anyhow::bail!(
                 "duplicate tensor adapter {id} v{}, register one implementation per revision",
                 C::VERSION
             )
         };
-        slot.insert(|extension, ports| {
-            ensure!(
-                extension.version == C::VERSION.to_string(),
-                "declared version {:?}, select a registered {id} adapter for that exact revision",
-                extension.version,
-                id = C::ID
-            );
-            let proof = C::inspect(extension, ports)?;
+        slot.insert((id, C::VERSION, |parameters, ports| {
+            let proof = C::inspect(parameters, ports)?;
             Ok((
                 serde_json::to_value(&proof)?,
                 Box::new(move |model| proof.prepare(model)),
             ))
-        });
+        }));
         Ok(())
     }
 }
@@ -78,7 +72,7 @@ mod tests {
             "org.example",
         ][CASE];
         const VERSION: u32 = if CASE == 3 { 0 } else { 1 };
-        fn inspect(_: &MetadataExtension, _: &ApplicationIo) -> Result<Self> {
+        fn inspect(_: &Parameters, _: &ApplicationIo) -> Result<Self> {
             unreachable!()
         }
         fn prepare(self, _: TensorModel) -> Result<Box<dyn TensorExecutor>> {

@@ -143,11 +143,11 @@ boundary before the first invocation.
 
 Match explicit entry and contract first. Otherwise use the declared compatible default or the sole compatible choice. Return candidates for ambiguity. Never choose the first map element. Reject unsupported required declarations at their declared scope. Skip unknown ignorable extensions only when the remaining interface is independently valid. An explicitly requested unsupported option fails with alternatives. For example, show “Word timestamps unavailable for this entry. Choose segment timing or disable timestamps.” Never invent timing by dividing a sentence evenly.
 
-Rust hosts can register trusted adapters for optional extensions of a finite
-root tensor workflow. Implement [TensorContract](../../crates/nxrt-engine/src/application/registry.rs),
+Rust hosts can register trusted adapters for named v3 interfaces on a finite
+tensor program. Implement [TensorContract](../../crates/nxrt-engine/src/application/registry.rs),
 register it with `TensorRegistry::register::<T>()`, and pass the registry to
-`InspectedModel::inspect_with`. The adapter checks the authored configuration
-and ports during inspection. Its public facts appear in the descriptor.
+`InspectedModel::inspect_with`. The adapter checks the interface parameters
+and the selected program’s ports during inspection. Its public facts appear in the descriptor.
 Resolving the exact ID and positive integer revision and calling
 `Selection::prepare_finite` consumes the validated binding with the inspected
 model. Registrations are local to the host. They neither load code from the
@@ -190,7 +190,7 @@ needs new code. Keep task-specific functions out of the bare session.
 
 For example, today's [Swift](../../mobile/apple/Sources/NXRTWorkflow/Model.swift)
 and [Kotlin](../../mobile/android/src/workflow/kotlin/ai/nxrt/Model.kt)
-`prepareCTC()` select `pkg.nxrt.speech.ctc`. The typed `transcribe` call
+`prepareCTC()` select `pkg.nxrt.speech.ctc@1` on a named PCM program. The typed `transcribe` call
 accepts a complete clip and its rate. A paired speech driver can expose
 [caption windows](../../mobile/apple/Sources/NXRTWorkflow/Speech.swift).
 Accepting PCM proves neither incremental output nor word timing. Check the

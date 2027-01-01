@@ -47,6 +47,11 @@ the encoder result to the decoder and feeds back 16 tensors after the prompt.
 These synthetic inputs check tensor programs. PCM drain, segmentation, token
 policy and transcription quality require separate evidence.
 
+The [NeMo test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
+runs `pcm_ctc_sample` with the [offline clip](../../../mobile/catalog/README.md#english-speech).
+It checks the expected transcript, half a second of silence, and replay.
+With the driver disabled it checks frame counts and replay of all score bytes.
+
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
 and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
 The tools case uses an identity graph.
@@ -106,7 +111,7 @@ one scalar per position. These results establish tensor behavior only.
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
 | [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two PCM lengths |
-| [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | — | — | — |
+| [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | Pass | Pass | Transcript, silence and direct score replay |
 | [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two feature and length pairs |
 | [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | RGB tensor |
