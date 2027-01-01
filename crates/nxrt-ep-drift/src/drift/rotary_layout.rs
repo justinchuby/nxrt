@@ -18,14 +18,12 @@ pub(super) const MAX_RMS_WIDTH: i32 = 512;
 
 static PARTIAL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
-        "(input, cos, sin, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], t_args:slots[2:*], cos_ax, sin_ax) => {
+        "(input, cos_u, sin_u, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], t_args:slots[2:*]) => {
             front = Slice(input, ...f_args)
             first = Slice(front, ...a_args)
             second = Slice(front, ...b_args)
             neg = Neg(second)
             swapped = Concat(neg, first)
-            cos_u = Unsqueeze(cos, cos_ax)
-            sin_u = Unsqueeze(sin, sin_ax)
             product = Mul(front, cos_u)
             cross = Mul(swapped, sin_u)
             rotated = Add(product, cross)
@@ -38,14 +36,12 @@ static PARTIAL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
 
 static FULL_ROPE: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
-        "(input, cos, sin, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*], cos_ax, sin_ax) => {
+        "(input, cos_u, sin_u, f_args:slots[2:*], a_args:slots[2:*], b_args:slots[2:*]) => {
             front = Slice(input, ...f_args)
             first = Slice(front, ...a_args)
             second = Slice(front, ...b_args)
             neg = Neg(second)
             swapped = Concat(neg, first)
-            cos_u = Unsqueeze(cos, cos_ax)
-            sin_u = Unsqueeze(sin, sin_ax)
             product = Mul(front, cos_u)
             cross = Mul(swapped, sin_u)
             out = Add(product, cross)
@@ -126,7 +122,7 @@ fn validate_rope_match(
         };
         Some((usize::try_from(start).ok()?, usize::try_from(end).ok()?))
     };
-    for name in ["neg", "cos_u", "sin_u", "product", "cross"] {
+    for name in ["neg", "product", "cross"] {
         if !plain(graph.node(capture_node(matched, name).ok()?)) {
             return None;
         }
@@ -141,17 +137,6 @@ fn validate_rope_match(
             return None;
         }
     } else if !plain(graph.node(capture_node(matched, "out").ok()?)) {
-        return None;
-    }
-    if constant_i64(graph, graph.node(capture_node(matched, "cos_u").ok()?), 1)
-        .ok()?
-        .as_slice()
-        != [2]
-        || constant_i64(graph, graph.node(capture_node(matched, "sin_u").ok()?), 1)
-            .ok()?
-            .as_slice()
-            != [2]
-    {
         return None;
     }
     let (0, rotary) = slice_bounds("front")? else {
@@ -170,20 +155,47 @@ fn validate_rope_match(
         return None;
     }
     let input = capture_value(matched, "input").ok()?;
-    let cos = capture_value(matched, "cos").ok()?;
-    let sin = capture_value(matched, "sin").ok()?;
     let output = capture_value(matched, "out").ok()?;
     let [1, rows, heads, width] = *logical_shape(graph, input).ok()?.as_slice() else {
         return None;
     };
+    // Coefficient views may be shared across heads and layers. Match
+    // the private arithmetic first, then absorb only private views.
+    let mut removed = matched.nodes().to_vec();
+    let mut coefficient = |name: &str| {
+        let view = capture_value(matched, name).ok()?;
+        if logical_shape(graph, view).ok()? != [1, rows, 1, rotary] {
+            return None;
+        }
+        if graph.uses(view).len() != 1 || nxrt_optimizer::selection::observable(graph, view) {
+            return Some(view);
+        }
+        let node = producer(view)?;
+        let [Some(table), Some(_)] = node.inputs() else {
+            return None;
+        };
+        if !plain(node)
+            || node.op_type != "Unsqueeze"
+            || !node.overload.is_empty()
+            || node.has_runtime_artifact()
+            || graph.effective_opset(node)? < 13
+            || constant_i64(graph, node, 1).ok()?.as_slice() != [2]
+        {
+            return None;
+        }
+        if logical_shape(graph, *table).ok()? != [1, rows, rotary] {
+            return None;
+        }
+        removed.push(node.id());
+        Some(*table)
+    };
+    let cos = coefficient("cos_u")?;
+    let sin = coefficient("sin_u")?;
     if rows == 0
         || heads == 0
         || rotary > width
         || !width.is_multiple_of(4)
         || logical_shape(graph, output).ok()? != [1, rows, heads, width]
-        || [cos, sin]
-            .into_iter()
-            .any(|x| logical_shape(graph, x).ok().as_deref() != Some(&[1, rows, rotary]))
         || [input, cos, sin, output]
             .into_iter()
             .any(|x| graph.value(x).dtype() != DataType::Float32)
@@ -198,7 +210,6 @@ fn validate_rope_match(
     } else if rotary != width {
         return None;
     }
-    let mut removed = matched.nodes().to_vec();
     // Fuse a private preceding `RMSNormalization` (e.g. QSA Q/K RMSNorm ->
     // optional Reshape/no-op Transpose -> RoPE) when width <= MAX_RMS_WIDTH so one 32-lane
     // simdgroup normalizes and rotates each head in registers + up to 2 KB of threadgroup
@@ -458,6 +469,15 @@ MAIN_FUNCTION($0) {{
         }?;
         return Ok(result.remove(0));
     }
+    let coords = |table: &Value| {
+        if table.shape()[1] == rows {
+            "0, row"
+        } else {
+            "row, 0"
+        }
+    };
+    let c_row = coords(cos);
+    let s_row = coords(sin);
     let code = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -470,8 +490,8 @@ MAIN_FUNCTION($0) {{
     int other = (slice + {half}) % {rotating};
     float4 rotated = args.input.Read(head, row, other);
     if (slice < {half}) rotated = -rotated;
-    float4 c = args.cos.Read(row, 0, slice);
-    float4 s = args.sin.Read(row, 0, slice);
+    float4 c = args.cos.Read({c_row}, slice);
+    float4 s = args.sin.Read({s_row}, slice);
     result = result * c + rotated * s;
   }}
   args.output.Write(result, head, row, slice);

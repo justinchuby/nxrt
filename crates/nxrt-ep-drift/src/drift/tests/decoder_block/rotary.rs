@@ -634,9 +634,29 @@ fn check_partial_rotary_shape(
     cat_out.attributes.insert("axis".into(), Attribute::Int(-1));
     g.insert_node(cat_out);
     g.add_output(full_out);
+    // A coefficient table can also be an output or serve another
+    // consumer. Neither use may block fusion or lose the original view.
+    let mut shared_views = g.clone();
+    shared_views.add_output(cos_4d);
     let Some(device) = device else {
-        return super::super::assert_single_shader(&g);
+        super::super::assert_single_shader(&g)?;
+        shared_views.add_output(sin_4d);
+        let ports = super::super::record_shader_ports(|api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &shared_views)?;
+            Ok(())
+        })?;
+        assert!(ports.contains(&(4, 1)), "{ports:?}");
+        return Ok(());
     };
+    let extra = shared_views.create_value(DataType::Float32, static_shape([1, 1, 1, rotary]));
+    shared_views.insert_node(Node::new(
+        NodeId(15),
+        "Neg",
+        vec![Some(sin_4d)],
+        vec![extra],
+    ));
+    shared_views.add_output(extra);
     let exec = crate::drift::graph::compile(device, &g)?;
     let xv: Vec<f32> = (0..heads * width)
         .map(|i| ((i * 5 % 19) as f32 - 9.0) * 0.2)
@@ -708,6 +728,20 @@ fn check_partial_rotary_shape(
         "Fused RMS+RoPE mismatch"
     );
 
+    let exec = crate::drift::graph::compile(device, &shared_views)?;
+    let mut data = vec![
+        xv,
+        sv,
+        cv.clone(),
+        snv.clone(),
+        vec![f32::NAN; heads * width],
+        vec![f32::NAN; rotary],
+        vec![f32::NAN; rotary],
+    ];
+    host_run(&exec, &mut data, &[0, 1, 2, 3], &[4, 5, 6])?;
+    assert!(data[4].iter().zip(exp).all(|(x, y)| (x - y).abs() < 1e-4));
+    assert_eq!(data[5], cv);
+    assert!(data[6].iter().zip(snv).all(|(x, y)| *x == -y));
     Ok(())
 }
 

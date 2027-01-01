@@ -1,4 +1,4 @@
-//! Split-half rotation reads [1,rows,rotary] coefficient tables. A scale
+//! Split-half rotation reads [1,rows,rotary] or [1,rows,1,rotary] coefficient tables. A scale
 //! requests last-axis normalization of all channels before the prefix rotates.
 use super::*;
 use crate::drift::rotary_layout::{FusedRms, MAX_RMS_WIDTH, RotaryLayout};
@@ -42,17 +42,18 @@ impl Rotary {
         let [1, rows, heads, width] = *y.as_slice() else {
             return None;
         };
-        let [1, r, rotary] = *logical_shape(g, cos).ok()?.as_slice() else {
-            return None;
+        let table_width = |v| match *logical_shape(g, v).ok()?.as_slice() {
+            [1, r, d] | [1, r, 1, d] if r == rows => Some(d),
+            _ => None,
         };
-        if r != rows
+        let rotary = table_width(cos)?;
+        if table_width(sin)? != rotary
             || rows == 0
             || heads == 0
             || rotary == 0
             || rotary > width
             || rotary % 8 != 0
             || width % 4 != 0
-            || logical_shape(g, sin).ok() != Some(vec![1, rows, rotary])
             || nxrt_ir::checked_numel(&y)? > i32::MAX as usize
         {
             return None;
