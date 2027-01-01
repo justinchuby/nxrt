@@ -319,6 +319,12 @@ pub(crate) fn can_fuse_router(
         && depth.is_multiple_of(Format::Q4K.block().0)
 }
 
+pub(crate) struct RouteCheck {
+    pub status: crate::drift::builder::Value,
+    pub groups: usize,
+    pub skip: bool,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     graph: &mut crate::drift::builder::Builder,
@@ -331,10 +337,7 @@ pub(crate) fn emit_graph(
     topk_index_limit: Option<usize>,
     shared_down: Option<FusedSharedDown<'_>>,
     fused_router: Option<FusedRouter<'_>>,
-) -> Result<(
-    crate::drift::builder::Value,
-    Option<crate::drift::builder::Value>,
-)> {
+) -> Result<(crate::drift::builder::Value, Option<RouteCheck>)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
     let [activation, bank, indices, extra @ ..] = inputs else {
@@ -535,7 +538,14 @@ pub(crate) fn emit_graph(
             } else {
                 graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
             };
-            (Some(routes[0].clone()), Some(failed))
+            (
+                Some(routes[0].clone()),
+                Some(RouteCheck {
+                    status: failed,
+                    groups: layout.groups,
+                    skip,
+                }),
+            )
         }
     };
     let route_row = if fused_router.is_some() || (local_topk && tokens > 1) {

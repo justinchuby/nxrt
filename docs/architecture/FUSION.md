@@ -1171,6 +1171,21 @@ The maximum absolute error was 2.325e-6 against independent prefill
 and 1.431e-6 against CPU continuation. Drift compiled one partition
 per case and MLX compiled one or three.
 
+### Drift ggml projection reference checks (#6928 P5)
+
+The [eight release checks](../validation/ai-ggml/README.md#verified-gate-up-and-down-replay)
+passed on Apple virtual Metal with llama.cpp `d3178706` CPU FP32 references.
+For the verified Qwen4 layer-zero banks, the largest absolute error divided by
+`1 + abs(reference)` was below 5e-7 across gate, expert MLP, explicit SwiGLU,
+down and weighted mixture outputs. The standard graph and direct Metal gate
+and MLP arms agreed exactly. Each of the six timed arms reproduced its
+checked warmup in all 20 trials. Mixed codecs exercised both whole-graph and
+per-route validation with a successful same-session retry after invalid IDs.
+
+This establishes projection correctness for fixed synthetic inputs. The
+separate skipped-route prefill/decode discrepancy below, fusion ablation
+and application performance still need independent evidence.
+
 ### Drift routed GGUF calls (#6928 P3 P5)
 
 In a routed session the export graph contains source nodes. Match each

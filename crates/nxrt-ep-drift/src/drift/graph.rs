@@ -85,6 +85,7 @@ type InputBinding = (usize, std::ops::Range<usize>);
 
 struct GraphIndexStatus {
     checked: bool,
+    expert_inputs: BTreeSet<(usize, usize, bool)>,
     tensor_scatter_inputs: Vec<(usize, TensorScatterBounds)>,
 }
 
@@ -98,6 +99,24 @@ impl GraphIndexStatus {
             return Err(invalid("unexpected whole graph index validation status"));
         }
         // Replay direct host operands only on rejection to recover diagnostics.
+        for &(slot, groups, skip) in &self.expert_inputs {
+            // Internal routes and device-only inputs retain the generic rejection.
+            let Some(ids) = inputs
+                .get(slot)
+                .and_then(|input| nxrt_ep_api::tensor::host::to_dense_i64(input).ok())
+            else {
+                continue;
+            };
+            for (index, id) in ids.into_iter().enumerate() {
+                crate::grouped_matmul::validate_route(
+                    format_args!("ML Drift v5: packed expert bank input {slot}"),
+                    index,
+                    id,
+                    groups,
+                    skip,
+                )?;
+            }
+        }
         for &(slot, bounds) in &self.tensor_scatter_inputs {
             bounds.validate(&inputs[slot])?;
         }
@@ -112,6 +131,7 @@ fn only_completed_index_rejections_keep_the_workspace_reusable() {
     use nxrt_ep_api::EpError;
     let check = GraphIndexStatus {
         checked: true,
+        expert_inputs: BTreeSet::new(),
         tensor_scatter_inputs: vec![],
     };
     assert!(check.validate(&0_f32.to_ne_bytes(), &[]).is_ok());

@@ -222,7 +222,7 @@ impl Emitter<'_, '_> {
                 }),
         )
         .map_err(|error| unsupported(node, error))?;
-        self.scratch.failed.extend(status);
+        self.scratch.check_routes(graph, ids[2], status);
         self.inputs.values.insert(*output, value);
         Ok(())
     }

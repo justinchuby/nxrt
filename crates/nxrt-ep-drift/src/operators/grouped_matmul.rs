@@ -103,6 +103,30 @@ pub(super) fn input_bytes<'a>(op: Op, input: &'a TensorView, name: &str) -> Resu
     Ok(unsafe { std::slice::from_raw_parts(input.data_ptr::<u8>(), input.byte_size()) })
 }
 
+// Only call before dispatch or after a completed validation fence. A rejected
+// value leaves the workspace reusable, unlike a failed upload or kernel.
+pub(crate) fn validate_route(
+    context: impl std::fmt::Display,
+    index: usize,
+    route: i64,
+    groups: usize,
+    skip: bool,
+) -> Result<()> {
+    if (skip && route == -1) || usize::try_from(route).is_ok_and(|id| id < groups) {
+        return Ok(());
+    }
+    Err(EpError::InvalidTensorData {
+        reason: format!(
+            "{context}: group_indices[{index}] is {route}; select a group in [0, {groups}){}",
+            if skip {
+                " or use -1 to skip this route"
+            } else {
+                ""
+            }
+        ),
+    })
+}
+
 pub(super) fn routes(
     op: Op,
     input: &TensorView,
@@ -125,32 +149,10 @@ pub(super) fn routes(
             DataType::Int64 => i64::from_ne_bytes(word.try_into().expect("one INT64")),
             _ => return Err(fail(op, "group_indices must be INT32 or INT64")),
         };
-        if skip && route == -1 {
-            if layout.lanes != 0 {
-                routes.push(-1);
-            }
-            continue;
-        }
-        let valid = usize::try_from(route)
-            .ok()
-            .filter(|&route| route < layout.groups)
-            .ok_or_else(|| {
-                fail(
-                    op,
-                    format_args!(
-                        "group_indices[{index}] is {route}; select a group in [0, {}){}",
-                        layout.groups,
-                        if skip {
-                            " or use -1 to skip this route"
-                        } else {
-                            ""
-                        },
-                    ),
-                )
-            })?;
+        validate_route(op.name(), index, route, layout.groups, skip)?;
         if layout.lanes != 0 {
             // The descriptor checks that all admissible groups fit i32.
-            routes.push(valid as i32);
+            routes.push(route as i32);
         }
     }
     Ok(routes)

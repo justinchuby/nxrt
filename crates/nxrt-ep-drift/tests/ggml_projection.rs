@@ -200,6 +200,23 @@ fn ggml_expert_mlp_metal() -> anyhow::Result<()> {
     compare_metal(true)
 }
 
+fn assert_drift_regions(session: &InferenceSession) -> anyhow::Result<()> {
+    let count = session
+        .heterogeneous_plan()
+        .map_or(1, |p| p.partitions.len());
+    assert!(count > 0);
+    for i in 0..count {
+        assert_eq!(
+            session
+                .execution_region(i)
+                .context("missing prepared region")?
+                .provider,
+            "ml_drift"
+        );
+    }
+    Ok(())
+}
+
 fn compare_metal(mlp: bool) -> anyhow::Result<()> {
     let directory = PathBuf::from(
         std::env::var_os("NXRT_GGML_PROJECTION_DIR")
@@ -208,6 +225,7 @@ fn compare_metal(mlp: bool) -> anyhow::Result<()> {
     let activation = std::fs::read(directory.join("activation.f32"))?;
     let routes = std::fs::read(directory.join("routes.i32"))?;
     let reference = std::fs::read(directory.join(if mlp { "ggml_mlp.f32" } else { "ggml.f32" }))?;
+    assert_eq!(reference.len(), 8 * (if mlp { 2048 } else { 512 }) * 4);
     let reference = reference
         .chunks_exact(4)
         .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
@@ -240,12 +258,18 @@ fn compare_metal(mlp: bool) -> anyhow::Result<()> {
             .model_graph(graph, Arc::new(Default::default()))
             .execution_provider(provider)
             .build()?;
+        if metal {
+            assert_drift_regions(&session)?;
+        }
+        let mut first = Vec::new();
         let mut ms = Vec::new();
         for step in 0..21 {
             let start = Instant::now();
             let actual = session.run(&[("x", &x), ("ids", &ids)])?[0].to_vec_f32();
             if step != 0 {
-                ms.push(start.elapsed().as_secs_f64() * 1000.);
+                let elapsed = start.elapsed().as_secs_f64() * 1000.;
+                assert!(actual == first, "{name} changed at trial {step}");
+                ms.push(elapsed);
                 continue;
             }
             assert_eq!(actual.len(), reference.len());
@@ -262,6 +286,7 @@ fn compare_metal(mlp: bool) -> anyhow::Result<()> {
                 max_error <= 2e-4,
                 "{name}: normalized error {max_error} exceeded tolerance"
             );
+            first.clone_from(&actual);
             if mlp && direct && metal {
                 let mut masked = routes.clone();
                 for slot in [1, 6] {
@@ -269,6 +294,7 @@ fn compare_metal(mlp: bool) -> anyhow::Result<()> {
                 }
                 let masked = Tensor::from_raw(DataType::Int32, vec![1, 8], &masked)?;
                 let skipped = session.run(&[("x", &x), ("ids", &masked)])?[0].to_vec_f32();
+                assert_eq!(skipped.len(), actual.len());
                 let width = actual.len() / 8;
                 for (slot, (out, base)) in skipped
                     .chunks_exact(width)
@@ -873,16 +899,19 @@ fn ggml_explicit_fused_experts_metal() -> anyhow::Result<()> {
     )?;
     let weights = [0., 0.125, 0.25, 0., 0.0625, 0.375, 0.125, 0.0625];
     let coefficients = Tensor::from_f32(&[1, 8], &weights)?;
+    assert_drift_regions(&session)?;
     let outputs = session.run(&[("x", &x), ("ids", &ids), ("coefficients", &coefficients)])?;
-    let reference = |name| -> anyhow::Result<Vec<f32>> {
+    assert_eq!(outputs.len(), 3);
+    let reference = |name, width| -> anyhow::Result<Vec<f32>> {
         let bytes = std::fs::read(directory.join(name))?;
+        assert_eq!(bytes.len(), 8usize * width * 4);
         Ok(bytes
             .chunks_exact(4)
             .map(|word| f32::from_le_bytes(word.try_into().unwrap()))
             .collect())
     };
-    let gate_up = reference("ggml_swiglu.f32")?;
-    let down_out = reference("ggml_mlp.f32")?;
+    let gate_up = reference("ggml_swiglu.f32", 512usize)?;
+    let down_out = reference("ggml_mlp.f32", 2048usize)?;
     let mixture = (0..2048)
         .map(|column| {
             weights
@@ -1719,7 +1748,7 @@ fn check_mixed_codec_expert_metal(
         );
         combined[token] += expected * weights[route];
     }
-    for (value, expected) in mixture.into_iter().zip(combined) {
+    for (&value, expected) in mixture.iter().zip(combined) {
         assert!(
             (value - expected).abs() <= 2e-5 * expected.abs().max(1.),
             "mixture got {value}, expected {expected}"
@@ -1744,6 +1773,14 @@ fn check_mixed_codec_expert_metal(
         ])
         .expect_err("reject a negative ID other than -1");
     assert!(error.to_string().contains("-2"), "{error}");
+    let retry = session.run(&[("x", &x), ("ids", &ids), ("coefficients", &coefficients)])?;
+    assert_eq!(retry.len(), 3);
+    for (output, expected) in retry.iter().zip([fused, actual, mixture]) {
+        assert!(
+            output.to_vec_f32() == expected,
+            "retry changed after invalid routes"
+        );
+    }
     Ok(())
 }
 
@@ -10351,19 +10388,7 @@ fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> 
         .model_bytes(bytes)
         .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
         .build()?;
-    let count = session
-        .heterogeneous_plan()
-        .map_or(1, |p| p.partitions.len());
-    assert!(count > 0);
-    for i in 0..count {
-        assert_eq!(
-            session
-                .execution_region(i)
-                .context("missing prepared region")?
-                .provider,
-            "ml_drift"
-        );
-    }
+    assert_drift_regions(&session)?;
     assert!(
         claimed_gguf_call(&session, gguf_functions::PACKED_DEQUANTIZE),
         "Drift must claim the retained call, not its expanded body"
