@@ -7,6 +7,7 @@ use nxrt_session::Tensor;
 use serde::{Deserialize, Serialize};
 
 pub const ID: &str = "pkg.nxrt.classification";
+pub(crate) const CONTRACT: &str = "pkg.nxrt.classification@1";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -81,19 +82,10 @@ pub struct ClassificationInterface {
 
 impl ClassificationInterface {
     pub(super) fn read(
-        metadata: &nxrt_metadata::InferenceMetadata,
+        parameters: Option<&nxrt_metadata::program::Parameters>,
         io: &ApplicationIo,
     ) -> Result<Self> {
-        let extension = metadata
-            .extensions
-            .get(ID)
-            .context("declare a classification extension")?;
-        ensure!(
-            extension.version == "1",
-            "unsupported classification version {:?}, use version 1",
-            extension.version
-        );
-        let binding: Binding = serde_json::from_value(serde_json::to_value(&extension.config)?)
+        let binding: Binding = serde_json::from_value(serde_json::to_value(parameters)?)
             .context("bind input and logits to workflow keys")?;
         let Some(Input::Tensor {
             port,

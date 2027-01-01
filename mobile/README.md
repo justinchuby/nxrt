@@ -321,7 +321,8 @@ declared. See the [label and geometry rules](catalog/README.md#two-stage-image-i
 
 The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)
 bundles an [input graph](catalog/workflows/u2netp/input.onnx.textproto)
-alongside the downloaded model. Rust fits the image to the declared
+alongside the downloaded model. The v3 program binds all seven graph
+outputs and publishes only the primary mask. Rust fits the image to the declared
 RGB8 canvas, including black borders. The workflow scales by the brightest
 channel value with a minimum divisor of one, normalizes and transposes.
 Use `try await model.prepareForeground()` in Swift or

@@ -18,7 +18,14 @@ programs:
     - invoke:
         component: u2netp
         inputs: {input.1: image}
-        outputs: {'1959': r.mask}
+        outputs:
+          '1959': r.mask
+          '1960': aux1
+          '1961': aux2
+          '1962': aux3
+          '1963': aux4
+          '1964': aux5
+          '1965': aux6
     - {emit: {output: mask, value: r.mask}}
 interfaces:
   foreground:

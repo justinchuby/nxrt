@@ -184,6 +184,51 @@ def verify_pin(path, pin):
     assert digest.hexdigest() == pin["sha256"]
 
 
+@pytest.mark.parametrize(
+    "stage,size,key,physical,output,port",
+    [
+        ("mobilenet", 224, "rgb", "input", "output", "output"),
+        ("u2netp", 320, "canvas", "input.1", "mask", "1959"),
+    ],
+)
+def test_pinned_rgb_pipeline(tmp_path, stage, size, key, physical, output, port):
+    """Check both invocations against NumPy normalization and the pinned bare graph."""
+    root = os.getenv("NXRT_CATALOG_ROOT")
+    if not root:
+        pytest.skip("Set NXRT_CATALOG_ROOT to the offline mobile catalogue")
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    pin = json.loads((catalog / f"{stage}.json").read_text())
+    graph = Path(root) / stage / pin["filename"]
+    verify_pin(graph, pin)
+    directory = catalog / "workflows" / stage
+    classification = stage == "mobilenet"
+    package = tmp_path / f"{stage}.nxrtpackage"
+    with ZipFile(package, "w") as archive:
+        archive.write(graph, "model.onnx")
+        if classification:
+            archive.write(directory / "rgb.json", "inference_metadata.json")
+            archive.write(catalog / "mobilenet_input.onnx.textproto", "input.onnx.textproto")
+            archive.write(catalog / "synset.txt", "synset.txt")
+        else:
+            for name in ("inference_metadata.json", "input.onnx.textproto"):
+                archive.write(directory / name, name)
+    direct = nxrt.load(graph)
+    prepared = nxrt.load(package, program="main")
+    shape = (1, size, size, 3)
+    mean = np.array([0.485, 0.456, 0.406], np.float32)
+    std = np.array([0.229, 0.224, 0.225], np.float32)
+    rng = np.random.default_rng(7007)
+    for rgb in (np.zeros(shape, np.uint8), rng.integers(0, 128, shape, dtype=np.uint8)):
+        scale = 255 if classification else max(1, int(rgb.max()))
+        normalized = (rgb.astype(np.float32) / np.float32(scale) - mean) / std
+        pixels = normalized.transpose(0, 3, 1, 2).copy()
+        (expected,) = direct.run([port], {physical: pixels})
+        actual = prepared.run({key: rgb})
+        assert set(actual) == {output}
+        assert np.isfinite(actual[output]).all()
+        np.testing.assert_allclose(actual[output], expected, rtol=1e-5, atol=1e-5)
+
+
 def speech_stage(tmp_path, stage, group, index):
     """Bind a pinned graph and its external data under the standalone program."""
     root = os.getenv("NXRT_CATALOG_ROOT")

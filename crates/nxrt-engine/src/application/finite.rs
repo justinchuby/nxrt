@@ -96,8 +96,15 @@ pub(super) fn declared_io(
             )
         }
     };
-    let program = doc
-        .programs
+    program_io(entry, view, &doc.programs)
+}
+
+fn program_io(
+    entry: &str,
+    view: Option<&nxrt_metadata::program::Interface>,
+    programs: &Names<nxrt_metadata::program::Program>,
+) -> Result<ApplicationIo> {
+    let program = programs
         .get(entry)
         .with_context(|| format!("unknown program {entry:?}"))?;
     let inputs = aliases(view.and_then(|v| v.inputs.as_ref()));
@@ -137,6 +144,44 @@ pub(super) fn declared_io(
         io.outputs.insert(name.clone(), port(t.dtype, &t.shape)?);
     }
     Ok(io)
+}
+
+/// Validate application roles against the same ports used by direct execution.
+pub(crate) fn vision(
+    contract: &str,
+    view: &nxrt_metadata::program::Interface,
+    programs: &Names<nxrt_metadata::program::Program>,
+) -> Result<super::Interface> {
+    ensure!(
+        view.inputs.is_none() && view.outputs.is_none(),
+        "bind application ports in parameters"
+    );
+    let key = view
+        .program
+        .as_deref()
+        .context("select one public vision program")?;
+    let program = programs
+        .get(key)
+        .with_context(|| format!("unknown vision program {key}"))?;
+    ensure!(
+        program.publication == nxrt_metadata::program::Publication::CommitOnly
+            && program
+                .outputs
+                .values()
+                .all(|port| !port.optional && port.protocol.is_none()),
+        "bind committed materialized outputs without optional values or protocols"
+    );
+    let io = program_io(key, None, programs)?;
+    let params = view.parameters.as_ref();
+    match contract {
+        super::classification::CONTRACT => {
+            super::classification::ClassificationInterface::read(params, &io)
+                .map(super::Interface::Classification)
+        }
+        super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
+            .map(super::Interface::Foreground),
+        _ => bail!("select an installed vision contract, got {contract}"),
+    }
 }
 
 pub(super) fn run(

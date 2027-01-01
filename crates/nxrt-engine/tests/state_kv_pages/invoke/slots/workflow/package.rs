@@ -2604,11 +2604,16 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
     use nxrt_session::Tensor;
     let tmp = tempfile::tempdir()?;
     let root = tmp.path();
-    let mut doc = write_activation(root)?;
+    write_activation(root)?;
+    let mut doc: serde_json::Value = serde_json::from_str(include_str!(
+        "../../../../../../../mobile/native/tests/classifier.json"
+    ))?;
     let inspect = || InspectedModel::inspect(root, Default::default());
-    save(root, &doc)?;
+    let mut direct = doc.clone();
+    direct["interfaces"] = json!({});
+    save(root, &direct)?;
     assert!(inspect()?.prepare_classifier().is_err());
-    doc["extensions"][classification::ID] = json!({"version":"1","requirement":"ignorable","config":{"input":"pixels","logits":"wrong"}});
+    doc["interfaces"]["classify"]["parameters"]["logits"] = json!("wrong");
     save(root, &doc)?;
     assert!(
         inspect()?
@@ -2619,7 +2624,7 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
             .contains("wrong")
     );
     assert!(inspect()?.prepare_tensors(None).is_ok());
-    doc["extensions"][classification::ID]["config"]["logits"] = json!("scores");
+    doc["interfaces"]["classify"]["parameters"]["logits"] = json!("scores");
     save(root, &doc)?;
     let mut classifier = inspect()?.prepare_classifier()?;
     let input = Tensor::from_f32(&[1, 4], &[-1., 2., 0., 3.])?;
@@ -2637,6 +2642,31 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
     let values = dynamic.run(&[("input", &input)], &["probabilities", "indices"])?;
     assert_eq!(values[0].try_as_slice_f32().unwrap(), result.probabilities);
     assert_eq!(values[1].to_vec_i64(), result.indices);
+    let mut config = nxrt_engine::EngineConfig::default();
+    config
+        .disabled_workflow_drivers
+        .insert(format!("{}@1", classification::ID));
+    let disabled = || InspectedModel::inspect(root, config.clone());
+    assert!(disabled()?.prepare_classifier().is_err());
+    disabled()?.prepare_tensors(None)?;
+    doc["interfaces"]["classify"]["requirement"] = json!("required");
+    save(root, &doc)?;
+    assert!(disabled()?.prepare_tensors(None).is_err());
+    doc["interfaces"]["classify"]["parameters"]["labels"] =
+        json!({"path":"classes.txt","format":"lines"});
+    save(root, &doc)?;
+    fs::write(root.join("classes.txt"), "zero\none\n")?;
+    assert!(
+        inspect()?
+            .prepare_classifier()
+            .err()
+            .unwrap()
+            .to_string()
+            .contains("4 labels")
+    );
+    fs::write(root.join("classes.txt"), "zero\none\ntwo\nthree\n")?;
+    let ranking = inspect()?.prepare_classifier()?.classify(&input)?;
+    assert_eq!(ranking.labels.unwrap(), ["three", "one", "zero", "two"]);
     Ok(())
 }
 
@@ -2662,15 +2692,14 @@ graph {
 }"#,
     )?;
     let mut doc = json!({
-      "schema_version":"v2",
-      "extensions":{(foreground::ID):{"version":"1","requirement":"ignorable","config":{"rgb":"pixels","mask":"alpha"}}},
-      "pipeline":{"workflow":{
-        "publication_mode":"commit_only",
-        "inputs":{"canvas":{"source":{"kind":"application","name":"pixels"},"role":{"kind":"opaque"},"contract":{"dtype":"uint8","shape":[1,1,2,3]}}},
-        "outputs":{"alpha":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,1,1,2]}}},
-        "components":{"segment":{"implementation":{"kind":"onnx","artifact":"mask.onnx.textproto"}}},
-        "steps":[{"kind":"invoke","component":"segment","inputs":{"canvas":"canvas"},"outputs":{"out":"prob"}},
-            {"kind":"emit","output":"alpha","value":"prob","mode":"replace"}]
+      "schema_version":"v3","default":"segment",
+      "interfaces":{"foreground":{"program":"segment","contract":"pkg.nxrt.foreground@1","parameters":{"rgb":"pixels","mask":"alpha"}}},
+      "components":{"segment":{"graph":"mask.onnx.textproto"}},
+      "programs":{"segment":{
+        "inputs":{"pixels":{"dtype":"uint8","shape":[1,1,2,3]}},
+        "outputs":{"alpha":{"dtype":"float32","shape":[1,1,1,2]}},
+        "body":[{"invoke":{"component":"segment","inputs":{"canvas":"pixels"},"outputs":{"out":"prob"}}},
+            {"emit":{"output":"alpha","value":"prob"}}]
       }}
     });
     let inspect = || InspectedModel::inspect(root, Default::default());
@@ -2695,7 +2724,7 @@ graph {
         dynamic.run(&[("rgb", &rgb)], &["mask"])?[0].as_bytes(),
         mask.as_bytes()
     );
-    doc["pipeline"]["workflow"]["outputs"]["alpha"]["contract"]["shape"] = json!([1, 1, 2, 1]);
+    doc["programs"]["segment"]["outputs"]["alpha"]["shape"] = json!([1, 1, 2, 1]);
     save(root, &doc)?;
     assert!(
         inspect()?
