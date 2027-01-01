@@ -19,6 +19,7 @@ from onnx import save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "GroupNormSwish": ("DriftGroupNormSwish", None),
     "FusedMatMul": ("TransposeMatMulFusion", None),
     "CastInt64View": ("MLDriftFuseCastViews", None),
     "CompareSelect": ("MLDriftFuseCompareSelect", None),
@@ -260,6 +261,23 @@ def terminal_math(chained=False):
     c.emit("Gemm", [y, bank, offset], "affine", [1, 2, 3, 2], T.FLOAT,
            transB=1, alpha=0.5, beta=2., result=True)
     return c
+
+
+def group_swish():
+    for dtype, tag in [(T.FLOAT16, "fp16"), (T.BFLOAT16, "bf16")]:
+        for mode in ("plain", "dense", "channel", "reverse", "long"):
+            c = Case("GroupNormSwish", f"{tag}-{mode}")
+            shape = [2, 4, 1, 16385] if mode == "long" else [2, 4, 9, 17]
+            x = c.feed("x", shape, dtype, (np.arange(math.prod(shape)) % 17 - 8) / 8)
+            if mode != "plain":
+                rhs = shape if mode == "dense" else [2, 4, 1, 1]
+                r = c.feed("r", rhs, dtype, (np.arange(math.prod(rhs)) % 7 - 3) / 16)
+                x = c.emit("Add", [r, x] if mode == "reverse" else [x, r], "sum", shape, dtype)
+            w = c.feed("scale", [4], dtype, np.array([1., .5, -.75, 1.25]))
+            b = c.feed("bias", [4], dtype, np.array([.25, -.375, .125, .5]))
+            y = c.emit("GroupNormalization", [x, w, b], "norm", shape, dtype, num_groups=2, epsilon=1e-4)
+            c.emit("Swish", [y], "out", shape, dtype, result=True, alpha=0.75)
+            yield c
 
 
 def transposed_products():
@@ -679,7 +697,7 @@ def reference_model(case, model):
     # ReferenceEvaluator otherwise computes exp in FP16, overflowing for
     # finite negative gates. Widen only arithmetic internal to one operator.
     # Keep each ONNX result at its declared precision before its consumers.
-    if case.source is not None and case.op not in {"SplitGLU", "ProjectedGLU", "RoundedProjection", "ProjectionPair"}:
+    if case.source is not None and case.op not in {"GroupNormSwish", "SplitGLU", "ProjectedGLU", "RoundedProjection", "ProjectionPair"}:
         return model
     reference = type(model)()
     reference.CopyFrom(model)
@@ -689,6 +707,20 @@ def reference_model(case, model):
     for node in model.graph.node:
         if node.domain == "pkg.nxrt._private.drift":
             graph.node.extend(expand_private(node))
+            continue
+        if case.op == "GroupNormSwish" and node.op_type == "Swish":
+            # Follow the ONNX function body, evaluating only the interior of
+            # Sigmoid in FP32. Both multiplies still round to the source type.
+            x, = node.input
+            alpha = next(a.f for a in node.attribute if a.name == "alpha")
+            graph.initializer.append(h.make_tensor("alpha", dtype, [], [alpha]))
+            graph.node.extend([
+                h.make_node("Mul", [x, "alpha"], ["scaled"]),
+                h.make_node("Cast", ["scaled"], ["wide"], to=T.FLOAT),
+                h.make_node("Sigmoid", ["wide"], ["sigmoid"]),
+                h.make_node("Cast", ["sigmoid"], ["gate"], to=dtype),
+                h.make_node("Mul", [x, "gate"], node.output),
+            ])
             continue
         if node.op_type not in {"GeGLU", "SwiGLU", "MatMul", "Gemm"}:
             graph.node.append(node)
@@ -751,7 +783,7 @@ def measure(args, case, path, route):
         physical = case.plugin_only
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
-           "--atol", "0" if case.op in {"FusedMatMul", "PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
+           "--atol", "0" if case.op in {"GroupNormSwish", "FusedMatMul", "PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
     verify = route == "rewrite" or case.source is None
     cmd.extend(case.references)
     if args.feedback_steps:
@@ -829,7 +861,10 @@ def measure(args, case, path, route):
             or [(s["changed"], s["skipped"]) for s in counts] != [(1, 0), (0, skips)]
             or (physical is not None and not partitions[0])):
         raise RuntimeError(f"missing evidence: {run.stdout}")
-    if case.op == "FusedMatMul" and route == "rewrite":
+    if case.op == "GroupNormSwish":
+        valid = (active["plan"] == [wire] and control["plan"] == ["::" + n.op_type for n in case.nodes]
+                 and [s["attempts"] for s in counts] == [1, 0])
+    elif case.op == "FusedMatMul" and route == "rewrite":
         valid = (active["plan"] == [wire] and control["plan"] == ["pkg.nxrt._private.drift::Region"]
                  and [s["attempts"] for s in counts] == [1, 0])
     elif case.op in {"Region", "CompareSelect"}:
@@ -906,7 +941,9 @@ def check(args, case, path, route):
 
 
 def run_suite(args, root):
-    if args.transposed_products:
+    if args.group_swish:
+        cases = list(group_swish())
+    elif args.transposed_products:
         cases = list(transposed_products())
     elif args.scatter_only:
         cases = list(scatters())
@@ -1000,6 +1037,7 @@ if __name__ == "__main__":
                         help="run both paired cache writer families including packed controls")
     family.add_argument("--partitioned-only", action="store_true",
                         help="compare the 51 common cases with builds predating standalone calls")
+    family.add_argument("--group-swish", action="store_true", help="check narrow group normalization and Swish")
     family.add_argument("--transposed-products", action="store_true", help="check Transpose + MatMul controls")
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")

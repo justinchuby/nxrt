@@ -318,7 +318,7 @@ fn random_like_requires_no_input_layout_and_rejects_string_storage() {
 }
 
 #[test]
-#[ignore = "requires the --region-calls ONNX fixtures"]
+#[ignore = "requires the --region-calls, --transposed-products and --group-swish ONNX fixtures"]
 fn region_call_matrix() -> anyhow::Result<()> {
     use crate::drift::rewrite::{controlled, reload};
     use nxrt_ir::graph_rewrite::OptimizationPass;
@@ -387,6 +387,41 @@ fn region_call_matrix() -> anyhow::Result<()> {
         }
         g.set_opset_import(drift::DRIFT_DOMAIN, 2);
         assert!(!accepts(&g, &n), "{name}");
+    }
+    // GroupNormSwish needs live Metal capabilities for GraphOp resolution.
+    // Decode the same wire contract here without manufacturing a device.
+    let pass = layer_normalization::FuseSwish { tensor_ops: true };
+    for dtype in ["fp16", "bf16"] {
+        for (mode, residual) in [
+            ("plain", 0),
+            ("dense", 1),
+            ("channel", 2),
+            ("reverse", 2),
+            ("long", 2),
+        ] {
+            let name = format!("GroupNormSwish-{dtype}-{mode}");
+            let bytes = std::fs::read(root.join(format!("{name}.onnx")))?;
+            let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+            controlled(&pass, &mut g);
+            let g = reload(g);
+            assert_eq!(g.num_nodes(), 1, "{name}");
+            let n = g.nodes().values().next().unwrap();
+            assert_eq!(n.op_type, layer_normalization::GROUP_SWISH);
+            assert!(n.local_opset().is_none());
+            assert_eq!(
+                n.attr("residual").and_then(Attribute::as_int),
+                Some(residual)
+            );
+            assert_eq!(n.attr("alpha").and_then(Attribute::as_float), Some(0.75));
+            let accepts = |node, version| {
+                layer_normalization::Spec::claim_channel(node, &g, version).is_some()
+            };
+            assert!(accepts(n, g.effective_opset(n).unwrap()), "{name}");
+            assert!(!accepts(n, 2), "{name}");
+            let mut bad = n.clone();
+            bad.attributes.insert("residual".into(), Attribute::Int(3));
+            assert!(!accepts(&bad, 1), "{name}");
+        }
     }
     Ok(())
 }

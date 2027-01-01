@@ -83,6 +83,7 @@ jobs:
           export NXRT_DRIFT_TEST_MODELS="$RUNNER_TEMP/drift-region"
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --region-calls --fixtures "$NXRT_DRIFT_TEST_MODELS"
           "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --transposed-products --fixtures "$NXRT_DRIFT_TEST_MODELS"
+          "$RUNNER_TEMP/fusion-audit/bin/python" scripts/check_drift_ablation.py --group-swish --fixtures "$NXRT_DRIFT_TEST_MODELS"
           cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \
             --ignored --exact registry::tests::region_call_matrix | tee "$RUNNER_TEMP/drift-region.log"
           grep -F 'test result: ok. 1 passed;' "$RUNNER_TEMP/drift-region.log"

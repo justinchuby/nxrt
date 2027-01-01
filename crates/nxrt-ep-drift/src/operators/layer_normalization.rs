@@ -43,9 +43,13 @@ impl Residual {
         }
     }
 
-    fn private(g: &Graph, norm: &Node) -> Option<(nxrt_ir::NodeId, [nxrt_ir::ValueId; 2], Self)> {
+    fn private(
+        g: &Graph,
+        norm: &Node,
+        exposed: &std::collections::HashSet<nxrt_ir::ValueId>,
+    ) -> Option<(nxrt_ir::NodeId, [nxrt_ir::ValueId; 2], Self)> {
         let x = norm.inputs()[0]?;
-        if g.value(x).is_graph_output() || g.uses(x).len() != 1 {
+        if exposed.contains(&x) || g.uses(x).len() != 1 {
             return None;
         }
         let add = g.node(g.value(x).producer()?);
@@ -138,9 +142,10 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
         g: &mut Graph,
         _: &nxrt_ir::graph_rewrite::PassContext,
     ) -> nxrt_ir::graph_rewrite::Result<()> {
-        if !g.captured_inputs_by_node().is_empty() {
-            return Ok(());
-        }
+        // A captured sum must remain an input to the shorter fusion. A
+        // captured normalization result prevents either form. Other captures
+        // do not expose these edges. Selection checks the final contraction.
+        let exposed = nxrt_optimizer::selection::exposed_values(g);
         let groups: Vec<_> = g
             .nodes()
             .values()
@@ -150,7 +155,7 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                 let mid = gate.inputs()[0]?;
                 let norm = g.node(g.value(mid).producer()?);
                 if norm.op_type != "GroupNormalization"
-                    || g.value(mid).is_graph_output()
+                    || exposed.contains(&mid)
                     || g.uses(mid).len() != 1
                     || [gate, norm]
                         .iter()
@@ -171,7 +176,8 @@ impl nxrt_ir::graph_rewrite::OptimizationPass for FuseSwish {
                         per_channel: true,
                         ..
                     }
-                ) && let Some((add, operands, mode)) = Residual::private(g, norm)
+                ) && let Some((add, operands, mode)) =
+                    Residual::private(g, norm, &exposed)
                 {
                     ids.insert(0, add);
                     inputs.splice(0..1, operands.map(Some));
@@ -2330,8 +2336,9 @@ fn residual_requires_private_add_and_proven_channel_geometry() {
         let mut g = Graph::new();
         g.set_opset_import("", 29);
         let dtype = DataType::Float16;
+        let shape = || static_shape([2, 4, 9, 17]);
         let [x, sum, mid, y] =
-            std::array::from_fn(|_| g.create_value(dtype, static_shape([2, 4, 9, 17])));
+            ["x", "sum", "mid", "y"].map(|name| g.create_named_value(name, dtype, shape()));
         let [scale, bias] = std::array::from_fn(|_| g.create_value(dtype, static_shape([4])));
         let r = g.create_value(dtype, static_shape(rhs));
         g.set_inputs(vec![x, r, scale, bias]);
@@ -2358,6 +2365,49 @@ fn residual_requires_private_add_and_proven_channel_geometry() {
         g.add_output(y);
         if visible {
             g.add_output(sum);
+        }
+        if fused && reverse {
+            for (name, captured, expected) in [("x", x, 2), ("sum", sum, 3), ("mid", mid, 4)] {
+                let mut graph = g.clone();
+                let condition = graph.create_value(DataType::Bool, static_shape([]));
+                graph.add_input(condition);
+                let output = graph.create_value(dtype, shape());
+                graph.add_output(output);
+                let owner = graph.insert_node(Node::new(
+                    NodeId(0),
+                    "If",
+                    vec![Some(condition)],
+                    vec![output],
+                ));
+                let mut body = Graph::new();
+                let read = body.create_named_value(name, dtype, shape());
+                let result = body.create_value(dtype, shape());
+                body.insert_node(Node::new(
+                    NodeId(0),
+                    "Identity",
+                    vec![Some(read)],
+                    vec![result],
+                ));
+                body.add_output(result);
+                graph.set_subgraph(owner, "then_branch", body.clone());
+                graph.set_subgraph(owner, "else_branch", body);
+                FuseSwish { tensor_ops: true }
+                    .run(&mut graph, &PassContext::new())
+                    .unwrap();
+                graph.validate().unwrap();
+                assert_eq!(graph.captured_inputs_by_node()[&owner], [captured]);
+                assert_eq!(graph.num_nodes(), expected, "captured {name}");
+                let gate = graph.node(graph.value(y).producer().unwrap());
+                assert_eq!(
+                    gate.op_type,
+                    if captured == mid {
+                        "Swish"
+                    } else {
+                        GROUP_SWISH
+                    }
+                );
+                assert_eq!(gate.inputs()[0], Some(captured));
+            }
         }
         FuseSwish { tensor_ops: true }
             .run(&mut g, &PassContext::new())

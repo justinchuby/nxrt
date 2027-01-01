@@ -303,3 +303,9 @@ For transposed products, run both --region-calls and --transposed-products
 when generating the host registry matrix. Check the linked standalone call
 against its Region alternative separately from the raw plugin partition.
 Only count a direct projection when the emitted instructions change.
+
+For narrow GroupNormSwish, use Selection's exposed values for the optional
+residual and the required normalization edge. Preserve any captured sum
+as an explicit input. Test --group-swish alongside --region-calls and
+--transposed-products in the host registry matrix. Compare the exact
+unfused operators and narrow rounding boundaries on Metal.
