@@ -140,7 +140,10 @@ impl Request {
                     first = false;
                 }
                 let start = Instant::now();
-                let delta = model.advance(&mut cursor, &pcm, self, || control.cancelled())?;
+                let delta = match model.advance(&mut cursor, &pcm, self, || control.cancelled()) {
+                    Err(_) if control.cancelled() => return Ok(StreamOutcome::Cancelled),
+                    result => result?,
+                };
                 let mut step = Step {
                     delta,
                     flushing,

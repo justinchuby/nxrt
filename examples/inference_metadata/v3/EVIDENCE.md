@@ -47,6 +47,16 @@ the encoder result to the decoder and feeds back 16 tensors after the prompt.
 These synthetic inputs check tensor programs. PCM drain, segmentation, token
 policy and transcription quality require separate evidence.
 
+The [Starling package](../../../mobile/catalog/README.md#starling-with-streaming-encoder-cache)
+uses the same three programs with explicit roles. Set `NXRT_TRANSDUCER`
+to the staged directory and run the catalogue test with `-k transducer`.
+The reference calls the feature and encoder graphs separately, while the
+package accepts PCM. The prediction and join calls check all output values.
+On the iOS and Android simulators, two packet sizes (1,600 and 4,093)
+produced identical deltas per platform on the pinned Chinese, English
+and Japanese recordings. Each run emitted 100 windows before finish
+and three during drain. This checks the hop and padding policy.
+
 The [NeMo test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 runs `pcm_ctc_sample` with the [offline clip](../../../mobile/catalog/README.md#english-speech).
 It checks the expected transcript, half a second of silence, and replay.
@@ -116,9 +126,9 @@ one scalar per position. These results establish tensor behavior only.
 | [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two feature and length pairs |
 | [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | RGB tensor |
 | [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two prediction histories |
-| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `encode` | Pass | `features.onnx.textproto` | — | — | — |
-| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `join` | Pass | `joiner.onnx` | — | — | — |
-| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `predict` | Pass | `decoder.onnx` | — | — | — |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `encode` | Pass | `features.onnx.textproto` | Pass | Pass | Two overlapping windows, 116 successors per window |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `join` | Pass | `joiner.onnx` | Pass | Pass | Joined scores for both windows |
+| [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `predict` | Pass | `decoder.onnx` | Pass | Pass | Two prediction histories |
 | [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two blocks and 116 successors |
 | [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two overlapping windows |
 | [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two score vectors |

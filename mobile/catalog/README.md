@@ -14,9 +14,10 @@ The pins in this directory select bytes. The [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
 and stop IDs. The standalone MNIST, MobileNet, RGB normalization, Kolam,
 NeMo acoustic model, three speech feature stages, Cohere encoder, Starling
-predictor and joiner, and TinyStories use v3.
-The composite NeMo CTC program uses v3. The paired speech, transducer
-and RGB workflows still use v2.
+encoder, predictor and joiner, and TinyStories use v3.
+The NeMo CTC and Starling transducer packages also use v3.
+Paired speech, RGB classification, segmentation, entailment and synthesis
+still use v2.
 Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
@@ -187,6 +188,19 @@ ends the run with an error.
    text is gone. Check permission denial, background cancellation, slow devices
    and audio interruptions separately. Speech stays local. The view shows
    the latest 200 characters while listening and retains up to 1,600 in memory.
+
+For offline verification, put the pinned graphs in one directory as
+`encoder.onnx`, `decoder.onnx` and `joiner.onnx` alongside `tokens.txt`,
+`zh.wav`, `en.wav` and `ja.wav`. Run these commands from the repository
+root with the Native Python extension installed. The staging script checks
+all seven pins, converts the waveforms and adds the bundled frontend.
+
+```sh
+export NXRT_TRANSDUCER="$(mktemp -d)/package"
+python3 mobile/native/stage_transducer.py /path/to/files "$NXRT_TRANSDUCER"
+cargo test --release -p nxrt-engine --test state_kv_pages transducer_packet_parity -- --ignored --nocapture
+pytest crates/nxrt-python/tests/test_program_catalogue.py -k transducer
+```
 
 [Starling.swift](../apple/Playground/Starling.swift) and
 [Starling.kt](../android/playground/src/main/kotlin/ai/nxrt/playground/Starling.kt)

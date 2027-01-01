@@ -113,15 +113,37 @@ impl ProgramOwner {
     }
 
     fn finite_budget(&self) -> crate::pipeline::program::Budget {
-        crate::pipeline::program::Budget {
-            instructions: 65536,
-            events: 0,
-            bytes: usize::try_from(self.resources.snapshot().resolved_limits.host_ram_bytes)
-                .unwrap_or(usize::MAX),
-        }
+        finite_budget(&self.resources)
     }
 }
 
+pub(crate) fn finite_budget(
+    resources: &crate::EngineResources,
+) -> crate::pipeline::program::Budget {
+    crate::pipeline::program::Budget {
+        instructions: 65536,
+        events: 0,
+        bytes: usize::try_from(resources.snapshot().resolved_limits.host_ram_bytes)
+            .unwrap_or(usize::MAX),
+    }
+}
+
+pub(crate) fn feedback_dtype(
+    name: &str,
+    dtype: nxrt_metadata::program::Dtype,
+) -> Result<nxrt_ir::DataType> {
+    use nxrt_ir::DataType;
+    use nxrt_metadata::program::Dtype;
+    Ok(match dtype {
+        Dtype::Float32 => DataType::Float32,
+        Dtype::Float16 => DataType::Float16,
+        Dtype::Bfloat16 => DataType::BFloat16,
+        Dtype::Int64 => DataType::Int64,
+        Dtype::Int8 => DataType::Int8,
+        Dtype::Uint8 => DataType::Uint8,
+        _ => bail!("{name}: unsupported feedback dtype {dtype:?}"),
+    })
+}
 /// Bound package assets before any graph session is constructed.
 struct ProgramAssembly {
     product: nxrt_model_io::program::Product,

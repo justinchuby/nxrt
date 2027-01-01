@@ -117,7 +117,11 @@ The target [Application Interface Contract](../../specs/inference/INTERFACES.md)
 supports direct program calls, declarative port mappings and independently
 versioned drivers. New tasks should compose these mechanisms. A driver can
 bind several program roles, such as an acoustic encoder and text decoder.
-The current reader uses [v2 profiles](../../crates/nxrt-metadata/src/schema/package.rs).
+The [transducer](../../crates/nxrt-engine/src/transcription/transducer.rs)
+binds three public v3 programs to a single runtime. The application driver
+owns windowing, prediction history and explicit feedback for one recording.
+The [paired speech driver](../../crates/nxrt-engine/src/transcription/paired.rs)
+still uses a v2 profile.
 
 1. **Authored facts.** A program owns its inputs, defaults, control flow, state and publication. An interface maps its public ports or declares typed driver roles. Never infer their relationship from names.
 2. **Resolved interface.** Rust projects immutable descriptors from those facts and registered drivers. A descriptor answers what the caller can send and receive. Its logical keys need not be tensor names. A driver can expose one PCM input for a pair of tensor programs. Keep the underlying tensor interface independently discoverable when valid. Do not serialize a second copy of the workflow schema.

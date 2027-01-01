@@ -1,14 +1,15 @@
 //! Frame-synchronous greedy transducers. The encoder consumes a complete
 //! context including lookahead. Only the declared hop advances the clock.
 mod stream;
-use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, ProgramState};
-use crate::pipeline::PipelineTensors;
+use crate::pipeline::program::ProgramRuntime;
 use anyhow::{Context, Result, ensure};
-use nxrt_metadata::{TensorDimension::Fixed, WorkflowInputSource, WorkflowSpec};
-use nxrt_model_io::{InspectedPackage, Value};
+use nxrt_metadata::program::{Dim::Fixed, Dtype, Family, Interface, Names, Program};
+use nxrt_session::Tensor;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 pub use stream::{Request, Step};
 
+pub(crate) const CONTRACT: &str = "pkg.nxrt.speech.transducer@1";
 pub const ID: &str = "pkg.nxrt.speech.transducer";
 
 #[derive(Debug, Deserialize, Serialize)]
@@ -30,10 +31,16 @@ pub struct Profile {
     pcm: String,
     frames: String,
     feedback: Feedback,
+    #[serde(skip_deserializing)]
+    encoder: String,
+    #[serde(skip_deserializing)]
     predictor: String,
+    #[serde(skip)]
+    feedback_shapes: Names<(nxrt_ir::DataType, Vec<usize>)>,
     history: String,
     seed: Vec<i64>,
     prediction: String,
+    #[serde(skip_deserializing)]
     joiner: String,
     frame: String,
     context: String,
@@ -46,47 +53,63 @@ pub struct Profile {
     word_marker: String,
 }
 
-fn input<'a>(w: &'a WorkflowSpec, name: &str) -> Result<&'a nxrt_metadata::TensorContract> {
+fn input<'a>(w: &'a Program, name: &str) -> Result<&'a nxrt_metadata::program::Input> {
     let port = w
         .inputs
-        .values()
-        .find(|i| matches!(&i.source,WorkflowInputSource::Application{name:n} if n==name))
-        .with_context(|| format!("bind transducer input {name:?} to an application source"))?;
+        .get(name)
+        .with_context(|| format!("bind transducer input {name:?}"))?;
     ensure!(
-        !port.contract.optional,
+        port.default.is_none(),
         "make transducer input {name:?} required"
     );
-    Ok(&port.contract)
+    Ok(port)
 }
-fn output<'a>(w: &'a WorkflowSpec, name: &str) -> Result<&'a nxrt_metadata::TensorContract> {
+fn output<'a>(w: &'a Program, name: &str) -> Result<&'a nxrt_metadata::program::Output> {
     let port = w
         .outputs
         .get(name)
         .with_context(|| format!("declare transducer output {name:?}"))?;
     ensure!(
-        port.contract.padding.is_empty()
-            && port.contract.dtype == "float32"
-            && matches!(
-                port.family,
-                nxrt_metadata::WorkflowOutputFamily::Materialized
-            ),
-        "emit {name:?} as an unpadded float32 materialized tensor"
+        !port.optional && port.dtype == Dtype::Float32 && port.family == Family::Materialized,
+        "emit {name:?} as a required float32 materialized tensor"
     );
-    Ok(&port.contract)
+    Ok(port)
 }
 impl Profile {
-    pub(crate) fn read(m: &nxrt_metadata::InferenceMetadata) -> Result<Self> {
-        let ext = m
-            .extensions
-            .get(ID)
-            .context("declare the transducer extension")?;
+    pub(crate) fn read(view: &Interface, programs: &Names<Program>) -> Result<Self> {
         ensure!(
-            ext.version == "1",
-            "unsupported transducer version {:?}, use version 1",
-            ext.version
+            view.contract.as_deref() == Some(CONTRACT),
+            "select {CONTRACT}"
         );
-        let p: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
-            .context("bind transducer window, programs, token roles and feedback")?;
+        let roles = view
+            .programs
+            .as_ref()
+            .context("bind encode, predict and join programs")?;
+        let role = |name: &str| -> Result<_> {
+            let key = roles
+                .get(name)
+                .with_context(|| format!("bind transducer role {name}"))?;
+            let program = programs
+                .get(key)
+                .with_context(|| format!("bind {name} to a public program, got {key}"))?;
+            ensure!(
+                program
+                    .outputs
+                    .values()
+                    .all(|out| out.family == Family::Materialized),
+                "use materialized outputs for transducer role {name}"
+            );
+            Ok((key.clone(), program))
+        };
+        let mut p: Self = serde_json::from_value(serde_json::to_value(&view.parameters)?)
+            .context("bind transducer window, token roles and feedback")?;
+        let (encoder, enc) = role("encode")?;
+        let (predictor, predict) = role("predict")?;
+        let (joiner, join) = role("join")?;
+        ensure!(roles.len() == 3, "bind only encode, predict and join roles");
+        p.encoder = encoder;
+        p.predictor = predictor;
+        p.joiner = joiner;
         ensure!(
             p.sample_rate > 0
                 && p.hop > 0
@@ -120,30 +143,16 @@ impl Profile {
             "supply prediction history, vocabulary, word marker and distinct in-range skip and silent roles for {} classes",
             p.classes
         );
-        let pipeline = m
-            .pipeline
-            .as_ref()
-            .context("declare transducer workflow programs")?;
-        let enc = &pipeline.workflow;
-        let predict = pipeline
-            .selected_workflow(Some(&p.predictor))
-            .map_err(anyhow::Error::msg)?
-            .program;
-        let join = pipeline
-            .selected_workflow(Some(&p.joiner))
-            .map_err(anyhow::Error::msg)?
-            .program;
         let pcm = input(enc, &p.pcm)?;
         ensure!(
-            pcm.dtype == "float32" && pcm.shape == [Fixed(p.window as i64)] && p.pcm != p.frames,
+            pcm.dtype == Dtype::Float32
+                && pcm.shape == [Fixed(p.window as u64)]
+                && p.pcm != p.frames,
             "bind {:?} to a float32 [{}] input distinct from the encoded frames",
             p.pcm,
             p.window
         );
-        for i in enc.inputs.values() {
-            let WorkflowInputSource::Application { name } = &i.source else {
-                anyhow::bail!("supply only application PCM and explicit matching encoder feedback")
-            };
+        for (name, port) in &enc.inputs {
             if name == &p.pcm {
                 continue;
             }
@@ -153,15 +162,30 @@ impl Profile {
                 .with_context(|| format!("emit feedback {name:?} under its application name"))?;
             ensure!(
                 name != &p.frames
-                    && carry.contract.dtype == i.contract.dtype
-                    && carry.contract.shape.len() == i.contract.shape.len()
-                    && i.contract
-                        .shape
-                        .iter()
-                        .zip(&carry.contract.shape)
-                        .all(|(d, o)| matches!(d,Fixed(n) if *n>=0)
-                            && (!matches!(o, Fixed(_)) || d == o)),
-                "feedback {name:?} needs a concrete input shape and matching output type and dimensions"
+                    && port.default.is_none()
+                    && !carry.optional
+                    && carry.dtype == port.dtype
+                    && carry.shape.len() == port.shape.len(),
+                "require matching feedback ports for {name:?}"
+            );
+            let shape = port
+                .shape
+                .iter()
+                .zip(&carry.shape)
+                .map(|(d, o)| {
+                    let Fixed(n) = d else {
+                        anyhow::bail!("feedback {name:?} requires concrete dimensions")
+                    };
+                    ensure!(
+                        !matches!(o, Fixed(_)) || d == o,
+                        "feedback {name:?} changes shape from {d:?} to {o:?}"
+                    );
+                    Ok(usize::try_from(*n)?)
+                })
+                .collect::<Result<Vec<_>>>()?;
+            p.feedback_shapes.insert(
+                name.clone(),
+                (crate::application::feedback_dtype(name, port.dtype)?, shape),
             );
         }
         let frames = output(enc, &p.frames)?;
@@ -172,8 +196,8 @@ impl Profile {
         let scores = output(join, &p.scores)?;
         ensure!(
             predict.inputs.len() == 1
-                && history.dtype == "int64"
-                && history.shape == [Fixed(1), Fixed(p.seed.len() as i64)],
+                && history.dtype == Dtype::Int64
+                && history.shape == [Fixed(1), Fixed(p.seed.len() as u64)],
             "bind predictor {:?} to int64 [1,{}] matching the seed",
             p.history,
             p.seed.len()
@@ -181,11 +205,11 @@ impl Profile {
         ensure!(
             join.inputs.len() == 2
                 && p.frame != p.context
-                && frame.dtype == "float32"
-                && context.dtype == "float32"
+                && frame.dtype == Dtype::Float32
+                && context.dtype == Dtype::Float32
                 && pred.shape == context.shape
                 && matches!(frames.shape.as_slice(),[Fixed(1),_,Fixed(width)] if *width>0 && frame.shape==[Fixed(1),Fixed(*width)])
-                && scores.shape == [Fixed(1), Fixed(i64::from(p.classes))],
+                && scores.shape == [Fixed(1), Fixed(u64::from(p.classes))],
             "match encoder [1,time,width] and prediction to joiner inputs {:?} and {:?}, emit [1,{}] scores",
             p.frame,
             p.context,
@@ -196,31 +220,25 @@ impl Profile {
 
     pub(crate) fn bind(
         self,
-        source: InspectedPackage,
-        options: ManagedLoadOptions,
+        product: &nxrt_model_io::program::Product,
+        prepare: impl FnOnce(&[&str]) -> Result<ProgramRuntime>,
+        resources: crate::EngineResources,
     ) -> Result<Transducer> {
-        let table = source.text_artifact(&self.tokens, "transducer indexed vocabulary")?;
-        let mut tokens = super::acoustic::table(&table, self.classes + self.extra_rows)?.tokens;
+        let bytes = product
+            .assets()
+            .get(&self.tokens)
+            .with_context(|| format!("include transducer vocabulary {:?}", self.tokens))?;
+        let table = std::str::from_utf8(bytes.as_slice())
+            .context("encode transducer vocabulary as UTF-8")?;
+        let mut tokens = super::acoustic::table(table, self.classes + self.extra_rows)?.tokens;
         tokens.truncate(self.classes as usize);
         for token in &mut tokens {
             *token = token.replace(&self.word_marker, " ");
         }
-        let [encoder, predictor, joiner]: [_; 3] = ManagedWorkflow::bind_inspected_group(
-            source,
-            &[
-                ManagedEntrypoint::new(None),
-                ManagedEntrypoint::new(Some(&self.predictor)),
-                ManagedEntrypoint::new(Some(&self.joiner)),
-            ],
-            options,
-        )?
-        .try_into()
-        .ok()
-        .context("bind all three transducer programs")?;
+        let runtime = prepare(&[&self.encoder, &self.predictor, &self.joiner])?;
         Ok(Transducer {
-            encoder,
-            predictor,
-            joiner,
+            runtime,
+            resources,
             tokens,
             profile: self,
         })
@@ -228,19 +246,15 @@ impl Profile {
 }
 
 pub struct Transducer {
-    encoder: ManagedWorkflow,
-    predictor: ManagedWorkflow,
-    joiner: ManagedWorkflow,
+    runtime: ProgramRuntime,
+    resources: crate::EngineResources,
     tokens: Vec<String>,
     profile: Profile,
 }
 struct Cursor {
-    encoder: ProgramState,
-    predictor: ProgramState,
-    joiner: ProgramState,
-    carry: PipelineTensors,
+    carry: Names<Arc<Tensor>>,
     history: Vec<i64>,
-    prediction: Value,
+    prediction: Arc<Tensor>,
     blanks: usize,
     visible: bool,
 }
@@ -248,24 +262,40 @@ impl Transducer {
     pub fn profile(&self) -> &Profile {
         &self.profile
     }
-    fn predict(&mut self, state: &mut ProgramState, history: &[i64]) -> Result<Value> {
+    fn predict(&mut self, history: &[i64], cancelled: &dyn Fn() -> bool) -> Result<Arc<Tensor>> {
         let p = &self.profile;
-        let y = Value::from_slice_i64(history, &[1, history.len() as i64])?;
-        self.predictor
-            .run_program(state, PipelineTensors::from([(p.history.clone(), y)]))?
-            .into_tensors()
+        let y = self
+            .runtime
+            .allocator()
+            .from_i64(&[1, history.len()], history)?;
+        self.runtime
+            .run(
+                &p.predictor,
+                Names::from([(p.history.clone(), y)]),
+                crate::application::finite_budget(&self.resources),
+                cancelled,
+            )?
+            .values
             .remove(&p.prediction)
-            .with_context(|| format!("predictor omitted {:?}, check its emit step", p.prediction))
+            .context("predictor omitted prediction")
     }
     fn start(&mut self) -> Result<Cursor> {
         let history = self.profile.seed.clone();
-        let mut predictor = self.predictor.start_program()?;
-        let prediction = self.predict(&mut predictor, &history)?;
+        let allocator = self.runtime.allocator();
+        let carry = self
+            .profile
+            .feedback_shapes
+            .iter()
+            .map(|(name, (dtype, shape))| {
+                Ok((
+                    name.clone(),
+                    Arc::new(allocator.zeros(*dtype, shape.clone())?),
+                ))
+            })
+            .collect::<Result<_>>()?;
+        let prediction = self.predict(&history, &|| false)?;
         Ok(Cursor {
-            encoder: self.encoder.start_program()?,
-            predictor,
-            joiner: self.joiner.start_program()?,
-            carry: self.encoder.initial_feedback()?,
+            carry,
             history,
             prediction,
             blanks: 0,
@@ -282,70 +312,68 @@ impl Transducer {
     ) -> Result<String> {
         let p = &self.profile;
         let mut inputs = std::mem::take(&mut c.carry);
+        let allocator = self.runtime.allocator();
         inputs.insert(
             p.pcm.clone(),
-            Value::from_slice_f32(pcm, &[pcm.len() as i64])?,
+            Arc::new(allocator.from_f32(&[pcm.len()], pcm)?),
         );
         let mut out = self
-            .encoder
-            .run_program(&mut c.encoder, inputs)?
-            .into_tensors();
-        let frames = out
-            .remove(&p.frames)
-            .with_context(|| format!("encoder omitted {:?}, check emit conditions", p.frames))?;
-        for i in self
-            .encoder
-            .assets()
-            .directory
-            .spec
-            .workflow
-            .inputs
-            .values()
-        {
-            let WorkflowInputSource::Application { name } = &i.source else {
-                continue;
-            };
-            if *name == p.pcm {
-                continue;
-            }
+            .runtime
+            .run_shared(
+                &p.encoder,
+                inputs,
+                crate::application::finite_budget(&self.resources),
+                &cancelled,
+            )?
+            .values;
+        let frames = out.remove(&p.frames).context("encoder omitted frames")?;
+        for (name, (_, shape)) in &p.feedback_shapes {
             let v = out
                 .remove(name)
-                .with_context(|| format!("missing encoder feedback {name:?}, emit every step"))?;
+                .with_context(|| format!("missing encoder feedback {name:?}"))?;
             ensure!(
-                v.shape().len() == i.contract.shape.len()
-                    && v.shape()
-                        .iter()
-                        .zip(&i.contract.shape)
-                        .all(|(n, d)| Fixed(*n) == *d),
-                "feedback {name:?} changed shape to {:?}, restore declared dimensions",
-                v.shape()
+                &v.shape == shape,
+                "feedback {name:?} changed shape to {:?}, expected {shape:?}",
+                v.shape
             );
             c.carry.insert(name.clone(), v);
         }
-        let [1, _, width] = frames.shape() else {
-            anyhow::bail!("expected encoder [1,time,width], got {:?}", frames.shape())
+        let [1, _, width] = frames.shape.as_slice() else {
+            anyhow::bail!(
+                "expected encoder [1,time,width], got {:?}",
+                frames.shape.as_slice()
+            )
         };
         ensure!(*width > 0, "encoder width must be positive");
         let mut text = String::new();
-        for row in frames.as_slice_f32()?.chunks_exact(*width as usize) {
+        for row in frames
+            .try_as_slice_f32()
+            .context("read float32 frames")?
+            .chunks_exact(*width)
+        {
             if cancelled() {
                 break;
             }
             let p = &self.profile;
-            let frame = Value::from_slice_f32(row, &[1, *width])?;
-            let pred = c
-                .prediction
-                .try_alias_clone()
-                .unwrap_or_else(|| c.prediction.clone_owned())?;
-            let input =
-                PipelineTensors::from([(p.frame.clone(), frame), (p.context.clone(), pred)]);
+            let frame = Arc::new(allocator.from_f32(&[1, *width], row)?);
+            let input = Names::from([
+                (p.frame.clone(), frame),
+                (p.context.clone(), c.prediction.clone()),
+            ]);
             let scores = self
-                .joiner
-                .run_program(&mut c.joiner, input)?
-                .into_tensors()
+                .runtime
+                .run_shared(
+                    &p.joiner,
+                    input,
+                    crate::application::finite_budget(&self.resources),
+                    &cancelled,
+                )?
+                .values
                 .remove(&p.scores)
-                .with_context(|| format!("joiner omitted {:?}, check its emit step", p.scores))?;
-            let values = scores.as_slice_f32()?;
+                .context("joiner omitted scores")?;
+            let values = scores
+                .try_as_slice_f32()
+                .context("read float32 joiner scores")?;
             ensure!(
                 values.len() == self.tokens.len() && values.iter().all(|x| x.is_finite()),
                 "joiner needs {} finite scores, got {} values",
@@ -378,7 +406,7 @@ impl Transducer {
                 )?;
                 c.blanks = 0;
             }
-            c.prediction = self.predict(&mut c.predictor, &c.history)?;
+            c.prediction = self.predict(&c.history, &cancelled)?;
         }
         Ok(text)
     }

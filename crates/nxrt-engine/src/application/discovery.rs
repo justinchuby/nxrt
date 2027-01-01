@@ -245,6 +245,8 @@ impl InspectedModel {
                 };
                 let (contract, version, inspect) = if id == acoustic::CONTRACT {
                     (acoustic::ID, 1, None)
+                } else if id == transducer::CONTRACT {
+                    (transducer::ID, 1, None)
                 } else if let Some(&(name, revision, inspect)) = registry.entries.get(id) {
                     (name, revision, Some(inspect))
                 } else {
@@ -267,16 +269,26 @@ impl InspectedModel {
                 let io = view
                     .program
                     .as_ref()
-                    .context("bind one public tensor program")
-                    .and_then(|entry| {
+                    .map(|entry| {
                         super::finite::declared_io(&super::TensorEntry::Program(entry.clone()), doc)
-                    });
-                let execution = super::Execution::program(io.as_ref().ok(), &config, request);
+                    })
+                    .transpose();
+                let execution = super::Execution::program(
+                    io.as_ref().ok().and_then(Option::as_ref),
+                    &config,
+                    request,
+                );
                 let result = io.and_then(|io| {
                     ensure!(
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"
                     );
+                    if id == transducer::CONTRACT {
+                        return Profile::read(view, &doc.programs)
+                            .map(Box::new)
+                            .map(Interface::Transducer);
+                    }
+                    let io = io.context("bind one public tensor program")?;
                     if let Some(inspect) = inspect {
                         let (facts, prepare) =
                             inspect(view.parameters.as_ref().unwrap_or(&Default::default()), &io)?;
@@ -402,9 +414,6 @@ impl InspectedModel {
         }
         type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
         let drivers: &[(&str, Project)] = &[
-            (transducer::ID, |m, _| {
-                Profile::read(m).map(Box::new).map(Interface::Transducer)
-            }),
             (entailment::ID, |m, io| {
                 EntailmentInterface::read(m, io).map(Interface::Entailment)
             }),
@@ -666,11 +675,25 @@ impl Selection {
         else {
             bail!("select a streaming transducer contract before preparation")
         };
-        let (options, _governor) = crate::managed::ManagedLoadOptions::for_host(
-            &self.model.config,
-            std::num::NonZeroUsize::MIN,
-        )?;
-        profile.bind(self.model.package.into_workflow()?, options)
+        let Source::Program(inspection) = self.model.package else {
+            bail!("select a v3 transducer interface")
+        };
+        let assembly =
+            ApplicationModel::assemble_program(*inspection, self.model.config, self.model.proofs)?;
+        profile.bind(
+            &assembly.product,
+            |entries| {
+                assembly.steps.prepare(
+                    &assembly.product,
+                    entries,
+                    &assembly.options.resources,
+                    &Default::default(),
+                    Default::default(),
+                    assembly.options.allocator,
+                )
+            },
+            assembly.resources,
+        )
     }
 
     pub fn prepare_entailment(mut self) -> Result<EntailmentModel> {

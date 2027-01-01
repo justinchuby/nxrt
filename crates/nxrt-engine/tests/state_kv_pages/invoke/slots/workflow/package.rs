@@ -3100,6 +3100,74 @@ graph {
 }
 
 #[test]
+fn transducer_roles_resolve_independently_of_default_and_fail_closed() -> anyhow::Result<()> {
+    use nxrt_engine::application::InspectedModel;
+    use nxrt_engine::transcription::transducer::ID;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    write_activation(root)?;
+    fs::write(root.join("symbols.txt"), "a 0\nb 1\nc 2\nd 3\n")?;
+    let vector = json!({"dtype":"float32","shape":[1,4]});
+    let mut doc = json!({
+        "schema_version":"v3","default":"mix",
+        "components":{"positive":{"graph":"model.onnx.textproto"}},
+        "programs":{
+            "listen":{
+                "inputs":{"wave":{"dtype":"float32","shape":[4]},"memory":vector},
+                "constants":{"chunk":{"dtype":"float32","shape":[1,1,4],"fill":1.0}},
+                "outputs":{"rows":{"dtype":"float32","shape":[1,1,4]},"memory":vector},
+                "body":[{"emit":{"output":"rows","value":"chunk"}},{"emit":{"output":"memory","value":"memory"}}]
+            },
+            "seed":{
+                "inputs":{"ids":{"dtype":"int64","shape":[1,1]}},
+                "constants":{"one":{"dtype":"float32","shape":[1,4],"fill":1.0}},
+                "outputs":{"prediction":vector},
+                "body":[{"emit":{"output":"prediction","value":"one"}}]
+            },
+            "mix":{
+                "inputs":{"x":vector,"y":vector},
+                "outputs":{"result":vector},
+                "body":[{"invoke":{"component":"positive","inputs":{"X":"x"},"outputs":{"Y":"out"}}},
+                        {"emit":{"output":"result","value":"out"}}]
+            }
+        },
+        "interfaces":{"captions":{
+            "programs":{"encode":"listen","predict":"seed","join":"mix"},
+            "contract":format!("{ID}@1"),
+            "parameters":{"sample_rate":8000,"window":4,"hop":2,"reflect":1,"flush":4,
+                "pcm":"wave","frames":"rows","feedback":"matching_zero","history":"ids",
+                "seed":[0],"prediction":"prediction","frame":"x","context":"y","scores":"result",
+                "classes":4,"tokens":"symbols.txt","extra_rows":0,"skip":[3],"silent":[],"word_marker":"_"}
+        }}
+    });
+    save(root, &doc)?;
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    let profile = inspect()?
+        .resolve(Some("captions"), Some((ID, 1)))?
+        .prepare_transducer()?;
+    assert_eq!(profile.profile().hop, 2);
+    let mut config = nxrt_engine::EngineConfig::default();
+    config.disabled_workflow_drivers.insert(format!("{ID}@1"));
+    let disabled = InspectedModel::inspect(root, config)?;
+    disabled.prepare_tensors(Some("mix"))?;
+    let mut wrong = doc.clone();
+    wrong["interfaces"]["captions"]["programs"]["predict"] = json!("mix");
+    save(root, &wrong)?;
+    let error = inspect()?
+        .resolve(Some("captions"), Some((ID, 1)))
+        .err()
+        .unwrap();
+    assert!(error.to_string().contains("ids"), "{error:#}");
+    inspect()?.prepare_tensors(Some("mix"))?;
+    doc["programs"]["listen"]["outputs"]["memory"]["optional"] = json!(true);
+    doc["interfaces"]["captions"]["requirement"] = json!("required");
+    save(root, &doc)?;
+    let error = inspect()?.resolve(Some("mix"), None).err().unwrap();
+    assert!(error.to_string().contains("memory"), "{error:#}");
+    Ok(())
+}
+
+#[test]
 #[ignore = "requires NXRT_TRANSDUCER with pinned programs, vocabulary and zh/en/ja.f32"]
 fn transducer_packet_parity() -> anyhow::Result<()> {
     use nxrt_engine::{
@@ -3163,7 +3231,14 @@ fn transducer_packet_parity() -> anyhow::Result<()> {
         }
         let text = steps.iter().map(|s| s.0.as_str()).collect::<String>();
         eprintln!("{size}: {text}");
-        assert_eq!(steps.iter().filter(|s| !s.1).count(), 100);
+        // The first window includes 120 reflected samples, then each
+        // publication consumes a 5,120 sample hop, including the final drain.
+        let windows = |padding| 1 + (audio.len() + 120 + padding - 7440) / 5120;
+        assert_eq!(windows(0), 100);
+        assert_eq!(steps.len(), windows(16000));
+        for (i, (_, flushing)) in steps.iter().enumerate() {
+            assert_eq!(*flushing, i >= windows(0), "window {i}");
+        }
         for word in ["研究", "LIGHT", "看板"] {
             assert!(text.contains(word), "{word} in {text}");
         }
