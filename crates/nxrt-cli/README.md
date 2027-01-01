@@ -257,6 +257,11 @@ Sampling flags (`--temperature` above 0, `--top-p`, or `--top-k`) switch from
 greedy argmax to stochastic sampling. `--temperature 0` remains greedy. Use
 `--greedy` or `--no-greedy` to make the mode explicit.
 
+Use `--presence-penalty 1.5` to subtract 1.5 from the logit of each distinct
+token already in the prompt or generated history. The default is zero.
+Negative values encourage reuse. This flag leaves the greedy or sampling
+choice unchanged.
+
 ### Polite CPU decode
 
 Use `--cpu-cores N` with `generate` to cap native CPU decode to N
