@@ -1,4 +1,3 @@
-#!/usr/bin/env python3
 """Build the tiny Gemma4 ``*-assistant`` shared-KV speculative fixture.
 
 Run from the nxrt repository root::
@@ -31,11 +30,13 @@ they are not meaningful language models.
 
 from __future__ import annotations
 
+import argparse
 import json
 from pathlib import Path
 
 import numpy as np
 import onnx_ir as ir
+from tiny_graph_workflows import write_graphs
 
 SEED = 20260713
 ROOT = Path(__file__).resolve().parents[1]
@@ -179,27 +180,28 @@ def build_target() -> ir.Model:
             idx0,
             idx1,
         ],
-        opset_imports={"": 24},
+        opset_imports={"": 29},
         name="tiny_gemma4_target",
     )
     return ir.Model(graph, ir_version=11, producer_name="onnx-genai-tests")
 
 
-def build_assistant() -> ir.Model:
+def build_assistant(layers, name) -> ir.Model:
     inputs_embeds = ir.val("inputs_embeds", FLOAT, ["batch", "q", 2 * HIDDEN])
     position_ids = ir.val("position_ids", INT64, ["batch", "q"])
     attention_mask = ir.val("attention_mask", INT64, ["batch", "kv_len"])
 
     shared_inputs = []
-    for group in ("sliding_attention", "full_attention"):
+    for group, width in layers:
         shared_inputs.append(
-            ir.val(f"shared_kv.{group}.key", FLOAT, ["batch", KV_HEADS, "kv_len", HEAD_DIM])
+            ir.val(f"shared_kv.{group}.key", FLOAT, ["batch", KV_HEADS, "kv_len", width])
         )
         shared_inputs.append(
-            ir.val(f"shared_kv.{group}.value", FLOAT, ["batch", KV_HEADS, "kv_len", HEAD_DIM])
+            ir.val(f"shared_kv.{group}.value", FLOAT, ["batch", KV_HEADS, "kv_len", width])
         )
 
-    w_logits = _initializer("assistant_w", _rng("assist").standard_normal((HIDDEN, VOCAB)) * 0.1)
+    w_logits = _initializer("assistant_w", _rng("assist").standard_normal((HIDDEN, VOCAB)).T * 0.1)
+    vocab = _int_initializer("vocab", np.array([VOCAB]))
     slice_starts = _int_initializer("slice_starts", np.array([HIDDEN]))
     slice_ends = _int_initializer("slice_ends", np.array([2 * HIDDEN]))
     slice_axes = _int_initializer("slice_axes", np.array([2]))
@@ -225,13 +227,24 @@ def build_assistant() -> ir.Model:
     )
     nodes.append(projected.producer())
 
-    _, (base_logits,) = _node(
-        "MatMul",
-        [cur, w_logits],
-        [("base_logits", FLOAT, ["batch", "q", VOCAB])],
-        name="assistant_matmul",
+    _, (rows,) = _node(
+        "Flatten", [cur], [("rows", FLOAT, ["tokens", HIDDEN])], {"axis": 2}, name="flatten"
     )
-    nodes.append(base_logits.producer())
+    _, (scores,) = _node(
+        "Gemm", [rows, w_logits], [("scores", FLOAT, ["tokens", VOCAB])],
+        {"transB": 1}, name="assistant_projection",
+    )
+    _, (prefix,) = _node(
+        "Shape", [cur], [("prefix", INT64, [2])], {"end": 2}, name="batch_and_query"
+    )
+    _, (shape,) = _node(
+        "Concat", [prefix, vocab], [("shape", INT64, [3])], {"axis": 0}, name="logits_shape"
+    )
+    _, (base_logits,) = _node(
+        "Reshape", [scores, shape], [("base_logits", FLOAT, ["batch", "q", VOCAB])],
+        name="restore_axes",
+    )
+    nodes.extend(value.producer() for value in (rows, scores, prefix, shape, base_logits))
 
     # Reference every shared_kv input so the binding is genuinely consumed, then
     # multiply by zero so it does not perturb the deterministic logits.
@@ -277,9 +290,9 @@ def build_assistant() -> ir.Model:
         inputs=[inputs_embeds, position_ids, attention_mask, *shared_inputs],
         outputs=[logits, projected],
         nodes=nodes,
-        initializers=[w_logits, slice_starts, slice_ends, slice_axes, zero_scalar],
-        opset_imports={"": 24},
-        name="tiny_gemma4_assistant",
+        initializers=[vocab, w_logits, slice_starts, slice_ends, slice_axes, zero_scalar],
+        opset_imports={"": 29},
+        name=name,
     )
     return ir.Model(graph, ir_version=11, producer_name="onnx-genai-tests")
 
@@ -290,18 +303,20 @@ def _copy_tokenizer(dest: Path) -> None:
 
 
 def main() -> None:
-    metadata = OUT_DIR / "inference_metadata.yaml"
-    if not metadata.is_file():
-        raise FileNotFoundError(f"Restore the authored workflow {metadata} before rebuilding graphs.")
-    assistant_dir = OUT_DIR / "assistant"
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--output", type=Path, default=OUT_DIR)
+    output = parser.parse_args().output
+    assistant_dir = output / "assistant"
     assistant_dir.mkdir(parents=True, exist_ok=True)
 
     target = build_target()
-    assistant = build_assistant()
+    assistant = build_assistant(
+        [("sliding_attention", HEAD_DIM), ("full_attention", HEAD_DIM)], "tiny_gemma4_assistant"
+    )
 
-    ir.save(target, str(OUT_DIR / "model.onnx.textproto"), format="textproto")
+    ir.save(target, str(output / "model.onnx.textproto"), format="textproto")
     ir.save(assistant, str(assistant_dir / "model.onnx.textproto"), format="textproto")
-    _copy_tokenizer(OUT_DIR / "tokenizer.json")
+    _copy_tokenizer(output / "tokenizer.json")
 
     # The shared-KV proposer builds inputs_embeds from the *target* input-token
     # embedding of the last token (concat(embed(last_token), hidden)). This tiny
@@ -310,9 +325,11 @@ def main() -> None:
     input_embedding = (_rng("hidden").standard_normal((VOCAB, HIDDEN)) * 0.02).astype(
         "<f4"
     )
-    (OUT_DIR / "input_embedding.f32").write_bytes(input_embedding.tobytes())
-    # The checked-in v2 workflow owns the decoder ABI. Graph regeneration
-    # must never replace that contract with a second port inventory.
+    (output / "input_embedding.f32").write_bytes(input_embedding.tobytes())
+    write_graphs(output, [
+        ("target", "model.onnx.textproto"),
+        ("assistant", "assistant/model.onnx.textproto"),
+    ])
 
     manifest = {
         "generator": "scripts/build_tiny_gemma4_assistant.py",
@@ -327,8 +344,8 @@ def main() -> None:
             {"name": "full_attention", "target_layers": [1]},
         ],
     }
-    (OUT_DIR / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
-    print(f"wrote fixture to {OUT_DIR}")
+    (output / "manifest.json").write_text(json.dumps(manifest, indent=2) + "\n")
+    print(f"wrote fixture to {output}")
 
 
 if __name__ == "__main__":

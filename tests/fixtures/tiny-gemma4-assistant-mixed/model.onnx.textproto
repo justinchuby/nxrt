@@ -582,5 +582,5 @@ graph {
 }
 opset_import {
   domain: ""
-  version: 24
+  version: 29
 }

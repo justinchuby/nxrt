@@ -919,3 +919,22 @@ fn migrated_application_stages_keep_their_graph_and_driver_contracts() {
         );
     }
 }
+
+#[test]
+fn assistant_graphs_expose_explicit_tensor_entries() {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    for path in [
+        "tests/fixtures/tiny-gemma4-assistant/inference_metadata.yaml",
+        "tests/fixtures/tiny-gemma4-assistant-mixed/inference_metadata.yaml",
+    ] {
+        let source = fs::read_to_string(root.join(path)).unwrap();
+        let checked = parse(&source, Limits::default()).unwrap();
+        let doc = checked.document();
+        assert!(doc.interfaces.is_empty());
+        assert_eq!(doc.programs.len(), 2);
+        for key in ["target", "assistant"] {
+            assert!(doc.components.contains_key(key));
+            assert!(doc.programs.contains_key(key));
+        }
+    }
+}

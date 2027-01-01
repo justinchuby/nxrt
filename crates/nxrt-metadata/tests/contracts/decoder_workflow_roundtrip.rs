@@ -35,8 +35,6 @@ fn converted_packages() -> Vec<PathBuf> {
         "tests/fixtures/tiny-native-sub4-engine",
         "tests/fixtures/tiny-native-scalar-gqa",
         "tests/fixtures/tiny-mtp-full",
-        "tests/fixtures/tiny-gemma4-assistant",
-        "tests/fixtures/tiny-gemma4-assistant-mixed",
         "tests/fixtures/tiny-deepseek-v2-qmoe-attention",
         "tests/fixtures/tiny-glm52-qmoe-indexshare",
         "crates/nxrt-engine/tests/fixtures/model-package-cpu/cpu",

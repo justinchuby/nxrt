@@ -174,5 +174,6 @@ workflow value 'request.past_key_values.0.key' axis 2 binds symbol
 
 — and narrowed the drafter's borrowed cache to a single position, because a
 chained proposal narrows every proposer port that shares the fused input's
-position symbol. `scripts/name_sequence_axes.py` performs that rename on a
-published `inference_metadata.yaml` without disturbing its authored comments.
+position symbol. `scripts/name_sequence_axes.py` now applies these conventions to
+v3 program inputs and outputs bound directly to graph ports. It preserves
+authored comments and rejects older workflow documents.
