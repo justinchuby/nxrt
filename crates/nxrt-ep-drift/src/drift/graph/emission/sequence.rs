@@ -3,8 +3,6 @@ impl Emitter<'_, '_> {
     pub(super) fn causal_conv(&mut self, id: NodeId) -> Result<()> {
         let graph = self.plan.graph;
         let node = graph.node(id);
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
         let opset = graph.effective_opset(node).unwrap_or(0);
         let spec = crate::causal_conv::Spec::parse(node, opset)
             .map_err(|error| unsupported(node, error))?;
@@ -28,17 +26,10 @@ impl Emitter<'_, '_> {
                 "whole-graph convolution requires FP32 ports",
             ));
         }
-        let prefix = node.inputs()[0].and_then(|v| self.scratch.conv_prefixes.remove(&v));
         let inputs = node
             .inputs()
             .iter()
-            .enumerate()
-            .map(|(index, slot)| {
-                if index == 0
-                    && let Some((_, backing)) = &prefix
-                {
-                    return Ok(Some(backing.clone()));
-                }
+            .map(|slot| {
                 slot.map(|id| bind_value(graph, &mut self.builder, &mut self.inputs.values, id))
                     .transpose()
             })
@@ -52,96 +43,10 @@ impl Emitter<'_, '_> {
                     .map(Option::unwrap_or_default)
             })
             .collect::<Result<Vec<_>>>()?;
-        let parts = if self.device_info.max_buffer_arguments >= 8 {
-            node.outputs()
-                .first()
-                .copied()
-                .flatten()
-                .and_then(|output| conv_channel_parts(graph, output))
-        } else {
-            None
-        };
-        let part_views = parts.map(|(_, slots)| {
-            slots.map(|(_, part, width)| {
-                conv_part_reshape(graph, part, width)
-                    .filter(|&(_, output, _)| self.plan.l2_sources.contains(&output))
-            })
-        });
-        let parts = parts.filter(|(transpose, slots)| {
-            let views = part_views.expect("each channel partition has a view plan");
-            let members = std::iter::once(*transpose)
-                .chain(slots.iter().map(|s| s.0))
-                .chain(views.iter().flatten().map(|v| v.0));
-            let outputs = slots.iter().zip(views).map(|(s, v)| v.map_or(s.1, |x| x.1));
-            upgrade!(
-                DriftConvChannelParts,
-                api,
-                self.plan.selection,
-                self.plan.skipped_views,
-                id,
-                members,
-                outputs
-            )
-        });
-        let part_layouts = parts.zip(part_views).map(|((_, slots), views)| {
-            std::array::from_fn(|i| views[i].map_or([1, slots[i].2], |(_, _, layout)| layout))
-        });
-        if let Some(((_, slots), views)) = parts.zip(part_views) {
-            let ports = std::array::from_fn(|i| {
-                views[i].map_or((slots[i].1, [1, slots[i].2]), |(_, v, d)| (v, d))
-            });
-            self.revision.upgrade(
-                &self.plan.selection,
-                id,
-                fixed::sequence::Conv::packed(
-                    graph,
-                    node,
-                    prefix.as_ref().map(|p| p.0),
-                    Some(ports),
-                ),
-            )?;
-        }
-        let part_norm = parts.and(part_views).and_then(|[q, k, _]| {
-            let (_, q, [_, q_width]) = q?;
-            let (_, k, [_, k_width]) = k?;
-            let width = crate::causal_conv::NORMALIZATION_HEAD_WIDTH;
-            if q_width == width && k_width == width {
-                self.plan.conv_norm_pairs.get(&[q, k]).copied()
-            } else {
-                None
-            }
-        });
-        let mut results = spec
-            .emit_graph(
-                &mut self.builder,
-                &inputs,
-                &shapes,
-                part_layouts,
-                prefix.is_some(),
-                part_norm.map(|(epsilon, _)| epsilon),
-            )
-            .map_err(|error| unsupported(node, error))?
-            .into_iter();
-        let mut outputs = node.output_values();
-        if let Some(((_, parts), views)) = parts.zip(part_views) {
-            outputs.next();
-            for (index, ((_, mut value, _), view)) in parts.into_iter().zip(views).enumerate() {
-                if let Some((_, output, _)) = view {
-                    value = output;
-                }
-                let mut result = results.next().expect("three convolution channel outputs");
-                if let Some(output) = part_norm.and_then(|(_, outputs)| outputs.get(index).copied())
-                {
-                    self.scratch.normalized.insert(value, result.clone());
-                    value = output;
-                    result = self
-                        .builder
-                        .reshape(&result, tensor(graph, output)?.shape())?;
-                }
-                self.inputs.values.insert(value, result);
-            }
-        }
-        for (id, value) in outputs.zip(results) {
+        let results = spec
+            .emit_graph(&mut self.builder, &inputs, &shapes, None, false, None)
+            .map_err(|error| unsupported(node, error))?;
+        for (id, value) in node.output_values().zip(results) {
             if value.shape() != tensor(graph, id)?.shape() {
                 return Err(unsupported(
                     node,
@@ -168,8 +73,21 @@ impl Emitter<'_, '_> {
             .iter()
             .map(|v| v.map(&mut bind).transpose())
             .collect::<Result<Vec<_>>>()?;
+        let valid = op.valid.map(bind).transpose()?;
+        // Producers can expose a pending reshape. Request the declared
+        // full row, keeping the original allocation when it already fits.
+        if op.prefix {
+            let full = tensor(g, n.inputs()[0].unwrap())?.shape();
+            inputs[0] = Some(self.builder.reshape(inputs[0].as_ref().unwrap(), full)?);
+        }
+        if op.parts.is_some() && self.device_info.max_buffer_arguments < 8 {
+            return Err(unsupported(
+                n,
+                "ConvChannelParts needs eight buffer arguments. Recompile the source graph for this device",
+            ));
+        }
+        let norms = op.paired_norms(g, n, self.plan.subgroup, self.device_info);
         let mut results = if op.token {
-            let valid = op.valid.map(bind).transpose()?;
             op.spec.emit_graph_token_major(
                 &mut self.builder,
                 inputs[0].as_ref().unwrap(),
@@ -180,24 +98,26 @@ impl Emitter<'_, '_> {
                 &op.shapes,
             )
         } else {
-            if op.prefix {
-                inputs[0] = Some(inputs[0].as_ref().unwrap().storage_view()?);
-            }
             op.spec.emit_graph(
                 &mut self.builder,
                 &inputs,
                 &op.shapes,
                 op.parts,
                 op.prefix,
-                None,
+                norms,
             )
         }
         .map_err(|e| unsupported(n, e))?
         .into_iter();
-        for v in n.output_values() {
+        for (index, v) in n.output_values().enumerate() {
             let result = results
                 .next()
                 .ok_or_else(|| unsupported(n, "missing convolution result"))?;
+            if norms.is_some() && index < 2 {
+                // Only the adjacent typed attention reads these private heads.
+                self.scratch.normalized.insert(v, result);
+                continue;
+            }
             let layout = self
                 .plan
                 .recurrent_layouts
@@ -435,12 +355,8 @@ impl Emitter<'_, '_> {
             None
         };
         let fused_conv = if let Some(cf) = conv_la_fusion {
-            let conv_x = if let Some((_, backing)) = self.scratch.conv_prefixes.remove(&cf.conv_x) {
-                backing
-            } else {
-                let raw = bind_value(graph, &mut self.builder, &mut self.inputs.values, cf.conv_x)?;
-                self.builder.reshape(&raw, [1, 1, 1, cf.channels])?
-            };
+            let raw = bind_value(graph, &mut self.builder, &mut self.inputs.values, cf.conv_x)?;
+            let conv_x = self.builder.reshape(&raw, [1, 1, 1, cf.channels])?;
             let raw_w = bind_value(graph, &mut self.builder, &mut self.inputs.values, cf.conv_w)?;
             let stored_w = raw_w.storage_view()?;
             let channel_weights = stored_w.shape() == [1, 1, cf.channels, 4];

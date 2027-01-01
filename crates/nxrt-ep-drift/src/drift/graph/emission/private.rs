@@ -28,22 +28,7 @@ impl<'g> Revision<'g> {
     pub(super) fn selected(&self, anchor: NodeId) -> bool {
         self.0.call(anchor).is_some()
     }
-    pub(super) fn upgrade(
-        &mut self,
-        selection: &selection::Selection<'_>,
-        anchor: NodeId,
-        node: Node,
-    ) -> Result<()> {
-        let id = self
-            .0
-            .extend_fixed::<Kind>(selection, anchor, node, fixed::encoded_parameter)
-            .map_err(|e| invalid(e.to_string()))?;
-        let g = self.graph();
-        fixed::select(g, g.node(id))
-            .ok_or_else(|| unsupported(g.node(id), "unsupported binding-dependent signature"))?;
-        Ok(())
-    }
-    pub(super) fn finish(self) -> Result<std::borrow::Cow<'g, Graph>> {
+    pub(in super::super) fn finish(self) -> Result<std::borrow::Cow<'g, Graph>> {
         self.0
             .finish()
             .map_err(|e| invalid(format!("Invalid Drift region ports after binding: {e}")))

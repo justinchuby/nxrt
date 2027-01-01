@@ -68,25 +68,9 @@ def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
     # export-precision: synthetic convolution probes pin the selected spatial dtype
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
     save(proto, model)
-    key = f"drift/{rule}"
-    cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
-           "--atol", "0" if args.group_matrix or args.resize_matrix else "1e-5", "--rtol", "0"]
-    if args.group_matrix:
-        # The two shader paths preserve operation order. Only the independent
-        # ONNX evaluator may use a different reduction order.
-        cmd.extend(["--reference-atol", "1e-5"])
-    if args.runs:
-        cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
-    else:
-        cmd.append("--verify-only")
-    if args.baseline_library or args.repeat > 1:
-        cmd.append("--output-digest")
     arrays = {}
     for name, shape in feeds.items():
-        data = root / name
         arrays[name] = ((np.arange(np.prod(shape)) % 19 - 9) / 16).astype(h.tensor_dtype_to_np_dtype(dtype)).reshape(shape)
-        arrays[name].tofile(data)
-        cmd.extend(["--input", f"{name}={data}"])
     # Run the public graph independently, before either plugin is loaded.
     if dtype != T.FLOAT:
         # Preserve the nearest Resize boundary. Compute the Conv sum in
@@ -98,20 +82,101 @@ def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
         proto.graph.node.extend(casts)
         proto.graph.node.append(h.make_node("Conv", wide, ["sum"], pads=[1] * 4))
         proto.graph.node.append(h.make_node("Cast", ["sum"], ["y"], to=dtype))
-    cmd.extend(reference_args(proto, arrays, root))
     source = ["::" + node.op_type for node in nodes]
+    verify(args, root, rule, model, arrays, source, proto)
+
+
+def check_channels(args, root, rule, width, prefix, parts):
+    """Check one-token convolution and its raw history against a depthwise Conv."""
+    n = h.make_node
+    channels = width * 4
+    row = [1, 1, channels]
+    col = [1, channels, 1]
+    past = [1, channels, 3]
+    feeds = {"x": [1, 1, channels + 4] if prefix else col,
+             "w": [channels, 1, 4], "past": past}
+    arrays = {k: ((np.arange(np.prod(v)) % 19 - 9) / 16).astype("<f4").reshape(v)
+              for k, v in feeds.items()}
+    nodes, init, facts = [], [], {}
+
+    def slice_row(src, dst, start, end):
+        keys = [f"{dst}_{k}" for k in ("start", "end", "axis")]
+        init.extend(h.make_tensor(k, T.INT64, [1], [v])
+                    for k, v in zip(keys, (start, end, -1), strict=True))
+        nodes.append(n("Slice", [src, *keys], [dst]))
+
+    if prefix:
+        slice_row("x", "prefix", 0, channels)
+        nodes.append(n("Transpose", ["prefix"], ["chunk"], perm=[0, 2, 1]))
+        facts.update(prefix=row, chunk=col)
+    chunk = "chunk" if prefix else "x"
+    anchor = len(nodes)
+    nodes.append(n("CausalConvWithState", [chunk, "w", "", "past"], ["y", "present"]))
+    outputs = {}
+    if parts:
+        nodes.append(n("Transpose", ["y"], ["t"], perm=[0, 2, 1]))
+        facts.update(y=col, t=row)
+        # Deliberately publish out of channel order, with unequal widths.
+        for name, start, end in (("v", 2, 4), ("q", 0, 1), ("k", 1, 2)):
+            slice_row("t", name, start * width, end * width)
+            outputs[name] = [1, 1, (end - start) * width]
+    else:
+        outputs["y"] = col
+    outputs["present"] = past
+
+    def model(ops):
+        def ports(items):
+            return [h.make_tensor_value_info(k, T.FLOAT, v) for k, v in items.items()]
+
+        graph = h.make_graph(ops, rule, ports(feeds), ports(outputs), init, value_info=ports(facts))
+        # export-precision: synthetic stateful convolution probes pin FP32
+        return h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
+
+    path = root / f"{rule}-{width}-{int(prefix)}-{int(parts)}.onnx"
+    save(model(nodes), path)
+    # Evaluate the recurrence independently with ordinary ONNX operations.
+    init.extend(h.make_tensor(k, T.INT64, [1], [v]) for k, v in
+                [("first", 1), ("last", 4), ("time", 2)])
+    oracle = model(nodes[:anchor] + [
+        n("Concat", ["past", chunk], ["history"], axis=2),
+        n("Conv", ["history", "w"], ["y"], group=channels),
+        n("Slice", ["history", "first", "last", "time"], ["present"]),
+    ] + nodes[anchor + 1:])
+    verify(args, root, rule, path, arrays, ["::" + op.op_type for op in nodes], oracle)
+
+
+def verify(args, root, rule, model, arrays, source, oracle):
+    count = len(oracle.graph.output)
+    key = f"drift/{rule}"
+    cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
+           "--atol", "0" if args.group_matrix or args.resize_matrix or args.channel_matrix else "1e-5", "--rtol", "0"]
+    if args.group_matrix:
+        # The two shader paths preserve operation order. Only the independent
+        # ONNX evaluator may use a different reduction order.
+        cmd.extend(["--reference-atol", "1e-5"])
+    if args.runs:
+        cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
+    else:
+        cmd.append("--verify-only")
+    if args.baseline_library or args.repeat > 1:
+        cmd.append("--output-digest")
+    for name, array in arrays.items():
+        data = root / name
+        array.tofile(data)
+        cmd.extend(["--input", f"{name}={data}"])
+    cmd.extend(reference_args(oracle, arrays, root))
     order = "ABBA" if args.baseline_library else "B" * args.repeat
     trials = [measure(args, args.baseline_library if arm == "A" else args.library,
-                      cmd, key, source) for arm in order]
+                      cmd, key, source, count) for arm in order]
     control, evidence = trials[0]
     result = {"model": model.name, "rule": key, "max_abs": control["max_abs"],
-                  "reference_max_abs": control["reference_max_abs"], "reloaded_outputs": 1}
+                  "reference_max_abs": control["reference_max_abs"], "reloaded_outputs": count}
     if args.baseline_library or args.repeat > 1:
         if any(trace != evidence for _, trace in trials[1:]):
             raise RuntimeError(f"{model.name} changed plans, rule counts or numerical errors")
         rows = [row for row, _ in trials]
-        result.update(paired_timings(rows, order, 1) if args.baseline_library
-                      else repeated_timings(rows, args.runs, 1))
+        result.update(paired_timings(rows, order, count) if args.baseline_library
+                      else repeated_timings(rows, args.runs, count))
     elif args.runs:
         if "kernel_cache" in control:
             result["kernel_cache"] = control["kernel_cache"]
@@ -120,7 +185,7 @@ def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
     print(json.dumps(result), flush=True)
 
 
-def measure(args, library, cmd, key, source):
+def measure(args, library, cmd, key, source, count):
     env = os.environ.copy()
     env.pop("NXRT_DRIFT_COMPILE_PARTITION", None)
     command = [args.bench, "ablate", "--ep", "ml_drift", "--plugin", "--library", library, *cmd]
@@ -130,7 +195,7 @@ def measure(args, library, cmd, key, source):
     active, control, replay = map(json.loads, run.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
-    if (args.group_matrix or args.resize_matrix) and args.runs:
+    if (args.group_matrix or args.resize_matrix or args.channel_matrix) and args.runs:
         for arm in ("default", "disabled"):
             counters = control["kernel_cache"][arm]
             if (counters["prebind_hits"] != args.runs
@@ -139,10 +204,16 @@ def measure(args, library, cmd, key, source):
                 raise RuntimeError(f"{key} unstable warm {arm} partition: {counters}")
     rows = active, control, replay
     stats = [row["stats"][key] for row in rows]
-    # These are physical choices. Both nodes survive, including on fresh reload.
+    # In the combined graph each rule must survive disabling its sibling.
+    if args.channel_matrix and source.count("::Slice") == 4:
+        sibling, = {"drift/DriftConvInputPrefix", "drift/DriftConvChannelParts"} - {key}
+        if any(row["stats"].get(sibling) != {"attempts": 1, "proposals": 1, "changed": 1, "skipped": 0}
+               for row in rows):
+            raise RuntimeError(f"{key} interfered with {sibling}: {run.stdout}")
+    # Every source node must survive, including on fresh public reload.
     if (control["status"] != ("ok" if args.runs else "verified")
             or control["rules"] != [key] or control["observed_rules"] != [key]
-            or replay["status"] != "reloaded" or replay["outputs"] != 1
+            or replay["status"] != "reloaded" or replay["outputs"] != count
             or replay["plan"] != active["plan"] or active["plan"] == control["plan"]
             or any(row["plan"][:-1] != source or not row["plan"][-1].startswith("partition ")
                    for row in rows)
@@ -156,6 +227,8 @@ def measure(args, library, cmd, key, source):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--channel-matrix", action="store_true",
+                        help="check stateful convolution prefix, channel parts and both together")
     matrix.add_argument("--resize-matrix", action="store_true",
                         help="check FP32, FP16 and BF16 resize tiles, partial rows and bias")
     matrix.add_argument("--group-matrix", action="store_true",
@@ -173,6 +246,13 @@ if __name__ == "__main__":
             parser.error("paired timings require positive --runs")
         # Keep the four historical cases stable for saved plugin comparisons.
         fixtures = cases()
+        if options.channel_matrix:
+            for width in (4, 128):
+                for rule in ("DriftConvInputPrefix", "DriftConvChannelParts"):
+                    check_channels(options, Path(tmp), rule, width,
+                                   rule == "DriftConvInputPrefix", rule == "DriftConvChannelParts")
+                    check_channels(options, Path(tmp), rule, width, True, True)
+            fixtures = ()
         if options.resize_matrix:
             fixtures = (resize_case(width, bias, dtype)
                         for dtype in (T.FLOAT, T.FLOAT16, T.BFLOAT16)

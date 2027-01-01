@@ -496,7 +496,7 @@ fn metal_spatial_group_matches_unfused_rounding() -> anyhow::Result<()> {
                     .insert("num_groups".into(), nxrt_ir::Attribute::Int(groups));
                 #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
                 let g = if alpha == Some(1.) && shape.len() == 4 {
-                    crate::drift::graph::replay::bound(g, "GroupSwish")?
+                    crate::drift::graph::replay::planned(g, "GroupSwish")?
                 } else {
                     g
                 };

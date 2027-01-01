@@ -6,6 +6,8 @@ pub(super) struct Candidates {
     pub(super) fused_conv_la: HashMap<NodeId, FusedConvLa>,
     pub(super) la_valid_tokens: HashMap<NodeId, (ValueId, ValueId, ValueId)>,
     pub(super) fused_recurrent_gates: HashMap<NodeId, FusedRecurrentGatePlan>,
+    pub(super) channel_convs: HashMap<NodeId, Node>,
+    pub(super) conv_norm_pairs: HashSet<[ValueId; 2]>,
     pub(super) token_major_convs: HashMap<NodeId, TokenMajorConv>,
 }
 
@@ -172,7 +174,7 @@ impl Discovery<'_> {
                 else {
                     continue;
                 };
-                if !self.layout.conv_norm_pairs.contains_key(&[q_in, k_in]) {
+                if !self.sequence.conv_norm_pairs.contains(&[q_in, k_in]) {
                     continue;
                 }
                 if la.inputs().first().copied().flatten() != Some(q_out)

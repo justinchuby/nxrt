@@ -1,13 +1,13 @@
-//! Exercise the actual post-binding revision. No source IDs, plan, staged
+//! Exercise the private revision before binding. No source IDs, plan, staged
 //! counters or primitive handles cross this serialization boundary.
 use super::*;
 mod controls;
 
-pub(in crate::drift) fn bound(source: Graph, expected: &str) -> anyhow::Result<Graph> {
-    bound_with_inputs(source, expected, &[])
+pub(in crate::drift) fn planned(source: Graph, expected: &str) -> anyhow::Result<Graph> {
+    planned_with_inputs(source, expected, &[])
 }
 
-pub(in crate::drift) fn bound_with_inputs(
+pub(in crate::drift) fn planned_with_inputs(
     source: Graph,
     expected: &str,
     feeds: &[&[u8]],
@@ -26,20 +26,39 @@ pub(in crate::drift) fn bound_with_inputs(
             ..device.api().clone()
         };
         let prepared = prepare::prepare(&api, &info, subgroup, &source)?;
-        let plan = plan::discover(prepared.as_ref(), &info, subgroup, &[], &api)?;
-        if matches!(expected, "GroupSwish" | "ResizeConv") {
-            let frozen = plan.program.graph();
-            anyhow::ensure!(
-                frozen.nodes().values().any(|node| node.op_type == expected
-                    && matches!(fixed::select(frozen, node), Some(fixed::Kernel::Spatial(_)))),
-                "expected a typed {expected} before binding any Metal ports"
+        if expected == "LinearAttention" {
+            // Without the larger contraction, only private Q/K heads may
+            // be normalized in the convolution shader.
+            let separate = Api {
+                ablation: api
+                    .ablation
+                    .staged()
+                    .without_exact([crate::fusion::Rules::DriftConvLa]),
+                ..api.clone()
+            };
+            let split = plan::discover(prepared.as_ref(), &info, subgroup, &[], &separate)?;
+            let graph = split.program.graph();
+            let call = graph
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "ConvChannelParts")
+                .expect("split QKV convolution");
+            let fixed::Kernel::Conv(conv) = fixed::select(graph, call).unwrap() else {
+                unreachable!()
+            };
+            assert!(conv.paired_norms(graph, call, subgroup, &info).is_some());
+            let mut observed = graph.clone();
+            observed.add_output(call.outputs()[0].unwrap());
+            assert!(
+                conv.paired_norms(&observed, call, subgroup, &info)
+                    .is_none()
             );
         }
-        let mut builder = device.builder()?;
-        let inputs = bindings::bind(&plan.layout, &mut builder, &|_| false, limit, None)?;
-        let mut graph = emission::lower(plan, inputs, builder, &info, limit, &api)?
-            .revision
-            .into_owned();
+        let plan = plan::discover(prepared.as_ref(), &info, subgroup, &[], &api)?;
+        // The source controls above already execute both binding paths.
+        // Serialize before creating a builder for this plan. No emitter
+        // callback may be necessary to complete a private signature.
+        let mut graph = plan.program.finish()?.into_owned();
         DeadNodeElimination.run(&mut graph, &PassContext::new())?;
         nxrt_loader::encode_model(&nxrt_loader::Model::new(&graph))?
     };
@@ -53,7 +72,7 @@ pub(in crate::drift) fn bound_with_inputs(
             .any(|n| n.domain() == crate::drift::DRIFT_DOMAIN
                 && n.op_type == expected
                 && n.attr("body").is_none()),
-        "expected {expected} after binding, got {ops:?}"
+        "expected {expected} before binding, got {ops:?}"
     );
     anyhow::ensure!(admits_source(&graph), "rejected {expected}: {ops:?}");
     // Port layouts are binding facts. Recheck every position on the
@@ -135,11 +154,73 @@ fn metal_reloaded_conv_parts_preserve_slice_order() -> anyhow::Result<()> {
         g.insert_node(Node::new(NodeId(2 + idx as u32), "Slice", args, vec![out]));
         g.add_output(out);
     }
-    let g = bound(g, "ConvChannelParts")?;
+    // Contract both boundaries around the same anchor. A device with
+    // fewer buffer arguments must keep just the prefix, with no lost slices.
+    let mut combined = g.clone();
+    let wide = combined.create_value(DataType::Float32, static_shape([1, 1, 16]));
+    let prefix = combined.create_value(DataType::Float32, static_shape([1, 1, 12]));
+    combined.set_inputs(vec![wide, w]);
+    let mut inputs = vec![Some(wide)];
+    for i in [0i64, 12, -1] {
+        let id = combined.create_value(DataType::Int64, static_shape([1]));
+        combined.set_initializer(
+            id,
+            WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                DataType::Int64,
+                vec![1],
+                i.to_le_bytes().to_vec(),
+            ))),
+        );
+        inputs.push(Some(id));
+    }
+    combined.insert_node(Node::new(NodeId(5), "Slice", inputs, vec![prefix]));
+    let mut view = Node::new(NodeId(6), "Transpose", vec![Some(prefix)], vec![x]);
+    view.attributes
+        .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
+    combined.insert_node(view);
+    let conv = combined.value(y).producer().unwrap();
+    combined
+        .node_mut(conv)
+        .attributes_mut()
+        .insert("dilation".into(), Attribute::Int(2));
+    let history = combined.create_value(DataType::Float32, static_shape([1, 12, 2]));
+    combined.set_node_outputs(conv, vec![Some(y), Some(history)]);
+    combined.add_output(history);
+    let g = planned(g, "ConvChannelParts")?;
     let backend = crate::Backend::load(std::path::Path::new(
         &std::env::var_os(crate::BACKEND_PATH).unwrap(),
     ))?;
     let device = Device::open_device(backend.primitive_api.clone(), 0)?;
+    let mut limited = device.info()?;
+    limited.max_buffer_arguments = 7;
+    let fallback = plan::discover(&combined, &limited, true, &[], device.api())?;
+    let frozen = fallback.program.graph();
+    assert_eq!(
+        frozen
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "ConvInputPrefix")
+            .count(),
+        1
+    );
+    assert_eq!(
+        frozen
+            .nodes()
+            .values()
+            .filter(|n| n.op_type == "Slice")
+            .count(),
+        3
+    );
+    drop(fallback);
+    let loaded = planned(combined, "ConvChannelParts")?;
+    assert!(
+        loaded
+            .nodes()
+            .values()
+            .any(|n| n.op_type == "ConvChannelParts"
+                && n.attr("input_prefix").and_then(|a| a.as_int()) == Some(1)
+                && n.outputs().len() == 4)
+    );
     let exec = compile(&device, &g)?;
     let mut values = vec![
         (1..=12).map(|i| i as f32).collect(),

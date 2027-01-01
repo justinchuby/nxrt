@@ -1,39 +1,5 @@
 use super::*;
 impl Emitter<'_, '_> {
-    pub(super) fn conv_prefix(
-        &mut self,
-        id: NodeId,
-        (conv, view, source, full): (NodeId, NodeId, ValueId, i32),
-    ) -> Result<()> {
-        let graph = self.plan.graph;
-        #[cfg(feature = "fusion-ablation")]
-        let api = self.api;
-        let backing = bind_value(graph, &mut self.builder, &mut self.inputs.values, source)?
-            .storage_view()?;
-        if backing.shape() == [1, 1, 1, full]
-            && upgrade!(
-                DriftConvInputPrefix,
-                api,
-                self.plan.selection,
-                self.plan.skipped_views,
-                conv,
-                [id, view]
-            )
-        {
-            let node = graph.node(conv);
-            self.scratch
-                .conv_prefixes
-                .insert(node.inputs()[0].unwrap(), (source, backing));
-            self.revision.upgrade(
-                &self.plan.selection,
-                conv,
-                fixed::sequence::Conv::packed(graph, node, Some(source), None),
-            )?;
-            return Ok(());
-        }
-        self.operator(id)
-    }
-
     pub(super) fn view(&mut self, id: NodeId) -> Result<()> {
         let graph = self.plan.graph;
         let node = graph.node(id);

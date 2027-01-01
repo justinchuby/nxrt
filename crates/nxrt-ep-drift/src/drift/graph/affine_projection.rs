@@ -685,7 +685,7 @@ mod tests {
             };
             let g = embedding(dt, 4);
             #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-            let g = crate::drift::graph::replay::bound(g, "AffineEmbedding")?;
+            let g = crate::drift::graph::replay::planned(g, "AffineEmbedding")?;
             let mut kernel = prepare_graph_kernel(
                 Device::open_device(backend.primitive_api.clone(), 0)?,
                 &g,
@@ -799,7 +799,7 @@ mod tests {
                 ] {
                     let g = projection(dtype, m, n, bits);
                     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-                    let g = crate::drift::graph::replay::bound(g, "AffineProjection")?;
+                    let g = crate::drift::graph::replay::planned(g, "AffineProjection")?;
                     let mut kernel = prepare_graph_kernel(
                         Device::open_device(backend.primitive_api.clone(), 0)?,
                         &g,
