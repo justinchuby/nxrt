@@ -26,6 +26,64 @@ raw prompt `The capital of France is`, context 128, maximum 96 new tokens,
 streaming, MTP draft cap two and a 76 GiB Host budget. Compare greedy and
 `--no-greedy --temperature 0.75 --top-p 0.9 --top-k 32 --seed 42` separately.
 
+## M5 Ultra comparison after 6df925054
+
+The same release CLI test executable and Metal backend load the Drift
+plugin from 6df925054. The CLI was built at 2a13e06e5. The intervening
+changes affect the plugin and its tests, plus this document. For each
+row use the [measurement protocol](#measurement) and the two
+[recommended chat profiles](#recommended-chat-sampling-profiles).
+Greedy uses the raw completion, so only compare strategies within a
+profile. MTP uses the BF16 companion and DFlash2 the Q8_0 sidecar.
+Use adaptive proposal widths and disable tracing for the table.
+
+| Profile | Strategy | Cap | Accepted/proposed | Verify calls | Decode tok/s | First publication ms | Total ms |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | Ordinary | — | — | 0 | 146.53 | 43.55 | 691.87 |
+| Greedy | MTP | 2 | 56/73 | 39 | 148.63 | 49.59 | 688.78 |
+| Greedy | MTP | 3 | 64/86 | 30 | 158.68 | 49.53 | 648.22 |
+| Greedy | DFlash2 | 4 | 44/109 | 47 | 96.15 | 46.68 | 1034.71 |
+| Thinking | Ordinary | — | — | 0 | 136.30 | 90.69 | 787.55 |
+| Thinking | MTP | 2 | 55/73 | 39 | 140.36 | 107.66 | 784.71 |
+| Thinking | MTP | 3 | 56/97 | 39 | 123.38 | 107.31 | 877.63 |
+| Thinking | DFlash2 | 4 | 44/116 | 47 | 93.02 | 98.35 | 1119.56 |
+| Non-thinking | Ordinary | — | — | 0 | 128.34 | 92.43 | 832.59 |
+| Non-thinking | MTP | 2 | 46/78 | 46 | 115.47 | 109.83 | 931.83 |
+| Non-thinking | MTP | 3 | 61/92 | 34 | 136.85 | 109.26 | 804.08 |
+| Non-thinking | DFlash2 | 4 | 47/122 | 48 | 88.92 | 99.99 | 1168.53 |
+
+Each profile emitted 96 tokens. Each row reproduced its own earlier
+token IDs, publication boundaries and speculation counters. The paired
+inline run must agree with Function at the same seed and proposal cap.
+The stochastic strategies consume random draws differently, so matches
+across strategies are not required. This is a single-turn throughput
+test including reasoning tokens. It does not measure answer quality or
+time to a completed answer.
+
+For each warm Function sample with first publication of N tokens,
+divide (96 − N) by the interval in seconds between the first and last
+publication. Take medians of that rate, first publication time and
+request duration separately. Total time includes prompt processing and
+publication, excluding model load. For MTP use `--spec-type mtp`,
+`--mtp-model` and `--spec-draft-max` with the indicated cap. For DFlash2
+substitute `--spec-type dflash2` and `--dflash-model`. Use neither set of
+flags for ordinary generation.
+
+In a separate six-token greedy MTP trace at cap two, overriding
+`NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE` to 64 or 256 changed the median
+three-row command buffer count from 12 to 24 or 6 respectively. Median
+GPU times were 10.221 and 10.137 ms over 52 calls each. Both runs
+matched the adaptive trace. The small difference does not justify a
+global scheduling change. The table uses adaptive scheduling.
+
+All four greedy strategies emitted identical sequences. Ordinary
+greedy at 146.53 tok/s is 18.6% below 180. MTP cap three at 158.68
+tok/s is 20.7% below 200. Hitting those lower targets requires
+reducing the measured intervals from 6.82 to 5.56 ms per published
+token and from 6.30 to 5.00 ms respectively. For comparison, even if
+every one of the 39 cap-two calls saved 0.194 ms, the total saving
+would be under 8 ms per request.
+
 ## What the counters cover
 
 For three rows of 248,320 FP32 scores, sharing the target output changed
