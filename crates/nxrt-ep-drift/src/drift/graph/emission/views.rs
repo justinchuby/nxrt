@@ -251,14 +251,23 @@ impl Emitter<'_, '_> {
             )
             .ok_or_else(|| unsupported(node, "invalid TopK signature"))?;
             let expected = logical_shape(graph, *selected)?;
+            // Only indices from an already emitted selection carry a proven
+            // bound. All integer keys below 2^24 round-trip through FP32.
+            let dtype = graph.value(*scores).dtype();
+            let index_keys = dtype == DataType::Int64
+                && self
+                    .scratch
+                    .topk_index_limits
+                    .get(scores)
+                    .is_some_and(|&limit| limit <= 1 << 24);
             if logical_shape(graph, *indices)? != expected
-                || graph.value(*scores).dtype() != DataType::Float32
-                || graph.value(*selected).dtype() != DataType::Float32
+                || !(dtype == DataType::Float32 || index_keys)
+                || graph.value(*selected).dtype() != dtype
                 || graph.value(*indices).dtype() != DataType::Int64
             {
                 return Err(unsupported(
                     node,
-                    "whole-graph TopK requires FP32 scores, FP32 values and matched INT64 indices",
+                    "whole-graph TopK needs FP32 scores or bounded local index keys and matched INT64 indices",
                 ));
             }
             let k = if node.inputs().len() == 2 {
@@ -272,6 +281,21 @@ impl Emitter<'_, '_> {
             };
             let constant_tail_start = constant_pad_tail(graph, *scores, &shape);
             let scores = bind_value(graph, &mut self.builder, &mut self.inputs.values, *scores)?;
+            let scores = if index_keys {
+                let wire = wire_shape(&shape)
+                    .ok_or_else(|| unsupported(node, "TopK key shape exceeds BHWC limits"))?;
+                crate::cast::emit_graph_word_cast(
+                    &mut self.builder,
+                    dtype,
+                    DataType::Float32,
+                    &scores,
+                    Tensor::new(wire, Scalar::F32)?,
+                    nxrt_ir::checked_numel(&shape)
+                        .ok_or_else(|| unsupported(node, "TopK key count overflow"))?,
+                )?
+            } else {
+                scores
+            };
             let (selected_value, index_value) = spec
                 .emit_graph(
                     &mut self.builder,
@@ -283,6 +307,19 @@ impl Emitter<'_, '_> {
                     self.plan.subgroup,
                 )
                 .map_err(|error| unsupported(node, error))?;
+            let selected_value = if index_keys {
+                crate::cast::emit_graph_word_cast(
+                    &mut self.builder,
+                    DataType::Float32,
+                    dtype,
+                    &selected_value,
+                    tensor(graph, *selected)?,
+                    nxrt_ir::checked_numel(&expected)
+                        .ok_or_else(|| unsupported(node, "TopK result count overflow"))?,
+                )?
+            } else {
+                selected_value
+            };
             self.inputs.values.insert(*selected, selected_value);
             self.inputs.values.insert(*indices, index_value);
             // Record the actual compiled domain of locally produced indices.

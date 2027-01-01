@@ -292,6 +292,16 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn softmax(&mut self, input: Value) -> Result<Value> {
+        if self.api.table().shader.is_some()
+            && let Some(grid) = drift::channel_softmax::grid(input.shape)
+        {
+            return self.named_shader_grid(
+                [(c"input", input)],
+                input.shape,
+                Some(grid),
+                drift::channel_softmax::ROW,
+            );
+        }
         // Match graph lowering for masked rows, including a leading
         // block of negative infinities followed by finite candidates.
         let shape = input.shape;

@@ -51,6 +51,81 @@ impl Categorical {
     /// contain a finite score and no NaN or positive infinity. Draws are
     /// in [0, 1). The result has shape [..., 1] and dtype INT64.
     pub fn add_to(&self, op: &mut OpBuilder<'_>, logits: &Value, draw: &Value) -> Result<Value> {
+        let distribution = self.distribution(op, logits)?;
+        distribution.select(op, draw)
+    }
+
+    /// Verify deterministic proposal IDs under the target distribution.
+    /// Both draws and the proposed indices have shape [..., 1]. Accept the
+    /// proposal with its target mass. Otherwise draw from the distribution
+    /// with just that ID removed. A proposal sampled from a nontrivial q
+    /// would require a different verifier with q as an additional input.
+    pub fn verify_deterministic(
+        &self,
+        op: &mut OpBuilder<'_>,
+        logits: &Value,
+        proposal: &Value,
+        accept_draw: &Value,
+        resample_draw: &Value,
+    ) -> Result<Value> {
+        let distribution = self.distribution(op, logits)?;
+        let p = &distribution.probabilities;
+        let (mass, rest) = if let Some(ids) = &distribution.ids {
+            // A proposal may fall outside TopK. Its mass is then zero
+            // and the residual equals the original target distribution.
+            let proposed = op.onnx("Equal", &[ids.into(), proposal.into()], &[])?;
+            let hit = op.onnx(
+                "Where",
+                &[(&proposed).into(), p.into(), Input::F32(0.)],
+                &[],
+            )?;
+            let mass = op.onnx(
+                "ReduceSum",
+                &[(&hit).into(), Input::Ints(&[-1])],
+                &[("keepdims", Attribute::Int(1))],
+            )?;
+            let rest = op.sub(p, &hit)?;
+            (mass, rest)
+        } else {
+            let axis = [("axis", Attribute::Int(-1))];
+            let mass = op.onnx("GatherElements", &[p.into(), proposal.into()], &axis)?;
+            let zeros = op.sub(&mass, &mass)?;
+            let rest = op.onnx(
+                "ScatterElements",
+                &[p.into(), proposal.into(), (&zeros).into()],
+                &axis,
+            )?;
+            (mass, rest)
+        };
+        let accepted = op.onnx("Less", &[accept_draw.into(), (&mass).into()], &[])?;
+        // Sum residual weights directly. Subtracting the proposal's mass
+        // from one can lose the entire tail when that mass rounds to one.
+        let total = op.onnx(
+            "ReduceSum",
+            &[(&rest).into(), Input::Ints(&[-1])],
+            &[("keepdims", Attribute::Int(1))],
+        )?;
+        let empty = op.onnx("Equal", &[(&total).into(), Input::F32(0.)], &[])?;
+        let divisor = op.onnx(
+            "Where",
+            &[(&empty).into(), Input::F32(1.), (&total).into()],
+            &[],
+        )?;
+        let residual = op.onnx("Div", &[(&rest).into(), (&divisor).into()], &[])?;
+        let bonus = Distribution {
+            probabilities: residual,
+            ids: distribution.ids,
+        }
+        .select(op, resample_draw)?;
+        let keep = op.onnx("Or", &[(&empty).into(), (&accepted).into()], &[])?;
+        op.onnx(
+            "Where",
+            &[(&keep).into(), proposal.into(), (&bonus).into()],
+            &[],
+        )
+    }
+
+    fn distribution(&self, op: &mut OpBuilder<'_>, logits: &Value) -> Result<Distribution> {
         if !(self.temperature.is_finite()
             && self.temperature > 0.
             && self.top_p > 0.
@@ -65,6 +140,7 @@ impl Categorical {
             op.onnx("Div", &[x.into(), Input::F32(self.temperature)], &[])
         };
         let mut scores = logits.clone();
+        let mut token_ids = None;
         if !self.temperature_last && self.temperature != 1. {
             scores = scale(op, &scores)?;
         }
@@ -88,18 +164,32 @@ impl Categorical {
                 let keep = op.onnx("Less", &[(&before).into(), Input::F32(self.top_p)], &[])?;
                 ranked = mask(op, &ranked, &keep)?;
             }
-            // Return to token order before drawing, including ties.
-            let shape = op.unary("Shape", &scores)?;
-            let blank = op.onnx(
-                "Expand",
-                &[Input::F32(f32::NEG_INFINITY), (&shape).into()],
-                &[],
-            )?;
-            scores = op.onnx(
-                "ScatterElements",
-                &[(&blank).into(), (&ids).into(), (&ranked).into()],
-                &[("axis", Attribute::Int(-1))],
-            )?;
+            // Restore token order on the retained axis. For a bounded
+            // TopK the remaining filters and prefix scan touch only K values.
+            if k < vocab {
+                let sorted = op.onnx_multi(
+                    "TopK",
+                    2,
+                    &[(&ids).into(), Input::Ints(&[k])],
+                    &[
+                        ("axis", Attribute::Int(-1)),
+                        ("largest", Attribute::Int(0)),
+                        ("sorted", Attribute::Int(1)),
+                    ],
+                )?;
+                scores = op.onnx(
+                    "GatherElements",
+                    &[(&ranked).into(), (&sorted[1]).into()],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+                token_ids = Some(sorted[0].clone());
+            } else {
+                scores = op.onnx(
+                    "ScatterElements",
+                    &[(&scores).into(), (&ids).into(), (&ranked).into()],
+                    &[("axis", Attribute::Int(-1))],
+                )?;
+            }
         }
         if self.min_p > 0. {
             let p = op.unary("Softmax", &scores)?;
@@ -116,14 +206,36 @@ impl Categorical {
             scores = scale(op, &scores)?;
         }
         let p = op.unary("Softmax", &scores)?;
+        Ok(Distribution {
+            probabilities: p,
+            ids: token_ids,
+        })
+    }
+}
+struct Distribution {
+    probabilities: Value,
+    ids: Option<Value>,
+}
+impl Distribution {
+    fn select(&self, op: &mut OpBuilder<'_>, draw: &Value) -> Result<Value> {
+        let p = &self.probabilities;
         // Pick the last nonempty interval whose left edge is <= the draw.
         // This also assigns a rounding residue to the final valid token.
-        let left = prefix(op, &p)?;
+        let left = prefix(op, p)?;
         let started = op.onnx("LessOrEqual", &[(&left).into(), draw.into()], &[])?;
-        let positive = op.onnx("Greater", &[(&p).into(), Input::F32(0.)], &[])?;
+        let positive = op.onnx("Greater", &[p.into(), Input::F32(0.)], &[])?;
         let valid = op.onnx("And", &[(&started).into(), (&positive).into()], &[])?;
         let flags = op.cast(&valid, DataType::Float32)?;
-        argmax(op, &flags, true)
+        let index = argmax(op, &flags, true)?;
+        if let Some(ids) = &self.ids {
+            op.onnx(
+                "GatherElements",
+                &[ids.into(), (&index).into()],
+                &[("axis", Attribute::Int(-1))],
+            )
+        } else {
+            Ok(index)
+        }
     }
 }
 
@@ -144,14 +256,15 @@ pub fn publication_count(
     let matched = op.onnx("Equal", &[target.into(), proposal.into()], &[])?;
     let mismatch = op.unary("Not", &matched)?;
     let end = op.onnx("Or", &[(&mismatch).into(), stop.into()], &[])?;
-    let end = op.cast(&end, DataType::Int64)?;
-    let past = prefix(op, &end)?;
-    let active = op.onnx("Equal", &[(&past).into(), Input::I64(0)], &[])?;
-    let bit = op.cast(&active, DataType::Int64)?;
-    let count = op.onnx(
-        "ReduceSum",
-        &[(&bit).into(), Input::Ints(&[-1])],
-        &[("keepdims", Attribute::Int(1))],
-    )?;
-    op.onnx("Min", &[(&count).into(), remaining.into()], &[])
+    // The negative sentinel guarantees at least one mismatch for
+    // nonnegative token IDs. The first true bit is the final output slot.
+    let flags = op.cast(&end, DataType::Float32)?;
+    let last = greedy(op, &flags)?;
+    let count = op.onnx("Add", &[(&last).into(), Input::I64(1)], &[])?;
+    let shorter = op.onnx("Less", &[remaining.into(), (&count).into()], &[])?;
+    op.onnx(
+        "Where",
+        &[(&shorter).into(), remaining.into(), (&count).into()],
+        &[],
+    )
 }
