@@ -13,11 +13,39 @@ use nxrt_session::HostTensorRef;
 pub(in super::super) struct Plan {
     pub(in super::super) rows: usize,
     pub(in super::super) vocab: usize,
+    pub(in super::super) presence_slots: usize,
     pub(in super::super) policy: Option<Categorical>,
 }
 
 #[derive(Default)]
 pub(super) struct Cache(std::sync::Mutex<Vec<(Plan, Option<InferenceSession>)>>);
+
+/// Row r assumes just the first r proposals have been accepted. Include
+/// each token only once, even across the prompt / proposal boundary.
+pub(crate) fn visit_prefixes(
+    history: &[TokenId],
+    draft: &[TokenId],
+    vocab: usize,
+    mut visit: impl FnMut(usize, &[TokenId]) -> anyhow::Result<()>,
+) -> anyhow::Result<()> {
+    let mut seen: Vec<_> = history
+        .iter()
+        .copied()
+        .filter(|&id| (id as usize) < vocab)
+        .collect();
+    seen.sort_unstable();
+    seen.dedup();
+    visit(0, &seen)?;
+    for (r, &id) in draft.iter().enumerate() {
+        if (id as usize) < vocab
+            && let Err(i) = seen.binary_search(&id)
+        {
+            seen.insert(i, id);
+        }
+        visit(r + 1, &seen)?;
+    }
+    Ok(())
+}
 
 impl Plan {
     fn graph(self) -> anyhow::Result<Graph> {
@@ -43,6 +71,21 @@ impl Plan {
                 DataType::Float32,
                 static_shape([self.rows, self.vocab]),
             )?
+        };
+        let x = if self.presence_slots > 0 {
+            let slots = static_shape([self.rows, self.presence_slots]);
+            let indices = b.input("__nxrt_selection_seen", DataType::Int64, slots.clone())?;
+            let updates = b.input("__nxrt_selection_updates", DataType::Float32, slots)?;
+            b.ops().onnx(
+                "ScatterElements",
+                &[(&x).into(), (&indices).into(), (&updates).into()],
+                &[
+                    ("axis", Attribute::Int(1)),
+                    ("reduction", Attribute::String(b"add".to_vec())),
+                ],
+            )?
+        } else {
+            x
         };
         let d = b.input("__nxrt_selection_draft", DataType::Int64, shape.clone())?;
         let ids = if let Some(policy) = self.policy {
@@ -103,6 +146,38 @@ impl Plan {
             "provider declined verification graph"
         );
         Ok(session)
+    }
+
+    pub(super) fn presence_feeds(
+        self,
+        history: &[TokenId],
+        draft: &[TokenId],
+        penalty: f32,
+    ) -> anyhow::Result<[(&'static str, Tensor); 2]> {
+        let slots = self.presence_slots;
+        let shape = [self.rows, slots];
+        anyhow::ensure!(
+            slots > 0 && draft.len() + 1 == self.rows,
+            "invalid presence geometry"
+        );
+        // Zero updates at index zero pad short prefixes for the cached shape.
+        let mut ids = vec![0i64; slots * self.rows];
+        let mut updates = vec![0f32; ids.len()];
+        visit_prefixes(history, draft, self.vocab, |r, seen| {
+            anyhow::ensure!(seen.len() <= slots, "presence prefix exceeds profile");
+            for (i, &id) in seen.iter().enumerate() {
+                ids[r * slots + i] = i64::from(id);
+                updates[r * slots + i] = -penalty;
+            }
+            Ok(())
+        })?;
+        Ok([
+            ("__nxrt_selection_seen", Tensor::from_i64(&shape, &ids)?),
+            (
+                "__nxrt_selection_updates",
+                Tensor::from_f32(&shape, &updates)?,
+            ),
+        ])
     }
 
     pub(in super::super) fn feeds(
@@ -207,6 +282,7 @@ impl super::super::NativeDecodeSession {
         };
         let plan = Plan {
             rows: rows.len(),
+            presence_slots: 0,
             vocab,
             policy,
         };
@@ -242,6 +318,20 @@ mod tests {
     use super::*;
 
     #[test]
+    fn presence_counts_each_valid_token_once_per_prefix() -> anyhow::Result<()> {
+        let mut prefixes = Vec::new();
+        visit_prefixes(&[2, 2, 9, 0], &[2, 1, 1], 4, |_, ids| {
+            prefixes.push(ids.to_vec());
+            Ok(())
+        })?;
+        assert_eq!(
+            prefixes,
+            [vec![0, 2], vec![0, 2], vec![0, 1, 2], vec![0, 1, 2]]
+        );
+        Ok(())
+    }
+
+    #[test]
     fn only_verified_draws_advance_the_request() -> anyhow::Result<()> {
         let scores = Tensor::from_f32(
             &[3, 4],
@@ -256,6 +346,7 @@ mod tests {
             };
             let plan = Plan {
                 rows: 3,
+                presence_slots: 0,
                 vocab: 4,
                 policy: (!greedy).then_some(Categorical {
                     temperature: 0.8,

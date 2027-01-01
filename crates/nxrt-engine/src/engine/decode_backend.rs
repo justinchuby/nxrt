@@ -134,7 +134,8 @@ pub(crate) enum NativeSpeculationKind {
 /// a time, including processor feedback and probability reporting. Other
 /// proposers retain their explicit raw-greedy/no-feedback/no-logprobs admission;
 /// their guaranteed seeds and batched acceptance depend on that proof.
-/// Non-greedy requests remain outside this deterministic verification policy.
+/// Sampled verification requires a deterministic proposer and a supported
+/// target distribution on each hypothetical accepted prefix.
 pub(crate) fn native_speculation_plan(
     options: &GenerateOptions,
     chain: &crate::logits::ProcessorChain,
@@ -205,6 +206,7 @@ pub(crate) fn native_speculation_plan(
     } else if !supports_stochastic_rejection
         || crate::processors::device_sampling_plan(chain, options, false, false, true)
             != crate::processors::DeviceSamplingPlan::Sampled
+            && crate::processors::verification_presence_order(chain, options).is_none()
     {
         return None;
     }
@@ -224,6 +226,61 @@ pub(crate) fn native_speculation_plan(
 #[cfg(test)]
 mod prediction_limit_tests {
     use super::*;
+    #[test]
+    fn only_full_history_presence_is_admitted_for_sampled_verification() -> anyhow::Result<()> {
+        let base = GenerateOptions {
+            greedy: false,
+            temperature: 0.7,
+            top_p: 0.8,
+            top_k: 20,
+            presence_penalty: 1.5,
+            speculative_mode: Some(SpeculativeMode::NgramSimple(crate::NgramSimpleConfig::new(
+                1, 2, 1,
+            )?)),
+            ..Default::default()
+        };
+        for (opts, expected) in [
+            (base.clone(), true),
+            (
+                GenerateOptions {
+                    penalty_window: Some(8),
+                    ..base.clone()
+                },
+                false,
+            ),
+            (
+                GenerateOptions {
+                    frequency_penalty: 0.5,
+                    ..base.clone()
+                },
+                false,
+            ),
+            (
+                GenerateOptions {
+                    repetition_penalty: 1.2,
+                    ..base
+                },
+                false,
+            ),
+        ] {
+            let chain = crate::processors::build_processor_chain(
+                &opts,
+                None,
+                false,
+                None,
+                crate::ProcessorAllocationScope::standalone(1024 * 1024 * 1024),
+                None,
+                None,
+            )?;
+            assert_eq!(
+                crate::processors::device_sampling_plan(&chain, &opts, false, false, true),
+                crate::processors::DeviceSamplingPlan::Host
+            );
+            assert_eq!(native_speculation_plan(&opts, &chain).is_some(), expected);
+        }
+        Ok(())
+    }
+
     #[test]
     fn prediction_time_limit_keeps_observation_only_speculation_but_not_logit_transforms()
     -> anyhow::Result<()> {

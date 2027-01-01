@@ -147,14 +147,19 @@ pub enum GrammarConstraintKind {
     Lark,
 }
 
-/// Exact transforms the fixed device sampler can perform in its declared order.
+/// Exact transforms supported by device selection or draft verification.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum DeviceSamplingTransform {
+    /// Verification only. Each row sees the committed history and its own draft prefix.
+    Presence(f32),
     Temperature(f32),
     TopK(usize),
     TopP(f32),
     MinP(f32),
-    TopKTopP { top_k: usize, top_p: f32 },
+    TopKTopP {
+        top_k: usize,
+        top_p: f32,
+    },
 }
 
 fn compare_candidate_logits(a: usize, b: usize, logits: &[f32]) -> std::cmp::Ordering {
@@ -555,7 +560,11 @@ impl ProcessorChain {
     /// Static portable-transform eligibility ignoring whether a live
     /// dynamic-passthrough control (e.g. "End thinking") has fired.
     pub(crate) fn has_static_device_transforms(&self) -> bool {
-        !self.masks_undefined_output_ids() && self.device_transforms.is_some()
+        !self.masks_undefined_output_ids()
+            && self.device_transforms.as_ref().is_some_and(|ts| {
+                !ts.iter()
+                    .any(|t| matches!(t, DeviceSamplingTransform::Presence(_)))
+            })
     }
 
     pub(crate) fn fuse_last_top_k_with_top_p(&mut self, top_p: f32) -> bool {

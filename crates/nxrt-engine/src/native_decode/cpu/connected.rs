@@ -125,6 +125,7 @@ impl Cache {
         let plan = Plan {
             rows,
             vocab: size,
+            presence_slots: 0,
             policy,
         };
         let Some(a) = target.device_sampler.as_ref() else {

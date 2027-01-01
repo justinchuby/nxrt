@@ -139,6 +139,7 @@ mod cuda_policy;
 #[cfg(all(test, feature = "native-cuda"))]
 pub(crate) use cuda::fail_cuda_fixed_completion;
 mod device_sampler;
+pub(crate) use device_sampler::verify::visit_prefixes;
 mod external_kv;
 pub(crate) use external_kv::ExternalKvLoop;
 pub use external_kv::{NativeDecodeExtent, NativeExternalKvDecoder};
