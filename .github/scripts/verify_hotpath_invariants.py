@@ -158,9 +158,10 @@ def _extract_balanced(text: str, start: int, open_ch: str, close_ch: str) -> tup
 
 
 def _extract_fn_body(stripped_text: str, fn_marker: str) -> str | None:
-    idx = stripped_text.find(fn_marker)
-    if idx < 0:
+    match = re.search(re.escape(fn_marker) + r"\s*(?:<[^>]+>\s*)?\(", stripped_text)
+    if match is None:
         return None
+    idx = match.start()
     span = _extract_balanced(stripped_text, idx, "{", "}")
     if span is None:
         return None
@@ -195,7 +196,7 @@ def check_transient_pool_release(cpu_rs_text: str, path_label: str) -> list[str]
     errors: list[str] = []
     code = _strip_rust_comments_and_strings(cpu_rs_text)
 
-    fn_body = _extract_fn_body(code, "fn run_with_shared_state(")
+    fn_body = _extract_fn_body(code, "fn run_with_shared_state")
     if fn_body is None:
         errors.append(f"{path_label}: missing `fn run_with_shared_state(`")
     else:
@@ -215,15 +216,22 @@ def check_transient_pool_release(cpu_rs_text: str, path_label: str) -> list[str]
                 "BEFORE `Buffer::acquire` inside `run_with_shared_state`"
             )
 
-    # Check every executable call site of `Self::run_with_shared_state(` scoped
-    # to its enclosing `fn` body before the call site.
+    return errors + check_transient_callers(cpu_rs_text, path_label)
+
+
+def check_transient_callers(
+    cpu_rs_text: str, path_label: str, owners: tuple[str, ...] = ("self",)
+) -> list[str]:
+    """Every participating decoder must release its leases in this function."""
+    errors: list[str] = []
+    code = _strip_rust_comments_and_strings(cpu_rs_text)
     fn_starts = [
         m.start()
         for m in re.finditer(
             r"(?m)^\s*(?:pub(?:\([^)]*\))?\s+)?(?:async\s+)?fn\s+\w+", code
         )
     ]
-    for m in re.finditer(r"Self::run_with_shared_state\s*\(", code):
+    for m in re.finditer(r"(?:Self|NativeDecodeSession)::run_with_shared_state\s*\(", code):
         enclosing_start = 0
         for fs in fn_starts:
             if fs < m.start():
@@ -231,14 +239,16 @@ def check_transient_pool_release(cpu_rs_text: str, path_label: str) -> list[str]
             else:
                 break
         preceding = code[enclosing_start : m.start()]
-        if not re.search(r"self\s*\.\s*release_step_transient_buffers\s*\(\s*\)\s*;", preceding):
-            line = cpu_rs_text[: m.start()].count("\n") + 1
-            errors.append(
-                f"{path_label}:{line}: call to `Self::run_with_shared_state(` "
-                "is not preceded by executable `self.release_step_transient_buffers();` "
-                "in its enclosing function; retained StepTransient tensors cause "
-                "silent UMA pool misses"
-            )
+        for owner in owners:
+            release = rf"\b{re.escape(owner)}\s*\.\s*release_step_transient_buffers\s*\(\s*\)\s*;"
+            if not re.search(release, preceding):
+                line = cpu_rs_text[: m.start()].count("\n") + 1
+                errors.append(
+                    f"{path_label}:{line}: call to `{m.group()}` "
+                    f"is not preceded by executable `{owner}.release_step_transient_buffers();` "
+                    "in its enclosing function. Retained StepTransient tensors cause "
+                    "silent UMA pool misses"
+                )
 
     return errors
 
@@ -367,9 +377,20 @@ def run_source_scan(root: Path = REPO_ROOT) -> list[str]:
     cpu_rs = root / "crates/nxrt-engine/src/native_decode/cpu.rs"
     if not cpu_rs.is_file():
         return [f"missing expected hot-path file: {cpu_rs}"]
-    cpu_text = cpu_rs.read_text(encoding="utf-8")
-    errors.extend(check_transient_pool_release(cpu_text, str(cpu_rs.relative_to(root))))
-    errors.extend(check_prefault_pooled_uma(cpu_text, str(cpu_rs.relative_to(root))))
+    cpu_dir = cpu_rs.with_suffix("")
+    external = cpu_dir / "external.rs"
+    owners = {"step.rs": ("self",), "connected.rs": ("target", "peer"), "window.rs": ("s",)}
+    for name in (*owners, external.name):
+        if not (cpu_dir / name).is_file():
+            return [f"missing expected hot-path file: {cpu_dir / name}"]
+    for source in [cpu_rs, *sorted(cpu_dir.rglob("*.rs"))]:
+        code = source.read_text(encoding="utf-8")
+        label = str(source.relative_to(root))
+        if source == external:
+            errors.extend(check_transient_pool_release(code, label))
+        else:
+            errors.extend(check_transient_callers(code, label, owners.get(source.name, ("self",))))
+        errors.extend(check_prefault_pooled_uma(code, label))
 
     state_bindings_rs = root / "crates/nxrt-engine/src/native_decode/state_bindings.rs"
     if not state_bindings_rs.is_file():
@@ -425,6 +446,16 @@ def run_self_test() -> int:
     """
     errs = check_transient_pool_release(bad_caller, "bad_caller.rs")
     assert any("release_step_transient_buffers" in e for e in errs), f"expected caller catch, got {errs}"
+    arms += 1
+
+    connected = """
+    fn decode() {
+        target.release_step_transient_buffers();
+        NativeDecodeSession::run_with_shared_state(pool);
+    }
+    """
+    errs = check_transient_callers(connected, "connected.rs", ("target", "peer"))
+    assert len(errs) == 1 and "peer.release_step_transient_buffers" in errs[0], errs
     arms += 1
 
     # 2. Commented-out release & guard MUST fail (comments cannot satisfy checks).
