@@ -136,7 +136,7 @@ fn generate_text(
         turn,
         args.stream.then(|| {
             args.decoder_dispatch
-                .unwrap_or(super::DecoderDispatch::Specialize)
+                .unwrap_or(super::DecoderDispatch::Function)
                 .into()
         }),
         Some(&mut profile),

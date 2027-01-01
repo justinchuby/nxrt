@@ -17,6 +17,8 @@ pub(super) struct Frame<'a> {
     pub(super) sink: Option<(RevisionId, &'a mut dyn RevisionSink)>,
     streams: Vec<Option<revisions::Stream>>,
     pub(super) strategy: Strategy,
+    flags: [Option<Arc<Tensor>>; 2],
+    pending: Vec<(Register, Arc<Tensor>)>,
     // Only the private decoder driver can attach a request-scoped participant.
     pub(super) decoder: Option<&'a mut dyn decoder::Participant>,
     pub(super) candidate: Option<Arc<StateSlots>>,
@@ -48,6 +50,8 @@ impl<'a> Frame<'a> {
             sink: None,
             streams: vec![],
             strategy: Strategy::default(),
+            flags: [None, None],
+            pending: Vec::new(),
             decoder: None,
         }
     }
@@ -216,16 +220,38 @@ impl<'a> Frame<'a> {
                 id.0 == 0 && predicate(self.get(*active)?)?,
                 "invalid decoder transition or inactive cursor"
             );
-            let (running, block) = self
+            let out = self
                 .decoder
                 .as_deref_mut()
                 .context("missing decoder participant")?
-                .stage(self.allocator)?;
+                .stage()?;
             self.calls[id.0] += 1;
-            self.budget.charge(running.validated_byte_len()?)?;
-            self.budget.charge(block.validated_byte_len()?)?;
-            self.set(*more, Arc::new(running))?;
-            return self.set(*tokens, Arc::new(block));
+            self.budget.charge(1)?;
+            self.budget
+                .charge(std::mem::size_of_val(out.tokens.as_slice()))?;
+            let flag = usize::from(out.more);
+            let running = match &self.flags[flag] {
+                Some(t) => t.clone(),
+                None => {
+                    let t = Arc::new(self.allocator.from_raw(
+                        DataType::Bool,
+                        vec![],
+                        &[flag as u8],
+                    )?);
+                    self.flags[flag] = Some(t.clone());
+                    t
+                }
+            };
+            write_integers(&mut self.registers[tokens.0], self.allocator, &out.tokens)?;
+            check(
+                &self.plan.types[tokens.0],
+                self.registers[tokens.0]
+                    .as_deref()
+                    .context("missing token block")?,
+                &mut self.symbols,
+                None,
+            )?;
+            return self.set(*more, running);
         }
         let bound = self.bindings[id.0]
             .as_ref()
@@ -328,11 +354,10 @@ impl<'a> Frame<'a> {
         edges: &[CarryEdge],
         initial: bool,
         maxima: &[Option<usize>],
-        pending: &mut Vec<(Register, Arc<Tensor>)>,
     ) -> Result<()> {
-        if self.strategy == Strategy::Reference {
-            *pending = Vec::with_capacity(edges.len());
-        }
+        // This parallel copy finishes before any nested block can run.
+        // One frame-wide scratch vector therefore covers every loop depth.
+        debug_assert!(self.pending.is_empty());
         for (edge, max) in edges.iter().zip(maxima) {
             let t = self
                 .get(if initial { edge.initial } else { edge.next })?
@@ -347,9 +372,9 @@ impl<'a> Frame<'a> {
                     self.symbols.remove(k);
                 }
             }
-            pending.push((edge.dest, t));
+            self.pending.push((edge.dest, t));
         }
-        for (r, t) in pending.drain(..) {
+        while let Some((r, t)) = self.pending.pop() {
             self.set(r, t)?;
         }
         Ok(())
@@ -408,39 +433,11 @@ impl<'a> Frame<'a> {
                         "loop limit {n} exceeds remaining instruction budget {}, reduce the limit",
                         self.budget.instructions
                     );
-                    // An invariant single carry needs neither extent checks nor
-                    // scratch to preserve simultaneous assignment.
-                    let direct = match carry.as_slice() {
-                        [edge] if edge.bound.is_none() && self.strategy == Strategy::Specialize => {
-                            Some(edge)
-                        }
-                        _ => None,
-                    };
-                    let maxima = if direct.is_some() {
-                        Vec::new()
-                    } else {
-                        carry
-                            .iter()
-                            .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
-                            .collect::<Result<Vec<_>>>()?
-                    };
-                    let mut pending = Vec::new();
-                    let events = specialize::EventLoop::select(body, self.strategy);
-                    if self.decoder.is_some() && self.strategy == Strategy::Specialize {
-                        ensure!(
-                            events.is_some() && direct.is_some(),
-                            "decoder specialization requires a proven event loop and invariant single carry"
-                        );
-                    }
-                    let mut transfer = |frame: &mut Self, initial: bool| {
-                        if let Some(edge) = direct {
-                            let src = if initial { edge.initial } else { edge.next };
-                            frame.set(edge.dest, frame.get(src)?.clone())
-                        } else {
-                            frame.carry(carry, initial, &maxima, &mut pending)
-                        }
-                    };
-                    transfer(self, true)?;
+                    let maxima = carry
+                        .iter()
+                        .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
+                        .collect::<Result<Vec<_>>>()?;
+                    self.carry(carry, true, &maxima)?;
                     for i in 0..n {
                         if !predicate(self.get(*condition)?)? {
                             break;
@@ -451,17 +448,14 @@ impl<'a> Frame<'a> {
                         }
                         if let Some(r) = index {
                             self.budget.charge(8)?;
-                            self.set(
-                                *r,
-                                Arc::new(self.allocator.from_i64(&[1], &[i64::try_from(i)?])?),
+                            write_integers(
+                                &mut self.registers[r.0],
+                                self.allocator,
+                                &[i64::try_from(i)?],
                             )?;
                         }
-                        if let Some(plan) = &events {
-                            plan.run(self)?;
-                        } else {
-                            self.block(body)?;
-                        }
-                        transfer(self, false)?;
+                        self.block(body)?;
+                        self.carry(carry, false, &maxima)?;
                     }
                 }
                 Instruction::Emit {
@@ -537,4 +531,42 @@ impl<'a> Frame<'a> {
         }
         Ok(())
     }
+}
+
+// Only overwrite storage when both the register and underlying allocation
+// are exclusive. An event, carried alias or branch result pins the old value.
+fn write_integers(
+    slot: &mut Option<Arc<Tensor>>,
+    allocator: &HostTensorAllocator,
+    values: &[i64],
+) -> Result<()> {
+    if let Some(bytes) = slot
+        .as_mut()
+        .and_then(Arc::get_mut)
+        .filter(|v| v.dtype == DataType::Int64 && v.shape == [values.len()])
+        .and_then(|v| v.unique_host_bytes_mut().ok())
+    {
+        for (dst, value) in bytes.chunks_exact_mut(8).zip(values) {
+            dst.copy_from_slice(&value.to_ne_bytes());
+        }
+    } else {
+        *slot = Some(Arc::new(allocator.from_i64(&[values.len()], values)?));
+    }
+    Ok(())
+}
+
+#[test]
+fn integer_scratch_reuses_unique_storage_and_preserves_retained_values() -> Result<()> {
+    let allocator = HostTensorAllocator::standalone();
+    let mut slot = None;
+    write_integers(&mut slot, &allocator, &[1])?;
+    let original = slot.as_ref().unwrap().device_ptr();
+    write_integers(&mut slot, &allocator, &[2])?;
+    assert_eq!(original, slot.as_ref().unwrap().device_ptr());
+    let pinned = slot.clone().unwrap();
+    write_integers(&mut slot, &allocator, &[3])?;
+    assert_ne!(original, slot.as_ref().unwrap().device_ptr());
+    assert_eq!(pinned.to_vec_i64(), [2]);
+    assert_eq!(slot.as_ref().unwrap().to_vec_i64(), [3]);
+    Ok(())
 }

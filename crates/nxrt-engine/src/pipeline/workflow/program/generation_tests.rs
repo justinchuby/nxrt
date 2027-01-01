@@ -118,7 +118,7 @@ fn history(rt: &ProgramRuntime) -> Result<Vec<f32>> {
 }
 #[test]
 fn generate_publishes_consumed_history_only() -> Result<()> {
-    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+    for strategy in [Strategy::Reference, Strategy::Automatic] {
         for (n, tokens, past) in [
             (0, vec![], vec![]),
             (1, vec![8], vec![7.]),
@@ -134,7 +134,7 @@ fn generate_publishes_consumed_history_only() -> Result<()> {
 }
 #[test]
 fn abort_after_second_candidate_and_retry() -> Result<()> {
-    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+    for strategy in [Strategy::Reference, Strategy::Automatic] {
         let mut rt = generate(SOURCE)?;
         rt.set_strategy(strategy);
         let polls = std::cell::Cell::new(0);
@@ -203,25 +203,19 @@ fn policies_preserve_body_changes_and_renaming() -> Result<()> {
     let emit = "            - emit: {output: stream, mode: event, value: chosen}";
     let extra = SOURCE.replace(emit, &format!("{emit}\n{emit}"));
     assert_ne!(SOURCE, extra);
-    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+    for strategy in [Strategy::Reference, Strategy::Automatic] {
         for (source, expected) in [
             (&extra, vec![8, 8, 9, 9]),
             (
-                &SOURCE.replace("pkg.nxrt.generate.autoregressive@1", "org.example.unknown@9"),
+                &SOURCE.replace(
+                    "pkg.nxrt.generate.autoregressive@1",
+                    "org.example.unknown@9",
+                ),
                 vec![8, 9],
             ),
         ] {
             let mut rt = generate(source)?;
             rt.set_strategy(strategy);
-            let [Instruction::Loop { body, .. }] =
-                rt.package().program("generate")?.body.as_slice()
-            else {
-                unreachable!()
-            };
-            assert_eq!(
-                specialize::EventLoop::select(body, strategy).is_some(),
-                strategy == Strategy::Specialize && expected.len() == 2
-            );
             assert_eq!(turn(&mut rt, 7, 3, &|| false)?, expected);
             assert_eq!(history(&rt)?, [7., 8.]);
         }
@@ -233,7 +227,7 @@ fn policies_preserve_body_changes_and_renaming() -> Result<()> {
 fn measure_steady_state_turns() -> Result<()> {
     let mut rt = generate(SOURCE)?;
     let pin = rt.checkpoint("history")?;
-    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+    for strategy in [Strategy::Reference, Strategy::Automatic] {
         rt.set_strategy(strategy);
         let mut samples = vec![];
         for n in 0..110 {

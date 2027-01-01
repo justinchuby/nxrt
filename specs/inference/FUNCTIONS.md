@@ -119,8 +119,7 @@ The default publication mode buffers events until commit.
 
 Use a deterministic test decoder that records its input tokens and a
 selector returning `(8, true)` followed by `(9, false)`. Start at 7 with
-empty history. Compare expanded, partially optimized and fully specialized
-execution, including the committed state observed by a later reader.
+empty history. Compare reference and automatic execution, including the committed state observed by a later reader.
 
 | Limit or perturbation | Required observation |
 | --- | --- |
@@ -138,13 +137,12 @@ denoiser or call a [forecast function](examples/forecast.yaml). No function iden
 mandatory for a core reader to optimize.
 
 The [native program runtime](../../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs)
-offers three dispatch strategies. `Reference` interprets the expanded block,
-`Reuse` retains simultaneous carry scratch across trips and `Specialize`
-directly transfers a single carry with no varying axis, avoiding the
-extent and simultaneous-assignment vectors. It also dispatches one to three
-calls followed by one event directly.
-It checks the entire loop body and keeps the actual calls and the same
-cancellation boundaries. An extra event selects the general path.
+interprets one expanded instruction stream for all bodies. Every loop uses
+frame-local scratch for simultaneous carry assignment. Index tensors can be
+rewritten only when both the register and allocation are exclusive. A
+retained event or carry pins its original value. Logical byte charges apply
+on every write even when storage is reused. `Strategy::Reference` disables
+optional provider operations. `Automatic` enables them.
 
 ### Producer and execution coverage
 
@@ -152,9 +150,9 @@ The function table is local to the package. There is no global function
 registry. These identities describe reusable bodies that ship with their
 callers. They do not select native code.
 
-| Producer | Function | Structural optimization |
+| Producer | Function | Loop body |
 |---|---|---|
-| [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry moves directly. |
+| [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry. |
 | [Dance Diffusion](../../crates/onnx-diffusers-importer/src/workflow/audio.rs) | `pkg.nxrt.denoise.ipndm@1` | Four simultaneous carries retain shared scratch across iterations. |
 | Forecast example | `org.example.rollout@1` | One invocation and one event. |
 | Generation example | `pkg.nxrt.generate.autoregressive@1` | Two invocations and one event. |
@@ -184,9 +182,9 @@ An interface name alone tells the runtime nothing about the loop body.
    components. Fall back before the first effect if any proof is missing.
    Never replay a partially executed region to try a different plan.
 
-Compare each candidate against the reference and scratch-reuse strategies.
-Measure preparation time and steady-state execution separately. Direct
-carry transfer and event dispatch do not imply graph fusion or device capture.
+Compare each candidate against reference execution.
+Measure preparation time and steady-state execution separately. Carry
+reuse does not imply graph fusion or device capture.
 
 Run `cargo test -p onnx-diffusers-importer --lib measure_denoise_functions -- --ignored --nocapture`
 for the small native CPU fixtures. Each entry uses three denoising steps.

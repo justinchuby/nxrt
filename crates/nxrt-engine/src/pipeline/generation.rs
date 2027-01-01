@@ -1711,7 +1711,7 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
         let mut host = GenerationNodeHost::new(backend, state, &request, callback);
         let limit = request.options.max_new_tokens;
         decoder::run(
-            DecoderDispatch::Specialize,
+            DecoderDispatch::Function,
             allocator,
             limit,
             None,

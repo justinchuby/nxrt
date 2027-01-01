@@ -93,17 +93,8 @@ fn bonus_requires_acceptance_and_remaining_capacity() -> Result<()> {
             ]),
             allocator,
         )?;
-        for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        for strategy in [Strategy::Reference, Strategy::Automatic] {
             rt.set_strategy(strategy);
-            let [Instruction::Loop { body, .. }] =
-                rt.package().program("generate")?.body.as_slice()
-            else {
-                unreachable!()
-            };
-            assert_eq!(
-                specialize::EventLoop::select(body, strategy).is_some(),
-                strategy == Strategy::Specialize
-            );
             for limit in 0..=5 {
                 let result = rt.project(
                     "generate_ids",

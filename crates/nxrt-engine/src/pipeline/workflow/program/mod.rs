@@ -23,8 +23,15 @@ enum Destination<'a> {
     Branch(&'a mut BranchState),
     Revision(revisions::Delivery<'a>),
 }
-mod specialize;
-pub use specialize::Strategy;
+/// Placement policy. All modes interpret the same expanded instructions.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum Strategy {
+    /// Disable optional provider operations.
+    Reference,
+    /// Use compatible provider operations when available.
+    #[default]
+    Automatic,
+}
 mod tensor_feedback;
 #[cfg(test)]
 mod tests;
@@ -454,7 +461,7 @@ impl StepBindings {
 }
 impl ProgramRuntime {
     pub(crate) fn greedy_token(&self, entry: &str, logits: &Tensor) -> Result<Option<u32>> {
-        if self.strategy != Strategy::Specialize
+        if self.strategy == Strategy::Reference
             || self.placements.is_empty()
             || nxrt_ir::sample_logits::single_row_vocab(&logits.shape).is_none()
             || logits.dtype != DataType::Float32

@@ -2641,7 +2641,7 @@ mod unconditional {
                     Ok(Names::from([(key.into(), value)]))
                 };
                 let mut expected = None;
-                let strategies = [Strategy::Reference, Strategy::Reuse, Strategy::Specialize];
+                let strategies = [Strategy::Reference, Strategy::Automatic];
                 for strategy in strategies {
                     runtime.set_strategy(strategy);
                     let polls = Cell::new(0);

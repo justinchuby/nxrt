@@ -1696,7 +1696,7 @@ mod tests {
         let mut widths = Vec::new();
         let output = engine.generate_committed_blocks(
             generate(),
-            DecoderDispatch::Specialize,
+            DecoderDispatch::Function,
             &mut |batch| {
                 widths.push(batch.len());
                 tokens.extend(batch.into_iter().map(|event| event.token_id));
@@ -1710,7 +1710,7 @@ mod tests {
 
         let mut calls = 0;
         let error = engine
-            .generate_committed_blocks(generate(), DecoderDispatch::Specialize, &mut |_| {
+            .generate_committed_blocks(generate(), DecoderDispatch::Function, &mut |_| {
                 calls += 1;
                 anyhow::bail!("delivery stopped")
             })

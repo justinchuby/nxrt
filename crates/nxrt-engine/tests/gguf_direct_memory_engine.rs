@@ -1798,7 +1798,7 @@ fn bare_decoder_v3_dispatch_matches_independent_greedy_and_buffered_output() -> 
     };
     let buffered = engine.generate(generate())?;
     assert_eq!(buffered.token_ids.as_slice(), expected);
-    for dispatch in [Inline, Reference, Specialize] {
+    for dispatch in [Inline, Function] {
         let mut ids = Vec::new();
         let result = engine.generate_committed_blocks(generate(), dispatch, &mut |batch| {
             assert_eq!(batch.len(), 1);

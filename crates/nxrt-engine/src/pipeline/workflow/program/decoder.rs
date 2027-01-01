@@ -5,13 +5,11 @@ use super::*;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum DecoderDispatch {
-    /// Interpret the inlined body without loop optimizations.
+    /// Interpret the inlined body.
     Inline,
-    /// Expand the local function, then interpret its body.
-    Reference,
-    /// Use structural specialization after expansion.
+    /// Expand the local function and interpret the resulting instructions.
     #[default]
-    Specialize,
+    Function,
 }
 
 pub(crate) enum Action<'a> {
@@ -24,31 +22,28 @@ pub(crate) struct BlockOutput {
 }
 
 pub(super) trait Participant {
-    fn stage(&mut self, allocator: &HostTensorAllocator) -> Result<(Tensor, Tensor)>;
+    fn stage(&mut self) -> Result<&BlockOutput>;
     fn publish(&mut self, value: &Tensor) -> Result<()>;
 }
 
 struct Driver<F> {
     width: usize,
     step: F,
+    scratch: BlockOutput,
 }
 impl<F: FnMut(Action<'_>) -> Result<()>> Participant for Driver<F> {
-    fn stage(&mut self, allocator: &HostTensorAllocator) -> Result<(Tensor, Tensor)> {
-        let mut out = BlockOutput {
-            more: false,
-            tokens: Vec::new(),
-        };
+    fn stage(&mut self) -> Result<&BlockOutput> {
+        let out = &mut self.scratch;
+        out.tokens.clear();
+        out.more = false;
         out.tokens.try_reserve_exact(self.width)?;
-        (self.step)(Action::Stage(&mut out))?;
+        (self.step)(Action::Stage(out))?;
         ensure!(
             out.tokens.len() <= self.width && (!out.more || !out.tokens.is_empty()),
             "decoder exceeded its admitted block width or made no progress"
         );
         out.tokens.resize(self.width, -1);
-        Ok((
-            allocator.from_raw(DataType::Bool, vec![], &[u8::from(out.more)])?,
-            allocator.from_i64(&[self.width], &out.tokens)?,
-        ))
+        Ok(out)
     }
     fn publish(&mut self, value: &Tensor) -> Result<()> {
         (self.step)(Action::Publish(value))
@@ -90,7 +85,14 @@ pub(crate) fn run(
     let plan = resolved.program("generate")?;
     let doc = resolved.declaration().document();
     let mut state = state::Stateful::bind(doc, Names::new(), Names::new(), &allocator)?;
-    let mut driver = Driver { width, step };
+    let mut driver = Driver {
+        width,
+        step,
+        scratch: BlockOutput {
+            more: false,
+            tokens: Vec::new(),
+        },
+    };
     let budget = Budget {
         instructions: limit
             .checked_mul(3)
@@ -114,18 +116,13 @@ pub(crate) fn run(
         &|| false,
     );
     frame.decoder = Some(&mut driver);
-    frame.strategy = match dispatch {
-        DecoderDispatch::Inline | DecoderDispatch::Reference => Strategy::Reference,
-        DecoderDispatch::Specialize => Strategy::Specialize,
-    };
     let inputs = Names::from([(
         "limit".into(),
         allocator.from_i64(&[], &[i64::try_from(limit)?])?,
     )]);
     let _span = match dispatch {
         DecoderDispatch::Inline => nxrt_tracer::prof_span!("v3.decoder.inline"),
-        DecoderDispatch::Reference => nxrt_tracer::prof_span!("v3.decoder.reference"),
-        DecoderDispatch::Specialize => nxrt_tracer::prof_span!("v3.decoder.specialize"),
+        DecoderDispatch::Function => nxrt_tracer::prof_span!("v3.decoder.function"),
     };
     frame.run(&doc.programs["generate"], None, inputs)?;
     Ok(())
@@ -154,7 +151,7 @@ mod tests {
     #[test]
     fn checked_loop_controls_publication_and_rejects_bad_progress() -> Result<()> {
         use DecoderDispatch::*;
-        for dispatch in [Inline, Reference, Specialize] {
+        for dispatch in [Inline, Function] {
             let mut calls = 0;
             let mut emitted = vec![];
             run(
