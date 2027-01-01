@@ -636,6 +636,45 @@ def reference_model(case, model):
     return reference
 
 
+def context_memory(log, verify):
+    """Attribute ML Drift contexts at the bench's flushed JSON boundaries."""
+    live, retired, snapshots, rows = {}, set(), [], []
+    for line in log.splitlines():
+        if line.startswith("{"):
+            rows.append(json.loads(line))
+            snapshots.append(live.copy())
+        elif line.startswith("drift-metal-context "):
+            match line.split():
+                case [_, "live", token, intermediate, constant]:
+                    if token in retired or not all(v.isdecimal() for v in (token, intermediate, constant)):
+                        raise ValueError(f"invalid Metal context event {line}")
+                    if len(rows) == 2 and verify and live.keys() & snapshots[1].keys():
+                        raise ValueError("Metal replay started before both original arms retired")
+                    live[token] = (int(intermediate), int(constant))
+                case [_, "drop", token] if token in live:
+                    del live[token]
+                    retired.add(token)
+                case _:
+                    raise ValueError(f"invalid Metal context event {line}")
+    if live or len(rows) != 2 + int(verify):
+        raise ValueError(f"unbalanced Metal context trace: {len(rows)} rows, live={live}")
+    active, both, *replay = snapshots
+    if not active or not active.items() < both.items():
+        raise ValueError(f"missing control or changed active Metal contexts: {snapshots}")
+    arms = {"default": active, "disabled": {k: v for k, v in both.items() if k not in active}}
+    if verify:
+        if not replay[0] or replay[0].keys() & both.keys():
+            raise ValueError(f"expected independent Metal reload contexts: {snapshots}")
+        arms["reload"] = replay[0]
+    totals = {arm: {"contexts": len(values),
+                    "intermediate_bytes": sum(v[0] for v in values.values()),
+                    "constant_bytes": sum(v[1] for v in values.values())}
+              for arm, values in arms.items()}
+    if verify and totals["reload"] != totals["default"]:
+        raise ValueError(f"Metal context footprint changed on reload: {totals}")
+    return rows, totals
+
+
 def measure(args, case, path, route):
     source, physical = case.source, case.physical
     key = "drift/" + (source if route == "rewrite" else physical)
@@ -667,10 +706,20 @@ def measure(args, case, path, route):
         cmd.extend(["--input", f"{name}={data}"])
     env = os.environ.copy()
     env.pop("NXRT_DRIFT_COMPILE_PARTITION", None)
-    run = subprocess.run(cmd, env=env, text=True, capture_output=True, check=False)
+    env.pop("NXRT_DRIFT_METAL_CONTEXT_MEMORY", None)
+    if args.context_memory:
+        env["NXRT_DRIFT_METAL_CONTEXT_MEMORY"] = "1"
+    # A single pipe preserves the order of backend events and bench records.
+    run = subprocess.run(cmd, env=env, text=True, stdout=subprocess.PIPE,
+                         stderr=subprocess.STDOUT if args.context_memory else subprocess.PIPE,
+                         check=False)
     if run.returncode:
         raise RuntimeError(f"bench exit {run.returncode}: {run.stderr} {run.stdout}")
-    active, control, *reloads = map(json.loads, run.stdout.splitlines())
+    if args.context_memory:
+        records, memory = context_memory(run.stdout, verify)
+        active, control, *reloads = records
+    else:
+        active, control, *reloads = map(json.loads, run.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
     if verify:
@@ -726,6 +775,8 @@ def measure(args, case, path, route):
               **{k: control[k] for k in ("max_abs", "default_ms", "disabled_ms",
                                          "default_startup", "disabled_startup", "kernel_cache",
                                          "default_output_sha256", "disabled_output_sha256") if k in control}}
+    if args.context_memory:
+        result["metal_context_memory"] = memory
     result["reference_max_abs"] = control["reference_max_abs"]
     result["reference_tolerance"] = control["reference_tolerance"]
     if args.runs and not all(math.isfinite(result[k]) and result[k] > 0
@@ -858,7 +909,11 @@ if __name__ == "__main__":
     parser.add_argument("--runs", type=int, default=0)
     parser.add_argument("--baseline-bench", help="paired comparison baseline nxrt-bench (A)")
     parser.add_argument("--baseline-library", help="paired comparison baseline Drift plugin (A)")
+    parser.add_argument("--context-memory", action="store_true",
+                        help="report ML Drift Metal context bytes in a separate verification run")
     options = parser.parse_args()
+    if options.context_memory and (options.runs or options.fixtures or options.replay_log):
+        parser.error("--context-memory requires a verification run without timing")
     if options.repeat < 1 or (options.repeat > 1 and (
             options.runs <= 0 or options.baseline_bench or options.fixtures or options.replay_log)):
         parser.error("use positive --repeat with a single timed build and standard cases")

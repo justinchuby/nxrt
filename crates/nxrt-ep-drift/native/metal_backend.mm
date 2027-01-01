@@ -1320,6 +1320,33 @@ struct SharedPortBinding final : HostImportBinding {
   int active_slot = -1;
 };
 
+// One inference context owns one ML Drift memory manager. Its intermediate
+// figure counts the shared buffer and texture pools once after lifetime
+// reuse. Constants include task arguments. Neither figure is driver RSS.
+struct ContextMemoryTrace {
+  void Capture(const ml_drift::metal::InferenceContext &context) {
+    static const bool enabled =
+        std::getenv("NXRT_DRIFT_METAL_CONTEXT_MEMORY") != nullptr;
+    if (!enabled) return;
+    static std::atomic<uint64_t> next{1};
+    if (!id_) id_ = next.fetch_add(1, std::memory_order_relaxed);
+    std::fprintf(stderr, "drift-metal-context live %llu %llu %llu\n",
+                 static_cast<unsigned long long>(id_),
+                 static_cast<unsigned long long>(context.GetIntermediateTensorsSize()),
+                 static_cast<unsigned long long>(context.GetConstantTensorsSize()));
+  }
+
+  ~ContextMemoryTrace() {
+    if (id_) {
+      std::fprintf(stderr, "drift-metal-context drop %llu\n",
+                   static_cast<unsigned long long>(id_));
+    }
+  }
+
+private:
+  uint64_t id_ = 0;
+};
+
 class MetalBackend final : public Backend {
 public:
   MetalBackend() : device_(SharedMetalDevice()), environment_(device_->device) {}
@@ -1496,6 +1523,7 @@ public:
         if (want_concurrent || compact || long_graph)
           PlanConcurrentRanges(model, known_dispatches, automatic);
       }
+      context_memory_.Capture(inference_);
     }
   }
 
@@ -2819,6 +2847,8 @@ private:
   std::unordered_map<ml_drift::ValueId, CopiedImport> copied_imports_;
   std::unordered_set<ml_drift::ValueId> stable_inputs_;
   std::unordered_map<ml_drift::ValueId, CopiedImport> stable_imports_;
+  // Reverse destruction order reports retirement after the context dies.
+  ContextMemoryTrace context_memory_;
   ml_drift::metal::InferenceContext inference_;
   bool bindings_valid_ = true;
   std::shared_ptr<std::mutex> binding_mutex_ = std::make_shared<std::mutex>();
