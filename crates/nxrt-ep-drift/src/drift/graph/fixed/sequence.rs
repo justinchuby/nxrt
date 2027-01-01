@@ -515,7 +515,7 @@ impl Operator<'_> for State {
             if pair.is_some() {
                 let q = logical_shape(g, input(0)?).ok()?;
                 if q != logical_shape(g, input(1)?).ok()?
-                    || !matches!(q.as_slice(), [1, 1, _, 128])
+                    || !matches!(q.as_slice(), [1, _, _, 128])
                     || nxrt_ir::checked_numel(&q) != nxrt_ir::checked_numel(&shapes[0])
                     || shapes[0] != shapes[1]
                 {

@@ -252,9 +252,16 @@ fn metal_reloaded_snake_runs_both_kernels_without_discovery() -> anyhow::Result<
 #[test]
 #[ignore = "requires the Drift Metal backend"]
 fn metal_reloaded_sum_squares_preserves_normalization() -> anyhow::Result<()> {
+    for rows in [1, 3] {
+        check_sum_squares(rows)?;
+    }
+    Ok(())
+}
+
+fn check_sum_squares(rows: usize) -> anyhow::Result<()> {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let mut value = |width| g.create_value(DataType::Float32, static_shape([1, 1, 3, width]));
+    let mut value = |width| g.create_value(DataType::Float32, static_shape([1, rows, 3, width]));
     let [x, square, sum, shifted, norm, y] = [128, 128, 1, 1, 1, 128].map(&mut value);
     let axes = g.create_value(DataType::Int64, static_shape([1]));
     let epsilon = g.create_value(DataType::Float32, static_shape([]));
@@ -292,10 +299,10 @@ fn metal_reloaded_sum_squares_preserves_normalization() -> anyhow::Result<()> {
         "SumSquares",
         |exe| {
             let mut v = vec![
-                (0..384)
+                (0..384 * rows)
                     .map(|i| if i < 128 { 0. } else { (i % 17) as f32 - 6. })
                     .collect(),
-                vec![f32::NAN; 384],
+                vec![f32::NAN; 384 * rows],
             ];
             host_run(exe, &mut v, &[0], &[1])?;
             for (x, y) in v[0].chunks_exact(128).zip(v[1].chunks_exact(128)) {

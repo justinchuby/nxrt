@@ -245,3 +245,15 @@ DFlash2 uses the earlier baseline above, so its delta includes intervening
 kernel changes. In separate full greedy MTP traces, three-row GPU time
 changed little (12.82 to 12.77 ms). Downloads remained 245,792 bytes
 for three rows and 163,872 for two. The saving is primarily on the host.
+
+## Normalize query and key heads across multiple rows
+
+The same 32-thread reduction now runs independently per row and head.
+The three-row verification graph dropped from 2,126 to 1,976 nodes.
+A separate short trace measured 12.40 ms on the GPU. This is still
+2.40 ms above the 10 ms target. With the same 12-pair setup, greedy
+MTP rose from 128.73 to 130.53 tokens/s (51.10 ms first publication,
+779 ms total) and categorical MTP from 119.27 to 121.13 (51.11 ms,
+836 ms). IDs, publication boundaries and counters matched in each
+mode. The throughput differences are small enough to warrant
+remeasurement on other prompts.

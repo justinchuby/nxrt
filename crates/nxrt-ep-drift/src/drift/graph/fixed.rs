@@ -281,12 +281,13 @@ impl nxrt_ep_api::registry::KernelSpec for HeadReduction {
         let Ok(shape) = logical_shape(g, op.x) else {
             return false;
         };
-        let [1, 1, heads, 128] = *shape.as_slice() else {
+        let [1, rows, heads, 128] = *shape.as_slice() else {
             return false;
         };
-        heads > 0
-            && heads <= u32::MAX as usize / 32
-            && logical_shape(g, op.sum).is_ok_and(|s| s == [1, 1, heads, 1])
+        rows > 0
+            && heads > 0
+            && nxrt_ir::checked_numel(&shape).is_some_and(|n| n <= i32::MAX as usize)
+            && logical_shape(g, op.sum).is_ok_and(|s| s == [1, rows, heads, 1])
     }
 }
 

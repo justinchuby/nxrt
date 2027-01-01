@@ -262,7 +262,11 @@ impl Discovery<'_> {
                             consumer == norm.square || consumer == norm.divide
                         })
                 };
-                if conv_normalization && private_input(q) && private_input(k) {
+                if conv_normalization
+                    && logical_shape(graph, q.input).ok()?[1] == 1
+                    && private_input(q)
+                    && private_input(k)
+                {
                     self.sequence.conv_norm_pairs.insert([q.input, k.input]);
                 }
                 let q = (q.input, q.epsilon_bits, q_output);

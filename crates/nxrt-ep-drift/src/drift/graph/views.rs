@@ -467,7 +467,8 @@ MAIN_FUNCTION($0) {
   __local float4 partial[32];
   int slice = ucl::GetLocalId<0>();
   int head = ucl::GetGroupId<0>();
-  float4 x = args.x.Read(head, 0, slice);
+  int row = ucl::GetGroupId<1>();
+  float4 x = args.x.Read(head, row, slice);
   partial[slice] = x * x;
   ucl::SyncThreads<WorkGroup, Local>();
   if (slice < 8) {
@@ -485,7 +486,7 @@ MAIN_FUNCTION($0) {
     sum.x += sum.y;
     sum.x += sum.z;
     sum.x += sum.w;
-    args.output.Write(sum, head, 0, 0);
+    args.output.Write(sum, head, row, 0);
   }
 }
 "#;
@@ -498,10 +499,11 @@ MAIN_FUNCTION($0) {{
   __local float denominator;
   int slice = ucl::GetLocalId<0>();
   int head = ucl::GetGroupId<0>();
+  int row = ucl::GetGroupId<1>();
   int port = ucl::GetGlobalId<2>();
   float4 value;
-  if (port == 0) value = args.q.Read(head, 0, slice);
-  else value = args.k.Read(head, 0, slice);
+  if (port == 0) value = args.q.Read(head, row, slice);
+  else value = args.k.Read(head, row, slice);
   partial[slice] = value * value;
   ucl::SyncThreads<WorkGroup, Local>();
   if (slice < 8) {{
@@ -525,9 +527,9 @@ MAIN_FUNCTION($0) {{
   ucl::SyncThreads<WorkGroup, Local>();
   float4 result = value / ucl::Init<float4>(denominator);
   if (port == 0) {{
-    args.q_out.Write(result, head, 0, slice);
+    args.q_out.Write(result, head, row, slice);
   }} else {{
-    args.k_out.Write(result, head, 0, slice);
+    args.k_out.Write(result, head, row, slice);
   }}
 }}
 "#
@@ -606,7 +608,7 @@ pub(super) fn l2_square_reduction(
         return None;
     }
     let shape = logical_shape(graph, x).ok()?;
-    let [1, 1, heads, width] = *shape.as_slice() else {
+    let [1, rows, heads, width] = *shape.as_slice() else {
         return None;
     };
     if width != 4 * 32
@@ -614,7 +616,7 @@ pub(super) fn l2_square_reduction(
         || logical_shape(graph, square_value).ok()? != shape
         || [sum, shifted, norm]
             .into_iter()
-            .any(|id| logical_shape(graph, id).ok().as_deref() != Some(&[1, 1, heads, 1]))
+            .any(|id| logical_shape(graph, id).ok().as_deref() != Some(&[1, rows, heads, 1]))
     {
         return None;
     }
