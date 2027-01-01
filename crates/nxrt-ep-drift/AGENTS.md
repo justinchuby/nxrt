@@ -58,6 +58,15 @@ larger proposal is disabled. Check plan parity and actual emitted dispatches.
 
 ## Typed lowering
 
+Declare private wire names, decoded payloads and selectors together in
+`graph/fixed.rs` using `register_kernels!`. Keep schema checks in the owning
+module. Use a custom adapter only for conversion after typed admission.
+The generated dispatch must reject duplicate names at compile time.
+Use `graph/plan/direct.rs` for terminal sampler, state and attention calls.
+Pass the selected specification to emission. Rebuild target limits from
+the current device on both compiler entries. Keep stronger replay guards
+separate from ordinary source eligibility.
+
 Represent semantic contractions as versioned ONNX operators with explicit
 ports and checked attributes. Keep discovery records out of the executable
 schedule. Use the same typed decoder for reload and first compilation.
@@ -117,9 +126,12 @@ including both INT64 words. Check compact and binned execution, mixtures,
 invalid route retry and partial 256-element reduction spans.
 
 For terminal packed heads, share matrix geometry checks with emission.
-Preserve exposed logits alongside sampled tokens and keep multi-bank,
-gated and half-bias opportunities in compound selection. Test a reloaded
-private producer through actual partition admission, compilation and reuse.
+Use `graph/plan/reload.rs` to check actual use edges across independent
+heads, regardless of their order. Preserve exposed logits alongside sampled
+tokens. Keep shared activations, joins, gates and half-bias opportunities
+in compound selection. Check round trips and malformed ports on the host.
+Test a reloaded private producer through actual partition admission,
+compilation and reuse.
 Keep terminal Int32 sampler outputs tied to the registered target checks.
 Do not infer sampler capability from whole-graph support alone.
 

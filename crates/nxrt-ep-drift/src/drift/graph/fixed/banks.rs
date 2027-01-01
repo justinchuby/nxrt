@@ -221,18 +221,10 @@ register! {
     Rank,Router,|p:Router,g|p.geometry(g).is_some();
     Packed,Scores,|p:Scores,g|p.valid(g).is_some();
 }
-pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    match n.op_type.as_str() {
-        "AffineProjection" => select_typed_node(&[Dot], g, n, g)?
-            .op
-            .table(g, false)
-            .map(Kernel::Affine),
-        "AffineEmbedding" => select_typed_node(&[Lookup], g, n, g)?
-            .op
-            .table(g)
-            .map(Kernel::Embedding),
-        "NormalizedRouter" => select_typed_node(&[Rank], g, n, g).map(|k| Kernel::Router(k.op)),
-        "PackedRhsScores" => select_typed_node(&[Packed], g, n, g).map(|k| Kernel::Scores(k.op)),
-        _ => None,
-    }
+pub(super) fn projection(g: &Graph, n: &Node) -> Option<Table> {
+    select_typed_node(&[Dot], g, n, g)?.op.table(g, false)
+}
+
+pub(super) fn embedding(g: &Graph, n: &Node) -> Option<Table> {
+    select_typed_node(&[Lookup], g, n, g)?.op.table(g)
 }

@@ -2,7 +2,6 @@
 //! ports. Optional inputs keep their ONNX slot number, even across a gap.
 use super::compound::{header, private};
 use super::*;
-use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 fn int(n: &mut Node, key: &str, value: i64) {
     n.attributes.insert(key.into(), Attribute::Int(value));
@@ -289,6 +288,7 @@ pub(in crate::drift::graph) struct Readout {
     pub gate_slice_offset: i32,
 }
 pub(in crate::drift::graph) struct State {
+    pub spec: crate::linear_attention::Spec,
     pub parent: Node,
     pub shapes: Vec<Vec<usize>>,
     pub output: Vec<usize>,
@@ -626,8 +626,9 @@ impl Operator<'_> for State {
         {
             return None;
         }
-        crate::linear_attention::Spec::parse(&p, version).ok()?;
+        let spec = crate::linear_attention::Spec::parse(&p, version).ok()?;
         Some(Self {
+            spec,
             parent: p,
             output,
             shapes,
@@ -637,18 +638,5 @@ impl Operator<'_> for State {
             gates,
             rms,
         })
-    }
-}
-pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    match n.op_type.as_str() {
-        "LinearAttention" => select_contiguous_node::<State>(g, n)
-            .map(Box::new)
-            .map(Kernel::State),
-        "ConvChannelParts" | "ConvInputPrefix" | "TokenMajorConv" => {
-            select_contiguous_node::<Conv>(g, n)
-                .map(Box::new)
-                .map(Kernel::Conv)
-        }
-        _ => None,
     }
 }

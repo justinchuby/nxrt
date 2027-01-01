@@ -728,6 +728,17 @@ MAIN_FUNCTION($0) {
         self.geometry_with_options(inputs, true)
     }
 
+    // Replay of an ordinary call uses the same score limits as emit_graph.
+    // The packed and sparse readers can accept larger logical score shapes.
+    pub(crate) fn admits_graph_outputs(
+        &self,
+        inputs: &[Vec<usize>],
+        outputs: &[Vec<usize>],
+    ) -> bool {
+        self.geometry(inputs)
+            .is_some_and(|plan| plan.outputs == outputs)
+    }
+
     pub(crate) fn packed_geometry(&self, shapes: &[Vec<usize>]) -> Option<([i32; 16], Vec<usize>)> {
         let resolved = self.geometry_with_options(shapes, false)?;
         Some((resolved.geometry, resolved.outputs.into_iter().next()?))

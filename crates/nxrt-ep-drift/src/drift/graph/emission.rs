@@ -83,7 +83,7 @@ pub(super) fn lower<'g>(
     emitter.finish()
 }
 pub(super) mod private;
-use plan::Operation;
+use plan::{Direct, Operation};
 impl<'g> Emitter<'g, '_> {
     fn emit(&mut self, step: plan::Step) -> Result<()> {
         let id = step.anchor;
@@ -109,7 +109,7 @@ impl<'g> Emitter<'g, '_> {
                         self.kv_pair(kv, Some(q), selected)
                     }
                     fixed::Kernel::Spatial(op) => self.spatial(*op),
-                    fixed::Kernel::State(op) => self.recurrence(call, Some(*op)),
+                    fixed::Kernel::State(op) => self.recurrence(call, op.spec, Some(*op)),
                     fixed::Kernel::Conv(op) => self.state_conv(call, *op),
                     fixed::Kernel::Sparse(op) => {
                         self.attention(call, op.spec, Some((op.indices, op.width)))
@@ -159,11 +159,12 @@ impl<'g> Emitter<'g, '_> {
             }
             Operation::Reserved => Ok(()),
 
-            Operation::SampleLogits => self.sample_logits(id),
-            Operation::CausalConv => self.causal_conv(id),
-            Operation::Recurrence => self.recurrence(id, None),
-            Operation::Attention(spec) => self.attention(id, *spec, None),
-
+            Operation::Direct(kernel) => match kernel {
+                Direct::Sample => self.sample_logits(id),
+                Direct::Conv(spec) => self.causal_conv(id, spec),
+                Direct::Recurrence(spec) => self.recurrence(id, *spec, None),
+                Direct::Attention(spec) => self.attention(id, *spec, None),
+            },
             Operation::View => self.view(id),
             Operation::Layout => self.layout(id),
             Operation::Standard => self.operator(id),

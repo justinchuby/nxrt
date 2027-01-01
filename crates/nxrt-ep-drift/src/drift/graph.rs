@@ -387,7 +387,9 @@ fn compile_graph(
     #[cfg(not(feature = "fusion-ablation"))]
     let api = device.api();
     let prepared;
-    let plan = if let Some(lowered) = plan::lowered(graph, subgroup)? {
+    let plan = if let Some(mut lowered) = plan::lowered(graph, subgroup)? {
+        // Reconstruct target limits even when no source discovery runs.
+        lowered.layout.configure_attention(&device_info);
         lowered
     } else {
         prepared = prepare::prepare(api, &device_info, subgroup, graph)?;

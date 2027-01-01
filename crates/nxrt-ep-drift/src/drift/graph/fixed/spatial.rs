@@ -2,7 +2,6 @@
 //! Filter axes and nearest-neighbor doubling are explicit in the call.
 use super::sequence::{base, parent};
 use super::*;
-use nxrt_ep_api::registry::select_contiguous_node;
 use nxrt_ir::{Attribute, operator::Operator};
 
 pub(in crate::drift::graph) enum Spatial {
@@ -160,12 +159,4 @@ impl Operator<'_> for Spatial {
             doubled,
         })
     }
-}
-pub(super) fn select(g: &Graph, n: &Node) -> Option<Kernel> {
-    if !matches!(n.op_type.as_str(), "GroupSwish" | "ResizeConv" | "Filter") {
-        return None;
-    }
-    select_contiguous_node::<Spatial>(g, n)
-        .map(Box::new)
-        .map(Kernel::Spatial)
 }

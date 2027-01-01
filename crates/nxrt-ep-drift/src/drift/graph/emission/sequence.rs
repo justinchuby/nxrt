@@ -1,11 +1,8 @@
 use super::*;
 impl Emitter<'_, '_> {
-    pub(super) fn causal_conv(&mut self, id: NodeId) -> Result<()> {
+    pub(super) fn causal_conv(&mut self, id: NodeId, spec: crate::causal_conv::Spec) -> Result<()> {
         let graph = self.plan.graph;
         let node = graph.node(id);
-        let opset = graph.effective_opset(node).unwrap_or(0);
-        let spec = crate::causal_conv::Spec::parse(node, opset)
-            .map_err(|error| unsupported(node, error))?;
         if half_causal::matches(graph, node) {
             half_causal::emit(
                 graph,
@@ -136,6 +133,7 @@ impl Emitter<'_, '_> {
     pub(super) fn recurrence(
         &mut self,
         id: NodeId,
+        spec: crate::linear_attention::Spec,
         state: Option<fixed::sequence::State>,
     ) -> Result<()> {
         let graph = if state.is_some() {
@@ -146,9 +144,6 @@ impl Emitter<'_, '_> {
         let node = state
             .as_ref()
             .map_or_else(|| graph.node(id), |op| &op.parent);
-        let opset = graph.effective_opset(node).unwrap_or(0);
-        let spec =
-            crate::linear_attention::Spec::parse(node, opset).map_err(|e| unsupported(node, e))?;
         if !recurrence_ports_have_dtype(graph, node, |dtype| dtype == DataType::Float32) {
             return Err(unsupported(
                 node,

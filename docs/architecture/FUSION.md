@@ -1372,16 +1372,40 @@ from 0.8546 to 1.0653. Neither direction reproduced. These timings cover
 small fixtures only. Full decode and default pipeline cache shutdown
 remain unverified by this comparison.
 
+#### Drift dispatch and direct replay
+
+[Private registration](../../crates/nxrt-ep-drift/src/drift/graph/fixed.rs)
+generates the payload enum and wire-name dispatch from one declaration.
+Each decoder checks the selected graph revision, so a local source index
+cannot authorize a call in another graph. Overlapping names fail compilation.
+
+[Direct selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/direct.rs)
+uses the EP kernel registry for Attention, LinearAttention,
+CausalConvWithState and SampleLogits. A terminal call keeps its original
+schema and carries the decoded specification into emission. Both compiler
+entries derive attention limits from the live device. In a mixed graph,
+independent FP32 attention calls may skip discovery when their inputs are
+graph inputs and all results are terminal. Ordinary Attention requires
+three live Q/K/V inputs and validates dense score geometry. LinearAttention
+checks each declared state output. Internal readers leave the region
+eligible for compound selection.
+
 #### Drift terminal projection replay
 
 A revision-1 PackedMatMul may feed a terminal standard Add, SampleLogits
-or both in sequence. [Direct replay](../../crates/nxrt-ep-drift/src/drift/graph/plan.rs)
+or both in sequence. [Direct replay](../../crates/nxrt-ep-drift/src/drift/graph/plan/reload.rs)
 checks the complete topological order and the actual connecting ports.
 The projection shares the emitter's checked matrix geometry. The Add uses
 standard broadcast validation and the sampler requires its original typed
 contract and subgroup support. This path schedules the existing operations
-individually. Multiple projections, gates and half-weight bias opportunities
-still go through selection.
+individually. Independent packed heads may appear interleaved with private
+calls. Each head must read an exclusive activation from a graph input or
+a private producer. Shared activations, joined projections, gates and
+half-weight bias opportunities still go through selection.
+
+Run `cargo test -p nxrt-ep-drift --lib --features fusion-ablation -- graph::plan::reload::tests`
+to check the serialized graphs, selected steps and refusal cases on Host.
+These tests do not execute shaders or measure speed.
 
 The host test `terminal_projection_replay_checks_all_ports_and_preserves_selection`
 rejects short banks, inconsistent row counts and widths, bad bias or
