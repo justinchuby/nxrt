@@ -309,6 +309,17 @@ pub(crate) trait DecodeLoopBackend {
     ) -> anyhow::Result<Option<TokenId>> {
         anyhow::bail!("device sampled fast path is not supported by this decode backend")
     }
+    /// A history-dependent selection may return the logits from the same
+    /// forward if the provider declines. Only None permits another forward.
+    fn sample_with_presence(
+        &mut self,
+        _generated: &[TokenId],
+        _options: &GenerateOptions,
+        _temperature_last: bool,
+        _rng: &SamplingRng,
+    ) -> anyhow::Result<Option<PresenceStep>> {
+        Ok(None)
+    }
     /// Record that a device sampling attempt was unavailable for this backend.
     fn sampled_fastpath_failed(&mut self) {}
     /// Install or clear an active per-chunk prompt-prefill progress observer.
@@ -328,6 +339,11 @@ pub(crate) struct PrefillProgressScope {
     pub(crate) base_elapsed: std::time::Duration,
     pub(crate) started: std::time::Instant,
     pub(crate) control: crate::GenerationControl,
+}
+
+pub(crate) enum PresenceStep {
+    Selected(TokenId),
+    Logits(LogitsRow),
 }
 
 /// What one decoder forward pass produced.
@@ -430,6 +446,25 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
             logits: None,
             rng_value: None,
             rng_after: None,
+        });
+    }
+    if plan == crate::processors::DeviceSamplingPlan::Host
+        && state.custom_sampler.is_none()
+        && backend.sampled_fastpath_supported()
+        && let Some(order) = crate::processors::verification_presence_order(chain, options)
+        && let Some(step) =
+            backend.sample_with_presence(&state.generated_tokens, options, order, &state.rng)?
+    {
+        return Ok(match step {
+            PresenceStep::Logits(row) => ForwardOutcome::from_supplied_logits(row, None, None),
+            PresenceStep::Selected(token) => ForwardOutcome {
+                rate: None,
+                processor_preparation: None,
+                device_token: Some(token),
+                logits: None,
+                rng_value: Some(state.rng.value_for(options)),
+                rng_after: None,
+            },
         });
     }
     let mut preview_rng = state.rng.clone();
@@ -1728,6 +1763,23 @@ mod tests {
             }
         }
 
+        fn sample_with_presence(
+            &mut self,
+            _generated: &[TokenId],
+            _options: &GenerateOptions,
+            _temperature_last: bool,
+            _rng: &SamplingRng,
+        ) -> anyhow::Result<Option<PresenceStep>> {
+            self.sampled_attempts += 1;
+            match self.sampled_outcome {
+                SampledOutcome::NotApplicable => {
+                    Ok(Some(PresenceStep::Logits(self.next_logits()?)))
+                }
+                SampledOutcome::Token(token) => Ok(Some(PresenceStep::Selected(token))),
+                SampledOutcome::HardError => anyhow::bail!("device sampler unavailable"),
+            }
+        }
+
         fn sampled_fastpath_failed(&mut self) {
             self.sampled_failed = true;
         }
@@ -1964,6 +2016,44 @@ mod tests {
         );
         Ok(())
     }
+    #[test]
+    fn presence_selection_uses_one_forward_and_commits_only_the_selected_draw() -> anyhow::Result<()>
+    {
+        let options = GenerateOptions {
+            greedy: false,
+            temperature: 0.7,
+            top_k: 2,
+            top_p: 0.8,
+            presence_penalty: 1.5,
+            seed: Some(42),
+            ..Default::default()
+        };
+        let scope = crate::ProcessorAllocationScope::standalone(64 * 1024 * 1024);
+        let chain = build_processor_chain(&options, None, false, None, scope.clone(), None, None)?;
+        for selected in [false, true] {
+            let mut state = DecodeLoopState::new(0, options.seed, None, scope.clone());
+            let mut rng = state.rng.clone();
+            let mut backend = MockBackend::with_outcome(
+                true,
+                if selected {
+                    SampledOutcome::Token(1)
+                } else {
+                    SampledOutcome::NotApplicable
+                },
+            );
+            let result = forward_step_inner(&mut backend, &mut state, &options, &chain)?;
+            assert_eq!(backend.sampled_attempts, 1);
+            assert_eq!(backend.next_logits, usize::from(!selected));
+            assert_eq!(result.device_token, selected.then_some(1));
+            assert_eq!(result.logits.is_some(), !selected);
+            if selected {
+                assert_eq!(result.rng_value, Some(rng.value_for(&options)));
+            }
+            assert_eq!(state.rng.value_for(&options), rng.value_for(&options));
+        }
+        Ok(())
+    }
+
     #[test]
     fn sampled_fastpath_error_falls_back_to_seeded_host_sampling() -> anyhow::Result<()> {
         let canonical = canonical_runtime();
