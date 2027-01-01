@@ -1,0 +1,114 @@
+{
+  "schema_version": "v3",
+  "default": "render",
+  "components": {
+    "sound": {
+      "graph": "render.onnx.textproto"
+    }
+  },
+  "programs": {
+    "render": {
+      "inputs": {
+        "prompt": {
+          "dtype": "int64",
+          "shape": [
+            "batch",
+            "sequence"
+          ]
+        }
+      },
+      "outputs": {
+        "samples": {
+          "dtype": "float32",
+          "shape": [
+            "batch",
+            2,
+            64
+          ]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
+            "component": "sound",
+            "inputs": {
+              "prompt_tokens": "prompt"
+            },
+            "outputs": {
+              "audio": "result.samples"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "samples",
+            "value": "result.samples"
+          }
+        }
+      ]
+    }
+  },
+  "interfaces": {
+    "speak": {
+      "program": "render",
+      "contract": "pkg.nxrt.text.assembly@1",
+      "parameters": {
+        "tokens": "prompt",
+        "tokenizer": "words.json",
+        "processor": "prompt.json",
+        "add_special_tokens": true,
+        "max_utf8_bytes": 8192
+      }
+    },
+    "alternate": {
+      "program": "render",
+      "contract": "pkg.nxrt.text.assembly@1",
+      "parameters": {
+        "tokens": "prompt",
+        "tokenizer": "words.json",
+        "processor": "prompt.json",
+        "add_special_tokens": true,
+        "max_utf8_bytes": 8192
+      }
+    },
+    "download": {
+      "program": "render",
+      "contract": "pkg.nxrt.audio@1",
+      "parameters": {
+        "output": "samples",
+        "delivery": "buffered",
+        "channels": 2,
+        "sample_rate_hz": 24000,
+        "source_sample_rate_hz": 48000,
+        "container": "wav",
+        "encoding": "pcm_s16_le"
+      }
+    },
+    "speaker": {
+      "program": "render",
+      "contract": "pkg.nxrt.audio@1",
+      "parameters": {
+        "output": "samples",
+        "delivery": "buffered",
+        "channels": 2,
+        "sample_rate_hz": 24000,
+        "source_sample_rate_hz": 48000,
+        "container": "raw",
+        "encoding": "pcm_s16_le"
+      }
+    },
+    "edit": {
+      "program": "render",
+      "contract": "pkg.nxrt.audio@1",
+      "parameters": {
+        "output": "samples",
+        "delivery": "buffered",
+        "channels": 2,
+        "sample_rate_hz": 24000,
+        "source_sample_rate_hz": 48000,
+        "container": "raw",
+        "encoding": "pcm_f32_le"
+      }
+    }
+  }
+}

@@ -65,67 +65,30 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
     use std::sync::Arc;
 
     let root = tempfile::tempdir()?;
-    std::fs::copy(
-        fixture("speech_wav").join("vocoder/model.onnx.textproto"),
-        root.path().join("render.onnx.textproto"),
-    )?;
-    let mut doc = serde_json::json!({
-        "schema_version":"v3",
-        "components":{"sound":{"graph":"render.onnx.textproto"}},
-        "programs":{"render":{
-            "inputs":{"prompt":{"dtype":"int64","shape":["batch","sequence"]}},
-            "outputs":{"samples":{"dtype":"float32","shape":["batch",2,64]}},
-            "body":[
-                {"invoke":{"component":"sound","inputs":{"prompt_tokens":"prompt"},"outputs":{"audio":"result"}}},
-                {"emit":{"output":"samples","value":"result"}}
-            ]
-        }},
-        "interfaces":{}
-    });
-    for (source, target) in [
-        ("tokenizer.json", "words.json"),
-        ("speech_processor.json", "prompt.json"),
-    ] {
-        std::fs::copy(fixture("speech_wav").join(source), root.path().join(target))?;
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
+    // Relocate every declared resource. Mutate only the copy for negative cases.
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), root.path().join(entry.file_name()))?;
     }
-    doc["interfaces"]["speak"] = serde_json::json!({
-        "program":"render","contract":"pkg.nxrt.text.assembly@1",
-        "parameters":{"tokens":"prompt","processor":"prompt.json","tokenizer":"words.json",
-                      "add_special_tokens":true,"max_utf8_bytes":128}
-    });
-    let cases = [
-        ("download", "wav", "pcm_s16_le", wav),
-        ("speaker", "raw", "pcm_s16_le", pcm16),
-        ("edit", "raw", "pcm_f32_le", float),
-    ];
-    for (key, container, encoding, _) in cases {
-        doc["interfaces"][key] = serde_json::json!({
-            "program":"render","contract":"pkg.nxrt.audio@1",
-            "parameters":{
-                "output":"samples","delivery":"buffered","channels":2,
-                "source_sample_rate_hz":48000,"sample_rate_hz":24000,
-                "container":container,"encoding":encoding
-            }
-        });
-    }
-    std::fs::write(
-        root.path().join("inference_metadata.json"),
-        serde_json::to_vec(&doc)?,
-    )?;
+    let path = root.path().join("inference_metadata.json");
+    let doc: serde_json::Value = serde_json::from_slice(&std::fs::read(&path)?)?;
+    let cases = [("download", wav), ("speaker", pcm16), ("edit", float)];
     use nxrt_engine::application::{InspectedModel, text};
     let inspect = || InspectedModel::inspect(root.path(), EngineConfig::default());
     let mut model = inspect()?.prepare_text()?;
     let prompt = "the quick brown fox";
     let ids = model.encode("brown fox", "## the quick")?;
     assert_eq!(ids.to_vec_i64(), [2, 6, 7, 8, 9, 3]);
-    assert!(model.encode(&"a".repeat(129), "").is_err());
+    assert!(model.encode(&"a".repeat(8193), "").is_err());
     assert!(model.render_audio(prompt, "", "absent", wav.len()).is_err());
     assert!(
         model
             .render_audio(prompt, "", "download", wav.len() - 1)
             .is_err()
     );
-    for (key, _, _, expected) in cases {
+    for (key, expected) in cases {
         let encoded = model.render_audio("brown fox", "## the quick", key, expected.len())?;
         assert_eq!(encoded.bytes, expected);
         assert_eq!((encoded.sample_rate_hz, encoded.channels), (24000, 2));
@@ -152,6 +115,23 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
     let mut direct = restricted()?.prepare_tensors(Some("render"))?;
     assert_eq!(
         direct.run(&[("prompt", &ids)], &outputs)?[0].as_bytes(),
+        scores[0].as_bytes()
+    );
+    let mut no_audio = EngineConfig::default();
+    no_audio
+        .disabled_workflow_drivers
+        .insert(nxrt_metadata::program::audio::CONTRACT.into());
+    let selected = InspectedModel::inspect(root.path(), no_audio)?
+        .resolve(Some("speak"), Some((text::ID, 1)))?;
+    assert!(
+        selected
+            .buffered_audio_interface(nxrt_engine::AudioOutputFormat::Wav)
+            .is_err()
+    );
+    let mut text_only = selected.prepare_text()?;
+    assert!(text_only.audio("download").is_err());
+    assert_eq!(
+        text_only.run(prompt, "", &outputs)?[0].as_bytes(),
         scores[0].as_bytes()
     );
     let product = nxrt_model_io::program::Inspection::discover(
@@ -186,7 +166,7 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
         },
         &|| false,
     )?;
-    for (key, _, _, expected) in cases {
+    for (key, expected) in cases {
         let delivery = runtime.audio(key)?;
         assert_eq!(delivery.program(), "render");
         let samples = render.values[&delivery.format().output].to_vec_f32();
@@ -197,8 +177,24 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
             "{key}"
         );
     }
+    // A sibling program must not satisfy or obscure the selected format.
+    let mut sibling = doc.clone();
+    sibling["programs"]["peer"] = doc["programs"]["render"].clone();
+    sibling["interfaces"]["second"] = doc["interfaces"]["download"].clone();
+    sibling["interfaces"]["second"]["program"] = "peer".into();
+    sibling["interfaces"]["speaker"]["program"] = "peer".into();
+    std::fs::write(&path, serde_json::to_vec(&sibling)?)?;
+    let selected = inspect()?.resolve(Some("speak"), Some((text::ID, 1)))?;
+    assert_eq!(
+        selected.buffered_audio_interface(nxrt_engine::AudioOutputFormat::Wav)?,
+        "download"
+    );
+    assert!(
+        selected
+            .buffered_audio_interface(nxrt_engine::AudioOutputFormat::PcmS16Le)
+            .is_err()
+    );
     // A working application interface does not register a tensor implementation.
-    let path = root.path().join("inference_metadata.json");
     let mut invalid = doc.clone();
     invalid["components"]["pre"] = serde_json::json!({"host":text::CONTRACT});
     let body = invalid["programs"]["render"]["body"]

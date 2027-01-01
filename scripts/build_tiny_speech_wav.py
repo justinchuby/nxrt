@@ -1,23 +1,10 @@
 #!/usr/bin/env python3
 """Build the tiny self-contained text-to-speech WAV workflow fixture.
 
-This fixture lets nxrt own its *own* raw ``/v1/audio/speech`` and buffered
-PCM16 WAV audio conformance without depending on any producer-supplied package,
-model-specific ``speech_processor.json``, or Rust copied from another repository.
-
-The package is a minimal canonical ``pipeline.workflow`` document that a runtime
-consumes generically through its declared metadata fields:
-
-  * ``request.prompt_tokens`` (role ``prompt_tokens``) is bound from the request
-    prompt token rows, exactly like every other workflow package.
-  * a single ONNX ``vocoder`` component maps the prompt tokens to a planar
-    ``[batch, 2, samples]`` float32 waveform,
-  * the ``audio`` output declares a ``pre_adapter`` buffered PCM16 WAV media
-    contract (``sample_rate_hz`` 24000, ``source_sample_rate_hz`` 48000, two
-    channels), so the API boundary resamples and PCM16-encodes the waveform, and
-  * a ``speech_text_assembly`` adapter component (ABI
-    ``onnx-genai.text-assembly``) carries a *generic* literal/field program with
-    no model-family identifiers, so the server can assemble a speech prompt.
+Emit independent v3 tensor programs with a named prompt processor, tokenizer
+and buffered audio interfaces. The base program exposes WAV, PCM16 and
+float32 delivery of one waveform. The other packages exercise selection
+among multiple waveforms and processors.
 
 Contract exercised by the runtime tests:
 
@@ -35,7 +22,6 @@ from __future__ import annotations
 
 import argparse
 import json
-import shutil
 from pathlib import Path
 
 import numpy as np
@@ -78,23 +64,10 @@ def save_model(model: ir.Model, path: Path) -> None:
     onnx.checker.check_model(ir.to_proto(model))
 
 
-def build_vocoder(path: Path) -> None:
-    """prompt_tokens[batch, seq] (int64) -> audio[batch, 2, SAMPLES] (float32)."""
-    _build_vocoder(path, dual_output=False)
-
-
-def build_dual_output_vocoder(path: Path) -> None:
-    """prompt_tokens -> audio[batch, 2, SAMPLES] and waveform[batch, 1, SAMPLES].
-
-    The stereo ``audio`` and the mono ``waveform`` (channel 0 alone) are two
-    distinct declared outputs. Fixtures use them to exercise resolution when a
-    workflow declares more than one ``role: audio`` output.
-    """
-    _build_vocoder(path, dual_output=True)
-
-
 def _build_vocoder(path: Path, *, dual_output: bool) -> None:
-    prompt_tokens = tensor_value("prompt_tokens", ir.DataType.INT64, ["batch", "sequence"])
+    prompt_tokens = tensor_value(
+        "prompt_tokens", ir.DataType.INT64, ["batch", "sequence"]
+    )
 
     ramp = constant(
         "ramp",
@@ -107,7 +80,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
     amplitude1 = constant("amplitude1", np.array(0.4, dtype=np.float32))
     unsqueeze_axes = constant("unsqueeze_axes", np.array([2], dtype=np.int64))
     # ReduceMean moved `axes` from an attribute to an input in opset 18, so the
-    # reduced axis is supplied as an int64 tensor input (opset-24 schema).
+    # reduced axis is supplied as an int64 tensor input (opset-29 schema).
     reducemean_axes = constant("reducemean_axes", np.array([1], dtype=np.int64))
 
     # Reduce the prompt tokens to a per-row scalar so the emitted waveform is a
@@ -178,7 +151,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
 
     if dual_output:
         # Expose channel 0 alone as a second, mono [batch, 1, SAMPLES] output so
-        # a workflow can declare two distinct role: audio outputs.
+        # a workflow can publish two independently selectable waveforms.
         waveform = node("Identity", [channel0.outputs[0]], "waveform")
         waveform.outputs[0].type = ir.TensorType(ir.DataType.FLOAT)
         waveform.outputs[0].shape = ir.Shape(["batch", 1, SAMPLES])
@@ -189,7 +162,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
         [prompt_tokens],
         outputs,
         nodes=nodes,
-        opset_imports={"": 24},
+        opset_imports={"": 29},
         name="tiny_speech_wav_vocoder",
     )
     save_model(
@@ -278,286 +251,111 @@ TOKENIZER = {
     },
 }
 
-METADATA = f"""\
-schema_version: v2
-pipeline:
-  workflow:
-    manifest:
-      adapter_abis:
-        onnx-genai.text-assembly: '1'
-      capabilities:
-      - workflow_ssa
-      - linear_effects
-      - typed_emit
-    inputs:
-      request.prompt_tokens:
-        contract:
-          dtype: int64
-          rank: 2
-          shape:
-          - batch
-          - sequence_length
-          batch_layout:
-            kind: request_aligned
-            axis: 0
-        role:
-          kind: runtime
-          version: '1.0'
-          role: prompt_tokens
-        source:
-          kind: request
-        required: true
-    outputs:
-      audio:
-        contract:
-          dtype: float32
-          rank: 3
-          shape:
-          - batch
-          - {CHANNELS}
-          - samples
-          batch_layout:
-            kind: request_aligned
-            axis: 0
-        role: audio
-        stage: pre_adapter
-        media:
-          container: wav
-          encoding: pcm_s16_le
-          sample_rate_hz: {TARGET_SAMPLE_RATE}
-          source_sample_rate_hz: {SOURCE_SAMPLE_RATE}
-          channels: {CHANNELS}
-          delivery: buffered
-    components:
-      vocoder:
-        implementation:
-          kind: onnx
-          artifact: vocoder/model.onnx.textproto
-      speech_text_assembly:
-        implementation:
-          kind: adapter
-          abi: onnx-genai.text-assembly
-          version: '1'
-          artifact: speech_processor.json
-        contract:
-          id: onnx-genai.text-assembly
-          version: '1'
-    steps:
-    - kind: invoke
-      component: vocoder
-      inputs:
-        prompt_tokens: request.prompt_tokens
-      outputs:
-        audio: speech.audio
-    - kind: emit
-      value: speech.audio
-      output: audio
-      mode: replace
-package:
-  tokenizer:
-    algorithm: bpe
-    vocab_size: 32000
-    byte_level: true
-    special_tokens:
-      bos:
-        id: 2
-        content: <bos>
-      eos:
-        id: 3
-        content: <eos>
-"""
+
+def audio_view(
+    output: str,
+    channels: int,
+    rate: int,
+    source: int,
+    container: str = "wav",
+    encoding: str = "pcm_s16_le",
+) -> dict:
+    return {
+        "program": "render",
+        "contract": "pkg.nxrt.audio@1",
+        "parameters": {
+            "output": output,
+            "delivery": "buffered",
+            "channels": channels,
+            "sample_rate_hz": rate,
+            "source_sample_rate_hz": source,
+            "container": container,
+            "encoding": encoding,
+        },
+    }
 
 
-_MANIFEST_AND_INPUTS = """\
-schema_version: v2
-pipeline:
-  workflow:
-    manifest:
-      adapter_abis:
-        onnx-genai.text-assembly: '1'
-      capabilities:
-      - workflow_ssa
-      - linear_effects
-      - typed_emit
-    inputs:
-      request.prompt_tokens:
-        contract:
-          dtype: int64
-          rank: 2
-          shape:
-          - batch
-          - sequence_length
-          batch_layout:
-            kind: request_aligned
-            axis: 0
-        role:
-          kind: runtime
-          version: '1.0'
-          role: prompt_tokens
-        source:
-          kind: request
-        required: true
-"""
-
-_PACKAGE_FOOTER = """\
-package:
-  tokenizer:
-    algorithm: bpe
-    vocab_size: 32000
-    byte_level: true
-    special_tokens:
-      bos:
-        id: 2
-        content: <bos>
-      eos:
-        id: 3
-        content: <eos>
-"""
-
-# Media contract fragments (indented for the `media:` block of an output).
-_COMPAT_STEREO_MEDIA = (
-    "          container: wav\n"
-    "          encoding: pcm_s16_le\n"
-    "          sample_rate_hz: 24000\n"
-    "          source_sample_rate_hz: 24000\n"
-    "          channels: 2\n"
-    "          delivery: buffered\n"
-)
-_COMPAT_MONO_MEDIA = (
-    "          container: wav\n"
-    "          encoding: pcm_s16_le\n"
-    "          sample_rate_hz: 16000\n"
-    "          source_sample_rate_hz: 16000\n"
-    "          channels: 1\n"
-    "          delivery: buffered\n"
-)
-# Incompatible: a raw float32 PCM stream, not a buffered PCM16 WAV.
-_INCOMPAT_STEREO_MEDIA = (
-    "          container: raw\n"
-    "          encoding: pcm_f32_le\n"
-    "          sample_rate_hz: 24000\n"
-    "          channels: 2\n"
-    "          delivery: buffered\n"
-)
-
-_VOCODER_COMPONENT = (
-    "      vocoder:\n"
-    "        implementation:\n"
-    "          kind: onnx\n"
-    "          artifact: vocoder/model.onnx.textproto\n"
-)
-
-
-def _audio_output_block(name: str, channels: int, media: str) -> str:
-    return (
-        f"      {name}:\n"
-        "        contract:\n"
-        "          dtype: float32\n"
-        "          rank: 3\n"
-        "          shape:\n"
-        "          - batch\n"
-        f"          - {channels}\n"
-        "          - samples\n"
-        "          batch_layout:\n"
-        "            kind: request_aligned\n"
-        "            axis: 0\n"
-        "        role: audio\n"
-        "        stage: pre_adapter\n"
-        "        media:\n"
-    ) + media
-
-
-def _adapter_component(name: str) -> str:
-    return (
-        f"      {name}:\n"
-        "        implementation:\n"
-        "          kind: adapter\n"
-        "          abi: onnx-genai.text-assembly\n"
-        "          version: '1'\n"
-        "          artifact: speech_processor.json\n"
-        "        contract:\n"
-        "          id: onnx-genai.text-assembly\n"
-        "          version: '1'\n"
-    )
-
-
-def _invoke_step(*, dual: bool) -> str:
-    outputs = "        audio: speech.audio\n"
-    if dual:
-        outputs += "        waveform: speech.waveform\n"
-    return (
-        "    - kind: invoke\n"
-        "      component: vocoder\n"
-        "      inputs:\n"
-        "        prompt_tokens: request.prompt_tokens\n"
-        "      outputs:\n"
-    ) + outputs
-
-
-def _emit_step(value: str, output: str) -> str:
-    return f"    - kind: emit\n      value: {value}\n      output: {output}\n      mode: replace\n"
-
-
-def _document(outputs_block: str, components_block: str, steps_block: str) -> str:
-    return (
-        _MANIFEST_AND_INPUTS
-        + "    outputs:\n"
-        + outputs_block
-        + "    components:\n"
-        + components_block
-        + "    steps:\n"
-        + steps_block
-        + _PACKAGE_FOOTER
-    )
-
-
-# Two role: audio outputs where the map-first output (`audio`) is an incompatible
-# raw float stream and only the second (`waveform`) is a compatible buffered
-# PCM16 WAV. Resolution must bind and encode exactly `waveform`.
-MIXED_METADATA = _document(
-    _audio_output_block("audio", CHANNELS, _INCOMPAT_STEREO_MEDIA)
-    + _audio_output_block("waveform", 1, _COMPAT_MONO_MEDIA),
-    _VOCODER_COMPONENT + _adapter_component("speech_text_assembly"),
-    _invoke_step(dual=True)
-    + _emit_step("speech.audio", "audio")
-    + _emit_step("speech.waveform", "waveform"),
-)
-
-# Two compatible role: audio outputs. Resolution is ambiguous and must fail
-# closed at load time.
-TWO_AUDIO_METADATA = _document(
-    _audio_output_block("audio", CHANNELS, _COMPAT_STEREO_MEDIA)
-    + _audio_output_block("waveform", 1, _COMPAT_MONO_MEDIA),
-    _VOCODER_COMPONENT + _adapter_component("speech_text_assembly"),
-    _invoke_step(dual=True)
-    + _emit_step("speech.audio", "audio")
-    + _emit_step("speech.waveform", "waveform"),
-)
-
-# One compatible audio output but two text-assembly components. Resolution of the
-# processor is ambiguous and must fail closed at load time.
-TWO_ADAPTERS_METADATA = _document(
-    _audio_output_block("audio", CHANNELS, _COMPAT_STEREO_MEDIA),
-    _VOCODER_COMPONENT
-    + _adapter_component("speech_text_assembly")
-    + _adapter_component("speech_text_assembly_alt"),
-    _invoke_step(dual=False) + _emit_step("speech.audio", "audio"),
-)
-
-
-def _write_package(output: Path, metadata: str, *, dual_output: bool) -> None:
-    if output.exists():
-        shutil.rmtree(output)
-    output.mkdir(parents=True)
+def document(*, dual_output: bool, stereo_wav: bool, second_processor: bool) -> dict:
+    speak = {
+        "program": "render",
+        "contract": "pkg.nxrt.text.assembly@1",
+        "parameters": {
+            "tokens": "prompt",
+            "tokenizer": "words.json",
+            "processor": "prompt.json",
+            "add_special_tokens": True,
+            "max_utf8_bytes": 8192,
+        },
+    }
+    interfaces = {"speak": speak}
+    if second_processor:
+        interfaces["alternate"] = speak
+    stereo = ("samples", CHANNELS, TARGET_SAMPLE_RATE, SOURCE_SAMPLE_RATE)
+    if stereo_wav:
+        interfaces["download"] = audio_view(*stereo)
+        interfaces["speaker"] = audio_view(*stereo, "raw")
+    interfaces["edit"] = audio_view(*stereo, "raw", "pcm_f32_le")
+    ports = {"audio": "samples"}
+    channels = {"samples": CHANNELS}
     if dual_output:
-        build_dual_output_vocoder(output / "vocoder" / "model.onnx.textproto")
-    else:
-        build_vocoder(output / "vocoder" / "model.onnx.textproto")
-    (output / "inference_metadata.yaml").write_text(metadata)
-    (output / "speech_processor.json").write_text(
-        json.dumps(SPEECH_PROCESSOR, indent=2) + "\n"
+        ports["waveform"] = "mono"
+        channels["mono"] = 1
+        interfaces["voice"] = audio_view("mono", 1, 16000, 16000)
+    invoke = {
+        "component": "sound",
+        "inputs": {"prompt_tokens": "prompt"},
+        "outputs": {port: f"result.{name}" for port, name in ports.items()},
+    }
+    return {
+        "schema_version": "v3",
+        "default": "render",
+        "components": {"sound": {"graph": "render.onnx.textproto"}},
+        "programs": {
+            "render": {
+                "inputs": {
+                    "prompt": {"dtype": "int64", "shape": ["batch", "sequence"]}
+                },
+                "outputs": {
+                    name: {"dtype": "float32", "shape": ["batch", count, SAMPLES]}
+                    for name, count in channels.items()
+                },
+                "body": [
+                    {"invoke": invoke},
+                    *[
+                        {"emit": {"output": name, "value": f"result.{name}"}}
+                        for name in ports.values()
+                    ],
+                ],
+            }
+        },
+        "interfaces": interfaces,
+    }
+
+
+def write_package(
+    output: Path,
+    *,
+    dual_output: bool = False,
+    stereo_wav: bool = True,
+    second_processor: bool = False,
+) -> None:
+    metadata = document(
+        dual_output=dual_output,
+        stereo_wav=stereo_wav,
+        second_processor=second_processor,
     )
-    (output / "tokenizer.json").write_text(json.dumps(TOKENIZER, indent=2) + "\n")
+    output.mkdir(parents=True, exist_ok=True)
+    if (output / "inference_metadata.yaml").exists():
+        raise ValueError(
+            f"{output} already declares YAML metadata, select a clean directory"
+        )
+    _build_vocoder(output / "render.onnx.textproto", dual_output=dual_output)
+    for name, data in [
+        ("prompt.json", SPEECH_PROCESSOR),
+        ("words.json", TOKENIZER),
+        ("inference_metadata.json", metadata),
+    ]:
+        (output / name).write_text(json.dumps(data, indent=2) + "\n", encoding="utf-8")
     print(f"wrote fixture to {output}")
 
 
@@ -566,21 +364,16 @@ def main() -> None:
     parser.add_argument(
         "--output",
         type=Path,
-        default=Path("tests/fixtures/onnx_genai_workflows/speech_wav"),
-        help="destination package directory for the base fixture",
+        default=Path("tests/fixtures/programs/speech_wav"),
+        help="base package directory, with three variants written alongside it",
     )
-    args = parser.parse_args()
-    base: Path = args.output
-    parent = base.parent
-
-    _write_package(base, METADATA, dual_output=False)
-    # Multi-candidate variants that exercise fail-closed admission/execution
-    # binding. They share the base fixture's generic processor and tokenizer.
-    _write_package(parent / "speech_wav_mixed_audio", MIXED_METADATA, dual_output=True)
-    _write_package(parent / "speech_wav_two_audio", TWO_AUDIO_METADATA, dual_output=True)
-    _write_package(
-        parent / "speech_wav_two_adapters", TWO_ADAPTERS_METADATA, dual_output=False
+    base = parser.parse_args().output
+    write_package(base)
+    write_package(
+        base.with_name("speech_wav_mixed_audio"), dual_output=True, stereo_wav=False
     )
+    write_package(base.with_name("speech_wav_two_audio"), dual_output=True)
+    write_package(base.with_name("speech_wav_two_adapters"), second_processor=True)
 
 
 if __name__ == "__main__":

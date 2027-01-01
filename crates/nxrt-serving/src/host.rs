@@ -229,6 +229,13 @@ impl Selected {
     pub fn descriptor(&self) -> &Descriptor {
         self.selection.descriptor()
     }
+    /// Select a unique buffered audio view before allocating a resident.
+    pub fn buffered_audio_interface(
+        &self,
+        format: nxrt_engine::AudioOutputFormat,
+    ) -> Result<String> {
+        self.selection.buffered_audio_interface(format)
+    }
     async fn install<T: Send + 'static>(
         self,
         prepare: impl FnOnce(Selection) -> Result<T> + Send + 'static,

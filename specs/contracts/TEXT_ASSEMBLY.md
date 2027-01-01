@@ -55,3 +55,9 @@ PreparedModel.render_audio take an explicit audio interface on the same
 program and a separate byte budget. The output must be a host float32
 tensor with shape [1, channels, samples]. The byte budget limits encoding
 after execution. It does not roll back an already committed program.
+
+For automatic selection, call `buffered_audio_interface(format)` on the
+Rust SDK selection or Model Host selection before preparation. The selected
+text program must expose exactly one matching buffered audio interface.
+Pass its name to `render_audio` after preparation. An explicit name resolves
+ambiguity. An interface declared on a sibling program cannot supply a format.
