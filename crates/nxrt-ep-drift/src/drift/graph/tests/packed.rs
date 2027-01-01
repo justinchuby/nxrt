@@ -764,3 +764,133 @@ fn metal_packed_swish_matches_intermediate_rounding() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+fn routed_bank_graph(dtype: DataType, transposed: bool, k: usize, n: usize) -> (Graph, ValueId) {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let shape = if transposed { [2, n, k] } else { [2, k, n] };
+    let x = g.create_value(DataType::Float32, static_shape([2, k]));
+    let raw = g.create_value(dtype, static_shape(shape));
+    let bank = g.create_value(DataType::Float32, static_shape(shape));
+    let ids = g.create_value(DataType::Int64, static_shape([2, 2]));
+    let y = g.create_value(DataType::Float32, static_shape([2, 2, n]));
+    g.set_inputs(vec![x, raw, ids]);
+    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![bank]);
+    cast.attributes.insert(
+        "to".into(),
+        Attribute::Int(DataType::Float32.to_onnx().into()),
+    );
+    g.insert_node(cast);
+    let mut projection = Node::new(
+        NodeId(0),
+        "GroupedMatMul",
+        vec![Some(x), Some(bank), Some(ids)],
+        vec![y],
+    );
+    projection
+        .attributes
+        .insert("transB".into(), Attribute::Int(i64::from(transposed)));
+    g.insert_node(projection);
+    g.set_outputs(vec![y]);
+    (g, bank)
+}
+
+#[test]
+fn routed_bank_requires_exclusive_weight_uses() {
+    let (mut g, bank) = routed_bank_graph(DataType::BFloat16, true, 264, 4);
+    let y = g.outputs()[0];
+    assert_eq!(
+        plan::grouped_bank_casts(&g).get(&bank),
+        Some(&g.inputs()[1])
+    );
+    g.add_output(bank);
+    assert!(plan::grouped_bank_casts(&g).is_empty());
+    let copy = g.create_value(DataType::Float32, nxrt_ir::static_shape([2, 4, 264]));
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Identity",
+        vec![Some(bank)],
+        vec![copy],
+    ));
+    g.set_outputs(vec![y, copy]);
+    assert!(plan::grouped_bank_casts(&g).is_empty());
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_routed_half_banks_match_scalar() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+    use nxrt_ir::DeviceId;
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    for (dtype, transposed, k, n) in [
+        (DataType::BFloat16, true, 264, 8),
+        (DataType::BFloat16, false, 13, 3),
+        (DataType::Float16, true, 17, 5),
+    ] {
+        let (g, _) = routed_bank_graph(dtype, transposed, k, n);
+        let kernel = prepare(backend.primitive_api.clone(), &g)?;
+        let cpu = DeviceId::cpu();
+        let x: Vec<f32> = (0..2 * k).map(|i| (i % 17) as f32 - 8.).collect();
+        let values = [-2., -1., 0., 1., 2.];
+        let bits = if dtype == DataType::BFloat16 {
+            [0xc000u16, 0xbf80, 0, 0x3f80, 0x4000]
+        } else {
+            [0xc000, 0xbc00, 0, 0x3c00, 0x4000]
+        };
+        let weights: Vec<_> = (0..2 * k * n).map(|i| bits[i % 5]).collect();
+        let (h, w) = if transposed { (n, k) } else { (k, n) };
+        for ids in [[1i64, 0, 0, 1], [0, 0, 1, 1]] {
+            let mut out = vec![f32::NAN; 4 * n];
+            kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(x.as_ptr().cast()),
+                        DataType::Float32,
+                        &[2, k],
+                        &[k as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(weights.as_ptr().cast()),
+                        dtype,
+                        &[2, h, w],
+                        &[(k * n) as i64, w as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(ids.as_ptr().cast()),
+                        DataType::Int64,
+                        &[2, 2],
+                        &[2, 1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(out.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 2, n],
+                    &[(2 * n) as i64, n as i64, 1],
+                    cpu,
+                )],
+            )?;
+            for (i, &actual) in out.iter().enumerate() {
+                let route = i / n;
+                let expected: f32 = (0..k)
+                    .map(|j| {
+                        let offset = ids[route] as usize * k * n
+                            + if transposed {
+                                (i % n) * k + j
+                            } else {
+                                j * n + i % n
+                            };
+                        x[route / 2 * k + j] * values[offset % 5]
+                    })
+                    .sum();
+                assert_eq!(actual, expected, "{dtype:?} {i}");
+            }
+        }
+    }
+    Ok(())
+}

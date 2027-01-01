@@ -113,39 +113,6 @@ pub(super) fn is_graph_conv_or_transpose(graph: &Graph, node: &Node) -> bool {
     true
 }
 
-fn half_conv_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
-    if graph.value(value).dtype() != DataType::Float32
-        || nxrt_optimizer::selection::observable(graph, value)
-    {
-        return None;
-    }
-    let prod_id = graph.value(value).producer()?;
-    let prod = graph.node(prod_id);
-    if !prod.is_default_domain()
-        || !crate::cast::is_f32_cast(prod, graph.effective_opset(prod)?)
-        || !prod.overload.is_empty()
-        || prod.has_runtime_artifact()
-    {
-        return None;
-    }
-    let ([Some(raw_id)], [Some(out_id)]) = (prod.inputs(), prod.outputs()) else {
-        return None;
-    };
-    if *out_id != value {
-        return None;
-    }
-    let raw_dtype = graph.value(*raw_id).dtype();
-    if !matches!(raw_dtype, DataType::BFloat16 | DataType::Float16) {
-        return None;
-    }
-    let raw_shape = logical_shape(graph, *raw_id).ok()?;
-    let numel = nxrt_ir::checked_numel(&raw_shape)?;
-    if raw_shape != logical_shape(graph, value).ok()? || numel == 0 || !numel.is_multiple_of(2) {
-        return None;
-    }
-    Some((*raw_id, raw_dtype))
-}
-
 // A two-byte prefix aligns the binding. Round the port up by one
 // int4 so the backend can use the original slab without repacking.
 // Only the logical half elements are addressed by the filter shader.
@@ -203,7 +170,7 @@ pub(super) fn float_conv_consumer(graph: &Graph, node: &Node) -> bool {
 }
 
 fn half_conv_weight_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
-    let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
+    let (raw_id, raw_dtype) = half_cast_input(graph, value)?;
     let uses = graph.uses(value);
     if uses.is_empty() {
         return None;
@@ -232,7 +199,7 @@ fn half_conv_source(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)
     if let Some(found) = half_conv_weight_source(graph, value) {
         return Some(found);
     }
-    let (raw_id, raw_dtype) = half_conv_cast_input(graph, value)?;
+    let (raw_id, raw_dtype) = half_cast_input(graph, value)?;
     let uses = graph.uses(value);
     if uses.is_empty() {
         return None;

@@ -138,6 +138,7 @@ pub(in crate::drift::graph) fn lowered(
     let order = graph
         .topological_order()
         .map_err(|e| invalid(format!("Invalid lowered graph order: {e:?}")))?;
+    let mut layout = Layout::new(graph, &order, subgroup)?;
     let packed = packed_attention_casts(graph);
     let filters = half_conv_weight_casts(graph);
     let mut steps = Vec::with_capacity(order.len());
@@ -146,7 +147,7 @@ pub(in crate::drift::graph) fn lowered(
     for &anchor in &order {
         let n = graph.node(anchor);
         if fixed_parameter(graph, n)
-            || matches!(n.outputs(), [Some(id)] if packed.contains_key(id) || filters.contains_key(id))
+            || matches!(n.outputs(), [Some(id)] if packed.contains_key(id) || filters.contains_key(id) || layout.grouped_banks.contains_key(id))
         {
             continue;
         }
@@ -177,7 +178,6 @@ pub(in crate::drift::graph) fn lowered(
         };
         steps.push(Step { anchor, op });
     }
-    let mut layout = Layout::new(graph, &order, subgroup)?;
     if recurrent {
         layout.recurrent_layouts = recurrent_boundary_layouts(graph, subgroup)?;
     }

@@ -958,3 +958,36 @@ pub(super) fn recurrent_gate_transposes(
     }
     Ok(gates)
 }
+
+pub(super) fn half_cast_input(graph: &Graph, value: ValueId) -> Option<(ValueId, DataType)> {
+    if graph.value(value).dtype() != DataType::Float32
+        || nxrt_optimizer::selection::observable(graph, value)
+    {
+        return None;
+    }
+    let prod_id = graph.value(value).producer()?;
+    let prod = graph.node(prod_id);
+    if !prod.is_default_domain()
+        || !crate::cast::is_f32_cast(prod, graph.effective_opset(prod)?)
+        || !prod.overload.is_empty()
+        || prod.has_runtime_artifact()
+    {
+        return None;
+    }
+    let ([Some(raw_id)], [Some(out_id)]) = (prod.inputs(), prod.outputs()) else {
+        return None;
+    };
+    if *out_id != value {
+        return None;
+    }
+    let raw_dtype = graph.value(*raw_id).dtype();
+    if !matches!(raw_dtype, DataType::BFloat16 | DataType::Float16) {
+        return None;
+    }
+    let raw_shape = logical_shape(graph, *raw_id).ok()?;
+    let numel = nxrt_ir::checked_numel(&raw_shape)?;
+    if raw_shape != logical_shape(graph, value).ok()? || numel == 0 || !numel.is_multiple_of(2) {
+        return None;
+    }
+    Some((*raw_id, raw_dtype))
+}

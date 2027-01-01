@@ -82,6 +82,7 @@ impl Emitter<'_, '_> {
                 .flatten();
             let id = index_source
                 .or_else(|| self.plan.packed_update_casts.get(&id))
+                .or_else(|| self.plan.grouped_banks.get(&id))
                 .or_else(|| {
                     (node.is_default_domain() && node.op_type == "Conv" && matches!(index, 1 | 2))
                         .then(|| self.plan.half_conv_casts.get(&id))
@@ -173,6 +174,11 @@ impl Emitter<'_, '_> {
             if crate::grouped_matmul::matches(node) {
                 let (value, check) = crate::grouped_matmul::emit_graph(
                     &mut self.builder,
+                    self.plan.subgroup && crate::drift::builder::supports_x(self.device_info, 32),
+                    self.plan
+                        .grouped_banks
+                        .get(&ids[1])
+                        .map(|&id| graph.value(id).dtype()),
                     node,
                     version,
                     &inputs,
