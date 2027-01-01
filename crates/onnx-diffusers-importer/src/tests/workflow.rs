@@ -3,6 +3,7 @@ mod control;
 mod inpaint;
 mod isolation;
 mod precision;
+mod sampler;
 mod traces;
 mod volume;
 use super::*;
@@ -22,6 +23,14 @@ fn workflow_product(
         panic!("expected a workflow")
     };
     *product
+}
+
+fn import_token_pipeline(
+    root: &Path,
+    admission: Arc<dyn nxrt_loader::ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>> {
+    crate::import_token_pipeline(root, admission, options).map(workflow_product)
 }
 
 fn import_diffusers(
@@ -309,14 +318,7 @@ fn native_token_pipeline() -> Result<()> {
         let root = snapshot(xl);
         let path = root.path();
         if steps == 5 {
-            let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
-            index["scheduler"] = json!(["diffusers", "PNDMScheduler"]);
-            write(path, "model_index.json", index);
-            write(
-                path,
-                "scheduler/scheduler_config.json",
-                json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
-            );
+            set_pndm(path)?;
             let inventory = inspect_diffusers(path, Limits::default())?;
             let schedule = inventory.schedule(steps, None)?;
             assert_eq!(
@@ -3542,5 +3544,17 @@ fn flow_text_lengths_match_fixed_tokenizers_and_preserve_eos() -> Result<()> {
         assert!(engine.native_component_run_count().unwrap() <= before + 1);
     }
     assert_eq!(baseline, render(&mut engine, seeded()?)?);
+    Ok(())
+}
+
+fn set_pndm(path: &Path) -> Result<()> {
+    let mut index: Value = read_json(&path.join("model_index.json"), Limits::default())?;
+    index["scheduler"] = json!(["diffusers", "PNDMScheduler"]);
+    write(path, "model_index.json", index);
+    write(
+        path,
+        "scheduler/scheduler_config.json",
+        json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
+    );
     Ok(())
 }

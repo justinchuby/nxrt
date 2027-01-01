@@ -226,12 +226,10 @@ impl MediaArgs {
     ) -> Result<nxrt_engine::application::Inputs> {
         use nxrt_engine::application::{Argument, Inputs, Tensor};
         ensure!(
-            self.control_image.is_empty()
-                && self.mask_image.is_empty()
-                && (conditioned
-                    || (self.negative_prompt.is_none()
-                        && self.t5_tokens.is_none()
-                        && self.start_sample.is_none()))
+            (conditioned
+                || (self.negative_prompt.is_none()
+                    && self.t5_tokens.is_none()
+                    && self.start_sample.is_none()))
                 && self.decode_batch_size.is_none(),
             "unsupported media controls for the selected sampling program"
         );
@@ -308,6 +306,13 @@ impl MediaArgs {
                     &[self.class_label.len()],
                     &self.class_label,
                 )?),
+            );
+        }
+        if let Some(scale) = self.control_scale {
+            ensure!(scale.is_finite(), "--control-scale requires a finite value");
+            inputs.insert(
+                "control_scale".into(),
+                Argument::Tensor(Tensor::from_f32(&[], &[scale])?),
             );
         }
         if let Some(strength) = self.strength {
@@ -625,12 +630,28 @@ pub(super) fn render(
                 read_media_tensor(path, "source_latent", "--source-latent", &contract)?,
             )?;
         }
-        if !options.source_image.is_empty() {
-            ensure!(
-                app.io().inputs.contains_key("source_image"),
-                "select an image edit program for --source-image"
-            );
-            add_source("source_image", source_pixels(&options.source_image, false)?)?;
+        for (paths, key, flag, gray) in [
+            (
+                &options.source_image,
+                "source_image",
+                "--source-image",
+                false,
+            ),
+            (
+                &options.control_image,
+                "control_image",
+                "--control-image",
+                false,
+            ),
+            (&options.mask_image, "mask", "--mask-image", true),
+        ] {
+            if !paths.is_empty() {
+                ensure!(
+                    app.io().inputs.contains_key(key),
+                    "{entry} does not accept {flag}, select an interface with a {key} input"
+                );
+                add_source(key, source_pixels(paths, gray)?)?;
+            }
         }
         profile.phase("model load", start.elapsed());
         let start = Instant::now();
@@ -915,6 +936,14 @@ mod tests {
         assert!(
             matches!(&inputs["height"],Argument::Tensor(t) if t.dtype==DataType::Int64 && t.shape.is_empty())
         );
+        args.control_scale = Some(f32::NAN);
+        assert!(args.sampling_inputs(None, None, true).is_err());
+        args.control_scale = Some(0.0);
+        assert!(
+            args.sampling_inputs(None, None, true)?
+                .contains_key("control_scale")
+        );
+        args.control_scale = None;
         args.class_label = vec![2, 7];
         args.guidance_scale = Some(2.5);
         let labels = args.sampling_inputs(None, None, false)?;

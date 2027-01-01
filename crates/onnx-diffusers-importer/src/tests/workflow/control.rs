@@ -1,3 +1,4 @@
+use super::sampler::{Request, sampler};
 use super::*;
 
 fn adapter(path: &Path) -> Result<TempDir> {
@@ -47,68 +48,105 @@ fn adapter(path: &Path) -> Result<TempDir> {
 
 #[test]
 fn controlnet_reuses_image_and_preserves_zero_scale() -> Result<()> {
-    let root = snapshot(false);
-    let path = root.path();
-    write_clip_tokenizers(path)?;
-    let control = adapter(path)?;
-    let options = || {
-        let mut o = media_options(NoiseInput::Supplied, 1, 3);
-        o.guidance_scale = Some(7.5);
-        o.max_output_pixels = 120;
-        o
-    };
-    let model = import_controlnet(path, control.path(), Arc::new(Admission), options())?;
-    let mut engine = package(control.path(), model)?;
-    let mut base = package(
-        path,
-        import_diffusers(path, Arc::new(Admission), options())?,
-    )?;
-    for (b, h, w, guidance) in [(1, 3, 5, 7.5), (2, 5, 3, 1.)] {
-        let request = || -> Result<_> {
-            Ok(
-                PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
-                    "ab".into(),
-                )))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&data((b * 4 * h * w) as usize), &[b, 4, h, w])?,
-                )
-                .with_input("guidance_scale", Tensor::from_slice_f32(&[guidance], &[])?),
-            )
+    for multistep in [false, true] {
+        let root = snapshot(false);
+        if multistep {
+            set_pndm(root.path())?;
+        }
+        let path = root.path();
+        write_clip_tokenizers(path)?;
+        let control = adapter(path)?;
+        let options = || {
+            let mut o = media_options(NoiseInput::Supplied, 1, if multistep { 5 } else { 3 });
+            o.guidance_scale = Some(7.5);
+            o.max_output_pixels = 120;
+            o
         };
-        let controlled = |scale, pixel| -> Result<_> {
-            Ok(request()?
-                .with_input(
-                    "control_image",
-                    Tensor::from_slice_f32(
-                        &vec![pixel; (b * 12 * h * w) as usize],
-                        &[b, 3, h * 2, w * 2],
-                    )?,
-                )
-                .with_input("control_scale", Tensor::from_slice_f32(&[scale], &[])?))
+        let DiffusersExport::Program(model) =
+            import_controlnet(path, control.path(), Arc::new(Admission), options())?
+        else {
+            panic!("expected V3")
         };
-        let image = |e: &mut Engine, req| -> Result<_> {
-            Ok(e.run_pipeline_outputs(req)?
+        let mut engine = sampler(control.path(), *model)?;
+        let mut base = package(
+            path,
+            import_diffusers(path, Arc::new(Admission), options())?,
+        )?;
+        for (b, h, w, guidance) in [(1, 3, 5, 7.5), (2, 5, 3, 1.)] {
+            let request = || -> Result<_> {
+                Ok(Request::text("ab".into())
+                    .with_input(
+                        "noise",
+                        Tensor::from_slice_f32(&data((b * 4 * h * w) as usize), &[b, 4, h, w])?,
+                    )
+                    .with_input("guidance_scale", Tensor::from_slice_f32(&[guidance], &[])?))
+            };
+            let controlled = |scale, pixel| -> Result<_> {
+                Ok(request()?
+                    .with_input(
+                        "control_image",
+                        Tensor::from_slice_f32(
+                            &vec![pixel; (b * 12 * h * w) as usize],
+                            &[b, 3, h * 2, w * 2],
+                        )?,
+                    )
+                    .with_input("control_scale", Tensor::from_slice_f32(&[scale], &[])?))
+            };
+            let image =
+                |e: &mut sampler::Sampler, req| -> Result<_> { Ok(e.run(req)?.to_vec_f32()?) };
+            assert!(image(&mut engine, request()?).is_err());
+            let bad = request()?.with_input(
+                "control_image",
+                Tensor::from_slice_f32(&[0.; 12], &[1, 3, 2, 2])?,
+            );
+            assert!(image(&mut engine, bad).is_err());
+            let original = base
+                .run_pipeline_outputs(
+                    PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(
+                        "ab".into(),
+                    )))
+                    .with_input(
+                        "noise",
+                        Tensor::from_slice_f32(&data((b * 4 * h * w) as usize), &[b, 4, h, w])?,
+                    )
+                    .with_input("guidance_scale", Tensor::from_slice_f32(&[guidance], &[])?),
+                )?
                 .aggregate("image")
                 .unwrap()
-                .to_vec_f32()?)
-        };
-        assert!(image(&mut engine, request()?).is_err());
-        let bad = request()?.with_input(
-            "control_image",
-            Tensor::from_slice_f32(&[0.; 12], &[1, 3, 2, 2])?,
-        );
-        assert!(image(&mut engine, bad).is_err());
-        let original = image(&mut base, request()?)?;
-        assert_eq!(image(&mut engine, controlled(0., 0.25)?)?, original);
-        let altered = image(&mut engine, controlled(1., 0.25)?)?;
-        assert_ne!(altered, original);
-        assert_ne!(image(&mut engine, controlled(1., 0.75)?)?, altered);
-        let counts = engine.component_invocations();
-        assert_eq!(counts["control_image_encoder"], 1);
-        assert_eq!(counts["control_rows"], 1);
-        assert_eq!(counts["controlnet"], counts["unet"]);
-        assert_eq!(counts["unet"], 3);
+                .to_vec_f32()?;
+            assert_eq!(image(&mut engine, controlled(0., 0.25)?)?, original);
+            let altered = image(&mut engine, controlled(1., 0.25)?)?;
+            assert_ne!(altered, original);
+            assert_ne!(image(&mut engine, controlled(1., 0.75)?)?, altered);
+            let counts = engine.component_invocations();
+            assert_eq!(counts["control_image_encoder"], 1);
+            assert_eq!(counts["control_rows"], 1);
+            assert_eq!(counts["controlnet"], counts["unet"]);
+            assert_eq!(counts["unet"], if multistep { 6 } else { 3 });
+            let seeded = || -> Result<_> {
+                let mut req = controlled(1., 0.25)?;
+                req.inputs.remove("noise");
+                Ok(req.with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                ))
+            };
+            let first = image(&mut engine, seeded()?)?;
+            assert_eq!(engine.component_invocations()["draw_noise"], 1);
+            assert!(
+                image(
+                    &mut engine,
+                    seeded()?.with_input("width", Tensor::from_slice_i64(&[1], &[])?)
+                )
+                .is_err()
+            );
+            assert_eq!(first, image(&mut engine, seeded()?)?);
+            assert_eq!(altered, image(&mut engine, controlled(1., 0.25)?)?);
+        }
     }
     Ok(())
 }

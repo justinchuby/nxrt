@@ -372,9 +372,10 @@ RGB ControlNetModel directory, and `NoiseInput::Supplied`. Both checkpoints
 must have matching encoder layouts and storage precision. This profile
 supports single spatial ControlNets such as SD 1.5 Canny and Depth.
 
-Load the resulting package with `Engine::from_dir`. Pass the prompt, a seed
-or latent noise and `control_image` as FP32 [B,3,H,W] in [0,1] to one
-`run_pipeline_outputs` call. Supply the actual control map. The caller
+The importer returns `DiffusersExport::Program`. Publish it with
+`nxrt_model_io::program::write`. Select `seeded` or `supplied` with
+`ApplicationModel::open_tensors` and bind the prompt adapter's token rows,
+a seed or latent noise and `control_image` as FP32 [B,3,H,W] in [0,1]. Supply the actual control map. The caller
 computes edges or depth before the request. Optional FP32 scalar
 `control_scale` defaults to 1. Zero removes the residual contribution.
 The control image sets the requested batch and spatial dimensions.
@@ -397,7 +398,9 @@ nxrt generate ./inpaint "a sailboat" --source-image ./lake.png --mask-image ./ma
 For a nine-channel `StableDiffusionInpaintPipeline` or
 `StableDiffusionXLInpaintPipeline`, pass a prompt, FP32 `source_image`
 [B,3,H,W] in [0,1], FP32 `mask` [B,1,H,W] and a seed or latent noise to
-the metadata pipeline. Values at or above 0.5 select pixels to repaint.
+the `seeded` or `supplied` V3 program. The token-only importer accepts
+explicit CLIP rows. The text importer publishes an optional prompt
+interface per tower. Values at or above 0.5 select pixels to repaint.
 The mask and image must have matching batch and spatial dimensions.
 
 The workflow encodes the masked image once using the VAE posterior mode.

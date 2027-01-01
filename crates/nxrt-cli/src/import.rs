@@ -402,7 +402,9 @@ impl DiffusionArgs {
         format: ModelFormat,
         mode: WeightExport,
     ) -> anyhow::Result<()> {
-        use onnx_diffusers_importer::{NoiseInput, TokenPipelineOptions, import_with_audio_limit};
+        use onnx_diffusers_importer::{
+            DiffusersExport, NoiseInput, TokenPipelineOptions, import_with_audio_limit,
+        };
         let options = TokenPipelineOptions {
             noise: self.edit_strength.map_or(NoiseInput::Supplied, |strength| {
                 NoiseInput::ImageEdit { strength }
@@ -425,7 +427,7 @@ impl DiffusionArgs {
             t5_tokens: self.t5_tokens,
             guidance_scale: self.guidance_scale,
         };
-        let model = if let Some(frames) = self.latent_frames {
+        let export = if let Some(frames) = self.latent_frames {
             // The serialized fast UMT5 tokenizer exceeds the CLIP JSON budget.
             let mut options = options;
             options.config_limits.max_config_bytes = 32 << 20;
@@ -447,18 +449,18 @@ impl DiffusionArgs {
                 options,
             )?
         } else {
-            use onnx_diffusers_importer::DiffusersExport;
-            match import_with_audio_limit(
+            import_with_audio_limit(
                 source,
                 mapping_budget(),
                 options,
                 self.max_audio_samples.map(Into::into),
-            )? {
-                DiffusersExport::Workflow(model) => *model,
-                DiffusersExport::Program(model) => {
-                    anyhow::ensure!(self.frames.is_none(), "--frames requires a video workflow");
-                    return nxrt_model_io::program::write(&model, dir, format, mode);
-                }
+            )?
+        };
+        let model = match export {
+            DiffusersExport::Workflow(model) => *model,
+            DiffusersExport::Program(model) => {
+                anyhow::ensure!(self.frames.is_none(), "--frames requires a video workflow");
+                return nxrt_model_io::program::write(&model, dir, format, mode);
             }
         };
         if self.frames.is_some() {

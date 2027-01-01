@@ -230,7 +230,7 @@ pub fn import_token_pipeline(
     root: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     o: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     assemble(root, admission, o, false, None)
 }
 
@@ -268,7 +268,6 @@ pub fn import_with_audio_limit(
         max_audio_samples.is_none() || class == "DanceDiffusionPipeline",
         "an audio sample limit requires DanceDiffusionPipeline"
     );
-    let workflow = |model| DiffusersExport::Workflow(Box::new(model));
     if class == "CogVideoXPipeline" {
         return video::assemble(root, video::Captions::Prompt(None), admission, options)
             .map(|model| DiffusersExport::Program(Box::new(model)));
@@ -300,7 +299,7 @@ pub fn import_with_audio_limit(
             .map(|model| DiffusersExport::Program(Box::new(model)));
     }
     if !matches!(class, "DanceDiffusionPipeline" | "DDIMPipeline") {
-        return assemble(root, admission, options, true, None).map(workflow);
+        return assemble(root, admission, options, true, None);
     }
     ensure!(
         matches!(options.noise, NoiseInput::Supplied)
@@ -350,7 +349,7 @@ pub fn import_animatediff(
     compute: VideoCompute,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     assemble(
         root,
         admission,
@@ -372,7 +371,7 @@ pub fn import_controlnet(
     control: &Path,
     admission: Arc<dyn ExternalMappingAdmission>,
     options: TokenPipelineOptions,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     assemble(
         root,
         admission,
@@ -400,7 +399,7 @@ fn assemble(
     mut o: TokenPipelineOptions,
     with_assets: bool,
     adapter: Option<Adapter<'_>>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<DiffusersExport> {
     let i = inspect_diffusers(root, o.config_limits)?;
     let (motion, control) = match adapter {
         Some(Adapter::Motion(dir, compute)) => (Some((dir, compute)), None),
@@ -608,13 +607,6 @@ fn assemble(
             step.prepare(limits, cfg, f, shared)
         }
     };
-    let prepare = |name| {
-        if i.inpaint {
-            inpaint::prepare(name)
-        } else {
-            prepare(name)
-        }
-    };
     let prep = Stage::policy("prepare", prepare_graph(guided)?);
     let mut initial = None;
     let mut frame_limit = None;
@@ -759,24 +751,6 @@ fn assemble(
         time_id_rows: (i.pipeline == Pipeline::StableDiffusionXLPipeline)
             .then_some(if dynamic_rows { 1 } else { rows }),
     });
-    let cell = state_cell(
-        if dynamic && flow {
-            let mut packed = contract("float32", &state_shape)?;
-            packed.shape[0] = TensorDimension::Symbol("image_batch".into());
-            packed.shape[1] = TensorDimension::Symbol("patches".into());
-            packed
-        } else if dynamic {
-            spatial_contract(&latent, "latent", dynamic_rows)?
-        } else {
-            contract("float32", &state_shape)?
-        },
-        "initial",
-    );
-    let mut carried = vec![WorkflowCarry {
-        cell: "state".into(),
-        initial: Some("initial".into()),
-        next: "updated".into(),
-    }];
     let mut stages = vec![
         prep,
         denoiser,
@@ -803,6 +777,69 @@ fn assemble(
     }
     stages.extend(checker);
     stages.extend(control_stages);
+    if control.is_some() || i.inpaint {
+        let profile = profile.context("image conditioning requires dynamic geometry")?;
+        let history = grid.uses_history();
+        stages.extend([
+            sampling::index_stage(limits)?,
+            Stage::policy("draw_noise", profile.draw(limits)?),
+            Stage::policy(
+                "source_geometry",
+                profile.source_geometry(limits, EditSource::Rgb)?,
+            ),
+            Stage::policy(
+                "sampling_grid",
+                grid.build_with_geometry(
+                    limits,
+                    edit.map(|(_, default)| EditStrength::Request { default }),
+                    Some(profile),
+                )?,
+            ),
+        ]);
+        if guided {
+            stages.extend([
+                Stage::policy(
+                    "finite_guidance",
+                    nxrt_mobius::models::diffusion::policy::finite_guidance(limits)?,
+                ),
+                Stage::policy("guidance", shape.guidance(limits, f)?),
+                Stage::policy("prepare_positive", prepare_graph(false)?),
+            ]);
+        }
+        if history {
+            stages.push(Stage::policy("history", shape.linear_multistep(limits)?));
+        }
+        return unet::Recipe {
+            profile,
+            latent,
+            history,
+            checked,
+            rows,
+            residuals,
+            assets,
+            encoder,
+        }
+        .finish(root, &i, &o, admission, stages)
+        .map(|product| DiffusersExport::Program(Box::new(product)));
+    }
+    let cell = state_cell(
+        if dynamic && flow {
+            let mut packed = contract("float32", &state_shape)?;
+            packed.shape[0] = TensorDimension::Symbol("image_batch".into());
+            packed.shape[1] = TensorDimension::Symbol("patches".into());
+            packed
+        } else if dynamic {
+            spatial_contract(&latent, "latent", dynamic_rows)?
+        } else {
+            contract("float32", &state_shape)?
+        },
+        "initial",
+    );
+    let mut carried = vec![WorkflowCarry {
+        cell: "state".into(),
+        initial: Some("initial".into()),
+        next: "updated".into(),
+    }];
     // Only the request front end and latent initialization depend on the mode.
     // Build the learned stages and sampling loop once, even for edit packages.
     let requests = if let Some(profile) = profile {
@@ -813,20 +850,14 @@ fn assemble(
             text_default,
             &mut stages,
         )?;
-        if control.is_some() {
-            control::request(wf, limits, latent, profile, &mut stages)?
-        } else if i.inpaint {
-            inpaint::request(wf, limits, latent, profile, &mut stages)?
-        } else {
-            noise::spatial_requests(
-                wf,
-                &o,
-                latent,
-                profile,
-                || i.sampling_grid(o.steps),
-                &mut stages,
-            )?
-        }
+        noise::spatial_requests(
+            wf,
+            &o,
+            latent,
+            profile,
+            || i.sampling_grid(o.steps),
+            &mut stages,
+        )?
     } else {
         let (wf, noise) = noise::latents(o.noise, limits, latent)?;
         let wf = flow_text_inputs(wf, &o, dynamic, text_default, &mut stages)?;
@@ -874,11 +905,7 @@ fn assemble(
         },
         &mut stages,
     )?;
-    let (conditioned, prediction) = if control.is_some() {
-        control::prediction(conditioned, prediction, residuals)?
-    } else {
-        (conditioned, vec![prediction])
-    };
+    let prediction = vec![prediction];
     let conditioned = conditioned.build()?;
     let wf = WorkflowBuilder::new().state("state", cell.clone());
     let history = grid.uses_history();
@@ -968,16 +995,7 @@ fn assemble(
         requests.generation = requests.generation.map(|wf| wf.step(step.clone()));
         requests = requests.step_primary_and_latent(step);
     }
-    if i.inpaint {
-        requests.primary = inpaint::initialize(
-            requests.primary,
-            &mut stages,
-            limits,
-            latent,
-            factor,
-            encoder.context("missing inpaint encoder")?,
-        )?;
-    } else if edit.is_some() {
+    if edit.is_some() {
         requests = edit_initialization(
             requests,
             &mut stages,
@@ -1006,7 +1024,7 @@ fn assemble(
             "initial_noise"
         }));
         requests.generation = requests.generation.map(|wf| wf.step(pack("initial_noise")));
-    } else if !i.inpaint {
+    } else {
         stages.push(Stage::policy(
             "initialize",
             nxrt_mobius::models::diffusion::policy::schedule::initialize(limits, latent, false)?,
@@ -1114,7 +1132,7 @@ fn assemble(
         copies: if dynamic_rows { 1 } else { prompt_batch },
         guided,
     });
-    finish_image(model, builder, assets)
+    finish_image(model, builder, assets).map(|m| DiffusersExport::Workflow(Box::new(m)))
 }
 
 struct EditEncoder {
@@ -1546,23 +1564,17 @@ fn gather_rows(g: &mut GraphBuilder, data: &GraphValue, rows: &GraphValue) -> Re
 }
 
 /// Build the request-local encoders once and return the invocation used in each iteration.
-fn conditioning(
-    prefix: WorkflowBuilder,
+fn clip_towers(
     root: &Path,
-    i: &Inventory,
-    o: &TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
-    TextConditioning {
-        layout,
-        rows,
-        image,
-        zero_omitted,
-    }: TextConditioning,
-    stages: &mut Vec<Stage>,
-) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
-    let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
-    let limits = o.graph_limits;
-    let f = DataType::Float32;
+    limits: GraphLimits,
+    xl: bool,
+    rows: usize,
+) -> Result<(
+    Stage,
+    Option<onnx_transformers_importer::ImportedClipText>,
+    usize,
+)> {
     let text_options = || ImportOptions {
         graph_limits: limits,
         context_limit: None,
@@ -1593,6 +1605,92 @@ fn conditioning(
         graph: encoder.graph,
         weights: encoder.weights,
     };
+    Ok((clip, second, seq))
+}
+
+fn clip_context(
+    i: &Inventory,
+    seq: usize,
+    limits: GraphLimits,
+    projection: Option<usize>,
+    dynamic: bool,
+    zero_omitted: bool,
+) -> Result<Graph> {
+    let f = DataType::Float32;
+    if i.pipeline != Pipeline::StableDiffusionXLPipeline {
+        let mut join = GraphBuilder::new(limits);
+        let map = conditioning_rows(&mut join)?;
+        let rows = join.symbol("rows")?;
+        let width = usize::try_from(i.components[&Role::TextEncoder].dimension("hidden_size")?)?;
+        let encoded = join.input("encoded", f, vec![rows, seq.into(), width.into()])?;
+        let context = gather_rows(&mut join, &encoded, &map)?;
+        join.output("context", &context)?;
+        return Ok(join.finish()?);
+    }
+    let mut join = GraphBuilder::new(limits);
+    let row_dim = join.symbol("rows")?;
+    let mut input = |name: &str, role: Role| -> Result<_> {
+        let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
+        Ok(join.input(name, f, vec![row_dim, seq.into(), width.into()])?)
+    };
+    let a = input("first", Role::TextEncoder)?;
+    let b = input("second", Role::SecondTextEncoder)?;
+    let context = join.ops().onnx(
+        "Concat",
+        &[(&a).into(), (&b).into()],
+        &[("axis", Attribute::Int(2))],
+    )?;
+
+    let context = if let Some(width) = projection {
+        let pooled = join.input("projection", f, vec![row_dim, width.into()])?;
+        let (context, pooled) = if dynamic {
+            let map = conditioning_rows(&mut join)?;
+            (
+                gather_rows(&mut join, &context, &map)?,
+                gather_rows(&mut join, &pooled, &map)?,
+            )
+        } else {
+            (context, pooled)
+        };
+        let (context, pooled) = if zero_omitted {
+            let batch = join.input("batch", DataType::Int64, vec![])?;
+            let present = join.input("present", DataType::Bool, vec![])?;
+            nxrt_mobius::models::diffusion::policy::mask_negative_conditioning(
+                &mut join.ops(),
+                &present,
+                &context,
+                &pooled,
+                &batch,
+            )?
+        } else {
+            (context, pooled)
+        };
+        join.output("pooled", &pooled)?;
+        context
+    } else {
+        context
+    };
+    join.output("context", &context)?;
+    Ok(join.finish()?)
+}
+fn conditioning(
+    prefix: WorkflowBuilder,
+    root: &Path,
+    i: &Inventory,
+    o: &TokenPipelineOptions,
+    admission: Arc<dyn ExternalMappingAdmission>,
+    TextConditioning {
+        layout,
+        rows,
+        image,
+        zero_omitted,
+    }: TextConditioning,
+    stages: &mut Vec<Stage>,
+) -> Result<(WorkflowBuilder, Stage, WorkflowStep)> {
+    let xl = i.pipeline == Pipeline::StableDiffusionXLPipeline;
+    let limits = o.graph_limits;
+    let (clip, second, seq) = clip_towers(root, admission.clone(), limits, xl, rows)?;
+    let tokens = rows * seq;
     let t5 = o
         .t5_tokens
         .map(|length| {
@@ -1691,39 +1789,18 @@ fn conditioning(
             seq == second.max_sequence_length && second.projected_width.is_some(),
             "SDXL needs matching CLIP sequence lengths and a projected second tower"
         );
-        let mut join = GraphBuilder::new(limits);
-        let row_dim = join.symbol("rows")?;
-        let mut input = |name: &str, role: Role| -> Result<_> {
-            let width = usize::try_from(i.components[&role].dimension("hidden_size")?)?;
-            Ok(join.input(name, f, vec![row_dim, seq.into(), width.into()])?)
-        };
-        let a = input("first", Role::TextEncoder)?;
-        let b = input("second", Role::SecondTextEncoder)?;
-        let context = join.ops().onnx(
-            "Concat",
-            &[(&a).into(), (&b).into()],
-            &[("axis", Attribute::Int(2))],
-        )?;
         let mut join_inputs = vec![("first", "first_rows"), ("second", "second_rows")];
         let mut join_outputs = vec![("context", "context")];
         let mut pooled_output = "pooled";
-        let context = if zero_omitted || layout.is_some() {
-            let width = second.projected_width.context("missing projection width")?;
-            let pooled = join.input("projection", f, vec![row_dim, width.into()])?;
+        let project = zero_omitted || layout.is_some();
+        if project {
             pooled_output = "projection_rows";
             join_inputs.push(("projection", pooled_output));
             join_outputs.push(("pooled", "pooled"));
-            let (context, pooled) = if layout.is_some() {
-                let map = conditioning_rows(&mut join)?;
+            if layout.is_some() {
                 join_inputs.push(("conditioning_rows", "conditioning_rows"));
-                (
-                    gather_rows(&mut join, &context, &map)?,
-                    gather_rows(&mut join, &pooled, &map)?,
-                )
-            } else {
-                (context, pooled)
-            };
-            let (context, pooled) = if zero_omitted {
+            }
+            if zero_omitted {
                 workflow = workflow.runtime_input(
                     "negative_present",
                     nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
@@ -1736,32 +1813,23 @@ fn conditioning(
                         LiteralValue::Scalar(ScalarValue::Integer(i64::try_from(o.batch)?)),
                     );
                 }
-                let batch = join.input("batch", DataType::Int64, vec![])?;
-                join_inputs.push(("batch", "actual_batch"));
-                let present = join.input("present", DataType::Bool, vec![])?;
-                join_inputs.push(("present", "negative_present"));
-                nxrt_mobius::models::diffusion::policy::mask_negative_conditioning(
-                    &mut join.ops(),
-                    &present,
-                    &context,
-                    &pooled,
-                    &batch,
-                )?
-            } else {
-                (context, pooled)
-            };
-            join.output("pooled", &pooled)?;
-            context
-        } else {
-            context
-        };
-        join.output("context", &context)?;
+                join_inputs.extend([("batch", "actual_batch"), ("present", "negative_present")]);
+            }
+        }
+        let join = clip_context(
+            i,
+            seq,
+            limits,
+            second.projected_width.filter(|_| project),
+            layout.is_some(),
+            zero_omitted,
+        )?;
         stages.push(Stage {
             name: "clip2",
             graph: second.graph,
             weights: second.weights,
         });
-        stages.push(Stage::policy("join_text", join.finish()?));
+        stages.push(Stage::policy("join_text", join));
         if let Some(image) = image {
             let size = [image[2], image[3], 0, 0, image[2], image[3]];
             workflow = workflow.literal_input(
@@ -1789,14 +1857,10 @@ fn conditioning(
         inputs.insert("text_embeds".into(), "pooled".into());
         inputs.insert("time_ids".into(), geometry.into());
     } else if layout.is_some() {
-        let mut join = GraphBuilder::new(limits);
-        let map = conditioning_rows(&mut join)?;
-        let rows = join.symbol("rows")?;
-        let width = usize::try_from(i.components[&Role::TextEncoder].dimension("hidden_size")?)?;
-        let encoded = join.input("encoded", f, vec![rows, seq.into(), width.into()])?;
-        let context = gather_rows(&mut join, &encoded, &map)?;
-        join.output("context", &context)?;
-        stages.push(Stage::policy("join_text", join.finish()?));
+        stages.push(Stage::policy(
+            "join_text",
+            clip_context(i, seq, limits, None, true, false)?,
+        ));
         workflow = workflow
             .step(invoke(
                 "clip",
@@ -1902,9 +1966,10 @@ fn check_pixels([images, h, w]: [usize; 3], expansion: usize, max_pixels: usize)
     Ok(())
 }
 
-mod control;
 mod image_flow;
-mod inpaint;
+mod spatial;
+mod unet;
+
 pub use image_flow::{import_conditioned_image_flow, import_conditioned_patch};
 pub(super) mod pixel;
 pub(super) mod video;
