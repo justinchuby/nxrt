@@ -1,4 +1,4 @@
-//! A structural fast path for two bound calls followed by one event.
+//! A structural fast path for one or two bound calls followed by one event.
 //! Inline dispatch only. Each call keeps the original session, inputs,
 //! slot updates, cancellation polls, budget charges and numerical behavior.
 use super::*;
@@ -16,27 +16,19 @@ pub enum Strategy {
 
 type Call<'a> = (ComponentIndex, &'a [Option<Register>], &'a [Register]);
 
-pub(super) struct Pair<'a> {
-    calls: [Call<'a>; 2],
+pub(super) struct EventLoop<'a> {
+    first: Call<'a>,
+    second: Option<Call<'a>>,
     output: usize,
     value: Register,
 }
-impl<'a> Pair<'a> {
+impl<'a> EventLoop<'a> {
     pub(super) fn select(body: &'a Block, policy: Strategy) -> Option<Self> {
         if policy != Strategy::Specialize {
             return None;
         }
         let [
-            Instruction::Invoke {
-                component: a,
-                inputs: x,
-                outputs: y,
-            },
-            Instruction::Invoke {
-                component: b,
-                inputs: z,
-                outputs: w,
-            },
+            calls @ ..,
             Instruction::Emit {
                 output,
                 mode: Mode::Event,
@@ -48,14 +40,30 @@ impl<'a> Pair<'a> {
         else {
             return None;
         };
+        let (first, second) = match calls {
+            [a] => (Self::call(a)?, None),
+            [a, b] => (Self::call(a)?, Some(Self::call(b)?)),
+            _ => return None,
+        };
         Some(Self {
-            calls: [(*a, x, y), (*b, z, w)],
+            first,
+            second,
             output: *output,
             value: *value,
         })
     }
+    fn call(op: &'a Instruction) -> Option<Call<'a>> {
+        match op {
+            Instruction::Invoke {
+                component,
+                inputs,
+                outputs,
+            } => Some((*component, inputs, outputs)),
+            _ => None,
+        }
+    }
     pub(super) fn run(&self, frame: &mut execute::Frame<'_>) -> Result<()> {
-        for &(id, inputs, outputs) in &self.calls {
+        for (id, inputs, outputs) in std::iter::once(self.first).chain(self.second) {
             frame.tick()?;
             frame.invoke(id, inputs, outputs)?;
         }

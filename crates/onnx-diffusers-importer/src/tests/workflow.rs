@@ -2569,6 +2569,142 @@ mod unconditional {
     }
 
     #[test]
+    fn denoise_function_matches_expansion_and_preserves_cancellation() -> Result<()> {
+        compare_denoise(false)
+    }
+
+    #[test]
+    #[ignore = "explicit native timing probe, no latency assertion"]
+    fn measure_denoise_functions() -> Result<()> {
+        compare_denoise(true)
+    }
+
+    fn compare_denoise(measure: bool) -> Result<()> {
+        use nxrt_engine::pipeline::program::{Budget, ProgramRuntime, Strategy};
+        use nxrt_metadata::program::{Names, Step};
+        use nxrt_session::{ExecutionProviderOrder, HostTensorAllocator};
+        use std::cell::Cell;
+        for (root, id, output) in [
+            (unet::pixel_checkpoint(), "pkg.nxrt.denoise.ddim@1", "image"),
+            (dance::snapshot(), "pkg.nxrt.denoise.ipndm@1", "audio"),
+        ] {
+            let mut opts = media_options(NoiseInput::Supplied, 1, 3);
+            opts.latent_height = None;
+            opts.latent_width = None;
+            let product = sampling_product(root.path(), opts)?;
+            let doc = product.metadata().unwrap().declaration().document();
+
+            assert_eq!(doc.functions.len(), 1);
+            assert!(matches!(doc.functions[id].body.as_slice(), [Step::Loop(_)]));
+            let entries = ["seeded", "supplied"];
+            for entry in entries {
+                let calls = doc.programs[entry]
+                    .body
+                    .iter()
+                    .filter_map(|s| match s {
+                        Step::Call(op) => Some(op.function.as_str()),
+                        _ => None,
+                    })
+                    .collect::<Vec<_>>();
+                assert_eq!(calls, [id]);
+            }
+            let resources =
+                ExecutionProviderOrder::new(Arc::new(nxrt_ep_cpu::CpuExecutionProvider::new()?))
+                    .into();
+            let mut runtime = ProgramRuntime::from_product(
+                &product,
+                &entries,
+                &resources,
+                &Names::new(),
+                Names::new(),
+                HostTensorAllocator::standalone(),
+            )?;
+            let budget = Budget {
+                instructions: 128,
+                events: 0,
+                bytes: 1 << 20,
+            };
+            for entry in entries {
+                let inputs = || -> Result<_> {
+                    let (key, Argument::Tensor(value)) = (if entry == "seeded" {
+                        ("seed", seed()?)
+                    } else if output == "audio" {
+                        (
+                            "noise",
+                            Argument::Tensor(Native::from_f32(&[1, 2, 32], &dance::signal(64))?),
+                        )
+                    } else {
+                        ("noise", noise(1, 4, 4)?)
+                    }) else {
+                        unreachable!()
+                    };
+                    Ok(Names::from([(key.into(), value)]))
+                };
+                let mut expected = None;
+                let strategies = [Strategy::Reference, Strategy::Reuse, Strategy::Specialize];
+                for strategy in strategies {
+                    runtime.set_strategy(strategy);
+                    let polls = Cell::new(0);
+                    let out = runtime.run(entry, inputs()?, budget, &|| {
+                        polls.set(polls.get() + 1);
+                        false
+                    })?;
+                    let actual = (
+                        out.values[output].to_vec_f32(),
+                        out.invocations,
+                        polls.get(),
+                    );
+                    assert_eq!(&actual, expected.get_or_insert_with(|| actual.clone()));
+                    let stop = polls.get() / 2;
+                    assert!(stop > 0);
+                    polls.set(0);
+                    assert!(
+                        runtime
+                            .run(entry, inputs()?, budget, &|| {
+                                polls.set(polls.get() + 1);
+                                polls.get() >= stop
+                            })
+                            .is_err()
+                    );
+                    assert_eq!(polls.get(), stop);
+                    let retry = runtime.run(entry, inputs()?, budget, &|| false)?;
+                    assert_eq!(retry.values[output].to_vec_f32(), actual.0);
+                    assert_eq!(retry.invocations, actual.1);
+                }
+                if measure {
+                    let mut samples = strategies.map(|_| Vec::new());
+                    for round in 0..24 {
+                        for index in 0..strategies.len() {
+                            let i = (round + index) % strategies.len();
+                            runtime.set_strategy(strategies[i]);
+                            let request = inputs()?;
+                            let start = std::time::Instant::now();
+                            let result = runtime.run(entry, request, budget, &|| false)?;
+                            let elapsed = start.elapsed();
+                            assert_eq!(
+                                result.values[output].to_vec_f32(),
+                                expected.as_ref().unwrap().0
+                            );
+                            if round >= 3 {
+                                samples[i].push(elapsed);
+                            }
+                        }
+                    }
+                    for (strategy, mut durations) in strategies.into_iter().zip(samples) {
+                        durations.sort();
+                        eprintln!(
+                            "{id} {entry} {strategy:?} n={} median={:?}",
+                            durations.len(),
+                            durations[durations.len() / 2]
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
     fn native_pixel_ddim_matches_three_steps() -> Result<()> {
         let mut comparisons = References::default();
         let root = unet::pixel_checkpoint();

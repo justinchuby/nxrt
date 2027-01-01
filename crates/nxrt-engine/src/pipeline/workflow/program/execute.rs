@@ -382,13 +382,33 @@ impl<'a> Frame<'a> {
                         "loop limit {n} exceeds remaining instruction budget {}, reduce the limit",
                         self.budget.instructions
                     );
-                    let maxima = carry
-                        .iter()
-                        .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
-                        .collect::<Result<Vec<_>>>()?;
+                    // An invariant single carry needs neither extent checks nor
+                    // scratch to preserve simultaneous assignment.
+                    let direct = match carry.as_slice() {
+                        [edge] if edge.bound.is_none() && self.strategy == Strategy::Specialize => {
+                            Some(edge)
+                        }
+                        _ => None,
+                    };
+                    let maxima = if direct.is_some() {
+                        Vec::new()
+                    } else {
+                        carry
+                            .iter()
+                            .map(|c| c.bound.map(|(_, r)| count(self.get(r)?)).transpose())
+                            .collect::<Result<Vec<_>>>()?
+                    };
                     let mut pending = Vec::new();
-                    let pair = specialize::Pair::select(body, self.strategy);
-                    self.carry(carry, true, &maxima, &mut pending)?;
+                    let events = specialize::EventLoop::select(body, self.strategy);
+                    let mut transfer = |frame: &mut Self, initial: bool| {
+                        if let Some(edge) = direct {
+                            let src = if initial { edge.initial } else { edge.next };
+                            frame.set(edge.dest, frame.get(src)?.clone())
+                        } else {
+                            frame.carry(carry, initial, &maxima, &mut pending)
+                        }
+                    };
+                    transfer(self, true)?;
                     for i in 0..n {
                         if !predicate(self.get(*condition)?)? {
                             break;
@@ -404,12 +424,12 @@ impl<'a> Frame<'a> {
                                 Arc::new(self.allocator.from_i64(&[1], &[i64::try_from(i)?])?),
                             )?;
                         }
-                        if let Some(pair) = &pair {
-                            pair.run(self)?;
+                        if let Some(plan) = &events {
+                            plan.run(self)?;
                         } else {
                             self.block(body)?;
                         }
-                        self.carry(carry, false, &maxima, &mut pending)?;
+                        transfer(self, false)?;
                     }
                 }
                 Instruction::Emit {

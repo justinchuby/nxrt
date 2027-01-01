@@ -2,7 +2,6 @@
 use super::sampling::{self, Sampling, bind};
 use super::*;
 use nxrt_metadata::program::{Dim, Mode, builder::DocumentBuilder, resolve::ResolvedPackage};
-
 pub struct PixelOptions {
     pub steps: usize,
     pub batch: usize,
@@ -65,18 +64,45 @@ pub fn import_ddim(
         time_id_rows: None,
     };
     let step = schedule.step(shape);
+    let index = sampling::index_stage(limits)?;
+    let prepare = Stage::policy("prepare", step.prepare(limits, false, f, false)?);
+    let solver = Stage::policy("solver", step.solver(limits, f)?);
+    let mut doc = DocumentBuilder::new();
+    let denoise = sampling::SamplingLoop::define(
+        &mut doc,
+        "pkg.nxrt.denoise.ddim@1",
+        &[&index, &prepare, &primary, &solver],
+        ("prepare", "state"),
+        "prepare",
+        |body, parts, args| {
+            sampling::denoise(
+                body,
+                parts,
+                args,
+                &args["repeat"],
+                &args["initial"],
+                |body, sample, time| {
+                    let prediction = body.invoke(
+                        &parts["unet"],
+                        bind([("sample", sample), ("timestep", time)]),
+                        ["noise_pred".into()],
+                    )?;
+                    Ok(prediction["noise_pred"].clone())
+                },
+            )
+        },
+    )?;
     let stages = [
-        sampling::index_stage(limits)?,
+        index,
         Stage::policy("draw_noise", profile.draw(limits)?),
         Stage::policy(
             "sampling_grid",
             schedule.build_with_geometry(limits, None, Some(profile))?,
         ),
-        Stage::policy("prepare", step.prepare(limits, false, f, false)?),
-        Stage::policy("solver", step.solver(limits, f)?),
+        prepare,
+        solver,
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ];
-    let mut doc = DocumentBuilder::new();
     let (model, parts) = sampling::register(&mut doc, primary, stages)?;
     let shape = vec![
         Dim::Symbol("batch_size".into()),
@@ -113,21 +139,7 @@ pub fn import_ddim(
                 ]
                 .map(String::from),
             )?;
-            let final_state = sampling::denoise(
-                body,
-                &parts,
-                &schedule,
-                &repeat,
-                &initial,
-                |body, sample, time| {
-                    let prediction = body.invoke(
-                        &parts["unet"],
-                        bind([("sample", sample), ("timestep", time)]),
-                        ["noise_pred".into()],
-                    )?;
-                    Ok(prediction["noise_pred"].clone())
-                },
-            )?;
+            let final_state = denoise.call(body, &parts, &schedule, &repeat, &initial)?;
             let image = body.invoke(&parts["pixels"], bind([("x", &final_state)]), ["y".into()])?;
             body.emit("image", &image["y"], Mode::Replace, None)
         })?;
