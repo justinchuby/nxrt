@@ -984,12 +984,19 @@ impl Qwen4ExpDefinition {
                 &[experts, ei, hidden],
                 &[experts, ei, hidden],
             )?;
-            let mut shared_gate_scalar =
-                r.tensor(&format!("{stem}.ffn_gate_inp_shexp.weight"), &[hidden])?;
-            shared_gate_scalar
-                .steps
-                .push(View::Reshape(vec![1, hidden]));
-            shared_gate_scalar.shape = vec![1, hidden];
+            let gate_name = format!("{stem}.ffn_gate_inp_shexp.weight");
+            let shared_gate_scalar = if r
+                .sources
+                .get(&gate_name)
+                .is_some_and(|source| source.binding.logical_shape == [1, hidden])
+            {
+                r.tensor(&gate_name, &[1, hidden])?
+            } else {
+                let mut gate = r.tensor(&gate_name, &[hidden])?;
+                gate.steps.push(View::Reshape(vec![1, hidden]));
+                gate.shape = vec![1, hidden];
+                gate
+            };
             let moe = MoeRoles {
                 router: r.tensor(&format!("{stem}.ffn_gate_inp.weight"), &[experts, hidden])?,
                 gate,
