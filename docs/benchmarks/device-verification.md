@@ -336,3 +336,66 @@ own command buffer placed the BF16 vocabulary projection first
 (0.89 ms median over 104 calls). It reads 248,320 × 2,048 two-byte
 weights per row. Command buffer splitting changes scheduling, so
 these isolated timings cannot be added to predict end-to-end latency.
+
+## Recommended chat sampling profiles
+
+Use both profiles from the [Qwen4-35B-A3B model card](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+when comparing chat generation. Keep the raw completion above for
+regression checks. These are benchmark settings, not runtime defaults.
+
+| Profile | Reasoning effort | Temperature | Top-p | Top-k | Min-p | Presence penalty | Repetition penalty |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | high | 1.0 | 0.95 | 20 | 0 | 0 | 1 |
+| Non-thinking | off | 0.7 | 0.80 | 20 | 0 | 1.5 | 1 |
+
+For this single text turn with no tools, use the following rendered
+GGUF prompt with `--raw`. Substitute the effort and append `</think>`
+immediately after `<think>` only for off. Do not include a trailing newline.
+
+```text
+<|im_start|>system
+Reasoning effort is set to {effort}.<|im_end|>
+<|im_start|>user
+Explain how a CPU cache works. Include a concrete example and discuss the trade-offs between cache size, latency, and hit rate.<|im_end|>
+<|im_start|>assistant
+<think>
+```
+
+Use the same model revision and measurement procedure as above with
+`--stream --max-context 256 --max-new-tokens 96 --seed 42 --no-greedy --top-k 20`.
+For high add `--temperature 1 --top-p 0.95 --presence-penalty 0`.
+For off add `--temperature 0.7 --top-p 0.80 --presence-penalty 1.5`.
+Min-p and repetition penalty use their neutral defaults. NXRT counts
+prompt and generated history for presence, then applies top-k, top-p
+and temperature. Match these conventions as well as the hardware,
+precision and prompt when comparing other runtimes. Throughput counts
+all generated tokens including reasoning, excluding the first publication.
+
+On the same M5 Ultra and Q4_K_M build, every profile emitted 96 tokens
+per request. Thinking runs stayed inside the reasoning span. These are
+generation rates, not times to a complete answer. Values are medians of
+12 warm Function runs. The inline and function dispatches agreed on
+token IDs, publication boundaries and speculation counters within each
+configuration. Sampled outputs may differ between configurations.
+
+| Profile | Requested MTP cap | Accepted/proposed | Verify calls | tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | — | — | 0 | 134.77 | 90.73 | 795.64 |
+| Thinking | 2 | 55/73 | 39 | 128.96 | 107.88 | 844.83 |
+| Thinking | 3 | 56/97 | 39 | 114.04 | 107.35 | 940.43 |
+| Non-thinking | — | — | 0 | 127.95 | 92.37 | 834.60 |
+| Non-thinking | 2 (fallback) | 0/0 | 0 | 126.25 | 94.96 | 847.44 |
+| Non-thinking | 3 (fallback) | 0/0 | 0 | 126.33 | 94.87 | 846.35 |
+
+With thinking enabled, cap three added 24 proposals and one acceptance
+without removing a verification. With thinking off, both MTP requests
+reproduced the ordinary IDs and publication boundaries with **zero**
+proposals. Do not report these rows as speculative throughput.
+`native_speculation_plan` requires a device-sampleable processor chain
+for stochastic verification. The history-dependent presence penalty
+is outside the current device sampling transforms.
+
+As a diagnostic only, changing just the off profile's presence penalty
+to zero at cap two restored 45 verifications and 48/77 acceptances
+(110.73 tok/s). This changes the sampled distribution and is outside
+the recommended settings.

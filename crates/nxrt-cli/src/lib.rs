@@ -134,6 +134,10 @@ struct SamplingArgs {
     #[arg(long)]
     top_k: Option<usize>,
 
+    /// Subtract this penalty once per distinct token in the prompt and generated history.
+    #[arg(long, allow_negative_numbers = true)]
+    presence_penalty: Option<f32>,
+
     /// Force deterministic argmax token selection.
     #[arg(long, action = ArgAction::SetTrue, conflicts_with = "no_greedy")]
     greedy: bool,
@@ -175,6 +179,9 @@ impl SamplingArgs {
         }
         if let Some(top_k) = self.top_k {
             options.top_k = top_k;
+        }
+        if let Some(penalty) = self.presence_penalty {
+            options.presence_penalty = penalty;
         }
         if self.no_greedy {
             options.greedy = false;
@@ -1446,6 +1453,30 @@ mod webui_cli_tests {
                 panic!("expected generate");
             };
             assert_eq!(args.sampling.to_options().greedy, greedy);
+        }
+    }
+    #[test]
+    fn presence_penalty_preserves_sampling_choice() {
+        for (flag, penalty) in [("--greedy", "-0.25"), ("--no-greedy", "1.5")] {
+            let cli = Cli::try_parse_from([
+                "nxrt",
+                "generate",
+                "./model",
+                "hello",
+                flag,
+                "--presence-penalty",
+                penalty,
+            ])
+            .unwrap();
+            let Commands::Generate(args) = cli.command else {
+                panic!("expected generate")
+            };
+            let mut options = args.text_options();
+            options.resolve_sampling_defaults(None, &args.sampling.sampling_overrides());
+            assert_eq!(options.presence_penalty, penalty.parse::<f32>().unwrap());
+            assert_eq!(options.greedy, flag == "--greedy");
+            assert_eq!(options.min_p, 0.0);
+            assert_eq!(options.repetition_penalty, 1.0);
         }
     }
     #[test]
