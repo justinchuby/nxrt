@@ -90,11 +90,29 @@ optional correction and an optional terminal ID. After a correction call
 Cancellation leaves the last published history and pending choice intact.
 A zero limit performs no calls. The byte budget also caps token history.
 
-The Rust path currently supports one row of identical-vocabulary greedy
-token proposals, a stateless proposer over the full consumed prefix and
-explicit verify feedback. It reads host int64 tokens and float16 or
-float32 scores. Graph acceptance, chained logits, mapped vocabularies
-and stochastic acceleration remain outside this implementation.
+For chained logits call `prime_with_draft` with a separate `DraftState`.
+Its feedback map uses public propose input names. Supply the draft history
+immediately before the last prompt token. For `initial_recycled: zero`,
+set `DraftState.zero` to the recycled input name and a concrete
+`[1, 1, hidden]` shape. Omit that input from the feedback map. For a
+proposer using only shared reads, ordinary `prime` suffices.
+
+Each proposal starts from the last accepted token and verify context.
+Shared reads borrow the same immutable verify tensors for the whole
+round. Rejection discards speculative draft feedback and replays the
+accepted prefix from the saved pair of histories. The draft cache trails
+the verifier by one token. Feeding a correction advances both caches.
+A cancelled round leaves both at the previous cut.
+
+A mapped vocabulary artifact contains one little-endian signed int64
+target ID per draft column. Validate every ID against the target vocabulary
+and the exact column count against draft scores. Both the mapping and
+`shared_weight` are package-relative dependencies. The driver requires a
+nonempty weight asset and leaves embedding lookup to the graph.
+
+The Rust driver handles one row, greedy selection, host int64 tokens and
+float16 or float32 scores. Graph acceptance and stochastic acceleration
+remain outside this implementation.
 
 ### Stochastic acceleration
 

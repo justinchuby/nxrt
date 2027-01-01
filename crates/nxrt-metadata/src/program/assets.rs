@@ -10,6 +10,15 @@ struct GenerationFiles {
     chat: Option<generation::Chat>,
 }
 #[derive(Deserialize)]
+struct SpeculationFiles {
+    vocabulary: Option<Mapping>,
+    shared_weight: Option<String>,
+}
+#[derive(Deserialize)]
+struct Mapping {
+    artifact: Option<String>,
+}
+#[derive(Deserialize)]
 struct Tokenizer {
     tokenizer: String,
 }
@@ -95,6 +104,15 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
         let p = view.parameters.as_ref().unwrap_or(&empty);
         let field = format!("interfaces.{key}.parameters");
         match view.contract.as_deref() {
+            Some(SPECULATION) => {
+                let files = decode::<SpeculationFiles>(p, &field)?;
+                if let Some(mapping) = files.vocabulary.and_then(|v| v.artifact) {
+                    add(mapping, format!("{field}.vocabulary.artifact"))?;
+                }
+                if let Some(weight) = files.shared_weight {
+                    add(weight, format!("{field}.shared_weight"))?;
+                }
+            }
             Some(generation::CONTRACT) => {
                 let files = decode::<GenerationFiles>(p, &field)?;
                 add(files.tokenizer, format!("{field}.tokenizer"))?;

@@ -1,5 +1,6 @@
 //! Split-role greedy decoding over public, effect-free tensor programs.
 //! A round owns its tentative feedback until acceptance and replay succeed.
+mod chain;
 use super::ProgramAssembly;
 use crate::pipeline::program::{Budget, ProgramRuntime};
 use anyhow::{Context, Result, bail, ensure};
@@ -15,14 +16,28 @@ type Values = Names<Arc<Tensor>>;
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 struct Feedback {
-    role: String,
+    role: Role,
     input: String,
     output: String,
 }
 #[derive(Debug, Deserialize, Serialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Vocabulary {
+    Identical,
+    Mapped { artifact: String },
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum Role {
+    Propose,
+    Verify,
+}
+#[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
-struct Vocabulary {
-    kind: String,
+struct ContextPorts {
+    seed: String,
+    input: String,
+    next: Option<String>,
 }
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -33,6 +48,11 @@ struct Policy {
     alignment: String,
     draft: String,
     feedback: Names<Feedback>,
+    context: Option<ContextPorts>,
+    shared_weight: Option<String>,
+    #[serde(default)]
+    shared_reads: Names<String>,
+    initial_recycled: Option<String>,
 }
 #[derive(Debug, Serialize)]
 pub struct Roles {
@@ -70,102 +90,13 @@ impl Roles {
             .outputs
             .get(output)
             .with_context(|| format!("propose: expose {output} as a public output"))?;
-        if output == "draft_logits" {
-            let context = params
-                .get("context")
-                .context("declare context for chained proposals")?;
-            let seed = context
-                .get("seed")
-                .and_then(|s| s.as_str())
-                .context("declare context.seed")?;
-            ensure!(
-                target.outputs.contains_key(seed),
-                "verify: expose context seed {seed}"
-            );
-            if let Some(next) = context.get("next").and_then(|s| s.as_str()) {
-                ensure!(
-                    draft.outputs.contains_key(next),
-                    "propose: expose context successor {next}"
-                );
-            }
-            bail!(
-                "draft_logits requires a chained proposal driver with embedding and context binding"
-            );
-        }
         let policy: Policy = serde_json::from_value(serde_json::to_value(params)?)
-            .context("bind greedy token proposals")?;
+            .context("bind greedy proposal policy")?;
         ensure!(
-            policy.max_proposal_width > 0
-                && policy.alignment == "next_token"
-                && policy.selection == "greedy"
-                && policy.vocabulary.kind == "identical",
-            "require positive proposal width, next_token alignment, greedy selection and identical vocabulary"
+            view.inputs.is_none() && view.outputs.is_none(),
+            "bind public role ports directly without remapping"
         );
-        ensure!(
-            output == "draft_tokens"
-                && ids(proposed.dtype, &proposed.shape)
-                && !matches!(proposed.shape[1],Dim::Fixed(n) if n==0 || n>policy.max_proposal_width as u64),
-            "propose: supply int64 draft_tokens [1,proposal]"
-        );
-        for (role, p) in [("propose", draft), ("verify", target)] {
-            ensure!(
-                p.publication == Publication::CommitOnly
-                    && p.outputs
-                        .values()
-                        .all(|o| !o.optional && o.family == Family::Materialized),
-                "{role}: require committed materialized outputs"
-            );
-            let input = p.inputs.get("input_ids").context("expose input_ids")?;
-            ensure!(
-                ids(input.dtype, &input.shape) && matches!(input.shape[1], Dim::Symbol(_)),
-                "{role}: bind int64 input_ids [1,dynamic sequence]"
-            );
-        }
-        let logits = target
-            .outputs
-            .get("logits")
-            .context("verify: expose logits")?;
-        ensure!(
-            matches!(logits.dtype, Dtype::Float16 | Dtype::Float32)
-                && matches!(
-                    &logits.shape[..],
-                    [Dim::Fixed(1) | Dim::Symbol(_), Dim::Symbol(_), _]
-                ),
-            "verify: expose floating logits [1,proposal,vocabulary]"
-        );
-        let mut inputs = std::collections::BTreeSet::new();
-        let mut outputs = std::collections::BTreeSet::new();
-        for (name, f) in &policy.feedback {
-            ensure!(
-                f.role == "verify"
-                    && f.input != "input_ids"
-                    && f.output != "logits"
-                    && inputs.insert(&f.input)
-                    && outputs.insert(&f.output),
-                "feedback.{name}: bind a unique verify pair"
-            );
-            let i = target
-                .inputs
-                .get(&f.input)
-                .with_context(|| format!("verify: expose {}", f.input))?;
-            let o = target
-                .outputs
-                .get(&f.output)
-                .with_context(|| format!("verify: expose {}", f.output))?;
-            ensure!(
-                i.dtype == o.dtype
-                    && i.shape.len() == o.shape.len()
-                    && i.shape
-                        .iter()
-                        .zip(&o.shape)
-                        .all(|(a, b)| !matches!((a,b),(Dim::Fixed(x),Dim::Fixed(y)) if x!=y)),
-                "feedback.{name}: incompatible successor"
-            );
-        }
-        ensure!(
-            draft.inputs.len() == 1 && target.inputs.len() == inputs.len() + 1,
-            "bind all other role inputs as private feedback"
-        );
+        policy.validate(draft, target, proposed)?;
         Ok(Self {
             propose: propose.clone(),
             verify: verify.clone(),
@@ -173,6 +104,26 @@ impl Roles {
         })
     }
     pub(super) fn bind(self, assembly: ProgramAssembly, key: &str) -> Result<SpeculativeDecoder> {
+        let assets = assembly.product.assets();
+        if let Some(weight) = &self.policy.shared_weight {
+            ensure!(
+                assets.get(weight).is_some_and(|a| !a.as_slice().is_empty()),
+                "supply nonempty shared weight {weight}"
+            );
+        }
+        let mapping = match &self.policy.vocabulary {
+            Vocabulary::Identical => None,
+            Vocabulary::Mapped { artifact } => {
+                let bytes = assets
+                    .get(artifact)
+                    .with_context(|| format!("include mapping {artifact}"))?;
+                ensure!(
+                    !bytes.as_slice().is_empty() && bytes.as_slice().len() % 8 == 0,
+                    "{artifact}: supply complete little-endian int64 IDs"
+                );
+                Some(bytes.clone())
+            }
+        };
         let runtime = assembly.steps.prepare(
             &assembly.product,
             &[&self.propose, &self.verify],
@@ -190,19 +141,30 @@ impl Roles {
             .map_err(Clone::clone)?;
         Ok(SpeculativeDecoder {
             roles: self,
+            mapping,
             runtime,
             _resources: assembly.resources,
         })
     }
 }
 
+/// Independent proposal feedback and an optional public recycled input to
+/// initialize with zeros. The caller supplies the concrete hidden extent.
+#[derive(Default)]
+pub struct DraftState {
+    pub feedback: Names<Arc<Tensor>>,
+    pub zero: Option<(String, Vec<usize>)>,
+}
+
 /// One prepared pair. Each priming call starts an independent private history.
 pub struct SpeculativeDecoder {
     roles: Roles,
+    mapping: Option<nxrt_ir::TensorBytes>,
     runtime: ProgramRuntime,
     _resources: crate::EngineResources,
 }
 struct Cut {
+    seed: Option<Arc<Tensor>>,
     feedback: Values,
     scores: Vec<f32>,
 }
@@ -211,6 +173,7 @@ pub struct SpeculativeRun<'a> {
     budget: Budget,
     history: Vec<i64>,
     cut: Cut,
+    draft: Values,
     phase: Phase,
 }
 enum Phase {
@@ -253,7 +216,7 @@ fn row(t: &Tensor, index: usize) -> Result<Vec<f32>> {
 impl SpeculativeDecoder {
     fn call(
         &mut self,
-        verify: bool,
+        role: Role,
         ids: &[i64],
         mut args: Values,
         budget: Budget,
@@ -263,13 +226,13 @@ impl SpeculativeDecoder {
             !ids.is_empty() && ids.len() <= budget.bytes / 8,
             "input_ids: supply a nonempty sequence within budget"
         );
-        let key = if verify {
+        let key = if role == Role::Verify {
             &self.roles.verify
         } else {
             &self.roles.propose
         };
         args.insert(
-            "input_ids".into(),
+            self.roles.policy.ids(role).into(),
             Arc::new(self.runtime.allocator().from_i64(&[1, ids.len()], ids)?),
         );
         Ok(self.runtime.run_shared(key, args, budget, cancel)?.values)
@@ -281,17 +244,54 @@ impl SpeculativeDecoder {
         budget: Budget,
         cancel: &dyn Fn() -> bool,
     ) -> Result<(Cut, Arc<Tensor>)> {
-        let mut values = self.call(true, ids, feedback.clone(), budget, cancel)?;
+        let mut values = self.call(Role::Verify, ids, feedback.clone(), budget, cancel)?;
         let logits = values.remove("logits").context("missing verify.logits")?;
         ensure!(
             matches!(&logits.shape[..],[1,n,v] if *n==ids.len() && *v>0),
             "verify: expected one score row per input"
         );
         let scores = row(&logits, ids.len() - 1)?;
+        let seed = self
+            .roles
+            .policy
+            .context
+            .as_ref()
+            .map(|c| {
+                let hidden = values
+                    .get(&c.seed)
+                    .context("verify: missing context seed")?;
+                ensure!(
+                    matches!(&hidden.shape[..],[1,n,h] if *n==ids.len() && *h>0),
+                    "verify: supply one context row per input"
+                );
+                let bytes = hidden.try_as_host_bytes()?;
+                let start = bytes.len() - bytes.len() / ids.len();
+                Ok::<_, anyhow::Error>(Arc::new(self.runtime.allocator().from_raw(
+                    hidden.dtype,
+                    vec![1, 1, hidden.shape[2]],
+                    &bytes[start..],
+                )?))
+            })
+            .transpose()?;
+        let next = self.successors(Role::Verify, &mut values)?;
+        Ok((
+            Cut {
+                seed,
+                feedback: next,
+                scores,
+            },
+            logits,
+        ))
+    }
+    fn successors(&self, role: Role, values: &mut Values) -> Result<Values> {
+        let key = match role {
+            Role::Propose => &self.roles.propose,
+            Role::Verify => &self.roles.verify,
+        };
         let mut next = Names::new();
         let mut symbols = Names::new();
-        let program = &self.runtime.package().declaration().document().programs[&self.roles.verify];
-        for f in self.roles.policy.feedback.values() {
+        let program = &self.runtime.package().declaration().document().programs[key];
+        for f in self.roles.policy.pairs(role) {
             let value = values
                 .remove(&f.output)
                 .context("missing feedback successor")?;
@@ -308,13 +308,7 @@ impl SpeculativeDecoder {
             .with_context(|| format!("{}: incompatible feedback for {}", f.output, f.input))?;
             next.insert(f.input.clone(), value);
         }
-        Ok((
-            Cut {
-                feedback: next,
-                scores,
-            },
-            logits,
-        ))
+        Ok(next)
     }
     /// Supply the prompt and initial verify tensors keyed by public input.
     /// The budget applies to each program call and caps retained token history.
@@ -325,12 +319,19 @@ impl SpeculativeDecoder {
         budget: Budget,
         cancel: &dyn Fn() -> bool,
     ) -> Result<SpeculativeRun<'_>> {
-        let pairs = &self.roles.policy.feedback;
-        ensure!(
-            pairs.len() == feedback.len()
-                && pairs.values().all(|f| feedback.contains_key(&f.input)),
-            "supply exactly the initial verify feedback inputs"
-        );
+        self.prime_with_draft(prompt, feedback, DraftState::default(), budget, cancel)
+    }
+    /// The draft cache precedes the last prompt token. It never aliases the verifier's mutable history.
+    pub fn prime_with_draft(
+        &mut self,
+        prompt: &[i64],
+        feedback: Values,
+        draft: DraftState,
+        budget: Budget,
+        cancel: &dyn Fn() -> bool,
+    ) -> Result<SpeculativeRun<'_>> {
+        let draft = self.initial_draft(draft, budget)?;
+        self.roles.policy.check_inputs(Role::Verify, &feedback)?;
         ensure!(prompt.iter().all(|&v| v >= 0), "negative prompt token");
         let (cut, _) = self.verify(prompt, &feedback, budget, cancel)?;
         ensure!(
@@ -339,7 +340,21 @@ impl SpeculativeDecoder {
                 .all(|&v| usize::try_from(v).is_ok_and(|n| n < cut.scores.len())),
             "prompt token outside vocabulary"
         );
+        if let Some(mapping) = &self.mapping {
+            ensure!(
+                mapping
+                    .as_slice()
+                    .chunks_exact(8)
+                    .all(
+                        |v| usize::try_from(i64::from_le_bytes(v.try_into().unwrap()))
+                            .is_ok_and(|n| n < cut.scores.len())
+                    ),
+                "mapping contains a hole or invalid target ID"
+            );
+        }
+        self.check_cut(&cut, &draft)?;
         Ok(SpeculativeRun {
+            draft,
             decoder: self,
             budget,
             history: prompt.to_vec(),
@@ -377,12 +392,39 @@ impl SpeculativeRun<'_> {
     }
     pub fn consume_correction(&mut self, cancel: &dyn Fn() -> bool) -> Result<()> {
         let token = self.pending_correction().context("no pending correction")?;
+        let draft = self.replay_draft(&[token], cancel)?;
         let (cut, _) = self.advance(&[token], cancel)?;
+        self.decoder.check_cut(&cut, &draft)?;
         ensure!(!cancel(), "cancelled before publishing correction");
         self.cut = cut;
+        self.draft = draft;
         self.history.push(token);
         self.phase = Phase::Ready;
         Ok(())
+    }
+    fn token_block(&mut self, limit: usize, cancel: &dyn Fn() -> bool) -> Result<Vec<i64>> {
+        let values = self.decoder.call(
+            Role::Propose,
+            &self.history,
+            Names::new(),
+            self.budget,
+            cancel,
+        )?;
+        let draft = values.get("draft_tokens").context("missing draft_tokens")?;
+        let cap = self.decoder.roles.policy.max_proposal_width;
+        ensure!(
+            draft.dtype == DataType::Int64
+                && matches!(&draft.shape[..],[1,n] if (1..=cap).contains(n)),
+            "expected 1 to {cap} proposed IDs"
+        );
+        let ids: Vec<_> = draft
+            .try_as_host_bytes()?
+            .chunks_exact(8)
+            .take(limit)
+            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+            .collect();
+
+        Ok(ids)
     }
     /// Verify a bounded proposal. On mismatch replay only the accepted prefix
     /// against the original feedback before making any part of the round visible.
@@ -410,27 +452,15 @@ impl SpeculativeRun<'_> {
             stop.iter().copied().all(valid),
             "stop ID outside target vocabulary"
         );
-        let values = self
-            .decoder
-            .call(false, &self.history, Names::new(), self.budget, cancel)?;
-        let draft = values.get("draft_tokens").context("missing draft_tokens")?;
-        let cap = self.decoder.roles.policy.max_proposal_width;
-        ensure!(
-            draft.dtype == DataType::Int64
-                && matches!(&draft.shape[..],[1,n] if (1..=cap).contains(n)),
-            "expected 1 to {cap} proposed IDs"
-        );
-        let ids: Vec<_> = draft
-            .try_as_host_bytes()?
-            .chunks_exact(8)
-            .take(limit)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .collect();
+        let (ids, draft) = if self.cut.seed.is_some() {
+            self.chain(limit, None, cancel)?
+        } else {
+            (self.token_block(limit, cancel)?, Names::new())
+        };
         ensure!(
             ids.iter().copied().all(valid),
             "draft token outside target vocabulary"
         );
-        drop(values);
         let (candidate, logits) = self.advance(&ids, cancel)?;
         let mut choice =
             crate::speculative::argmax(&self.cut.scores).context("missing saved choice")? as i64;
@@ -465,7 +495,17 @@ impl SpeculativeRun<'_> {
                 Some(replay)
             }
         };
+        let draft = if result.consumed.len() == ids.len() {
+            draft
+        } else {
+            drop(draft);
+            self.replay_draft(&result.consumed, cancel)?
+        };
+        if let Some(cut) = &accepted {
+            self.decoder.check_cut(cut, &draft)?;
+        }
         ensure!(!cancel(), "cancelled before publishing speculative round");
+        self.draft = draft;
         if let Some(cut) = accepted {
             self.cut = cut;
             self.history.extend_from_slice(&result.consumed);

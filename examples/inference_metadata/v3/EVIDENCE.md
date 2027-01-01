@@ -100,7 +100,15 @@ convolution inputs. Check all four successors after partial acceptance
 and the next prediction after correction. A separate pair with renamed
 programs compares full scores and history against token-by-token execution
 for zero, partial and full acceptance. Neither test uses Qwen weights.
-Examples 22 and 24 have negative export tests only.
+
+The [chained tests](../../../crates/nxrt-engine/src/application/speculation/chained_tests.rs)
+load examples 22 and 24 unchanged with generated graphs. In 22 a five-entry
+mapping produces target IDs 8, 4 and 5. Check both histories and the recycled
+hidden tensor after rejection, correction and a new round. In 24 all four
+shared reads contribute to each choice along with the projected context
+and current token. Verify all six histories and the next scores across two
+rounds. These are synthetic Native CPU executions. The shared weight files
+are dependency fixtures. They do not exercise trained embeddings.
 
 The [NeMo test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 runs `pcm_ctc_sample` with the [offline clip](../../../mobile/catalog/README.md#english-speech).
@@ -138,11 +146,11 @@ one scalar per position. These results establish tensor behavior only.
 | [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `propose` | Pass | `qwen3_5_hybrid/draft_decoder.onnx.textproto` | Pass | Pass | Three synthetic proposal IDs |
 | [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `verify` | Pass | `qwen3_5_hybrid/target_decoder.onnx.textproto` | Pass | Pass | Synthetic FP16 choices and four feedback tensors |
 | [21-shared-prefix-pixel-flow](21-shared-prefix-pixel-flow.yaml) | `main` | Pass | `policies/flow_schedule.onnx.textproto` | — | — | — |
-| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | — | — | — |
-| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `verify` | Pass | `exports/verify_with_hidden.onnx` | — | — | — |
+| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | Pass | Pass | Mapped IDs and recycled hidden state |
+| [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `verify` | Pass | `exports/verify_with_hidden.onnx` | Pass | Pass | Synthetic next scores and cache after correction |
 | [23-gemma4-e2b-decoder](23-gemma4-e2b-decoder.yaml) | `main` | Pass | `gemma4_e2b/decoder.onnx.textproto` | — | — | — |
-| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | — | — | — |
-| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `verify` | Pass | `gemma4_e2b/decoder.onnx.textproto` | — | — | — |
+| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | Pass | Pass | Four shared reads and projected context |
+| [24-gemma4-e2b-assistant-speculative](24-gemma4-e2b-assistant-speculative.yaml) | `verify` | Pass | `gemma4_e2b/decoder.onnx.textproto` | Pass | Pass | Synthetic next scores and six histories |
 | [25-gemma4-26b-a4b-moe-decoder](25-gemma4-26b-a4b-moe-decoder.yaml) | `main` | Pass | `gemma4_26b_a4b/decoder.onnx.textproto` | — | — | — |
 | [26-ace-music-v1-flash](26-ace-music-v1-flash.yaml) | `depth_1` | Pass | `opaque/lm_prelude.onnx` | — | — | — |
 | [26-ace-music-v1-flash](26-ace-music-v1-flash.yaml) | `main` | Pass | `org.example.chunks@1` | — | — | — |
