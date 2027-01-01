@@ -36,6 +36,17 @@ packages the mobile JSON with its graph and compares the logical result
 to a bare Native session on zero and seeded inputs (rtol and atol 1e-5).
 This checks package binding and repeated calls. Both sides use the same CPU kernels.
 
+With the same root, run `pytest crates/nxrt-python/tests/test_program_catalogue.py -k stages`
+to exercise the five standalone speech programs. Keep the original pinned
+filenames in each stage directory, including Cohere external data. The test
+checks each member's digest and copies it into a fresh package. It compares
+all outputs against the corresponding bare CPU graph (rtol and atol 1e-5).
+Starling advances 116 tensors independently on both paths over two blocks,
+then tests prediction and joining with explicit histories. Cohere supplies
+the encoder result to the decoder and feeds back 16 tensors after the prompt.
+These synthetic inputs check tensor programs. PCM drain, segmentation, token
+policy and transcription quality require separate evidence.
+
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
 and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
 The tools case uses an identity graph.
@@ -90,8 +101,8 @@ one scalar per position. These results establish tensor behavior only.
 | [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
 | [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
-| [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Prompt, next logits and 16 successors |
+| [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Hidden states and both timing heads |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
 | [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two PCM lengths |
@@ -99,13 +110,13 @@ one scalar per position. These results establish tensor behavior only.
 | [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two feature and length pairs |
 | [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | RGB tensor |
-| [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two prediction histories |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `encode` | Pass | `features.onnx.textproto` | — | — | — |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `join` | Pass | `joiner.onnx` | — | — | — |
 | [starlingEncoder-transducer](mobile/starlingEncoder-transducer.yaml) | `predict` | Pass | `decoder.onnx` | — | — | — |
-| [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [starlingEncoder](mobile/starlingEncoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two blocks and 116 successors |
 | [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two overlapping windows |
-| [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two score vectors |
 | [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Greedy story prefix and feedback sizes over 32 selections |
 | [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
 | [decision](../../../specs/contracts/examples/decision.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Packed head formula |

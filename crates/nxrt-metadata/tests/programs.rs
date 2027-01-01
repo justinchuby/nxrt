@@ -52,11 +52,14 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "kolam"
                     | "mnist"
                     | "mobilenet"
+                    | "nanoEncoder"
                     | "nanoFeatures"
                     | "nemo"
                     | "nemoFeatures"
                     | "normalize"
+                    | "starlingDecoder"
                     | "starlingFeatures"
+                    | "starlingJoiner"
             ) {
                 let staged = path
                     .parent()

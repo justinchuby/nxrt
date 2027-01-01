@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import shutil
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -172,3 +173,95 @@ def test_pinned_program(tmp_path, stage, logical, physical, shape, output, port)
         assert result[output].dtype == expected.dtype
         assert np.isfinite(result[output]).all()
         np.testing.assert_allclose(result[output], expected, rtol=1e-5, atol=1e-5)
+
+
+def speech_stage(tmp_path, stage, group, index):
+    """Bind a pinned graph and its external data under the standalone program."""
+    root = os.getenv("NXRT_CATALOG_ROOT")
+    if not root:
+        pytest.skip("Set NXRT_CATALOG_ROOT to the offline mobile catalogue")
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    pins = [json.loads(p) for p in json.loads((catalog / f"{group}.json").read_text())]
+    source = Path(root) / stage
+    package = tmp_path / stage
+    package.mkdir()
+    (package / "inference_metadata.yaml").write_bytes(
+        (CATALOGUE / "mobile" / f"{stage}.yaml").read_bytes()
+    )
+    graph = source / Path(pins[index]["filename"]).name
+    for pin in pins[index : index + (2 if group == "cohere" else 1)]:
+        member = source / Path(pin["filename"]).name
+        assert member.stat().st_size == pin["bytes"]
+        digest = hashlib.sha256()
+        with member.open("rb") as stream:
+            for chunk in iter(lambda: stream.read(1 << 20), b""):
+                digest.update(chunk)
+        assert digest.hexdigest() == pin["sha256"]
+        shutil.copyfile(member, package / ("model.onnx" if member == graph else member.name))
+    return nxrt.load(graph), nxrt.load(package, program="main")
+
+
+def compare_turn(models, feeds, state=((), ()), inputs=(), outputs=()):
+    """Keep physical and logical successors separate between calls."""
+    direct, program = models
+    physical, logical = state
+    physical_feeds = dict(zip(inputs, physical, strict=True))
+    logical_feeds = {f"cache{i}": v for i, v in enumerate(logical)}
+    names = [port.name for port in direct.get_outputs()]
+    reference = dict(zip(names, direct.run(names, {**feeds, **physical_feeds}), strict=True))
+    actual = program.run({**feeds, **logical_feeds})
+    mapping = {name: name for name in reference if name not in outputs}
+    mapping.update({f"cache{i}": name for i, name in enumerate(outputs)})
+    assert actual.keys() == mapping.keys()
+    for name, port in mapping.items():
+        assert actual[name].dtype == reference[port].dtype
+        assert np.isfinite(actual[name]).all()
+        np.testing.assert_allclose(actual[name], reference[port], rtol=1e-5, atol=1e-5, err_msg=name)
+    successors = ([reference[k] for k in outputs], [actual[f"cache{i}"] for i in range(len(outputs))])
+    return actual, successors
+
+
+def test_starling_stages(tmp_path):
+    encoder = speech_stage(tmp_path, "starlingEncoder", "starling", 0)
+    predictor = speech_stage(tmp_path, "starlingDecoder", "starling", 1)
+    joiner = speech_stage(tmp_path, "starlingJoiner", "starling", 2)
+    ports = [p for p in encoder[0].get_inputs() if p.name != "x"]
+    assert len(ports) == 116
+    batch = next(port for port in encoder[0].get_inputs() if port.name == "x").shape[0]
+    initial = [
+        np.zeros([1 if dim == batch else dim for dim in port.shape],
+                 np.int64 if port.name == "processed_lens" else np.float32)
+        for port in ports
+    ]
+    state = (initial, initial)
+    inputs = [p.name for p in ports]
+    outputs = ["new_" + name for name in inputs]
+    rng = np.random.default_rng(7007)
+    for step, history in enumerate(([-1, 0], [0, 42]), 1):
+        x = rng.standard_normal((1, 45, 80), dtype=np.float32)
+        encoded, state = compare_turn(encoder, {"x": x}, state, inputs, outputs)
+        assert encoded["encoder_out"].shape == (1, 8, 512)
+        assert encoded["cache115"].item() == step * 16
+        predicted, _ = compare_turn(predictor, {"y": np.array([history], np.int64)})
+        feeds = {"encoder_out": encoded["encoder_out"][:, 0], **predicted}
+        scores, _ = compare_turn(joiner, feeds)
+        assert scores["logit"].shape == (1, 16000)
+
+
+def test_cohere_stages(tmp_path):
+    encoder = speech_stage(tmp_path, "nanoEncoder", "cohere", 0)
+    decoder = speech_stage(tmp_path, "nanoDecoder", "cohere", 2)
+    features = np.random.default_rng(7007).standard_normal((1, 80, 128), dtype=np.float32)
+    encoded, _ = compare_turn(encoder, {"input_features": features})
+    assert set(encoded) == {"last_hidden_state", "word_timestamp_logits", "word_boundary_logits"}
+    names = [f"{i}.{part}.{kind}" for i in range(4)
+             for part in ("decoder", "encoder") for kind in ("key", "value")]
+    inputs = ["past_key_values." + name for name in names]
+    outputs = ["present." + name for name in names]
+    initial = [np.zeros((1, 4 if "decoder" in name else 8, 0, 128), np.float32) for name in names]
+    state = (initial, initial)
+    for tokens, length in [([1, 2, 3], 3), ([4], 4)]:
+        feeds = {"encoder_hidden_states": encoded["last_hidden_state"], "input_ids": np.array([tokens], np.int64)}
+        decoded, state = compare_turn(decoder, feeds, state, inputs, outputs)
+        assert decoded["logits"].shape[-1] == 16384
+        assert decoded["cache0"].shape[2] == length
