@@ -639,7 +639,7 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
     let prompt = args.take_prompt().map_err(anyhow::Error::msg)?;
     args.cpu.apply().map_err(anyhow::Error::msg)?;
     let mut backend = Backend::load(&args.model, None, super::generate::load_config(&args)?)?;
-    let mut options = args.sampling.to_options();
+    let mut options = args.text_options();
     backend.resolve_sampling(&mut options, &args.sampling)?;
     options.cold_start = true;
     let mut expected = None;
