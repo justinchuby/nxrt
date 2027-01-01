@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
+    pub(super) group_swishes: HashMap<NodeId, group::Activation>,
     pub(super) flat_norms: HashMap<NodeId, FlatStreamRms>,
     pub(super) fused_ngram_gates: HashMap<NodeId, fixed::Ngram>,
     pub(super) fused_residual_add_rms:
@@ -327,6 +328,23 @@ impl Discovery<'_> {
             );
         }
 
+        if subgroup {
+            for &id in &self.order {
+                if let Some(activation) = group::candidate(graph, graph.node(id))
+                    && admit!(
+                        DriftGroupSwish,
+                        api,
+                        self.layout.selection,
+                        self.layout.skipped_views,
+                        id,
+                        [activation.id],
+                        [activation.output]
+                    )
+                {
+                    self.terminal.group_swishes.insert(id, activation);
+                }
+            }
+        }
         Ok(())
     }
 }

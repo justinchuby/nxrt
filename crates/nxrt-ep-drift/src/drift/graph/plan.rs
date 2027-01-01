@@ -911,6 +911,17 @@ impl<'g> Discovery<'g> {
                 fixed::compound::Sparse::call(self.layout.graph.node(id), indices, width),
             );
         }
+        for (id, activation) in self.terminal.group_swishes.drain() {
+            schedule.fixed(
+                &mut signatures,
+                id,
+                fixed::spatial::Spatial::group(
+                    self.layout.graph,
+                    self.layout.graph.node(id),
+                    &activation,
+                ),
+            );
+        }
         for (id, source) in self.projection.direct_filters.drain() {
             schedule.fixed(
                 &mut signatures,

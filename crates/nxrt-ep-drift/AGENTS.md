@@ -309,3 +309,9 @@ residual and the required normalization edge. Preserve any captured sum
 as an explicit input. Test --group-swish alongside --region-calls and
 --transposed-products in the host registry matrix. Compare the exact
 unfused operators and narrow rounding boundaries on Metal.
+
+Select spatial FP32 GroupSwish before binding. Share geometry checks
+between planning and wire decode. Keep standalone partition admission
+distinct from eligibility inside an existing partition. Run the spatial
+plugin matrix with --group-matrix and verify the private revision through
+metal_spatial_group_matches_unfused_rounding separately.

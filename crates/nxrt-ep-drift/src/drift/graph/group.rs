@@ -38,8 +38,7 @@ fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
         return None;
     };
     let node = graph.node(id);
-    if graph.value(mid).is_graph_output()
-        || !graph.captured_inputs_by_node().is_empty()
+    if nxrt_optimizer::selection::observable(graph, mid)
         || node.has_runtime_artifact()
         || !node.overload.is_empty()
     {
@@ -56,30 +55,46 @@ fn swish(graph: &Graph, mid: ValueId) -> Option<Activation> {
 // Only a private, aligned spatial affine epilogue warrants starting a
 // whole partition for a normalization without another compute anchor.
 pub(super) fn spatial_candidate(graph: &Graph, node: &Node) -> Option<Activation> {
+    let activation = candidate(graph, node)?;
+    (graph.value(activation.output).tensor_shape()?.len() == 4).then_some(activation)
+}
+
+// NCW and NCTHW may also occur inside a partition with a compute anchor.
+// Normalize the spatial axes exactly as the emitter does before testing
+// vector alignment. No bound tensor or shader is needed to select Swish.
+pub(super) fn candidate(graph: &Graph, node: &Node) -> Option<Activation> {
     if node.op_type != "GroupNormalization"
+        || !node.is_default_domain()
         || !node.overload.is_empty()
         || node.has_runtime_artifact()
     {
         return None;
     }
-    let version = graph.effective_opset(node)?;
-    graph_channel_norm(graph, node, version)?;
+    let [Some(output)] = node.outputs() else {
+        return None;
+    };
+    let activation = swish(graph, *output)?;
+    aligned_group(graph, node, graph.effective_opset(node)?)?;
+    Some(activation)
+}
+
+pub(super) fn aligned_group(graph: &Graph, node: &Node, version: u64) -> Option<f32> {
+    let epsilon = graph_channel_norm(graph, node, version)?;
     let ([Some(input), Some(gain), Some(bias)], [Some(output)]) = (node.inputs(), node.outputs())
     else {
         return None;
     };
-    let activation = swish(graph, *output)?;
     let shape = logical_shape(graph, *input).ok()?;
-    if shape.len() != 4 || shape != logical_shape(graph, *output).ok()? {
+    if shape != logical_shape(graph, *output).ok()? {
         return None;
     }
     let shapes = [
-        shape,
+        spatial_shape(&shape)?,
         logical_shape(graph, *gain).ok()?,
         logical_shape(graph, *bias).ok()?,
     ];
     let matrix = crate::region::Normalization::new(node, version, &shapes)?.group_matrix()?;
-    aligned(tensor(graph, *input).ok()?.shape(), matrix).then_some(activation)
+    aligned(crate::bhwc(&shapes[0])?, matrix).then_some(epsilon)
 }
 
 // Only spatial dimensions participate in this fold. Keep the final
@@ -99,10 +114,9 @@ pub(super) fn lower(
     node: &Node,
     builder: &mut Builder,
     [x, scale, bias]: [&Value; 3],
-    (eps, replay): (f32, Option<f32>),
+    (eps, alpha): (f32, Option<f32>),
     subgroup: bool,
-    admit: impl FnMut(&Activation) -> bool,
-) -> Result<(Value, Option<Activation>)> {
+) -> Result<Value> {
     let ([Some(input), Some(gain), Some(offset)], [Some(output)]) = (node.inputs(), node.outputs())
     else {
         return Err(unsupported(
@@ -168,21 +182,8 @@ pub(super) fn lower(
                 (std, mean)
             };
             let inverse = reciprocal(builder, &std)?;
-            let fused = replay
-                .is_none()
-                .then(|| swish(graph, *output))
-                .flatten()
-                .filter(admit);
-            let value = emit(
-                builder,
-                shape,
-                [&rows, &mean],
-                &inverse,
-                scale,
-                bias,
-                replay.or_else(|| fused.as_ref().map(|a| a.alpha)),
-            )?;
-            return Ok((builder.reshape(&value, original)?, fused));
+            let value = emit(builder, shape, [&rows, &mean], &inverse, scale, bias, alpha)?;
+            return builder.reshape(&value, original);
         }
         let (centered, std, _) =
             centered_statistics(builder, &rows, 0b1000, eps, CenteredNorm::Group)?;
@@ -192,7 +193,7 @@ pub(super) fn lower(
     } else {
         normalize_centered(builder, x, mask, eps, CenteredNorm::Instance)?
     };
-    if replay.is_some() {
+    if alpha.is_some() {
         return Err(unsupported(
             node,
             "GroupSwish needs aligned subgroup normalization",
@@ -202,7 +203,7 @@ pub(super) fn lower(
     let bias = builder.reshape(bias, affine)?;
     let scaled = builder.binary(Binary::Mul, &normed, &scale)?;
     let affine = builder.binary(Binary::Add, &scaled, &bias)?;
-    Ok((builder.reshape(&affine, original)?, None))
+    builder.reshape(&affine, original)
 }
 
 // Match RegionProgram::normalize_rows, including rounding the inverse
@@ -380,6 +381,48 @@ fn spatial_swish_requires_a_private_single_consumer() {
     let other = graph.create_value(DataType::Float32, nxrt_ir::static_shape([2, 4, 16, 32]));
     graph.insert_node(Node::new(NodeId(2), "Relu", vec![Some(mid)], vec![other]));
     assert!(swish(&graph, mid).is_none());
+}
+
+#[test]
+fn planned_group_swish_and_private_replay_agree_on_layout() {
+    for (shape, supported) in [
+        (&[2, 4, 512][..], true),
+        (&[2, 4, 16, 32], true),
+        (&[2, 4, 2, 8, 32], true),
+        (&[2, 4, 8, 32], false),
+        (&[2, 4, 2, 64, 9], false),
+    ] {
+        let (graph, mid) = activated(shape, -0.75);
+        let norm = graph.node(graph.value(mid).producer().unwrap());
+        assert_eq!(candidate(&graph, norm).is_some(), supported, "{shape:?}");
+        let activation = swish(&graph, mid).unwrap();
+        let op = fixed::spatial::Spatial::group(&graph, norm, &activation);
+        assert_eq!(fixed::select(&graph, &op).is_some(), supported, "{shape:?}");
+    }
+}
+
+#[test]
+fn spatial_swish_only_blocks_captures_of_the_normalized_edge() {
+    let shape = || nxrt_ir::static_shape([2, 4, 16, 32]);
+    for capture_mid in [true, false] {
+        let (mut graph, mid) = activated(&[2, 4, 16, 32], 1.);
+        let read = if capture_mid { mid } else { graph.inputs()[0] };
+        graph.value_mut(read).set_name(Some("external".into()));
+        let condition = graph.create_value(DataType::Bool, nxrt_ir::static_shape([]));
+        graph.add_input(condition);
+        let out = graph.create_value(DataType::Float32, shape());
+        graph.add_output(out);
+        let owner = graph.insert_node(Node::new(NodeId(0), "If", vec![Some(condition)], vec![out]));
+        let mut body = Graph::new();
+        let x = body.create_named_value("external", DataType::Float32, shape());
+        let y = body.create_value(DataType::Float32, shape());
+        body.insert_node(Node::new(NodeId(0), "Identity", vec![Some(x)], vec![y]));
+        body.add_output(y);
+        graph.set_subgraph(owner, "then_branch", body.clone());
+        graph.set_subgraph(owner, "else_branch", body);
+        assert_eq!(graph.captured_inputs_by_node()[&owner], [read]);
+        assert_eq!(swish(&graph, mid).is_none(), capture_mid);
+    }
 }
 
 #[test]
