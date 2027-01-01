@@ -7,9 +7,8 @@
 //! authoritative runtime is exercised regardless of what an external producer
 //! chooses to sync into `onnx_genai_workflow_conformance.rs`.
 //!
-//! The runtime consumes canonical metadata fields generically here. The speech
-//! package is driven purely through its declared `prompt_tokens` input and its
-//! `audio` output's `media` contract; nothing keys off a model family.
+//! The v3 speech fixtures expose text assembly, direct tensor calls and named
+//! audio interfaces. The nested TTS fixture exercises the workflow interpreter.
 
 use nxrt_engine::application::text::AudioRender;
 use nxrt_engine::{Engine, EngineConfig};
@@ -270,24 +269,27 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
     Ok(())
 }
 
-/// The tiny in-tree speech package executes and its audio output resamples and
-/// PCM16-encodes into a valid buffered WAV that honours the declared `media`
-/// contract (24 kHz, two channels, 16-bit).
+/// The selected audio interface resamples the waveform into a 24 kHz stereo WAV.
 #[test]
 fn onnx_owned_speech_workflow_encodes_buffered_pcm16_wav() -> anyhow::Result<()> {
-    let mut engine = Engine::from_dir(&fixture("speech_wav"), EngineConfig::default())?;
-    let outputs =
-        engine.run_pipeline_outputs(hermetic_workflows::speech_request(&[2, 6, 7, 8, 9, 3], 8)?)?;
-
-    // The pre-adapter audio output is planar [1, channels, samples] float32.
-    let audio = &outputs["audio"];
-    assert_eq!(audio.shape()[..2], [1, 2]);
-    assert!(audio.shape()[2] > 0);
-    assert!(audio.to_vec_f32()?.iter().all(|sample| sample.is_finite()));
-
-    // The engine encodes the declared media contract into a canonical WAV.
-    let encoded =
-        engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
+    let mut text =
+        nxrt_engine::application::InspectedModel::inspect(&root, EngineConfig::default())?
+            .prepare_text()?;
+    let waveform = text
+        .run("the quick brown fox", "", &["samples"])?
+        .pop()
+        .expect("one waveform");
+    assert_eq!(waveform.shape, [1, 2, 64]);
+    assert!(
+        waveform
+            .to_vec_f32()
+            .iter()
+            .all(|sample| sample.is_finite())
+    );
+    let encode = |name| text.audio(name)?.encode_buffered(&waveform, 4096);
+    let encoded = encode("download")?;
     assert_eq!(encoded.content_type, "audio/wav");
     assert_eq!(encoded.sample_rate_hz, 24000);
     assert_eq!(encoded.channels, 2);
@@ -313,15 +315,13 @@ fn onnx_owned_speech_workflow_encodes_buffered_pcm16_wav() -> anyhow::Result<()>
         "resampled stereo 16-bit sample bytes"
     );
 
-    let pcm16 =
-        engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::PcmS16Le)?;
+    let pcm16 = encode("speaker")?;
     assert_eq!(pcm16.bytes, wav[44..]);
     assert_eq!(
         pcm16.content_type,
         "audio/pcm;rate=24000;channels=2;encoding=signed-int;bits=16"
     );
-    let float =
-        engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::PcmF32Le)?;
+    let float = encode("edit")?;
     assert_eq!(float.bytes.len(), 32 * 2 * 4);
     assert_eq!(
         float.content_type,
@@ -352,9 +352,7 @@ fn onnx_owned_speech_workflow_encodes_buffered_pcm16_wav() -> anyhow::Result<()>
     // Encoding binds to the exact declared output name, not "the first audio
     // output": an unknown or non-audio name fails closed.
     assert!(
-        engine
-            .encode_audio_output(&outputs, "waveform", nxrt_engine::AudioOutputFormat::Wav)
-            .is_err(),
+        encode("waveform").is_err(),
         "an undeclared output name must not be encoded"
     );
     Ok(())
@@ -391,24 +389,18 @@ fn onnx_owned_nested_audio_workflow_executes_nested_generation() -> anyhow::Resu
 
 #[test]
 fn graph_owned_speech_accepts_text_using_the_packaged_tokenizer() -> anyhow::Result<()> {
-    use nxrt_engine::{EngineDecodeBackend, GeneratePrompt, GenerateRequest, NativeDecodeDevice};
-    let mut engine = Engine::from_dir(
-        &fixture("speech_wav"),
-        EngineConfig {
-            decode_backend: EngineDecodeBackend::Native,
-            native_device: Some(NativeDecodeDevice::Cpu),
-            ..Default::default()
-        },
-    )?;
-    let text = "the quick brown fox";
-    let ids = engine.tokenize(text)?;
-    let expected = engine.run_pipeline_outputs(hermetic_workflows::speech_request(&ids, 8)?)?;
-    let request = GenerateRequest::new(GeneratePrompt::Text(text.into()));
-    let actual = engine.run_generation_outputs(request.into())?;
-    assert_eq!(
-        actual["audio"].to_vec_f32()?,
-        expected["audio"].to_vec_f32()?
-    );
+    use nxrt_engine::application::InspectedModel;
+    let root =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
+    let inspect = || InspectedModel::inspect(&root, EngineConfig::default());
+    let mut model = inspect()?.prepare_text()?;
+    let tokens = model.encode("the quick brown fox", "")?;
+    assert_eq!(tokens.to_vec_i64(), [2, 6, 7, 8, 9, 3]);
+    let expected = inspect()?
+        .prepare_tensors(None)?
+        .run(&[("prompt", &tokens)], &["samples"])?;
+    let actual = model.run("the quick brown fox", "", &["samples"])?;
+    assert_eq!(actual[0].to_vec_f32(), expected[0].to_vec_f32());
     Ok(())
 }
 

@@ -21,6 +21,7 @@ the *contract* (prompt tokens in, buffered PCM16 WAV out), not audio quality.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 from pathlib import Path
 
@@ -412,7 +413,13 @@ def main() -> None:
         default=Path("tests/fixtures/programs/speech_wav"),
         help="base package directory, with four variants written alongside it",
     )
-    base = parser.parse_args().output
+    parser.add_argument(
+        "--ort-references",
+        type=Path,
+        help="write checked opset 28 test oracles outside the deployed programs",
+    )
+    args = parser.parse_args()
+    base = args.output
     write_package(base)
     write_package(base.with_name("speech_pcm_stream"), streaming=True)
     write_package(
@@ -420,6 +427,22 @@ def main() -> None:
     )
     write_package(base.with_name("speech_wav_two_audio"), dual_output=True)
     write_package(base.with_name("speech_wav_two_adapters"), second_processor=True)
+    if args.ort_references:
+        if __package__:
+            from .tiny_onnx import ort_reference_bytes
+        else:
+            from tiny_onnx import ort_reference_bytes
+
+        args.ort_references.mkdir(parents=True, exist_ok=True)
+        for package in [base, base.with_name("speech_wav_two_audio")]:
+            graph = package / "render.onnx.textproto"
+            key = hashlib.sha256(graph.read_bytes()).hexdigest()
+            reference = onnx.load_from_string(ort_reference_bytes(graph))
+            onnx.save(
+                reference,
+                args.ort_references / f"{key}.onnx.textproto",
+                format="textproto",
+            )
 
 
 if __name__ == "__main__":

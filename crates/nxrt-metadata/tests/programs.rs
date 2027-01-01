@@ -860,3 +860,62 @@ mod resolution {
         ));
     }
 }
+
+/// These former workflow rows use explicit v3 contracts. In particular,
+/// feedback logits alone confer no generation capability.
+#[test]
+fn migrated_application_stages_keep_their_graph_and_driver_contracts() {
+    use nxrt_metadata::program::{Component, generation};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let check = |dir: &str, name: &str, graphs: usize, driver: &str| {
+        let path = root.join(dir).join(name).join("inference_metadata.json");
+        let source =
+            fs::read_to_string(&path).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let checked =
+            parse(&source, Limits::default()).unwrap_or_else(|e| panic!("{}: {e}", path.display()));
+        let doc = checked.document();
+        assert_eq!(
+            doc.components
+                .values()
+                .filter(|component| matches!(component, Component::Graph { .. }))
+                .count(),
+            graphs,
+            "{name}"
+        );
+        assert!(
+            doc.interfaces
+                .values()
+                .any(|v| v.contract.as_deref() == Some(driver)),
+            "{name} lacks {driver}"
+        );
+        assert!(
+            !doc.interfaces
+                .values()
+                .any(|v| v.contract.as_deref() == Some(generation::CONTRACT)),
+            "{name} acquired a generation interface"
+        );
+    };
+    for (name, graphs, driver) in [
+        ("mms", 1, "pkg.nxrt.synthesis.characters@1"),
+        ("mnli", 1, "pkg.nxrt.text.entailment@1"),
+        ("nanoDecoder", 1, "pkg.nxrt.tensor_feedback@1"),
+        ("starlingEncoder", 1, "pkg.nxrt.tensor_feedback@1"),
+        ("u2netp", 2, "pkg.nxrt.foreground@1"),
+    ] {
+        check("mobile/catalog/workflows", name, graphs, driver);
+    }
+    for name in [
+        "speech_wav",
+        "speech_wav_mixed_audio",
+        "speech_wav_two_adapters",
+        "speech_wav_two_audio",
+        "speech_pcm_stream",
+    ] {
+        check(
+            "tests/fixtures/programs",
+            name,
+            1,
+            nxrt_metadata::program::audio::CONTRACT,
+        );
+    }
+}

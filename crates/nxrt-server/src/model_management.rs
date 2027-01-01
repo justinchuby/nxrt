@@ -1605,10 +1605,13 @@ mod tests {
         }
         drop(disabled_router);
 
+        // The disabled owner's asynchronous cleanup can still hold its lock.
+        // The route policy check needs two independent server lifetimes.
+        let enabled_root = tempfile::tempdir().unwrap();
         let enabled = crate::AppState::load_from_specs(
             Vec::new(),
             crate::ServerConfig {
-                model_cache_dir: Some(root.path().into()),
+                model_cache_dir: Some(enabled_root.path().into()),
                 enable_admin_endpoints: false,
                 enable_model_management_endpoints: true,
                 ..Default::default()

@@ -75,13 +75,16 @@ fn query(value: Result<Query<SlotQuery>, QueryRejection>) -> Result<SlotQuery, A
     value.map(|Query(q)|q).map_err(|e|ApiError::invalid_request(format!("invalid /slots query: {e}; use model=<id>, autoload=true|false, fail_on_no_slot=1, or action=save|restore|erase")))
 }
 async fn model(state: &AppState, query: &SlotQuery) -> Result<Arc<ModelHandle>, ApiError> {
-    let handle = super::llama::queried_model(state, &query.model).await?;
-    if handle.engine.slot_ids().next().is_none() {
-        return Err(unsupported(
+    match super::llama::queried_resident(state, &query.model).await? {
+        crate::registry::LoadedModel::Engine(handle)
+            if handle.engine.slot_ids().next().is_some() =>
+        {
+            Ok(handle)
+        }
+        _ => Err(unsupported(
             "this model executor has no admitted serial Native slot; select a single-sequence Native decoder",
-        ));
+        )),
     }
-    Ok(handle)
 }
 
 pub(crate) async fn list(

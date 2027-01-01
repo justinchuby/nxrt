@@ -69,23 +69,8 @@ const fn tensor_stage(path: &'static str) -> Row {
 
 /// Every workflow this repository maintains, and how it classifies.
 const MATRIX: &[Row] = &[
-    // These catalog stages expose application tensors, including the two
-    // explicit-feedback logits stages. None is a generation entrypoint.
-    tensor_stage("mobile/catalog/workflows/mms/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/mnli/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/nanoDecoder/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/starlingEncoder/inference_metadata.json"),
     // The native smoke fixture maps application pixels to scores in one graph.
     tensor_stage("mobile/native/tests/workflow/inference_metadata.json"),
-    // The foreground workflow runs its RGB preprocessor and mask graph.
-    row(
-        "mobile/catalog/workflows/u2netp/inference_metadata.json",
-        2,
-        Composite,
-        None,
-        false,
-        None,
-    ),
     row(
         "tests/fixtures/onnx_genai_workflows/shared_generation_decision/inference_metadata.yaml",
         3,
@@ -647,30 +632,6 @@ const MATRIX: &[Row] = &[
     ),
     row(
         "tests/fixtures/onnx_genai_workflows/speech_wav/inference_metadata.yaml",
-        2,
-        Composite,
-        None,
-        false,
-        None,
-    ),
-    row(
-        "tests/fixtures/onnx_genai_workflows/speech_wav_mixed_audio/inference_metadata.yaml",
-        2,
-        Composite,
-        None,
-        false,
-        None,
-    ),
-    row(
-        "tests/fixtures/onnx_genai_workflows/speech_wav_two_adapters/inference_metadata.yaml",
-        3,
-        Composite,
-        None,
-        false,
-        None,
-    ),
-    row(
-        "tests/fixtures/onnx_genai_workflows/speech_wav_two_audio/inference_metadata.yaml",
         2,
         Composite,
         None,
