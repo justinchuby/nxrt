@@ -292,7 +292,6 @@ fn compile(
     let shape = [1, 1, 1, lanes];
     let grid = word_grid(lanes as usize);
     let mut inputs = vec![(c"indices", indices)];
-    let mut code = flat_program(grid, &[START]);
     if reduction != 0 {
         inputs.push((
             c"x",
@@ -302,19 +301,8 @@ fn compile(
             c"weights",
             builder.flat_float_input(count(&[groups, reduction, width])?, format)?,
         ));
-        code.push_str(DOT_START);
-        code.push_str(if transposed != 0 {
-            "      int w_index = weight_base + column * args.reduction + k;\n"
-        } else {
-            "      int w_index = weight_base + k * args.width + column;\n"
-        });
-        code.push_str(DOT_END);
     }
-    code.push_str("  args.output.Write(value, 0, 0, slice);\n}\n");
-    let code = code
-        .replace("args.width", &width.to_string())
-        .replace("args.selections", &selections.to_string())
-        .replace("args.reduction", &reduction.to_string());
+    let code = projection_shader(grid, width, selections, reduction, transposed != 0, 1);
     let mut output = builder.named_shader_grid(&inputs, shape, Some(grid), &code)?;
     if bias != 0 {
         let bias = builder.flat_float_input(count(&[groups, width])?, format)?;
@@ -336,6 +324,33 @@ fn compile(
     builder.finish_flat_float(output, lanes, format)
 }
 
+// Standalone dispatch passes one validated word per route. Whole graphs
+// reuse the checked [expert, token] pairs produced by the GPU route shader.
+fn projection_shader(
+    grid: [i32; 3],
+    width: i32,
+    selections: i32,
+    reduction: i32,
+    transposed: bool,
+    route_stride: i32,
+) -> String {
+    let mut code = flat_program(grid, &[START]);
+    if reduction != 0 {
+        code.push_str(DOT_START);
+        code.push_str(if transposed {
+            "      int w_index = weight_base + column * args.reduction + k;\n"
+        } else {
+            "      int w_index = weight_base + k * args.width + column;\n"
+        });
+        code.push_str(DOT_END);
+    }
+    code.push_str("  args.output.Write(value, 0, 0, slice);\n}\n");
+    code.replace("args.width", &width.to_string())
+        .replace("args.selections", &selections.to_string())
+        .replace("args.reduction", &reduction.to_string())
+        .replace("args.route_stride", &route_stride.to_string())
+}
+
 const START: &str = r#"
   float4 value = ucl::Init<float4>(0.0f);
 "#;
@@ -347,7 +362,8 @@ const DOT_START: &str = r#"
     int route = index / args.width;
     int column = index % args.width;
     int token = route / args.selections;
-    int group = args.indices.Read(0, 0, route / 4)[route % 4];
+    int word = route * args.route_stride;
+    int group = args.indices.Read(0, 0, word / 4)[word % 4];
     int weight_base = group * args.width * args.reduction;
     float sum = 0.0f;
     for (int k = 0; k < args.reduction; ++k) {
@@ -376,3 +392,90 @@ const BIAS: &str = r#"
   args.output.Write(result, 0, 0, slice);
 }
 "#;
+
+// Keep arbitrary runtime banks on the standalone path. Static or converted
+// weights can stay resident alongside the rest of a routed graph.
+pub(crate) fn supports_graph(graph: &nxrt_ir::Graph, node: &Node) -> bool {
+    let [Some(x), Some(bank), Some(ids)] = node.inputs() else {
+        return false;
+    };
+    let [Some(y)] = node.outputs() else {
+        return false;
+    };
+    let w = graph.value(*bank);
+    operation(node, graph.effective_opset(node).unwrap_or_default()).is_ok()
+        && (graph.is_constant_initializer(*bank)
+            || w.producer().is_some_and(|id| {
+                let cast = graph.node(id);
+                cast.is_default_domain() && cast.op_type == "Cast"
+            }))
+        && [(*x, 2), (*bank, 3), (*y, 3)]
+            .into_iter()
+            .all(|(id, rank)| {
+                graph.value(id).dtype() == DataType::Float32
+                    && graph.value(id).shape().len() == rank
+            })
+        && graph.value(*ids).dtype() == DataType::Int64
+        && graph.value(*ids).shape().len() == 2
+}
+
+pub(crate) fn emit_graph(
+    builder: &mut crate::drift::builder::Builder,
+    node: &Node,
+    version: u64,
+    inputs: &[crate::drift::builder::Value],
+    facts: &[nxrt_ep_api::TensorMetadata<'_>],
+    output_shape: &[usize],
+    expected: crate::drift::builder::Tensor,
+) -> Result<(
+    crate::drift::builder::Value,
+    super::packed_grouped::RouteCheck,
+)> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let op = operation(node, version)?;
+    let [x, bank, indices] = inputs else {
+        return Err(fail(op, "expected three dense projection inputs"));
+    };
+    let layout = nxrt_ep_api::packed_routed::group_metadata_layout(
+        op,
+        facts,
+        &[nxrt_ep_api::OutputMetadata::tensor(
+            DataType::Float32,
+            output_shape,
+        )],
+    )?;
+    let extent = |n: usize| {
+        if (1..=MAX_ELEMENTS).contains(&n) {
+            Ok(n as i32)
+        } else {
+            Err(fail(op, "invalid dense projection GPU extent"))
+        }
+    };
+    let x = builder.reshape(x, [1, 1, 1, extent(facts[0].shape.iter().product())?])?;
+    let bank = builder.reshape(bank, [1, 1, 1, extent(facts[1].shape.iter().product())?])?;
+    let indices = builder.reshape(indices, [1, 1, 1, extent(layout.routes.saturating_mul(2))?])?;
+    let (routes, check) =
+        super::packed_grouped::checked_routes(builder, &indices, layout, 2, false)?;
+    let lanes = extent(layout.lanes)?;
+    let grid = word_grid(lanes as usize);
+    let code = projection_shader(
+        grid,
+        extent(layout.n)?,
+        extent(layout.selections)?,
+        extent(layout.k)?,
+        layout.transposed,
+        2,
+    );
+    // SAFETY: checked routes clamp invalid IDs before reading the bank. The
+    // validated layout bounds all flat offsets and each slice has one writer.
+    let out = unsafe {
+        builder.shader(
+            &code,
+            &[(c"indices", &routes), (c"x", &x), (c"weights", &bank)],
+            &[(c"output", Tensor::new([1, 1, 1, lanes], Scalar::F32)?)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    Ok((builder.reshape(&out[0], expected.shape())?, check))
+}

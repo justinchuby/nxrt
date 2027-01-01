@@ -328,6 +328,118 @@ pub(crate) struct RouteCheck {
     pub skip: bool,
 }
 
+/// Decode expert IDs into [expert, token] pairs and return a validation
+/// status that must be checked before publishing any graph outputs.
+pub(crate) fn checked_routes(
+    graph: &mut crate::drift::builder::Builder,
+    indices: &crate::drift::builder::Value,
+    layout: nxrt_ep_api::packed_routed::GroupLayout,
+    index_words: i32,
+    skip: bool,
+) -> Result<(crate::drift::builder::Value, RouteCheck)> {
+    use crate::drift::builder::{Reduction, Scalar, Tensor};
+    let words = graph_route_words(layout.routes)?;
+    let rows = graph_extent(layout.routes)?;
+    let tokens = layout.routes / layout.selections;
+    let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
+    // Decode routes fit in a few vectors. Emit the complete table and one
+    // status from a single invocation, avoiding a second reduction dispatch.
+    let compact = tokens == 1 && layout.routes <= 32;
+    let status_shape = if compact {
+        [1; 4]
+    } else {
+        route_tensor.shape()
+    };
+    let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
+    let [x, y, z] = if compact {
+        [1; 3]
+    } else {
+        builder::word_grid(words as usize)
+    };
+    let slices = if compact {
+        "bool any_failed = false;
+      for (int slice = 0; slice < args.routes.Slices(); ++slice) {"
+            .to_owned()
+    } else {
+        format!(
+            "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
+      if (slice >= args.routes.Slices()) return;"
+        )
+    };
+    let status_update = if compact {
+        "any_failed = any_failed || bad;"
+    } else {
+        "failed[slot] = bad ? 1.0f : 0.0f;"
+    };
+    let status_write = if compact {
+        "}
+      args.failed.Write(ucl::Init<float4>(any_failed ? 1.0f : 0.0f), 0, 0, 0);"
+    } else {
+        "args.failed.Write(failed, 0, 0, slice);"
+    };
+    let groups = layout.groups;
+    let selections = layout.selections;
+    // Only the exact signed sentinel may bypass the range check.
+    // Compare both words so 0x00000000ffffffff is not mistaken for -1.
+    let skipped = match (skip, index_words) {
+        (true, 2) => "expert == -1 && packed_word[(word + 1) % 4] == -1",
+        (true, _) => "expert == -1",
+        _ => "false",
+    };
+    let route_shader = format!(
+        r#"
+    MAIN_FUNCTION($0) {{
+      int gx = ucl::GetGlobalId<0>();
+      int gy = ucl::GetGlobalId<1>();
+      if (gx >= {x} || gy >= {y}) return;
+      {slices}
+      int4 routes = ucl::Init<int4>(0);
+      float4 failed = ucl::Init<float4>(0.0f);
+      for (int slot = 0; slot < 4; slot += 2) {{
+        int row = slice * 2 + slot / 2;
+        if (row >= {rows}) break;
+        int word = row * {index_words};
+        int4 packed_word = args.indices.Read(0, 0, word / 4);
+        int expert = packed_word[word % 4];
+        bool bad = expert < 0 || expert >= {groups};
+        if ({index_words} == 2) bad = bad || packed_word[(word + 1) % 4] != 0;
+        bad = bad && !({skipped});
+        routes[slot] = bad ? 0 : expert;
+        routes[slot + 1] = row / {selections};
+        {status_update}
+      }}
+      args.routes.Write(routes, 0, 0, slice);
+      {status_write}
+    }}
+    "#
+    );
+    // SAFETY: slices and input reads are bounded by the declared table sizes.
+    // Parallel invocations write disjoint slices; the compact path has one
+    // invocation. Every emitted expert ID is clamped to a valid bank.
+    let routes = unsafe {
+        graph.shader(
+            &route_shader,
+            &[(c"indices", indices)],
+            &[(c"routes", route_tensor), (c"failed", status_tensor)],
+            Some([x as u32, y as u32, z as u32]),
+            compact.then_some([1; 3]),
+        )
+    }?;
+    let failed = if compact {
+        routes[1].clone()
+    } else {
+        graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
+    };
+    Ok((
+        routes[0].clone(),
+        RouteCheck {
+            status: failed,
+            groups: layout.groups,
+            skip,
+        },
+    ))
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     graph: &mut crate::drift::builder::Builder,
@@ -342,7 +454,7 @@ pub(crate) fn emit_graph(
     shared_down: Option<FusedSharedDown<'_>>,
     fused_router: Option<FusedRouter<'_>>,
 ) -> Result<(crate::drift::builder::Value, Option<RouteCheck>)> {
-    use crate::drift::builder::{Reduction, Scalar, Tensor};
+    use crate::drift::builder::{Scalar, Tensor};
 
     let subgroup = subgroup && crate::drift::builder::supports_x(device, 32);
     let [activation, bank, indices, extra @ ..] = inputs else {
@@ -430,7 +542,7 @@ pub(crate) fn emit_graph(
             ));
         }
     }
-    let words = graph_route_words(layout.routes)?;
+    graph_route_words(layout.routes)?;
     let rows = extent(layout.routes)?;
     let columns = extent(layout.n)?;
     let activation = graph.reshape(
@@ -454,103 +566,8 @@ pub(crate) fn emit_graph(
             // rows from the selection count instead of materializing them.
             (Some(indices), None)
         } else {
-            let route_tensor = Tensor::new([1, 1, 1, words], Scalar::I32)?;
-            // Decode routes fit in a few vectors. Emit the complete table and one
-            // status from a single invocation, avoiding a second reduction dispatch.
-            let compact = tokens == 1 && layout.routes <= 32;
-            let status_shape = if compact {
-                [1; 4]
-            } else {
-                route_tensor.shape()
-            };
-            let status_tensor = Tensor::new(status_shape, Scalar::F32)?;
-            let [x, y, z] = if compact {
-                [1; 3]
-            } else {
-                builder::word_grid(words as usize)
-            };
-            let slices = if compact {
-                "bool any_failed = false;
-      for (int slice = 0; slice < args.routes.Slices(); ++slice) {"
-                    .to_owned()
-            } else {
-                format!(
-                    "int slice = (ucl::GetGlobalId<2>() * {y} + gy) * {x} + gx;
-      if (slice >= args.routes.Slices()) return;"
-                )
-            };
-            let status_update = if compact {
-                "any_failed = any_failed || bad;"
-            } else {
-                "failed[slot] = bad ? 1.0f : 0.0f;"
-            };
-            let status_write = if compact {
-                "}
-      args.failed.Write(ucl::Init<float4>(any_failed ? 1.0f : 0.0f), 0, 0, 0);"
-            } else {
-                "args.failed.Write(failed, 0, 0, slice);"
-            };
-            let groups = layout.groups;
-            let selections = layout.selections;
-            // Only the exact signed sentinel may bypass the range check.
-            // Compare both words so 0x00000000ffffffff is not mistaken for -1.
-            let skipped = match (skip, index_words) {
-                (true, 2) => "expert == -1 && packed_word[(word + 1) % 4] == -1",
-                (true, _) => "expert == -1",
-                _ => "false",
-            };
-            let route_shader = format!(
-                r#"
-    MAIN_FUNCTION($0) {{
-      int gx = ucl::GetGlobalId<0>();
-      int gy = ucl::GetGlobalId<1>();
-      if (gx >= {x} || gy >= {y}) return;
-      {slices}
-      int4 routes = ucl::Init<int4>(0);
-      float4 failed = ucl::Init<float4>(0.0f);
-      for (int slot = 0; slot < 4; slot += 2) {{
-        int row = slice * 2 + slot / 2;
-        if (row >= {rows}) break;
-        int word = row * {index_words};
-        int4 packed_word = args.indices.Read(0, 0, word / 4);
-        int expert = packed_word[word % 4];
-        bool bad = expert < 0 || expert >= {groups};
-        if ({index_words} == 2) bad = bad || packed_word[(word + 1) % 4] != 0;
-        bad = bad && !({skipped});
-        routes[slot] = bad ? 0 : expert;
-        routes[slot + 1] = row / {selections};
-        {status_update}
-      }}
-      args.routes.Write(routes, 0, 0, slice);
-      {status_write}
-    }}
-    "#
-            );
-            // SAFETY: slices and input reads are bounded by the declared table sizes.
-            // Parallel invocations write disjoint slices; the compact path has one
-            // invocation. Every emitted expert ID is clamped to a valid bank.
-            let routes = unsafe {
-                graph.shader(
-                    &route_shader,
-                    &[(c"indices", &indices)],
-                    &[(c"routes", route_tensor), (c"failed", status_tensor)],
-                    Some([x as u32, y as u32, z as u32]),
-                    compact.then_some([1; 3]),
-                )
-            }?;
-            let failed = if compact {
-                routes[1].clone()
-            } else {
-                graph.reduce(Reduction::Max, &routes[1], 1 << 3)?
-            };
-            (
-                Some(routes[0].clone()),
-                Some(RouteCheck {
-                    status: failed,
-                    groups: layout.groups,
-                    skip,
-                }),
-            )
+            let (routes, check) = checked_routes(graph, &indices, layout, index_words, skip)?;
+            (Some(routes), Some(check))
         }
     };
     let route_row = if fused_router.is_some() || (local_topk && tokens > 1) {

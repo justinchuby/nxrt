@@ -148,12 +148,17 @@ impl Emitter<'_, '_> {
                 )
                 .map_err(|error| unsupported(node, error))?,
             )
-        } else if crate::packed_grouped::accepts_graph_at(
-            node,
-            graph.effective_opset(node).unwrap_or_default(),
-        ) {
+        } else if crate::grouped_matmul::matches(node)
+            || crate::packed_grouped::accepts_graph_at(
+                node,
+                graph.effective_opset(node).unwrap_or_default(),
+            )
+        {
             if graph.value(*output).dtype() != DataType::Float32 {
-                return Err(unsupported(node, "packed projection requires FLOAT output"));
+                return Err(unsupported(
+                    node,
+                    "grouped projection requires FLOAT output",
+                ));
             }
             let ids = node.input_values().collect::<Vec<_>>();
             let shapes = ids
@@ -165,6 +170,21 @@ impl Emitter<'_, '_> {
                 .zip(&shapes)
                 .map(|(&id, shape)| TensorMetadata::new(graph.value(id).dtype(), shape, true))
                 .collect::<Vec<_>>();
+            if crate::grouped_matmul::matches(node) {
+                let (value, check) = crate::grouped_matmul::emit_graph(
+                    &mut self.builder,
+                    node,
+                    version,
+                    &inputs,
+                    &facts,
+                    &logical_shape(graph, *output)?,
+                    expected,
+                )
+                .map_err(|error| unsupported(node, error))?;
+                self.scratch.check_routes(graph, ids[2], Some(check));
+                self.inputs.values.insert(*output, value);
+                return Ok(());
+            }
             let (value, status) = crate::packed_grouped::emit_graph(
                 &mut self.builder,
                 node,

@@ -136,6 +136,7 @@ fn native_generate_trace_contains_execution_events_matching_the_profile_backend(
             "--device",
             "cpu",
             "--greedy",
+            "--stream",
             "--raw",
             "--max-new-tokens",
             "2",
@@ -213,6 +214,22 @@ fn native_generate_trace_contains_execution_events_matching_the_profile_backend(
             && event["args"]["device"] == "cpu"
             && event["args"]["node_id"].is_u64()),
         "merged trace must contain actual CPU operator work: {timeline}"
+    );
+    // Check causal ordering instead of imposing a wall-clock threshold.
+    let starts = |name: &str| {
+        events
+            .iter()
+            .filter(|event| event["name"] == name && event["ph"] == "X")
+            .map(|event| event["ts"].as_f64().unwrap())
+            .collect::<Vec<_>>()
+    };
+    let deliveries = starts("cli.receive_token");
+    assert_eq!(deliveries.len(), 2);
+    assert!(
+        starts("native.session_run")
+            .iter()
+            .any(|&start| start > deliveries[0]),
+        "streaming must publish the first token before the next decoder run"
     );
     assert!(
         !events.iter().any(|event| event["name"]

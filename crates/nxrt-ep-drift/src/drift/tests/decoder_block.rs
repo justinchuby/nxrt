@@ -3230,8 +3230,93 @@ fn whole_graph_retained_grouped_does_not_claim_consumers() -> anyhow::Result<()>
     Ok(())
 }
 
+fn dense_expert_graph() -> nxrt_ir::Graph {
+    use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    let mut graph = ir();
+    graph.set_opset_import(String::new(), 29);
+    let x = graph.create_named_value("x", DataType::Float32, static_shape([2, 2]));
+    let bank = graph.create_named_value("w", DataType::Float32, static_shape([2, 2, 2]));
+    let ids = graph.create_named_value("ids", DataType::Int64, static_shape([2, 2]));
+    let y = graph.create_named_value("y", DataType::Float32, static_shape([2, 2, 2]));
+    let bytes = [1_f32, 2., 3., 4., 5., 6., 7., 8.]
+        .into_iter()
+        .flat_map(f32::to_le_bytes)
+        .collect();
+    graph.set_initializer(
+        bank,
+        WeightRef::Inline(TensorData::from_raw(DataType::Float32, vec![2, 2, 2], bytes).into()),
+    );
+    graph.set_inputs(vec![x, ids]);
+    graph.set_outputs(vec![y]);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "GroupedMatMul",
+        vec![Some(x), Some(bank), Some(ids)],
+        vec![y],
+    ));
+    graph
+}
+
 #[test]
-fn whole_graph_does_not_claim_a_dense_grouped_projection() {
+fn dense_expert_graph_requires_whole_graph_support() {
+    let graph = dense_expert_graph();
+    assert!(crate::drift::graph::admits_source(&graph));
+    assert!(!crate::drift::graph::admits_source_on_backend(
+        &graph,
+        || false
+    ));
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_whole_graph_dense_expert_routes() -> anyhow::Result<()> {
+    use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
+    use nxrt_ir::{DataType, DeviceId};
+    let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
+    let backend = crate::Backend::load(std::path::Path::new(&path))?;
+    let graph = dense_expert_graph();
+    let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
+    let x = [1_f32, 0., 0., 2.];
+    let cpu = DeviceId::cpu();
+    let run = |ids: [i64; 4], result: &mut [f32; 8]| {
+        kernel.execute(
+            &[
+                TensorView::new(
+                    DevicePtr(x.as_ptr().cast()),
+                    DataType::Float32,
+                    &[2, 2],
+                    &[2, 1],
+                    cpu,
+                ),
+                TensorView::new(
+                    DevicePtr(ids.as_ptr().cast()),
+                    DataType::Int64,
+                    &[2, 2],
+                    &[2, 1],
+                    cpu,
+                ),
+            ],
+            &mut [TensorMut::new(
+                DevicePtrMut(result.as_mut_ptr().cast()),
+                DataType::Float32,
+                &[2, 2, 2],
+                &[4, 2, 1],
+                cpu,
+            )],
+        )
+    };
+    let mut result = [0.; 8];
+    for invalid in [-1, 2, 1_i64 << 32] {
+        assert!(run([1, 0, 0, invalid], &mut result).is_err());
+        assert_eq!(result, [0.; 8]);
+    }
+    run([1, 0, 0, 1], &mut result)?;
+    assert_eq!(result, [5., 6., 1., 2., 6., 8., 14., 16.]);
+    Ok(())
+}
+
+#[test]
+fn whole_graph_leaves_runtime_dense_banks_to_standalone_dispatch() {
     use nxrt_ir::{DataType, Node, NodeId, static_shape};
 
     let mut graph = ir();
@@ -3511,7 +3596,7 @@ fn check_whole_graph_packed_expert_routes(
     if !local_topk {
         for invalid in [2, -1, 1_i64 << 32] {
             let error = run(&[1, 0, 0, invalid], &mut result).unwrap_err();
-            assert!(error.to_string().contains("packed expert bank"), "{error}");
+            assert!(error.to_string().contains("expert bank"), "{error}");
             assert_eq!(result, [0.; 8]);
         }
     }

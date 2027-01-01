@@ -716,6 +716,55 @@ fn scatter_can_read_an_index_view_with_an_observable_expand() {
 }
 
 #[test]
+fn guarded_slice_bounds_must_depend_only_on_shapes() {
+    use nxrt_ir::{TensorData, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let x = g.create_value(DataType::Float32, static_shape([3]));
+    g.add_input(x);
+    let [start, one, limit] = [0_i64, 1, 5].map(|n| {
+        let id = g.create_value(DataType::Int64, static_shape([1]));
+        g.set_initializer(
+            id,
+            WeightRef::Inline(
+                TensorData::from_raw(DataType::Int64, vec![1], n.to_le_bytes().to_vec()).into(),
+            ),
+        );
+        id
+    });
+    let mut emit = |op: &str, inputs: Vec<_>, dtype| {
+        let id = g.create_value(dtype, static_shape([1]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![id],
+        ));
+        id
+    };
+    let length = emit("Shape", vec![x], DataType::Int64);
+    let gt = emit("Greater", vec![length, one], DataType::Bool);
+    let lt = emit("Less", vec![length, limit], DataType::Bool);
+    let active = emit("And", vec![gt, lt], DataType::Bool);
+    let end = emit("Where", vec![active, length, one], DataType::Int64);
+    let out = g.create_value(DataType::Float32, static_shape([3]));
+    let slice = Node::new(
+        NodeId(0),
+        "Slice",
+        vec![Some(x), Some(start), Some(end)],
+        vec![out],
+    );
+    assert_eq!(runtime_parameter(&g, &slice), None);
+    let dynamic = g.create_value(DataType::Bool, static_shape([1]));
+    g.add_input(dynamic);
+    let id = g.value(end).producer().unwrap();
+    let mut select = g.node(id).clone();
+    select.set_input(0, Some(dynamic));
+    g.replace_node(id, select);
+    assert_eq!(runtime_parameter(&g, &slice), Some(2));
+}
+
+#[test]
 fn patch_padding_depends_on_shape_but_never_on_runtime_values() {
     use nxrt_ir::{TensorData, static_shape};
     let mut g = Graph::new();
