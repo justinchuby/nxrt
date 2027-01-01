@@ -784,3 +784,71 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_channel_scatter_keeps_row_boundaries_duplicates_and_status() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId};
+    let device = metal_device()?;
+    for reduction in ["none", "add", "mul"] {
+        let mut builder = device.builder()?;
+        let data = Tensor::new([1, 1, 2, 8], Scalar::F32)?;
+        let inputs = [
+            builder.input(data)?,
+            builder.input(Tensor::new([1, 1, 1, 12], Scalar::I32)?)?,
+            builder.input(Tensor::new([1, 1, 2, 3], Scalar::F32)?)?,
+        ];
+        let mut node = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+        node.attributes.insert("axis".into(), Attribute::Int(-1));
+        node.attributes.insert(
+            "reduction".into(),
+            Attribute::String(reduction.as_bytes().to_vec()),
+        );
+        let (out, status) = crate::scatter::emit_checked(
+            &mut builder,
+            &node,
+            18,
+            &inputs,
+            &[vec![2, 8], vec![2, 3], vec![2, 3]],
+            DataType::Float32,
+            data,
+            true,
+            false,
+        )?;
+        let exec = builder.compile(&[out, status.unwrap()])?;
+        let indices = if reduction == "none" {
+            [0i64, 4, -1, -8, 3, 7]
+        } else {
+            [0i64, 4, -4, -8, 7, -1]
+        };
+        let mut values = vec![
+            vec![2.; 16],
+            indices
+                .iter()
+                .flat_map(|&id| [f32::from_bits(id as u32), f32::from_bits((id >> 32) as u32)])
+                .collect(),
+            vec![1., 2., 3., 4., 5., 6.],
+            vec![0.; 16],
+            vec![0.],
+        ];
+        for invalid in [false, true] {
+            if invalid {
+                values[1][11] = f32::from_bits(1);
+            }
+            host_run(&exec, &mut values, &[0, 1, 2], &[3, 4])?;
+            let mut expected = values[0].clone();
+            for (i, &id) in indices.iter().enumerate().take(6 - usize::from(invalid)) {
+                let dst = &mut expected[i / 3 * 8 + id.rem_euclid(8) as usize];
+                let x = values[2][i];
+                *dst = match reduction {
+                    "add" => *dst + x,
+                    "mul" => *dst * x,
+                    _ => x,
+                };
+            }
+            assert_eq!(values[3], expected);
+            assert_eq!(values[4], [if invalid { 1. } else { 0. }]);
+        }
+    }
+    Ok(())
+}
