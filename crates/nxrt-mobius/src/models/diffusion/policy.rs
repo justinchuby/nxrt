@@ -75,6 +75,24 @@ fn valid_index(op: &mut OpBuilder<'_>, valid: &Value) -> Result<Value> {
     op.onnx("Gather", &[Input::Ints(&[0]), (&bad).into()], &[])
 }
 
+/// Validate request guidance before choosing a batch or invoking a denoiser.
+pub fn finite_guidance(limits: Limits) -> Result<Graph> {
+    let mut g = GraphBuilder::new(limits);
+    let scale = g.input("guidance_scale", F, vec![])?;
+    let mut op = g.ops();
+    let magnitude = op.onnx("Abs", &[(&scale).into()], &[])?;
+    let valid = op.onnx(
+        "LessOrEqual",
+        &[(&magnitude).into(), Input::F32(f32::MAX)],
+        &[],
+    )?;
+    let guard = valid_index(&mut op, &valid)?;
+    let zero = op.cast(&guard, F)?;
+    let checked = op.add(&scale, &zero)?;
+    g.output("scale", &checked)?;
+    g.finish()
+}
+
 // A two-element value is enough to recover orientation after sampling.
 // Both schedule interpolation and patch extraction use the same alignment rule.
 fn patch_grid(op: &mut OpBuilder<'_>, latent: &Value) -> Result<Value> {

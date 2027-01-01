@@ -111,6 +111,11 @@ impl Environment for NativeDrivers {
                 .map(|_| ())
                 .map_err(|e| Issue::Invalid(e.to_string()));
         }
+        if contract == nxrt_metadata::program::prompts::CONTRACT {
+            return nxrt_metadata::program::prompts::PromptRows::bind(view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Invalid(e.to_string()));
+        }
         if contract == audio::CONTRACT {
             return audio::Audio::from_interface(view, programs)
                 .map(|_| ())

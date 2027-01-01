@@ -1,4 +1,4 @@
-//! Shared authoring for unconditional sampling. The caller owns the schedule,
+//! Shared authoring for diffusion sampling. The caller owns the schedule,
 //! state transition, result and delivery contract.
 use super::*;
 use nxrt_metadata::{
@@ -54,6 +54,26 @@ pub(super) struct Sampling {
     pub repeat: Value,
 }
 
+pub(super) fn source(body: &mut Body, seeded: bool, shape: &[Dim]) -> Result<Value, MetadataError> {
+    if seeded {
+        body.input(
+            "seed",
+            TensorType {
+                dtype: Dtype::Uint64,
+                shape: vec![],
+            },
+        )
+    } else {
+        body.input(
+            "noise",
+            TensorType {
+                dtype: Dtype::Float32,
+                shape: shape.to_vec(),
+            },
+        )
+    }
+}
+
 pub(super) fn inputs(
     body: &mut Body,
     draw_noise: &ComponentRef,
@@ -64,23 +84,7 @@ pub(super) fn inputs(
 ) -> Result<Sampling, MetadataError> {
     let (steps, repeat) = controls(body, steps)?;
     let seeded = entry == "seeded";
-    let source = if seeded {
-        body.input(
-            "seed",
-            TensorType {
-                dtype: Dtype::Uint64,
-                shape: vec![],
-            },
-        )?
-    } else {
-        body.input(
-            "noise",
-            TensorType {
-                dtype: Dtype::Float32,
-                shape: shape.to_vec(),
-            },
-        )?
-    };
+    let source = source(body, seeded, shape)?;
     let mut dimensions = vec![];
     for &(axis, flag, n) in axes {
         let (value, present) = body.optional_input(

@@ -221,6 +221,8 @@ impl MediaArgs {
     fn sampling_inputs(
         &self,
         audio: Option<&nxrt_metadata::program::audio::Audio>,
+        noise_shape: Option<&[Dim]>,
+        conditioned: bool,
     ) -> Result<nxrt_engine::application::Inputs> {
         use nxrt_engine::application::{Argument, Inputs, Tensor};
         ensure!(
@@ -230,14 +232,15 @@ impl MediaArgs {
                 && self.source_image.is_empty()
                 && self.source_latent.is_none()
                 && self.strength.is_none()
-                && self.negative_prompt.is_none()
-                && self.guidance_scale.is_none()
-                && self.t5_tokens.is_none()
+                && (conditioned
+                    || (self.negative_prompt.is_none()
+                        && self.guidance_scale.is_none()
+                        && self.t5_tokens.is_none()
+                        && self.start_sample.is_none()))
                 && self.frames.is_none()
                 && self.output_frames.is_none()
-                && self.decode_batch_size.is_none()
-                && self.start_sample.is_none(),
-            "unconditional sampling accepts --seed or --noise, --steps and output dimensions"
+                && self.decode_batch_size.is_none(),
+            "unsupported media controls for the selected sampling program"
         );
         let samples = if let Some(format) = audio {
             ensure!(
@@ -259,21 +262,8 @@ impl MediaArgs {
         };
         let mut inputs = Inputs::new();
         if let Some(path) = &self.noise {
-            let shape = if let Some(format) = audio {
-                vec![
-                    Dim::Fixed(1),
-                    Dim::Fixed(i64::from(format.channels.get())),
-                    Dim::Symbol("samples".into()),
-                ]
-            } else {
-                vec![
-                    Dim::Symbol("batch".into()),
-                    Dim::Fixed(3),
-                    Dim::Symbol("height".into()),
-                    Dim::Symbol("width".into()),
-                ]
-            };
-            let contract = nxrt_metadata::TensorContract::new("float32", shape);
+            let shape = noise_shape.context("select a program with a noise input for --noise")?;
+            let contract = nxrt_metadata::TensorContract::new("float32", shape.to_vec());
             let noise = read_media_tensor(path, "noise", "--noise", &contract)?;
             let shape = noise
                 .shape()
@@ -299,6 +289,8 @@ impl MediaArgs {
         }
         for (key, n) in [
             ("steps", self.steps),
+            ("start_sample", self.start_sample),
+            ("t5_tokens", self.t5_tokens),
             ("audio_samples", samples),
             ("width", self.width),
             ("height", self.height),
@@ -307,6 +299,13 @@ impl MediaArgs {
             if let Some(n) = n {
                 inputs.insert(key.into(), Argument::Tensor(Tensor::from_i64(&[], &[n])?));
             }
+        }
+        if let Some(scale) = self.guidance_scale {
+            ensure!(scale.is_finite(), "--guidance-scale must be finite");
+            inputs.insert(
+                "guidance_scale".into(),
+                Argument::Tensor(Tensor::from_f32(&[], &[scale])?),
+            );
         }
         Ok(inputs)
     }
@@ -494,7 +493,10 @@ pub(super) fn render(
         &config.onnx_load_limits,
     )? {
         use nxrt_engine::application::{ApplicationModel, TensorEntry};
-        media_prompt(prompt, false)?;
+        let noise_shape = |app: &ApplicationModel| match app.io().inputs.get("noise") {
+            Some(nxrt_engine::application::Input::Tensor { port, .. }) => Some(port.shape.clone()),
+            _ => None,
+        };
         let options = &args.media_generation;
         playback_rate(path, false, options.fps)?;
         let entry = args
@@ -518,6 +520,21 @@ pub(super) fn render(
                 .program
                 .clone()
                 .context("select a single program audio interface")?;
+            let mut adapters = inspection
+                .declaration()
+                .document()
+                .interfaces
+                .iter()
+                .filter(|(_, v)| {
+                    v.program.as_ref() == Some(&program)
+                        && v.contract.as_deref() == Some(nxrt_metadata::program::prompts::CONTRACT)
+                });
+            let adapter = adapters.next().map(|(id, _)| id.clone());
+            ensure!(
+                adapters.next().is_none(),
+                "ambiguous prompt interfaces for {program}"
+            );
+            let prompt = media_prompt(prompt, adapter.is_some())?;
             let mut app = ApplicationModel::prepare_program(
                 inspection,
                 config,
@@ -528,7 +545,17 @@ pub(super) fn render(
                 audio.output_format() == nxrt_engine::AudioOutputFormat::Wav,
                 "--output requires a buffered PCM16 WAV interface"
             );
-            let inputs = options.sampling_inputs(Some(audio.format()))?;
+            let mut inputs = options.sampling_inputs(
+                Some(audio.format()),
+                noise_shape(&app).as_deref(),
+                adapter.is_some(),
+            )?;
+            if let (Some(key), GeneratePrompt::Text(text)) = (adapter, prompt) {
+                inputs.extend(
+                    app.prompts(&key)?
+                        .encode(&text, options.negative_prompt.as_deref())?,
+                );
+            }
             profile.phase("model load", start.elapsed());
             let start = Instant::now();
             let wav = app.render_audio(entry, inputs).with_context(||{
@@ -556,7 +583,9 @@ pub(super) fn render(
         )?;
         profile.phase("model load", start.elapsed());
         let start = Instant::now();
-        let result = app.run(options.sampling_inputs(None)?)?;
+        media_prompt(prompt, false)?;
+        let result =
+            app.run(options.sampling_inputs(None, noise_shape(&app).as_deref(), false)?)?;
         profile.phase("program", start.elapsed());
         let rgb = result
             .get("rgb_nchw_01")
@@ -760,13 +789,13 @@ mod tests {
     use nxrt_metadata::{LiteralValue, ScalarValue, TensorContract, WorkflowBuilder};
 
     #[test]
-    fn waveform_inputs_use_source_rate_and_declared_channels() -> Result<()> {
+    fn waveform_inputs_use_source_rate_and_latent_channels() -> Result<()> {
         use nxrt_engine::application::Argument;
         let format = nxrt_metadata::program::audio::Audio {
             output: "samples".into(),
             container: nxrt_metadata::MediaContainer::Wav,
             encoding: nxrt_metadata::MediaEncoding::PcmS16Le,
-            channels: 2.try_into()?,
+            channels: 1.try_into()?,
             sample_rate_hz: 16000.try_into()?,
             source_sample_rate_hz: Some(8000.try_into()?),
             delivery: nxrt_metadata::MediaDelivery::Buffered,
@@ -789,22 +818,26 @@ mod tests {
             audio_seconds: Some(0.001),
             ..Default::default()
         };
-        let inputs = args.sampling_inputs(Some(&format))?;
+        let shape = [Dim::Fixed(1), Dim::Fixed(2), Dim::Fixed(8)];
+        let inputs = args.sampling_inputs(Some(&format), Some(&shape), false)?;
         assert!(matches!(&inputs["audio_samples"],Argument::Tensor(t) if t.to_vec_i64()==[8]));
         assert!(matches!(&inputs["noise"],Argument::Tensor(t) if t.shape==[1,2,8]));
-        assert!(args.sampling_inputs(None).is_err());
+        assert!(args.sampling_inputs(None, None, false).is_err());
         args.width = Some(4);
-        assert!(args.sampling_inputs(Some(&format)).is_err());
+        assert!(
+            args.sampling_inputs(Some(&format), Some(&shape), false)
+                .is_err()
+        );
         Ok(())
     }
     #[test]
     fn image_projection_binds_only_explicit_controls() -> Result<()> {
         use nxrt_engine::application::Argument;
         let mut args = MediaArgs::default();
-        assert!(args.sampling_inputs(None).is_err());
+        assert!(args.sampling_inputs(None, None, false).is_err());
         args.seed = Some(u64::MAX);
         args.height = Some(6);
-        let inputs = args.sampling_inputs(None)?;
+        let inputs = args.sampling_inputs(None, None, false)?;
         assert_eq!(inputs.len(), 2);
         assert!(
             matches!(&inputs["seed"],Argument::Tensor(t) if t.dtype==DataType::Uint64 && t.shape.is_empty())
@@ -813,7 +846,7 @@ mod tests {
             matches!(&inputs["height"],Argument::Tensor(t) if t.dtype==DataType::Int64 && t.shape.is_empty())
         );
         args.audio_samples = Some(4);
-        assert!(args.sampling_inputs(None).is_err());
+        assert!(args.sampling_inputs(None, None, false).is_err());
         Ok(())
     }
     #[test]

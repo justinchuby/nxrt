@@ -165,29 +165,6 @@ impl DanceDiffusion {
     }
 }
 
-fn waveform_output(
-    wf: WorkflowBuilder,
-    output: TensorContract,
-    rate: usize,
-    channels: usize,
-) -> Result<WorkflowBuilder> {
-    Ok(wf.media_output(
-        "audio",
-        WorkflowOutputRole::Audio,
-        nxrt_metadata::OutputStage::PreAdapter,
-        output,
-        nxrt_metadata::schema::MediaOutputContract {
-            container: nxrt_metadata::schema::MediaContainer::Wav,
-            encoding: nxrt_metadata::schema::MediaEncoding::PcmS16Le,
-            sample_rate_hz: Some(rate.try_into()?),
-            source_sample_rate_hz: None,
-            channels: Some(channels.try_into()?),
-            delivery: Default::default(),
-            prevent_clipping: false,
-        },
-    ))
-}
-
 /// Package an AutoencoderOobleck decoder as a variable-length latent-to-WAV workflow.
 pub fn import_oobleck_decoder(
     dir: &Path,
@@ -221,52 +198,15 @@ pub fn import_oobleck_decoder(
     Ok(model.finish_program(doc.finish(Default::default())?)?)
 }
 
-fn finish_decoder(
-    wf: WorkflowBuilder,
-    model: ModelAssembly<WeightStore>,
-    channels: usize,
-    rate: usize,
-    assets: Option<text::Assets>,
-) -> Result<ModelArtifact<WeightStore>> {
-    let mut output = contract("float32", &[1, channels, 1])?;
-    output.shape[2] = TensorDimension::Symbol("samples".into());
-    let wf = waveform_output(wf, output, rate, channels)?;
-    let decode = |source| invoke("vae", [("latent", source)], [("audio", "decoded")]);
-    let wf = if assets.is_some() {
-        wf.step(invoke(
-            "synthesis_window",
-            [("latent", "latent"), ("start", "start"), ("end", "end")],
-            [
-                ("frames", "decode_frames"),
-                ("local_start", "crop_start"),
-                ("local_end", "crop_end"),
-            ],
-        ))
-        .step(decode("decode_frames"))
-        .step(invoke(
-            "crop",
-            [
-                ("wave", "decoded"),
-                ("start", "crop_start"),
-                ("end", "crop_end"),
-            ],
-            [("audio", "pcm")],
-        ))
-        .emit("audio", "pcm", WorkflowEmitMode::Replace)
-    } else {
-        wf.step(decode("latent"))
-            .emit("audio", "decoded", WorkflowEmitMode::Replace)
-    };
-    let builder = MetadataBuilder::new().workflow(wf.build()?);
-    let (model, builder) = if let Some(assets) = assets {
-        assets.attach(model, builder)?
-    } else {
-        (model, builder)
-    };
-    let metadata = builder.build()?;
-    Ok(model.metadata(metadata)?.finish()?)
-}
+use nxrt_metadata::{
+    MetadataError,
+    program::{
+        Constant, Dtype, Input, Scalar, TensorType,
+        builder::{Body, Value},
+    },
+};
 use nxrt_mobius::models::diffusion::policy::edm;
+use sampling::Components;
 
 const SCHEDULERS: &[&str] = &[
     "EDMDPMSolverMultistepScheduler",
@@ -337,7 +277,7 @@ pub fn import_conditioned_stable_audio(
     weights: WeightLimits,
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     sample(root, count, config, weights, limits, admission, None)
 }
 
@@ -349,7 +289,7 @@ fn sample(
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
     tower: Option<text::TextTower>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     ensure!(
         (1..=edm::MAX_STEPS).contains(&count),
         "invalid EDM step count {count}"
@@ -382,48 +322,19 @@ fn sample(
     );
     let guidance = tower.as_ref().map_or(7., |t| t.guidance);
     ensure!(guidance.is_finite(), "invalid audio guidance");
-    let (prefix, assets, wf) = if let Some(t) = tower {
-        let (stages, assets, wf) = t.prepare(&decoder, frames, weights, limits, admission)?;
-        (stages, Some(assets), wf)
+    let (prefix, text) = if let Some(t) = tower {
+        let (stages, params) = t.prepare(&decoder, frames, weights, limits, admission)?;
+        (stages, Some(params))
     } else {
-        let mut wf = WorkflowBuilder::new();
-        for name in ["encoder_hidden_states", "global_hidden_states"] {
-            let mut input = ports.inputs[name].clone();
-            input.shape[0] = TensorDimension::Fixed(2);
-            wf = wf.application_input(name, name, input);
-        }
-        (vec![], None, wf)
+        (vec![], None)
     };
-    let (mut wf, draw) = noise::choice(wf, limits, &shape)?;
-    let mut stochastic = Vec::new();
-    if schedule.solver == edm::Solver::CosineSde {
-        wf = noise::scalar_default(
-            wf,
-            "seed",
-            "seed_present".into(),
-            0,
-            "step_seed".into(),
-            "uint64",
-        )?;
-        stochastic.extend([("step", "index"), ("seed", "step_seed")]);
-    }
-    wf = guidance_control(step_control(wf, count)?, guidance)?.step(invoke(
-        "sampling_grid",
-        [("steps", "steps"), ("noise", "initial_noise")],
-        [
-            ("rows", "schedule"),
-            ("evaluations", "count"),
-            ("initial", "initial"),
-        ],
-    ));
-    let mut carried = vec![];
-    for (name, next) in [("latent", "updated"), ("previous", "current")] {
-        wf = wf.state(name, state_cell(contract("float32", &shape)?, "initial"));
-        carried.push(WorkflowCarry {
-            cell: name.into(),
-            initial: Some("initial".into()),
-            next: next.into(),
-        });
+    let (mut inputs, _) =
+        nxrt_mobius::assembly::program::tensor_ports(&transformer.graph, transformer.name)?;
+    for key in ["encoder_hidden_states", "global_hidden_states"] {
+        inputs
+            .get_mut(key)
+            .context("missing conditioning input")?
+            .shape[0] = Dim::Fixed(2);
     }
     let layout = LatentShape::Packed {
         batch: 1,
@@ -431,7 +342,12 @@ fn sample(
         width: frames,
     };
     let mut stages = vec![
-        draw,
+        sampling::index_stage(limits)?,
+        Stage::policy("draw_noise", noise::draw(limits, &shape)?),
+        Stage::policy(
+            "finite_guidance",
+            nxrt_mobius::models::diffusion::policy::finite_guidance(limits)?,
+        ),
         Stage::policy("sampling_grid", schedule.grid(shape, limits)?),
         Stage::policy(
             "coordinate",
@@ -441,56 +357,266 @@ fn sample(
         Stage::policy("update", schedule.solver.update(shape, limits)?),
         Stage::learned("vae", decoder.component)?,
     ];
-    let coordinate = |component| {
-        invoke(
-            component,
-            [
-                ("schedule", "schedule"),
-                ("step", "index"),
-                ("state", "latent"),
-            ],
-            [("timestep", "time"), ("sample", "sample"), ("row", "row")],
-        )
-    };
-    let (single, row) = if assets.is_some() {
+
+    if text.is_some() {
         stages.push(Stage::policy(
             "coordinate_positive",
             schedule.solver.coordinate(shape, limits, false)?,
         ));
-        (Some(coordinate("coordinate_positive")), "selected_row")
+    }
+    let mut doc = DocumentBuilder::new();
+    let (model, parts) =
+        sampling::register(&mut doc, transformer, prefix.into_iter().chain(stages))?;
+    let audio = wav(decoder.channels, decoder.sample_rate)?;
+    let shape = shape.map(|n| Dim::Fixed(n as u64));
+    let scale = serde_json::Number::from_f64(guidance.into()).context("invalid guidance")?;
+    doc.default_program("seeded")?;
+    for entry in ["seeded", "supplied"] {
+        doc.program(entry, |body| {
+            body.output(
+                "audio",
+                sampling::result(waveform_shape(decoder.channels, "samples")),
+            )?;
+            let scale = body.input_spec(
+                "guidance_scale",
+                Input {
+                    dtype: Dtype::Float32,
+                    shape: vec![],
+                    default: Some(Scalar::Number(scale.clone())),
+                    present_as: None,
+                },
+            )?;
+            let (steps, repeat) = sampling::controls(body, count as i64)?;
+            let seeded = entry == "seeded";
+            let source = sampling::source(body, seeded, &shape)?;
+            let step_seed = if schedule.solver == edm::Solver::CosineSde {
+                Some(if seeded {
+                    source.clone()
+                } else {
+                    body.constant(
+                        "step_seed",
+                        Constant {
+                            dtype: Dtype::Uint64,
+                            shape: vec![],
+                            fill: Scalar::Number(0.into()),
+                        },
+                    )?
+                })
+            } else {
+                None
+            };
+            let condition = if let Some(t) = &text {
+                t.encode(body, &parts, &scale)?
+            } else {
+                Conditioning {
+                    context: body.input(
+                        "encoder_hidden_states",
+                        inputs["encoder_hidden_states"].clone(),
+                    )?,
+                    global: body.input(
+                        "global_hidden_states",
+                        inputs["global_hidden_states"].clone(),
+                    )?,
+                    scale: checked_scale(body, &parts, &scale)?,
+                    window: None,
+                }
+            };
+            let initial = if seeded {
+                body.invoke(
+                    &parts["draw_noise"],
+                    bind([("seed", &source)]),
+                    ["samples".into()],
+                )?["samples"]
+                    .clone()
+            } else {
+                source
+            };
+            let grid = bind([("steps", &steps), ("noise", &initial)]);
+            let schedule = body.invoke(
+                &parts["sampling_grid"],
+                grid,
+                ["rows", "evaluations", "initial"].map(String::from),
+            )?;
+            let latent = condition.denoise(body, &parts, &schedule, &repeat, step_seed.as_ref())?;
+            condition.decode(body, &parts, &latent)
+        })?;
+        doc.interface(entry, audio.interface(entry)?)?;
+        if text.is_some() {
+            doc.interface(
+                &format!("{entry}_prompts"),
+                nxrt_metadata::program::prompts::PromptRows {
+                    tokenizer: "tokenizer.json".into(),
+                    tokens: "input_ids".into(),
+                    negative_present: "negative_present".into(),
+                }
+                .interface(entry)?,
+            )?;
+        }
+    }
+    let model = if let Some(t) = text {
+        model.asset("tokenizer.json", t.bytes.into())?
     } else {
-        (None, "row")
+        model
     };
-    let (wf, model) = register_stages(wf, transformer, prefix.into_iter().chain(stages))?;
-    let prediction = invoke(
-        "transformer",
-        [
-            ("sample", "sample"),
-            ("timestep", "time"),
-            ("encoder_hidden_states", "encoder_hidden_states"),
-            ("global_hidden_states", "global_hidden_states"),
-        ],
-        [("noise_pred", "prediction")],
-    );
-    let (mut body, estimate) = guided_prediction(
-        coordinate("coordinate"),
-        [prediction],
-        single,
-        "guidance_scale",
-        [("selected_row", "row", "row")],
-    );
-    body.push(invoke(
-        "update",
-        [
-            ("state", "latent"),
-            ("previous", "previous"),
-            ("prediction", estimate),
-            ("row", row),
-        ]
-        .into_iter()
-        .chain(stochastic),
-        [("next", "updated"), ("current", "current")],
-    ));
-    let wf = wf.step(sampling_loop(body, carried)?);
-    finish_decoder(wf, model, decoder.channels, decoder.sample_rate, assets)
+    Ok(model.finish_program(doc.finish(Default::default())?)?)
+}
+
+fn checked_scale(
+    body: &mut Body,
+    parts: &Components,
+    scale: &Value,
+) -> Result<Value, MetadataError> {
+    Ok(body.invoke(
+        &parts["finite_guidance"],
+        bind([("guidance_scale", scale)]),
+        ["scale".into()],
+    )?["scale"]
+        .clone())
+}
+
+struct Conditioning {
+    scale: Value,
+    context: Value,
+    global: Value,
+    window: Option<Window>,
+}
+struct Window {
+    indices: Value,
+    enabled: Value,
+    start: Value,
+    end: Value,
+}
+
+impl Conditioning {
+    fn denoise(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        schedule: &nxrt_metadata::program::Names<Value>,
+        repeat: &Value,
+        step_seed: Option<&Value>,
+    ) -> Result<Value, MetadataError> {
+        let initial = &schedule["initial"];
+        // Branch once so each loop has one consistent batch dimension.
+        let sample = |body: &mut Body, single: Option<&Value>| -> Result<_, MetadataError> {
+            let guided = single.is_none();
+            let context = if let Some(indices) = single {
+                body.invoke(
+                    &parts["select_context"],
+                    bind([
+                        ("context", &self.context),
+                        ("global", &self.global),
+                        ("indices", indices),
+                    ]),
+                    ["text".into(), "timing".into()],
+                )?
+            } else {
+                bind([("text", &self.context), ("timing", &self.global)])
+            };
+            body.repeat_indexed(
+                &schedule["evaluations"],
+                repeat,
+                bind([("latent", initial), ("previous", initial)]),
+                |body, carry, i| {
+                    let index =
+                        body.invoke(&parts["index"], bind([("iteration", i)]), ["step".into()])?;
+                    let step = &index["step"];
+                    let state = &carry["latent"];
+
+                    let coord = if guided {
+                        "coordinate"
+                    } else {
+                        "coordinate_positive"
+                    };
+                    let x = body.invoke(
+                        &parts[coord],
+                        bind([
+                            ("schedule", &schedule["rows"]),
+                            ("step", step),
+                            ("state", state),
+                        ]),
+                        ["sample", "timestep", "row"].map(String::from),
+                    )?;
+                    let prediction = body.invoke(
+                        &parts["transformer"],
+                        bind([
+                            ("sample", &x["sample"]),
+                            ("timestep", &x["timestep"]),
+                            ("encoder_hidden_states", &context["text"]),
+                            ("global_hidden_states", &context["timing"]),
+                        ]),
+                        ["noise_pred".into()],
+                    )?;
+                    let mut estimate = prediction["noise_pred"].clone();
+                    if guided {
+                        estimate = body.invoke(
+                            &parts["guidance"],
+                            bind([("prediction", &estimate), ("guidance_scale", &self.scale)]),
+                            ["estimate".into()],
+                        )?["estimate"]
+                            .clone();
+                    }
+                    let mut args = bind([("prediction", &estimate), ("row", &x["row"])]);
+                    args.extend(bind([("state", state), ("previous", &carry["previous"])]));
+                    if let Some(seed) = step_seed {
+                        args.extend(bind([("step", step), ("seed", seed)]));
+                    }
+                    let updated = body.invoke(
+                        &parts["update"],
+                        args,
+                        ["next", "current"].map(String::from),
+                    )?;
+                    Ok(bind([
+                        ("latent", &updated["next"]),
+                        ("previous", &updated["current"]),
+                    ]))
+                },
+            )
+        };
+        let result = if let Some(window) = &self.window {
+            body.branch(
+                &window.enabled,
+                |b| sample(b, None),
+                |b| sample(b, Some(&window.indices)),
+            )?
+        } else {
+            sample(body, None)?
+        };
+
+        Ok(result["latent"].clone())
+    }
+    fn decode(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        latent: &Value,
+    ) -> Result<(), MetadataError> {
+        let decode = |body: &mut Body, x: &Value| {
+            body.invoke(&parts["vae"], bind([("latent", x)]), ["audio".into()])
+        };
+        let output = if let Some(window) = &self.window {
+            let local = body.invoke(
+                &parts["synthesis_window"],
+                bind([
+                    ("latent", latent),
+                    ("start", &window.start),
+                    ("end", &window.end),
+                ]),
+                ["frames", "local_start", "local_end"].map(String::from),
+            )?;
+            let decoded = decode(body, &local["frames"])?;
+            body.invoke(
+                &parts["crop"],
+                bind([
+                    ("wave", &decoded["audio"]),
+                    ("start", &local["local_start"]),
+                    ("end", &local["local_end"]),
+                ]),
+                ["audio".into()],
+            )?
+        } else {
+            decode(body, latent)?
+        };
+        body.emit("audio", &output["audio"], Mode::Replace, None)
+    }
 }

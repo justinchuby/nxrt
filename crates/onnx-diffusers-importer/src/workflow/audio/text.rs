@@ -21,7 +21,7 @@ pub(in crate::workflow) fn import_text_audio(
     root: &Path,
     o: TokenPipelineOptions,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     ensure!(
         matches!(o.noise, NoiseInput::Supplied)
             && o.batch == 1
@@ -127,10 +127,7 @@ pub(in crate::workflow) fn import_text_audio(
         default,
         projection,
         width: encoder.dimension("d_model")?.try_into()?,
-        assets: Assets {
-            bytes,
-            vocab: vocab.try_into()?,
-        },
+        bytes,
         guidance: o.guidance_scale.unwrap_or(7.),
     };
     sample(
@@ -144,46 +141,12 @@ pub(in crate::workflow) fn import_text_audio(
     )
 }
 
-pub(super) struct Assets {
-    bytes: Vec<u8>,
-    vocab: usize,
-}
-impl Assets {
-    pub(super) fn attach(
-        self,
-        model: ModelAssembly<WeightStore>,
-        builder: MetadataBuilder,
-    ) -> Result<(ModelAssembly<WeightStore>, MetadataBuilder)> {
-        use nxrt_metadata::schema::{
-            PreprocessingSpec, TextRow, TextTokenization, TokenizerArtifact,
-        };
-        let name = "tokenizer.json";
-        let mut preprocessing = PreprocessingSpec::default();
-        preprocessing.text.insert(
-            "input_ids".into(),
-            TextTokenization {
-                component: "t5".into(),
-                tokenizer: name.into(),
-                rows: vec![TextRow::NegativePrompt, TextRow::Prompt],
-            },
-        );
-        let builder = builder
-            .preprocessing(preprocessing)
-            .package(nxrt_metadata::PackageFacts {
-                tokenizer: Some(nxrt_metadata::TokenizerFacts {
-                    algorithm: Some("unigram".into()),
-                    byte_level: false,
-                    vocab_size: Some(self.vocab),
-                    artifacts: vec![TokenizerArtifact {
-                        location: name.into(),
-                        format: nxrt_metadata::TokenizerArtifactFormat::HuggingFaceJson,
-                    }],
-                    special_tokens: None,
-                }),
-                ..Default::default()
-            });
-        Ok((model.asset(name, self.bytes.into())?, builder))
-    }
+pub(super) struct Encoder {
+    pub(super) bytes: Vec<u8>,
+    length: usize,
+    default: usize,
+    decoded: usize,
+    output: String,
 }
 
 pub(super) struct TextTower {
@@ -194,7 +157,7 @@ pub(super) struct TextTower {
     default: usize,
     projection: Component,
     width: usize,
-    assets: Assets,
+    bytes: Vec<u8>,
     pub(super) guidance: f32,
 }
 
@@ -206,7 +169,7 @@ impl TextTower {
         weights: WeightLimits,
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
-    ) -> Result<(Vec<Stage>, Assets, WorkflowBuilder)> {
+    ) -> Result<(Vec<Stage>, Encoder)> {
         // Diffusers derives timing from the nominal hop length. Odd decoder
         // strides can shorten the actual audio, so also bound the start index.
         let samples = decoder
@@ -257,107 +220,138 @@ impl TextTower {
                 nxrt_mobius::models::diffusion::policy::select_context(limits)?,
             ),
         ];
-        let mut wf = WorkflowBuilder::new()
-            .application_input(
-                "input_ids",
-                "input_ids",
-                contract("int64", &[2, self.length])?,
-            )
-            .runtime_input(
-                "negative_present",
-                nxrt_metadata::RuntimeInputRole::NegativePromptPresent,
-                contract("bool", &[])?,
-            );
-        wf = t5_control(wf, self.default)?
-            .application_input_with_default(
-                "start_sample",
-                "start_sample",
-                contract("int64", &[])?,
-                LiteralValue::Scalar(ScalarValue::Integer(0)),
-            )
-            .optional_application_input(
-                "audio_samples",
-                "audio_samples",
-                contract("int64", &[])?,
-                "samples_present",
-            );
-        wf = noise::extent_default(
-            wf,
-            "audio_samples",
-            "samples_present".into(),
-            decoded,
-            "requested_audio_samples".into(),
+
+        Ok((
+            stages,
+            Encoder {
+                bytes: self.bytes,
+                length: self.length,
+                default: self.default,
+                decoded,
+                output: self.output,
+            },
+        ))
+    }
+}
+impl Encoder {
+    pub(super) fn encode(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        scale: &Value,
+    ) -> Result<Conditioning, MetadataError> {
+        let ids = body.input(
+            "input_ids",
+            TensorType {
+                dtype: Dtype::Int64,
+                shape: vec![Dim::Fixed(2), Dim::Fixed(self.length as u64)],
+            },
         )?;
-        wf = wf
-            .step(invoke(
-                "window",
-                [
-                    ("input_ids", "input_ids"),
-                    ("length", "t5_tokens"),
-                    ("start_sample", "start_sample"),
-                    ("audio_samples", "requested_audio_samples"),
-                    ("samples_present", "samples_present"),
-                    ("guidance_scale", "guidance_scale"),
-                    ("negative_present", "negative_present"),
-                ],
-                [
-                    ("enabled", "cfg_enabled"),
-                    ("indices", "context_indices"),
-                    ("encode_negative", "encode_negative"),
-                    ("neg_ids", "neg_ids"),
-                    ("neg_mask", "neg_mask"),
-                    ("pos_ids", "pos_ids"),
-                    ("pos_mask", "pos_mask"),
-                    ("mask", "mask"),
-                    ("start", "start"),
-                    ("end", "end"),
-                ],
-            ))
-            .step(invoke(
-                "t5",
-                [("input_ids", "pos_ids"), ("attention_mask", "pos_mask")],
-                [(self.output.as_str(), "positive")],
-            ))
-            .step(choose(
+        let negative = body.input(
+            "negative_present",
+            TensorType {
+                dtype: Dtype::Bool,
+                shape: vec![],
+            },
+        )?;
+        let control = |n: u64| Input {
+            dtype: Dtype::Int64,
+            shape: vec![],
+            default: Some(Scalar::Number(n.into())),
+            present_as: None,
+        };
+        let length = body.input_spec("t5_tokens", control(self.default as u64))?;
+        let start = body.input_spec("start_sample", control(0))?;
+        let (samples, present) = body.optional_input(
+            "audio_samples",
+            TensorType {
+                dtype: Dtype::Int64,
+                shape: vec![],
+            },
+            "samples_present",
+        )?;
+        let full = body.constant(
+            "full",
+            Constant {
+                dtype: Dtype::Int64,
+                shape: vec![],
+                fill: Scalar::Number((self.decoded as u64).into()),
+            },
+        )?;
+        // The guided arm consumes the complete pair without gathering.
+        let indices = body.constant(
+            "positive_row",
+            Constant {
+                dtype: Dtype::Int64,
+                shape: vec![Dim::Fixed(1)],
+                fill: Scalar::Number(1.into()),
+            },
+        )?;
+        let scale = checked_scale(body, parts, scale)?;
+        let extent = body.branch(
+            &present,
+            |_| Ok(bind([("samples", &samples)])),
+            |_| Ok(bind([("samples", &full)])),
+        )?;
+        let w = body.invoke(
+            &parts["window"],
+            bind([
+                ("input_ids", &ids),
+                ("length", &length),
+                ("start_sample", &start),
+                ("audio_samples", &extent["samples"]),
+                ("samples_present", &present),
+                ("guidance_scale", &scale),
+                ("negative_present", &negative),
+            ]),
+            [
+                "enabled",
                 "encode_negative",
-                vec![invoke(
-                    "t5",
-                    [("input_ids", "neg_ids"), ("attention_mask", "neg_mask")],
-                    [(self.output.as_str(), "encoded_negative")],
-                )],
-                vec![],
-                [("negative", "encoded_negative", "positive")],
-            ))
-            .step(invoke(
-                "projection_model",
-                [
-                    ("positive", "positive"),
-                    ("negative", "negative"),
-                    ("mask", "mask"),
-                    ("negative_present", "negative_present"),
-                    ("start", "start"),
-                    ("end", "end"),
-                ],
-                [("context", "paired_text"), ("global", "paired_timing")],
-            ))
-            // Pass through the paired values without an extra gather in guided mode.
-            .step(choose(
-                "cfg_enabled",
-                vec![],
-                vec![invoke(
-                    "select_context",
-                    [
-                        ("context", "paired_text"),
-                        ("global", "paired_timing"),
-                        ("indices", "context_indices"),
-                    ],
-                    [("text", "single_text"), ("timing", "single_timing")],
-                )],
-                [
-                    ("encoder_hidden_states", "paired_text", "single_text"),
-                    ("global_hidden_states", "paired_timing", "single_timing"),
-                ],
-            ));
-        Ok((stages, self.assets, wf))
+                "neg_ids",
+                "neg_mask",
+                "pos_ids",
+                "pos_mask",
+                "mask",
+                "start",
+                "end",
+            ]
+            .map(String::from),
+        )?;
+        let encode = |body: &mut Body, ids: &Value, mask: &Value| {
+            body.invoke(
+                &parts["t5"],
+                bind([("input_ids", ids), ("attention_mask", mask)]),
+                [self.output.clone()],
+            )
+        };
+        let pos = encode(body, &w["pos_ids"], &w["pos_mask"])?;
+        let neg = body.branch(
+            &w["encode_negative"],
+            |b| encode(b, &w["neg_ids"], &w["neg_mask"]),
+            |_| Ok(pos.clone()),
+        )?;
+        let pair = body.invoke(
+            &parts["projection_model"],
+            bind([
+                ("positive", &pos[&self.output]),
+                ("negative", &neg[&self.output]),
+                ("mask", &w["mask"]),
+                ("negative_present", &negative),
+                ("start", &w["start"]),
+                ("end", &w["end"]),
+            ]),
+            ["context".into(), "global".into()],
+        )?;
+        Ok(Conditioning {
+            scale,
+            context: pair["context"].clone(),
+            global: pair["global"].clone(),
+            window: Some(Window {
+                enabled: w["enabled"].clone(),
+                indices,
+                start: w["start"].clone(),
+                end: w["end"].clone(),
+            }),
+        })
     }
 }

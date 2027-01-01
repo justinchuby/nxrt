@@ -80,7 +80,12 @@ impl<'a> Frame<'a> {
             .with_context(|| format!("missing register {}, check value availability", r.0))
     }
     fn set(&mut self, r: Register, t: Arc<Tensor>) -> Result<()> {
-        check(&self.plan.types[r.0], &t, &mut self.symbols, None)?;
+        check(&self.plan.types[r.0], &t, &mut self.symbols, None).with_context(|| {
+            format!(
+                "register {} expected {:?}, received {:?}",
+                r.0, self.plan.types[r.0], t.shape
+            )
+        })?;
         self.registers[r.0] = Some(t);
         Ok(())
     }
@@ -278,7 +283,8 @@ impl<'a> Frame<'a> {
         );
         for (t, &port) in results.into_iter().zip(&bound.outputs) {
             self.budget.charge(t.validated_byte_len()?)?;
-            self.set(outputs[port], Arc::new(t))?;
+            self.set(outputs[port], Arc::new(t))
+                .with_context(|| format!("component {} output {port}", bound.key))?;
         }
         Ok(())
     }
