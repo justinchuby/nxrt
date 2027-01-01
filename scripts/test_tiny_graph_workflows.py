@@ -1,4 +1,4 @@
-"""Regenerate offline graph fixtures and check the resulting v2 packages."""
+"""Regenerate offline graph fixtures and check the resulting v3 packages."""
 
 import json
 import os
@@ -8,9 +8,78 @@ import subprocess
 import sys
 import tempfile
 import unittest
+from zipfile import ZipFile
+
+import onnx
+
+if __package__:
+    from .tiny_graph_workflows import compose
+else:
+    from tiny_graph_workflows import compose
 
 SCRIPTS = Path(__file__).resolve().parent
 ROOT = SCRIPTS.parent
+
+
+def check_native_export(directory, doc):
+    """Compare all declared calls against a new reader with only the moved archive."""
+    import numpy as np
+    import nxrt
+
+    with tempfile.TemporaryDirectory() as tmp:
+        target = Path(tmp)
+        archive = directory / "stages.nxrtpackage"
+        with ZipFile(archive, "w") as package:
+            for path in directory.iterdir():
+                if path != archive and path.is_file():
+                    package.write(path, path.name)
+        # The fixtures have a one-token query and one past token.
+        dims = {"groups": 4, "total_sequence": 2}
+        rng = np.random.default_rng(7007)
+        for name, program in doc["programs"].items():
+            feeds = {}
+            for key, port in program["inputs"].items():
+                shape = tuple(d if isinstance(d, int) else dims.get(d, 1) for d in port["shape"])
+                dtype = np.dtype(port["dtype"])
+                data = rng.random(shape) if dtype.kind == "f" else np.ones(shape)
+                feeds[key] = data.astype(dtype)
+            scope = dict(feeds)
+            expected = {}
+            for step in program["body"]:
+                if "invoke" in step:
+                    call = step["invoke"]
+                    graph = doc["components"][call["component"]]["graph"]
+                    args = {k: scope[v] for k, v in call["inputs"].items()}
+                    values = nxrt.load(directory / graph).run(list(call["outputs"]), args)
+                    scope.update(zip(call["outputs"].values(), values, strict=True))
+                else:
+                    emit = step["emit"]
+                    expected[emit["output"]] = scope[emit["value"]]
+            np.savez(target / f"{name}.inputs.npz", **feeds)
+            np.savez(target / f"{name}.outputs.npz", **expected)
+        shutil.move(archive, target / "moved.nxrtpackage")
+        shutil.rmtree(directory)
+        subprocess.run(
+            [sys.executable, __file__, "--read-export", tmp, *doc["programs"]],
+            check=True,
+        )
+
+
+def read_export(directory, names):
+    import numpy as np
+    import nxrt
+
+    for name in names:
+        model = nxrt.load(directory / "moved.nxrtpackage", program=name)
+        with np.load(directory / f"{name}.inputs.npz") as feeds:
+            actual = model.run(dict(feeds))
+        with np.load(directory / f"{name}.outputs.npz") as expected:
+            np.testing.assert_equal(set(actual), set(expected))
+            for key, values in actual.items():
+                np.testing.assert_equal(values.shape, expected[key].shape)
+                np.testing.assert_equal(values.dtype, expected[key].dtype)
+                np.testing.assert_equal(np.isfinite(values).all(), True)
+                np.testing.assert_allclose(values, expected[key], rtol=1e-5, atol=1e-5)
 
 
 class TinyWorkflows(unittest.TestCase):
@@ -27,32 +96,61 @@ class TinyWorkflows(unittest.TestCase):
             "tts_nested_prefill", "txt2img", "vlm", "vlm_image_input",
             "vlm_multibinding", "whisper", "whisper_cross_kv",
         ]
+        native = os.environ.get("NXRT_CHECK_TINY_NATIVE") == "1"
         for name in builders:
             with self.subTest(name=name), tempfile.TemporaryDirectory() as tmp:
-                path = Path(tmp)
+                path = Path(tmp) / "source"
                 script = SCRIPTS / f"build_tiny_{name}.py"
                 command = [sys.executable, str(script)]
                 if name not in {"codec", "gqa_embeds_cuda", "vlm_multibinding"} and not name.startswith("gemma4"):
                     command.append("--output")
-                command.append(tmp)
+                command.append(str(path))
                 if name not in {"codec", "gqa_embeds_cuda", "masked_diffusion", "txt2img",
                                 "vlm_image_input", "whisper_cross_kv"}:
-                    command.append("--no-validate")
+                    if not (native and name == "gemma4_vlm_cuda_routed"):
+                        command.append("--no-validate")
                 subprocess.run(command, check=True, stdout=subprocess.DEVNULL)
                 doc = json.loads((path / "inference_metadata.yaml").read_text())
-                self.assertEqual(doc["schema_version"], "v2")
-                root = doc["pipeline"]["workflow"]
-                declarations = root["components"].values()
+                self.assertEqual(doc["schema_version"], "v3")
+                programs = doc["programs"]
+                self.assertIn(doc["default"], programs)
+                self.assertEqual(set(programs), set(doc["components"]) | {doc["default"]})
+                declarations = doc["components"].values()
                 self.assertCountEqual(
-                    [m["implementation"]["artifact"] for m in declarations],
+                    [m["graph"] for m in declarations],
                     [p.name for p in path.glob("*.onnx.textproto")],
                 )
+                for component, declaration in doc["components"].items():
+                    model = onnx.load(path / declaration["graph"], format="textproto")
+                    onnx.checker.check_model(model)
+                    self.assertEqual({op.domain: op.version for op in model.opset_import}[""], 29)
+                    call = programs[component]["body"][0]["invoke"]
+                    self.assertEqual(call["component"], component)
+                    self.assertCountEqual(call["outputs"], [v.name for v in model.graph.output])
                 if name == "whisper_cross_kv":
-                    encoder, decoder = root["steps"][:2]
+                    body = programs[doc["default"]]["body"]
+                    encoder, decoder = [step["invoke"] for step in body[:2]]
                     for part in ("key", "value"):
                         self.assertEqual(encoder["outputs"][f"present_{part}_cross_0"],
                                          decoder["inputs"][f"past_{part}_cross_0"])
                 self.validate(path)
+                if native:
+                    check_native_export(path, doc)
+
+    def test_invalid_links_fail_before_export(self):
+        x = {"dtype": "float32", "shape": [2]}
+        y = {"dtype": "float32", "shape": [3]}
+        stages = {
+            "a": {"inputs": {"x": x}, "outputs": {"out": x}},
+            "b": {"inputs": {"x": y}, "outputs": {"out": y}},
+        }
+        for edges, message in [
+            ({"x": "missing"}, "Invalid a.missing"),
+            ({"x": "out"}, "Incompatible a.out"),
+            ({}, "Conflicting application contracts for x"),
+        ]:
+            with self.subTest(edges=edges), self.assertRaisesRegex(ValueError, message):
+                compose(stages, "a", [("b", edges)])
 
     def test_assistant_rebuild_preserves_authored_workflow(self):
         for suffix in ("", "_mixed"):
@@ -74,4 +172,7 @@ class TinyWorkflows(unittest.TestCase):
 
 
 if __name__ == "__main__":
-    unittest.main()
+    if sys.argv[1:2] == ["--read-export"]:
+        read_export(Path(sys.argv[2]), sys.argv[3:])
+    else:
+        unittest.main()

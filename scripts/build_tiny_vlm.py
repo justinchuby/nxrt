@@ -11,7 +11,7 @@ Mobius investigation note:
   checkpoints rather than exposing a no-download toy VLM template, so this script
   hand-constructs the minimal ONNX pair needed to exercise pipeline mechanics.
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -30,9 +30,9 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -300,8 +300,8 @@ def write_tokenizer(path: Path) -> None:
 def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
-    encoder = ort.InferenceSession(textproto_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"])
-    decoder = ort.InferenceSession(textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"])
+    encoder = ort.InferenceSession(ort_reference_bytes(output_dir / "encoder.onnx.textproto"), providers=["CPUExecutionProvider"])
+    decoder = ort.InferenceSession(ort_reference_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"])
     pixels = np.arange(12, dtype=np.float32).reshape(1, 3, 2, 2) / 12.0
     features = encoder.run(None, {"pixel_values": pixels})[0]
     logits = decoder.run(None, {"input_ids": np.array([[2, 3]], dtype=np.int64), "image_features": features})[0]

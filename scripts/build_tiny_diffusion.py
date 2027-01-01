@@ -20,9 +20,9 @@ import numpy as np
 import onnx_ir as ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
 
 
 def tensor_value(name: str, dtype: ir.DataType, shape: list[int | str]) -> ir.Value:
@@ -161,9 +161,9 @@ def validate_with_ort(output_dir: Path) -> None:
     import onnxruntime as ort
 
     denoiser = ort.InferenceSession(
-        textproto_bytes(output_dir / "denoiser.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "denoiser.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
-    vae = ort.InferenceSession(textproto_bytes(output_dir / "vae.onnx.textproto"), providers=["CPUExecutionProvider"])
+    vae = ort.InferenceSession(ort_reference_bytes(output_dir / "vae.onnx.textproto"), providers=["CPUExecutionProvider"])
 
     sample = np.zeros((1, 4), dtype=np.float32)
     cond = np.array([[1.0, 2.0, 3.0, 4.0]], dtype=np.float32)

@@ -304,7 +304,7 @@ jobs:
         with:
           python-version: "3.12"
       - name: Install Python test dependencies
-        run: python -m pip install --upgrade numpy onnxscript==0.7.2 pyyaml tokenizers==0.23.3
+        run: python -m pip install --upgrade numpy onnx==1.24.0 onnxscript==0.7.2 pyyaml tokenizers==0.23.3
       - name: Check workflow trust boundaries
         run: python -I -m unittest discover -s .github/scripts -p test_build_security.py
       - name: Check weight-free ACE package and sampling
@@ -421,7 +421,7 @@ jobs:
         run: |
           cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only mobile/catalog/workflows/*
           python3 mobile/test_catalog.py
-      - name: Regenerate and validate v2 graph fixtures
+      - name: Regenerate and validate v3 graph fixtures
         shell: bash
         run: |
           NXRT_VALIDATE_METADATA="${CARGO_TARGET_DIR:-target}/debug/validate_metadata" python3 scripts/test_tiny_graph_workflows.py

@@ -20,7 +20,7 @@ quality. Regenerate with:
     python scripts/build_tiny_whisper_cross_kv.py \
       --output tests/fixtures/tiny-whisper-cross-kv
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -34,8 +34,10 @@ from pathlib import Path
 
 if __package__:
     from .tiny_graph_workflows import write_stages
+    from .tiny_onnx import save_model
 else:
     from tiny_graph_workflows import write_stages
+    from tiny_onnx import save_model
 
 import numpy as np
 from onnxscript import ir
@@ -64,10 +66,6 @@ def constant(name: str, array: np.ndarray) -> ir.Node:
         name,
         attributes=[ir.AttrTensor("value", ir.Tensor(array, name=f"{name}_value"))],
     )
-
-
-def save_model(model: ir.Model, path: Path) -> None:
-    ir.save(model, path, format="textproto")
 
 
 def build_encoder(path: Path) -> None:

@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Build a two-stage v2 waveform → codes → audio test.
+"""Build a two-stage v3 waveform → codes → audio test.
 
 The encoder averages adjacent samples. The vocoder doubles each code and
 repeats it twice. The root wires the stages and publishes the reconstructed

@@ -49,9 +49,9 @@ import numpy as np
 from onnxscript import ir
 
 if __package__:
-    from .tiny_onnx import save_model, textproto_bytes
+    from .tiny_onnx import save_model, ort_reference_bytes
 else:
-    from tiny_onnx import save_model, textproto_bytes
+    from tiny_onnx import save_model, ort_reference_bytes
 
 HIDDEN = 4
 VOCAB = 8
@@ -354,13 +354,13 @@ def validate_with_ort(output_dir: Path, prompt: list[int], max_new_tokens: int) 
     import onnxruntime as ort
 
     vision = ort.InferenceSession(
-        textproto_bytes(output_dir / "vision_encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "vision_encoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     embedding = ort.InferenceSession(
-        textproto_bytes(output_dir / "embedding.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "embedding.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
     decoder = ort.InferenceSession(
-        textproto_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
+        ort_reference_bytes(output_dir / "decoder.onnx.textproto"), providers=["CPUExecutionProvider"]
     )
 
     pixels = tiny_pixels()

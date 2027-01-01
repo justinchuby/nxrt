@@ -42,7 +42,7 @@ Token determinism and the GQA numerical path are deliberately isolated:
 Usage:
     python scripts/build_tiny_gqa_embeds_cuda.py [out_dir]
 
-The v2 graph fixture exposes tensor calls. The caller implements any
+The v3 graph fixture exposes tensor calls. The caller implements any
 iteration, selection and media processing described above.
 """
 
@@ -53,8 +53,10 @@ from pathlib import Path
 
 if __package__:
     from .tiny_graph_workflows import write_stages
+    from .tiny_onnx import save_model
 else:
     from tiny_graph_workflows import write_stages
+    from tiny_onnx import save_model
 
 import numpy as np
 
@@ -192,17 +194,13 @@ def build_decoder_gqa(path: Path) -> None:
         opset_imports={"": 11, "com.microsoft": 1},
         name="tiny_gqa_embeds_decoder",
     )
-    # GroupQueryAttention is a com.microsoft contrib op with no onnx.checker
-    # schema, so save the textproto directly (bypassing save_model's checker),
-    # exactly as the Rust-built tiny-native-scalar-gqa fixture does.
-    ir.save(
+    save_model(
         ir.Model(
             graph,
             ir_version=8,
             producer_name="nxrt tiny-gqa-embeds-cuda fixture",
         ),
         path,
-        format="textproto",
     )
 
 
