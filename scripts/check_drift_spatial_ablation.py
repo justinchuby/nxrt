@@ -146,6 +146,11 @@ def check_channels(args, root, rule, width, prefix, parts):
 
 
 def verify(args, root, rule, model, arrays, source, oracle):
+    if args.fixtures:
+        # Keep the source on disk. The independent oracle can use a
+        # different graph, including a decomposition of the recurrence.
+        reference_args(oracle, arrays, None)
+        return
     count = len(oracle.graph.output)
     key = f"drift/{rule}"
     cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
@@ -172,7 +177,9 @@ def verify(args, root, rule, model, arrays, source, oracle):
     result = {"model": model.name, "rule": key, "max_abs": control["max_abs"],
                   "reference_max_abs": control["reference_max_abs"], "reloaded_outputs": count}
     if args.baseline_library or args.repeat > 1:
-        if any(trace != evidence for _, trace in trials[1:]):
+        if any(trace != evidence or row["max_abs"] != control["max_abs"]
+               or row["reference_max_abs"] != control["reference_max_abs"]
+               for row, trace in trials[1:]):
             raise RuntimeError(f"{model.name} changed plans, rule counts or numerical errors")
         rows = [row for row, _ in trials]
         result.update(paired_timings(rows, order, count) if args.baseline_library
@@ -182,6 +189,10 @@ def verify(args, root, rule, model, arrays, source, oracle):
             result["kernel_cache"] = control["kernel_cache"]
         for metric in ("default_ms", "disabled_ms"):
             result[metric] = control[metric]
+    if args.all:
+        # Retain the actual compiler choices after checking every repetition.
+        # Keep the historical single-matrix JSON format unchanged.
+        result["compiler"] = evidence
     print(json.dumps(result), flush=True)
 
 
@@ -195,21 +206,28 @@ def measure(args, library, cmd, key, source, count):
     active, control, replay = map(json.loads, run.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
-    if (args.group_matrix or args.resize_matrix or args.channel_matrix) and args.runs:
+    if (args.all or args.group_matrix or args.resize_matrix or args.channel_matrix) and args.runs:
         for arm in ("default", "disabled"):
             counters = control["kernel_cache"][arm]
             if (counters["prebind_hits"] != args.runs
                     or counters["entries_before"] != counters["entries_after"]
                     or any(counters[k] for k in ("misses", "evictions", "rebinds"))):
                 raise RuntimeError(f"{key} unstable warm {arm} partition: {counters}")
-    rows = active, control, replay
+    arms = {"default": active, "disabled": control, "reload": replay}
+    rows = arms.values()
     stats = [row["stats"][key] for row in rows]
+    evidence = {
+        name: {"plan": row["plan"], "stats": row["stats"][key]}
+        for name, row in arms.items()
+    }
     # In the combined graph each rule must survive disabling its sibling.
     if args.channel_matrix and source.count("::Slice") == 4:
         sibling, = {"drift/DriftConvInputPrefix", "drift/DriftConvChannelParts"} - {key}
         if any(row["stats"].get(sibling) != {"attempts": 1, "proposals": 1, "changed": 1, "skipped": 0}
                for row in rows):
             raise RuntimeError(f"{key} interfered with {sibling}: {run.stdout}")
+        for name, row in arms.items():
+            evidence[name]["sibling"] = {sibling: row["stats"][sibling]}
     # Every source node must survive, including on fresh public reload.
     if (control["status"] != ("ok" if args.runs else "verified")
             or control["rules"] != [key] or control["observed_rules"] != [key]
@@ -217,24 +235,51 @@ def measure(args, library, cmd, key, source, count):
             or replay["plan"] != active["plan"] or active["plan"] == control["plan"]
             or any(row["plan"][:-1] != source or not row["plan"][-1].startswith("partition ")
                    for row in rows)
-            or [(s["proposals"], s["changed"], s["skipped"]) for s in stats]
-            != [(1, 1, 0), (1, 0, 1), (1, 1, 0)]):
+            or [(s["proposals"], s["attempts"], s["changed"], s["skipped"]) for s in stats]
+            != [(1, 1, 1, 0), (1, 0, 0, 1), (1, 1, 1, 0)]):
         raise RuntimeError(f"{key} failed compiler ablation: {run.stdout}")
-    return control, (active["plan"], control["plan"], stats, control["max_abs"],
-                     control["reference_max_abs"])
+    return control, evidence
+
+
+def run_matrix(args, root):
+    if args.channel_matrix:
+        for width in (4, 128):
+            for rule in ("DriftConvInputPrefix", "DriftConvChannelParts"):
+                check_channels(args, root, rule, width,
+                               rule == "DriftConvInputPrefix", rule == "DriftConvChannelParts")
+                check_channels(args, root, rule, width, True, True)
+        return
+    # Keep the four historical cases stable for saved plugin comparisons.
+    fixtures = cases()
+    if args.resize_matrix:
+        fixtures = (resize_case(width, bias, dtype)
+                    for dtype in (T.FLOAT, T.FLOAT16, T.BFLOAT16)
+                    for width, bias in ((4, False), (12, True), (16, False)))
+    elif args.group_matrix:
+        fixtures = (
+            group_case(2, 16, 32, 2, 1.),
+            group_case(2, 43, 12, 2, -0.75),
+            group_case(2, 32, 64, 4, 0.5),
+            group_case(2, 129, 260, 2, -0.75),
+            group_case(1, 128, 128, 1, 1.),
+        )
+    for fixture in fixtures:
+        check(args, root, *fixture)
 
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--fixtures", type=Path, help="write all source graphs and check references without a GPU")
+    matrix.add_argument("--all", action="store_true", help="verify all four matrices with the plugin")
     matrix.add_argument("--channel-matrix", action="store_true",
                         help="check stateful convolution prefix, channel parts and both together")
     matrix.add_argument("--resize-matrix", action="store_true",
                         help="check FP32, FP16 and BF16 resize tiles, partial rows and bias")
     matrix.add_argument("--group-matrix", action="store_true",
                         help="exercise aligned FP32 GroupSwish across reduction and affine layouts")
-    parser.add_argument("--bench", required=True)
-    parser.add_argument("--library", required=True, help="Drift plugin built with fusion-ablation")
+    parser.add_argument("--bench")
+    parser.add_argument("--library", help="Drift plugin built with fusion-ablation")
     parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
     parser.add_argument("--repeat", type=int, default=1, help="fresh bench processes per case")
     parser.add_argument("--runs", type=int, default=0, help="time each arm after verification")
@@ -244,26 +289,22 @@ if __name__ == "__main__":
             parser.error("use positive --repeat with a single timed build and standard cases")
         if options.baseline_library and options.runs <= 0:
             parser.error("paired timings require positive --runs")
-        # Keep the four historical cases stable for saved plugin comparisons.
-        fixtures = cases()
-        if options.channel_matrix:
-            for width in (4, 128):
-                for rule in ("DriftConvInputPrefix", "DriftConvChannelParts"):
-                    check_channels(options, Path(tmp), rule, width,
-                                   rule == "DriftConvInputPrefix", rule == "DriftConvChannelParts")
-                    check_channels(options, Path(tmp), rule, width, True, True)
-            fixtures = ()
-        if options.resize_matrix:
-            fixtures = (resize_case(width, bias, dtype)
-                        for dtype in (T.FLOAT, T.FLOAT16, T.BFLOAT16)
-                        for width, bias in ((4, False), (12, True), (16, False)))
-        elif options.group_matrix:
-            fixtures = (
-                group_case(2, 16, 32, 2, 1.),
-                group_case(2, 43, 12, 2, -0.75),
-                group_case(2, 32, 64, 4, 0.5),
-                group_case(2, 129, 260, 2, -0.75),
-                group_case(1, 128, 128, 1, 1.),
-            )
-        for fixture in fixtures:
-            check(options, Path(tmp), *fixture)
+        root = options.fixtures or Path(tmp)
+        if options.fixtures:
+            if options.bench or options.library or options.runs:
+                parser.error("use --fixtures alone for host validation or --all with a plugin")
+            root.mkdir(parents=True, exist_ok=True)
+            if any(root.glob("*.onnx")):
+                parser.error("choose an empty fixture directory to avoid stale ONNX graphs")
+        elif not (options.bench and options.library):
+            parser.error("provide --bench and --library to execute the plugin")
+        if options.all or options.fixtures:
+            for mode in ("default", "resize", "group", "channel"):
+                options.resize_matrix = mode == "resize"
+                options.group_matrix = mode == "group"
+                options.channel_matrix = mode == "channel"
+                run_matrix(options, root)
+            if len(list(root.glob("*.onnx"))) != 26:
+                raise RuntimeError("expected 26 distinct spatial models across four matrices")
+        else:
+            run_matrix(options, root)

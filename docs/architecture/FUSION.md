@@ -1216,6 +1216,57 @@ comparison against the previous build remains separate.
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
 
+#### Drift spatial CI (#6928 P3, P5)
+
+[The fixture generator](../../scripts/check_drift_spatial_ablation.py)
+covers 26 cases for five compiler rules. The four original cases remain
+available by default. The other matrices cover nine ResizeConv tile and
+precision cases, five GroupSwish layouts and eight stateful convolution
+controls. Combined graphs have separate controls for each rule.
+
+[Registry CI](../../.github/workflows/fusion-registry.yml) evaluates the
+references without a GPU. Its [Rust test](../../crates/nxrt-ep-drift/src/drift/graph/spatial_matrix.rs)
+uses a synthetic device descriptor, runs both policies and drops each
+source before decoding the planned graph. It checks typed selection,
+output order and types, the exact remaining public operators on disable
+and the sibling winner in combined cases. Only fully contracted graphs
+must bypass discovery. Run with NumPy and ONNX installed.
+
+```sh
+export NXRT_DRIFT_TEST_MODELS=$(mktemp -d)
+python3 scripts/check_drift_spatial_ablation.py --fixtures "$NXRT_DRIFT_TEST_MODELS"
+cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \
+  --ignored --exact drift::graph::spatial_matrix::planned_spatial_calls
+```
+
+[Drift desktop CI](../../.github/workflows/drift-ep.yml) exercises Metal
+on scheduled and manual diagnostic runs with a device. The release bench
+loads the plugin catalog dynamically. Set NXRT_ML_DRIFT_BACKEND_LIBRARY
+to the Metal backend. Keep the diagnostic library separate from the wheel.
+
+```sh
+cargo build --locked --release -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+cargo build --locked --release -p nxrt-ep-drift --features fusion-ablation --lib
+tq run python3 scripts/check_drift_spatial_ablation.py --all --runs 5 --repeat 2 \
+  --bench target/release/nxrt-bench --library target/release/libnxrt_ep_drift.dylib
+```
+
+The artifact `spatial-ablation.jsonl` records the source operators,
+partition instructions, rule counts and output digests per case.
+A fresh process must reproduce the plans, counts and per-arm output
+digests. Exact disable must change the compiled partition while retaining
+the public graph. Public reload must recover the original plan. Five
+warm calls per arm check prebinding and cache stability. Use the longer
+paired series below for timing comparisons.
+
+Local verification on Apple M5 Ultra (Virtual) used a generic bench
+with only fusion-ablation and the #7129 Metal backend. The 26 cases
+covered 46 output ports in each of two processes per case. Active
+and disabled digests matched for every port. Maximum absolute error
+against the independent references was 1.79e-7. All warm calls hit
+prebound entries. This verifies the commands locally, without claiming
+a hosted Linux or Metal workflow result.
+
 #### Drift stateful convolution planning (#6928 P3, P5)
 
 [Channel selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/channel_convs.rs)

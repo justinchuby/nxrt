@@ -315,6 +315,8 @@ mod emission;
 mod plan;
 #[cfg(all(test, feature = "fusion-ablation", target_os = "macos"))]
 pub(in crate::drift) mod replay;
+#[cfg(all(test, unix, feature = "fusion-ablation"))]
+mod spatial_matrix;
 #[cfg(test)]
 pub(in crate::drift) fn replay_runtime<T>(
     source: Graph,

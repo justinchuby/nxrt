@@ -96,7 +96,7 @@ unsafe extern "C" fn execute(
     0
 }
 
-fn test_table() -> ffi::NxrtDriftApiV5 {
+pub(super) fn test_table() -> ffi::NxrtDriftApiV5 {
     // SAFETY: the generated table consists exclusively of optional function pointers.
     let mut table: ffi::NxrtDriftApiV5 = unsafe { std::mem::zeroed() };
     table.open_device = Some(open);

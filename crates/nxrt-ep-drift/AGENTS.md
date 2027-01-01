@@ -182,6 +182,13 @@ geometry checks with private reload and preserve packed half filters.
 Check both the private Metal replay and the public --resize-matrix
 when changing the sampling, device limits or filter layout.
 
+Keep the [spatial fixtures](../../scripts/check_drift_spatial_ablation.py)
+and graph/spatial_matrix.rs in sync. Verify planned signatures and residual
+public operators on the host. On Metal run --all with the generic
+fusion-ablation bench and a separately instrumented plugin. Keep the
+packaged plugin free of diagnostics. Require independent output and history
+references, reproducible partition changes and a stable warm kernel cache.
+
 Keep rewrite and physical controls separate in the
 [Drift matrix](../../scripts/check_drift_ablation.py). Use the in-process
 provider to verify graph changes. Require stable graph operators and a

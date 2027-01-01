@@ -374,6 +374,17 @@ jobs:
             range::metal_integer_range_keeps_the_host_cutoff \
             | tee drift-artifacts/range-host-cutoff-metal.log
           grep -F '1 passed; 0 failed' drift-artifacts/range-host-cutoff-metal.log
+          # Keep instrumentation outside the packaged plugin. The generic
+          # bench must discover these controls from the dynamic library.
+          cargo build --locked --release -p nxrt-bench --features fusion-ablation --bin nxrt-bench
+          cargo build --locked --release -p nxrt-ep-drift --features fusion-ablation --lib
+          python -m pip install numpy onnx
+          NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
+          export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR
+          python scripts/check_drift_spatial_ablation.py --all --runs 5 --repeat 2 \
+            --bench target/release/nxrt-bench --library target/release/libnxrt_ep_drift.dylib \
+            | tee drift-artifacts/spatial-ablation.jsonl
+          test "$(wc -l < drift-artifacts/spatial-ablation.jsonl)" -eq 26
       - name: Check Windows DLL exports
         if: runner.os == 'Windows'
         shell: pwsh
