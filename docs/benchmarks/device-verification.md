@@ -554,3 +554,51 @@ the corresponding earlier runs. At cap three the non-thinking result
 exceeded the earlier ordinary rate by 2.8%, but total time improved by
 only 3.96 ms because the first publication took longer. This comparison
 is specific to one prompt, seed, model revision and device.
+
+## Adaptive verification and ordinary cooldown
+
+Keep a bounded cache of joined selection profiles for all adaptive
+widths plus one ordinary step. At draft cap four the controller can
+propose one, three or four tokens, requiring target profiles of two,
+four and five rows. After repeated rejection the controller can run
+a single row. A three-entry cache could evict a verifier on cooldown
+and subsequently rebuild the decoder graph during generation.
+
+Capacity now follows the controller's maximum number of distinct widths
+plus one. A given session can retain one more compiled profile. Entries
+are created lazily, still require state alias authorization, and can be
+evicted when policies change. The cache does not reserve a dedicated
+entry for a particular model. The extra retained memory depends on the
+provider and graph. Peak memory was not measured.
+
+For a same-build comparison of the three decode strategies, the
+following measurements use the paired projection above. Greedy uses
+the raw completion. The two chat profiles use their rendered prompts
+and recommended sampling settings. Each cell is a separate run of 12
+warm Function samples, in tok/s. For MTP use the indicated draft cap.
+For DFlash2 use the Q8_0 sidecar above with cap four.
+
+| Profile on bf42a4b18 (three cache entries) | Ordinary | MTP 2 | MTP 3 | DFlash2 4 |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 146.51 | 145.95 | 154.15 | 52.80 |
+| Thinking | 136.53 | 135.45 | 119.66 | 35.46 |
+| Non-thinking | 127.79 | 111.48 | 132.00 | 82.53 |
+
+With the non-thinking profile the presence penalty routes ordinary
+steps through the host chain, so the one-row joined profile does not
+compete with verification. This provides a control for the cache
+change. Greedy and thinking can both use joined ordinary selection.
+
+With the same Drift build, increasing the joined profile bound from
+three to four gave the following DFlash2 cap-four results. Each run
+matched all 96 token IDs, publication boundaries and proposal counts
+from its three-entry baseline. The non-thinking change is within run
+variation. The greedy and thinking improvements are consistent with
+avoiding graph recompilation. The measurements include all request work
+and do not directly count compiler invocations.
+
+| Profile | Accepted/proposed | Verify calls | Before tok/s | After tok/s | After first publication ms | Before total ms | After total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 44/109 | 47 | 52.80 | 91.68 | 47.77 | 1846.24 | 1084.07 |
+| Thinking | 44/116 | 47 | 35.46 | 87.87 | 99.17 | 2779.32 | 1179.77 |
+| Non-thinking | 47/122 | 48 | 82.53 | 82.77 | 101.31 | 1250.59 | 1248.94 |
