@@ -1104,6 +1104,48 @@ Treat the errors as rounded upper bounds. The failed path cannot serve
 as an equal-accuracy performance control. These two-step checks establish
 neither sustained default throughput nor per-rule ablation.
 
+### Drift Q8 prefill tile selection (#6928 P2 P5 P6)
+
+For dense ungated Q8_0 prefill with FP32 activations, the Drift EP
+checks subgroup support, a 128-thread workgroup, at least 64 rows and
+16 columns, and absence of a head view. Its ordered `Q8PrefillTile`
+table binds admission, grid geometry and shader together. With tensor
+operations, select 32×32 below 256 tiles counted on a 64×64 grid and
+64×64 otherwise. The SIMD implementation uses 64×32 from 96 rows.
+When no tile qualifies, retain the smaller-row implementation.
+
+Q8_0 still stores a half scale and 32 signed bytes per block. Convert
+the scale to float before multiplication. Both tensor implementations
+stage FP32 activations and reconstructed weights, then reuse that
+storage for output. This increases the shared slab from 4 to 8 KiB
+and from 8 to 16 KiB respectively. It adds no graph conversion.
+
+On M5 Ultra (Virtual), the old presubmit tolerance of 0.005 on tensor
+devices hid narrowing. The scalar FP32 fixture at K=128 measured the
+following maximum absolute errors in a diagnostic run.
+
+| M × N | Previous | FP32 staging |
+| --- | ---: | ---: |
+| 16 × 40 and 63 × 40 | 1.43e-6 | 1.43e-6 |
+| 64 × 40 and 100 × 40 | 1.52e-3 | 7.15e-7 |
+| 960 × 964 and 961 × 964 | 1.53e-3 | 9.54e-7 |
+
+Run with the Drift Metal backend selected. The Metal CI job checks
+these thresholds and the grouped Q4_K test alongside half projections.
+
+```sh
+cargo test --locked -p nxrt-ep-drift --lib q8_prefill_tiles_preserve_fp32
+tq run cargo test --locked --release -p nxrt-ep-drift --lib -- \
+    --ignored --test-threads=1 metal_v5_q8_prefill_gemm_matches_reference \
+    metal_v5_q4k_grouped_prefill_matches_single_token_decode
+```
+
+The Q8_0 fixture requires finite values and absolute error below 1e-5
+on all devices. The preceding 3- and 17-token model runs never reach
+this dense tile threshold. These tests check physical kernel selection
+and numerical correctness. Comparable throughput and occupancy with
+the larger shared slab remain unverified.
+
 ### Small dense Engine checkpoints
 
 [The dense check](../../scripts/check_dense_checkpoint.py) verifies the

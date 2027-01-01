@@ -253,6 +253,8 @@ jobs:
             drift::tests::decoder_block::metal_dense_attention_keeps_last_query_and_key
             drift::tests::decoder_block::metal_local_prefill_clips_asymmetric_window_at_both_ends
             drift::tests::decoder_block::metal_v5_half_prefill_gemm_matches_reference
+            drift::tests::decoder_block::metal_v5_q8_prefill_gemm_matches_reference
+            drift::tests::decoder_block::metal_v5_q4k_grouped_prefill_matches_single_token_decode
           )
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
