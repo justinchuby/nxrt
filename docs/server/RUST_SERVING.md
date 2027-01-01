@@ -147,6 +147,20 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
 | `nxrt-serving` | Model discovery, loading, eviction, workers, admission, sessions and slot storage, cancellation, prompt preparation, tools and reasoning, media operations, adapter and speculative controls, telemetry |
 | `nxrt-engine` | Individual turns, token publication, continuous batch steps and backend execution |
 
+### Route buffered speech
+
+Use `registry.resolve_or_load_resident(id).await?` for a route accepting
+either a generation engine or a v3 program. Pass the result to
+`nxrt_serving::speech::synthesize`. The built-in server does this for
+`/tts` and `/v1/audio/speech`. A v3 speech package needs an unambiguous
+text assembly interface and a buffered audio interface for the requested
+format. A raw streaming request fails before execution on this path.
+
+The registry shares admission and eviction policy across both kinds of
+resident. Each speech worker has its own session. Unloading a program
+stops new submissions through retained handles. Resolve again after reload.
+See the [registry lifecycle test](../../crates/nxrt-serving/tests/offline_assistant.rs).
+
 ## Partition prefix reuse across requests
 
 Use this when independent requests share a long prompt, such as a coding

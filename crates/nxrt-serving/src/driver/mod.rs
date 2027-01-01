@@ -23,6 +23,7 @@ use crate::world_model::{ProducedWorldOutput, WorldExecutionRequest};
 use nxrt_engine::multimodal::MultimodalInput;
 
 mod pins;
+pub(crate) mod program;
 mod receipt;
 #[cfg(test)]
 mod tests;
@@ -2269,9 +2270,11 @@ impl EngineDriver {
         crate::metrics::generation_queued();
         if commands
             .send(DriverCommand::SynthesizeSpeech {
-                request: Box::new(request),
-                audio_output,
-                format,
+                input: SpeechInput::Generation {
+                    request: Box::new(request),
+                    audio_output,
+                    format,
+                },
                 reply,
                 permit,
             })

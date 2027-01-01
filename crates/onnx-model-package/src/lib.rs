@@ -740,7 +740,13 @@ pub fn is_model_package_directory(path: impl AsRef<Path>) -> bool {
     let Ok(bytes) = fs::read(path.join(MANIFEST_FILE)) else {
         return false;
     };
-    has_package_suffix(path) || recognize_model_package_manifest(&bytes).is_ok_and(|found| found)
+    recognizes_directory_manifest(path, &bytes)
+}
+
+/// Apply directory recognition to manifest bytes read under the caller's limit.
+#[must_use]
+pub fn recognizes_directory_manifest(path: &Path, bytes: &[u8]) -> bool {
+    has_package_suffix(path) || recognize_model_package_manifest(bytes).is_ok_and(|found| found)
 }
 
 /// Recognize the canonical package-manifest shape without mistaking an unrelated

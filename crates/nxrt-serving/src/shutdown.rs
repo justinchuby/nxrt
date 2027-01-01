@@ -5,16 +5,15 @@ pub struct ServerStopping;
 use crate::{
     Runtime,
     model_management::ModelManager,
-    registry::{ModelHandle, ModelRegistry},
+    registry::{LoadedModel, ModelRegistry},
 };
-use std::sync::Arc;
 
 /// Shutdown in progress. Stop accepting work before draining the transport,
 /// then join the owners using [Shutdown::finish].
 #[must_use = "call finish after draining your transport"]
 pub struct Shutdown {
     load_registry: ModelRegistry,
-    drivers: anyhow::Result<Vec<Arc<ModelHandle>>>,
+    drivers: anyhow::Result<Vec<LoadedModel>>,
     transfer_stop: anyhow::Result<Option<()>>,
     manager: Option<ModelManager>,
 }
@@ -55,7 +54,7 @@ impl Shutdown {
         let joined = match drivers {
             Ok(drivers) => tokio::task::spawn_blocking(move || {
                 for driver in drivers {
-                    driver.engine.join_shutdown();
+                    driver.join_shutdown();
                 }
             })
             .await

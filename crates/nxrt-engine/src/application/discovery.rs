@@ -200,249 +200,277 @@ impl InspectedModel {
         registry: &super::TensorRegistry,
         request: nxrt_session::DeviceRequest,
     ) -> Result<Self> {
-        super::validate_drivers(&config)?;
-        if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+        let Some(inspection) = nxrt_model_io::program::Inspection::discover(
             path,
             Default::default(),
             &config.onnx_load_limits,
-        )? {
-            let inspection = super::ProgramInspection::new(inspection, &config);
-            let doc = inspection.declaration().document();
-            let failures = inspection.declaration().host_failures(&inspection.steps)?;
-            let unavailable = |view: &nxrt_metadata::program::Interface| {
-                view.program
-                    .iter()
-                    .chain(view.programs.iter().flat_map(|r| r.values()))
-                    .find_map(|p| failures.get(p))
-            };
-            let mut views = super::generation::inspect(doc, &config);
-            // Required interface failures reject the entire document in the
-            // program resolver, including direct projections.
-            let mut blocked =
-                views
-                    .values()
-                    .flat_map(|group| group.iter())
-                    .find_map(|(key, view)| match view {
-                        super::GenerationView::Unavailable { reason }
-                            if doc.interfaces[key].requirement
-                                == nxrt_metadata::program::Requirement::Required =>
-                        {
-                            Some((format!("interfaces.{key}"), reason.clone()))
-                        }
-                        _ => None,
-                    });
-            for (key, view) in &doc.interfaces {
-                if let Some(issue) = unavailable(view) {
-                    if view.requirement == nxrt_metadata::program::Requirement::Required {
-                        blocked.get_or_insert_with(|| {
-                            (format!("interfaces.{key}"), issue.to_string())
-                        });
-                    }
-                    if let Some(entry) = &view.program
-                        && let Some(driver) =
-                            views.get_mut(entry).and_then(|group| group.get_mut(key))
-                    {
-                        *driver = super::GenerationView::Unavailable {
-                            reason: issue.to_string(),
-                        };
-                    }
+        )?
+        else {
+            return Self::inspect_workflow(path, config, request);
+        };
+        Self::inspect_declaration(inspection, config, registry, request)
+    }
+
+    /// Bind an already selected v3 declaration without repeating discovery.
+    pub fn from_program(
+        inspection: nxrt_model_io::program::Inspection,
+        config: EngineConfig,
+    ) -> Result<Self> {
+        Self::inspect_declaration(
+            inspection,
+            config,
+            &super::TensorRegistry::default(),
+            nxrt_session::DeviceRequest::Automatic,
+        )
+    }
+
+    fn inspect_declaration(
+        inspection: nxrt_model_io::program::Inspection,
+        config: EngineConfig,
+        registry: &super::TensorRegistry,
+        request: nxrt_session::DeviceRequest,
+    ) -> Result<Self> {
+        super::validate_drivers(&config)?;
+        let inspection = super::ProgramInspection::new(inspection, &config);
+        let doc = inspection.declaration().document();
+        let failures = inspection.declaration().host_failures(&inspection.steps)?;
+        let unavailable = |view: &nxrt_metadata::program::Interface| {
+            view.program
+                .iter()
+                .chain(view.programs.iter().flat_map(|r| r.values()))
+                .find_map(|p| failures.get(p))
+        };
+        let mut views = super::generation::inspect(doc, &config);
+        // Required interface failures reject the entire document in the
+        // program resolver, including direct projections.
+        let mut blocked = views
+            .values()
+            .flat_map(|group| group.iter())
+            .find_map(|(key, view)| match view {
+                super::GenerationView::Unavailable { reason }
+                    if doc.interfaces[key].requirement
+                        == nxrt_metadata::program::Requirement::Required =>
+                {
+                    Some((format!("interfaces.{key}"), reason.clone()))
                 }
-            }
-            let entries = doc
-                .programs
-                .keys()
-                .cloned()
-                .map(super::TensorEntry::Program)
-                .chain(
-                    doc.interfaces
-                        .iter()
-                        .filter(|(_, v)| v.contract.is_none())
-                        .map(|(key, _)| super::TensorEntry::Projection(key.clone())),
-                );
-            let mut descriptors = Vec::new();
-            for target in entries {
-                let io = super::finite::declared_io(&target, doc);
-                let execution = super::Execution::program(io.as_ref().ok(), &config, request);
-                let (issue, entry, contract, field) = match target {
-                    super::TensorEntry::Program(name) => {
-                        (failures.get(&name), name, "nxrt.tensor", "programs")
-                    }
-                    super::TensorEntry::Projection(name) => (
-                        unavailable(&doc.interfaces[&name]),
-                        name,
-                        "nxrt.projection",
-                        "interfaces",
-                    ),
-                };
-                let io = io.and_then(|io| {
-                    if let Some(issue) = issue {
-                        bail!("{issue}")
-                    }
-                    Ok(io)
-                });
-                let availability = match io {
-                    Ok(io) => Availability::NeedsPreparation {
-                        io: Interface::Application(io),
-                    },
-                    Err(error) => Availability::Unavailable {
-                        field: format!("{field}.{entry}"),
-                        reason: format!("{error:#}"),
-                    },
-                };
-                let generation = if contract == "nxrt.tensor" {
-                    views.remove(&entry).unwrap_or_default()
-                } else {
-                    Default::default()
-                };
-                descriptors.push(Descriptor {
-                    generation,
-                    entry: Some(entry),
-                    contract,
-                    version: 1,
-                    execution,
-                    availability,
-                });
-            }
-            let mut adapters = std::collections::BTreeMap::new();
-            for (key, view) in &doc.interfaces {
-                let Some(id) = view.contract.as_deref() else {
-                    continue;
-                };
-                let (contract, version, inspect) = if id == acoustic::CONTRACT {
-                    (acoustic::ID, 1, None)
-                } else if let Some(name) = super::finite_driver_id(id) {
-                    (name, 1, None)
-                } else if id == speech::CONTRACT {
-                    (paired::ID, 1, None)
-                } else if id == nxrt_metadata::program::SPECULATION {
-                    (speculation::ID, 1, None)
-                } else if id == feedback::CONTRACT {
-                    (feedback::ID, 1, None)
-                } else if id == transducer::CONTRACT {
-                    (transducer::ID, 1, None)
-                } else if let Some(&(name, revision, inspect)) = registry.entries.get(id) {
-                    (name, revision, Some(inspect))
-                } else {
-                    use nxrt_metadata::program::resolve::Environment;
-                    if view.requirement == nxrt_metadata::program::Requirement::Required {
-                        let reason = if config.disabled_workflow_drivers.contains(id) {
-                            Some(format!("enable application driver {id} in EngineConfig"))
-                        } else {
-                            crate::pipeline::program::NativeDrivers
-                                .driver(id, view, &doc.programs)
-                                .err()
-                                .map(|error| format!("{id}: {error}"))
-                        };
-                        if let Some(reason) = reason {
-                            blocked.get_or_insert((format!("interfaces.{key}"), reason));
-                        }
-                    }
-                    continue;
-                };
-                let io = view
-                    .program
-                    .as_ref()
-                    .map(|entry| {
-                        super::finite::declared_io(&super::TensorEntry::Program(entry.clone()), doc)
-                    })
-                    .transpose();
-                let execution = super::Execution::program(
-                    io.as_ref().ok().and_then(Option::as_ref),
-                    &config,
-                    request,
-                );
-                let result = io.and_then(|io| {
-                    if let Some(issue) = unavailable(view) {
-                        bail!("{issue}")
-                    }
-                    ensure!(
-                        !config.disabled_workflow_drivers.contains(id),
-                        "enable application driver {id} in EngineConfig"
-                    );
-                    if super::finite_driver_id(id).is_some() {
-                        return super::finite_interface(id, view, &doc.programs);
-                    }
-                    if id == speech::CONTRACT {
-                        return speech::Roles::read(view, &doc.programs)
-                            .map(|roles| Interface::Speech(roles.profile.into()));
-                    }
-                    if id == nxrt_metadata::program::SPECULATION {
-                        if let Some(binding) = inspection.declaration().graph_acceptance(key) {
-                            return Ok(Interface::AcceptedTokens(binding.clone()));
-                        }
-                        return speculation::Roles::read(view, &doc.programs)
-                            .map(Box::new)
-                            .map(Interface::Speculation);
-                    }
-                    if id == feedback::CONTRACT {
-                        use nxrt_metadata::program::resolve::Environment;
-                        crate::pipeline::program::NativeDrivers.driver(id, view, &doc.programs)?;
-                        let roles = view.programs.as_ref().context("missing feedback roles")?;
-                        let mut io = super::finite::declared_io(
-                            &super::TensorEntry::Program(roles["initial"].clone()),
-                            doc,
-                        )?;
-                        let bindings = feedback::Feedback::decode(view, &doc.programs)?;
-                        for (name, binding) in &bindings.bindings {
-                            if binding.initial == feedback::Initial::Zeros {
-                                io.inputs.remove(name);
-                            }
-                        }
-                        return Ok(Interface::Feedback {
-                            ports: io,
-                            feedback: bindings,
-                        });
-                    }
-                    if id == transducer::CONTRACT {
-                        return Profile::read(view, &doc.programs)
-                            .map(Box::new)
-                            .map(Interface::Transducer);
-                    }
-                    let io = io.context("bind one public tensor program")?;
-                    if let Some(inspect) = inspect {
-                        let (facts, prepare) =
-                            inspect(view.parameters.as_ref().unwrap_or(&Default::default()), &io)?;
-                        adapters.insert(descriptors.len(), prepare);
-                        Ok(Interface::Registered(facts))
-                    } else {
-                        AcousticInterface::read(view, &doc.programs).map(Interface::Acoustic)
-                    }
-                });
-                let availability = match result {
-                    Ok(io) => Availability::NeedsPreparation { io },
-                    Err(error) => {
-                        let field = format!("interfaces.{key}");
-                        let reason = format!("{error:#}");
-                        if view.requirement == nxrt_metadata::program::Requirement::Required {
-                            blocked.get_or_insert((field.clone(), reason.clone()));
-                        }
-                        Availability::Unavailable { field, reason }
-                    }
-                };
-                descriptors.push(Descriptor {
-                    generation: Default::default(),
-                    entry: Some(key.clone()),
-                    contract,
-                    version,
-                    execution,
-                    availability,
-                });
-            }
-            if let Some((field, reason)) = blocked {
-                for descriptor in &mut descriptors {
-                    descriptor.availability = Availability::Unavailable {
-                        field: field.clone(),
-                        reason: reason.clone(),
+                _ => None,
+            });
+        for (key, view) in &doc.interfaces {
+            if let Some(issue) = unavailable(view) {
+                if view.requirement == nxrt_metadata::program::Requirement::Required {
+                    blocked.get_or_insert_with(|| (format!("interfaces.{key}"), issue.to_string()));
+                }
+                if let Some(entry) = &view.program
+                    && let Some(driver) = views.get_mut(entry).and_then(|group| group.get_mut(key))
+                {
+                    *driver = super::GenerationView::Unavailable {
+                        reason: issue.to_string(),
                     };
                 }
             }
-            return Ok(Self::finish(
-                Source::Program(Box::new(inspection)),
-                config,
-                descriptors,
-                adapters,
-            ));
         }
+        let entries = doc
+            .programs
+            .keys()
+            .cloned()
+            .map(super::TensorEntry::Program)
+            .chain(
+                doc.interfaces
+                    .iter()
+                    .filter(|(_, v)| v.contract.is_none())
+                    .map(|(key, _)| super::TensorEntry::Projection(key.clone())),
+            );
+        let mut descriptors = Vec::new();
+        for target in entries {
+            let io = super::finite::declared_io(&target, doc);
+            let execution = super::Execution::program(io.as_ref().ok(), &config, request);
+            let (issue, entry, contract, field) = match target {
+                super::TensorEntry::Program(name) => {
+                    (failures.get(&name), name, "nxrt.tensor", "programs")
+                }
+                super::TensorEntry::Projection(name) => (
+                    unavailable(&doc.interfaces[&name]),
+                    name,
+                    "nxrt.projection",
+                    "interfaces",
+                ),
+            };
+            let io = io.and_then(|io| {
+                if let Some(issue) = issue {
+                    bail!("{issue}")
+                }
+                Ok(io)
+            });
+            let availability = match io {
+                Ok(io) => Availability::NeedsPreparation {
+                    io: Interface::Application(io),
+                },
+                Err(error) => Availability::Unavailable {
+                    field: format!("{field}.{entry}"),
+                    reason: format!("{error:#}"),
+                },
+            };
+            let generation = if contract == "nxrt.tensor" {
+                views.remove(&entry).unwrap_or_default()
+            } else {
+                Default::default()
+            };
+            descriptors.push(Descriptor {
+                generation,
+                entry: Some(entry),
+                contract,
+                version: 1,
+                execution,
+                availability,
+            });
+        }
+        let mut adapters = std::collections::BTreeMap::new();
+        for (key, view) in &doc.interfaces {
+            let Some(id) = view.contract.as_deref() else {
+                continue;
+            };
+            let (contract, version, inspect) = if id == acoustic::CONTRACT {
+                (acoustic::ID, 1, None)
+            } else if let Some(name) = super::finite_driver_id(id) {
+                (name, 1, None)
+            } else if id == speech::CONTRACT {
+                (paired::ID, 1, None)
+            } else if id == nxrt_metadata::program::SPECULATION {
+                (speculation::ID, 1, None)
+            } else if id == feedback::CONTRACT {
+                (feedback::ID, 1, None)
+            } else if id == transducer::CONTRACT {
+                (transducer::ID, 1, None)
+            } else if let Some(&(name, revision, inspect)) = registry.entries.get(id) {
+                (name, revision, Some(inspect))
+            } else {
+                use nxrt_metadata::program::resolve::Environment;
+                if view.requirement == nxrt_metadata::program::Requirement::Required {
+                    let reason = if config.disabled_workflow_drivers.contains(id) {
+                        Some(format!("enable application driver {id} in EngineConfig"))
+                    } else {
+                        crate::pipeline::program::NativeDrivers
+                            .driver(id, view, &doc.programs)
+                            .err()
+                            .map(|error| format!("{id}: {error}"))
+                    };
+                    if let Some(reason) = reason {
+                        blocked.get_or_insert((format!("interfaces.{key}"), reason));
+                    }
+                }
+                continue;
+            };
+            let io = view
+                .program
+                .as_ref()
+                .map(|entry| {
+                    super::finite::declared_io(&super::TensorEntry::Program(entry.clone()), doc)
+                })
+                .transpose();
+            let execution = super::Execution::program(
+                io.as_ref().ok().and_then(Option::as_ref),
+                &config,
+                request,
+            );
+            let result = io.and_then(|io| {
+                if let Some(issue) = unavailable(view) {
+                    bail!("{issue}")
+                }
+                ensure!(
+                    !config.disabled_workflow_drivers.contains(id),
+                    "enable application driver {id} in EngineConfig"
+                );
+                if super::finite_driver_id(id).is_some() {
+                    return super::finite_interface(id, view, &doc.programs);
+                }
+                if id == speech::CONTRACT {
+                    return speech::Roles::read(view, &doc.programs)
+                        .map(|roles| Interface::Speech(roles.profile.into()));
+                }
+                if id == nxrt_metadata::program::SPECULATION {
+                    if let Some(binding) = inspection.declaration().graph_acceptance(key) {
+                        return Ok(Interface::AcceptedTokens(binding.clone()));
+                    }
+                    return speculation::Roles::read(view, &doc.programs)
+                        .map(Box::new)
+                        .map(Interface::Speculation);
+                }
+                if id == feedback::CONTRACT {
+                    use nxrt_metadata::program::resolve::Environment;
+                    crate::pipeline::program::NativeDrivers.driver(id, view, &doc.programs)?;
+                    let roles = view.programs.as_ref().context("missing feedback roles")?;
+                    let mut io = super::finite::declared_io(
+                        &super::TensorEntry::Program(roles["initial"].clone()),
+                        doc,
+                    )?;
+                    let bindings = feedback::Feedback::decode(view, &doc.programs)?;
+                    for (name, binding) in &bindings.bindings {
+                        if binding.initial == feedback::Initial::Zeros {
+                            io.inputs.remove(name);
+                        }
+                    }
+                    return Ok(Interface::Feedback {
+                        ports: io,
+                        feedback: bindings,
+                    });
+                }
+                if id == transducer::CONTRACT {
+                    return Profile::read(view, &doc.programs)
+                        .map(Box::new)
+                        .map(Interface::Transducer);
+                }
+                let io = io.context("bind one public tensor program")?;
+                if let Some(inspect) = inspect {
+                    let (facts, prepare) =
+                        inspect(view.parameters.as_ref().unwrap_or(&Default::default()), &io)?;
+                    adapters.insert(descriptors.len(), prepare);
+                    Ok(Interface::Registered(facts))
+                } else {
+                    AcousticInterface::read(view, &doc.programs).map(Interface::Acoustic)
+                }
+            });
+            let availability = match result {
+                Ok(io) => Availability::NeedsPreparation { io },
+                Err(error) => {
+                    let field = format!("interfaces.{key}");
+                    let reason = format!("{error:#}");
+                    if view.requirement == nxrt_metadata::program::Requirement::Required {
+                        blocked.get_or_insert((field.clone(), reason.clone()));
+                    }
+                    Availability::Unavailable { field, reason }
+                }
+            };
+            descriptors.push(Descriptor {
+                generation: Default::default(),
+                entry: Some(key.clone()),
+                contract,
+                version,
+                execution,
+                availability,
+            });
+        }
+        if let Some((field, reason)) = blocked {
+            for descriptor in &mut descriptors {
+                descriptor.availability = Availability::Unavailable {
+                    field: field.clone(),
+                    reason: reason.clone(),
+                };
+            }
+        }
+        Ok(Self::finish(
+            Source::Program(Box::new(inspection)),
+            config,
+            descriptors,
+            adapters,
+        ))
+    }
+
+    fn inspect_workflow(
+        path: &Path,
+        config: EngineConfig,
+        request: nxrt_session::DeviceRequest,
+    ) -> Result<Self> {
+        super::validate_drivers(&config)?;
         let package = InspectedPackage::open(path, &config.onnx_load_limits)
             .with_context(|| format!("inspect workflow package '{}'", path.display()))?;
         let metadata = package.metadata();
@@ -888,6 +916,13 @@ impl Selection {
     /// Resolve an unambiguous buffered encoding on this text program.
     /// Explicit selection by name remains available when several views match.
     pub fn buffered_audio_interface(&self, format: crate::AudioOutputFormat) -> Result<String> {
+        self.find_buffered_audio(format)?.with_context(|| {
+            format!("declare a buffered {format:?} interface on the selected program")
+        })
+    }
+
+    /// Missing formats may be omitted from a serving profile. Ambiguity is an error.
+    pub fn find_buffered_audio(&self, format: crate::AudioOutputFormat) -> Result<Option<String>> {
         use nxrt_metadata::program::audio::CONTRACT;
         let descriptor = self.descriptor();
         ensure!(
@@ -935,8 +970,8 @@ impl Selection {
             }
         }
         match candidates.as_slice() {
-            [name] => Ok((*name).clone()),
-            [] => bail!("programs.{program}: declare a buffered {format:?} interface"),
+            [name] => Ok(Some((*name).clone())),
+            [] => Ok(None),
             _ => bail!(
                 "programs.{program}: select one buffered {format:?} interface by name from {candidates:?}"
             ),

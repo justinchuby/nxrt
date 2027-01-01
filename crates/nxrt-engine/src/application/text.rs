@@ -400,6 +400,18 @@ impl TextWorkerFactory {
         })
     }
 
+    /// Fund an owner's external serving metadata from the same domain as its sessions.
+    pub fn allocation_scope(&self) -> Result<crate::ProcessorAllocationScope> {
+        let resources = &self.workers.resources;
+        crate::ProcessorAllocationScope::external_host(
+            Arc::new(resources.memory().clone()),
+            &resources.allocation_registry(),
+        )
+    }
+
+    pub fn resources(&self) -> Arc<crate::EngineResources> {
+        self.workers.resources.clone()
+    }
     pub fn weight_stats(&self) -> nxrt_session::SharedWeightGroupStats {
         self.workers.weights.stats()
     }
@@ -550,12 +562,15 @@ impl TextModel {
         let audio = self.audio(interface)?;
         self.frontend
             .processor
-            .output_units(request.max_output_units)?;
+            .output_units(request.max_output_units)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
         ensure!(
             audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered,
             "interfaces.{interface}: select buffered audio"
         );
-        let tokens = self.encode_prompt(&request.prompt)?;
+        let tokens = self
+            .encode_prompt(&request.prompt)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
         let waveform = self
             .model
             .run(

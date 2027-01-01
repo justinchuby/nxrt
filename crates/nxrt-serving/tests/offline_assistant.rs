@@ -231,3 +231,58 @@ async fn parallel_text_owners_survive_peer_unload_and_stop_together() -> anyhow:
     assert!(render(1).await.is_err());
     Ok(())
 }
+
+#[tokio::test]
+async fn registry_retires_lazy_programs_and_rejects_stale_speech() -> anyhow::Result<()> {
+    use nxrt_serving::{
+        ModelSpec, RuntimeConfig,
+        registry::{LoadedModel, ModelRegistry},
+        speech,
+    };
+    use serde_json::{from_value, json};
+    let path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/programs/speech_wav");
+    let spec = |id: &str| from_value::<ModelSpec>(json!({"id":id,"path":path,"eager":false}));
+    let registry = ModelRegistry::from_sources(
+        &[spec("voice")?, spec("peer")?],
+        vec![],
+        RuntimeConfig {
+            max_loaded_models: Some(1),
+            parallel: nxrt_serving::ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )?;
+    async fn render(model: &LoadedModel) -> bool {
+        let request = from_value(json!({"model":model.id(),"input":"hello world"})).unwrap();
+        matches!(
+            speech::synthesize(
+                model,
+                request,
+                nxrt_engine::AudioOutputFormat::Wav,
+                Default::default()
+            )
+            .await,
+            Ok(speech::Speech::Buffered(_))
+        )
+    }
+    assert!(registry.lookup_resident("voice")?.is_none());
+    let old = registry.resolve_or_load_resident("voice").await?;
+    assert!(render(&old).await);
+    assert!(registry.load_resident("peer").await.is_err());
+    registry.unload("voice")?;
+    assert!(!render(&old).await);
+    drop(old);
+    let peer = registry.load_resident("peer").await?;
+    assert!(render(&peer).await);
+    drop(peer);
+    let voice = registry.resolve_or_load_resident("voice").await?;
+    assert!(registry.lookup_resident("peer")?.is_none());
+    assert!(render(&voice).await);
+    for model in registry.begin_shutdown()? {
+        model.shutdown();
+    }
+    registry.finish_shutdown_loads().await?;
+    registry.finish_shutdown_retired().await?;
+    assert!(!render(&voice).await);
+    Ok(())
+}

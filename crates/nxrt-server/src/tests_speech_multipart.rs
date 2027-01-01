@@ -13,8 +13,8 @@ async fn request(router: axum::Router, path: &str, body: Value) -> axum::respons
 }
 
 fn native_speech_router() -> axum::Router {
-    let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+    let model_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
     let config = ServerConfig {
         parallel: ParallelWorkerCount::ONE,
         engine_config: EngineConfig {
@@ -207,14 +207,20 @@ async fn speech_multipart_matches_actual_native_json_audio_and_retries_after_rej
             expected
         );
     }
+}
+
+// Exercise decoder request validation on a model that offers these routes.
+#[tokio::test]
+async fn speech_form_coercion_does_not_extend_to_decoder_json() {
+    let router = app(tiny_state());
     for (path, body) in [
         (
             "/completion",
-            json!({"model":"speech-wav","prompt":"hello","temperature":"1.0"}),
+            json!({"model":"tiny-llm","prompt":"hello","temperature":"1.0"}),
         ),
         (
             "/v1/chat/completions",
-            json!({"model":"speech-wav","messages":[{"role":"user","content":"hello"}],"temperature":"1.0"}),
+            json!({"model":"tiny-llm","messages":[{"role":"user","content":"hello"}],"temperature":"1.0"}),
         ),
     ] {
         let response = request(router.clone(), path, body).await;

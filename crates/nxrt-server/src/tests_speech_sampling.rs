@@ -126,7 +126,7 @@ async fn speech_sampling_seed_replays_topk_and_graph_owned_refuses_without_poiso
         sole_sample(&sampled_wav(sampled_json(router, "/tts", greedy).await).await),
         0
     );
-    let graph = sampled_speech_router("speech_wav");
+    let graph = app(try_load_speech_fixture("speech_wav", "sampled").unwrap());
     let response = sampled_json(
         graph.clone(),
         "/tts",
@@ -885,11 +885,11 @@ async fn speech_native_committed_pcm_shutdown_drains_admitted_and_refuses_queued
 async fn speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries_after_stream_refusal()
  {
     let root = tempfile::tempdir().unwrap();
-    let original = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+    let original =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
     copy_tree(&original, root.path());
     std::fs::write(
-        root.path().join("speech_processor.json"),
+        root.path().join("prompt.json"),
         json!({
             "max_input_tokens":8,"max_output_units":2,"state_advance_units":0,
             "segments":[{"field":"input"}],
@@ -901,7 +901,7 @@ async fn speech_native_buffered_graph_owned_guidance_keeps_both_rows_and_retries
     // Real Native graph consumes every conditional and unconditional token.
     // The result is one request's stereo waveform, not two response samples.
     let graph = r#"ir_version:11
-opset_import { domain:"" version:18 }
+opset_import { domain:"" version:29 }
 graph {
  name:"authored_guidance_rows_to_waveform"
  initializer { name:"axes" data_type:7 dims:2 int64_data:0 int64_data:1 }
@@ -913,20 +913,19 @@ graph {
  output { name:"audio" type { tensor_type { elem_type:1 shape { dim { dim_value:1 } dim { dim_value:2 } dim { dim_value:4 } } } } }
 }
 "#;
-    std::fs::write(root.path().join("vocoder/model.onnx.textproto"), graph).unwrap();
-    let metadata_path = root.path().join("inference_metadata.yaml");
-    let mut metadata: serde_yaml::Value =
-        serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["schema_version"] = serde_yaml::to_value("v2").unwrap();
-    metadata["pipeline"]["workflow"]["publication_mode"] =
-        serde_yaml::to_value("commit_only").unwrap();
-    metadata["pipeline"]["workflow"]["inputs"]["request.prompt_tokens"]["contract"]["batch_layout"] =
-        serde_yaml::to_value(json!({"kind":"request_expanded","axis":0,"factor":2})).unwrap();
-    let audio = &mut metadata["pipeline"]["workflow"]["outputs"]["audio"];
-    audio["family"] = serde_yaml::to_value(json!({"kind":"materialized"})).unwrap();
-    audio["contract"]["shape"] = serde_yaml::to_value([1, 2, 4]).unwrap();
-    audio["media"]["source_sample_rate_hz"] = serde_yaml::to_value(24000).unwrap();
-    std::fs::write(metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+    std::fs::write(root.path().join("render.onnx.textproto"), graph).unwrap();
+    let metadata_path = root.path().join("inference_metadata.json");
+    let mut metadata: Value =
+        serde_json::from_slice(&std::fs::read(&metadata_path).unwrap()).unwrap();
+    let program = &mut metadata["programs"]["render"];
+    program["inputs"]["prompt"]["shape"] = json!([2, "sequence"]);
+    program["outputs"]["samples"]["shape"] = json!([1, 2, 4]);
+    for view in metadata["interfaces"].as_object_mut().unwrap().values_mut() {
+        if view["contract"] == "pkg.nxrt.audio@1" {
+            view["parameters"]["source_sample_rate_hz"] = json!(24000);
+        }
+    }
+    std::fs::write(metadata_path, serde_json::to_vec(&metadata).unwrap()).unwrap();
     let state = AppState::load_with_config(
         root.path(),
         Some("guided".into()),
@@ -941,9 +940,7 @@ graph {
         },
     )
     .unwrap();
-    let handle = state.registry.lookup_loaded("guided").unwrap().unwrap();
-    let ids = handle.tokenizer.encode("hello").unwrap();
-    assert!(!ids.is_empty());
+    let ids = [2, 4, 3]; // Packaged BOS, hello and EOS.
     let conditional_sum = ids.iter().map(|&v| v as f32).sum::<f32>();
     let both_rows_sum = conditional_sum + 7.0 * ids.len() as f32;
     let pcm = |sum: f32| {

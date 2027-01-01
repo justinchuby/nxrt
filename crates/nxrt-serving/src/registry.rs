@@ -1,3 +1,5 @@
+mod loaded;
+pub use loaded::{LoadedModel, ProgramHandle};
 use nxrt_engine::response_template;
 use std::{
     collections::HashMap,
@@ -17,11 +19,8 @@ use nxrt_metadata::GenerationDefaults;
 use nxrt_model_io::{ChatTemplate, Tokenizer};
 
 use crate::{
-    driver::EngineDriver,
-    image_generation::ImagePipelineSpec,
-    models_config::ModelSpec,
-    state::{ServerConfig, build_handle_with_authorities},
-    tool_protocol::ToolProtocol,
+    driver::EngineDriver, image_generation::ImagePipelineSpec, models_config::ModelSpec,
+    state::ServerConfig, tool_protocol::ToolProtocol,
 };
 
 /// Policy used to choose which loaded model to evict when the loaded-model cap is
@@ -630,7 +629,7 @@ struct RegistryInner {
     source_defaults: crate::startup_source::SourceOverrides,
     cached_defaults: HashMap<String, crate::ModelPresetRuntime>,
     /// Currently loaded models, keyed by id.
-    models: HashMap<String, Arc<ModelHandle>>,
+    models: HashMap<String, LoadedModel>,
     retired: Vec<crate::worker::WorkerExitWitness>,
     /// Loaded ids in insertion order (first load wins for each id).
     order: Vec<String>,
@@ -799,6 +798,8 @@ fn remote_download_authorized(
 pub enum ModelResolutionError {
     #[error(transparent)]
     Registry(#[from] RegistryError),
+    #[error("model '{0}' is a finite program, select its declared application interface")]
+    Unsupported(String),
     #[error("no model is ready; register a model or select a configured default")]
     NoDefault,
     #[error("model '{0}' not found")]
@@ -997,7 +998,13 @@ impl ModelRegistry {
             return Err(nxrt_engine::EngineResourceError::RuntimeOverrideDisabled.into());
         }
         let old_limit = self.authority_provider.configured_limit()?;
-        let handles = self.read()?.models.values().cloned().collect::<Vec<_>>();
+        let handles = self
+            .read()?
+            .models
+            .values()
+            .filter_map(LoadedModel::engine)
+            .cloned()
+            .collect::<Vec<_>>();
         if handles.is_empty() {
             self.authority_provider.reconfigure_limit(limit)?;
             return Ok(None);
@@ -1048,7 +1055,10 @@ impl ModelRegistry {
         let Some(handle) = handle else {
             return Ok(None);
         };
-        let mut snapshot = handle.engine.resource_snapshot().await?;
+        let mut snapshot = match handle {
+            LoadedModel::Engine(h) => h.engine.resource_snapshot().await?,
+            LoadedModel::Program(h) => h.driver.resources.snapshot(),
+        };
         if let Some((used, limit, headroom)) = self.authority_provider.aggregate_vram()? {
             snapshot.vram.used = used;
             snapshot.vram.limit = limit;
@@ -1067,7 +1077,12 @@ impl ModelRegistry {
     }
 
     pub fn any_loaded(&self) -> Result<Option<Arc<ModelHandle>>, RegistryError> {
-        Ok(self.read()?.models.values().next().cloned())
+        Ok(self
+            .read()?
+            .models
+            .values()
+            .find_map(LoadedModel::engine)
+            .cloned())
     }
 
     pub fn memory_strategy_plans(
@@ -1077,7 +1092,7 @@ impl ModelRegistry {
             .read()?
             .models
             .iter()
-            .map(|(id, handle)| (id.clone(), handle.engine.memory_strategy_plan()))
+            .filter_map(|(id, h)| Some((id.clone(), h.engine()?.engine.memory_strategy_plan())))
             .collect())
     }
 
@@ -1141,8 +1156,7 @@ impl ModelRegistry {
             .into_iter()
             .flat_map(|model_id| {
                 inner.models[&model_id]
-                    .engine
-                    .worker_statuses()
+                    .statuses()
                     .into_iter()
                     .map(move |status| (model_id.clone(), status))
             })
@@ -1244,10 +1258,11 @@ impl ModelRegistry {
                 }
             }
             tracing::info!(id = %spec.id, path = %spec.path.display(), "loading model");
-            let handle = build_handle_with_authorities(
+            let handle = LoadedModel::build(
                 spec,
                 &config,
                 Arc::clone(&registry.authority_provider),
+                nxrt_engine::ModelLoadControl::uncancelled(),
             )
             .with_context(|| {
                 format!(
@@ -1264,7 +1279,7 @@ impl ModelRegistry {
                     handle.resident_bytes(),
                     &spec.id,
                 )?;
-                inner.insert_loaded(Arc::new(handle));
+                inner.insert_loaded(handle);
                 evicted
             };
             if !post_evicted.is_empty() {
@@ -1288,7 +1303,19 @@ impl ModelRegistry {
         &self,
         requested: &str,
     ) -> Result<Arc<ModelHandle>, ModelResolutionError> {
-        if let Some(handle) = self.resolve(requested)? {
+        self.resolve_or_load_resident(requested)
+            .await?
+            .into_engine()
+    }
+
+    pub async fn resolve_or_load_resident(
+        &self,
+        requested: &str,
+    ) -> Result<LoadedModel, ModelResolutionError> {
+        if let Some(handle) = self.lookup_resident(requested)? {
+            handle
+                .last_request_at()
+                .store(now_millis(), Ordering::Relaxed);
             return Ok(handle);
         }
         let id = if requested.trim().is_empty() {
@@ -1299,7 +1326,7 @@ impl ModelRegistry {
         if !self.contains_available(&id)? {
             return Err(ModelResolutionError::Unknown(requested.to_owned()));
         }
-        self.load(&id)
+        self.load_resident(&id)
             .await
             .map_err(|source| ModelResolutionError::Load { id, source })
     }
@@ -1328,6 +1355,12 @@ impl ModelRegistry {
         &self,
         requested: &str,
     ) -> Result<Option<Arc<ModelHandle>>, RegistryError> {
+        Ok(self
+            .lookup_resident(requested)?
+            .and_then(|h| h.engine().cloned()))
+    }
+
+    pub fn lookup_resident(&self, requested: &str) -> Result<Option<LoadedModel>, RegistryError> {
         let inner = self.read()?;
         let id = if requested.trim().is_empty() {
             inner.default_id.as_deref()
@@ -1571,7 +1604,7 @@ impl ModelRegistry {
                     },
                     transfer: active_transfer.map(|job| job.snapshot()),
                     is_default: default == Some(id.as_str()),
-                    last_request_at: loaded.map(|h| h.last_request_at.load(Ordering::Relaxed)),
+                    last_request_at: loaded.map(|h| h.last_request_at().load(Ordering::Relaxed)),
                     pinned: inner.effective_pinned(id),
                     resident_bytes: loaded.map(|h| h.resident_bytes()),
                     active_requests: loaded.map_or(0, |h| h.active_request_count()),
@@ -1597,7 +1630,7 @@ impl ModelRegistry {
         }
         Ok(())
     }
-    pub fn begin_shutdown(&self) -> anyhow::Result<Vec<Arc<ModelHandle>>> {
+    pub fn begin_shutdown(&self) -> anyhow::Result<Vec<LoadedModel>> {
         let inner = self.inner.write().unwrap_or_else(PoisonError::into_inner);
         self.stopping.send_replace(true);
         self.residents.stop();
@@ -1616,7 +1649,7 @@ impl ModelRegistry {
         let retired = inner.retired.clone();
         drop(inner);
         for driver in &drivers {
-            driver.engine.request_shutdown();
+            driver.request_shutdown();
         }
         for owner in retired {
             owner.request_shutdown();
@@ -1650,6 +1683,9 @@ impl ModelRegistry {
     /// eviction critical section afterwards. A per-id async guard serialises
     /// concurrent loads of the same id so the model is built only once.
     pub async fn load(&self, id: &str) -> anyhow::Result<Arc<ModelHandle>> {
+        Ok(self.load_resident(id).await?.into_engine()?)
+    }
+    pub async fn load_resident(&self, id: &str) -> anyhow::Result<LoadedModel> {
         self.ensure_running()?;
         if let Some(model) = self.get_loaded(id)? {
             return Ok(model);
@@ -1715,7 +1751,7 @@ impl ModelRegistry {
         &self,
         id: &str,
         supplied_control: nxrt_engine::ModelLoadControl,
-    ) -> anyhow::Result<Arc<ModelHandle>> {
+    ) -> anyhow::Result<LoadedModel> {
         self.ensure_running()?;
         supplied_control.check(nxrt_engine::ModelLoadPhase::OpenSource)?;
         self.materialize_cached_source_policy(id)?;
@@ -1827,14 +1863,9 @@ impl ModelRegistry {
         let handle = tokio::task::spawn_blocking(move || {
             // The blocking task retains its backing; the waiter's Drop cancels
             // this same ticket, so checkpoints prevent later publication.
-            let handle = crate::state::build_handle_with_authorities_and_control(
-                &spec_for_build,
-                &config,
-                authority_provider,
-                control,
-            )?;
+            let handle = LoadedModel::build(&spec_for_build, &config, authority_provider, control)?;
             if let Some(package) = package
-                && let Err(error) = handle.engine.workers.bind_cached_package(&package)
+                && let Err(error) = handle.workers().bind_cached_package(&package)
             {
                 // This candidate is not in the registry/retirement index yet.
                 // Finish its real owner threads before the supervisor can
@@ -1853,13 +1884,11 @@ impl ModelRegistry {
                 spec.path.display()
             )
         })?;
-        let handle = Arc::new(handle);
-
         // Insert + evict under the write lock (no await held).
         let publication = (|| -> anyhow::Result<_> {
             let mut inner = self.write()?;
             self.ensure_running()?;
-            if let Some(prepared) = &handle.prepared_model {
+            if let Some(prepared) = handle.engine().and_then(|h| h.prepared_model.as_ref()) {
                 prepared.checkpoint(nxrt_engine::ModelLoadPhase::RegistryPublication)?;
             }
             inner.in_flight_load_bytes.remove(id);
@@ -1875,7 +1904,7 @@ impl ModelRegistry {
             )?;
             let effective_pinned = inner.effective_pinned(id);
             handle.set_pinned(effective_pinned);
-            inner.insert_loaded(Arc::clone(&handle));
+            inner.insert_loaded(handle.clone());
             attempt.published = true;
             Ok(evicted)
         })();
@@ -1975,7 +2004,7 @@ impl ModelRegistry {
         let _policy = self.policy_lock.write().await;
 
         let mut report = ReloadReport::default();
-        let mut to_drain: Vec<Arc<ModelHandle>> = Vec::new();
+        let mut to_drain: Vec<LoadedModel> = Vec::new();
         let mut to_eager_load: Vec<String> = Vec::new();
 
         {
@@ -2119,7 +2148,7 @@ impl ModelRegistry {
         drop(_policy);
 
         for id in to_eager_load {
-            match self.load(&id).await {
+            match self.load_resident(&id).await {
                 Ok(_) => report.loaded.push(id),
                 Err(err) => report.failed.push(ReloadFailure {
                     id,
@@ -2166,8 +2195,8 @@ impl ModelRegistry {
         }
     }
 
-    fn get_loaded(&self, id: &str) -> Result<Option<Arc<ModelHandle>>, RegistryError> {
-        Ok(self.read()?.models.get(id).map(Arc::clone))
+    fn get_loaded(&self, id: &str) -> Result<Option<LoadedModel>, RegistryError> {
+        Ok(self.read()?.models.get(id).cloned())
     }
 
     fn registration_for(&self, id: &str) -> Result<Option<Registration>, RegistryError> {
@@ -2490,8 +2519,8 @@ impl RegistryInner {
 
     /// Insert a loaded handle, appending to `order` if the id is new.  Never
     /// changes `default_id` (registration and removal own that policy).
-    fn insert_loaded(&mut self, handle: Arc<ModelHandle>) {
-        let id = handle.id.clone();
+    fn insert_loaded(&mut self, handle: LoadedModel) {
+        let id = handle.id().to_owned();
         if !self.models.contains_key(&id) {
             self.order.push(id.clone());
         }
@@ -2501,9 +2530,9 @@ impl RegistryInner {
     /// Remove a loaded handle from `models` and `order`, returning it so the
     /// caller can stop its worker outside the lock.  The spec stays in
     /// `available` for later reloads.
-    fn remove_loaded(&mut self, id: &str) -> Option<Arc<ModelHandle>> {
+    fn remove_loaded(&mut self, id: &str) -> Option<LoadedModel> {
         let removed = self.models.remove(id)?;
-        let witnesses = removed.engine.workers.exit_witnesses();
+        let witnesses = removed.workers().exit_witnesses();
         let bytes = removed.resident_bytes();
         self.retired.retain(|owner| !owner.is_complete());
         self.retired.extend(witnesses.iter().cloned());
@@ -2570,10 +2599,10 @@ impl RegistryInner {
                 if handle.is_pinned() {
                     reasons.push("pinned");
                 }
-                if handle.active_request_count() > 0 || Arc::strong_count(handle) > 1 {
+                if handle.active_request_count() > 0 || handle.retained() {
                     reasons.push("in-flight");
                 }
-                if handle.engine.workers.has_sessions() {
+                if handle.workers().has_sessions() {
                     reasons.push("session");
                 }
                 if reasons.is_empty() {
@@ -2658,7 +2687,7 @@ impl RegistryInner {
         max_bytes: Option<u64>,
         incoming_bytes: u64,
         loading_id: &str,
-    ) -> anyhow::Result<Vec<Arc<ModelHandle>>> {
+    ) -> anyhow::Result<Vec<LoadedModel>> {
         if max_loaded.is_none() && max_bytes.is_none() {
             return Ok(Vec::new());
         }
@@ -2668,7 +2697,7 @@ impl RegistryInner {
         // Seal all admission gates together or withdraw none of the pools.
         let mut idle = Vec::with_capacity(victims.len());
         for id in &victims {
-            idle.push(self.models[id].engine.workers.hold_idle().ok_or_else(|| {
+            idle.push(self.models[id].workers().hold_idle().ok_or_else(|| {
                 ModelEvictionBlocked::Busy {
                     model: loading_id.to_owned(),
                     victim: id.clone(),
@@ -2688,17 +2717,15 @@ impl RegistryInner {
 
     fn pick_lru_victim_excluding(&self, loading_id: &str, skip: &[String]) -> Option<String> {
         let default = self.default_id.as_deref();
-        let evictable = |(id, handle): &(&String, &Arc<ModelHandle>)| {
-            id.as_str() != loading_id
-                && !skip.iter().any(|s| s == *id)
-                && !ModelHandle::is_eviction_protected(handle)
+        let evictable = |(id, handle): &(&String, &LoadedModel)| {
+            id.as_str() != loading_id && !skip.iter().any(|s| s == *id) && !handle.protected()
         };
         // Prefer evicting a non-default idle unpinned model.
         let non_default = self
             .models
             .iter()
             .filter(|entry| evictable(entry) && Some(entry.0.as_str()) != default)
-            .min_by_key(|(_, h)| h.last_request_at.load(Ordering::Relaxed))
+            .min_by_key(|(_, h)| h.last_request_at().load(Ordering::Relaxed))
             .map(|(id, _)| id.clone());
         if non_default.is_some() {
             return non_default;
@@ -2707,7 +2734,7 @@ impl RegistryInner {
         self.models
             .iter()
             .filter(evictable)
-            .min_by_key(|(_, h)| h.last_request_at.load(Ordering::Relaxed))
+            .min_by_key(|(_, h)| h.last_request_at().load(Ordering::Relaxed))
             .map(|(id, _)| id.clone())
     }
 }
@@ -2715,28 +2742,17 @@ impl RegistryInner {
 /// Stop the engine behind a handle the registry has just dropped, if nobody
 /// else still holds it.
 ///
-/// A request that is mid-generation holds its own `Arc<ModelHandle>`; stopping
+/// A request that is mid-generation holds its own `LoadedModel`; stopping
 /// that engine now would abort a caller's live response. In that case the
 /// handle is simply released: the worker still shuts itself down and destroys
 /// the engine on its own thread when the last in-flight request finishes — what
 /// is lost is only the ordering guarantee, which no caller is waiting on.
 ///
 /// **Blocking** in the common case, where this is the last owner.
-fn release_handle(handle: Arc<ModelHandle>) {
-    let id = handle.id.clone();
-    match Arc::into_inner(handle) {
-        Some(handle) => {
-            handle.shutdown();
-            tracing::debug!(id = %id, "engine worker stopped and joined");
-        }
-        None => tracing::debug!(
-            id = %id,
-            "engine still serving in-flight requests; it will stop when they finish",
-        ),
-    }
+fn release_handle(handle: LoadedModel) {
+    handle.release()
 }
-
-fn release_handles(handles: Vec<Arc<ModelHandle>>) {
+fn release_handles(handles: Vec<LoadedModel>) {
     for handle in handles {
         release_handle(handle);
     }
@@ -2788,7 +2804,7 @@ impl ModelRegistry {
         if inner.default_id.is_none() {
             inner.default_id = Some(handle.id.clone());
         }
-        inner.insert_loaded(handle);
+        inner.insert_loaded(LoadedModel::Engine(handle));
     }
 
     pub fn poison_for_test(&self) {
@@ -2839,10 +2855,10 @@ impl ModelRegistry {
             .clone()
             .expect("registry must have a default model");
         let old_arc = inner.models.remove(&id).expect("default model must exist");
-        let old = Arc::try_unwrap(old_arc)
+        let old = Arc::try_unwrap(old_arc.into_engine().unwrap())
             .unwrap_or_else(|_| panic!("unique handle ownership during test setup"));
         let new_handle = Arc::new(ModelHandle { fim_config, ..old });
-        inner.models.insert(id, new_handle);
+        inner.models.insert(id, LoadedModel::Engine(new_handle));
     }
 
     pub fn is_warmed_for_test(&self, id: &str) -> bool {
@@ -2851,6 +2867,7 @@ impl ModelRegistry {
             .unwrap()
             .models
             .get(id)
+            .and_then(LoadedModel::engine)
             .is_some_and(|handle| handle.warmed.load(Ordering::Acquire))
     }
 }

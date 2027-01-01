@@ -179,12 +179,22 @@ pub enum Speech {
 /// Submit prepared guidance to the model owner. For a stream, await admission
 /// and the first committed PCM batch before publishing success to a client.
 pub async fn synthesize(
-    handle: &ModelHandle,
-    request: &AudioSpeechRequest,
+    resident: &crate::registry::LoadedModel,
+    request: AudioSpeechRequest,
     format: nxrt_engine::AudioOutputFormat,
     sampling: SpeechSampling,
 ) -> Result<Speech, crate::media_input::TaskError> {
-    let (generation, audio_output) = prepare_speech(handle, request, format, sampling)?;
+    let handle = match resident {
+        crate::registry::LoadedModel::Engine(handle) => handle,
+        crate::registry::LoadedModel::Program(handle) => {
+            return handle
+                .driver
+                .render(request, format, sampling)
+                .await
+                .map(Speech::Buffered);
+        }
+    };
+    let (generation, audio_output) = prepare_speech(handle, &request, format, sampling)?;
     if request.stream {
         return handle
             .engine

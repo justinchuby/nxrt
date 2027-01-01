@@ -1276,16 +1276,25 @@ pub(super) fn handle_driver_command(
             }
         }
         DriverCommand::SynthesizeSpeech {
-            request,
-            audio_output,
-            format,
+            input,
             reply,
             permit,
         } => {
             let _permit = permit;
-            let result = engine
-                .run_generation_outputs(PipelineGenerateRequest::new(*request))
-                .and_then(|outputs| engine.encode_audio_output(&outputs, &audio_output, format));
+            let result = match input {
+                super::SpeechInput::Generation {
+                    request,
+                    audio_output,
+                    format,
+                } => engine
+                    .run_generation_outputs(PipelineGenerateRequest::new(*request))
+                    .and_then(|outputs| {
+                        engine.encode_audio_output(&outputs, &audio_output, format)
+                    }),
+                super::SpeechInput::Program(_) => Err(anyhow::anyhow!(
+                    "select a text program for buffered rendering"
+                )),
+            };
             complete_driver_reply(engine, completion, reply, result, _permit);
         }
         DriverCommand::GenerateImage {

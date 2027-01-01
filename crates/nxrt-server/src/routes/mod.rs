@@ -856,13 +856,23 @@ pub(crate) async fn resolve_model(
     registry: &crate::registry::ModelRegistry,
     requested: &str,
 ) -> Result<Arc<ModelHandle>, ApiError> {
+    registry
+        .resolve_or_load(requested)
+        .await
+        .map_err(map_resolution_error)
+}
+
+fn map_resolution_error(error: crate::registry::ModelResolutionError) -> ApiError {
     use crate::registry::ModelResolutionError;
-    registry.resolve_or_load(requested).await.map_err(|error| match error {
+    match error {
+        ModelResolutionError::Unsupported(_) => ApiError::invalid_request(error.to_string()),
         ModelResolutionError::Registry(error) => map_registry_error(error),
-        ModelResolutionError::NoDefault => ApiError::unavailable("no model is ready; download a model with POST /models or select a configured model"),
+        ModelResolutionError::NoDefault => ApiError::unavailable(
+            "no model is ready; download a model with POST /models or select a configured model",
+        ),
         ModelResolutionError::Unknown(_) => ApiError::not_found(error.to_string()),
-        ModelResolutionError::Load {id,source} => map_model_load_error(&id,source),
-    })
+        ModelResolutionError::Load { id, source } => map_model_load_error(&id, source),
+    }
 }
 impl From<nxrt_serving::model_management::ModelError> for ApiError {
     fn from(error: nxrt_serving::model_management::ModelError) -> Self {

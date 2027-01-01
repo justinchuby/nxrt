@@ -554,7 +554,7 @@ pub async fn prepare_catalog(
     let mut loaded = std::collections::BTreeSet::new();
     for id in eager_ids {
         if loaded.insert(id.clone()) {
-            state.registry.load(&id).await?;
+            state.registry.load_resident(&id).await?;
         }
     }
     Ok(state)
