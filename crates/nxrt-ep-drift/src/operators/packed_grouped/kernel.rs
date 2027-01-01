@@ -100,7 +100,11 @@ impl Mixture {
     ) -> Option<(Self, u32)> {
         use Mixture::*;
         let groups = if fast_down {
-            selections.div_ceil(4)
+            // Reserve one subgroup for the optional shared projection.
+            // A smaller device can process several routes per subgroup.
+            let limit = device.max_threads_per_group.min(device.max_group_size[0]) / 32;
+            let available = limit.saturating_sub(u32::from(shared)) as usize;
+            selections.min(available.max(1))
         } else {
             selections.min(4)
         };
@@ -161,4 +165,25 @@ fn split_banks_require_two_subgroups_and_one_shared_vector() {
     assert_eq!(choose(3, 63, 64, 16), Gate::OneSubgroup);
     assert_eq!(choose(3, 64, 63, 16), Gate::OneSubgroup);
     assert_eq!(choose(1, 128, 128, 16), Gate::FourSubgroups);
+}
+
+#[test]
+fn mixture_reserves_shared_subgroup_and_checks_storage() {
+    let choose = |threads, x, bytes, shared| {
+        let device = Device {
+            capabilities: 0,
+            subgroup_width: 32,
+            max_threads_per_group: threads,
+            max_group_size: [x, 1, 1],
+            max_buffer_arguments: 16,
+            max_workgroup_bytes: bytes,
+        };
+        Mixture::select(&device, true, 8, shared)
+    };
+    assert_eq!(choose(512, 512, 144, true), Some((Mixture::Q4K, 288)));
+    assert_eq!(choose(512, 256, 144, true), Some((Mixture::Q4K, 256)));
+    assert_eq!(choose(96, 512, 144, true), Some((Mixture::Q4K, 96)));
+    assert_eq!(choose(63, 512, 144, true), None);
+    assert_eq!(choose(512, 512, 143, true), None);
+    assert_eq!(choose(32, 32, 128, false), Some((Mixture::Q4K, 32)));
 }

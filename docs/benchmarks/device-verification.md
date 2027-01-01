@@ -1107,3 +1107,63 @@ matched the corresponding IDs, publication sizes and proposal counters.
 | Thinking | 3 | 130.38 → 132.33 | 107.25 | 825.22 |
 | Non-thinking | 2 | 120.80 → 122.11 | 109.50 | 887.26 |
 | Non-thinking | 3 | 142.17 → 145.04 | 108.90 | 763.54 |
+
+### Distribute Q4_K down projections across a subgroup
+
+Compare a1bd9386c with the updated release plugin using the
+[sampling benchmark](qwen4-sampling.md). Each 32-lane subgroup
+works on four columns for one selected expert at a time. Four adjacent
+lanes read two code words each from the same pair of sub-blocks.
+The new FP32 subgroup sum changes the reduction order. Shared Q8_0
+work still uses its own subgroup and the final sum over experts keeps
+the coefficient order. A smaller workgroup processes more selections
+per subgroup.
+
+For the [GPU timing check](qwen4-sampling.md#separate-gpu-timing-check)
+use 48 warm three-row calls per process. The prototype used one
+subgroup per expert without checking for smaller workgroups.
+The final build applies the device limits.
+
+| Down projection | Median ms | p95 ms | Maximum ms | Above 10 ms |
+| --- | ---: | ---: | ---: | ---: |
+| Original, eight lanes | 9.862 | 9.973 | 10.026 | 2 |
+| Sixteen lanes | 9.819 | 9.929 | 9.959 | 0 |
+| Full subgroup, prototype | 9.752 | 9.835 | 9.937 | 0 |
+| Full subgroup, prototype repeat | 9.716 | 9.825 | 9.856 | 0 |
+| Full subgroup, final | 9.747 | 9.864 | 9.929 | 0 |
+
+A different mapping assigned eight lanes per column and kept the
+original accumulation order. Its two runs had 14 and 2 calls above
+10 ms. Applying the adjacent-lane mapping to the gate projection
+instead gave 144.28 tok/s on ordinary greedy. The original measured
+149.50. Separate experiments with concurrent Metal encoding, scalar
+half-weight dots in the paired projection and splitting Q8_0 dots up
+to 4,096 output columns measured 146.42, 148.91 and 149.01 tok/s.
+None of these changes are included.
+
+Use 96 tokens with tracing off for the end-to-end checks. Repeat
+the a1bd9386c baseline for each configuration. Keep adaptive widths
+on and set the connected loop limit to the MTP cap where applicable.
+Each row shows warm Function medians. Compare exact token IDs,
+publication sizes and counters within each row.
+
+| Profile | MTP cap | Before → after tok/s | After first publication ms | After total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | — | 151.05 → 151.49 | 43.06 | 670.26 |
+| Greedy | 3 | 173.46 → 175.23 | 49.05 | 591.20 |
+| Thinking | — | 139.89 → 140.56 | 89.99 | 765.84 |
+| Thinking | 2 | 153.17 → 154.46 | 108.20 | 723.14 |
+| Thinking | 3 | 136.88 → 136.46 | 108.20 | 804.54 |
+| Non-thinking | — | 137.22 → 138.65 | 90.47 | 775.60 |
+| Non-thinking | 2 | 127.36 → 127.25 | 109.68 | 856.51 |
+| Non-thinking | 3 | 149.80 → 150.45 | 109.18 | 741.18 |
+
+All eight comparisons matched the 96 IDs, publication boundaries
+and counters. MTP chat varied from −0.31% to +0.84%. In particular,
+the two slower configurations should not be counted as improvements.
+System variation matters at this scale. The unchanged greedy MTP
+baseline itself moved from 169.28 to 173.46 tok/s between processes.
+In the separate final GPU trace, 96 warm single-token BF16 drafts
+measured 1.344 ms median and 1.378 ms p95. At the observed greedy
+rates, reaching 180 ordinary and 200 MTP tok/s would require saving
+another 1.05 and 0.71 ms per generated token respectively.
