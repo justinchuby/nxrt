@@ -2625,23 +2625,9 @@ async fn native_tokenization_can_treat_special_tokens_as_plain_text() {
 
 #[tokio::test]
 async fn media_input_token_counts_match_real_multimodal_inference() {
-    let scratch = tempfile::tempdir().unwrap();
-    let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
-    let package = scratch.path().join("vlm");
-    copy_tree(&fixtures.join("onnx_genai_workflows/vlm"), &package);
-    install_workflow_text_tokenizer(&fixtures, &package);
-    let tokenizer_path = package.join("tokenizer.json");
-    let mut tokenizer: Value =
-        serde_json::from_str(&std::fs::read_to_string(&tokenizer_path).unwrap()).unwrap();
-    tokenizer["added_tokens"] = json!([{"id":31,"content":"tok31","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":true}]);
-    std::fs::write(&tokenizer_path, serde_json::to_string(&tokenizer).unwrap()).unwrap();
-    let metadata_path = package.join("inference_metadata.yaml");
-    let mut metadata: Value =
-        serde_yaml::from_str(&std::fs::read_to_string(&metadata_path).unwrap()).unwrap();
-    metadata["package"]["tokenizer"]["special_tokens"]["image_token_id"] = json!(31);
-    std::fs::write(&metadata_path, serde_yaml::to_string(&metadata).unwrap()).unwrap();
+    let package = image_chat_package();
     let state = AppState::load_with_config(
-        &package,
+        package.path(),
         Some("vlm-counter".into()),
         ServerConfig {
             parallel: ParallelWorkerCount::ONE,
