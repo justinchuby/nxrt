@@ -6,7 +6,7 @@
 //! MinP`) decode execute on the accelerator directly from the pooled shared
 //! logits buffer instead of scanning the full vocabulary on CPU.
 
-mod transition;
+pub(super) mod transition;
 mod verify;
 use std::sync::Arc;
 

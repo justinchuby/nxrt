@@ -1,4 +1,4 @@
-//! Bind one-row selection directly to the forward's terminal score edge.
+//! Bind selection or verification directly to the forward's terminal score edge.
 use super::super::cpu::NativeCpuSelection;
 use super::*;
 use nxrt_ir::{Attribute, static_shape};
@@ -12,7 +12,7 @@ const TOKEN: &str = "__nxrt_selection_id";
 
 #[derive(Default)]
 pub(super) struct Cache {
-    last: Option<(Option<Categorical>, Option<InferenceSession>)>,
+    profiles: Vec<(super::verify::Plan, Option<InferenceSession>)>,
 }
 
 fn selector(vocab: usize, policy: Option<Categorical>) -> anyhow::Result<Graph> {
@@ -28,7 +28,21 @@ fn selector(vocab: usize, policy: Option<Categorical>) -> anyhow::Result<Graph> 
         sampling::greedy(&mut b.ops(), &x)?
     };
     let mut op = b.ops();
-    let mag = op.unary("Abs", &x)?;
+    let valid = finite(&mut op, &x)?;
+    let checked = op.onnx(
+        "Where",
+        &[(&valid).into(), (&id).into(), Input::I64(-1)],
+        &[],
+    )?;
+    b.output(TOKEN, &checked)?;
+    Ok(b.finish()?)
+}
+
+pub(super) fn finite(
+    op: &mut nxrt_mobius::builder::OpBuilder<'_>,
+    x: &nxrt_mobius::builder::Value,
+) -> anyhow::Result<nxrt_mobius::builder::Value> {
+    let mag = op.unary("Abs", x)?;
     let finite = op.onnx("LessOrEqual", &[(&mag).into(), Input::F32(f32::MAX)], &[])?;
     let invalid = op.unary("Not", &finite)?;
     let invalid = op.cast(&invalid, DataType::Float32)?;
@@ -38,13 +52,7 @@ fn selector(vocab: usize, policy: Option<Categorical>) -> anyhow::Result<Graph> 
         &[("keepdims", Attribute::Int(1))],
     )?;
     let valid = op.onnx("Equal", &[(&any).into(), Input::F32(0.)], &[])?;
-    let checked = op.onnx(
-        "Where",
-        &[(&valid).into(), (&id).into(), Input::I64(-1)],
-        &[],
-    )?;
-    b.output(TOKEN, &checked)?;
-    Ok(b.finish()?)
+    Ok(valid)
 }
 
 fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
@@ -68,7 +76,8 @@ fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyhow::Result<()> {
             continue;
         }
         let name = if tail.inputs().contains(&id) {
-            DRAW.to_string()
+            let name = v.name.as_deref().context("missing sampler input name")?;
+            name.to_owned()
         } else if tail.outputs().contains(&id) {
             TOKEN.to_string()
         } else {
@@ -104,9 +113,19 @@ fn compile(
     port: &str,
     vocab: usize,
     policy: Option<Categorical>,
+    rows: Option<usize>,
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = source.graph().clone();
-    append(&mut graph, port, &selector(vocab, policy)?)?;
+    let tail = match rows {
+        Some(rows) => super::verify::Plan {
+            rows,
+            vocab,
+            policy,
+        }
+        .build(true)?,
+        None => selector(vocab, policy)?,
+    };
+    append(&mut graph, port, &tail)?;
     let s = source.builder(graph).build()?;
     anyhow::ensure!(
         s.execution_provider_fallback_report().is_none()
@@ -131,10 +150,19 @@ fn compile(
     Ok(s)
 }
 
+use crate::{config::GenerateOptions, sampling::SamplingRng};
+
+pub(in super::super) struct Draft<'a> {
+    tokens: &'a [TokenId],
+    options: &'a GenerateOptions,
+    temperature_last: bool,
+    rng: &'a SamplingRng,
+}
+
 type BoundSelection<'a> = (
     &'a mut InferenceSession,
-    usize,
-    Option<(&'static str, Tensor)>,
+    NativeCpuSelection<'static>,
+    Vec<(&'static str, Tensor)>,
 );
 
 impl DeviceLogitsSampler {
@@ -143,6 +171,7 @@ impl DeviceLogitsSampler {
         session: &InferenceSession,
         port: &str,
         selection: NativeCpuSelection<'_>,
+        rows: usize,
         admits: impl FnOnce(&InferenceSession) -> bool,
     ) -> anyhow::Result<Option<BoundSelection<'a>>> {
         let Some(source) = &self.source else {
@@ -159,8 +188,8 @@ impl DeviceLogitsSampler {
             return Ok(None);
         };
         let (policy, draw) = match selection {
-            NativeCpuSelection::Greedy => (None, None),
-            NativeCpuSelection::Sampled(p) => (
+            NativeCpuSelection::Greedy if rows == 1 => (None, None),
+            NativeCpuSelection::Sampled(p) if rows == 1 => (
                 Some(Categorical {
                     temperature: p.temperature,
                     temperature_last: p.temperature_last,
@@ -170,33 +199,121 @@ impl DeviceLogitsSampler {
                 }),
                 Some(p.rng_value),
             ),
+            NativeCpuSelection::Verify(d) if rows > 1 && d.tokens.len() + 1 == rows => {
+                let p = d.options;
+                if p.selects_greedily() {
+                    (None, None)
+                } else if p.top_k > 0 && p.top_k < *vocab {
+                    (
+                        Some(Categorical {
+                            temperature: p.temperature,
+                            temperature_last: d.temperature_last,
+                            top_k: p.top_k,
+                            top_p: p.top_p,
+                            min_p: p.min_p,
+                        }),
+                        None,
+                    )
+                } else {
+                    return Ok(None);
+                }
+            }
             _ => return Ok(None),
         };
         let cache = self
             .transition
             .get_mut()
             .map_err(|_| anyhow::anyhow!("transition lock poisoned"))?;
-        if cache.last.as_ref().is_none_or(|(p, _)| *p != policy) {
-            let compiled = compile(source, session, port, *vocab, policy)
-                .and_then(|s| {
-                    anyhow::ensure!(
-                        admits(&s),
-                        "provider did not reauthorize state aliases on the selection profile"
-                    );
-                    Ok(s)
-                })
-                .map_err(|err| tracing::debug!(%err,"provider did not admit joined selection"))
-                .ok();
-            cache.last = Some((policy, compiled));
-        }
-        let Some((_, Some(s))) = cache.last.as_mut() else {
+        let plan = super::verify::Plan {
+            rows,
+            vocab: *vocab,
+            policy,
+        };
+        let slot = if let Some(i) = cache.profiles.iter().position(|(p, _)| *p == plan) {
+            i
+        } else {
+            let compiled = compile(
+                source,
+                session,
+                port,
+                *vocab,
+                policy,
+                (rows > 1).then_some(rows),
+            )
+            .and_then(|s| {
+                anyhow::ensure!(
+                    admits(&s),
+                    "provider did not reauthorize state aliases on the selection profile"
+                );
+                Ok(s)
+            })
+            .map_err(|err| tracing::debug!(%err,"provider declined joined selection"))
+            .ok();
+            if cache.profiles.len() == 3 {
+                cache.profiles.remove(0);
+            }
+            cache.profiles.push((plan, compiled));
+            cache.profiles.len() - 1
+        };
+        let Some(s) = cache.profiles[slot].1.as_mut() else {
             return Ok(None);
         };
-        let arg = draw
-            .map(|x| Tensor::from_f32(&[1, 1, 1], &[x]))
-            .transpose()?
-            .map(|t| (DRAW, t));
-        Ok(Some((s, *vocab, arg)))
+        let mut args = Vec::new();
+        let result = if let NativeCpuSelection::Verify(d) = selection {
+            args = plan.feeds(d.tokens, d.options, d.rng)?;
+            NativeCpuSelection::Verified {
+                vocab: *vocab,
+                rows,
+            }
+        } else {
+            if let Some(draw) = draw {
+                args.push((DRAW, Tensor::from_f32(&[1, 1, 1], &[draw])?));
+            }
+            NativeCpuSelection::Selected(*vocab)
+        };
+        Ok(Some((s, result, args)))
+    }
+}
+
+impl super::super::NativeDecodeSession {
+    pub(crate) fn verify_forward(
+        &mut self,
+        batch: &[TokenId],
+        base: usize,
+        options: &GenerateOptions,
+        chain: &crate::ProcessorChain,
+        rng: &SamplingRng,
+    ) -> anyhow::Result<super::super::cpu::NativeCpuDecodeResult> {
+        use super::super::cpu::{NativeCpuDecodeResult, NativeCpuForwardPurpose};
+        if !(2..=12).contains(&batch.len())
+            || self.current_len != base
+            || self.device_sampler.is_none()
+            || self.cpu_kv.is_some()
+            || self.cuda.is_some()
+            || self.prefill_chunk_size.is_some()
+            || self.has_resident_plan()
+            || self.route_prefill(batch.len())
+            || chain.has_dynamic_passthrough()
+        {
+            return self
+                .decode_verify(batch, base)
+                .map(NativeCpuDecodeResult::Logits);
+        }
+        self.check_fixed_attention_context(base, batch.len())?;
+        let draft = Draft {
+            tokens: &batch[1..],
+            options,
+            temperature_last: crate::processors::device_portable_temperature_last(chain)
+                .unwrap_or(false),
+            rng,
+        };
+        self.decode_cpu_with_selection(
+            batch,
+            base,
+            NativeCpuSelection::Verify(&draft),
+            &[],
+            NativeCpuForwardPurpose::Generation,
+        )
     }
 }
 
@@ -242,6 +359,40 @@ mod tests {
                     [expected],
                     "{p:?} {probe}"
                 );
+            }
+        }
+        for policy in [None, Some(policy)] {
+            let plan = super::super::verify::Plan {
+                rows: 3,
+                vocab: 8192,
+                policy,
+            };
+            let mut b = GraphBuilder::new(Limits {
+                max_nodes: 8,
+                max_inline_bytes: 1024,
+            });
+            let x = b.input("x", DataType::Float32, static_shape([1, 3, 8192]))?;
+            let scores = b.ops().unary("Neg", &x)?;
+            b.output("logits", &scores)?;
+            let mut graph = b.finish()?;
+            append(&mut graph, "logits", &plan.build(true)?)?;
+            let mut session = prepare(graph)?;
+            for (draft, count) in [([4, 1], 0), ([0, 4], 1), ([0, 1], 2)] {
+                let options = GenerateOptions {
+                    greedy: policy.is_none(),
+                    temperature: 0.75,
+                    top_k: 3,
+                    ..Default::default()
+                };
+                let mut data = vec![0.; 3 * 8192];
+                for i in 0..3 {
+                    data[i * 8192 + i] = -100.;
+                }
+                let x = Tensor::from_f32(&[1, 3, 8192], &data)?;
+                let args = plan.feeds(&draft, &options, &SamplingRng::new(Some(42)))?;
+                let mut feeds = vec![("x", &x)];
+                feeds.extend(args.iter().map(|(n, t)| (*n, t)));
+                assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [count, count]);
             }
         }
         Ok(())

@@ -131,7 +131,9 @@ impl NativeDecodeSession {
         self.last_conditioning = conditioning;
         match result {
             NativeCpuDecodeResult::Logits(logits) => Ok((logits, stats)),
-            NativeCpuDecodeResult::Token(_) => unreachable!("full logits were requested"),
+            NativeCpuDecodeResult::Token(_) | NativeCpuDecodeResult::Verified(..) => {
+                unreachable!("full logits were requested")
+            }
         }
     }
 

@@ -126,6 +126,7 @@ pub trait HostPlacementRun: Send + Sync {
 
 mod backend;
 mod cpu;
+pub(crate) use cpu::NativeCpuDecodeResult as VerifyForward;
 pub(crate) use cpu::NativeCpuVerifyTail;
 #[cfg(all(test, unix))]
 pub(crate) use state_bindings::fixed_slot_tests::compact_hybrid_verify_fixture;

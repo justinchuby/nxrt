@@ -316,6 +316,7 @@ impl NativeDecodeSession {
             step_inputs,
             cpu::NativeCpuForwardPurpose::Generation,
         )? {
+            cpu::NativeCpuDecodeResult::Verified(..) => unreachable!("greedy selection requested"),
             cpu::NativeCpuDecodeResult::Token(tok) => Ok(tok),
             cpu::NativeCpuDecodeResult::Logits(mut rows) => {
                 let last = rows

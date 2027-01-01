@@ -76,8 +76,10 @@ impl NativeDecodeSession {
         undo: &mut Vec<FixedKvUndo>,
     ) -> anyhow::Result<NativeCpuDecodeResult> {
         let valid_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
-        let last_logits = !matches!(selection, NativeCpuSelection::Logits)
-            || matches!(purpose, NativeCpuForwardPurpose::NextToken);
+        let last_logits = !matches!(
+            selection,
+            NativeCpuSelection::Logits | NativeCpuSelection::Verify(_)
+        ) || matches!(purpose, NativeCpuForwardPurpose::NextToken);
         let padded_tokens = if valid_rows > 1
             && last_logits
             && self.supports_padded_prefill_buckets()
@@ -390,16 +392,16 @@ impl NativeDecodeSession {
                         {
                             let mut profile_inputs;
                             let mut profile = &mut self.session;
-                            let draw;
+                            let extra;
                             let mut feeds = bindings.as_slice();
-                            if sequence_rows == 1
-                                && logits_rows == 1
+                            if logits_rows == sequence_rows
                                 && self.fixed_pipeline.is_none()
                                 && let Some(sampler) = self.device_sampler.as_mut()
-                                && let Some((joined, vocab, arg)) = sampler.transition(
+                                && let Some((joined, result, args)) = sampler.transition(
                                     profile,
                                     &self.logits,
                                     selection,
+                                    sequence_rows,
                                     |sibling| {
                                         self.state_bindings.admits_sibling(
                                             sibling,
@@ -409,16 +411,17 @@ impl NativeDecodeSession {
                                                     b.source == NativeStepInputSource::PositionIds
                                                 })
                                                 .map(|b| b.name.as_str()),
+                                            sequence_rows,
                                         )
                                     },
                                 )?
                             {
                                 profile = joined;
-                                selection = NativeCpuSelection::Selected(vocab);
-                                draw = arg;
-                                if let Some((name, ref t)) = draw {
+                                selection = result;
+                                extra = args;
+                                if !extra.is_empty() {
                                     profile_inputs = bindings.clone();
-                                    profile_inputs.push((name, t));
+                                    profile_inputs.extend(extra.iter().map(|(name, t)| (*name, t)));
                                     feeds = &profile_inputs;
                                 }
                             }

@@ -2430,95 +2430,110 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let _verification = crate::execution_metrics::verification(
             crate::execution_metrics::ExecutedTokens(verify_batch.len()),
         );
-        let rows = self.session.decode_verify(&verify_batch, base)?;
+        let forward =
+            self.session
+                .verify_forward(&verify_batch, base, options, chain, &state.rng)?;
         drop(_verification);
         state.clock.finish_forward();
         if let Some(tv) = tv {
             self.execution.t_verify += tv.elapsed().as_secs_f64() * 1e3;
             self.execution.n_verify += 1;
         }
-        anyhow::ensure!(
-            rows.len() == verify_batch.len(),
-            "native single-forward verify returned {} logits rows for {} tokens",
-            rows.len(),
-            verify_batch.len()
-        );
         if let Some(control) = control {
             state.clock.pause_work();
             control.check(crate::GenerationBoundary::AfterVerifier)?;
             state.clock.resume_work();
         }
 
-        // Recheck live dynamic-passthrough control (e.g. "End thinking") after
-        // the GPU verify forward completes: if armed mid-forward, reject draft
-        // proposals and select from row 0 through the full host ProcessorChain.
-        let (accepted, bonus) = if !chain.all_dynamic_passthrough_idle() {
-            let mut row0 = crate::logits_batch::LogitsRow::from_host_row(rows[0].to_vec());
-            let bonus = self.select_target_token_with_host_chain(
-                &mut row0,
-                state,
-                prompt_tokens,
-                options,
-                chain,
-            )?;
-            (0usize, bonus)
-        } else if let Some(result) = self.session.verify_on_device(
-            &rows,
-            &draft_tokens,
-            options,
-            crate::processors::device_portable_temperature_last(chain).unwrap_or(false),
-            &mut state.rng,
-        )? {
-            result
-        } else if options.selects_greedily() {
-            let mut accepted = 0usize;
-            while accepted < k && sample_greedy(&rows[accepted]) == draft_tokens[accepted] {
-                accepted += 1;
+        use crate::native_decode::VerifyForward;
+        let (accepted, bonus) = match forward {
+            VerifyForward::Token(_) => {
+                anyhow::bail!("verification returned an ordinary token without an accepted prefix")
             }
-            (accepted, sample_greedy(&rows[accepted]))
-        } else {
-            let temperature_last =
-                crate::processors::device_portable_temperature_last(chain).unwrap_or(false);
-            let mut params = nxrt_ir::sample_logits::DeviceSampleParams {
-                temperature: options.temperature,
-                top_k: options.top_k,
-                top_p: options.top_p,
-                min_p: options.min_p,
-                greedy: false,
-                rng_value: 0.0,
-                temperature_last,
-            };
-            let mut accepted = 0usize;
-            let mut bonus = None;
-            while accepted < k {
-                let accept_draw = state.rng.value_for(options);
-                let resample_draw = state.rng.value_for(options);
-                match crate::native_decode::verify_draft_stochastic_f32(
-                    &rows[accepted],
-                    draft_tokens[accepted],
-                    &params,
-                    accept_draw,
-                    resample_draw,
-                ) {
-                    crate::native_decode::StochasticVerifyOutcome::Accepted => {
+            VerifyForward::Verified(count, token) => {
+                state.rng.commit_verification(options, k, count);
+                (count, token)
+            }
+            VerifyForward::Logits(rows) => {
+                anyhow::ensure!(
+                    rows.len() == verify_batch.len(),
+                    "native single-forward verify returned {} logits rows for {} tokens",
+                    rows.len(),
+                    verify_batch.len()
+                );
+                // Recheck live dynamic-passthrough control (e.g. "End thinking") after
+                // the GPU verify forward completes: if armed mid-forward, reject draft
+                // proposals and select from row 0 through the full host ProcessorChain.
+                if !chain.all_dynamic_passthrough_idle() {
+                    let mut row0 = crate::logits_batch::LogitsRow::from_host_row(rows[0].to_vec());
+                    let bonus = self.select_target_token_with_host_chain(
+                        &mut row0,
+                        state,
+                        prompt_tokens,
+                        options,
+                        chain,
+                    )?;
+                    (0usize, bonus)
+                } else if let Some(result) = self.session.verify_on_device(
+                    &rows,
+                    &draft_tokens,
+                    options,
+                    crate::processors::device_portable_temperature_last(chain).unwrap_or(false),
+                    &mut state.rng,
+                )? {
+                    result
+                } else if options.selects_greedily() {
+                    let mut accepted = 0usize;
+                    while accepted < k && sample_greedy(&rows[accepted]) == draft_tokens[accepted] {
                         accepted += 1;
                     }
-                    crate::native_decode::StochasticVerifyOutcome::Rejected { bonus: token } => {
-                        bonus = Some(token);
-                        break;
+                    (accepted, sample_greedy(&rows[accepted]))
+                } else {
+                    let temperature_last =
+                        crate::processors::device_portable_temperature_last(chain).unwrap_or(false);
+                    let mut params = nxrt_ir::sample_logits::DeviceSampleParams {
+                        temperature: options.temperature,
+                        top_k: options.top_k,
+                        top_p: options.top_p,
+                        min_p: options.min_p,
+                        greedy: false,
+                        rng_value: 0.0,
+                        temperature_last,
+                    };
+                    let mut accepted = 0usize;
+                    let mut bonus = None;
+                    while accepted < k {
+                        let accept_draw = state.rng.value_for(options);
+                        let resample_draw = state.rng.value_for(options);
+                        match crate::native_decode::verify_draft_stochastic_f32(
+                            &rows[accepted],
+                            draft_tokens[accepted],
+                            &params,
+                            accept_draw,
+                            resample_draw,
+                        ) {
+                            crate::native_decode::StochasticVerifyOutcome::Accepted => {
+                                accepted += 1;
+                            }
+                            crate::native_decode::StochasticVerifyOutcome::Rejected {
+                                bonus: token,
+                            } => {
+                                bonus = Some(token);
+                                break;
+                            }
+                        }
                     }
+                    let bonus = match bonus {
+                        Some(token) => token,
+                        None => {
+                            params.rng_value = state.rng.value_for(options);
+                            crate::native_decode::sample_slice_f32(&rows[k], &params)
+                        }
+                    };
+                    (accepted, bonus)
                 }
             }
-            let bonus = match bonus {
-                Some(token) => token,
-                None => {
-                    params.rng_value = state.rng.value_for(options);
-                    crate::native_decode::sample_slice_f32(&rows[k], &params)
-                }
-            };
-            (accepted, bonus)
         };
-
         self.execution.dynamic_k.observe(k, accepted);
         stats.accepted_tokens += accepted;
         crate::execution_metrics::speculative_accepted(accepted);
