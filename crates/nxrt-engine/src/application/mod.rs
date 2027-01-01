@@ -16,7 +16,7 @@ pub use discovery::{
 mod finite;
 pub(crate) mod generation;
 pub use finite::TensorEntry;
-pub(crate) use finite::vision;
+pub(crate) use finite::{finite_driver_id, finite_interface};
 pub use generation::{
     GeneratedTokens, GenerationView, TextGenerator, TokenEvent, TokenPrompt, TokenRendering,
     TokenStream,

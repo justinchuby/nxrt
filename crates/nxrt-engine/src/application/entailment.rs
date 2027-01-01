@@ -8,6 +8,7 @@ use nxrt_session::Tensor;
 use serde::{Deserialize, Serialize};
 
 pub const ID: &str = "pkg.nxrt.text.entailment";
+pub(crate) const CONTRACT: &str = "pkg.nxrt.text.entailment@1";
 
 #[derive(Debug, Clone, Copy, Deserialize, Serialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -32,19 +33,10 @@ pub struct EntailmentInterface {
 
 impl EntailmentInterface {
     pub(super) fn read(
-        metadata: &nxrt_metadata::InferenceMetadata,
+        parameters: Option<&nxrt_metadata::program::Parameters>,
         io: &ApplicationIo,
     ) -> Result<Self> {
-        let ext = metadata
-            .extensions
-            .get(ID)
-            .context("declare an entailment extension")?;
-        ensure!(
-            ext.version == "1",
-            "unsupported entailment version {:?}, use version 1",
-            ext.version
-        );
-        let b: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
+        let b: Self = serde_json::from_value(serde_json::to_value(parameters)?)
             .context("bind the pair tokenizer, sequence ports, limits and class order")?;
         ensure!(
             b.max_tokens > 0 && b.max_utf8_bytes > 0 && !b.tokenizer.is_empty(),

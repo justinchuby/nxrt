@@ -6,17 +6,12 @@ import NXRTWorkflow
 /// Assemble verified local files with the app's bundled workflow document.
 /// Only the Rust runtime interprets the document.
 public final class Stage: Sendable {
-  public enum Execution: Sendable { case tensors, privateNodes, feedback }
+  public enum Execution: Sendable { case tensors, feedback }
 
-  private enum Executor: Sendable {
-    case tensors(TensorModel)
-    case workflow(Workflow)
-  }
-
-  private let executor: Executor
+  private let executor: TensorModel
   private let directory: URL
 
-  private init(_ executor: Executor, directory: URL) {
+  private init(_ executor: TensorModel, directory: URL) {
     self.executor = executor
     self.directory = directory
   }
@@ -79,15 +74,10 @@ public final class Stage: Sendable {
     let fm = FileManager.default
     let directory = try stage(name, graph, metadataRoot, externalData)
     do {
-      if execution == .privateNodes {
-        let session = try await Workflow.load(directory, maxLoadBytes: maxLoadBytes,
-                                              admission: admission)
-        return Stage(.workflow(session), directory: directory)
-      }
       let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
       do {
         let contract = execution == .feedback ? "pkg.nxrt.tensor_feedback" : "nxrt.tensor"
-        return Stage(.tensors(try await model.prepareTensors(contract: contract)), directory: directory)
+        return Stage(try await model.prepareTensors(contract: contract), directory: directory)
       } catch {
         await model.close()
         throw error
@@ -99,17 +89,11 @@ public final class Stage: Sendable {
   }
 
   public func run(_ inputs: [String: Tensor], outputs: [String]) async throws -> [String: Tensor] {
-    switch executor {
-    case let .tensors(model): try await model.run(inputs, outputs: outputs)
-    case let .workflow(session): try await session.run(inputs, outputs: outputs)
-    }
+    try await executor.run(inputs, outputs: outputs)
   }
 
   public func close() async {
-    switch executor {
-    case let .tensors(model): await model.close()
-    case let .workflow(session): await session.close()
-    }
+    await executor.close()
     try? FileManager.default.removeItem(at: directory)
   }
 }

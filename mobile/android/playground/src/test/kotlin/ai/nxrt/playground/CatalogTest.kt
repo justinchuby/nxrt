@@ -43,7 +43,7 @@ class CatalogTest {
         fun ids(vararg values: Long) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
         val tokens = ids(1, 2, 3)
         val text = mapOf("input_ids" to tokens, "attention_mask" to ids(1, 1, 1))
-        run("mms", text, "waveform", execution = Stage.Execution.PRIVATE_NODES)
+        run("mms", text, "waveform")
         run("mnli", text + ("token_type_ids" to ids(0, 0, 1)), "logits")
         val audio = mapOf("pcm" to zeros(1, 16000))
         run("nemo", run("nemoFeatures", audio, "audio_signal", "length"), "logprobs")

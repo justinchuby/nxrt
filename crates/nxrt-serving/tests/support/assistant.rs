@@ -132,21 +132,20 @@ graph {
  output {name:"wave" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
 }"#,
     )?;
-    let input = |name: &str| json!({"source":{"kind":"application","name":name},"role":{"kind":"opaque"},"contract":{"dtype":"int64","shape":[1,"seq"]}});
+    let input = json!({"dtype":"int64","shape":[1,"seq"]});
     let doc = json!({
-      "schema_version":"v2",
-      "extensions":{(synthesis::ID):{"version":"1","requirement":"ignorable","config":{
+      "schema_version":"v3","default":"main",
+      "components":{"speaker":{"graph":"voice.onnx.textproto"}},
+      "interfaces":{"voice":{"program":"main","contract":"pkg.nxrt.synthesis.characters@1","parameters":{
         "ids":"ids","mask":"valid","waveform":"pcm","sample_rate":22050,
         "alphabet":"ka","lowercase_ascii":true,"separators":" ,!","blank":4,
-        "vocabulary":"symbols.json","max_utf8_bytes":256,"private_nodes":false
+        "vocabulary":"symbols.json","max_utf8_bytes":256
       }}},
-      "pipeline":{"workflow":{
-        "publication_mode":"commit_only",
-        "inputs":{"ids":input("ids"),"valid":input("valid")},
-        "outputs":{"pcm":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,"seq"]}}},
-        "components":{"speaker":{"implementation":{"kind":"onnx","artifact":"voice.onnx.textproto"}}},
-        "steps":[{"kind":"invoke","component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}},
-            {"kind":"emit","output":"pcm","value":"result","mode":"replace"}]
+      "programs":{"main":{
+        "inputs":{"ids":input,"valid":input},
+        "outputs":{"pcm":{"dtype":"float32","shape":[1,"seq"]}},
+        "body":[{"invoke":{"component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}}},
+            {"emit":{"output":"pcm","value":"result"}}]
       }}
     });
 
@@ -908,9 +907,17 @@ pub async fn exercise() -> Result<()> {
     }
     peer.shutdown().await?;
     separate.shutdown().await?;
+    // The caller still owns the returned PCM, including its allocation.
+    ensure!(
+        wave.samples.as_bytes() == expected.samples.as_bytes(),
+        "shutdown invalidated returned audio"
+    );
+    drop(wave);
     ensure!(
         ledger.used(Tier::Host) == 0 && separate.resources().host_ledger()?.used(Tier::Host) == 0,
-        "shutdown leaked a lease"
+        "shutdown leaked a lease: shared={}, isolated={}",
+        ledger.used(Tier::Host),
+        separate.resources().host_ledger()?.used(Tier::Host)
     );
     ensure!(
         matches!(next(&mut pending), Delivery::Terminal(_)),

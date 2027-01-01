@@ -806,25 +806,6 @@ impl InspectedPackage {
         &self.metadata
     }
 
-    /// Read a declared UTF-8 sidecar from the same source with the inspection limit.
-    pub fn text_artifact(&self, location: &str, field: &str) -> Result<String> {
-        self.recheck()?;
-        self.source
-            .read_text(location, field, self.limits.text_bytes.get())
-    }
-
-    /// Directory-only executors must not reopen a pinned archive by filename.
-    /// The caller keeps the installed files immutable until the model closes.
-    pub fn checked_directory(&self) -> Result<&Path> {
-        if self.source.archive.is_some() {
-            return Err(ModelIoError::InvalidArgument(
-                "this executor requires directory storage, install a workflow directory".into(),
-            ));
-        }
-        self.recheck()?;
-        Ok(&self.source.root)
-    }
-
     fn recheck(&self) -> Result<()> {
         if self.source.archive.is_none() {
             let name = self.source.metadata_name()?;

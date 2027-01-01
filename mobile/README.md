@@ -203,9 +203,8 @@ weights, caches, queues and scratch. Preparation still checks the graphs and
 memory policy. The estimate reserves no memory.
 
 Playground selects execution explicitly. Independent stages use the prepared
-tensor model. The synthesis driver opens the directory interpreter when the
-contract declares private node state such as random sampling. Stages carrying declared outputs to the
-next call opt into feedback. A preparation error always reaches the caller.
+tensor model, including stochastic speech synthesis. Stages carrying
+declared outputs to the next call opt into feedback. A preparation error always reaches the caller.
 
 To exercise the six real catalog graphs on simulators, verify each file
 against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
@@ -362,8 +361,8 @@ UTF-8 vector and returns `samples` as a complete float32 row plus an optional
 `sample_rate` int64 vector of length one. A failed call returns no playable
 audio. The host chooses duration, audibility and output device policies.
 This is sentence-level generation. Keep the returned samples for exact replay
-when the graph samples randomly. The private-node executor needs a directory.
-Use the ordinary package executor for graphs without private node state.
+when the graph samples randomly. Both directories and archives bind the
+same program. The bundled graph keeps its spectrogram internal.
 
 ## Upload a single tensor in chunks
 

@@ -14,7 +14,7 @@ programs:
     - invoke:
         component: mms
         inputs: {input_ids: input_ids, attention_mask: attention_mask}
-        outputs: {waveform: r.waveform}
+        outputs: {waveform: r.waveform, spectrogram: spectrogram}
     - {emit: {output: waveform, value: r.waveform}}
 interfaces:
   characters:
@@ -33,4 +33,3 @@ interfaces:
       lowercase_ascii: true
       max_utf8_bytes: 100
       sample_rate: 16000
-      private_nodes: true

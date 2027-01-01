@@ -2757,21 +2757,20 @@ graph {
  output {name:"wave" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_param:"seq"}}}}}
 }"#,
     )?;
-    let input = |name: &str| json!({"source":{"kind":"application","name":name},"role":{"kind":"opaque"},"contract":{"dtype":"int64","shape":[1,"seq"]}});
+    let input = json!({"dtype":"int64","shape":[1,"seq"]});
     let mut doc = json!({
-      "schema_version":"v2",
-      "extensions":{(synthesis::ID):{"version":"1","requirement":"ignorable","config":{
+      "schema_version":"v3","default":"main",
+      "components":{"speaker":{"graph":"voice.onnx.textproto"}},
+      "interfaces":{"voice":{"program":"main","contract":"pkg.nxrt.synthesis.characters@1","parameters":{
         "ids":"ids","mask":"valid","waveform":"pcm","sample_rate":22050,
         "alphabet":"ka","lowercase_ascii":true,"separators":" ,!","blank":4,
-        "vocabulary":"symbols.json","max_utf8_bytes":10,"private_nodes":true
+        "vocabulary":"symbols.json","max_utf8_bytes":10
       }}},
-      "pipeline":{"workflow":{
-        "publication_mode":"commit_only",
-        "inputs":{"ids":input("ids"),"valid":input("valid")},
-        "outputs":{"pcm":{"role":"tensor","stage":"pre_adapter","family":{"kind":"materialized"},"contract":{"dtype":"float32","shape":[1,"seq"]}}},
-        "components":{"speaker":{"implementation":{"kind":"onnx","artifact":"voice.onnx.textproto"}}},
-        "steps":[{"kind":"invoke","component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}},
-            {"kind":"emit","output":"pcm","value":"result","mode":"replace"}]
+      "programs":{"main":{
+        "inputs":{"ids":input,"valid":input},
+        "outputs":{"pcm":{"dtype":"float32","shape":[1,"seq"]}},
+        "body":[{"invoke":{"component":"speaker","inputs":{"tokens":"ids","mask":"valid"},"outputs":{"wave":"result"}}},
+            {"emit":{"output":"pcm","value":"result"}}]
       }}
     });
     let inspect = || InspectedModel::inspect(root, Default::default());
@@ -2794,9 +2793,12 @@ graph {
         [4., 26., 4.]
     );
     let old = inspect()?;
-    doc["extensions"][synthesis::ID]["config"]["private_nodes"] = json!(false);
+    doc["interfaces"]["voice"]["parameters"]["max_utf8_bytes"] = json!(12);
     save(root, &doc)?;
-    assert!(old.prepare_synthesis().is_err());
+    // The inspected declaration is immutable. Reinspection sees the new limit.
+    let longer = "aaaaaaaaaaa";
+    assert!(old.prepare_synthesis()?.synthesize(longer).is_err());
+    inspect()?.prepare_synthesis()?.synthesize(longer)?;
     let mut dynamic = inspect()?
         .resolve(None, Some((synthesis::ID, 1)))?
         .prepare_finite()?;

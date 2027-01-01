@@ -66,6 +66,13 @@ The caller starts with empty decoder feedback for each clip. Feature lengths
 input. Each prompt and continuation uses independent reference and program
 histories. This checks explicit epoch boundaries at the program API.
 
+For `test_pinned_text_program`, put the original graph and sidecar filenames
+in `$NXRT_CATALOG_ROOT/mnli` and `$NXRT_CATALOG_ROOT/mms`. The test verifies
+all four pins. Compare the three MNLI logits for each pair. Check both MMS
+paths for finite, non-silent audio with the original graph. Its two random
+draws affect duration and samples, so the pointwise comparison uses a copy
+with explicit ONNX seeds on both random nodes.
+
 The [paired speech test](../../../mobile/catalog/README.md#cohere-transcribe-2-nano)
 interleaved two decoder cursors in Rust and verified independent replay.
 Temporary iOS and Android simulator consumers used `prepareSpeech` on the
@@ -139,9 +146,9 @@ one scalar per position. These results establish tensor behavior only.
 | [29-ace-music-package](29-ace-music-package.yaml) | `stream_audio` | Pass | `org.example.chunks@1` | — | — | — |
 | [30-ace-music-streaming](30-ace-music-streaming.yaml) | `main` | Pass | `org.example.chunks@1` | Pass | Pass | 8 tokens and 48 stereo frames |
 | [kolam](mobile/kolam.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
-| [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Unseeded PCM checks and seeded waveform comparison |
 | [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
-| [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | All three logits for two token pairs |
 | [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | Pass | Pass | NumPy RGB normalization and all 1,000 scores |
 | [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Prompt, next logits and 16 successors |

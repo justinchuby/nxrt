@@ -381,3 +381,58 @@ def test_cohere_stages(tmp_path, combined):
         for original, replay in zip(first, epoch(a), strict=True):
             for name, array in original.items():
                 np.testing.assert_allclose(replay[name], array, rtol=1e-5, atol=1e-5, err_msg=name)
+
+
+@pytest.mark.parametrize(("stage", "seeded"), [("mnli", False), ("mms", False), ("mms", True)])
+def test_pinned_text_program(tmp_path, stage, seeded):
+    root = os.getenv("NXRT_CATALOG_ROOT")
+    if not root:
+        pytest.skip("Set NXRT_CATALOG_ROOT to the offline mobile catalogue")
+    catalog = CATALOGUE.parents[2] / "mobile/catalog"
+    folder = Path(root) / stage
+    pin = json.loads((catalog / f"{stage}.json").read_text())
+    graph = folder / Path(pin["filename"]).name
+    verify_pin(graph, pin)
+    pair = stage == "mnli"
+    resource = "mnli_tokenizer" if pair else "mms_vocab"
+    pin = json.loads((catalog / f"{resource}.json").read_text())
+    asset = folder / pin["filename"]
+    verify_pin(asset, pin)
+    if seeded:
+        # Keep the original random operators in the shipped graph. Add seeds
+        # to a separate copy so two fresh sessions consume identical draws.
+        model = ModelProto.FromString(graph.read_bytes())
+        random = [n for n in model.graph.node if n.op_type == "RandomNormalLike"]
+        assert len(random) == 2
+        for seed, node in enumerate(random, start=1):
+            node.attribute.append(helper.make_attribute("seed", float(seed)))
+        graph = tmp_path / "seeded.onnx"
+        graph.write_bytes(model.SerializeToString())
+    package = tmp_path / f"{stage}.nxrtpackage"
+    with ZipFile(package, "w") as archive:
+        archive.write(catalog / "workflows" / stage / "inference_metadata.json", "inference_metadata.json")
+        archive.write(graph, "model.onnx")
+        archive.write(asset, "pair.json" if pair else "vocab.json")
+    prepared = nxrt.load(package, program="main")
+    direct = nxrt.load(graph)
+    output = "logits" if pair else "waveform"
+    for words in ([7592], [7592, 2088]) if pair else ([6, 18], [6, 7, 21, 21, 22]):
+        ids = [101, *words, 102, 7592, 102] if pair else [0, *(x for w in words for x in (w, 0))]
+        tokens = np.array([ids], np.int64)
+        feeds = {"input_ids": tokens, "attention_mask": np.ones_like(tokens)}
+        if pair:
+            segments = np.zeros_like(tokens)
+            segments[:, -2:] = 1
+            feeds["token_type_ids"] = segments
+        result = prepared.run(feeds)
+        (expected,) = direct.run([output], feeds)
+        assert set(result) == {output}
+        assert result[output].dtype == expected.dtype == np.float32
+        assert np.isfinite(result[output]).all()
+        if pair or seeded:
+            np.testing.assert_allclose(result[output], expected, rtol=1e-5, atol=1e-5)
+        if not pair:
+            for samples in (result[output], expected):
+                assert samples.ndim == 2 and samples.shape[0] == 1
+                assert 0 < samples.shape[1] <= 30 * 16000
+                assert np.isfinite(samples).all() and np.abs(samples).max() > 1e-5
