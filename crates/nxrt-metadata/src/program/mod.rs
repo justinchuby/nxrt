@@ -15,6 +15,7 @@ pub mod builder;
 mod check;
 pub use check::contract as validate_contract;
 pub mod ctc;
+pub mod embedding;
 mod endpoints;
 pub const SPECULATION: &str = "pkg.nxrt.speculation@1";
 pub mod feedback;

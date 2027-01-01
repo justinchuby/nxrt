@@ -283,7 +283,7 @@ impl CheckedDocument {
                         // The validated proposal is produced by the first instruction.
                         guards.insert(key.clone(), (role.clone(), 1, guard));
                     }
-                    if let Some(contract @ (crate::application::REGULAR_GRID | endpoints::DECISION | SPECULATION)) = view.contract.as_deref() {
+                    if let Some(contract @ (crate::application::REGULAR_GRID | endpoints::DECISION | embedding::CONTRACT | SPECULATION)) = view.contract.as_deref() {
                         for id in &plan.components {
                             let (component, signature) = &components[id.0];
                             let signature = signature.as_ref().map_err(Clone::clone)?;

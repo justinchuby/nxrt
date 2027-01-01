@@ -128,6 +128,11 @@ pub(super) fn collect(doc: &Document) -> Result<Names<String>, MetadataError> {
                 add(files.tokenizer, format!("{field}.tokenizer"))?;
                 add(files.processor, format!("{field}.processor"))?;
             }
+            Some(embedding::CONTRACT) => {
+                let binding = decode::<embedding::Embedding>(p, &field)?;
+                binding.validate(doc, view, &field)?;
+                add(binding.tokenizer, format!("{field}.tokenizer"))?;
+            }
             Some("pkg.nxrt.text.entailment@1") => {
                 add(
                     decode::<Tokenizer>(p, &field)?.tokenizer,

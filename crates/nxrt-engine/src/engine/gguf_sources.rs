@@ -140,7 +140,7 @@ pub(super) fn generation_history<'a>(
     }
 }
 
-/// A source-bound decoder ready for file export, without a session or runtime rewrites.
+/// A source-bound graph or program ready for file export, without a session or runtime rewrites.
 pub enum GgufExport {
     Graph(Box<nxrt_ir::Graph>, Arc<nxrt_loader::WeightStore>),
     Programs(Box<nxrt_model_io::program::Product>),
@@ -151,7 +151,7 @@ pub enum GgufTarget<'a> {
     Package(&'a str),
 }
 
-/// Resolve all split members before constructing the shared decoder product.
+/// Resolve all split members before constructing the shared graph product.
 pub fn import_gguf_decoder(
     path: &Path,
     mapping: Arc<dyn ExternalMappingAdmission>,
@@ -175,8 +175,57 @@ pub fn import_gguf_decoder(
         max_nodes: options.max_nodes,
         max_inline_bytes: options.max_inline_bytes,
     };
-    let generation = matches!(target, GgufTarget::Package(_));
-    let mut decoder = if generation {
+    let package = matches!(target, GgufTarget::Package(_));
+    // Both frontends must verify the complete admitted group after binding.
+    let bind = |graph| -> anyhow::Result<_> {
+        let bound = nxrt_loader::bind_graph_keyed_weights(
+            graph,
+            &group.keyed_files(),
+            Some(mapping),
+            &limits,
+        )?;
+        for source in &sources {
+            source.verify_unchanged()?;
+        }
+        Ok(bound)
+    };
+    if module.is_non_causal_encoder()
+        && !module.is_masked_diffusion()
+        && module.decision_config().is_none()
+    {
+        let mut encoder = module
+            .build_encoder(graph_limits)
+            .context("build GGUF encoder")?;
+        policy
+            .packed_activation_arithmetic
+            .stamp_model_metadata(&mut encoder.graph);
+        let bytes = if package {
+            let (_, t) =
+                tokenizer(&group).context("embedding package needs the encoder tokenizer")?;
+            nxrt_model_io::program::validate_embedding_tokenizer(
+                &t.tokenizer,
+                encoder.input_vocab,
+            )?;
+            ensure!(
+                t.tokenizer.canonical_serialized_bytes() <= policy.metadata_bytes.get() as u64,
+                "encoder tokenizer exceeds the metadata byte budget"
+            );
+            Some(serde_json::to_vec(t.tokenizer.inner())?.into())
+        } else {
+            None
+        };
+        let (graph, weights) = bind(encoder.graph)?;
+        return match target {
+            GgufTarget::Graph => Ok(GgufExport::Graph(Box::new(graph), weights)),
+            GgufTarget::Workflow(name) | GgufTarget::Package(name) => {
+                encoder.graph = graph;
+                let product =
+                    nxrt_mobius::assembly::program::encoder_product(encoder, weights, name, bytes)?;
+                Ok(GgufExport::Programs(Box::new(product)))
+            }
+        };
+    }
+    let mut decoder = if package {
         ensure!(
             !module.is_non_causal_encoder() && module.decision_config().is_none(),
             "select the matching encoder or decision program, or use -o for a bare graph"
@@ -195,7 +244,7 @@ pub fn import_gguf_decoder(
         module.build(options.sequence_source, graph_limits)
     }
     .context("build a standalone GGUF decoder for ONNX export")?;
-    let assets = if generation {
+    let assets = if package {
         let (_, t) = tokenizer(&group)
             .context("package generation requires the GGUF tokenizer, use -o for a bare graph")?;
         validate_vocabulary(&t.tokenizer, &decoder)?;
@@ -214,15 +263,7 @@ pub fn import_gguf_decoder(
     } else {
         None
     };
-    let (graph, weights) = nxrt_loader::bind_graph_keyed_weights(
-        decoder.graph,
-        &group.keyed_files(),
-        Some(mapping),
-        &limits,
-    )?;
-    for source in &sources {
-        source.verify_unchanged()?;
-    }
+    let (graph, weights) = bind(decoder.graph)?;
     match target {
         GgufTarget::Graph => Ok(GgufExport::Graph(Box::new(graph), weights)),
         GgufTarget::Workflow(name) | GgufTarget::Package(name) => {

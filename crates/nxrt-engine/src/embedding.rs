@@ -116,12 +116,7 @@ impl Engine {
                     "embedding output '{}' must contain one sequence batch row, got {shape:?}",
                     contract.output
                 );
-                let kind = match pooling.kind {
-                    nxrt_metadata::PoolingKind::Mean => EmbeddingPooling::Mean,
-                    nxrt_metadata::PoolingKind::Max => EmbeddingPooling::Max,
-                    nxrt_metadata::PoolingKind::Cls => EmbeddingPooling::Cls,
-                    nxrt_metadata::PoolingKind::LastToken => EmbeddingPooling::LastToken,
-                };
+                let kind = pooling.kind.into();
                 (
                     usize::try_from(shape[shape.len() - 2])?,
                     usize::try_from(shape[shape.len() - 1])?,
@@ -231,7 +226,18 @@ fn validate_hidden_sequence(
     })
 }
 
-fn pool_hidden_states(
+impl From<nxrt_metadata::PoolingKind> for EmbeddingPooling {
+    fn from(kind: nxrt_metadata::PoolingKind) -> Self {
+        match kind {
+            nxrt_metadata::PoolingKind::Mean => EmbeddingPooling::Mean,
+            nxrt_metadata::PoolingKind::Max => EmbeddingPooling::Max,
+            nxrt_metadata::PoolingKind::Cls => EmbeddingPooling::Cls,
+            nxrt_metadata::PoolingKind::LastToken => EmbeddingPooling::LastToken,
+        }
+    }
+}
+
+pub(crate) fn pool_hidden_states(
     hidden: &[f32],
     positions: usize,
     hidden_size: usize,

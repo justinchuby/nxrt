@@ -189,6 +189,7 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<&'static str> {
     match contract {
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
+        nxrt_metadata::program::embedding::CONTRACT => Some(super::embedding::ID),
         super::entailment::CONTRACT => Some(super::entailment::ID),
         super::text::CONTRACT => Some(super::text::ID),
         super::synthesis::CONTRACT => Some(super::synthesis::ID),
@@ -236,6 +237,9 @@ pub(crate) fn finite_interface(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
+        nxrt_metadata::program::embedding::CONTRACT => Ok(super::Interface::Embedding(
+            serde_json::from_value(serde_json::to_value(params)?)?,
+        )),
         super::entailment::CONTRACT => super::entailment::EntailmentInterface::read(params, &io)
             .map(super::Interface::Entailment),
         super::text::CONTRACT => {
