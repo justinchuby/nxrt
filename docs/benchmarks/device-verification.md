@@ -1037,3 +1037,27 @@ proposals and verification took a median 16.020 ms of GPU time over
 that used maximum instead of counting flags measured 16.033 ms with
 the updated plugin. These short traces include scheduling changes.
 They do not isolate the scatter kernel or measure standalone verification.
+
+### Ordinary sampling with explicit history
+
+Repeat both recommended profiles at 8d298ec04 and with the single-row
+history binding. Use the same Drift plugin, `NXRT_DEVICE_TOKEN_LOOP=0`
+and no speculation. The ordinary forward can bind the same full-history
+presence transform with zero proposals. A single bonus row consumes
+one draw. If the provider returns logits, apply the host chain to that
+same row. The prompt and histories above 256 tokens retain host selection.
+
+| Profile | Before → after tok/s | Before IQR | After IQR | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Non-thinking | 128.51 → 135.44 | 127.99–128.95 | 135.33–135.57 | 92.18 → 90.96 | 831.18 → 792.46 |
+| Thinking | 137.95 → 138.11 | 137.91–138.17 | 138.03–138.26 | 90.48 → 90.41 | 779.16 → 778.35 |
+
+Both matched their original 96 IDs and publication boundaries.
+Non-thinking improved 5.39%. Thinking does not use the new path and
+its interquartile ranges overlap. Separate six-token non-thinking
+traces had 130 single-token calls each. Median GPU time increased from
+5.965 to 6.354 ms, graph size from 556 to 612 nodes, and host input
+from 40 to 3,128 bytes. Both had five median command submissions and
+zero explicit output copies. The new path avoids host processing of
+the full score row on eligible steps. This does not establish a
+reduction in bus traffic on unified memory.

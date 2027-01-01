@@ -794,7 +794,7 @@ fn device_pipeline_matches_options(chain: &ProcessorChain, options: &GenerateOpt
 
 /// A single, leading full-history presence penalty can be evaluated
 /// independently for every hypothetical accepted prefix before truncation.
-/// Ordinary device selection has no history input and remains ineligible.
+/// Only a backend accepting explicit history can use this extension.
 pub(crate) fn verification_presence_order(
     chain: &ProcessorChain,
     options: &GenerateOptions,
@@ -840,11 +840,9 @@ fn sampling_order(
 /// (copying back only a 4-byte token id) or on the host from the full
 /// vocabulary.
 ///
-/// This is the one authoritative answer to "can this row be sampled on device".
-/// The single-request decode loop ([`crate::decode_loop`]) and the continuous
-/// batch manager's per-row router both call [`device_sampling_plan`], so a new
-/// disqualifying condition is added in exactly one place instead of drifting
-/// between two inline copies.
+/// The single-request loop and continuous batch router share this plan for
+/// selectors without history inputs. Backends that can bind a prefix may
+/// additionally admit [`verification_presence_order`] for a Host row.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum DeviceSamplingPlan {
     /// Greedy (argmax) selection on the device.
@@ -852,7 +850,7 @@ pub(crate) enum DeviceSamplingPlan {
     /// Categorical selection with the device-portable filter pipeline
     /// (temperature / top-k / top-p / min-p) on the device.
     Sampled,
-    /// The row needs the full host logits: a history-dependent processor
+    /// A row needs host logits for an unbound history-dependent processor
     /// (repetition/frequency/presence penalty, grammar), a `top_logprobs`
     /// request, a custom sampler, a non-portable chain, or a backend that
     /// cannot sample on the device. Output-only observers (stop sequences,

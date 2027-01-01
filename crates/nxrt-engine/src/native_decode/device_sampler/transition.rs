@@ -174,7 +174,7 @@ fn compile(
     plan: super::verify::Plan,
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = source.graph().clone();
-    let tail = if plan.rows > 1 {
+    let tail = if plan.rows > 1 || plan.presence_slots > 0 {
         plan.joined()?
     } else {
         selector(plan.vocab, plan.policy)?
@@ -212,6 +212,25 @@ pub(in super::super) struct Draft<'a> {
     options: &'a GenerateOptions,
     temperature_last: bool,
     rng: &'a SamplingRng,
+}
+
+impl<'a> Draft<'a> {
+    // A single target sample is the bonus row with no proposals. The ordinary
+    // verifier draws once and returns a zero-length accepted prefix.
+    pub(in super::super) fn single(
+        history: &'a [TokenId],
+        options: &'a GenerateOptions,
+        temperature_last: bool,
+        rng: &'a SamplingRng,
+    ) -> Self {
+        Self {
+            history: Some(history),
+            tokens: &[],
+            options,
+            temperature_last,
+            rng,
+        }
+    }
 }
 
 type BoundSelection<'a> = (
@@ -254,7 +273,9 @@ impl DeviceLogitsSampler {
                 }),
                 Some(p.rng_value),
             ),
-            NativeCpuSelection::Verify(d) if rows > 1 && d.tokens.len() + 1 == rows => {
+            NativeCpuSelection::Verify(d)
+                if (rows > 1 || d.history.is_some()) && d.tokens.len() + 1 == rows =>
+            {
                 let p = d.options;
                 if p.selects_greedily() {
                     (None, None)
@@ -503,6 +524,32 @@ mod tests {
                     "{p:?} {probe}"
                 );
             }
+        }
+        // Ordinary sampling is a verifier with the bonus row only. A
+        // repeated history ID loses exactly once, then wins at a smaller penalty.
+        let single = super::super::verify::Plan {
+            rows: 1,
+            presence_slots: 8,
+            vocab: 32,
+            policy: Some(Categorical { top_k: 1, ..policy }),
+        };
+        let mut session = prepare(single.joined()?)?;
+        let mut values = [0.; 32];
+        values[0] = 3.;
+        values[5] = 2.;
+        let scores = Tensor::from_f32(&[1, 1, 32], &values)?;
+        for (penalty, expected) in [(1.5, 5), (0.75, 0)] {
+            let options = GenerateOptions {
+                greedy: false,
+                temperature: 0.75,
+                top_k: 1,
+                ..Default::default()
+            };
+            let mut args = single.feeds(&[], &options, &SamplingRng::new(Some(42)))?;
+            args.extend(single.presence_feeds(&[0, 0], &[], penalty)?);
+            let mut feeds = vec![("scores", &scores)];
+            feeds.extend(args.iter().map(|(n, t)| (*n, t)));
+            assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [0, expected]);
         }
         for (policy, presence_slots, connected) in [
             (None, 0, false),

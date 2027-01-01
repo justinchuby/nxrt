@@ -762,6 +762,52 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         self.resident.is_none() && self.session.cuda.is_none()
     }
 
+    fn sample_with_presence(
+        &mut self,
+        generated: &[TokenId],
+        options: &crate::config::GenerateOptions,
+        temperature_last: bool,
+        rng: &crate::sampling::SamplingRng,
+    ) -> anyhow::Result<Option<crate::decode_loop::PresenceStep>> {
+        use crate::decode_loop::PresenceStep;
+        let pending = &self.state.pending_tokens;
+        let session = &mut self.session;
+        if pending.len() != 1
+            || self.resident.is_some()
+            || session.cuda.is_some()
+            || session.device_sampler.is_none()
+            || !session.uses_shared_outputs()
+            || session.cpu_kv.is_some()
+            || session.prefill_chunk_size.is_some()
+            || session.has_resident_plan()
+            || session.route_prefill(1)
+            || session.fixed_pipeline.is_some()
+            || self.prompt_tokens.len().saturating_add(generated.len())
+                > device_sampler::verify::Plan::PREFIX_CAPACITY
+        {
+            return Ok(None);
+        }
+        let base = session.current_len();
+        session.check_fixed_attention_context(base, 1)?;
+        let history = [self.prompt_tokens, generated].concat();
+        let request =
+            device_sampler::transition::Draft::single(&history, options, temperature_last, rng);
+        let step = session.decode_cpu_with_selection(
+            pending,
+            base,
+            cpu::NativeCpuSelection::Verify(&request),
+            &[],
+            cpu::NativeCpuForwardPurpose::NextToken,
+        )?;
+        Ok(Some(match step {
+            NativeCpuDecodeResult::Verified(0, token) => PresenceStep::Selected(token),
+            NativeCpuDecodeResult::Logits(mut logits) => {
+                PresenceStep::Logits(logits.pop().context("missing single-step logits")?)
+            }
+            _ => anyhow::bail!("single-row selection produced an invalid verification result"),
+        }))
+    }
+
     fn next_token_sampled(
         &mut self,
         params: &nxrt_ir::sample_logits::DeviceSampleParams,
