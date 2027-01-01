@@ -354,13 +354,27 @@ fn stream_fuses_complementary_projection_slices() -> anyhow::Result<()> {
 }
 
 fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
+    for rows in [1, 3] {
+        check_projection_rows(device.as_ref(), rows)?;
+    }
+    Ok(())
+}
+
+fn check_projection_rows(device: Option<&Device>, rows: usize) -> anyhow::Result<()> {
     use nxrt_ir::graph_rewrite::OptimizationPass;
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
 
+    let shape = |width| {
+        if rows == 1 {
+            static_shape([width])
+        } else {
+            static_shape([1, rows, width])
+        }
+    };
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
-    let input = graph.create_value(DataType::Float32, static_shape([12]));
+    let input = graph.create_value(DataType::Float32, shape(12));
     graph.add_input(input);
     let mut constant = |dtype, dims: Vec<usize>, bytes| {
         let id = graph.create_value(dtype, static_shape(dims.iter().copied()));
@@ -376,13 +390,13 @@ fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     let axis = constant(DataType::Int64, vec![1], (-1i64).to_le_bytes().to_vec());
     let divisor = constant(DataType::Float32, vec![], 4f32.to_le_bytes().to_vec());
     let multiplier = constant(DataType::Float32, vec![], 2f32.to_le_bytes().to_vec());
-    let low = graph.create_value(DataType::Float32, static_shape([8]));
-    let low_scaled = graph.create_value(DataType::Float32, static_shape([8]));
-    let activated = graph.create_value(DataType::Float32, static_shape([8]));
-    let high = graph.create_value(DataType::Float32, static_shape([4]));
-    let high_scaled = graph.create_value(DataType::Float32, static_shape([4]));
-    let sig = graph.create_value(DataType::Float32, static_shape([4]));
-    let gate = graph.create_value(DataType::Float32, static_shape([4]));
+    let low = graph.create_value(DataType::Float32, shape(8));
+    let low_scaled = graph.create_value(DataType::Float32, shape(8));
+    let activated = graph.create_value(DataType::Float32, shape(8));
+    let high = graph.create_value(DataType::Float32, shape(4));
+    let high_scaled = graph.create_value(DataType::Float32, shape(4));
+    let sig = graph.create_value(DataType::Float32, shape(4));
+    let gate = graph.create_value(DataType::Float32, shape(4));
     for (i, (op, inputs, output)) in [
         ("Slice", vec![input, zero, eight, axis], low),
         ("Div", vec![low, divisor], low_scaled),
@@ -430,15 +444,15 @@ fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     };
     #[cfg(feature = "fusion-ablation")]
     let graph = crate::drift::graph::replay::planned(graph, "StreamProjectionSlices")?;
-    let fused = crate::drift::graph::compile(&device, &graph)?;
-    let reference = crate::drift::graph::compile(&device, &observable)?;
+    let fused = crate::drift::graph::compile(device, &graph)?;
+    let reference = crate::drift::graph::compile(device, &observable)?;
     let mut values = vec![
-        (0..12).map(|i| (i as f32 - 5.0) * 0.71).collect(),
-        vec![0.0; 8],
-        vec![0.0; 4],
-        vec![0.0; 8],
-        vec![0.0; 4],
-        vec![0.0; 8],
+        (0..12 * rows).map(|i| (i as f32 - 5.0) * 0.71).collect(),
+        vec![0.0; 8 * rows],
+        vec![0.0; 4 * rows],
+        vec![0.0; 8 * rows],
+        vec![0.0; 4 * rows],
+        vec![0.0; 8 * rows],
     ];
     host_run(&fused, &mut values, &[0], &[1, 2])?;
     host_run(&reference, &mut values, &[0], &[3, 4, 5])?;
@@ -535,4 +549,62 @@ pub(super) fn prologue_ports(graph: &nxrt_ir::Graph) -> anyhow::Result<Vec<(usiz
         crate::drift::graph::compile(&device, graph)?;
         Ok(())
     })
+}
+
+#[test]
+fn multirow_stream_mix_uses_one_shader() -> anyhow::Result<()> {
+    super::super::assert_single_shader(&multirow_mix())
+}
+
+fn multirow_mix() -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
+    let mut g = ir();
+    g.set_opset_import("", 29);
+    let [projection, input, gate, product] =
+        std::array::from_fn(|_| g.create_value(DataType::Float32, static_shape([1, 3, 8])));
+    g.add_input(projection);
+    g.add_input(input);
+    let grouped = g.create_value(DataType::Float32, static_shape([1, 3, 2, 4]));
+    let output = g.create_value(DataType::Float32, static_shape([1, 3, 4]));
+    let shape = super::rotary::add_i64(&mut g, &[0, 0, 2, 4]);
+    let axes = super::rotary::add_i64(&mut g, &[-2]);
+    for (op, inputs, out) in [
+        ("Sigmoid", vec![projection], gate),
+        ("Mul", vec![input, gate], product),
+        ("Reshape", vec![product, shape], grouped),
+        ("ReduceMean", vec![grouped, axes], output),
+    ] {
+        let mut n = Node::new(
+            NodeId(0),
+            op,
+            inputs.into_iter().map(Some).collect(),
+            vec![out],
+        );
+        if op == "ReduceMean" {
+            n.attributes.insert("keepdims".into(), Attribute::Int(0));
+        }
+        g.insert_node(n);
+    }
+    g.add_output(output);
+    g
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_multirow_stream_mix_matches_scalar_mean() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let exec = crate::drift::graph::compile(&device, &multirow_mix())?;
+    let mut values = vec![
+        (0..24).map(|i| i as f32 / 4. - 3.).collect(),
+        (0..24).map(|i| i as f32 - 10.).collect(),
+        vec![f32::NAN; 12],
+    ];
+    host_run(&exec, &mut values, &[0, 1], &[2])?;
+    for (i, actual) in values[2].iter().enumerate() {
+        let j = i / 4 * 8 + i % 4;
+        let gated = |at: usize| values[1][at] as f64 / (1. + (-(values[0][at] as f64)).exp());
+        let expected = (gated(j) + gated(j + 4)) * 0.5;
+        assert!((*actual as f64 - expected).abs() < 2e-6);
+    }
+    Ok(())
 }

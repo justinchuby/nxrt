@@ -280,3 +280,59 @@ MTP still trailed ordinary greedy on this prompt.
 | Ordinary categorical | 123.96 | 144.27 | 45.03 | 274 |
 | MTP greedy | 68.74 | 131.76 | 50.80 | 772 |
 | MTP categorical | 64.61 | 122.47 | 50.95 | 827 |
+
+## Project and mix multiple stream rows
+
+On the same M5 Ultra, fusing adjacent slices per row took three-row
+verification from 1,854 to 1,694 dispatches. Using the flat gated mean
+for multi-row inputs reduced that to 1,532. Single-row projection-tail
+selection is unchanged. Greedy and categorical MTP retained the original
+IDs, publication boundaries and counters across 12 warm pairs.
+
+| Mode | Previous tok/s | Slices tok/s | Both tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| MTP greedy | 131.76 | 134.98 | 137.43 | 50.00 | 741 |
+| MTP categorical | 122.47 | 125.04 | 126.77 | 50.08 | 800 |
+
+In separate short traces, three-row GPU time went from 12.11 to 11.86
+to 11.46 ms. Across the full 96-token greedy trace, the median was
+11.80 ms for three rows, 10.64 ms for two and 1.45 ms for one draft
+row. Sum the Metal GPU times per run excluding the two prompt calls.
+Discard the first sample containing warmups. Across the remaining 23
+runs the median sum was 568 ms (39 target calls and 74 draft calls,
+including state refresh). At 200 tok/s, 95 tokens after the first
+publication allow 475 ms. At the measured acceptance rate, even with
+zero Host overhead, serial GPU work must fall by at least 93 ms.
+
+### Same-build comparison and draft cap
+
+The following untraced rerun includes the final contiguity guard.
+Each row is the median of 12 Function samples using the measurement
+procedure above. Change only `--spec-draft-max` within MTP. The
+controller may use fewer proposals. Counts refer to accepted/proposed
+tokens in one request.
+
+| Mode | Cap | Accepted | Verifications | tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Ordinary greedy | — | — | — | 144.90 | 43.83 | 700 |
+| Ordinary categorical | — | — | — | 143.73 | 44.15 | 274 |
+| DFlash2 greedy | 4 | 44/109 | 47 | 51.74 | 47.46 | 1884 |
+| MTP greedy | 2 | 56/73 | 39 | 138.36 | 50.02 | 737 |
+| MTP greedy | 3 | 64/86 | 30 | 147.30 | 49.80 | 695 |
+| MTP greedy | 4 | 67/101 | 28 | 120.07 | 50.11 | 841 |
+| MTP categorical | 2 | 52/71 | 41 | 128.04 | 50.05 | 792 |
+| MTP categorical | 3 | 12/30 | 14 | 93.58 | 50.75 | 350 |
+
+All greedy runs produced identical 96-token sequences. With the
+same seed, categorical runs stopped after 34 tokens for ordinary
+generation, 96 for cap two and 29 for cap three. Different decoding
+schedules consume different draws. Only compare exact outputs within
+a mode and cap. These runs check repeatability and dispatch parity,
+not statistical equivalence of the distributions. The small greedy
+lead at cap three on one prompt does not justify a global default.
+
+A diagnostic trace splitting each single-row draft dispatch into its
+own command buffer placed the BF16 vocabulary projection first
+(0.89 ms median over 104 calls). It reads 248,320 × 2,048 two-byte
+weights per row. Command buffer splitting changes scheduling, so
+these isolated timings cannot be added to predict end-to-end latency.

@@ -469,7 +469,9 @@ static STREAM_MIX_SELF: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
-pub(super) struct FuseMix;
+pub(super) struct FuseMix {
+    pub(super) include_single_row: bool,
+}
 
 impl OptimizationPass for FuseMix {
     fn name(&self) -> &str {
@@ -485,6 +487,18 @@ impl OptimizationPass for FuseMix {
                 let Some((replacement, _)) = recognize_mix(graph, &matched, self_product) else {
                     continue;
                 };
+                if !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, &replacement) {
+                    continue;
+                }
+                // Single rows have a separate projection-tail plan. For
+                // multiple rows the flat reduction avoids two layout copies.
+                if !self.include_single_row
+                    && !replacement.outputs()[0]
+                        .and_then(|v| tensor(graph, v).ok())
+                        .is_some_and(|t| matches!(t.shape(), [1,1,rows,_] if rows > 1))
+                {
+                    continue;
+                }
                 if seen.insert(replacement.id()) {
                     replacements.push(replacement);
                 }
@@ -1295,7 +1309,7 @@ fn stream_slice_bounds(
     if divisor <= 0.0 {
         return None;
     }
-    let [1, 1, 1, channels] = tensor(graph, source).ok()?.shape() else {
+    let [1, 1, rows, channels] = tensor(graph, source).ok()?.shape() else {
         return None;
     };
     let [start] = *constant_i64(graph, slice, 1).ok()?.as_slice() else {
@@ -1317,12 +1331,14 @@ fn stream_slice_bounds(
         return None;
     }
     let (start, end) = (i32::try_from(start).ok()?, i32::try_from(end).ok()?);
-    if start < 0
+    if rows <= 0
+        || rows.checked_mul(channels).is_none()
+        || start < 0
         || end <= start
         || end > channels
         || start % 4 != 0
         || end % 4 != 0
-        || tensor(graph, output).ok()?.shape() != [1, 1, 1, end - start]
+        || tensor(graph, output).ok()?.shape() != [1, 1, rows, end - start]
         || [source, sliced, output]
             .into_iter()
             .any(|id| graph.value(id).dtype() != DataType::Float32)
@@ -1502,7 +1518,8 @@ impl OptimizationPass for FuseProjectionSlices {
                 continue;
             };
             if t_end - t_start != 4
-                || tensor(graph, gate).ok().map(|t| t.shape()) != Some([1, 1, 1, 4])
+                || tensor(graph, gate).ok().map(|t| t.shape())
+                    != tensor(graph, divided_val).ok().map(|t| t.shape())
                 || graph.value(sig_val).dtype() != DataType::Float32
                 || graph.value(gate).dtype() != DataType::Float32
             {
@@ -1558,15 +1575,15 @@ pub(super) fn emit_projection_slices(
 ) -> Result<Vec<Value>> {
     let divisor = op.divisor_bits as u32;
     let multiplier = op.multiplier_bits as u32;
-    let [1, 1, 1, width] = normalized.shape() else {
+    let [1, 1, rows, width] = normalized.shape() else {
         return Err(super::invalid(
-            "paired stream projection needs one normalized row",
+            "paired stream projection needs a matrix of normalized rows",
         ));
     };
-    if !matches!(input.shape(),[1,1,1,n] if n>=4 && width<=n-4)
+    if !matches!(input.shape(),[1,1,r,n] if rows>0 && rows==r && n>=4 && width<=n-4)
         || width <= 0
         || width % 4 != 0
-        || gate.shape() != [1, 1, 1, 4]
+        || gate.shape() != [1, 1, rows, 4]
     {
         return Err(super::invalid(
             "paired stream projection requires an aligned head followed by a full four-element gate",
@@ -1579,24 +1596,25 @@ pub(super) fn emit_projection_slices(
   {
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
-    float4 divided = args.input.Read(0, 0, slice) / divisor;
+    float4 divided = args.input.Read(row, 0, slice) / divisor;
     float4 gate = 1.0f / (1.0f + exp(-divided));
     result = divided * gate;
   }
-  args.normalized.Write(result, 0, 0, slice);
+  args.normalized.Write(result, row, 0, slice);
 "#
     } else {
-        "float4 divided = args.input.Read(0, 0, slice) / divisor;\n  args.normalized.Write(divided, 0, 0, slice);"
+        "float4 divided = args.input.Read(row, 0, slice) / divisor;\n  args.normalized.Write(divided, 0, 0, slice);"
     };
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
   int slice = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
   if (slice >= {slices}) return;
   float divisor = ucl::Reinterpret<uint, float>({divisor}u);
   {low_rank_write}
   if (slice == 0) {{
-    float4 y = args.input.Read(0, 0, {slices});
+    float4 y = args.input.Read(row, 0, {slices});
     float4 result;
     {{
       #pragma clang fp reassociate(off)
@@ -1605,19 +1623,19 @@ MAIN_FUNCTION($0) {{
       float4 gate = 1.0f / (1.0f + exp(-divided));
       result = gate * ucl::Reinterpret<uint, float>({multiplier}u);
     }}
-    args.gate.Write(result, 0, 0, 0);
+    args.gate.Write(result, row, 0, 0);
   }}
 }}
 "#
     );
     // The rewrite validates the adjacent, float4-aligned slices and both
-    // destinations. A single lane writes the four gate values.
+    // destinations. One lane per row writes its four gate values.
     unsafe {
         builder.shader(
             &source,
             &[(c"input", input)],
             &[(c"normalized", normalized), (c"gate", gate)],
-            Some([slices as u32, 1, 1]),
+            Some([slices as u32, rows as u32, 1]),
             Some([32, 1, 1]),
         )
     }

@@ -417,9 +417,11 @@ mod tests {
         rm.attributes.insert("keepdims".into(), Attribute::Int(0));
         mx.insert_node(rm);
         mx.add_output(out_m);
-        crate::drift::stream_writeback::FuseMix
-            .run(&mut mx, &PassContext::new())
-            .unwrap();
+        crate::drift::stream_writeback::FuseMix {
+            include_single_row: true,
+        }
+        .run(&mut mx, &PassContext::new())
+        .unwrap();
         mx.validate().unwrap();
         let mix_node = mx.node(mx.value(out_m).producer().unwrap());
         assert_eq!(mix_node.domain(), DRIFT_DOMAIN);

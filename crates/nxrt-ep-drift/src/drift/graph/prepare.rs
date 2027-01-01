@@ -238,10 +238,17 @@ pub(super) fn prepare<'g>(
             )
             .map_err(|error| invalid(format!("rewriting Drift stream writeback: {error}")))?;
         }
-        if std::env::var_os("NXRT_DRIFT_FUSE_STREAM_MIX").is_some() {
+        if fuse_writeback
+            && candidate
+                .nodes()
+                .values()
+                .any(|n| n.is_default_domain() && n.op_type == "ReduceMean")
+        {
             rewrite(
                 api,
-                &super::super::stream_writeback::FuseMix,
+                &super::super::stream_writeback::FuseMix {
+                    include_single_row: std::env::var_os("NXRT_DRIFT_FUSE_STREAM_MIX").is_some(),
+                },
                 &mut candidate,
                 &context,
             )
