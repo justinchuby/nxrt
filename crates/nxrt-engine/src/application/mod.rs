@@ -33,6 +33,7 @@ mod tensor_map;
 pub use registry::{TensorContract, TensorExecutor, TensorRegistry};
 pub use runner::{StreamRequest, StreamRun, StreamRunner};
 pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
+pub mod speculation;
 pub mod synthesis;
 pub mod text;
 pub mod transport;

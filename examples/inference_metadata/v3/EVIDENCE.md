@@ -92,6 +92,16 @@ and three during drain. On the host, the Rust `transducer_packet_parity`
 test also produced the same text at both packet sizes before and after
 the v3 migration. This checks the hop and padding policy.
 
+The [hybrid decoding test](../../../crates/nxrt-engine/src/application/speculation/tests.rs)
+loads example 20 unchanged with two synthetic Native graphs. The proposal
+graph returns three IDs. The verifier produces FP16 logits, appends IDs
+to separate key and value histories and preserves the linear and
+convolution inputs. Check all four successors after partial acceptance
+and the next prediction after correction. A separate pair with renamed
+programs compares full scores and history against token-by-token execution
+for zero, partial and full acceptance. Neither test uses Qwen weights.
+Examples 22 and 24 have negative export tests only.
+
 The [NeMo test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 runs `pcm_ctc_sample` with the [offline clip](../../../mobile/catalog/README.md#english-speech).
 It checks the expected transcript, half a second of silence, and replay.
@@ -125,8 +135,8 @@ one scalar per position. These results establish tensor behavior only.
 | [17-causal-convolution-recurrent](17-causal-convolution-recurrent.yaml) | `main` | Pass | `hybrid_linear_conv/step.onnx.textproto` | — | — | — |
 | [18-static-cache-indexed-scatter](18-static-cache-indexed-scatter.yaml) | `main` | Pass | `static_cache/decoder.onnx.textproto` | Pass | Pass | NumPy writes |
 | [19-operator-abi-comparison](19-operator-abi-comparison.yaml) | `main` | Pass | `operators/tensor_scatter.onnx.textproto` | — | — | — |
-| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `propose` | Pass | `qwen3_5_hybrid/draft_decoder.onnx.textproto` | — | — | — |
-| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `verify` | Pass | `qwen3_5_hybrid/target_decoder.onnx.textproto` | — | — | — |
+| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `propose` | Pass | `qwen3_5_hybrid/draft_decoder.onnx.textproto` | Pass | Pass | Three synthetic proposal IDs |
+| [20-qwen3_5-hybrid-speculative-decoding](20-qwen3_5-hybrid-speculative-decoding.yaml) | `verify` | Pass | `qwen3_5_hybrid/target_decoder.onnx.textproto` | Pass | Pass | Synthetic FP16 choices and four feedback tensors |
 | [21-shared-prefix-pixel-flow](21-shared-prefix-pixel-flow.yaml) | `main` | Pass | `policies/flow_schedule.onnx.textproto` | — | — | — |
 | [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `propose` | Pass | `exports/propose_with_embedding.onnx` | — | — | — |
 | [22-qwen3-chained-speculative-decoding](22-qwen3-chained-speculative-decoding.yaml) | `verify` | Pass | `exports/verify_with_hidden.onnx` | — | — | — |

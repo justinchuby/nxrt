@@ -29,6 +29,7 @@ mod tests;
 mod values;
 pub(crate) use tensor_feedback::FeedbackState;
 pub use tensor_feedback::TensorFeedback;
+pub(crate) use values::check as check_tensor;
 
 #[derive(Clone, Copy, Debug)]
 pub struct Budget {
@@ -72,6 +73,11 @@ impl Environment for NativeDrivers {
     fn driver(&self, contract: &str, view: &Interface, programs: &Names<Program>) -> Outcome<()> {
         if contract == nxrt_metadata::application::REGULAR_GRID {
             return Ok(());
+        }
+        if contract == SPECULATION {
+            return crate::application::speculation::Roles::read(view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Unavailable(format!("{e:#}")));
         }
         if contract == generation::CONTRACT {
             return crate::application::generation::support(view, programs);

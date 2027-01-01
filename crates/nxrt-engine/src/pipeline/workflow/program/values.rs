@@ -8,7 +8,7 @@ pub(super) fn extent(d: &Dim, symbols: &Names<usize>) -> Result<usize> {
         })?,
     })
 }
-pub(super) fn check(
+pub(crate) fn check(
     t: &TensorType,
     value: &Tensor,
     symbols: &mut Names<usize>,

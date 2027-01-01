@@ -3,6 +3,7 @@
 use super::classification::{self, ClassificationInterface, Classifier};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::speculation::{self, SpeculativeDecoder};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::text::{self, TextInterface, TextModel};
 use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPackage, interface};
@@ -40,6 +41,7 @@ pub enum Interface {
     Foreground(ForegroundInterface),
     Synthesis(SynthesisInterface),
     Text(TextInterface),
+    Speculation(Box<speculation::Roles>),
 }
 
 #[derive(Debug, Serialize)]
@@ -311,6 +313,8 @@ impl InspectedModel {
                     (name, 1, None)
                 } else if id == speech::CONTRACT {
                     (paired::ID, 1, None)
+                } else if id == nxrt_metadata::program::SPECULATION {
+                    (speculation::ID, 1, None)
                 } else if id == feedback::CONTRACT {
                     (feedback::ID, 1, None)
                 } else if id == transducer::CONTRACT {
@@ -360,6 +364,11 @@ impl InspectedModel {
                     if id == speech::CONTRACT {
                         return speech::Roles::read(view, &doc.programs)
                             .map(|roles| Interface::Speech(roles.profile.into()));
+                    }
+                    if id == nxrt_metadata::program::SPECULATION {
+                        return speculation::Roles::read(view, &doc.programs)
+                            .map(Box::new)
+                            .map(Interface::Speculation);
                     }
                     if id == feedback::CONTRACT {
                         use nxrt_metadata::program::resolve::Environment;
@@ -823,6 +832,27 @@ impl Selection {
         )
     }
 
+    pub fn prepare_speculation(mut self) -> Result<SpeculativeDecoder> {
+        let descriptor = self.model.descriptors.remove(self.index);
+        let Availability::NeedsPreparation {
+            io: Interface::Speculation(roles),
+        } = descriptor.availability
+        else {
+            bail!("select a speculative decoding interface")
+        };
+        let Source::Program(inspection) = self.model.package else {
+            bail!("select v3 programs")
+        };
+        let assembly =
+            ApplicationModel::assemble_program(*inspection, self.model.config, self.model.proofs)?;
+        roles.bind(
+            assembly,
+            &descriptor
+                .entry
+                .context("select a named speculation interface")?,
+        )
+    }
+
     pub fn prepare_text(self) -> Result<TextModel> {
         ensure!(
             self.descriptor().contract == text::ID,
@@ -1157,6 +1187,11 @@ impl InspectedModel {
     pub fn describe_json(&self) -> Result<String> {
         serde_json::to_string(self.descriptors())
             .context("serialize inspected application interfaces")
+    }
+
+    pub fn prepare_speculation(self) -> Result<SpeculativeDecoder> {
+        self.resolve(None, Some((speculation::ID, 1)))?
+            .prepare_speculation()
     }
 
     pub fn prepare_speech(self) -> Result<SpeechModel> {
