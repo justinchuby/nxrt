@@ -375,3 +375,56 @@ fn empty_past_cast_is_private_to_attention_only_on_the_initial_step() {
         assert!(packed_attention_casts(&graph).is_empty());
     }
 }
+
+#[test]
+fn published_recurrent_state_requires_a_compatible_reader() {
+    use nxrt_ir::{Attribute, NodeId, static_shape};
+
+    for rows in [1, 3] {
+        let mut graph = Graph::new();
+        graph.set_opset_import(String::new(), 29);
+        let mut state = || graph.create_value(DataType::Float32, static_shape([1, 1, 4, 4]));
+        let middle = state();
+        let last = state();
+        for (index, length) in [1, rows].into_iter().enumerate() {
+            let x = graph.create_value(DataType::Float32, static_shape([1, length, 4]));
+            let y = graph.create_value(DataType::Float32, static_shape([1, length, 4]));
+            graph.add_input(x);
+            let mut inputs = vec![Some(x); 3];
+            if index == 1 {
+                inputs.push(Some(middle));
+            }
+            let mut node = Node::new(
+                NodeId(index as u32),
+                "LinearAttention",
+                inputs,
+                vec![y, [middle, last][index]],
+            );
+            for name in ["q_num_heads", "kv_num_heads"] {
+                node.attributes.insert(name.into(), Attribute::Int(1));
+            }
+            node.attributes
+                .insert("update_rule".into(), Attribute::String(b"linear".to_vec()));
+            graph.insert_node(node);
+        }
+        graph.add_output(last);
+        let flat = |g: &Graph| {
+            recurrent_boundary_layouts(g, false)
+                .unwrap()
+                .contains_key(&middle)
+        };
+        assert!(!flat(&graph));
+        graph.add_output(middle);
+        // Without subgroups only single-token attention accepts a flat state.
+        assert_eq!(flat(&graph), rows == 1);
+        let copy = graph.create_value(DataType::Float32, static_shape([1, 1, 4, 4]));
+        graph.insert_node(Node::new(
+            NodeId(2),
+            "Identity",
+            vec![Some(middle)],
+            vec![copy],
+        ));
+        graph.add_output(copy);
+        assert!(!flat(&graph));
+    }
+}

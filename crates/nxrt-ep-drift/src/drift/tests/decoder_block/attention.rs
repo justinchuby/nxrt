@@ -256,7 +256,7 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
         for id in [y, next_y, next_state] {
             graph.add_output(id);
         }
-        let executable = crate::drift::graph::compile(&device, &graph)?;
+
         let mut qk_values = vec![0.0; key_width];
         qk_values[key_width - 1] = 1.0;
         let mut values = vec![
@@ -269,19 +269,34 @@ fn metal_v5_whole_graph_linear_attention_passes_state_between_nodes() -> anyhow:
             vec![0.; width],
             vec![0.; width * key_width],
         ];
-        host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &[5, 6, 7])?;
-        for lane in 0..width {
-            let first = 1. + values[1][lane] * 0.5;
-            let second = first * 0.25 + values[1][lane] * 0.5;
-            assert!((values[5][lane] - first).abs() < 1e-6);
-            assert!((values[6][lane] - second).abs() < 1e-6);
-            assert!((values[7][(key_width - 1) * width + lane] - second).abs() < 1e-6);
+        for publish in [false, true] {
+            let mut outputs = vec![5, 6, 7];
+            if publish {
+                graph.add_output(middle);
+                values.push(vec![0.; width * key_width]);
+                outputs.push(8);
+            }
+            for v in &mut values[5..] {
+                v.fill(f32::NAN);
+            }
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            host_run(&executable, &mut values, &[0, 1, 2, 3, 4], &outputs)?;
+            for lane in 0..width {
+                let first = 1. + values[1][lane] * 0.5;
+                let second = first * 0.25 + values[1][lane] * 0.5;
+                if publish {
+                    assert!((values[8][(key_width - 1) * width + lane] - first).abs() < 1e-6);
+                }
+                assert!((values[5][lane] - first).abs() < 1e-6);
+                assert!((values[6][lane] - second).abs() < 1e-6);
+                assert!((values[7][(key_width - 1) * width + lane] - second).abs() < 1e-6);
+            }
+            assert!(
+                values[7][..(key_width - 1) * width]
+                    .iter()
+                    .all(|value| *value == 1.0)
+            );
         }
-        assert!(
-            values[7][..(key_width - 1) * width]
-                .iter()
-                .all(|value| *value == 1.0)
-        );
     }
     Ok(())
 }
