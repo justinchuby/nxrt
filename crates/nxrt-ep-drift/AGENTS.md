@@ -51,7 +51,7 @@ Keep specialization and resident ownership in graph/execution.rs.
 
 Resolve competing candidates in discovery. Freeze ordered typed steps before
 binding. Keep operation-specific emission beside its rule family and reserve
-late contractions through optimizer Selection. Preserve fallbacks when a
+physical view ownership through optimizer Selection. Preserve fallbacks when a
 larger proposal is disabled. Check plan parity and actual emitted dispatches.
 
 ## Typed lowering
@@ -59,8 +59,10 @@ larger proposal is disabled. Check plan parity and actual emitted dispatches.
 Represent semantic contractions as versioned ONNX operators with explicit
 ports and checked attributes. Keep discovery records out of the executable
 schedule. Use the same typed decoder for reload and first compilation.
-Binding-dependent upgrades must recheck the original selection and publish
-the replacement signature. Never serialize a storage view or source arena ID.
+Keep the revision immutable in emission. Plan convolution prefixes and
+channel parts after token-major and recurrent winners. Check both switches
+with --channel-matrix and preserve live history on private replay.
+Never serialize a storage view or source arena ID.
 Drop the producing graph before exercising the serialized revision.
 
 Use `drift::rewrite::install` for independent graph replacements. Keep
@@ -166,7 +168,7 @@ current bindings. Test both cache results, a rejected second batch and
 retry, plus the separate-writer control.
 
 For private operators, check the effective domain opset after ONNX reload.
-Exercise the final revision after binding upgrades. Require the expected
+Serialize the planned revision before creating any physical bindings. Require the expected
 call, zero new source discoveries and numerical execution after reload.
 Keep export pruning and serialization out of normal compilation.
 
@@ -259,16 +261,16 @@ planning. Test the direct compiler and the Native wire inventory separately
 when a provider pass wraps a standard call in a Region. Check the effective
 domain revision because ONNX reload drops local node version hints.
 
-When adding a post-binding fixture, declare each expected source control
+When adding a private replay fixture, declare each expected source control
 and count in graph/replay/controls.rs. Keep required decoders invariant.
 Use the provider registry for source passes and compare committed plans.
 Include the exact fixture in the Metal CI replay list. Compare every
 optional call across enabled, individually disabled and reloaded plans.
-Pass mixed inputs via bound_with_inputs in logical port order. Rebuild
+Pass mixed inputs via planned_with_inputs in logical port order. Rebuild
 physical spans for each plan and validate any private status output
 before comparing public ports. Keep independent numerical references.
 
-Keep post-binding timing opt-in and test-only. Update the exact Metal
+Keep private replay timing opt-in and test-only. Update the exact Metal
 replay list and the replay log inventory together. Time synchronous
 execution separately from input preparation and validate every sample.
 Report the timing scope and slower variants alongside summaries.

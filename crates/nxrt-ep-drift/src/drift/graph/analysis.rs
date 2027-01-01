@@ -675,10 +675,7 @@ pub(super) fn flat_scatter_cache_layouts(graph: &Graph) -> Result<HashMap<ValueI
 
 // A unit-axis transpose preserves the contiguous prefix consumed by a
 // single-token convolution. Record the source before lowering Slice.
-pub(super) fn conv_input_prefix(
-    graph: &Graph,
-    slice: &Node,
-) -> Option<(NodeId, NodeId, ValueId, i32)> {
+pub(super) fn conv_input_prefix(graph: &Graph, slice: &Node) -> Option<(NodeId, NodeId, ValueId)> {
     if !crate::slice::is_slice(slice, graph.effective_opset(slice)?)
         || !slice.overload.is_empty()
         || slice.has_runtime_artifact()
@@ -702,7 +699,10 @@ pub(super) fn conv_input_prefix(
     let [end] = *constant_i64(graph, slice, 2).ok()?.as_slice() else {
         return None;
     };
-    if !(0 < channels && channels < full && usize::try_from(end).ok()? == channels)
+    if !(0 < channels
+        && channels < full
+        && i32::try_from(full).is_ok()
+        && usize::try_from(end).ok()? == channels)
         || graph.value(source).dtype() != DataType::Float32
         || graph.value(*prefix).dtype() != DataType::Float32
         || graph.outputs().contains(prefix)
@@ -750,7 +750,7 @@ pub(super) fn conv_input_prefix(
     if !spec.supports_single_token_prefix(taps) {
         return None;
     }
-    Some((*conv, *transpose, source, i32::try_from(full).ok()?))
+    Some((*conv, *transpose, source))
 }
 
 // A single-token convolution transposes only unit axes before its channel slices.

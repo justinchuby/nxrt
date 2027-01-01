@@ -22,6 +22,7 @@ pub(super) struct TokenMajorConv {
 mod combine_projections;
 mod gates;
 pub(crate) use gates::FuseGatedRms;
+mod channel_convs;
 mod linear_attention;
 mod pair_quantized;
 mod projections;
@@ -52,7 +53,6 @@ pub(super) enum Operation {
 
     Fixed(NodeId),
     SampleLogits,
-    ConvPrefix((NodeId, NodeId, ValueId, i32)),
     CausalConv,
     Recurrence,
     Attention(Box<crate::attention::AttentionSpec>),
@@ -67,7 +67,6 @@ pub(super) struct LoweringPlan<'g> {
     pub(super) layout: Layout<'g>,
 }
 pub(super) struct Layout<'g> {
-    pub(super) l2_sources: HashSet<ValueId>,
     pub(super) fused_visibility_bound: bool,
     pub(super) matcher: MatchSession<'g>,
     pub(super) recurrent_layouts: HashMap<ValueId, Tensor>,
@@ -80,7 +79,6 @@ pub(super) struct Layout<'g> {
     pub(super) gate_views: HashMap<ValueId, (ValueId, [i32; 2])>,
     pub(super) skipped_views: HashSet<NodeId>,
     pub(super) selection: selection::Selection<'g>,
-    pub(super) conv_norm_pairs: HashMap<[ValueId; 2], ([u32; 2], [ValueId; 2])>,
     pub(super) ordered_weight_layouts: HashMap<ValueId, Tensor>,
     pub(super) bounded_decode_keys: usize,
     pub(super) parallel_mask_bounds: bool,
@@ -129,7 +127,6 @@ impl<'g> Layout<'g> {
             }
         }
         Ok(Self {
-            l2_sources: Default::default(),
             fused_visibility_bound: Default::default(),
             matcher,
             recurrent_layouts: Default::default(),
@@ -142,7 +139,6 @@ impl<'g> Layout<'g> {
             gate_views: Default::default(),
             skipped_views: Default::default(),
             selection,
-            conv_norm_pairs: Default::default(),
             ordered_weight_layouts,
             bounded_decode_keys: Default::default(),
             parallel_mask_bounds: Default::default(),
@@ -778,16 +774,15 @@ pub(super) fn discover<'g>(
         #[cfg(feature = "fusion-ablation")]
         api,
     )?;
+    plan.channel_convs(
+        device_info,
+        #[cfg(feature = "fusion-ablation")]
+        api,
+    );
     plan.freeze()
 }
 impl<'g> Discovery<'g> {
     fn freeze(mut self) -> Result<LoweringPlan<'g>> {
-        self.layout.l2_sources = self
-            .projection
-            .l2_normalizations
-            .values()
-            .map(|op| op.x)
-            .collect();
         let positions = self.layout.selection.schedule();
         let order = std::mem::take(&mut self.order);
         let mut proposals: Vec<_> = order.iter().map(|_| None).collect();
@@ -1075,6 +1070,9 @@ impl<'g> Discovery<'g> {
             schedule.fixed(&mut signatures, id, op.into_node());
         }
 
+        for (id, call) in self.sequence.channel_convs.drain() {
+            schedule.fixed(&mut signatures, id, call);
+        }
         for (id, t) in self.sequence.token_major_convs.drain() {
             schedule.fixed(
                 &mut signatures,
@@ -1142,9 +1140,6 @@ impl<'g> Discovery<'g> {
         }
         if crate::sample_logits::accepts_graph(graph, node) {
             return Operation::SampleLogits;
-        }
-        if let Some(prefix) = conv_input_prefix(graph, node) {
-            return Operation::ConvPrefix(prefix);
         }
         let opset = graph.effective_opset(node).unwrap_or(0);
         if node.overload.is_empty() && !node.has_runtime_artifact() {

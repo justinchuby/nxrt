@@ -460,8 +460,8 @@ regional.rs verifies capture of the Add and Relu range on a real GPU.
    `nxrt-optimizer::selection`. Use the smallest applicable proof for each
    provider. Preserve provider-specific numerical and placement constraints.
 2. Keep the source revision immutable. Lower accepted Drift regions to
-   opset 1 nodes in `pkg.nxrt._private.drift` during planning or a binding-time upgrade. Keep typed
-   implementation details local. Expose external inputs and published results,
+   opset 1 nodes in `pkg.nxrt._private.drift` before binding. Keep physical
+   storage views in the emitter. Expose external inputs and published results,
    including secondary state outputs. Retain source operations on decline.
 3. Resolve revisions before choosing among implementations. Keep a provider's
    registration order deterministic. A rejected capability may fall through
@@ -1216,6 +1216,68 @@ comparison against the previous build remains separate.
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
 
+#### Drift stateful convolution planning (#6928 P3, P5)
+
+[Channel selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/channel_convs.rs)
+runs after token-major convolution and fused attention selection. A
+single-token convolution may read a wider row directly, publish three
+aligned channel ranges, or do both. The second proposal extends the
+first through Selection. A refusal leaves the prefix intact. The
+revision 1 ConvChannelParts signature records the prefix flag, ordered
+part layouts and live history. Binding can request a physical reshape
+but cannot add a call to the revision. Derive the paired normalization
+shortcut from the typed consumer and exclusive Q/K ports on each load.
+
+With the #7129 Metal backend and fusion-ablation, run the ignored
+`metal_reloaded_conv_parts_preserve_slice_order` and
+`metal_v5_whole_graph_causal_conv_state_stays_on_device` tests for
+private replay. The former also checks both contractions together
+with dilation 2 and a seven-buffer device limit that keeps only the
+prefix. `metal_v5_whole_graph_conv_la_gated_rms` checks that exposing
+raw Q prevents producer-side normalization when ConvLa is disabled.
+
+The public matrix uses a separate ONNX Concat, depthwise Conv and
+Slice reference for both output and state. Each combined case disables
+one rule and requires its sibling to remain active. The three parts
+have widths W, W and 2W and are published in V, Q, K order. Compare
+release plugins with fusion-ablation at 0668e88f3 (A) and this change
+(B), using one release nxrt-bench with ablate-drift. Exchange A and B
+for the reverse sweep.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_spatial_ablation.py --channel-matrix \
+  --bench "$BENCH" --baseline-library "$A" --library "$B" --runs 101
+```
+
+Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1. Each timing shows
+A / B in ms. Use five warmups per arm. The 101-call columns report
+medians of twelve process medians per build across three ABBA and
+three BAAB sweeps. The 501-call columns use four per build from one
+ABBA and one BAAB sweep. Single omits the sibling pattern. Both
+retains it under exact disable of the listed rule.
+
+| W | Control | Graph | Active 101 | Disabled 101 | Active 501 | Disabled 501 |
+|---:|---|---|---:|---:|---:|---:|
+| 4 | InputPrefix | Single | 0.4806 / 0.5493 | 0.5013 / 0.5576 | 0.3797 / 0.3773 | 0.3842 / 0.3826 |
+| 4 | InputPrefix | Both | 0.4756 / 0.4636 | 0.4864 / 0.4741 | 0.3755 / 0.3775 | 0.3791 / 0.3800 |
+| 4 | ChannelParts | Single | 0.4855 / 0.5352 | 0.5063 / 0.5532 | 0.3871 / 0.3878 | 0.3962 / 0.3952 |
+| 4 | ChannelParts | Both | 0.4593 / 0.4669 | 0.4688 / 0.4798 | 0.3769 / 0.3929 | 0.3904 / 0.4052 |
+| 128 | InputPrefix | Single | 0.4562 / 0.4468 | 0.4598 / 0.4538 | 0.3839 / 0.3847 | 0.3882 / 0.3868 |
+| 128 | InputPrefix | Both | 0.4414 / 0.4410 | 0.4439 / 0.4365 | 0.3767 / 0.3766 | 0.3817 / 0.3791 |
+| 128 | ChannelParts | Single | 0.4546 / 0.4718 | 0.4692 / 0.4803 | 0.3856 / 0.3854 | 0.3985 / 0.3972 |
+| 128 | ChannelParts | Both | 0.4399 / 0.4556 | 0.4535 / 0.4595 | 0.3739 / 0.3727 | 0.3870 / 0.3860 |
+
+All 256 process pairs matched the independent reference exactly and
+returned identical digests across builds and arms. Prebind hits equaled
+the run count with no misses, rebinds or evictions. The shortest
+standalone prefix rose 14.29% in the short series and fell 0.63% in
+the longer series. The largest active increase in the longer series
+was 4.25% for W=4 with both patterns under ChannelParts control. The
+disabled arm also rose 3.79%. The compiled plans and rule counts
+matched across builds. The measurements leave application latency and
+performance equivalence open.
+
 #### Drift ResizeConv planning (#6928 P3, P5)
 
 [Terminal selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_regions.rs)
@@ -1747,7 +1809,7 @@ Proposal ownership remains a separate Selection check.
 
 | Variable signature | Live consumer | Evidence |
 | --- | --- | --- |
-| RoutedExpert and SharedDown | [Expert](../../crates/nxrt-ep-drift/src/drift/graph/fixed/compound.rs) takes five or six base inputs and a complete shared triple when present | Drift post-binding Metal replay |
+| RoutedExpert and SharedDown | [Expert](../../crates/nxrt-ep-drift/src/drift/graph/fixed/compound.rs) takes five or six base inputs and a complete shared triple when present | Drift planned Metal replay |
 | LinearAttention | [State](../../crates/nxrt-ep-drift/src/drift/graph/fixed/sequence.rs) preserves parent holes and reads valid length, decay and RMS groups in schema order | Drift state and convolution replay |
 | Recurrent writers and Q8PairedRecurrentLayer | [Shape roles](../../crates/nxrt-ep-amdgpu/src/recurrent_region/proof/writer.rs) consume one slot per new literal and validate repeated roles. The [paired call](../../crates/nxrt-ep-amdgpu/src/recurrent_region/proof/paired_q8/wire.rs) requires twelve fixed inputs and three outputs | `recurrent_writers_reconstruct_state_and_shared_literals_after_reload` and `paired_q8_survives_reload_and_rechecks_owned_ports` |
 
@@ -2973,9 +3035,9 @@ tq run cargo test --lib -p nxrt-ep-drift --features fusion-ablation -- \
 
 The first three rows exercise serialization, source destruction, reload,
 direct compilation with a discovery counter and enabled/disabled execution.
-The last five rows cover 16 more signatures in
-[post-binding replay](../../crates/nxrt-ep-drift/src/drift/graph/replay.rs).
-With fusion-ablation enabled, the fixtures finish the revision after
+The last five rows cover additional signatures in
+[pre-binding replay](../../crates/nxrt-ep-drift/src/drift/graph/replay.rs).
+With fusion-ablation enabled, the fixtures finish a separate plan before
 physical binding, prune dead nodes for export, encode ONNX and release
 the source and compiler state. They require the named private call in the
 decoded model and check that compilation never enters source discovery.
@@ -2990,7 +3052,7 @@ attention inputs. Remaining unsupported mixed graphs still need planning.
 Serialization and export pruning are test-only.
 
 The [source control matrix](../../crates/nxrt-ep-drift/src/drift/graph/replay/controls.rs)
-runs before serialization in all 17 post-binding fixtures. Each arm
+runs before serialization for all 17 private signatures. Each arm
 compiles the same source with a fresh observed policy and the provider's
 pass registry. Each of 19 optional rules must produce the declared change
 count, zero changes when disabled, the corresponding skips and a distinct

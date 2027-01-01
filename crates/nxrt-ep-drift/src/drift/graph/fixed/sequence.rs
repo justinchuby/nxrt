@@ -86,6 +86,41 @@ impl Conv {
         }
         op.with_outputs(outputs)
     }
+    // This is a physical shortcut between two fully decoded calls. Derive
+    // it identically after reload. Any observable raw output needs the
+    // ordinary, separate paired normalization shader.
+    pub(in crate::drift::graph) fn paired_norms(
+        &self,
+        g: &Graph,
+        n: &Node,
+        subgroup: bool,
+        info: &ffi::NxrtDriftDeviceInfo,
+    ) -> Option<[u32; 2]> {
+        let [[_, a], [_, b], _] = self.parts?;
+        if !subgroup
+            || a != crate::causal_conv::NORMALIZATION_HEAD_WIDTH
+            || b != a
+            || !crate::drift::builder::supports_x(info, crate::causal_conv::NORMALIZATION_WORKGROUP)
+        {
+            return None;
+        }
+        let reader = |slot: usize| {
+            let v = n.outputs()[slot]?;
+            let uses = g.uses(v);
+            let [(id, port)] = uses.as_slice() else {
+                return None;
+            };
+            (*port as usize == slot && !nxrt_optimizer::selection::observable(g, v)).then_some(*id)
+        };
+        let id = reader(0)?;
+        if reader(1)? != id {
+            return None;
+        }
+        let Kernel::State(state) = super::select(g, g.node(id))? else {
+            return None;
+        };
+        state.convolution.is_none().then_some(state.pair)?
+    }
     pub(in crate::drift::graph) fn packed(
         g: &Graph,
         n: &Node,
@@ -220,7 +255,7 @@ impl Operator<'_> for Conv {
                 shapes.get(3).filter(|s| !s.is_empty()).map(Vec::as_slice),
             )
             .ok()?;
-        if b != 1 || channels != c {
+        if b != 1 || channels != c || (prefix && !spec.supports_single_token_prefix(shapes[1][2])) {
             return None;
         }
         if parts.is_none()

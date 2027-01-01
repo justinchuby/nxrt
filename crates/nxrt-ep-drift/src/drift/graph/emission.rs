@@ -23,7 +23,6 @@ struct Scratch {
     projection_views: HashMap<ValueId, (Value, [i32; 3])>,
     recurrent_value_views: HashMap<ValueId, ([i32; 3], bool)>,
     shared_mask_bounds: HashMap<ValueId, Value>,
-    conv_prefixes: HashMap<ValueId, (ValueId, Value)>,
     normalized: HashMap<ValueId, Value>,
     topk_index_limits: HashMap<ValueId, usize>,
     visibility_bounds: HashMap<ValueId, Value>,
@@ -146,7 +145,7 @@ impl<'g> Emitter<'g, '_> {
             Operation::CausalConv => self.causal_conv(id),
             Operation::Recurrence => self.recurrence(id, None),
             Operation::Attention(spec) => self.attention(id, *spec, None),
-            Operation::ConvPrefix(prefix) => self.conv_prefix(id, prefix),
+
             Operation::View => self.view(id),
             Operation::Layout => self.layout(id),
             Operation::Standard => self.operator(id),

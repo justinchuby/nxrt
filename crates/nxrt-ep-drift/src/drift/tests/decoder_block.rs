@@ -2289,7 +2289,7 @@ fn metal_v5_whole_graph_router_preserves_ties_and_denominator_floor() -> anyhow:
             graph.insert_node(node);
         }
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-        let graph = crate::drift::graph::replay::bound(graph, "NormalizedRouter")?;
+        let graph = crate::drift::graph::replay::planned(graph, "NormalizedRouter")?;
         let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut samples = vec![0.0; rows * 128];
         let mut expected_weights = vec![expected_weight; 4];
@@ -3963,7 +3963,7 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
         }
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
         let graph = if with_prefix {
-            crate::drift::graph::replay::bound(graph, "ConvInputPrefix")?
+            crate::drift::graph::replay::planned(graph, "ConvInputPrefix")?
         } else {
             graph
         };
@@ -5963,7 +5963,7 @@ fn check_writeback_grouped_rms(device: Option<&Device>) -> anyhow::Result<()> {
         return super::assert_single_shader(&g_wb);
     };
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let g_wb = crate::drift::graph::replay::bound(g_wb, "Writeback")?;
+    let g_wb = crate::drift::graph::replay::planned(g_wb, "Writeback")?;
     let exec_wb = crate::drift::graph::compile(device, &g_wb)?;
     let orig_v: Vec<f32> = (0..flat)
         .map(|i| ((i * 5 % 17) as f32 - 8.0) * 0.25)
@@ -7840,7 +7840,7 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
         .collect();
     let sc_gate_v = [0.75_f32];
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let g = crate::drift::graph::replay::bound_with_inputs(
+    let g = crate::drift::graph::replay::planned_with_inputs(
         g,
         "SharedDown",
         &[
@@ -8500,7 +8500,7 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
         return super::assert_single_shader(&g);
     };
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let g = crate::drift::graph::replay::bound(g, "LinearAttention")?;
+    let g = crate::drift::graph::replay::planned(g, "LinearAttention")?;
     let exec = crate::drift::graph::compile(&device, &g)?;
     let cxv: Vec<f32> = (0..total_ch)
         .map(|i| ((i * 7 % 19) as f32 - 9.0) * 0.08)
@@ -8814,7 +8814,7 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
     let wd_bytes = make_q4k(down_bytes, 23);
 
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let g_fused = crate::drift::graph::replay::bound_with_inputs(
+    let g_fused = crate::drift::graph::replay::planned_with_inputs(
         g_fused,
         "RoutedExpert",
         &[
@@ -9706,7 +9706,7 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             assert_eq!(matches, !shared);
             #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
             let graph = if !shared {
-                crate::drift::graph::replay::bound_with_inputs(
+                crate::drift::graph::replay::planned_with_inputs(
                     graph.clone(),
                     "StreamTail",
                     &[
@@ -10005,7 +10005,7 @@ fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
         return super::assert_single_shader(&graph);
     };
     #[cfg(feature = "fusion-ablation")]
-    let graph = crate::drift::graph::replay::bound(graph, "StreamProjectionSlices")?;
+    let graph = crate::drift::graph::replay::planned(graph, "StreamProjectionSlices")?;
     let fused = crate::drift::graph::compile(&device, &graph)?;
     let reference = crate::drift::graph::compile(&device, &observable)?;
     let mut values = vec![
@@ -12422,7 +12422,7 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
     use nxrt_ir::DeviceId;
     let cpu = DeviceId::cpu();
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let graph = crate::drift::graph::replay::bound_with_inputs(
+    let graph = crate::drift::graph::replay::planned_with_inputs(
         graph,
         "PackedRhsScores",
         &[
@@ -12556,7 +12556,7 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
     graph.insert_node(t_out);
 
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let graph = crate::drift::graph::replay::bound(graph, "TokenMajorConv")?;
+    let graph = crate::drift::graph::replay::planned(graph, "TokenMajorConv")?;
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let vsrc: Vec<f32> = (0..seq * channels)
         .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.1)
@@ -14131,7 +14131,7 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
             }
         }
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-        let graph = crate::drift::graph::replay::bound_with_inputs(
+        let graph = crate::drift::graph::replay::planned_with_inputs(
             graph,
             "SparseAttention",
             &[

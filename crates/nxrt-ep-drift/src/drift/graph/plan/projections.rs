@@ -263,10 +263,7 @@ impl Discovery<'_> {
                         })
                 };
                 if conv_normalization && private_input(q) && private_input(k) {
-                    self.layout.conv_norm_pairs.insert(
-                        [q.input, k.input],
-                        ([q.epsilon_bits, k.epsilon_bits], [q_output, k_output]),
-                    );
+                    self.sequence.conv_norm_pairs.insert([q.input, k.input]);
                 }
                 let q = (q.input, q.epsilon_bits, q_output);
                 let k = (k.input, k.epsilon_bits, k_output);

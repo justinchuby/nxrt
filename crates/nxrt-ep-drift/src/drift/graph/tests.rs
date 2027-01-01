@@ -3898,7 +3898,7 @@ fn metal_channels_last_filter_matches_reference() -> anyhow::Result<()> {
             .map(|i| ((i * 13 % 19) as f32 - 9.) / 8.)
             .collect();
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-        let g = crate::drift::graph::replay::bound(g, "Filter")?;
+        let g = crate::drift::graph::replay::planned(g, "Filter")?;
         let actual = run_static_metal(&g, &[&x, &w])?;
         let (oh, ow) = if transposed { (5, 11) } else { (3, 7) };
         let mut expected = vec![0f32; batch * oc * oh * ow];
@@ -4517,7 +4517,7 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
                     .to_le_bytes()
             })
             .collect::<Vec<_>>();
-        crate::drift::graph::replay::bound_with_inputs(
+        crate::drift::graph::replay::planned_with_inputs(
             mixed,
             "ResizeConv",
             &[&activations, &weights],
@@ -4560,7 +4560,7 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
                 assert_eq!(planned.num_nodes(), 2);
                 g
             } else if dtype == DataType::Float32 {
-                crate::drift::graph::replay::bound(g, "ResizeConv")?
+                crate::drift::graph::replay::planned(g, "ResizeConv")?
             } else {
                 let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(planned))?;
                 drop(program);
