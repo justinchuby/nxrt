@@ -50,7 +50,11 @@ Use `ablate --verify-reload` to qualify a serialized active graph after
 the control runs. Release the source session before loading its bytes.
 Disable optional graph rewrites on a fresh provider, keep physical
 selection active and require identical plans and all output bytes.
-Keep this stage outside warm and startup timing.
+Compare the top-level wiring after decode and again after session execution.
+Use encounter order for edge identity so generated names and arena
+renumbering preserve repeated inputs, holes and fanout. Check boundary
+tensor facts and initializer roles. Keep this stage outside warm and
+startup timing.
 
 Require committed changes for each credited rule, including grouped
 controls. A proposal can be rejected even when a sibling changes the plan.
