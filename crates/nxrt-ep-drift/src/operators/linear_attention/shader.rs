@@ -235,7 +235,7 @@ pub(super) fn recurrent_program(
     gates: GateInputs,
 ) -> Result<RecurrentProgram> {
     recurrent_program_with_gate_storage(
-        geometry, scale, gates, [None; 2], false, false, None, None, false,
+        geometry, scale, gates, [None; 2], false, 0, None, None, false,
     )
 }
 
@@ -254,7 +254,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     gates: GateInputs,
     [decay_storage, beta_storage]: [Option<GateStorage>; 2],
     flat_value: bool,
-    tiled_state: bool,
+    tiled_threads: u32,
     fused_gated_rms: Option<FusedGatedRmsShader>,
     fused_conv: Option<FusedConvShader>,
     valid_tokens: bool,
@@ -319,6 +319,7 @@ pub(super) fn recurrent_program_with_gate_storage(
     // An aligned flat FP32 state uses the same byte order on the host and
     // in a Drift buffer, avoiding host/device repacking on both decode and
     // simd_sum prefill.
+    let tiled_state = tiled_threads >= TILED_STATE_WORKGROUP;
     let prefill_simd_sum = tiled_state
         && sequence > 1
         && window == 0
@@ -916,7 +917,9 @@ MAIN_FUNCTION($0) {{
         // float4 loads (k4, q4) and owns 1 value slice (4 channels) in 16
         // state registers with zero threadgroup barriers. Uses flat_state so
         // past/present recurrent states stay zero-copy on Metal.
-        let sgs_per_wg = 2i32;
+        // Group adjacent slices so each key lane accesses nearby state
+        // vectors. The reduction within each SIMD group stays unchanged.
+        let sgs_per_wg = slices.min((tiled_threads / 32) as i32).min(8);
         let group = sgs_per_wg * 32;
         let workgroups = (slices + sgs_per_wg - 1) / sgs_per_wg;
         let beta_head_str = if beta == 2 { beta_head.as_str() } else { "0" };
@@ -1701,4 +1704,33 @@ MAIN_FUNCTION($0) {{
 }}
 "#
     )
+}
+
+#[test]
+fn prefill_dispatch_covers_partial_slice_groups() -> Result<()> {
+    for (limit, width, threads, groups) in [
+        (128, 132, 128, 9),
+        (256, 132, 256, 5),
+        (256, 128, 256, 4),
+        (256, 12, 96, 1),
+    ] {
+        let program = recurrent_program_with_gate_storage(
+            [1, 3, 2, 2, 4, 128, width, 1, 2, 1, 1, 1, 0, 0, 0],
+            1.0,
+            GateInputs {
+                groups: [1; 3],
+                beta_sigmoid: false,
+                decay_softplus: false,
+            },
+            [None; 2],
+            false,
+            limit,
+            None,
+            None,
+            true,
+        )?;
+        assert_eq!(program.workgroup, Some([threads, 1, 1]));
+        assert_eq!(program.grid, [threads as i32 * groups, 4, 1]);
+    }
+    Ok(())
 }

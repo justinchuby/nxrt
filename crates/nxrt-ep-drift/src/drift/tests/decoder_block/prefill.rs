@@ -462,14 +462,17 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let device = metal_device()?;
-    for (channels, k, masked_from) in [
-        (4096usize, 512usize, 2600usize),
-        (8192, 1024, 4100),
-        (65_536, 512, 65_536),
+    for (rows, channels, k, masked_from) in [
+        (1usize, 4096usize, 512usize, 2600usize),
+        (1, 8192, 1024, 4100),
+        (1, 65_536, 512, 65_536),
+        (2, 65_536, 64, 65_536),
+        (3, 65_537, 19, 64_000),
+        (4, 131_075, 20, 131_075),
     ] {
         let mut graph = ir();
         graph.set_opset_import(String::new(), 23);
-        let src_id = graph.create_value(DataType::Float32, static_shape([1, 1, channels]));
+        let src_id = graph.create_value(DataType::Float32, static_shape([1, rows, channels]));
         let k_id = graph.create_value(DataType::Int64, static_shape([1]));
         graph.set_initializer(
             k_id,
@@ -478,8 +481,8 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
                     .into(),
             ),
         );
-        let val_id = graph.create_value(DataType::Float32, static_shape([1, 1, k]));
-        let idx_id = graph.create_value(DataType::Int64, static_shape([1, 1, k]));
+        let val_id = graph.create_value(DataType::Float32, static_shape([1, rows, k]));
+        let idx_id = graph.create_value(DataType::Int64, static_shape([1, rows, k]));
         graph.add_input(src_id);
         graph.add_output(val_id);
         graph.add_output(idx_id);
@@ -497,27 +500,31 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
         let executable = crate::drift::graph::compile(&device, &graph)?;
         // Include exact ties and a masked -inf suffix to exercise tie-breaking
         // and multi-chunk bitonic rolling merges.
-        let scores: Vec<f32> = (0..channels)
+        let scores: Vec<f32> = (0..rows * channels)
             .map(|i| {
-                if i >= masked_from {
+                if i % channels >= masked_from {
                     f32::NEG_INFINITY
                 } else {
                     (((i * 97 + 13) % 251) as f32 - 125.0) * 0.25
                 }
             })
             .collect();
-        let mut order: Vec<usize> = (0..channels).collect();
-        order.sort_by(|&a, &b| scores[b].total_cmp(&scores[a]).then_with(|| a.cmp(&b)));
-        let expected_vals: Vec<f32> = order[..k].iter().map(|&i| scores[i]).collect();
-        let expected_idx: Vec<i64> = order[..k].iter().map(|&i| i as i64).collect();
-
+        let mut expected_vals = Vec::new();
+        let mut expected_idx = Vec::new();
+        for row in scores.chunks_exact(channels) {
+            let mut order: Vec<usize> = (0..channels).collect();
+            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
+            expected_vals.extend(order[..k].iter().map(|&i| row[i]));
+            expected_idx.extend(order[..k].iter().map(|&i| i as i64));
+        }
+        let count = rows * k;
         let bsrc = shared(&device, &scores)?;
-        let mut bval = device.allocate(k * 4, true)?;
-        let mut bidx = device.allocate(k * 8, true)?;
+        let mut bval = device.allocate(count * 4, true)?;
+        let mut bidx = device.allocate(count * 8, true)?;
         device.execute(&[Dispatch {
             executable: &executable,
             inputs: &[bsrc.span(0..scores.len() * 4)?],
-            outputs: &[bval.span(0..k * 4)?, bidx.span(0..k * 8)?],
+            outputs: &[bval.span(0..count * 4)?, bidx.span(0..count * 8)?],
         }])?;
         assert_eq!(
             max_abs_difference(bval.host_bytes()?, &expected_vals),
@@ -672,7 +679,11 @@ fn check_grouped_prefill(run_metal: bool) -> anyhow::Result<()> {
         api.test_workgroup_limit = bytes;
         crate::drift::graph::prepare(api, &build_graph(tokens))
     };
+    // Exercise both sides of the one-float4 exchange requirement while
+    // keeping the binned GEMM and parallel down mixture disabled.
     let routed = limited(14079)?;
+    let split = limited(16)?;
+    let combined = limited(15)?;
     let serial = limited(0)?;
     let kernel_single =
         crate::drift::graph::prepare(backend.primitive_api.clone(), &build_graph(1))?;
@@ -923,7 +934,12 @@ fn check_grouped_prefill(run_metal: bool) -> anyhow::Result<()> {
             &single.iter().copied().map(f64::from).collect::<Vec<_>>(),
         );
         check("prefill vs FP64", &batched, &reference);
-        for (label, kernel) in [("routed vs FP64", &routed), ("serial vs FP64", &serial)] {
+        for (label, kernel) in [
+            ("routed vs FP64", &routed),
+            ("split banks vs FP64", &split),
+            ("combined banks vs FP64", &combined),
+            ("serial vs FP64", &serial),
+        ] {
             let result = batch(kernel.as_ref(), ids, &vcoeffs)?;
             check(label, &result, &reference);
             if ids == &skipped {

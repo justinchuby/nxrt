@@ -661,14 +661,22 @@ pub(super) fn fast_q4k_swiglu(
     n: usize,
     k: usize,
     route_row: RouteRow,
-    sg_per_wg: usize,
+    kernel: super::Gate,
     skip: bool,
     fused_router: Option<(usize, usize, f32)>,
 ) -> String {
     let skip_row = if skip {
-        "if (expert < 0) { if (tid == 0) args.output.Write(float4(0.0f), row, 0, slice); return; }"
+        // In the split kernel both subgroups own the same output slice.
+        let writer = if kernel == super::Gate::SplitBanks {
+            "local"
+        } else {
+            "tid"
+        };
+        format!(
+            "if (expert < 0) {{ if ({writer} == 0) args.output.Write(float4(0.0f), row, 0, slice); return; }}"
+        )
     } else {
-        ""
+        String::new()
     };
     let blocks = k / 256;
     let total_pairs = blocks * 4;
@@ -762,10 +770,38 @@ pub(super) fn fast_q4k_swiglu(
 "#
         .to_owned()
     };
-    // Loop-order-flipped Q4_K SwiGLU matching `metal_q8_4col`: each word loads
-    // `xl`/`xh` once (only 2 float4 registers) and reuses them across all 4
-    // columns x 2 banks (8x reuse, zero barriers, zero threadgroup memory).
-    // Scales/mins are decoded after the 8-word dot loop to minimize live regs.
+    // Keep the lane-to-pair mapping identical. With separate banks each
+    // subgroup has half the dot accumulators. Both subgroups own the same
+    // route and slice, so bounds and skip returns are workgroup-uniform.
+    let (slice, dots, bank, finish) = if kernel == super::Gate::SplitBanks {
+        (
+            "ucl::GetGroupId<2>()",
+            4,
+            "sg == 0 ? w_gate : w_up",
+            r#"
+  threadgroup float4 partial;
+  if (local == 32) partial = gate_sum;
+  ucl::SyncThreads<WorkGroup, Local>();
+  if (local == 0) {
+    float4 up_sum = partial;"#,
+        )
+    } else {
+        let slice = if kernel == super::Gate::FourSubgroups {
+            "ucl::GetGroupId<2>() * 4 + sg"
+        } else {
+            "ucl::GetGroupId<2>()"
+        };
+        (
+            slice,
+            8,
+            "j < 4 ? w_gate : w_up",
+            r#"
+  float4 up_sum = float4(
+      ucl::SubGroupReduceAdd(acc[4]), ucl::SubGroupReduceAdd(acc[5]),
+      ucl::SubGroupReduceAdd(acc[6]), ucl::SubGroupReduceAdd(acc[7]));
+  if (tid == 0) {"#,
+        )
+    };
     format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -773,20 +809,15 @@ MAIN_FUNCTION($0) {{
   int tid = local & 31;
   int sg = local >> 5;
   int row = ucl::GetGlobalId<1>();
-  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;{expert_prelude}
+  int slice = {slice};{expert_prelude}
   {skip_row}
   int token = {token};
   int base_col = slice * 4;
-  int c0 = base_col;
-  int c1 = min(base_col + 1, {last_col});
-  int c2 = min(base_col + 2, {last_col});
-  int c3 = min(base_col + 3, {last_col});
   device const uchar* w_gate =
       reinterpret_cast<device const uchar*>(args.weights.GetHandle()) + expert * {bytes};
   device const uchar* w_up =
       reinterpret_cast<device const uchar*>(args.up_weights.GetHandle()) + expert * {bytes};
-  float g0 = 0.0f, g1 = 0.0f, g2 = 0.0f, g3 = 0.0f;
-  float u0 = 0.0f, u1 = 0.0f, u2 = 0.0f, u3 = 0.0f;
+  float acc[{dots}] = {{}};
   for (int idx = tid; idx < {total_pairs}; idx += 32) {{
     int block = idx / 4;
     int pair = idx % 4;
@@ -794,69 +825,43 @@ MAIN_FUNCTION($0) {{
     int hi_pair = pair >= 2 ? 1 : 0;
     int x_base = block * 64 + pair * 16;
     int q_off = 16 + pair * 32;
-    device const uchar* pg0 = w_gate + (c0 * {blocks} + block) * 144;
-    device const uchar* pg1 = w_gate + (c1 * {blocks} + block) * 144;
-    device const uchar* pg2 = w_gate + (c2 * {blocks} + block) * 144;
-    device const uchar* pg3 = w_gate + (c3 * {blocks} + block) * 144;
-    device const uchar* pu0 = w_up + (c0 * {blocks} + block) * 144;
-    device const uchar* pu1 = w_up + (c1 * {blocks} + block) * 144;
-    device const uchar* pu2 = w_up + (c2 * {blocks} + block) * 144;
-    device const uchar* pu3 = w_up + (c3 * {blocks} + block) * 144;
-    device const uint* qg0 = reinterpret_cast<device const uint*>(pg0 + q_off);
-    device const uint* qg1 = reinterpret_cast<device const uint*>(pg1 + q_off);
-    device const uint* qg2 = reinterpret_cast<device const uint*>(pg2 + q_off);
-    device const uint* qg3 = reinterpret_cast<device const uint*>(pg3 + q_off);
-    device const uint* qu0 = reinterpret_cast<device const uint*>(pu0 + q_off);
-    device const uint* qu1 = reinterpret_cast<device const uint*>(pu1 + q_off);
-    device const uint* qu2 = reinterpret_cast<device const uint*>(pu2 + q_off);
-    device const uint* qu3 = reinterpret_cast<device const uint*>(pu3 + q_off);
+    device const uchar* ptrs[{dots}];
+    for (int j = 0; j < {dots}; ++j) {{
+      int col = min(base_col + (j & 3), {last_col});
+      device const uchar* weights = {bank};
+      ptrs[j] = weights + (col * {blocks} + block) * 144;
+    }}
     float4 sl = float4(0.0f);
     float4 sh = float4(0.0f);
-    float dlg0 = 0.0f, dlg1 = 0.0f, dlg2 = 0.0f, dlg3 = 0.0f;
-    float dhg0 = 0.0f, dhg1 = 0.0f, dhg2 = 0.0f, dhg3 = 0.0f;
-    float dlu0 = 0.0f, dlu1 = 0.0f, dlu2 = 0.0f, dlu3 = 0.0f;
-    float dhu0 = 0.0f, dhu1 = 0.0f, dhu2 = 0.0f, dhu3 = 0.0f;
+    float dls[{dots}] = {{}};
+    float dhs[{dots}] = {{}};
     for (int w = 0; w < 8; ++w) {{
       float4 xl = args.x.Read(token, 0, x_base + w);
       float4 xh = args.x.Read(token, 0, x_base + 8 + w);
       sl += xl;
       sh += xh;
-      uint q;
-      q = qg0[w]; dlg0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qg1[w]; dlg1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qg2[w]; dlg2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qg3[w]; dlg3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhg3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qu0[w]; dlu0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qu1[w]; dlu1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qu2[w]; dlu2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-      q = qu3[w]; dlu3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dhu3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      for (int j = 0; j < {dots}; ++j) {{
+        uint q = reinterpret_cast<device const uint*>(ptrs[j] + q_off)[w];
+        dls[j] += dot(xl, float4(as_type<uchar4>(q) & uchar4(15)));
+        dhs[j] += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+      }}
     }}
     float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
     float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);
     uint shift = uint(s_off) * 8u;
-    device const uchar* ptrs[8] = {{pg0, pg1, pg2, pg3, pu0, pu1, pu2, pu3}};
-    float dls[8] = {{dlg0, dlg1, dlg2, dlg3, dlu0, dlu1, dlu2, dlu3}};
-    float dhs[8] = {{dhg0, dhg1, dhg2, dhg3, dhu0, dhu1, dhu2, dhu3}};
-    float res[8];
-    for (int k = 0; k < 8; ++k) {{
+    for (int k = 0; k < {dots}; ++k) {{
       uint4 hdr = uint4(*reinterpret_cast<device const packed_uint4*>(ptrs[k]));
       half2 dm = as_type<half2>(hdr.x);
       float d = float(dm.x);
       float dmin = float(dm.y);
       {Q4K_SCALE_PAIR}
-      res[k] = fma(d * float(sc0), dls[k], -dmin * float(m0) * sum_lo)
+      acc[k] += fma(d * float(sc0), dls[k], -dmin * float(m0) * sum_lo)
              + fma(d * float(sc1), dhs[k], -dmin * float(m1) * sum_hi);
     }}
-    g0 += res[0]; g1 += res[1]; g2 += res[2]; g3 += res[3];
-    u0 += res[4]; u1 += res[5]; u2 += res[6]; u3 += res[7];
   }}
   float4 gate_sum = float4(
-      ucl::SubGroupReduceAdd(g0), ucl::SubGroupReduceAdd(g1),
-      ucl::SubGroupReduceAdd(g2), ucl::SubGroupReduceAdd(g3));
-  float4 up_sum = float4(
-      ucl::SubGroupReduceAdd(u0), ucl::SubGroupReduceAdd(u1),
-      ucl::SubGroupReduceAdd(u2), ucl::SubGroupReduceAdd(u3));
-  if (tid == 0) {{
+      ucl::SubGroupReduceAdd(acc[0]), ucl::SubGroupReduceAdd(acc[1]),
+      ucl::SubGroupReduceAdd(acc[2]), ucl::SubGroupReduceAdd(acc[3]));{finish}
     float4 result;
     for (int lane = 0; lane < 4; ++lane) {{
       float gate = gate_sum[lane];
