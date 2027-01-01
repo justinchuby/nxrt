@@ -969,3 +969,39 @@ baseline. Keep the original kernel. To check future changes, run the
 ignored Metal test `metal_v5_whole_graph_q8_short_and_multirow_projection`.
 It compares against unpacked dots with and without bias, including
 a partial split-K iteration and a padded final column slice.
+
+### Connected proposals after the projection and recurrent fusions
+
+Repeat the same-binary comparison after the kernel changes, using the
+raw greedy prompt and both recommended chat profiles above. Set
+`--spec-type mtp --spec-draft-max K` with the BF16 sidecar. Compare
+`NXRT_DEVICE_TOKEN_LOOP=0` and `NXRT_DEVICE_TOKEN_LOOP=K` for each cap.
+Keep adaptive width enabled. Each row uses two processes with the same
+binary, 12 warm Function samples apiece, alternating with Inline.
+Rates exclude the first publication. Times are medians in ms.
+
+| Cap | Profile | Off → enabled (tok/s) | First publication | Total | Accepted |
+| ---: | --- | ---: | ---: | ---: | ---: |
+| 2 | Greedy | 152.19 → 156.89 | 49.22 → 49.50 | 673.80 → 655.09 | 56/73 |
+| 2 | Thinking | 142.44 → 147.20 | 107.42 → 108.05 | 774.90 → 753.28 | 55/73 |
+| 2 | Non-thinking, fallback | 114.52 → 115.14 | 110.24 → 110.46 | 940.55 → 935.56 | 46/78 |
+| 3 | Greedy | 161.15 → 166.61 | 49.17 → 49.25 | 638.68 → 619.43 | 64/86 |
+| 3 | Thinking | 125.27 → 130.04 | 107.90 → 108.15 | 866.04 → 838.85 | 56/97 |
+| 3 | Non-thinking, fallback | 138.37 → 138.65 | 109.02 → 109.14 | 795.53 → 793.66 | 61/92 |
+
+All pairs matched 96 IDs, publication boundaries and proposal counts.
+The cap-two Thinking baseline was repeated after a competing build
+(112.76 tok/s, IQR 105.31–119.73). The isolated pair above had IQRs
+141.95–142.72 and 147.05–147.41. At this revision both non-thinking
+rows still used separate proposals because of presence processing.
+Their small differences give no evidence for the connected path.
+Cap three gained 3.39% on greedy and 3.81% on Thinking, where the
+lower acceptance fraction still made cap two faster overall.
+
+In a separate six-token greedy timing run, the three proposals plus
+four-row verification ran in a single 1,703-node graph with 19 command
+buffers and median GPU time 15.389 ms across 26 calls. This includes
+proposal work. Compare standalone verification timings separately.
+The graph shares proposal weights and exposes only the anchor state
+and tentative IDs alongside target outputs. Keep this opt-in while
+cold profile cost, memory pressure and longer contexts remain untested.

@@ -1,5 +1,5 @@
 //! Compose fixed-state proposals with verification. Each component keeps its
-//! own symbol scope and the two proposal steps share one initializer table.
+//! own symbol scope and all proposal steps share one initializer table.
 use super::*;
 use device_sampler::transition::{TOKEN, append, selection_graph};
 use nxrt_ir::{Attribute, Dim, Graph, Node, NodeId, TensorData, ValueId, WeightRef, static_shape};
@@ -156,11 +156,13 @@ pub(super) fn compose(
     let seed = input(&src, peer.token)?;
     let anchor = last(&mut g, first[&seed], minus, "__nxrt_peer_anchor")?;
     let mut tokens = vec![anchor, first[&feedback]];
-    if plan.rows == 3 {
+    let mut previous = first;
+    for step in 1..plan.rows - 1 {
+        let prefix = step_prefix(step);
         let mut map = src
             .initializers()
             .keys()
-            .map(|&id| (id, first[&id]))
+            .map(|&id| (id, previous[&id]))
             .collect::<HashMap<_, _>>();
         for (output, past) in peer.states {
             let before = input(&src, past)?;
@@ -170,19 +172,19 @@ pub(super) fn compose(
                     && src.value(before).shape() == src.value(after).shape(),
                 "proposal feedback needs fixed state"
             );
-            map.insert(before, first[&after]);
+            map.insert(before, previous[&after]);
         }
-        map.insert(seed, first[&feedback]);
+        map.insert(seed, previous[&feedback]);
         let h = last(
             &mut g,
-            first[&port(&src, &outputs, activation)?],
+            previous[&port(&src, &outputs, activation)?],
             minus,
-            "__nxrt_peer_hidden",
+            &format!("__nxrt_peer_hidden_{step}"),
         )?;
         map.insert(input(&src, hidden)?, h);
-        let second = copy_step(&mut g, &src, map, SECOND)?;
-        tokens.push(second[&feedback]);
-        out.push(second[&port(&src, &outputs, TOKEN)?]);
+        previous = copy_step(&mut g, &src, map, &prefix)?;
+        tokens.push(previous[&feedback]);
+        out.push(previous[&port(&src, &outputs, TOKEN)?]);
     }
     let ids = input(&g, target.token)?;
     let proposals = input(&g, DRAFT)?;
@@ -213,19 +215,33 @@ pub(crate) fn check(
             max_inline_bytes: 256,
         });
         let token = b.input("ids", DataType::Int64, static_shape([1, rows]))?;
-        let bins = b.input("bins", DataType::Float32, static_shape([1, 1, 8]))?;
+        let bins = b.input("bins", DataType::Float32, static_shape([1, 1, 32]))?;
         let offset = b.input("offset", DataType::Float32, static_shape([1, rows, 1]))?;
+        let past = if feedback {
+            Some(b.input("past", DataType::Float32, static_shape([1, 1, 1]))?)
+        } else {
+            None
+        };
         let mut op = b.ops();
         let f = op.cast(&token, DataType::Float32)?;
         let x = op.reshape_to(&f, &[1, rows as i64, 1])?;
         let next = op.add(&x, &offset)?;
+        let next = if let Some(past) = &past {
+            op.add(&next, past)?
+        } else {
+            next
+        };
         let delta = op.sub(&bins, &next)?;
         let mag = op.unary("Abs", &delta)?;
         let scores = op.unary("Neg", &mag)?;
-        let state = op.onnx("Mul", &[(&offset).into(), Input::F32(1.)], &[])?;
+        let state = op.onnx("Add", &[(&offset).into(), Input::F32(1.)], &[])?;
         b.output("scores", &scores)?;
-        if feedback {
+        if let Some(past) = past {
             b.output("hidden", &state)?;
+            let present = b
+                .ops()
+                .onnx("Add", &[(&past).into(), Input::F32(1.)], &[])?;
+            b.output("present", &present)?;
         }
         Ok(b.finish()?)
     };
@@ -235,29 +251,37 @@ pub(crate) fn check(
         scores: "scores",
         states: &states,
     };
-    for rows in [2, 3] {
+    let links = HashMap::from([("present".to_owned(), "past".to_owned())]);
+    let peer = Ports {
+        states: &links,
+        ..ports
+    };
+    for rows in [2, 3, 4, 5] {
         let graph = compose(
             component(rows, false)?,
             component(1, true)?,
             &ports,
-            &ports,
+            &peer,
             Plan {
                 presence_slots: 0,
                 rows,
-                vocab: 8,
+                vocab: 32,
                 policy: None,
             },
             "offset",
             "hidden",
         )?;
         let mut session = prepare(graph)?;
-        let bins = Tensor::from_f32(&[1, 1, 8], &[0., 1., 2., 3., 4., 5., 6., 7.])?;
+        let bins = Tensor::from_f32(&[1, 1, 32], &std::array::from_fn::<_, 32, _>(|i| i as f32))?;
         let seed = Tensor::from_i64(&[1, 1], &[1])?;
         let offset = Tensor::from_f32(&[1, 1, 1], &[1.])?;
+        let past = Tensor::from_f32(&[1, 1, 1], &[0.])?;
         for rejected in 0..rows {
-            let mut deltas = vec![1.; rows];
+            // Each step advances both hidden feedback and the fixed state.
+            let expected = [2_i64, 5, 10, 17, 26];
+            let mut deltas = (0..rows).map(|i| (2 * i + 1) as f32).collect::<Vec<_>>();
             if rejected < rows - 1 {
-                deltas[rejected] = 2.;
+                deltas[rejected] += 1.;
             }
             let shifts = Tensor::from_f32(&[1, rows, 1], &deltas)?;
             let mut feeds = vec![
@@ -266,21 +290,25 @@ pub(crate) fn check(
                 ("__nxrt_peer_a_bins", &bins),
                 ("__nxrt_peer_a_ids", &seed),
                 ("__nxrt_peer_a_offset", &offset),
+                ("__nxrt_peer_a_past", &past),
             ];
-            if rows == 3 {
-                feeds.push(("__nxrt_peer_b_bins", &bins));
-            }
+            let names: Vec<_> = (1..rows - 1)
+                .map(|i| format!("{}bins", step_prefix(i)))
+                .collect();
+            feeds.extend(names.iter().map(|n| (n.as_str(), &bins)));
             let result = session.run(&feeds)?;
             assert_eq!(
                 result[0].to_vec_i64(),
                 [
                     rejected as i64,
-                    (2 + rejected + usize::from(rejected < rows - 1)) as i64
+                    expected[rejected] + i64::from(rejected < rows - 1)
                 ]
             );
             assert_eq!(result[1].to_vec_i64(), [2]);
-            if rows == 3 {
-                assert_eq!(result[3].to_vec_i64(), [3]);
+            assert_eq!(result.len(), rows + 2);
+            assert_eq!(result[3].to_vec_f32(), [1.]);
+            for step in 1..rows - 1 {
+                assert_eq!(result[3 + step].to_vec_i64(), [expected[step]]);
             }
         }
     }
