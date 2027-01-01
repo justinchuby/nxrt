@@ -462,3 +462,24 @@ The joined graph therefore saves a logits round trip but was slower
 on this sample. In a separate eight-token Metal trace, the joined
 three-row target used 9,360 Host input bytes and measured 13.05 ms median
 GPU time across 52 calls. A single draft forward measured 1.44 ms.
+
+## Wide boolean mask reductions
+
+For a large contiguous FP32 vector produced by casting a boolean mask,
+Drift can compute a maximum over complete tiles and then over their
+maxima. The cast proves that every input is exactly zero or one, so the
+extra reduction preserves the result. General FP32 maxima retain their
+existing evaluation order.
+
+Using the raw greedy completion and cap two above, a six-token timing
+run reduced the median GPU duration of a single draft from 1.421 ms to
+1.341 ms and three-row verification from 11.463 ms to 11.239 ms. Each
+measurement covers 104 single drafts and 52 verification calls. The
+96-token benchmark with timing disabled went from 137.96 to 140.09 tok/s
+(738.55 to 728.07 ms total). IDs, publication boundaries and 56/73
+acceptances over 39 verification calls matched. These small differences
+do not establish a speedup across devices or prompts.
+
+With the recommended chat sampling profiles and cap two, thinking
+measured 130.27 tok/s and non-thinking 105.30 tok/s. Both reproduced
+the earlier token IDs, publication boundaries and acceptance counts.

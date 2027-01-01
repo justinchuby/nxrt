@@ -234,6 +234,29 @@ MAIN_FUNCTION($0) {{
     Ok(product[0].clone())
 }
 
+// Only a BOOL cast proves an exact 0/1 domain. Reassociating a general
+// FP32 maximum could change NaN propagation or the sign of zero.
+pub(super) fn wide_mask_tiles(
+    graph: &Graph,
+    data: ValueId,
+    shape: [i32; 4],
+    mask: u32,
+) -> Option<[i32; 4]> {
+    const TILE: i32 = 256;
+    let [1, 1, 1, columns] = shape else {
+        return None;
+    };
+    if mask != 8 || columns < TILE * TILE || columns % TILE != 0 {
+        return None;
+    }
+    let cast = graph.node(graph.value(data).producer()?);
+    (cast.is_default_domain()
+        && cast.op_type == "Cast"
+        && cast.overload.is_empty()
+        && graph.value(cast.input_values().next()?).dtype() == DataType::Bool)
+        .then_some([1, 1, columns / TILE, TILE])
+}
+
 pub(super) fn emit(
     graph: &Graph,
     builder: &mut Builder,
@@ -526,6 +549,17 @@ pub(super) fn emit(
                 builder.reduce(crate::drift::builder::Reduction::Sum, &square, mask)?
             } else if spec.graph_l2() {
                 emit_graph_reduce_l2(builder, &prepared, mask)?
+            } else if subgroup
+                && matches!(
+                    spec.graph_primitive(),
+                    Some(crate::drift::builder::Reduction::Max)
+                )
+                && let Some(shape) = wide_mask_tiles(graph, data, prepared.shape(), mask)
+            {
+                // Each width position reduces a contiguous tile independently.
+                let tiles = builder.reshape(&prepared, shape)?;
+                let partial = builder.reduce(crate::drift::builder::Reduction::Max, &tiles, 8)?;
+                builder.reduce(crate::drift::builder::Reduction::Max, &partial, 4)?
             } else {
                 builder.reduce(
                     spec.graph_primitive().expect("admitted primitive"),
