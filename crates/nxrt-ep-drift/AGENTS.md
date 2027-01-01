@@ -278,7 +278,10 @@ when a provider pass wraps a standard call in a Region. Check the effective
 domain revision because ONNX reload drops local node version hints.
 
 When adding a private replay fixture, declare each expected source control
-and count in graph/replay/controls.rs. Keep required decoders invariant.
+and count in graph/replay/controls.rs and scripts/check_drift_replay.py.
+Run mandatory affine decoders through typed GraphKernel bindings for
+both policies and reload. Verify exact narrow outputs, failed index
+isolation and retry. Never report a required rule as disabled.
 Use the provider registry for source passes and compare committed plans.
 Include the exact fixture in the Metal CI replay list. Compare every
 optional call across enabled, individually disabled and reloaded plans.

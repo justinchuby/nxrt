@@ -24,6 +24,7 @@ impl Emitter<'_, '_> {
             plan,
             &mut self.builder,
             &mut self.inputs.values,
+            self.device_info,
             self.plan.subgroup,
         )?;
         self.inputs.values.insert(plan.output, value);

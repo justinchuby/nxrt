@@ -83,6 +83,7 @@ pub(super) fn emit(
     p: fixed::banks::Table,
     builder: &mut Builder,
     values: &mut HashMap<ValueId, Value>,
+    device: &ffi::NxrtDriftDeviceInfo,
     subgroup: bool,
 ) -> Result<Value> {
     let a = logical_shape(g, p.input)?;
@@ -131,11 +132,8 @@ pub(super) fn emit(
         .into_iter()
         .zip(&inputs)
         .collect::<Vec<_>>();
-    let use_matrix = matrix_eligible(rows, n, k, p.group_width)
-        && builder.supports_tensor_ops()?
-        && builder.supports_x_workgroup(128)?
-        && builder.max_workgroup_bytes()? >= 4096;
-    if use_matrix {
+    let variant = ProjectionKernel::select(device, subgroup, rows, n, k, p.group_width);
+    if variant == ProjectionKernel::Matrix {
         let source = matrix_shader(geo, p, elem);
         // SAFETY: one workgroup owns each 32x32 output tile. Bounds mask
         // both tails and the full depth tiles fit the validated input spans.
@@ -150,7 +148,7 @@ pub(super) fn emit(
         };
         return Ok(result[0].clone());
     }
-    let lanes = if subgroup && builder.supports_x_workgroup(32)? {
+    let lanes = if variant == ProjectionKernel::Subgroup {
         32
     } else {
         1
@@ -247,6 +245,43 @@ fn projection_tile(rows: usize) -> (usize, usize) {
     let groups = rows.div_ceil(5);
     let tile = rows.div_ceil(groups);
     (tile, rows - (groups - 1) * tile)
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum ProjectionKernel {
+    Matrix,
+    Subgroup,
+    Scalar,
+}
+
+impl ProjectionKernel {
+    fn select(
+        device: &ffi::NxrtDriftDeviceInfo,
+        subgroup: bool,
+        rows: usize,
+        cols: usize,
+        depth: usize,
+        group: usize,
+    ) -> Self {
+        use crate::drift::builder::supports_x;
+        use ProjectionKernel::*;
+        // Re-evaluate against the compiling device. The serialized table
+        // describes the arithmetic, not the Metal workgroup or tile size.
+        *nxrt_ep_api::registry::select_kernel(&[Matrix, Subgroup, Scalar], |candidate| {
+            match candidate {
+                Matrix => {
+                    matrix_eligible(rows, cols, depth, group)
+                        && device.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS) != 0
+                        && supports_x(device, 128)
+                        && device.max_workgroup_bytes >= 1024 * 4
+                }
+                Subgroup => subgroup && supports_x(device, 32),
+                Scalar => true,
+            }
+        })
+        .expect("scalar projection has no tile requirements")
+        .implementation
+    }
 }
 
 fn matrix_eligible(rows: usize, cols: usize, depth: usize, group: usize) -> bool {
@@ -651,6 +686,32 @@ mod tests {
         assert!(matrix_eligible(33, 37, 192, 64));
     }
 
+    #[test]
+    fn affine_projection_reselects_at_device_boundaries() {
+        use ProjectionKernel::*;
+        let mut info = ffi::NxrtDriftDeviceInfo {
+            capabilities: u64::from(ffi::NXRT_DRIFT_FFI_TENSOR_OPS),
+            subgroup_width: 32,
+            max_threads_per_group: 128,
+            max_group_size: [128, 1, 1],
+            max_workgroup_bytes: 4096,
+            max_buffer_arguments: 31,
+        };
+        let pick =
+            |info: &ffi::NxrtDriftDeviceInfo| ProjectionKernel::select(info, true, 33, 37, 192, 64);
+        assert_eq!(pick(&info), Matrix);
+        info.max_workgroup_bytes -= 1;
+        assert_eq!(pick(&info), Subgroup);
+        info.max_workgroup_bytes += 1;
+        info.max_threads_per_group = 127;
+        assert_eq!(pick(&info), Subgroup);
+        info.max_threads_per_group = 128;
+        info.capabilities = 0;
+        assert_eq!(pick(&info), Subgroup);
+        info.max_group_size[0] = 31;
+        assert_eq!(pick(&info), Scalar);
+    }
+
     #[cfg(target_os = "macos")]
     #[test]
     fn one_shader_consumes_packed_words_for_decode_and_prefill() -> anyhow::Result<()> {
@@ -667,10 +728,117 @@ mod tests {
     }
 
     #[cfg(target_os = "macos")]
+    fn check_narrow_output(
+        kernel: &GraphKernel,
+        inputs: &[TensorView],
+        dtype: DataType,
+        shape: &[usize],
+        expected: Option<&[u16]>,
+        label: &str,
+        time_case: bool,
+    ) -> anyhow::Result<()> {
+        use nxrt_ep_api::DevicePtrMut;
+        use nxrt_ir::{DeviceId, compute_contiguous_strides};
+        let count = shape.iter().product::<usize>();
+        let strides = compute_contiguous_strides(shape).unwrap();
+        #[cfg(feature = "fusion-ablation")]
+        let runs = if time_case {
+            super::replay::runs().unwrap_or(0)
+        } else {
+            0
+        };
+        #[cfg(not(feature = "fusion-ablation"))]
+        let runs = 0usize;
+        let warm = if runs > 0 {
+            5
+        } else if time_case {
+            2
+        } else {
+            1
+        };
+        let mut samples = Vec::with_capacity(runs);
+        let mut out = vec![0xdead_u16; count + 1];
+        for i in 0..warm + runs {
+            out.fill(0xdead);
+            let mut outputs = [TensorMut::new(
+                DevicePtrMut(out.as_mut_ptr().cast()),
+                dtype,
+                shape,
+                &strides,
+                DeviceId::cpu(),
+            )];
+            let start = std::time::Instant::now();
+            let result = kernel.execute(inputs, &mut outputs);
+            let elapsed = start.elapsed().as_nanos();
+            assert_eq!(out[count], 0xdead, "{label} wrote past the logical output");
+            let Some(reference) = expected else {
+                assert!(
+                    matches!(result, Err(nxrt_ep_api::EpError::InvalidTensorData { .. })),
+                    "{label} invalid IDs: {result:?}"
+                );
+                assert!(
+                    out.iter().all(|&v| v == 0xdead),
+                    "{label} published invalid output"
+                );
+                continue;
+            };
+            result?;
+            assert_eq!(reference.len(), count);
+            for (index, (&actual, &want)) in out.iter().zip(reference).enumerate() {
+                assert_eq!(actual, want, "{label} trial {i} output {index}");
+            }
+            if i >= warm {
+                samples.push(elapsed);
+            }
+        }
+        if runs > 0 {
+            samples.sort_unstable();
+            let median = (samples[(runs - 1) / 2] + samples[runs / 2]) / 2;
+            eprintln!(
+                "drift-affine-ns {label} {runs} {median} {}",
+                samples[(95 * runs).div_ceil(100) - 1]
+            );
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "macos")]
+    fn affine_arms(
+        api: &Api,
+        g: Graph,
+        call: &str,
+        check: impl Fn(&Graph, &GraphKernel, &str) -> anyhow::Result<()>,
+    ) -> anyhow::Result<()> {
+        let run = |device: Device, graph: &Graph, arm: &str| {
+            let mut kernel = prepare_graph_kernel(
+                device,
+                graph,
+                crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+                &[],
+                None,
+            )?;
+            kernel.set_profile_constants(&[false, true, true, true])?;
+            assert!(
+                kernel.constants[1],
+                "{call} {arm} must retain the packed bank"
+            );
+            check(graph, &kernel, arm)
+        };
+        #[cfg(feature = "fusion-ablation")]
+        {
+            super::replay::required(api, g, call, run)
+        }
+        #[cfg(not(feature = "fusion-ablation"))]
+        {
+            run(Device::open_device(api.clone(), 0)?, &g, "source")
+        }
+    }
+
+    #[cfg(target_os = "macos")]
     #[test]
     #[ignore = "additional numerical check with the native Drift Metal backend"]
     fn metal_affine_embedding() -> anyhow::Result<()> {
-        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ep_api::DevicePtr;
         use nxrt_ir::DeviceId;
         let path = std::env::var_os(crate::BACKEND_PATH)
             .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
@@ -683,78 +851,92 @@ mod tests {
                     half::bf16::from_f32(v).to_bits()
                 }
             };
-            let g = embedding(dt, 4);
-            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-            let g = crate::drift::graph::replay::planned(g, "AffineEmbedding")?;
-            let mut kernel = prepare_graph_kernel(
-                Device::open_device(backend.primitive_api.clone(), 0)?,
-                &g,
-                crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
-                &[],
-                None,
-            )?;
-            kernel.set_profile_constants(&[false, true, true, true])?;
-            assert!(kernel.constants[1]);
-            let w = [0x76543210u32; 80];
-            let scales = (0..10)
-                .map(|i| encode((i + 1) as f32 / 16.))
-                .collect::<Vec<_>>();
-            let offsets = (0..10)
-                .map(|i| encode(-f32::from(i as u8)))
-                .collect::<Vec<_>>();
-            let cpu = DeviceId::cpu();
-            for first in [-1i64, 0, -5, 5, -6, 1 << 32] {
-                let ids = [first, 2, 4];
-                let mut out = [0u16; 384];
-                let result = kernel.execute(
-                    &[
-                        TensorView::new(
-                            DevicePtr(ids.as_ptr().cast()),
-                            DataType::Int64,
-                            &[1, 3],
-                            &[3, 1],
-                            cpu,
-                        ),
-                        TensorView::new(
-                            DevicePtr(w.as_ptr().cast()),
-                            DataType::Uint32,
-                            &[5, 2, 8],
-                            &[16, 8, 1],
-                            cpu,
-                        ),
-                        TensorView::new(
-                            DevicePtr(scales.as_ptr().cast()),
-                            dt,
-                            &[5, 2, 1],
-                            &[2, 1, 1],
-                            cpu,
-                        ),
-                        TensorView::new(
-                            DevicePtr(offsets.as_ptr().cast()),
-                            dt,
-                            &[5, 2, 1],
-                            &[2, 1, 1],
-                            cpu,
-                        ),
-                    ],
-                    &mut [TensorMut::new(
-                        DevicePtrMut(out.as_mut_ptr().cast()),
-                        dt,
-                        &[1, 3, 2, 64],
-                        &[384, 128, 64, 1],
-                        cpu,
-                    )],
-                );
-                if !(-5..5).contains(&first) {
-                    assert!(result.is_err());
-                    continue;
+            for bits in [2usize, 4, 8] {
+                let per_word = 32 / bits;
+                let code = |i: usize| ((i * 13 + i / 7) & ((1 << bits) - 1)) as u32;
+                let mut w = vec![0u32; 10 * 64 / per_word];
+                for i in 0..10 * 64 {
+                    w[i / per_word] |= code(i) << ((i % per_word) * bits);
                 }
-                result?;
-                for (i, &value) in out.iter().enumerate() {
-                    let group = ids[i / 128].rem_euclid(5) * 2 + (i / 64 % 2) as i64;
-                    let expected = (i % 8) as f32 * (group + 1) as f32 / 16. - group as f32;
-                    assert_eq!(value, encode(expected), "index {i} with {ids:?}");
-                }
+                let scales = (0..10)
+                    .map(|i| encode((i + 1) as f32 / 16.))
+                    .collect::<Vec<_>>();
+                let offsets = (0..10)
+                    .map(|i| encode(-f32::from(i as u8)))
+                    .collect::<Vec<_>>();
+                let cpu = DeviceId::cpu();
+                affine_arms(
+                    &backend.primitive_api,
+                    embedding(dt, bits),
+                    "AffineEmbedding",
+                    |_, kernel, arm| {
+                        for first in [-1i64, 0, -5, 5, -6, 1 << 32, 1] {
+                            let ids = [first, 2, 4];
+                            let packed_shape = [5, 2, 64 / per_word];
+                            let packed_strides =
+                                [(128 / per_word) as i64, (64 / per_word) as i64, 1];
+                            let feeds = [
+                                TensorView::new(
+                                    DevicePtr(ids.as_ptr().cast()),
+                                    DataType::Int64,
+                                    &[1, 3],
+                                    &[3, 1],
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(w.as_ptr().cast()),
+                                    DataType::Uint32,
+                                    &packed_shape,
+                                    &packed_strides,
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(scales.as_ptr().cast()),
+                                    dt,
+                                    &[5, 2, 1],
+                                    &[2, 1, 1],
+                                    cpu,
+                                ),
+                                TensorView::new(
+                                    DevicePtr(offsets.as_ptr().cast()),
+                                    dt,
+                                    &[5, 2, 1],
+                                    &[2, 1, 1],
+                                    cpu,
+                                ),
+                            ];
+                            let reference = (-5..5).contains(&first).then(|| {
+                                (0..384)
+                                    .map(|i| {
+                                        let group =
+                                            ids[i / 128].rem_euclid(5) as usize * 2 + i / 64 % 2;
+                                        let scaled = encode(
+                                            code(group * 64 + i % 64) as f32 * (group + 1) as f32
+                                                / 16.,
+                                        );
+                                        let product = if dt == DataType::Float16 {
+                                            half::f16::from_bits(scaled).to_f32()
+                                        } else {
+                                            half::bf16::from_bits(scaled).to_f32()
+                                        };
+                                        let expected = product - group as f32;
+                                        encode(expected)
+                                    })
+                                    .collect::<Vec<_>>()
+                            });
+                            check_narrow_output(
+                                kernel,
+                                &feeds,
+                                dt,
+                                &[1, 3, 2, 64],
+                                reference.as_deref(),
+                                &format!("embedding {dt:?} {bits} {first} {arm}"),
+                                first == -1,
+                            )?;
+                        }
+                        Ok(())
+                    },
+                )?;
             }
         }
         Ok(())
@@ -764,7 +946,7 @@ mod tests {
     #[test]
     #[ignore = "additional numerical check with the native Drift Metal backend"]
     fn metal_affine_projection() -> anyhow::Result<()> {
-        use nxrt_ep_api::{DevicePtr, DevicePtrMut};
+        use nxrt_ep_api::DevicePtr;
         use nxrt_ir::{DeviceId, compute_contiguous_strides};
         let path = std::env::var_os(crate::BACKEND_PATH)
             .ok_or_else(|| anyhow::anyhow!("select a Metal backend"))?;
@@ -798,18 +980,6 @@ mod tests {
                     (9, 17, 61.),
                 ] {
                     let g = projection(dtype, m, n, bits);
-                    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-                    let g = crate::drift::graph::replay::planned(g, "AffineProjection")?;
-                    let mut kernel = prepare_graph_kernel(
-                        Device::open_device(backend.primitive_api.clone(), 0)?,
-                        &g,
-                        crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
-                        &[],
-                        None,
-                    )?;
-                    kernel.set_profile_constants(&[false, true, true, true])?;
-                    assert!(kernel.is_mapped_slot[1]);
-                    assert!(kernel.constants[1], "unaligned words must remain resident");
                     let input = |i: usize| ((i * 7 % 11) as f32 - 5.) / 8.;
                     let code = |i: usize| ((i * 3 + i / 7) & ((1 << bits) - 1)) as u32;
                     let scale = |i: usize| round((i % 4 + 1) as f32 / denominator);
@@ -821,41 +991,8 @@ mod tests {
                     }
                     let scales = (0..n * 3).map(|i| encode(scale(i))).collect::<Vec<_>>();
                     let offsets = (0..n * 3).map(|i| encode(offset(i))).collect::<Vec<_>>();
-                    let ptrs = [
-                        x.as_ptr().cast(),
-                        w.as_ptr().cast(),
-                        scales.as_ptr().cast(),
-                        offsets.as_ptr().cast(),
-                    ];
-                    let layouts = g
-                        .inputs()
-                        .iter()
-                        .map(|id| {
-                            let shape = logical_shape(&g, *id).unwrap();
-                            let strides = compute_contiguous_strides(&shape).unwrap();
-                            (shape, strides, g.value(*id).dtype())
-                        })
-                        .collect::<Vec<_>>();
-                    let feeds = layouts
-                        .iter()
-                        .zip(ptrs)
-                        .map(|((shape, strides, dt), ptr)| {
-                            TensorView::new(DevicePtr(ptr), *dt, shape, strides, DeviceId::cpu())
-                        })
-                        .collect::<Vec<_>>();
-                    for _ in 0..2 {
-                        let mut out = vec![0xdead_u16; n * m + 1];
-                        kernel.execute(
-                            &feeds,
-                            &mut [TensorMut::new(
-                                DevicePtrMut(out.as_mut_ptr().cast()),
-                                dtype,
-                                &[1, m, n],
-                                &[(m * n) as i64, n as i64, 1],
-                                DeviceId::cpu(),
-                            )],
-                        )?;
-                        for (i, &actual) in out[..m * n].iter().enumerate() {
+                    let reference = (0..m * n)
+                        .map(|i| {
                             let expected = (0..192)
                                 .map(|k| {
                                     let j = i % n * 192 + k;
@@ -865,14 +1002,54 @@ mod tests {
                                     input(i / n * 192 + k) * weight
                                 })
                                 .sum::<f32>();
-                            assert_eq!(
-                                actual,
-                                encode(expected),
-                                "{dtype:?} {bits} bits m={m} output {i}"
-                            );
-                        }
-                        assert_eq!(out[m * n], 0xdead);
-                    }
+                            encode(expected)
+                        })
+                        .collect::<Vec<_>>();
+                    let ptrs = [
+                        x.as_ptr().cast(),
+                        w.as_ptr().cast(),
+                        scales.as_ptr().cast(),
+                        offsets.as_ptr().cast(),
+                    ];
+                    affine_arms(
+                        &backend.primitive_api,
+                        g,
+                        "AffineProjection",
+                        |g, kernel, arm| {
+                            assert!(kernel.is_mapped_slot[1]);
+                            let layouts = g
+                                .inputs()
+                                .iter()
+                                .map(|id| {
+                                    let shape = logical_shape(g, *id).unwrap();
+                                    let strides = compute_contiguous_strides(&shape).unwrap();
+                                    (shape, strides, g.value(*id).dtype())
+                                })
+                                .collect::<Vec<_>>();
+                            let feeds = layouts
+                                .iter()
+                                .zip(ptrs)
+                                .map(|((shape, strides, dt), ptr)| {
+                                    TensorView::new(
+                                        DevicePtr(ptr),
+                                        *dt,
+                                        shape,
+                                        strides,
+                                        DeviceId::cpu(),
+                                    )
+                                })
+                                .collect::<Vec<_>>();
+                            check_narrow_output(
+                                kernel,
+                                &feeds,
+                                dtype,
+                                &[1, m, n],
+                                Some(&reference),
+                                &format!("projection {dtype:?} {bits} {m}x{n} {arm}"),
+                                true,
+                            )
+                        },
+                    )?;
                 }
             }
         }

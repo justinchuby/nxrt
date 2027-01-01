@@ -3,17 +3,6 @@
 use super::*;
 use std::time::{Duration, Instant};
 
-pub(super) fn runs() -> Option<usize> {
-    let n = std::env::var_os("NXRT_DRIFT_REPLAY_RUNS")?;
-    let n: usize = n
-        .to_str()
-        .unwrap()
-        .parse()
-        .expect("positive replay run count");
-    assert!((1..=10000).contains(&n));
-    Some(n)
-}
-
 pub(super) struct Trial {
     exe: Executable,
     status: GraphIndexStatus,
@@ -30,14 +19,10 @@ impl Trial {
         g: &Graph,
         limit: usize,
         feeds: &[&[u8]],
-        call: &str,
-    ) -> anyhow::Result<Option<Self>> {
+    ) -> anyhow::Result<Self> {
         let started = Instant::now();
         let (exe, status, bindings, rows) = compile_graph(&|_| false, device, g, limit, &[], None)?;
         let compile_time = started.elapsed();
-        if matches!(call, "AffineProjection" | "AffineEmbedding") {
-            return Ok(None);
-        }
         assert!(rows.is_empty());
         // Bind each logical slot and byte range afresh. Disabled projections
         // may expose different physical operands. Preserve packed bits.
@@ -86,7 +71,7 @@ impl Trial {
             first_run: Duration::ZERO,
         };
         trial.first_run = trial.run()?;
-        Ok(Some(trial))
+        Ok(trial)
     }
 
     pub(super) fn results(&self) -> &[Vec<f32>] {
