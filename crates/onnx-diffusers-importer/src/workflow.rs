@@ -777,16 +777,12 @@ fn assemble(
     }
     stages.extend(checker);
     stages.extend(control_stages);
-    if control.is_some() || i.inpaint {
+    if control.is_some() || i.inpaint || (dynamic_rows && !with_assets && motion.is_none()) {
         let profile = profile.context("image conditioning requires dynamic geometry")?;
         let history = grid.uses_history();
         stages.extend([
             sampling::index_stage(limits)?,
             Stage::policy("draw_noise", profile.draw(limits)?),
-            Stage::policy(
-                "source_geometry",
-                profile.source_geometry(limits, EditSource::Rgb)?,
-            ),
             Stage::policy(
                 "sampling_grid",
                 grid.build_with_geometry(
@@ -796,6 +792,23 @@ fn assemble(
                 )?,
             ),
         ]);
+        if control.is_some() || matches!(edit, Some((EditSource::Rgb, _))) {
+            stages.push(Stage::policy(
+                "source_geometry",
+                profile.source_geometry(limits, EditSource::Rgb)?,
+            ));
+        }
+        if edit.is_some() && !i.inpaint {
+            stages.push(Stage::policy(
+                "latent_geometry",
+                profile.source_geometry(limits, EditSource::Latent)?,
+            ));
+            stages.push(Stage::policy(
+                "text_grid",
+                i.sampling_grid(o.steps)?
+                    .build_with_geometry(limits, None, Some(profile))?,
+            ));
+        }
         if guided {
             stages.extend([
                 Stage::policy(
@@ -815,6 +828,7 @@ fn assemble(
             history,
             checked,
             rows,
+            control: control.is_some(),
             residuals,
             assets,
             encoder,

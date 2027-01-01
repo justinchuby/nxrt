@@ -209,12 +209,13 @@ impl ProgramWorkers {
             self.capacity,
         )?;
         options.resources = options.resources.weight_sharing_group(&self.weights);
+        let steps = self.steps.for_worker(&options.scope);
         ApplicationModel::bind_product(
             &self.product,
             options,
             self.resources.clone(),
             Some(self.target.clone()),
-            self.steps.clone(),
+            steps,
         )
         .map(TensorModel)
     }
@@ -317,6 +318,7 @@ impl ApplicationModel {
             mut steps,
         } = inspection;
         steps.adapters = adapters;
+        steps = steps.placed(config.host_placement, &options.scope);
         let product = inspection.prepare_in(
             None,
             &[],
@@ -351,7 +353,8 @@ impl ApplicationModel {
                     .context("package needs a checked declaration")?
                     .declaration(),
             )
-            .configure(config.disabled_workflow_drivers);
+            .configure(config.disabled_workflow_drivers)
+            .placed(config.host_placement, &options.scope);
         Self::bind_product(product, options, resources, selected, steps)
     }
 
@@ -487,6 +490,15 @@ impl ApplicationModel {
             },
         })?)
     }
+    /// Explicit Host routes committed for the selected V3 graph sessions.
+    /// Components using the default session provider order have no named route.
+    pub fn program_providers(&self) -> Result<BTreeMap<String, String>> {
+        let Backend::Program(owner) = &self.backend else {
+            bail!("open a V3 tensor program to inspect its component routes")
+        };
+        Ok(owner.runtime.component_providers())
+    }
+
     /// Call the selected tensor entry or one of its direct projections.
     /// A model prepared for a projection stays restricted to that projection.
     pub fn call(

@@ -698,3 +698,164 @@ mod grid_tests {
     }
 }
 mod publication;
+
+#[test]
+fn application_placement_commits_only_reachable_sessions_and_retains_the_run() -> Result<()> {
+    use crate::{
+        ProcessorAllocationScope,
+        application::{ApplicationModel, TensorEntry},
+        native_decode::{HostPlacement, HostPlacementRun},
+    };
+    use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+    #[derive(Debug, Clone)]
+    struct Policy {
+        live: Arc<AtomicUsize>,
+        reject: bool,
+    }
+    struct Run(Policy);
+    impl Drop for Run {
+        fn drop(&mut self) {
+            self.0.live.fetch_sub(1, SeqCst);
+        }
+    }
+    impl HostPlacement for Policy {
+        fn validate_components(&self, names: &[&str]) -> Result<()> {
+            ensure!(
+                names.contains(&"score") && names.contains(&"unused"),
+                "validate the entire registry"
+            );
+            Ok(())
+        }
+        fn for_component(
+            &self,
+            id: &str,
+            _: &ProcessorAllocationScope,
+        ) -> Result<Option<Arc<dyn HostPlacement>>> {
+            ensure!(id == "score", "must not prepare sibling {id}");
+            Ok(Some(Arc::new(self.clone())))
+        }
+        fn attach(
+            &self,
+            cpu: Arc<dyn nxrt_ep_api::ExecutionProvider>,
+        ) -> Result<(
+            Arc<dyn nxrt_ep_api::ExecutionProvider>,
+            Box<dyn HostPlacementRun>,
+        )> {
+            self.live.fetch_add(1, SeqCst);
+            Ok((cpu, Box::new(Run(self.clone()))))
+        }
+    }
+    impl HostPlacementRun for Run {
+        fn commit(&self, g: &Graph, _: &ProcessorAllocationScope) -> Result<()> {
+            ensure!(g.num_nodes() > 0, "expected a prepared graph");
+            ensure!(!self.0.reject, "test placement refused");
+            Ok(())
+        }
+        fn component_provider_name(&self) -> Option<&str> {
+            Some("test CPU")
+        }
+        fn has_prefill_work(&self, _: &Graph, _: std::num::NonZeroUsize) -> Result<bool> {
+            Ok(false)
+        }
+        fn worker_policy(&self) -> Arc<dyn HostPlacement> {
+            Arc::new(self.0.clone())
+        }
+    }
+    let mut doc = parse(CLASSIFY, Limits::default())?.document().clone();
+    doc.components.insert(
+        "unused".into(),
+        Component::Graph {
+            graph: "unused.onnx".into(),
+            slots: Default::default(),
+        },
+    );
+    let weights = Arc::new(nxrt_loader::WeightStore::new());
+    let product = ModelAssembly::new(
+        "score",
+        ComponentArtifact::from_graph(model_graph("MatMul")?),
+        weights.clone(),
+    )
+    .component(
+        "unused",
+        ComponentArtifact::from_graph(model_graph("Add")?),
+        weights,
+    )?
+    .finish_program(doc.check(Limits::default())?)?;
+    let live = Arc::new(AtomicUsize::new(0));
+    let config = |reject| crate::EngineConfig {
+        host_placement: Some(Arc::new(Policy {
+            live: live.clone(),
+            reject,
+        })),
+        ..Default::default()
+    };
+    let entry = || TensorEntry::Program("predict".into());
+    let err = ApplicationModel::from_product(&product, config(true), Some(entry()))
+        .err()
+        .unwrap();
+    assert!(
+        format!("{err:#}").contains("test placement refused"),
+        "{err:#}"
+    );
+    assert_eq!(live.load(SeqCst), 0);
+    let direct = ApplicationModel::from_product(&product, config(false), Some(entry()))?;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("routed");
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let reopened = ApplicationModel::open_tensors(&path, config(false), entry())?;
+    assert_eq!(live.load(SeqCst), 2);
+    assert_eq!(
+        reopened.program_providers()?,
+        Names::from([("score".into(), "test CPU".into())])
+    );
+    drop(direct);
+    assert_eq!(live.load(SeqCst), 1);
+    drop(reopened);
+    assert_eq!(live.load(SeqCst), 0);
+    Ok(())
+}
+
+#[test]
+#[ignore = "set NXRT_TEST_PLUGIN_PATH to the native CPU plugin library"]
+fn routed_classifier_executes_with_exclusive_native_provider() -> Result<()> {
+    use crate::application::{ApplicationModel, Argument, TensorEntry};
+    use crate::native_decode::{WorkflowPlugin, WorkflowPlugins};
+    use nxrt_ep_api::abi::{NativePluginSpec, PluginPlacement};
+    use nxrt_mobius::{assembly::ModelAssembly, component::ComponentArtifact};
+    let product = ModelAssembly::new(
+        "score",
+        ComponentArtifact::from_graph(model_graph("MatMul")?),
+        Arc::new(nxrt_loader::WeightStore::new()),
+    )
+    .finish_program(parse(CLASSIFY, Limits::default())?)?;
+    let path = std::env::var_os("NXRT_TEST_PLUGIN_PATH")
+        .context("set NXRT_TEST_PLUGIN_PATH to the trusted CPU plugin library")?;
+    let spec = NativePluginSpec::host(
+        path.into(),
+        None,
+        "cpu_ep",
+        "cpu",
+        Default::default(),
+        PluginPlacement::Exclusive,
+    )?;
+    let routes = WorkflowPlugins {
+        default: None,
+        components: Names::from([("score".into(), WorkflowPlugin::new(spec, vec![])?)]),
+    };
+    let config = crate::EngineConfig {
+        host_placement: Some(Arc::new(routes)),
+        ..Default::default()
+    };
+    let mut model = ApplicationModel::from_product(
+        &product,
+        config,
+        Some(TensorEntry::Projection("classify".into())),
+    )?;
+    assert_eq!(model.program_providers()?["score"], "cpu_ep");
+    let input = Argument::Tensor(Tensor::from_f32(&[1, 16], &[2.; 16])?);
+    let result = model.run([("sample".into(), input)].into())?;
+    assert_eq!(result["confidence"].to_vec_f32(), [32.; 4]);
+    Ok(())
+}

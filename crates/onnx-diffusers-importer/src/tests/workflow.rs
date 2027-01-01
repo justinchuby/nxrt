@@ -14,6 +14,7 @@ use nxrt_engine::{
 use nxrt_model_io::Value as Tensor;
 use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
 use precision::References;
+use sampler::{Request, Sampler, sampler, tokens};
 use std::sync::Arc;
 
 fn workflow_product(
@@ -355,9 +356,8 @@ fn native_token_pipeline() -> Result<()> {
                 }
             }
         }
-        let model = import_token_pipeline(
+        let model = tokens(
             path,
-            Arc::new(Admission),
             TokenPipelineOptions {
                 noise: NoiseInput::Supplied,
                 t5_tokens: None,
@@ -375,28 +375,18 @@ fn native_token_pipeline() -> Result<()> {
                 guidance_scale: guided.then_some(2.),
             },
         )?;
-        let mut engine = package_with_trace(
-            path,
-            model,
-            Some(if guided {
-                "selected_estimate"
-            } else {
-                "prediction"
-            }),
-        )?;
-        let request = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(Vec::new()),
-            options: Default::default(),
-        })
-        .with_input(
-            "input_ids",
-            if guided {
-                Tensor::from_slice_i64(&[1, 2, 2, 1, 7, 2], &[2, 3])?
-            } else {
-                Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?
-            },
-        )
-        .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
+        let mut engine = sampler(path, model)?;
+        trace_steps(path)?;
+        let request = Request::default()
+            .with_input(
+                "input_ids",
+                if guided {
+                    Tensor::from_slice_i64(&[1, 2, 2, 1, 7, 2], &[2, 3])?
+                } else {
+                    Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?
+                },
+            )
+            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
         let request = if xl {
             request.with_input(
                 "input_ids_2",
@@ -407,27 +397,9 @@ fn native_token_pipeline() -> Result<()> {
         };
         // The exported default is deliberately different from every reference trajectory.
         let request = request.with_input("steps", Tensor::from_slice_i64(&[steps as i64], &[])?);
-        let outputs = engine.run_pipeline_outputs(request)?;
-        let mut actual = Vec::new();
-        for publication in outputs.publications() {
-            if let nxrt_engine::pipeline::WorkflowOutputPublication::Materialized {
-                output,
-                payload,
-                ..
-            } = publication
-                && output != "image"
-            {
-                assert_eq!(
-                    output,
-                    if actual.len() % 2 == 0 {
-                        "estimate_trace"
-                    } else {
-                        "latent_trace"
-                    }
-                );
-                actual.push(payload.to_vec_f32()?);
-            }
-        }
+        let outputs = engine.call(None, request)?;
+        let values = outputs.values["trajectory"].to_vec_f32();
+        let actual = values.chunks(60).collect::<Vec<_>>();
         assert_eq!(actual.len(), trace.len());
         for (index, (row, target)) in actual.iter().zip(trace).enumerate() {
             assert_eq!(row.len(), target.len());
@@ -438,10 +410,17 @@ fn native_token_pipeline() -> Result<()> {
                 format_args!("steps={steps}, xl={xl}, guided={guided}, trace {index}"),
             );
         }
-        let image = outputs.aggregate("image").unwrap();
-        assert_eq!(image.shape(), [1, 3, 6, 10]);
-        assert_eq!(engine.native_component_run_count(), Some(count));
-        let pixels = image.to_vec_f32()?;
+        let image = &outputs.values["image"];
+        assert_eq!(image.shape, [1, 3, 6, 10]);
+        let counts = engine.component_invocations();
+        let evaluations = (trace.len() / 2) as u64;
+        assert_eq!(counts["index"], evaluations);
+        assert_eq!(counts["unet"], evaluations);
+        assert_eq!(
+            counts.values().sum::<u64>(),
+            count + evaluations + u64::from(guided)
+        );
+        let pixels = image.to_vec_f32();
         assert!(pixels.iter().all(|v| (0.0..=1.).contains(v)));
         comparisons.compare(
             &pixels,
@@ -458,55 +437,46 @@ fn step_defaults_change_only_metadata() -> Result<()> {
     let root = snapshot(true);
     let path = root.path();
     for mode in [NoiseInput::Supplied, NoiseInput::Edit { strength: 0.6 }] {
-        check_step_default(|steps| {
-            import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))
-        })?;
+        check_step_default(|steps| tokens(path, media_options(mode, 1, steps)))?;
     }
     Ok(())
 }
 
 fn check_step_default(
-    build: impl Fn(usize) -> Result<nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>>,
+    build: impl Fn(usize) -> Result<nxrt_model_io::program::Product>,
 ) -> Result<()> {
     let export = |steps| -> Result<_> {
         let model = build(steps)?;
-        let package = checked_package(&model)?;
+        check_components(&model);
         let dir = tempdir()?;
-        package.write(
+        nxrt_model_io::program::write(
+            &model,
             &dir.path().join("pkg"),
             ModelFormat::Binary,
-            WeightExport::ByName,
+            WeightExport::External,
         )?;
-        let mut metadata = model.metadata().unwrap().clone();
-        let pipeline = metadata.pipeline.as_mut().unwrap();
-        for workflow in std::iter::once(&mut pipeline.workflow)
-            .chain(pipeline.additional_workflows.values_mut())
-        {
-            let input = workflow.inputs.get_mut("steps").unwrap();
-            assert!(matches!(
-                input.role,
-                nxrt_metadata::SemanticInputRole::Runtime {
-                    role: nxrt_metadata::RuntimeInputRole::MaxIterations,
-                    ..
-                }
-            ));
-            assert!(
-                matches!(&input.source, nxrt_metadata::WorkflowInputSource::Application { name } if name == "steps")
-            );
+        let portable = dir.path().join("pkg/portable");
+        let mut metadata: nxrt_metadata::program::Document =
+            serde_json::from_slice(&fs::read(portable.join("inference_metadata.json"))?)?;
+        for entry in metadata.programs.values_mut() {
+            let input = entry.inputs.get_mut("steps").unwrap();
+            assert_eq!(input.dtype, nxrt_metadata::program::Dtype::Int64);
+            assert!(input.shape.is_empty());
             assert_eq!(
                 input.default.take(),
-                Some(nxrt_metadata::LiteralValue::Scalar(
-                    nxrt_metadata::ScalarValue::Integer(steps as i64)
+                Some(nxrt_metadata::program::Scalar::Number(
+                    (steps as u64).into()
                 ))
             );
         }
-        let graphs = model
-            .components()
-            .map(|(name, _)| {
-                let bytes = fs::read(dir.path().join("pkg/portable").join(format!("{name}.onnx")))?;
-                Ok((name.to_owned(), bytes))
-            })
-            .collect::<Result<std::collections::BTreeMap<_, _>>>()?;
+        let mut graphs = std::collections::BTreeMap::new();
+        for (name, component) in &metadata.components {
+            let nxrt_metadata::program::Component::Graph { graph, .. } = component else {
+                panic!("expected graph")
+            };
+            graphs.insert(name.clone(), fs::read(portable.join(graph))?);
+        }
+        assert_eq!(graphs.len(), model.components().count());
         Ok((serde_json::to_value(metadata)?, graphs))
     };
     let (a, first) = export(2)?;
@@ -643,43 +613,7 @@ fn package(
     path: &Path,
     model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
 ) -> Result<Engine> {
-    package_with_trace(path, model, None)
-}
-
-fn package_with_trace(
-    path: &Path,
-    model: nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
-    estimate: Option<&str>,
-) -> Result<Engine> {
-    let mut package = checked_package(&model)?;
-    if let Some(estimate) = estimate {
-        use nxrt_metadata::{WorkflowEmitMode, WorkflowStep};
-        let workflow = &mut package.metadata.pipeline.as_mut().unwrap().workflow;
-        let steps = workflow
-            .steps
-            .iter_mut()
-            .find_map(|step| match step {
-                WorkflowStep::Loop { steps, .. } => Some(steps),
-                _ => None,
-            })
-            .unwrap();
-        for (output, value) in [("estimate_trace", estimate), ("latent_trace", "updated")] {
-            let mut port = workflow.outputs["image"].clone();
-            port.role = nxrt_metadata::WorkflowOutputRole::Tensor;
-            port.value_range = None;
-            port.contract = workflow.state["state"].contract.clone();
-            workflow.outputs.insert(output.into(), port);
-            steps.push(WorkflowStep::Emit {
-                output: output.into(),
-                value: value.into(),
-                when: None,
-                valid_length: None,
-                stream: None,
-                mode: WorkflowEmitMode::Replace,
-                axis: None,
-            });
-        }
-    }
+    let package = checked_package(&model)?;
     package.write(
         &path.join("bundle"),
         ModelFormat::Binary,
@@ -1540,12 +1474,8 @@ fn media_options(noise: NoiseInput, batch: usize, steps: usize) -> TokenPipeline
     }
 }
 
-fn media_request(batch: usize) -> Result<PipelineGenerateRequest> {
-    Ok(PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(Vec::new()),
-        options: Default::default(),
-    })
-    .with_input(
+fn media_request(batch: usize) -> Result<Request> {
+    Ok(Request::default().with_input(
         "input_ids",
         Tensor::from_slice_i64(&[1, 7, 2].repeat(batch), &[batch as i64, 3])?,
     ))
@@ -1664,6 +1594,67 @@ fn saved_img2img_classes_select_editing_and_allow_overrides() -> Result<()> {
 }
 
 #[test]
+fn token_edit_peers_share_weights_without_running_the_rgb_encoder() -> Result<()> {
+    for xl in [false, true] {
+        let root = snapshot(xl);
+        let rgb = tempdir()?;
+        let latent = tempdir()?;
+        let text = tempdir()?;
+        let export = |dir: &TempDir, mode| {
+            let mut options = media_options(mode, 1, 4);
+            options.guidance_scale = Some(2.);
+            sampler(dir.path(), tokens(root.path(), options)?)
+        };
+        let mut peers = export(&rgb, NoiseInput::ImageEdit { strength: 0.5 })?;
+        let mut standalone_edit = export(&latent, NoiseInput::Edit { strength: 0.5 })?;
+        let mut standalone_text = export(&text, NoiseInput::Supplied)?;
+        drop(root);
+        for seeded in [true, false] {
+            let request = |editing: bool| -> Result<_> {
+                let mut req = media_request(2)?;
+                if xl {
+                    req = req.with_input(
+                        "input_ids_2",
+                        Tensor::from_slice_i64(&[1, 2, 2, 1, 8, 2], &[2, 3])?,
+                    );
+                }
+                if editing {
+                    req = req.with_input(
+                        "source_latent",
+                        Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?,
+                    );
+                }
+                Ok(if seeded {
+                    req.with_input(
+                        "seed",
+                        Tensor::from_raw_bytes(
+                            22u64.to_le_bytes().to_vec(),
+                            &[],
+                            nxrt_model_io::DataType::Uint64,
+                        )?,
+                    )
+                } else {
+                    req.with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?)
+                })
+            };
+            for (name, editing, reference) in [
+                ("text2image", false, &mut standalone_text),
+                ("latent2image", true, &mut standalone_edit),
+            ] {
+                let expected = reference.run(request(editing)?)?.to_vec_f32()?;
+                let actual = peers.named(Some(name), request(editing)?)?.to_vec_f32()?;
+                assert_eq!(actual, expected);
+                let counts = peers.component_invocations();
+                assert_eq!(counts["encoder"], 0);
+                assert_eq!(counts["draw_noise"], u64::from(seeded));
+                assert_eq!(counts["unet"], if editing { 2 } else { 4 });
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
 fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
     let source = data(60);
     let noise: Vec<_> = source.iter().rev().copied().collect();
@@ -1680,8 +1671,8 @@ fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
             } else {
                 media_options(NoiseInput::Supplied, 1, 1)
             };
-            let model = import_token_pipeline(root.path(), Arc::new(Admission), options)?;
-            let mut engine = package(root.path(), model)?;
+            let model = tokens(root.path(), options)?;
+            let mut engine = sampler(root.path(), model)?;
             let mut req = media_request(1)?;
             if xl {
                 req = req.with_input("input_ids_2", Tensor::from_slice_i64(&[1, 8, 2], &[1, 3])?);
@@ -1698,11 +1689,7 @@ fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
                     .collect();
                 req.with_input("noise", tensor(&input)?)
             };
-            Ok(engine
-                .run_pipeline_outputs(req)?
-                .aggregate("image")
-                .unwrap()
-                .to_vec_f32()?)
+            Ok(engine.run(req)?.to_vec_f32()?)
         };
         let actual = run(true)?;
         let expected = run(false)?;
@@ -1715,6 +1702,35 @@ fn latent_edits_match_independently_noised_one_step_inputs() -> Result<()> {
         );
     }
     Ok(())
+}
+
+// Compare the same geometry cases across the spatial and packed producers.
+fn token_runner(
+    root: &Path,
+    o: TokenPipelineOptions,
+) -> Result<Box<dyn FnMut(Request) -> Result<Tensor>>> {
+    match crate::import_token_pipeline(root, Arc::new(Admission), o)? {
+        DiffusersExport::Program(product) => {
+            let mut engine = sampler(root, *product)?;
+            Ok(Box::new(move |r| engine.run(r)))
+        }
+        DiffusersExport::Workflow(model) => {
+            let mut engine = package(root, *model)?;
+            Ok(Box::new(move |r| {
+                let mut req = PipelineGenerateRequest::new(GenerateRequest::new(
+                    GeneratePrompt::TokenIds(vec![]),
+                ));
+                for (key, value) in r.inputs {
+                    req = req.with_input(key, value);
+                }
+                Ok(engine
+                    .run_pipeline_outputs(req)?
+                    .into_tensors()
+                    .remove("image")
+                    .unwrap())
+            }))
+        }
+    }
 }
 
 #[test]
@@ -1744,10 +1760,7 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
             NoiseInput::Edit { strength: 0.5 }
         };
         options.max_output_pixels = 128;
-        let mut engine = package(
-            root.path(),
-            import_token_pipeline(root.path(), Arc::new(Admission), options)?,
-        )?;
+        let mut engine = token_runner(root.path(), options)?;
         let source = |b: i64, h: i64, w: i64| -> Result<_> {
             let mut req = media_request(1)?;
             if xl || flow {
@@ -1782,9 +1795,14 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
                 )?,
             ))
         };
-        let render = |engine: &mut Engine, req, b: i64, h: i64, w: i64| -> Result<_> {
-            let outputs = engine.run_pipeline_outputs(req)?;
-            let image = outputs.aggregate("image").unwrap();
+        let render = |engine: &mut dyn FnMut(Request) -> Result<Tensor>,
+                      req,
+                      b: i64,
+                      h: i64,
+                      w: i64|
+         -> Result<_> {
+            let outputs = engine(req)?;
+            let image = outputs;
             assert_eq!(image.shape(), [b, 3, 2 * h, 2 * w]);
             let pixels = image.to_vec_f32()?;
             assert!(pixels.iter().all(|x| (0.0..=1.).contains(x)));
@@ -1803,10 +1821,10 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
                 render(&mut engine, with_strength(0.49)?, 1, 2, 4)?
             );
         } else {
-            assert!(engine.run_pipeline_outputs(with_strength(0.49)?).is_err());
+            assert!(engine(with_strength(0.49)?).is_err());
         }
         for value in [0., 1.1, f32::NAN, f32::INFINITY] {
-            assert!(engine.run_pipeline_outputs(with_strength(value)?).is_err());
+            assert!(engine(with_strength(value)?).is_err());
         }
         if default_euler {
             let edit = |steps, strength| -> Result<_> {
@@ -1824,7 +1842,7 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
             let six = render(&mut engine, edit(6, 0.5)?, 1, 2, 4)?;
             let eight = render(&mut engine, edit(8, 0.375)?, 1, 2, 4)?;
             assert_ne!(six, eight);
-            assert!(engine.run_pipeline_outputs(edit(1, 0.5)?).is_err());
+            assert!(engine(edit(1, 0.5)?).is_err());
             assert_eq!(six, render(&mut engine, edit(6, 0.5)?, 1, 2, 4)?);
             assert_eq!(baseline, render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?);
         }
@@ -1835,28 +1853,18 @@ fn edits_resolve_source_geometry_before_noise_and_reject_broadcasts() -> Result<
             .with_input("width", scalar(4)?);
         assert_eq!(inferred, render(&mut engine, explicit, 2, 4, 2)?);
         for (name, n) in [("batch", 1), ("height", 4), ("width", 8)] {
-            assert!(
-                engine
-                    .run_pipeline_outputs(seeded(2, 4, 2)?.with_input(name, scalar(n)?))
-                    .is_err()
-            );
+            assert!(engine(seeded(2, 4, 2)?.with_input(name, scalar(n)?)).is_err());
         }
         for dims in [[1, 4, 4, 2], [2, 4, 2, 4]] {
             let noise =
                 Tensor::from_slice_f32(&data(dims.iter().product::<i64>() as usize), &dims)?;
-            assert!(
-                engine
-                    .run_pipeline_outputs(
-                        source(2, 4 * factor, 2 * factor)?.with_input("noise", noise)
-                    )
-                    .is_err()
-            );
+            assert!(engine(source(2, 4 * factor, 2 * factor)?.with_input("noise", noise)).is_err());
         }
-        assert!(engine.run_pipeline_outputs(seeded(2, 6, 4)?).is_err());
+        assert!(engine(seeded(2, 6, 4)?).is_err());
         if rgb {
             let odd = source(1, 5, 8)?
                 .with_input("noise", Tensor::from_slice_f32(&data(32), &[1, 4, 2, 4])?);
-            assert!(engine.run_pipeline_outputs(odd).is_err());
+            assert!(engine(odd).is_err());
         }
         assert_eq!(baseline, render(&mut engine, seeded(1, 2, 4)?, 1, 2, 4)?);
     }
@@ -1883,8 +1891,8 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
     let start = data(60);
     let end: Vec<_> = start.iter().rev().copied().collect();
     let tensor = |v: &[f32]| Tensor::from_slice_f32(v, &[1, 4, 3, 5]);
+    let root = snapshot(false);
     let build = |noise, frames| {
-        let root = snapshot(false);
         let model = import_token_pipeline(
             root.path(),
             Arc::new(Admission),
@@ -1899,29 +1907,41 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
             .unwrap()
             .workflow
             .outputs["image"];
-        assert_eq!(
-            output.role,
-            if frames == 1 {
-                WorkflowOutputRole::Image
-            } else {
-                WorkflowOutputRole::Video
-            }
-        );
+        assert_eq!(output.role, WorkflowOutputRole::Video);
         assert_eq!(output.value_range, Some(PixelValueRange::ZeroToOne));
         package(root.path(), model)
     };
     assert!(build(NoiseInput::FrameWalk, 1).is_err());
     let mut clip = build(NoiseInput::FrameWalk, 3)?;
-    let request = media_request(3)?
-        .with_input("start_noise", tensor(&start)?)
-        .with_input("end_noise", tensor(&end)?);
+    let request =
+        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
+            .with_input(
+                "input_ids",
+                Tensor::from_slice_i64(&[1, 7, 2].repeat(3), &[3, 3])?,
+            )
+            .with_input("start_noise", tensor(&start)?)
+            .with_input("end_noise", tensor(&end)?);
     let frames = clip
         .run_pipeline_outputs(request)?
         .aggregate("image")
         .unwrap()
         .to_vec_f32()?;
     assert_eq!(frames.len(), 3 * 180);
-    let mut single = build(NoiseInput::Supplied, 1)?;
+    let dir = tempdir()?;
+    let product = tokens(root.path(), media_options(NoiseInput::Supplied, 1, 2))?;
+    assert!(
+        product
+            .metadata()
+            .unwrap()
+            .declaration()
+            .document()
+            .interfaces["supplied"]
+            .outputs
+            .as_ref()
+            .unwrap()
+            .contains_key("rgb_nchw_01")
+    );
+    let mut single = sampler(dir.path(), product)?;
     let mid: Vec<_> = start
         .iter()
         .zip(&end)
@@ -1929,11 +1949,7 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
         .collect();
     for (actual, z) in frames.chunks_exact(180).zip([start, mid, end]) {
         let req = media_request(1)?.with_input("noise", tensor(&z)?);
-        let expected = single
-            .run_pipeline_outputs(req)?
-            .aggregate("image")
-            .unwrap()
-            .to_vec_f32()?;
+        let expected = single.run(req)?.to_vec_f32()?;
         assert!(
             actual
                 .iter()
@@ -2016,10 +2032,9 @@ fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
         } else {
             NoiseInput::Edit { strength: 0.5 }
         };
-        let model =
-            import_token_pipeline(root.path(), Arc::new(Admission), media_options(mode, 1, 4))?;
+        let model = tokens(root.path(), media_options(mode, 1, 4))?;
         assert_eq!(model.components().any(|(n, _)| n == "encoder"), rgb);
-        let mut engine = package(root.path(), model)?;
+        let mut engine = sampler(root.path(), model)?;
         let req = media_request(1)?
             .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?);
         let req = if rgb {
@@ -2034,11 +2049,7 @@ fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
                 Tensor::from_slice_f32(&reference, &[1, 4, 3, 5])?,
             )
         };
-        Ok(engine
-            .run_pipeline_outputs(req)?
-            .aggregate("image")
-            .unwrap()
-            .to_vec_f32()?)
+        Ok(engine.run(req)?.to_vec_f32()?)
     };
     let actual = render(true, "F32")?;
     let expected = render(false, "F32")?;
@@ -3061,37 +3072,35 @@ fn token_batches_switch_guidance_without_tokenizer_assets() -> Result<()> {
             let mut options = media_options(NoiseInput::Supplied, 1, 2);
             options.max_output_pixels = 180;
             options.guidance_scale = scale;
-            import_token_pipeline(root.path(), Arc::new(Admission), options)
+            tokens(root.path(), options)
         };
         let other = tempdir()?;
-        let mut positive = package(root.path(), build(None)?)?;
-        let mut paired = package(other.path(), build(Some(2.))?)?;
+        let mut positive = sampler(root.path(), build(None)?)?;
+        let mut paired = sampler(other.path(), build(Some(2.))?)?;
         let request = |rows: usize, paired: bool| -> Result<_> {
             let mut tokens = [1, 4, 2].repeat(if paired { rows } else { 0 });
             for i in 0..rows {
                 tokens.extend([1, 6 + i as i64, 2]);
             }
             let ids = || Tensor::from_slice_i64(&tokens, &[(tokens.len() / 3) as i64, 3]);
-            let mut req = PipelineGenerateRequest::new(GenerateRequest::new(
-                GeneratePrompt::TokenIds(vec![]),
-            ))
-            .with_input("input_ids", ids()?)
-            .with_input(
-                "seed",
-                Tensor::from_raw_bytes(
-                    42u64.to_le_bytes().to_vec(),
-                    &[],
-                    nxrt_model_io::DataType::Uint64,
-                )?,
-            );
+            let mut req = Request::default()
+                .with_input("input_ids", ids()?)
+                .with_input(
+                    "seed",
+                    Tensor::from_raw_bytes(
+                        42u64.to_le_bytes().to_vec(),
+                        &[],
+                        nxrt_model_io::DataType::Uint64,
+                    )?,
+                );
             if xl {
                 req = req.with_input("input_ids_2", ids()?);
             }
             Ok(req)
         };
-        let render = |engine: &mut Engine, req, batch| -> Result<_> {
-            let result = engine.run_pipeline_outputs(req)?;
-            let image = result.aggregate("image").unwrap();
+        let render = |engine: &mut Sampler, req, batch| -> Result<_> {
+            let result = engine.run(req)?;
+            let image = result;
             assert_eq!(image.shape(), [batch, 3, 6, 10]);
             Ok(image.to_vec_f32()?)
         };
@@ -3109,9 +3118,9 @@ fn token_batches_switch_guidance_without_tokenizer_assets() -> Result<()> {
             render(engine, shared, 3)?;
             let mismatch =
                 request(2, pairs)?.with_input("batch", Tensor::from_slice_i64(&[3], &[])?);
-            assert!(engine.run_pipeline_outputs(mismatch).is_err());
+            assert!(engine.run(mismatch).is_err());
         }
-        assert!(paired.run_pipeline_outputs(request(3, false)?).is_err());
+        assert!(paired.run(request(3, false)?).is_err());
         assert_eq!(render(&mut paired, request(1, true)?, 1)?, baseline);
     }
     Ok(())
@@ -3556,5 +3565,66 @@ fn set_pndm(path: &Path) -> Result<()> {
         "scheduler/scheduler_config.json",
         json!({"_class_name":"PNDMScheduler","num_train_timesteps":1000,"beta_start":0.00085,"beta_end":0.012,"beta_schedule":"scaled_linear","steps_offset":1,"set_alpha_to_one":false,"clip_sample":false,"skip_prk_steps":true}),
     );
+    Ok(())
+}
+
+// Append each test-only estimate and update to the exported declaration, then reopen it through
+// the public loader so every observed register is type checked again.
+fn trace_steps(path: &Path) -> Result<()> {
+    use nxrt_metadata::program::{Document, Emit, Family, Mode, Operand, Output, Step};
+    let file = path.join("bundle/portable/inference_metadata.json");
+    let mut doc: Document = serde_json::from_slice(&fs::read(&file)?)?;
+    let p = doc.programs.get_mut("supplied").unwrap();
+    let body = p
+        .body
+        .iter_mut()
+        .find_map(|step| {
+            if let Step::Loop(l) = step {
+                Some(&mut l.body)
+            } else {
+                None
+            }
+        })
+        .unwrap();
+    let invoke = |key: &str| {
+        body.iter().find_map(|step| match step {
+            Step::Invoke(op) if op.component == key => Some(op),
+            _ => None,
+        })
+    };
+    let solver = invoke("solver").unwrap();
+    let estimate = invoke("history").unwrap_or(solver).inputs["estimate"].clone();
+    let next = Operand::Name(solver.outputs["next_state"].clone());
+    let noise = &p.inputs["noise"];
+    let mut shape = noise.shape.clone();
+    shape[0] = nxrt_metadata::program::Dim::Symbol("trajectory_rows".into());
+    p.outputs.insert(
+        "trajectory".into(),
+        Output {
+            dtype: noise.dtype,
+            shape,
+            family: Family::Materialized,
+            optional: true,
+            protocol: None,
+        },
+    );
+    doc.interfaces
+        .get_mut("supplied")
+        .unwrap()
+        .outputs
+        .as_mut()
+        .unwrap()
+        .insert("trajectory".into(), "trajectory".into());
+    for value in [estimate, next] {
+        body.push(Step::Emit(Emit {
+            output: "trajectory".into(),
+            value: Some(value),
+            mode: Mode::Append,
+            axis: Some(0),
+            parameters: None,
+        }));
+    }
+    doc.clone().check(Default::default())?;
+    fs::write(file, serde_json::to_vec(&doc)?)?;
     Ok(())
 }

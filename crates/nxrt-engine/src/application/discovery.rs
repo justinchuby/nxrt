@@ -1784,7 +1784,8 @@ impl SpeechModel {
         let steps = config
             .workflow_steps
             .resolve(checked)
-            .configure(config.disabled_workflow_drivers);
+            .configure(config.disabled_workflow_drivers)
+            .placed(config.host_placement, &options.scope);
         Self::bind_product(product, key, steps, options, resources).map(|(model, _)| model)
     }
 

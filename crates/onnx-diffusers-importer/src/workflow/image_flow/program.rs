@@ -6,7 +6,7 @@ use nxrt_metadata::{
     MetadataError,
     program::{
         Dim, Dtype, Mode, Names, TensorType,
-        builder::{Body, DocumentBuilder, Value as Handle},
+        builder::{Body, DocumentBuilder},
     },
 };
 
@@ -31,76 +31,32 @@ impl Recipe {
         let (mut model, parts) = sampling::register(&mut doc, primary, stages)?;
         let video = self.spatial.batch.frame_limit().is_some();
         let labels = matches!(self.spatial.batch, ImageBatch::ClassLabels);
-        let edit = o.noise.edit();
-        let mut modes = vec![("", edit.map(|e| e.0))];
-        if let Some((kind, _)) = edit {
-            modes.push((
-                if video {
-                    "text2video_"
-                } else if labels {
-                    "class2image_"
-                } else {
-                    "text2image_"
-                },
-                None,
-            ));
-            if matches!(kind, EditSource::Rgb) {
-                modes.push((
-                    if video {
-                        "latent2video_"
-                    } else {
-                        "latent2image_"
-                    },
-                    Some(EditSource::Latent),
-                ));
-            }
-        }
         doc.default_program("seeded")?;
-        for (prefix, source) in modes {
-            for name in ["seeded", "supplied"] {
-                let entry = format!("{prefix}{name}");
-                let request = Entry {
-                    seeded: name == "seeded",
-                    image: source
-                        .zip(edit)
-                        .map(|(kind, (_, strength))| {
-                            serde_json::Number::from_f64(strength)
-                                .context("expected finite strength")
-                                .map(|n| spatial::Source::Edit(kind, n))
-                        })
-                        .transpose()?,
-                    grid: if source.is_none() && edit.is_some() {
-                        "text_grid"
-                    } else {
-                        "sampling_grid"
-                    },
-                    steps: i64::try_from(o.steps)?,
-                    scale: o
-                        .guidance_scale
-                        .map(|v| {
-                            serde_json::Number::from_f64(v.into())
-                                .context("expected finite guidance")
-                        })
-                        .transpose()?,
-                };
-                doc.program(&entry, |body| self.build(body, &parts, &request))?;
-                doc.project_all_inputs(
-                    &entry,
-                    &entry,
-                    [(if video { "rgb_tchw_01" } else { "rgb_nchw_01" }, "image")],
-                )?;
-                if let Some(text) = &self.text {
-                    for asset in &text.assets {
-                        let binding = nxrt_metadata::program::prompts::PromptRows {
-                            tokenizer: asset.file.into(),
-                            tokens: asset.input.into(),
-                            negative_present: None,
-                        };
-                        doc.interface(
-                            &format!("{entry}_{}", asset.input),
-                            binding.interface(&entry)?,
-                        )?;
-                    }
+        let task = if video {
+            spatial::Task::TextVideo
+        } else if labels {
+            spatial::Task::ClassImage
+        } else {
+            spatial::Task::TextImage
+        };
+        for (entry, request) in spatial::entries(o, task)? {
+            doc.program(&entry, |body| self.build(body, &parts, &request))?;
+            doc.project_all_inputs(
+                &entry,
+                &entry,
+                [(if video { "rgb_tchw_01" } else { "rgb_nchw_01" }, "image")],
+            )?;
+            if let Some(text) = &self.text {
+                for asset in &text.assets {
+                    let binding = nxrt_metadata::program::prompts::PromptRows {
+                        tokenizer: asset.file.into(),
+                        tokens: asset.input.into(),
+                        negative_present: None,
+                    };
+                    doc.interface(
+                        &format!("{entry}_{}", asset.input),
+                        binding.interface(&entry)?,
+                    )?;
                 }
             }
         }
@@ -146,7 +102,7 @@ impl Recipe {
             .map(|x| bind([("labels", x)]))
             .unwrap_or_default();
         let (noise, schedule) = inputs.schedule(body, parts, entry, draw)?;
-        let initial = initialize(body, parts, noise, edit, &schedule)?;
+        let initial = spatial::initialize(body, parts, noise, edit, &schedule)?;
         let subset = if let Some((count, present)) = selected {
             let total = &schedule["actual_batch"];
             let count = choose(body, &present, &count, total)?;
@@ -225,47 +181,4 @@ impl Recipe {
         let rgb = body.invoke(&parts["pixels"], bind([("x", &raw["image"])]), ["y".into()])?;
         body.emit("image", &rgb["y"], Mode::Replace, None)
     }
-}
-
-fn initialize(
-    body: &mut Body,
-    parts: &Components,
-    noise: Handle,
-    edit: Option<(EditSource, Handle)>,
-    schedule: &Names<Handle>,
-) -> MetaResult<Handle> {
-    let initial = if let Some((kind, tensor)) = edit {
-        let latent = match kind {
-            EditSource::Latent => tensor,
-            EditSource::Rgb => {
-                let normalized =
-                    body.invoke(&parts["scale_rgb"], bind([("x", &tensor)]), ["y".into()])?;
-                let posterior = body.invoke(
-                    &parts["encoder"],
-                    bind([("rgb", &normalized["y"])]),
-                    ["mean".into()],
-                )?;
-                body.invoke(
-                    &parts["scale_source"],
-                    bind([("x", &posterior["mean"])]),
-                    ["y".into()],
-                )?["y"]
-                    .clone()
-            }
-        };
-        body.invoke(
-            &parts["add_noise"],
-            bind([
-                ("source", &latent),
-                ("noise", &noise),
-                ("source_gain", &schedule["source_gain"]),
-                ("noise_gain", &schedule["noise_gain"]),
-            ]),
-            ["mixed".into()],
-        )?["mixed"]
-            .clone()
-    } else {
-        noise
-    };
-    Ok(initial)
 }

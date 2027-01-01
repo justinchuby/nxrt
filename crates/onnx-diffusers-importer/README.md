@@ -236,6 +236,15 @@ it. Each tower encodes the same text with its own tokenizer. For different
 prompts per image, supply complete token matrices and omit negative text.
 Combining explicit matrices with a negative prompt fails before execution.
 Use `import_token_pipeline` for packages without tokenizer assets.
+Dynamic spatial SD and SDXL token imports return `DiffusersExport::Program`.
+Publish that product with `nxrt_model_io::program::write`. Select the
+`seeded` or `supplied` tensor entry with `ApplicationModel::open_tensors`.
+Both accept `input_ids` and SDXL also requires `input_ids_2`. A single group
+of prompt rows can serve the whole batch. With guidance enabled each negative
+group precedes the positive group. An RGB edit package also exposes the
+`latent2image_` and `text2image_` peers with either noise source. A latent
+edit package exposes the generation peers without a VAE encoder. Use the
+direct projection to request normalized RGB and the optional checker flags.
 
 ## Token-conditioned reference workflow
 

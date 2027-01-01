@@ -128,6 +128,10 @@ struct Choice {
 /// Immutable per-declaration snapshot shared by inspection and preparation.
 #[derive(Clone, Default)]
 pub struct StepBindings {
+    pub(super) placement: Option<(
+        Arc<dyn crate::native_decode::HostPlacement>,
+        crate::ProcessorAllocationScope,
+    )>,
     choices: Names<Arc<Choice>>,
     // Only interfaces validated by the inspecting host for this declaration.
     pub(crate) adapters: Vec<Interface>,
@@ -168,6 +172,18 @@ impl Environment for StepBindings {
     }
 }
 impl StepBindings {
+    pub(crate) fn placed(
+        mut self,
+        policy: Option<Arc<dyn crate::native_decode::HostPlacement>>,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> Self {
+        self.placement = policy.map(|p| (p, scope.clone()));
+        self
+    }
+    pub(crate) fn for_worker(&self, scope: &crate::ProcessorAllocationScope) -> Self {
+        self.clone()
+            .placed(self.placement.as_ref().map(|(p, _)| p.clone()), scope)
+    }
     pub(crate) fn configure(mut self, disabled: std::collections::BTreeSet<String>) -> Self {
         self.disabled = disabled;
         self

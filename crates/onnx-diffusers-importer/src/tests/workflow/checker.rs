@@ -79,31 +79,27 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
             options.max_output_pixels = 180;
             options
         };
-        let model = import_token_pipeline(path, Arc::new(Admission), options())?;
-        let mut engine = package(path, model)?;
+        let model = tokens(path, options())?;
+        let mut engine = sampler(path, model)?;
         let request = || -> Result<_> {
-            Ok(PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(Vec::new()),
-                options: Default::default(),
-            })
-            .with_input("input_ids", Tensor::from_slice_i64(&[1, 7, 2], &[1, 3])?)
-            .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?))
+            Ok(media_request(1)?
+                .with_input("noise", Tensor::from_slice_f32(&data(60), &[1, 4, 3, 5])?))
         };
-        let result = engine.run_pipeline_outputs(request()?)?;
+        let result = engine.call(None, request()?)?;
         let counts = engine.component_invocations();
         for stage in ["checker_crop", "checker", "checker_decision"] {
             assert_eq!(counts[stage], 1);
         }
-        assert_eq!(result.aggregate("flagged").unwrap().to_vec_bool()?, [flag]);
-        let image = result.aggregate("image").unwrap().to_vec_f32()?;
+        assert_eq!(result.values["flagged"].as_bytes(), [u8::from(flag)]);
+        let image = result.values["image"].to_vec_f32();
         assert_eq!(image.len(), 180);
         if flag {
             assert_eq!(image, [0.; 180]);
         } else {
             let baseline = snapshot(false);
-            let model = import_token_pipeline(baseline.path(), Arc::new(Admission), options())?;
-            let unfiltered = package(baseline.path(), model)?.run_pipeline_outputs(request()?)?;
-            assert_eq!(image, unfiltered.aggregate("image").unwrap().to_vec_f32()?);
+            let model = tokens(baseline.path(), options())?;
+            let unfiltered = sampler(baseline.path(), model)?.run(request()?)?;
+            assert_eq!(image, unfiltered.to_vec_f32()?);
         }
         // The same checker must filter every member of an inferred batch,
         // preserve the full rectangular output, and recover after rejection.
@@ -112,36 +108,29 @@ fn declared_checker_filters_before_rgb_publication() -> Result<()> {
                 "noise",
                 Tensor::from_slice_f32(&data((b * 4 * h * w) as usize), &[b, 4, h, w])?,
             );
-            let outputs = engine.run_pipeline_outputs(request)?;
+            let outputs = engine.call(None, request)?;
             assert_eq!(
-                outputs.aggregate("flagged").unwrap().to_vec_bool()?,
-                vec![flag; b as usize]
+                outputs.values["flagged"].as_bytes(),
+                vec![u8::from(flag); b as usize]
             );
-            let rgb = outputs.aggregate("image").unwrap();
-            assert_eq!(rgb.shape(), [b, 3, 2 * h, 2 * w]);
-            for row in rgb.to_vec_f32()?.chunks_exact((12 * h * w) as usize) {
+            let rgb = &outputs.values["image"];
+            assert_eq!(rgb.shape, [b, 3, 2 * h, 2 * w].map(|n| n as usize));
+            for row in rgb.to_vec_f32().chunks_exact((12 * h * w) as usize) {
                 assert_eq!(row.iter().all(|&x| x == 0.), flag);
             }
         }
         // At 2x2 pixels the decoded batch fits but 12 checker crops do not.
         let over = media_request(1)?
             .with_input("noise", Tensor::from_slice_f32(&data(48), &[12, 4, 1, 1])?);
-        assert!(engine.run_pipeline_outputs(over).is_err());
-        assert_eq!(
-            engine
-                .run_pipeline_outputs(request()?)?
-                .aggregate("image")
-                .unwrap()
-                .to_vec_f32()?,
-            image
-        );
+        assert!(engine.run(over).is_err());
+        assert_eq!(engine.run(request()?)?.to_vec_f32()?, image);
         let mut cfg: Value = read_json(
             &path.join("feature_extractor/preprocessor_config.json"),
             Limits::default(),
         )?;
         cfg["resample"] = json!(2);
         write(path, "feature_extractor/preprocessor_config.json", cfg);
-        assert!(import_token_pipeline(path, Arc::new(Admission), options()).is_err());
+        assert!(tokens(path, options()).is_err());
     }
     Ok(())
 }
