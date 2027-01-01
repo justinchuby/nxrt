@@ -175,6 +175,7 @@ impl NativeLoopAdapter<'_> {
             && staged.version.matches(&s.past)
             && params.copied() == staged.params
         {
+            drop(staged.version);
             return s
                 .install_window(seed, staged.vocab, staged.outputs)
                 .map(Some);
@@ -362,10 +363,6 @@ impl NativeLoopAdapter<'_> {
             let t = s.past.get(name).context("missing staged state")?;
             feeds.push((name.as_str(), &***t));
         }
-        let mut states = s.present_to_past.clone();
-        for (out, input) in &s.present_to_past {
-            states.insert(format!("{PREFIX}{out}"), input.clone());
-        }
         let profile = s
             .device_sampler
             .as_mut()
@@ -380,7 +377,11 @@ impl NativeLoopAdapter<'_> {
             s.semantic_payload_scope
                 .as_ref()
                 .context("window needs a memory scope")?,
-            &states,
+            |name| {
+                s.present_to_past
+                    .get(name.strip_prefix(PREFIX).unwrap_or(name))
+                    .and_then(|past| s.state_bindings.get(past))
+            },
             &s.state_bindings,
             &s.logits,
             None,

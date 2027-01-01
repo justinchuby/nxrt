@@ -130,6 +130,25 @@ struct FixedKvUndo {
 }
 
 impl FixedKvUndo {
+    fn import_rows(&self, dst: &mut Tensor, source: &Tensor) -> anyhow::Result<()> {
+        anyhow::ensure!(
+            source.shape == dst.shape
+                && source.dtype == dst.dtype
+                && source.layout.is_contiguous(&source.shape),
+            "staged fixed state changed physical layout"
+        );
+        let bytes = source.try_as_host_bytes()?;
+        let ranges = self
+            .append
+            .byte_ranges(&dst.shape, dst.dtype.byte_size(), bytes.len())
+            .context("staged append exceeds fixed storage")?;
+        let target = dst.unique_host_bytes_mut()?;
+        for range in ranges {
+            target[range.clone()].copy_from_slice(&bytes[range]);
+        }
+        Ok(())
+    }
+
     fn capture(
         name: Arc<str>,
         append: FixedKvAppend,
@@ -1475,6 +1494,7 @@ fn has_non_finite_logits(logits: &LogitsBatch) -> bool {
     false
 }
 
+pub(crate) mod connected;
 #[cfg(test)]
 mod fixed_kv_append_tests;
 pub(super) mod window;

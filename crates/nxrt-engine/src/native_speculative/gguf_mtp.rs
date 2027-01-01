@@ -27,6 +27,7 @@ use crate::native_decode::{NativeDecodeLoadOptions, NativeDecodeSession, Recurre
 use crate::native_model_source::NativeModelSource;
 
 pub(crate) struct GgufMtpRunner {
+    connected: crate::native_decode::connected::Cache,
     path: PathBuf,
     hidden_width: usize,
     session: NativeDecodeSession,
@@ -144,6 +145,7 @@ impl GgufMtpRunner {
         );
 
         Ok(Self {
+            connected: Default::default(),
             path: path.to_path_buf(),
             hidden_width,
             session,
@@ -309,6 +311,49 @@ impl GgufMtpRunner {
             .extend_from_slice(&self.pending_h);
         self.pending_h.copy_from_slice(trunk_hidden_row);
         Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn connected_draft(
+        &mut self,
+        target: &mut NativeDecodeSession,
+        anchor: TokenId,
+        k: usize,
+        options: &crate::config::GenerateOptions,
+        chain: &crate::ProcessorChain,
+        rng: &crate::sampling::SamplingRng,
+    ) -> anyhow::Result<Option<(Vec<TokenId>, crate::native_decode::connected::Candidate)>> {
+        if !(1..=2).contains(&k)
+            || !crate::native_decode::connected::enabled()
+            || self.session.has_non_kv_recurrent_state()
+        {
+            return Ok(None);
+        }
+        let mut tokens = self.pending_refresh_tokens.clone();
+        anyhow::ensure!(
+            self.session.current_len() + tokens.len() == target.current_len(),
+            "proposal cursor disagrees with pending refresh"
+        );
+        tokens.push(anchor);
+        let mut rows = self.pending_refresh_hidden.clone();
+        rows.extend_from_slice(&self.pending_h);
+        let h = Tensor::from_f32(&[1, tokens.len(), self.hidden_width], &rows)?;
+        let result = self.connected.propose(
+            target,
+            &mut self.session,
+            &tokens,
+            &[("hidden_states".into(), h)],
+            k,
+            options,
+            chain,
+            rng,
+        )?;
+        if result.is_some() {
+            self.sparse_snapshot = None;
+            self.pending_refresh_tokens.clear();
+            self.pending_refresh_hidden.clear();
+        }
+        Ok(result)
     }
 
     /// Propose `k` speculative tokens starting from `(anchor, pending_h)` at

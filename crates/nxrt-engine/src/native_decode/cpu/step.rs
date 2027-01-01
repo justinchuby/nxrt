@@ -80,7 +80,9 @@ impl NativeDecodeSession {
         let valid_rows = self.invocation_sequence_rows(token_ids, supplied_inputs)?;
         let last_logits = !matches!(
             selection,
-            NativeCpuSelection::Logits | NativeCpuSelection::Verify(_)
+            NativeCpuSelection::Logits
+                | NativeCpuSelection::Verify(_)
+                | NativeCpuSelection::Verified { .. }
         ) || matches!(purpose, NativeCpuForwardPurpose::NextToken);
         let padded_tokens = if valid_rows > 1
             && last_logits
@@ -208,8 +210,7 @@ impl NativeDecodeSession {
         let supplied_touches_state = supplied_inputs
             .iter()
             .any(|(name, _)| self.state_bindings.get(name).is_some());
-        let append = (prepared.is_none()
-            && self.state_bindings.has_host_append
+        let append = (self.state_bindings.has_host_append
             && !self.has_request_static_inputs()
             && !supplied_touches_state
             && past_len == self.current_len
@@ -349,7 +350,23 @@ impl NativeDecodeSession {
             )
         });
         let mut selection = selection;
-        let run_result: anyhow::Result<_> = if let Some(outputs) = prepared {
+        let run_result: anyhow::Result<_> = if let Some(mut outputs) = prepared {
+            // Preserve checkpoint owners. A staged forward used disjoint
+            // storage, so import only the proven append into each journaled
+            // slot. The normal undo path covers later validation failures.
+            for (slot, &index) in bound_slots.iter().enumerate() {
+                let Some((_, _, owner)) = bound.get_mut(index) else {
+                    continue;
+                };
+                let source = outputs
+                    .get_mut(slot)
+                    .and_then(Option::take)
+                    .context("missing staged fixed state")?;
+                let dst = Arc::get_mut(owner)
+                    .and_then(past_state::NativePastTensor::ready_mut)
+                    .context("staged append lost exclusive state")?;
+                undo[index].import_rows(dst, &source)?;
+            }
             Ok(outputs)
         } else {
             // A guarded pipeline reuses the whole decoder for unmatched prompts,
@@ -435,7 +452,11 @@ impl NativeDecodeSession {
                                 feeds,
                                 allocator,
                                 scope,
-                                &self.present_to_past,
+                                |name| {
+                                    self.present_to_past
+                                        .get(name)
+                                        .and_then(|past| self.state_bindings.get(past))
+                                },
                                 &self.state_bindings,
                                 &self.logits,
                                 self.fixed_prefix_identity

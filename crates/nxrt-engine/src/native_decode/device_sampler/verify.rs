@@ -10,10 +10,10 @@ use nxrt_mobius::{
 use nxrt_session::HostTensorRef;
 
 #[derive(Clone, Copy, PartialEq)]
-pub(super) struct Plan {
-    pub(super) rows: usize,
-    pub(super) vocab: usize,
-    pub(super) policy: Option<Categorical>,
+pub(in super::super) struct Plan {
+    pub(in super::super) rows: usize,
+    pub(in super::super) vocab: usize,
+    pub(in super::super) policy: Option<Categorical>,
 }
 
 #[derive(Default)]
@@ -23,7 +23,7 @@ impl Plan {
     fn graph(self) -> anyhow::Result<Graph> {
         self.build(false)
     }
-    pub(super) fn build(self, joined: bool) -> anyhow::Result<Graph> {
+    pub(in super::super) fn build(self, joined: bool) -> anyhow::Result<Graph> {
         let mut b = GraphBuilder::new(Limits {
             max_nodes: 96,
             max_inline_bytes: 4096,
@@ -105,7 +105,7 @@ impl Plan {
         Ok(session)
     }
 
-    pub(super) fn feeds(
+    pub(in super::super) fn feeds(
         self,
         draft: &[TokenId],
         options: &GenerateOptions,

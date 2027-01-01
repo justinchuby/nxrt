@@ -2217,6 +2217,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             state.clock.resume_work();
         }
         let tp = phase_profile.then(std::time::Instant::now);
+        let mut prepared_target = None;
         let draft_tokens: Vec<TokenId> = if max_draft == 0 {
             Vec::new()
         } else {
@@ -2252,11 +2253,22 @@ impl<'a> NativeSpeculativeDriver<'a> {
                     proposer.propose(&ctx)?.tokens
                 }
                 NativeProposer::GgufMtp(runner) => {
-                    let (tokens, _) = runner
+                    let mut runner = runner
                         .lock()
-                        .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?
-                        .draft(anchor, base, max_draft)?;
-                    tokens
+                        .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?;
+                    if let Some((tokens, candidate)) = runner.connected_draft(
+                        self.session,
+                        anchor,
+                        max_draft,
+                        options,
+                        chain,
+                        &state.rng,
+                    )? {
+                        prepared_target = Some(candidate);
+                        tokens
+                    } else {
+                        runner.draft(anchor, base, max_draft)?.0
+                    }
                 }
                 NativeProposer::DFlash2(runner) => runner
                     .lock()
@@ -2430,9 +2442,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
         let _verification = crate::execution_metrics::verification(
             crate::execution_metrics::ExecutedTokens(verify_batch.len()),
         );
-        let forward =
+        let forward = if let Some(candidate) = prepared_target {
+            candidate.install(self.session, &verify_batch)?
+        } else {
             self.session
-                .verify_forward(&verify_batch, base, options, chain, &state.rng)?;
+                .verify_forward(&verify_batch, base, options, chain, &state.rng)?
+        };
         drop(_verification);
         state.clock.finish_forward();
         if let Some(tv) = tv {

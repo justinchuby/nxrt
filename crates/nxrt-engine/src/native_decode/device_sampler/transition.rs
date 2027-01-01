@@ -368,6 +368,7 @@ mod tests {
             min_p: 0.05,
             temperature_last: true,
         };
+        crate::native_decode::connected::check(&prepare)?;
         for mode in [None, Some(policy)] {
             let mut b = GraphBuilder::new(Limits {
                 max_nodes: 12,
