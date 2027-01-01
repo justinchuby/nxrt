@@ -343,3 +343,10 @@ after completed validation. Inspect direct host IDs only on rejection
 in whole-graph replay. Retry the same session after malformed routes.
 Check every timed projection against a reference-checked warmup and
 verify Drift placement before reporting Metal medians.
+
+
+Select packed expert gate and mixture implementations in
+`src/operators/packed_grouped/kernel.rs` using the compilation device.
+Account for threadgroup arrays and X-axis limits at discovery and replay.
+When changing tiles, update the exact-boundary dispatch checks and run
+the FP64 Metal comparison with normal and restricted storage.

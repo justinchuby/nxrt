@@ -3,7 +3,7 @@ use std::{ffi::CStr, rc::Rc};
 use super::{Device, Owned, Result, call, entry, ffi, invalid};
 
 /// Reuse the capabilities already queried for a graph compilation.
-pub(super) fn supports_x(info: &ffi::NxrtDriftDeviceInfo, threads: u32) -> bool {
+pub(crate) fn supports_x(info: &ffi::NxrtDriftDeviceInfo, threads: u32) -> bool {
     threads <= info.max_threads_per_group && threads <= info.max_group_size[0]
 }
 

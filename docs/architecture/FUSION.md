@@ -1212,6 +1212,61 @@ Use the `gguf_tests` array and plugin environment in
 on the same session and returned the expected 24 × SiLU(1). The ordinary
 packed route test still rejects −1. No external weights are required.
 
+### Drift routed kernel admission (#6928 P2 P6 P8)
+
+[Gate and mixture selection](../../crates/nxrt-ep-drift/src/operators/packed_grouped/kernel.rs)
+uses the current compilation device, including on private replay.
+The EP owns the ordered alternatives. The semantic expert call stores
+no tile or workgroup decision. A change of tile alone contributes no
+fusion hit.
+
+| Stage | Threadgroup requirement | Storage in bytes | Alternative |
+| --- | --- | ---: | --- |
+| Bin by expert | 256 threads along X | 4 × experts, at most 2,048 | Direct route lookup |
+| Gate and up | 128 threads | 14,080 | Four or one subgroup, then general projection |
+| Down tile | 128 threads | 13,440 | Per-route down projection |
+| Weighted mixture | 32 threads per team | 16 × selected experts | Serial mixture in one subgroup |
+| Shared down | One extra subgroup | One extra 16-byte vector | Preserve the separate projection at discovery |
+| Fused router | At least one subgroup | 4 for the broadcast expert ID | Retain the standalone router |
+
+The binned kernels run sequentially, so the largest slab governs admission.
+The direct path can still use a parallel mixture when only the tile is too
+large. An already fused shared call cannot discard its shared inputs on a
+smaller device. Reject it before emission if that contract cannot be met.
+
+Run `cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation --
+grouped_prefill_checks grouped_shared_down_fuses topk_router_fuses` on macOS.
+The host recorder counts the validation reduction as a separate dispatch.
+At 16 tokens the 256-thread, 14,080-byte case emits six operations. Reducing
+either limit by one or using 15 tokens emits four. With two selected experts
+the shared call fits exactly 64 threads and 48 bytes. A 47-byte limit keeps
+the separate projection. With zero bytes the router stays separate.
+
+The Metal test below repeats ordinary and skipped routes with per-instance
+test limits. At 14,079 bytes the direct path reached at most 3.049e-6
+normalized error against scalar FP64. At zero bytes the serial mixture
+reached at most 4.258e-6. Both match their own zero-coefficient controls
+exactly. These are real Metal dispatches with reduced advertised limits,
+not measurements on separate low-memory GPUs.
+
+Run the two private replay checks with the built Metal backend.
+
+```sh
+tq run cargo test --locked -p nxrt-ep-drift --lib --features fusion-ablation -- \
+  --ignored --test-threads=1 metal_v5_whole_graph_grouped_shared_down \
+  metal_v5_whole_graph_router_packed_grouped
+```
+
+After serialization the SharedDown call rejected 47 bytes and RoutedExpert
+rejected zero. Both executed on the unrestricted device. The separate
+17-token Qwen4 ABBA procedure below compared the release plugin from
+`7ec93bff7` to this selector on the same probe. All 96 complete rows
+passed, including warmup, with identical bytes across both builds at each
+position. The four runs kept the same 5,166-node partition. Pooled prefill
+medians were 64.36 and 64.10 ms, decode 8.26 and 8.06 ms. This compares
+the normal device path only. The final rejection message and private
+negative tests were added after building the timing plugin.
+
 ### Drift Q4_K grouped accumulation (#6928 P5)
 
 The 40-token fixture exposed cancellation at token 15, column 12 when
