@@ -62,13 +62,21 @@ fn decode_reads_keep_independent_cache_widths_and_lane_names() {
     );
 }
 
-/// Single-query attention with scores and probabilities in workgroup storage.
+pub(crate) enum DecodeVisibility {
+    Mask(crate::drift::builder::Value),
+    Prefix {
+        lengths: crate::drift::builder::Value,
+        causal: bool,
+    },
+}
+
+/// Short decode with one workgroup per query and head.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_softmax_value_decode(
     builder: &mut crate::drift::builder::Builder,
     query: crate::drift::builder::Value,
     key: crate::drift::builder::Value,
-    mask: crate::drift::builder::Value,
+    visibility: DecodeVisibility,
     scale: f32,
     mask_limit: Option<crate::drift::builder::Value>,
     flat_key: Option<([i32; 4], super::super::FlatCache)>,
@@ -77,7 +85,11 @@ pub(crate) fn score_softmax_value_decode(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
-    let (query_port, read_query) = decode_query(query)?;
+    let (query_port, read_query) = if q == 1 {
+        decode_query(query)?
+    } else {
+        (query, "args.query.Read(qpos, y, d, 0)")
+    };
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
@@ -117,30 +129,12 @@ pub(crate) fn score_softmax_value_decode(
     } else {
         format!("({read_query} * {root_scale})")
     };
-    let source = format!(
-        r#"
-MAIN_FUNCTION($0) {{
-  threadgroup float prob_scalars[{keys}];
-{q_sh_decl}  threadgroup float sg_fbuf[{num_sg}];
-  threadgroup int sg_ibuf[{num_sg}];
-  threadgroup int sg_abuf[{num_sg}];
-  threadgroup int sg_nbuf[{num_sg}];
-  threadgroup float tg_max;
-  threadgroup float tg_total;
-  threadgroup float tg_nan;
-  threadgroup int eff_blocks;
-  threadgroup int used_keys;
-  threadgroup int tg_any;
-  threadgroup int tg_nf;
-
-  int y = ucl::GetGlobalId<1>();
-  int slice = ucl::GetLocalId<0>();
-  int sg = slice / 32;
-  int lane = slice % 32;
-  int value_head = y / {head_group};
+    let (port, bound, visibility_check) = match &visibility {
+        DecodeVisibility::Mask(mask) => (
+            (c"mask", mask),
+            format!(
+                r#"  // Phase 0: find the tight upper bound of visible blocks in parallel.
   int active_blocks = {active};
-
-{q_sh_load}  // Phase 0: find the tight upper bound of visible blocks in parallel.
   int local_last = 0;
   for (int block = slice; block < active_blocks; block += {wg_threads}) {{
     int4 visible = args.mask.Read(0, 0, block, 0);
@@ -154,7 +148,62 @@ MAIN_FUNCTION($0) {{
   if (slice == 0) {{
     int eb = 0;
     for (int s = 0; s < {num_sg}; ++s) eb = max(eb, sg_ibuf[s]);
-    eff_blocks = eb;
+    key_count = eb * 4;
+  }}
+"#
+            ),
+            format!(
+                r#"int4 visible = args.mask.Read(0, 0, token >> 2, 0);
+    if (visible[token & 3] == 0) {{
+      if (lane == 0) prob_scalars[token] = {negative_infinity};
+      continue;
+    }}"#
+            ),
+        ),
+        DecodeVisibility::Prefix { lengths, causal } => {
+            let offset = if *causal {
+                format!(" - {q} + qpos + 1")
+            } else {
+                String::new()
+            };
+            (
+                (c"lengths", lengths),
+                format!(
+                    r#"  if (slice == 0) {{
+    int valid = clamp(args.lengths.Read(0, 0, 0, 0).x, 0, {keys});
+    key_count = max(0, valid{offset});
+  }}
+"#
+                ),
+                String::new(),
+            )
+        }
+    };
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  threadgroup float prob_scalars[{keys}];
+{q_sh_decl}  threadgroup float sg_fbuf[{num_sg}];
+  threadgroup int sg_ibuf[{num_sg}];
+  threadgroup int sg_abuf[{num_sg}];
+  threadgroup int sg_nbuf[{num_sg}];
+  threadgroup float tg_max;
+  threadgroup float tg_total;
+  threadgroup float tg_nan;
+  threadgroup int key_count;
+  threadgroup int used_keys;
+  threadgroup int tg_any;
+  threadgroup int tg_nf;
+
+  int y = ucl::GetGlobalId<1>();
+  int qpos = ucl::GetGlobalId<2>();
+  int slice = ucl::GetLocalId<0>();
+  int sg = slice / 32;
+  int lane = slice % 32;
+  int value_head = y / {head_group};
+
+{q_sh_load}{bound}
+  if (slice == 0) {{
     used_keys = 0;
     tg_any = 0;
     tg_nf = 0;
@@ -164,22 +213,18 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();
 
-  int effective_keys = eff_blocks * 4;
+  int effective_keys = key_count;
   // Phase 1: one 32-lane simdgroup per active token reduces Q.K along d.
   for (int token = sg; token < effective_keys; token += {num_sg}) {{
-    int4 visible = args.mask.Read(0, 0, token >> 2, 0);
-    if (visible[token & 3] != 0) {{
-      float partial = 0.0f;
-      for (int d = lane; d < {d_slices}; d += 32) {{
-        float4 q = {load_q};
-        float4 k = {read_key} * {root_scale};
-        partial += dot(q, k);
-      }}
-      float score = ucl::SubGroupReduceAdd(partial);
-      if (lane == 0) prob_scalars[token] = score;
-    }} else {{
-      if (lane == 0) prob_scalars[token] = {negative_infinity};
+    {visibility_check}
+    float partial = 0.0f;
+    for (int d = lane; d < {d_slices}; d += 32) {{
+      float4 q = {load_q};
+      float4 k = {read_key} * {root_scale};
+      partial += dot(q, k);
     }}
+    float score = ucl::SubGroupReduceAdd(partial);
+    if (lane == 0) prob_scalars[token] = score;
   }}
   ucl::SyncThreads<WorkGroup, Local>();
 
@@ -280,16 +325,16 @@ MAIN_FUNCTION($0) {{
     float p = prob_scalars[token];
     if (p != 0.0f) sum += p * {read_value};
   }}
-  args.output.Write(sum, 0, y, slice, 0);
+  args.output.Write(sum, qpos, y, slice, 0);
 }}
 "#
     );
     let output = Tensor::new([b, heads, q, width], Scalar::F32)?;
-    // One workgroup owns one head, and each active lane writes one output slice.
+    // One workgroup owns a query and head. Each active lane writes one output slice.
     let mut inputs = vec![
         (c"query", &query_port),
         (c"key", &key),
-        (c"mask", &mask),
+        port,
         (c"values", &value),
     ];
     if let Some(limit) = &mask_limit {
@@ -300,7 +345,7 @@ MAIN_FUNCTION($0) {{
             &source,
             &inputs,
             &[(c"output", output)],
-            Some([wg_threads as u32, heads as u32, 1]),
+            Some([wg_threads as u32, heads as u32, q as u32]),
             Some([wg_threads as u32, 1, 1]),
         )?
     };

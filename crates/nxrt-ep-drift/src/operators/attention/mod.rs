@@ -344,13 +344,25 @@ MAIN_FUNCTION($0) {
         } else {
             1_048_576
         };
-        let fuse_scores = lengths.is_none()
-            && metal_subgroup
-            && batch == 1
+        // Lengths describe a contiguous prefix, so these rows need no
+        // mask scan. Allow 1 KiB for scores, 2 KiB for the staged query
+        // and 1 KiB for workgroup reductions and alignment.
+        let prefix = metal_subgroup
+            && lengths.is_some()
+            && mask.is_none()
+            && queries <= 4
+            && keys <= 256
+            && right.is_none_or(|r| r == 0)
+            && builder.max_workgroup_bytes()? >= 4096;
+        let masked = lengths.is_none()
             && queries == 1
-            && past == 0
             && right.is_none()
             && bool_mask
+            && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys);
+        let fuse_scores = (prefix || masked)
+            && metal_subgroup
+            && batch == 1
+            && past == 0
             && window <= 0
             && f32::from_bits(softcap as u32) == 0.0
             && scalar == 0
@@ -359,7 +371,6 @@ MAIN_FUNCTION($0) {
             && keys % 4 == 0
             && (4..=512).contains(&vd)
             && vd % 4 == 0
-            && matches!(geometry.mask, Some([1, 1, 1, width]) if width == keys)
             && builder.supports_x_workgroup(workspace)?;
         let total_keys = keys + past;
         // bind folds batches into both head counts, preserving the GQA ratio.
@@ -453,7 +464,15 @@ MAIN_FUNCTION($0) {
                     builder,
                     query,
                     key.clone(),
-                    mask.expect("fused decode needs a bool mask").tensor,
+                    match lengths {
+                        Some(lengths) => lowering::DecodeVisibility::Prefix {
+                            lengths,
+                            causal: right.is_some(),
+                        },
+                        None => lowering::DecodeVisibility::Mask(
+                            mask.expect("fused decode needs a bool mask").tensor,
+                        ),
+                    },
                     f32::from_bits(scale as u32),
                     mask_limit,
                     key_layout,
