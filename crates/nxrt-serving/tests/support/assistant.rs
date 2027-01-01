@@ -1,6 +1,5 @@
 //! Deterministic coordination fixture. No server, microphone, downloads or real model claims.
 use anyhow::{Result, bail, ensure};
-use nxrt_engine::application::text::AudioRender;
 use nxrt_engine::{
     application::{
         ApplicationIo, InspectedModel, StreamOutcome, StreamRun, StreamRunner, TensorContract,
@@ -1019,6 +1018,8 @@ async fn one_resident_serves_logits_and_cancellable_generation() -> Result<()> {
 #[cfg(test)]
 #[tokio::test]
 async fn named_audio_uses_both_prompt_rows_and_retries_after_budget_failure() -> Result<()> {
+    use nxrt_engine::application::text::AudioRender;
+
     let dir = tempfile::tempdir()?;
     let root = dir.path();
     language_assets(root)?;

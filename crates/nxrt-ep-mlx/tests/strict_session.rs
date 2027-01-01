@@ -326,10 +326,10 @@ fn reloaded_grouped_qdq_checks_live_routes_before_every_launch() -> anyhow::Resu
         };
         let mut run = session(load_model_ir_bytes(&bytes, &Default::default())?)?;
         let x = export::input(op, bank)?;
-        let mut launch = |ids: [i64; 2]| {
+        let mut launch = |ids: [i64; 2]| -> anyhow::Result<Vec<f32>> {
             let ids = Tensor::from_i64(&[1, 2], &ids)?;
-            run.run(&[("x", &x), ("ids", &ids)])
-                .map(|y| y[0].to_vec_f32())
+            let outputs = run.run(&[("x", &x), ("ids", &ids)])?;
+            Ok(outputs[0].to_vec_f32())
         };
         let expected = weight_cases::expected(op, bank)?;
         assert_eq!(launch([1, 0])?, expected);
