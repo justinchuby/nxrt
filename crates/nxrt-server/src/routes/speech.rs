@@ -4,8 +4,8 @@ use axum::{
     response::{IntoResponse, Response},
 };
 
+use super::ApiError;
 use super::map_generate_submit_error;
-use super::{ApiError, resolve_model};
 use crate::{state::AppState, types::AudioSpeechRequest};
 
 pub(crate) async fn audio_speech(
@@ -35,8 +35,12 @@ pub(super) async fn synthesize(
     sampling: super::speech_sampling::SpeechSampling,
 ) -> Result<Response, ApiError> {
     crate::speech::validate_delivery(&request, format)?;
-    let handle = resolve_model(&state.registry, &request.model).await?;
-    let audio = match crate::speech::synthesize(&handle, &request, format, sampling).await? {
+    let handle = state
+        .registry
+        .resolve_or_load_resident(&request.model)
+        .await
+        .map_err(super::map_resolution_error)?;
+    let audio = match crate::speech::synthesize(&handle, request, format, sampling).await? {
         crate::speech::Speech::Buffered(audio) => audio,
         crate::speech::Speech::Stream(mut stream) => {
             let admitted = stream.admitted().await.map_err(map_generate_submit_error)?;

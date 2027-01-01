@@ -464,7 +464,7 @@ pub(crate) async fn admin_load_model(
     }
     state
         .registry
-        .load(&id)
+        .load_resident(&id)
         .await
         .map_err(|error| map_model_load_error(&id, error))?;
     let loaded = state.registry.lifecycle(&id).map_err(map_registry_error)?

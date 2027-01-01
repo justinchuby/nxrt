@@ -271,7 +271,7 @@ pub fn open_with_assets(
     assets: &[&str],
     remaining: usize,
 ) -> Result<Product> {
-    Source::read(path, limits, onnx, false)?.load(
+    Source::read(path, limits, onnx, None)?.load(
         Some(primary),
         assets,
         remaining,
@@ -283,7 +283,7 @@ pub fn open_with_assets(
 /// Resolve the graph by the selected manifest or loose file, or by unique
 /// identity in a flat package. A default entry is never a graph selector.
 pub fn open_unambiguous(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Product> {
-    Source::read(path, limits, onnx, false)?.load(
+    Source::read(path, limits, onnx, None)?.load(
         None,
         &[],
         onnx.text_bytes.get(),
@@ -300,10 +300,24 @@ impl Inspection {
     /// Discover a program sidecar without opening graph or weight payloads.
     /// Loose files with embedded properties use open_unambiguous instead.
     pub fn discover(path: &Path, limits: Limits, onnx: &OnnxLoadLimits) -> Result<Option<Self>> {
+        Self::discover_with_selection(path, limits, onnx, &SelectionRequest::default())
+    }
+
+    /// Inspect only the selected variant, without opening sibling graphs.
+    pub fn discover_with_selection(
+        path: &Path,
+        limits: Limits,
+        onnx: &OnnxLoadLimits,
+        selection: &SelectionRequest,
+    ) -> Result<Option<Self>> {
         if !path.is_dir() && !nxrt_loader::archive::is_archive_path(path) {
             return Ok(None);
         }
-        let source = Source::read(path, limits, onnx, true)?;
+        let source = Source::read(path, limits, onnx, Some(selection))?;
+        ensure!(
+            source.doc.is_none() || selection.variant.is_none() || source.selected.is_some(),
+            "a program variant requires a package manifest"
+        );
         Ok(source.doc.is_some().then_some(Self(source)))
     }
 
@@ -382,7 +396,13 @@ fn accept(
 }
 
 impl Source {
-    fn read(path: &Path, limits: Limits, onnx: &OnnxLoadLimits, discover: bool) -> Result<Self> {
+    fn read(
+        path: &Path,
+        limits: Limits,
+        onnx: &OnnxLoadLimits,
+        selection: Option<&SelectionRequest>,
+    ) -> Result<Self> {
+        let discover = selection.is_some();
         let path = path.canonicalize()?;
         let mut selected = None;
         let mut declaration = None;
@@ -401,12 +421,29 @@ impl Source {
             path.parent()
                 .context("loose model needs a parent")?
                 .to_path_buf()
-        } else if path.join("manifest.json").try_exists()? {
+        } else if path.join("manifest.json").try_exists()?
+            && (!discover
+                || onnx_model_package::recognizes_directory_manifest(
+                    &path,
+                    &read_file(&path.join("manifest.json"), onnx.text_bytes.get())?,
+                ))
+        {
             let package = ModelPackage::open_bounded(&path, onnx.text_bytes.get() as u64)?;
             let index = package.select_index(
                 package.manifest().model_component_name()?,
-                &SelectionRequest::default(),
+                selection.unwrap_or(&SelectionRequest::default()),
             )?;
+            if discover && index.inference_metadata_path()?.is_none() {
+                return Ok(Self {
+                    root: path,
+                    archive,
+                    selected,
+                    loose,
+                    limits,
+                    onnx: *onnx,
+                    doc: None,
+                });
+            }
             selected = Some(index.model_path()?);
             let file = index
                 .inference_metadata_path()?
@@ -701,6 +738,52 @@ mod tests {
             .is_err()
         );
         assert!(!root.path().join("cannot.onnx").exists());
+        Ok(())
+    }
+
+    #[test]
+    fn discovery_respects_variant_and_ignores_application_manifest() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let manifest = tmp.path().join("manifest.json");
+        let limits = OnnxLoadLimits::default();
+        fs::write(&manifest, r#"{"application":"fixture"}"#)?;
+        assert!(Inspection::discover(tmp.path(), Limits::default(), &limits)?.is_none());
+        let small = tmp.path().join("small");
+        fs::create_dir(&small)?;
+        fs::write(small.join("core.onnx"), b"defer graph parsing")?;
+        fs::write(
+            small.join("program.json"),
+            serde_json::to_vec(fixture()?.metadata().unwrap().declaration().document())?,
+        )?;
+        let variant = |dir: &str| serde_json::json!({"variant_directory":dir,"executor_info":{"nxrt":{"model_file":"core.onnx","inference_metadata":"program.json"}}});
+        fs::write(
+            &manifest,
+            serde_json::to_vec(&serde_json::json!({
+                "schema_version":"1.0","components":{"model":{"component_name":"model","variants":{
+                    "large":variant("missing"),"small":variant("small")
+                }}}
+            }))?,
+        )?;
+        let inspect = |key: &str| {
+            Inspection::discover_with_selection(
+                tmp.path(),
+                Limits::default(),
+                &limits,
+                &SelectionRequest {
+                    variant: Some(key.into()),
+                    ..Default::default()
+                },
+            )
+        };
+        assert!(
+            inspect("small")?
+                .unwrap()
+                .declaration()
+                .document()
+                .programs
+                .contains_key("inspect")
+        );
+        assert!(inspect("large").is_err());
         Ok(())
     }
 

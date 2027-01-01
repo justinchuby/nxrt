@@ -1040,21 +1040,24 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     // This is the actual public default, rather than a serial test helper.
     let speech = AppState::load(
-        &fixtures.join("onnx_genai_workflows/speech_wav"),
+        &fixtures.join("programs/speech_wav"),
         Some("speech-auto".into()),
     )
     .unwrap();
-    let handle = speech
+    let crate::registry::LoadedModel::Program(handle) = speech
         .registry
-        .lookup_loaded("speech-auto")
+        .lookup_resident("speech-auto")
         .unwrap()
-        .unwrap();
+        .unwrap()
+    else {
+        panic!("expected a program resident")
+    };
     assert_eq!(
-        handle.engine.parallel_policy.requested,
+        handle.parallel_policy().requested,
         ParallelWorkerCount::Auto
     );
-    assert_eq!(handle.engine.parallel_policy.resolved, 1);
-    assert!(handle.engine.parallel_policy.reason.contains("capability"));
+    assert_eq!(handle.parallel_policy().resolved, 1);
+    assert!(handle.parallel_policy().reason.contains("capability"));
     let response=app(speech.clone()).oneshot(Request::post("/v1/audio/speech").header(header::CONTENT_TYPE,"application/json").body(Body::from(json!({"model":"speech-auto","input":"hello world","instructions":"the quick brown fox","response_format":"wav","stream":false}).to_string())).unwrap()).await.unwrap();
     assert_eq!(response.status(), StatusCode::OK);
     assert_eq!(response.headers()[header::CONTENT_TYPE], "audio/wav");
@@ -1063,7 +1066,7 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
     assert_eq!(&wav[..4], b"RIFF");
     assert_eq!(&wav[8..12], b"WAVE");
     let fixed = AppState::load_with_config(
-        &fixtures.join("onnx_genai_workflows/speech_wav"),
+        &fixtures.join("programs/speech_wav"),
         Some("speech-fixed".into()),
         ServerConfig {
             parallel: ParallelWorkerCount::new(2).unwrap(),
@@ -1071,16 +1074,18 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
         },
     )
     .unwrap();
-    let handle = fixed
+    let crate::registry::LoadedModel::Program(handle) = fixed
         .registry
-        .lookup_loaded("speech-fixed")
+        .lookup_resident("speech-fixed")
         .unwrap()
-        .unwrap();
-    assert_eq!(handle.engine.parallel_policy.resolved, 2);
+        .unwrap()
+    else {
+        panic!("expected a program resident")
+    };
+    assert_eq!(handle.parallel_policy().resolved, 2);
     assert!(
         handle
-            .engine
-            .parallel_policy
+            .parallel_policy()
             .reason
             .contains("immutable Host weights")
     );
@@ -1139,7 +1144,7 @@ async fn automatic_parallel_policy_preserves_audio_and_admits_four_native_cpu_ow
         );
         assert_eq!(props["nxrt_capabilities"]["parallel_policy"]["resolved"], 4);
     }
-    handle.engine.shutdown();
+    crate::registry::LoadedModel::Program(handle).shutdown();
 }
 
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]

@@ -13,6 +13,14 @@ pub struct SpeechSampling {
     repetition_penalty: Option<f32>,
 }
 impl SpeechSampling {
+    pub(crate) fn requested(&self) -> bool {
+        self.temperature.is_some()
+            || self.top_k.is_some()
+            || self.top_p.is_some()
+            || self.seed.is_some()
+            || self.repetition_penalty.is_some()
+    }
+
     pub fn extract(body: &mut Map<String, Value>) -> Result<Self, InputError> {
         fn number(value: Option<Value>, field: &str) -> Result<Option<f32>, InputError> {
             match value.filter(|v| !v.is_null()) {

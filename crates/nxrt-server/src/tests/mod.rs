@@ -2712,8 +2712,8 @@ async fn non_speech_registry_entry_does_not_expose_speech_route() {
 }
 
 fn speech_state() -> AppState {
-    let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows/speech_wav");
+    let model_dir =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
     AppState::load_with_config(
         &model_dir,
         Some("speech-wav".to_string()),
@@ -2951,7 +2951,7 @@ fn speech_state_from(fixture: &str, id: &str) -> AppState {
 
 fn try_load_speech_fixture(fixture: &str, id: &str) -> anyhow::Result<AppState> {
     let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/onnx_genai_workflows")
+        .join("../../tests/fixtures/programs")
         .join(fixture);
     AppState::load_with_config(
         &model_dir,
@@ -2972,7 +2972,7 @@ fn try_load_speech_fixture(fixture: &str, id: &str) -> anyhow::Result<AppState> 
 /// the incompatible `audio` output instead.
 #[tokio::test]
 async fn speech_endpoint_encodes_resolved_output_not_map_first_role_audio() {
-    let response = app(speech_state_from("speech_wav_mixed_audio", "speech-mixed"))
+    let response = app(try_load_speech_fixture("speech_wav_mixed_audio", "speech-mixed").unwrap())
         .oneshot(
             Request::builder()
                 .method("POST")
@@ -3036,7 +3036,7 @@ fn speech_load_rejects_ambiguous_audio_outputs() {
         Err(error) => format!("{error:#}"),
     };
     assert!(
-        error.contains("exactly one is required to bind the speech text-assembly adapter"),
+        error.contains("download") && error.contains("voice"),
         "error must explain the ambiguity: {error}"
     );
 }
@@ -3051,7 +3051,7 @@ fn speech_load_rejects_multiple_text_assembly_adapters() {
         Err(error) => format!("{error:#}"),
     };
     assert!(
-        error.contains("exactly one is required for speech synthesis"),
+        error.contains("select exactly one text assembly interface"),
         "error must explain the adapter ambiguity: {error}"
     );
 }
