@@ -315,6 +315,8 @@ hard process RSS ceiling.
 
 ## Documentation and development
 
+Build [native releases](docs/server/NATIVE_RELEASES.md) for API-only serving, browser chat or the full CLI.
+
 Build a [custom Rust server](docs/server/RUST_SERVING.md) with the same generation and continuous batching APIs as `nxrt-server`.
 
 Start with the [documentation index](docs/README.md), [server routes](docs/server/README.md),

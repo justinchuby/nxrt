@@ -2039,6 +2039,7 @@ fn repetition_penalty_alias_preserves_canonical_non_null_precedence() {
     );
 }
 
+#[cfg(feature = "web-ui")]
 #[tokio::test]
 async fn bundled_ui_and_disabled_features_have_correct_http_contracts() {
     let router = app(tiny_state());

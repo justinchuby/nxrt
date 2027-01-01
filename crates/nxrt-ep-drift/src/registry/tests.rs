@@ -520,3 +520,15 @@ fn run_runtime_kernel(
     }
     Ok(())
 }
+
+#[test]
+fn image_decoder_feature_controls_admission() {
+    let mut graph = Graph::new();
+    let input = graph.create_named_value("encoded", DataType::Uint8, static_shape([12]));
+    let output = graph.create_named_value("pixels", DataType::Uint8, static_shape([2, 2, 3]));
+    let op = Node::new(NodeId(0), "ImageDecoder", vec![Some(input)], vec![output]);
+    assert_eq!(
+        GraphOp::resolve(&graph, &op, 20, || panic!("host decode needs no device")).is_some(),
+        cfg!(feature = "image-decoder")
+    );
+}

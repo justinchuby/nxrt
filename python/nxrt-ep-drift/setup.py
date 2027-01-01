@@ -8,6 +8,10 @@ from setuptools import Distribution, setup
 from setuptools.command.bdist_wheel import bdist_wheel
 from setuptools.command.build_py import build_py
 
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from package_native import stage  # noqa: E402
+
+
 ARTIFACTS = Path(__file__).resolve().parents[2] / "drift-artifacts"
 
 
@@ -49,7 +53,10 @@ class Bundle(build_py):
                 if old.name not in names:
                     old.unlink()
         for name in names:
-            shutil.copy2(ARTIFACTS / name, dest / name)
+            if name == plugin:
+                stage(ARTIFACTS / name, dest / name)
+            else:
+                shutil.copy2(ARTIFACTS / name, dest / name)
         for notice in ("LICENSE", "THIRD_PARTY_NOTICES.md"):
             shutil.copy2(ARTIFACTS.parent / notice, dest / notice)
 

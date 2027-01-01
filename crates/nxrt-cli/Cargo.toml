@@ -44,7 +44,8 @@ required-features = ["pt2"]
 
 [features]
 ane = ["nxrt-server/ane"]
-default = ["cuda-13000", "nxrt-server/metrics"]
+default = ["cuda-13000", "nxrt-server/metrics", "web-ui"]
+web-ui = ["nxrt-server/web-ui"]
 # Optional standalone PT2 inspect/convert/run tool. Unified import is always available.
 pt2 = ["dep:nxrt-ir", "dep:nxrt-session"]
 # Build the PyO3 extension module for the `nxrt-server` wheel. maturin adds

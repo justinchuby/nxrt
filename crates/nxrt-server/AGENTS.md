@@ -21,3 +21,5 @@ Keep command and preset configuration Native. Expose device selection without a 
 ## Module boundaries
 
 Group HTTP tests by observable protocol behavior under `src/tests`. Keep shared application setup in the parent and use the public serving interfaces for request execution. Preserve feature guards and subprocess test names when moving cases.
+
+Keep standalone and unified server behavior in the same public entry point. Gate UI assets, their build dependencies and public asset exceptions together behind `web-ui`. Test both feature configurations.

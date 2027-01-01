@@ -15,7 +15,6 @@ from __future__ import annotations
 
 import ctypes
 import os
-import shutil
 import subprocess
 import sys
 from pathlib import Path
@@ -23,6 +22,10 @@ from pathlib import Path
 from setuptools import setup
 from setuptools.command.build_py import build_py as _build_py
 from setuptools.dist import Distribution
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "scripts"))
+from package_native import stage  # noqa: E402
+
 
 # ── Crate / package wiring ──────────────────────────────────────────────────
 CRATE = "nxrt-ep-cpu-plugin"
@@ -131,7 +134,7 @@ class build_py(_build_py):
         dest_dir.mkdir(parents=True, exist_ok=True)
         dest = dest_dir / lib.name
         print(f"[nxrt-ep] bundling {lib} -> {dest}", flush=True)
-        shutil.copy2(lib, dest)
+        stage(lib, dest)
         # Record what this wheel *intended* to ship, so the smoke test can
         # compare it against what the cdylib actually reports without needing
         # a build backend in the test environment.
