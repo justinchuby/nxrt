@@ -1179,7 +1179,7 @@ The [host matrix](../../crates/nxrt-ep-drift/src/registry/tests.rs) checks disab
 source bytes, enabled rule counts and actual ONNX reload without node-local
 version hints. It checks incompatible imports, overloads and stale output
 geometry. The [workflow](../../.github/workflows/fusion-registry.yml) runs
-the seven fixtures separately from the 59 source cases. On Metal use the
+seven region cases and six transposed products in one fixture directory. On Metal use the
 same backend and bench as the terminal math procedure below.
 
 ```sh
@@ -1214,6 +1214,57 @@ comparison against the previous build remains separate.
 | SigmoidMul-1 | 0.394 | 0.797 |
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
+
+#### Drift transposed products (#6928 P3–P5)
+
+Use release nxrt-bench with ablate-drift, the fusion-ablation plugin and
+the #7129 Metal backend. Set NXRT_ML_DRIFT_BACKEND_LIBRARY to that backend.
+The host workflow generates both --region-calls and --transposed-products
+in NXRT_DRIFT_TEST_MODELS before running registry::tests::region_call_matrix.
+
+```sh
+for options in "--context-memory" "--repeat 5 --runs 101"; do
+  export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+  tq run python3 scripts/check_drift_ablation.py --transposed-products $options \
+    --bench "$B/nxrt-bench" --library "$B/libnxrt_ep_drift.dylib"
+done
+```
+
+The linked provider replaces Transpose → MatMul with one FusedMatMul.
+Disabling only TransposeMatMulFusion produces one Region. Require the
+exact two plans, source attempt and skip counts and independent private
+reload. The plugin receives the original two nodes. Its DriftDirectMatMul
+control changes the compiled partition for unbatched single rows. Check
+one proposal in each arm and different partition instructions. A linked
+compiler control would miss because the standalone call already owns the
+operation. The ignored Metal test metal_direct_projection_reports_only_emitted_work
+covers the four-row decline separately.
+
+On Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1, all 40 process
+pairs matched the ONNX reference exactly using dyadic FP32 values. Output
+digests agreed and warmed cache counts stayed fixed with no misses,
+rebinds or evictions. All six linked calls reloaded with the same plan
+and intermediate bytes. The table shows active / disabled medians of
+five process medians in ms after five warmups. Separate diagnostics
+report Metal context intermediate bytes, excluding driver allocations.
+Active setup runs first and pays shared initialization, so setup timings
+cannot establish independent cold-start differences.
+
+| Fixture | Route | Warm ms | Intermediate bytes |
+|---|---|---:|---:|
+| 1×64×32 | rewrite | 0.3736 / 0.3945 | 8320 / 16384 |
+| 1×64×32 | plugin | 0.3818 / 0.4033 | 8320 / 16384 |
+| 1×67×31 | rewrite | 0.3795 / 0.4210 | 8832 / 17536 |
+| 1×67×31 | plugin | 0.3881 / 0.4120 | 8832 / 17792 |
+| 4×64×32 | rewrite | 0.4126 / 0.3929 | 17408 / 17408 |
+| 3 batches, 1×67×31 | rewrite | 0.3710 / 0.4208 | 26752 / 52096 |
+| 3 batches, shared RHS, 1×67×31 | rewrite | 0.3747 / 0.4189 | 9632 / 18048 |
+| 2 batches, 4×67×31 | rewrite | 0.4416 / 0.4098 | 36864 / 36352 |
+
+Single-row calls won in all five processes per route. Both four-row
+cases lost in all five. Investigate the generic flat input remapping
+before making a prefill performance claim. This is a within-build
+comparison of rule settings on small products.
 
 ### Drift terminal math and Native admission (P2–P5)
 

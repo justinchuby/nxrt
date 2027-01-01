@@ -334,6 +334,12 @@ fn region_call_matrix() -> anyhow::Result<()> {
         ("SigmoidMul-1", &elementwise::FuseSigmoidMul),
         ("HalfConv-fp16", &region::HalfConvFusion),
         ("HalfConv-bf16", &region::HalfConvFusion),
+        ("FusedMatMul-decode", &drift::transpose_matmul::Fuse),
+        ("FusedMatMul-tail", &drift::transpose_matmul::Fuse),
+        ("FusedMatMul-prefill", &drift::transpose_matmul::Fuse),
+        ("FusedMatMul-batch", &drift::transpose_matmul::Fuse),
+        ("FusedMatMul-broadcast", &drift::transpose_matmul::Fuse),
+        ("FusedMatMul-batch-prefill", &drift::transpose_matmul::Fuse),
     ] {
         let bytes = std::fs::read(root.join(format!("{name}.onnx")))?;
         let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
@@ -369,7 +375,7 @@ fn region_call_matrix() -> anyhow::Result<()> {
         assert!(!accepts(&g, &bad), "{name}");
         if matches!(
             n.op_type.as_str(),
-            "CastInt64View" | "CompareSelect" | "SigmoidMul"
+            "CastInt64View" | "CompareSelect" | "SigmoidMul" | "FusedMatMul"
         ) {
             let wrong = g.create_value(DataType::Float32, static_shape([3, 2]));
             let mut bad = n.clone();

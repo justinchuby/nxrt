@@ -19,6 +19,7 @@ from onnx import save
 
 # Wire name, source rewrite, physical selector. ProjectedGLU shares SplitGLU's controls.
 RULES = {
+    "FusedMatMul": ("TransposeMatMulFusion", None),
     "CastInt64View": ("MLDriftFuseCastViews", None),
     "CompareSelect": ("MLDriftFuseCompareSelect", None),
     "Region": ("MLDriftFuseRegions", None),
@@ -61,6 +62,7 @@ class Case:
         self.data = {}
         self.rng = random.Random(6859)
         self.source, self.physical = RULES[op]
+        self.plugin_only = None
         self.tail = []
         self.wire_ops = {}
 
@@ -258,6 +260,30 @@ def terminal_math(chained=False):
     c.emit("Gemm", [y, bank, offset], "affine", [1, 2, 3, 2], T.FLOAT,
            transB=1, alpha=0.5, beta=2., result=True)
     return c
+
+
+def transposed_products():
+    for name, batch, rows, inner, cols, shared in [
+        ("decode", [], 1, 64, 32, False),
+        ("tail", [], 1, 67, 31, False),
+        ("prefill", [], 4, 64, 32, False),
+        ("batch", [3], 1, 67, 31, False),
+        ("broadcast", [3], 1, 67, 31, True),
+        ("batch-prefill", [2], 4, 67, 31, False),
+    ]:
+        c = Case("FusedMatMul", name)
+        rhs = [] if shared else batch
+        # Small dyadic products and sums are exact regardless of reduction order.
+        for key, shape in [("x", [*batch, rows, inner]), ("w", [*rhs, cols, inner])]:
+            c.feed(key, shape, T.FLOAT, [c.rng.randint(-32, 32) / 64 for _ in range(math.prod(shape))])
+        attrs = {"perm": [0, 2, 1]} if rhs else {}
+        c.emit("Transpose", ["w"], "wt", [*rhs, inner, cols], T.FLOAT, **attrs)
+        c.emit("MatMul", ["x", "wt"], "out", [*batch, rows, cols], T.FLOAT, result=True)
+        # Only the plugin sees this raw decode pattern. The linked provider
+        # has already replaced it with a standalone GraphOp before compilation.
+        if not batch and rows == 1:
+            c.plugin_only = "DriftDirectMatMul"
+        yield c
 
 
 def projections():
@@ -718,9 +744,11 @@ def context_memory(log, verify):
 
 def measure(args, case, path, route):
     source, physical = case.source, case.physical
+    if route == "plugin" and case.plugin_only:
+        physical = case.plugin_only
     key = "drift/" + (source if route == "rewrite" else physical)
     cmd = [args.bench, "ablate", "--model", path, "--fusion", key, "--exact",
-           "--atol", "0" if case.op in {"PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
+           "--atol", "0" if case.op in {"FusedMatMul", "PackedRows", "RoundedProjection", "SplitGLU", "ProjectedGLU", "ScatterElementsPair", "TensorScatterPair", "NgramIndex"} else "1e-6", "--rtol", "0"]
     verify = route == "rewrite" or case.source is None
     cmd.extend(case.references)
     if args.feedback_steps:
@@ -796,16 +824,19 @@ def measure(args, case, path, route):
             or control["rules"] != [key] or control["observed_rules"] != [key]
             or not math.isfinite(control["max_abs"])
             or [(s["changed"], s["skipped"]) for s in counts] != [(1, 0), (0, skips)]
-            or (case.physical is not None and not partitions[0])):
+            or (physical is not None and not partitions[0])):
         raise RuntimeError(f"missing evidence: {run.stdout}")
-    if case.op in {"Region", "CompareSelect"}:
+    if case.op == "FusedMatMul" and route == "rewrite":
+        valid = (active["plan"] == [wire] and control["plan"] == ["pkg.nxrt._private.drift::Region"]
+                 and [s["attempts"] for s in counts] == [1, 0])
+    elif case.op in {"Region", "CompareSelect"}:
         # Both controls converge on one Region. Disabling the outer pass
         # must keep the private semantic kernel independently executable.
         disabled = (["pkg.nxrt._private.drift::CompareSelect"] if case.op == "Region"
                     else ["::Equal", "::Where"])
         valid = (route == "rewrite" and active["plan"] == ["pkg.nxrt._private.drift::Region"]
                  and graphs[1] == disabled)
-    elif case.physical is None:
+    elif physical is None:
         # Standalone GraphOp dispatch has no compiled partition. Require the
         # entire executable plan to be this one call, even after reload.
         valid = (route == "rewrite" and active["plan"] == [wire]
@@ -823,6 +854,10 @@ def measure(args, case, path, route):
         expected = [f"{n.domain}::{n.op_type}" for n in case.nodes]
         expected = [case.wire_ops.get(op, op) for op in expected]
         valid = valid and sorted(graphs[0]) == sorted(expected) and control["max_abs"] == 0
+    if case.op == "FusedMatMul":
+        valid = valid and control["max_abs"] == 0 and all(v == 0 for v in control["reference_max_abs"].values())
+        if route == "plugin":
+            valid = valid and graphs[0] == ["::Transpose", "::MatMul"]
     if not valid:
         raise RuntimeError(f"unexpected plan: {run.stdout}")
     result = {"model": case.name, "route": route, "rule": key,
@@ -868,7 +903,9 @@ def check(args, case, path, route):
 
 
 def run_suite(args, root):
-    if args.scatter_only:
+    if args.transposed_products:
+        cases = list(transposed_products())
+    elif args.scatter_only:
         cases = list(scatters())
     elif args.region_calls:
         cases = list(region_calls())
@@ -902,8 +939,7 @@ def run_suite(args, root):
             continue
         routes = ("compiler",) if case.source is None else ("rewrite", "compiler", "plugin")
         if case.physical is None:
-            # A standalone graph kernel only has a source rewrite control.
-            routes = ("rewrite",)
+            routes = ("rewrite", "plugin") if case.plugin_only else ("rewrite",)
         for route in routes:
             try:
                 check(args, case, path, route)
@@ -961,6 +997,7 @@ if __name__ == "__main__":
                         help="run both paired cache writer families including packed controls")
     family.add_argument("--partitioned-only", action="store_true",
                         help="compare the 51 common cases with builds predating standalone calls")
+    family.add_argument("--transposed-products", action="store_true", help="check Transpose + MatMul controls")
     family.add_argument("--immutable-calls", action="store_true",
                         help="check private reductions and gates with fixed parameter inputs")
     family.add_argument("--region-calls", action="store_true", help="verify standalone Drift region controls")

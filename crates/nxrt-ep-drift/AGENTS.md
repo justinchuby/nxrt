@@ -298,3 +298,8 @@ Keep Metal context memory diagnostics opt-in and separate from timing.
 Check live context identities at each qualifying result, retire the old
 contexts before replay and compare both intermediate and constant bytes.
 Keep pool capacities separate from external ports, driver memory and RSS.
+
+For transposed products, run both --region-calls and --transposed-products
+when generating the host registry matrix. Check the linked standalone call
+against its Region alternative separately from the raw plugin partition.
+Only count a direct projection when the emitted instructions change.
