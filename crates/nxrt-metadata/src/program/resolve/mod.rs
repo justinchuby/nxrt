@@ -256,7 +256,7 @@ impl CheckedDocument {
                     .chain(view.programs.iter().flat_map(|roles| roles.values()))
                 {
                     let plan = programs[role].as_ref().map_err(Clone::clone)?;
-                    if let Some(contract @ (crate::application::REGULAR_GRID | endpoints::DECISION)) = view.contract.as_deref() {
+                    if let Some(contract @ (crate::application::REGULAR_GRID | endpoints::DECISION | SPECULATION)) = view.contract.as_deref() {
                         for id in &plan.components {
                             let (component, signature) = &components[id.0];
                             let signature = signature.as_ref().map_err(Clone::clone)?;

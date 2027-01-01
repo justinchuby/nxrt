@@ -14,6 +14,7 @@ mod check;
 pub use check::contract as validate_contract;
 pub mod ctc;
 mod endpoints;
+pub const SPECULATION: &str = "pkg.nxrt.speculation@1";
 pub mod feedback;
 pub mod generation;
 mod parse;

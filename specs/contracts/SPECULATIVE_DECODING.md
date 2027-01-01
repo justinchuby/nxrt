@@ -75,6 +75,27 @@ Restore or replay all participants to their actual consumed prefix before
 publishing. If any required cut fails, discard candidates and preserve
 the baseline. No stochastic acceptance rule follows from a Boolean flag.
 
+### Rust split-role execution
+
+`InspectedModel::prepare_speculation` selects the unique compatible
+interface. For multiple interfaces use `resolve` with an explicit key
+and call `Selection::prepare_speculation`. The prepared owner binds both
+programs once. Call `prime` with a nonempty prompt, initial verify tensors
+keyed by input name, a per-call program budget and a cancellation callback.
+The returned run borrows the owner and retains its own feedback.
+
+`round(limit, stop_ids, cancelled)` returns the consumed prefix, an
+optional correction and an optional terminal ID. After a correction call
+`consume_correction` to advance the verifier before proposing again.
+Cancellation leaves the last published history and pending choice intact.
+A zero limit performs no calls. The byte budget also caps token history.
+
+The Rust path currently supports one row of identical-vocabulary greedy
+token proposals, a stateless proposer over the full consumed prefix and
+explicit verify feedback. It reads host int64 tokens and float16 or
+float32 scores. Graph acceptance, chained logits, mapped vocabularies
+and stochastic acceleration remain outside this implementation.
+
 ### Stochastic acceleration
 
 The greedy wire contract above cannot authorize stochastic verification.

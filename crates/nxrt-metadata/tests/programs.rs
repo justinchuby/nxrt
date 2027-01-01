@@ -727,6 +727,28 @@ mod resolution {
         assert_eq!(resolved.projection("classify").unwrap().1.inputs.len(), 2);
     }
     #[test]
+    fn speculative_roles_cannot_publish_external_effects() {
+        let with_roles = |source: &str, key: &str| {
+            let (programs, _) = source.split_once("interfaces:").unwrap();
+            format!(
+                "{programs}interfaces:\n  attempt:\n    programs: {{propose: {key}, verify: {key}}}\n    contract: pkg.nxrt.speculation@1\n"
+            )
+        };
+        let effect = resolve(&with_roles(CLASSIFY, "predict"), |_, sig| {
+            sig.effects.insert("rng".into());
+        })
+        .unwrap_err();
+        let opaque = resolve(&with_roles(GENERATE, "generate"), |_, _| {}).unwrap_err();
+        for err in [effect, opaque] {
+            assert!(
+                err.to_string()
+                    .contains("stateless, effect-free step for pkg.nxrt.speculation@1"),
+                "{err}"
+            );
+        }
+    }
+
+    #[test]
     fn checks_graph_evidence_and_cross_component_constraints() {
         let err = resolve(GENERATE, |key, s| {
             if key == "decoder" {
