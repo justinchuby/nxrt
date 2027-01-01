@@ -91,7 +91,7 @@ struct ProgramOwner {
     plan: PublicPlan,
     generation: generation::GenerationAssets,
     scope: crate::ProcessorAllocationScope,
-    resources: crate::EngineResources,
+    resources: Arc<crate::EngineResources>,
 }
 
 impl ProgramOwner {
@@ -172,6 +172,49 @@ struct ProgramAssembly {
     options: crate::managed::ManagedLoadOptions,
     resources: crate::EngineResources,
     steps: crate::pipeline::program::StepBindings,
+}
+
+/// Frozen inputs to worker creation. New workers share immutable weights,
+/// resource authority and provider choices, never mutable graph sessions.
+struct ProgramWorkers {
+    product: nxrt_model_io::program::Product,
+    target: TensorEntry,
+    resources: Arc<crate::EngineResources>,
+    steps: crate::pipeline::program::StepBindings,
+    weights: nxrt_session::SharedWeightGroup,
+    limits: nxrt_loader::OnnxLoadLimits,
+    capacity: std::num::NonZeroUsize,
+}
+
+impl ProgramWorkers {
+    fn new(assembly: ProgramAssembly, target: TensorEntry) -> Self {
+        Self {
+            product: assembly.product,
+            target,
+            resources: Arc::new(assembly.resources),
+            steps: assembly.steps,
+            weights: nxrt_session::SharedWeightGroup::new("application program workers"),
+            limits: assembly.options.limits,
+            capacity: assembly.options.capacity,
+        }
+    }
+
+    fn build(&self) -> Result<TensorModel> {
+        let mut options = crate::managed::ManagedLoadOptions::native_worker(
+            &self.resources,
+            self.limits,
+            self.capacity,
+        )?;
+        options.resources = options.resources.weight_sharing_group(&self.weights);
+        ApplicationModel::bind_product(
+            &self.product,
+            options,
+            self.resources.clone(),
+            Some(self.target.clone()),
+            self.steps.clone(),
+        )
+        .map(TensorModel)
+    }
 }
 
 impl ProgramAssembly {
@@ -311,7 +354,7 @@ impl ApplicationModel {
     fn bind_product(
         product: &nxrt_model_io::program::Product,
         options: crate::managed::ManagedLoadOptions,
-        resources: crate::EngineResources,
+        resources: impl Into<Arc<crate::EngineResources>>,
         selected: Option<TensorEntry>,
         steps: crate::pipeline::program::StepBindings,
     ) -> Result<Self> {
@@ -381,7 +424,7 @@ impl ApplicationModel {
                 plan,
                 generation,
                 scope: options.scope,
-                resources,
+                resources: resources.into(),
             })),
         })
     }

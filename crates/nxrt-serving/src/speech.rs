@@ -140,15 +140,9 @@ fn prepare_speech(
     let token_rows = processor.token_rows(token_ids).map_err(|error| {
         InputError::invalid_request(format!("invalid speech guidance rows: {error:#}"))
     })?;
-    let output_units = request
-        .max_output_units
-        .unwrap_or(processor.max_output_units);
-    if output_units == 0 || output_units > processor.max_output_units {
-        return Err(InputError::invalid_request(format!(
-            "max_output_units must be between 1 and {}",
-            processor.max_output_units
-        )));
-    }
+    let output_units = processor
+        .output_units(request.max_output_units)
+        .map_err(|e| InputError::invalid_request(e.to_string()))?;
     let prompt = if request.stream {
         let [row]: [Vec<u32>; 1] = token_rows.try_into().map_err(|rows: Vec<Vec<u32>>| {
             InputError::invalid_request(format!(

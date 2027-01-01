@@ -11,6 +11,7 @@
 //! package is driven purely through its declared `prompt_tokens` input and its
 //! `audio` output's `media` contract; nothing keys off a model family.
 
+use nxrt_engine::application::text::AudioRender;
 use nxrt_engine::{Engine, EngineConfig};
 use nxrt_metadata::{WorkflowStep, parse_metadata};
 use std::path::PathBuf;
@@ -82,14 +83,23 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
     let ids = model.encode("brown fox", "## the quick")?;
     assert_eq!(ids.to_vec_i64(), [2, 6, 7, 8, 9, 3]);
     assert!(model.encode(&"a".repeat(8193), "").is_err());
-    assert!(model.render_audio(prompt, "", "absent", wav.len()).is_err());
     assert!(
         model
-            .render_audio(prompt, "", "download", wav.len() - 1)
+            .render_audio(AudioRender::new(prompt, "", "absent", wav.len()))
+            .is_err()
+    );
+    assert!(
+        model
+            .render_audio(AudioRender::new(prompt, "", "download", wav.len() - 1))
             .is_err()
     );
     for (key, expected) in cases {
-        let encoded = model.render_audio("brown fox", "## the quick", key, expected.len())?;
+        let encoded = model.render_audio(AudioRender::new(
+            "brown fox",
+            "## the quick",
+            key,
+            expected.len(),
+        ))?;
         assert_eq!(encoded.bytes, expected);
         assert_eq!((encoded.sample_rate_hz, encoded.channels), (24000, 2));
     }
@@ -252,7 +262,9 @@ fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::R
         .expect("missing text processor");
     assert!(format!("{err:#}").contains("prompt.json"), "{err:#}");
     assert_eq!(
-        model.render_audio(prompt, "", "download", wav.len())?.bytes,
+        model
+            .render_audio(AudioRender::new(prompt, "", "download", wav.len()))?
+            .bytes,
         wav
     );
     Ok(())
@@ -397,5 +409,84 @@ fn graph_owned_speech_accepts_text_using_the_packaged_tokenizer() -> anyhow::Res
         actual["audio"].to_vec_f32()?,
         expected["audio"].to_vec_f32()?
     );
+    Ok(())
+}
+
+#[test]
+fn text_workers_share_pinned_assets_and_release_independent_sessions() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, text};
+    let source =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
+    let root = tempfile::tempdir()?;
+    for entry in std::fs::read_dir(source)? {
+        let entry = entry?;
+        std::fs::copy(entry.path(), root.path().join(entry.file_name()))?;
+    }
+    let factory = InspectedModel::inspect(root.path(), Default::default())?
+        .resolve(None, Some((text::ID, 1)))?
+        .text_worker_factory()?;
+    let mut first = factory.build_worker()?;
+    let before = factory.weight_stats();
+    assert!(before.active_sessions > 0);
+    root.close()?;
+    let expected = first
+        .render_audio(AudioRender::new(
+            "brown fox",
+            "## the quick",
+            "download",
+            172,
+        ))?
+        .bytes;
+    let actual = std::thread::scope(|scope| {
+        scope
+            .spawn(|| -> anyhow::Result<_> {
+                let mut second = factory.build_worker()?;
+                let both = factory.weight_stats();
+                assert_eq!(both.active_sessions, 2 * before.active_sessions);
+                assert_eq!(both.unique_weights, before.unique_weights);
+                assert!(
+                    both.deduplicated_hits > before.deduplicated_hits,
+                    "{both:?}"
+                );
+                assert!(
+                    second
+                        .render_audio(AudioRender::new(
+                            "brown fox",
+                            "## the quick",
+                            "download",
+                            171
+                        ))
+                        .is_err()
+                );
+                Ok(second
+                    .render_audio(AudioRender::new(
+                        "brown fox",
+                        "## the quick",
+                        "download",
+                        172,
+                    ))?
+                    .bytes)
+            })
+            .join()
+            .unwrap()
+    })?;
+    assert_eq!(expected, actual);
+    assert_eq!(
+        factory.weight_stats().active_sessions,
+        before.active_sessions
+    );
+    assert_eq!(
+        first
+            .render_audio(AudioRender::new(
+                "brown fox",
+                "## the quick",
+                "download",
+                172
+            ))?
+            .bytes,
+        expected
+    );
+    drop(first);
+    assert_eq!(factory.weight_stats().active_sessions, 0);
     Ok(())
 }

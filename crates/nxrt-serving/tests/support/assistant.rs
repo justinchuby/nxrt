@@ -1,5 +1,6 @@
 //! Deterministic coordination fixture. No server, microphone, downloads or real model claims.
 use anyhow::{Result, bail, ensure};
+use nxrt_engine::application::text::AudioRender;
 use nxrt_engine::{
     application::{
         ApplicationIo, InspectedModel, StreamOutcome, StreamRun, StreamRunner, TensorContract,
@@ -1063,7 +1064,14 @@ graph {
     let contract = (nxrt_engine::application::text::ID, 1);
     assert!(inspect()?.resolve(None, contract).is_err());
     let model = inspect()?.resolve(Some("say"), contract)?.finite().await?;
-    let render = |limit| model.render_audio("a".into(), "k".into(), "listen".into(), limit);
+    let render = |limit| {
+        model.render_audio(AudioRender::new(
+            "a".into(),
+            "k".into(),
+            "listen".into(),
+            limit,
+        ))
+    };
     assert!(render(15).await.is_err());
     let audio = render(16).await?;
     assert_eq!(

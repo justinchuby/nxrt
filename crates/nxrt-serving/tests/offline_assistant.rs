@@ -1,3 +1,4 @@
+use nxrt_engine::application::text::AudioRender;
 #[path = "support/assistant.rs"]
 mod assistant;
 
@@ -118,13 +119,23 @@ async fn generated_speech_packages_resolve_delivery_before_preparation() -> anyh
         let float = selected.buffered_audio_interface(AudioOutputFormat::PcmF32Le)?;
         let resident = selected.finite().await?;
         let wav = resident
-            .render_audio("brown fox".into(), "## the quick".into(), key, 172)
+            .render_audio(AudioRender::new(
+                "brown fox".into(),
+                "## the quick".into(),
+                key,
+                172,
+            ))
             .await?;
         assert_eq!((wav.sample_rate_hz, wav.channels), (rate, channels));
         assert_eq!(wav.bytes.len(), 172);
         assert_eq!(&wav.bytes[..4], b"RIFF");
         let raw = resident
-            .render_audio("brown fox".into(), "## the quick".into(), float, 256)
+            .render_audio(AudioRender::new(
+                "brown fox".into(),
+                "## the quick".into(),
+                float,
+                256,
+            ))
             .await?;
         assert_eq!(
             (raw.sample_rate_hz, raw.channels, raw.bytes.len()),
@@ -140,7 +151,12 @@ async fn generated_speech_packages_resolve_delivery_before_preparation() -> anyh
     assert!(why.contains("download") && why.contains("voice"), "{why}");
     let resident = two.finite().await?;
     let mono = resident
-        .render_audio("hello".into(), String::new(), "voice".into(), 172)
+        .render_audio(AudioRender::new(
+            "hello".into(),
+            String::new(),
+            "voice".into(),
+            172,
+        ))
         .await?;
     assert_eq!(mono.channels, 1);
     resident.unload().await?;
@@ -153,4 +169,65 @@ async fn generated_speech_packages_resolve_delivery_before_preparation() -> anyh
     let resident = named.finite().await?;
     resident.unload().await?;
     host.shutdown().await
+}
+
+#[tokio::test]
+async fn parallel_text_owners_survive_peer_unload_and_stop_together() -> anyhow::Result<()> {
+    use nxrt_engine::application::{TensorRegistry, text};
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/programs/speech_wav");
+    let workers = host
+        .inspect_package(root, &TensorRegistry::default())?
+        .resolve(None, (text::ID, 1))?
+        .text_workers(2.try_into()?)
+        .await?;
+    assert_eq!(workers.len(), 2);
+    let render = |index: usize| {
+        workers[index].render_audio(AudioRender::new(
+            "brown fox".into(),
+            "## the quick".into(),
+            "download".into(),
+            172,
+        ))
+    };
+    let (a, b) = tokio::join!(render(0), render(1));
+    let expected = a?.bytes;
+    assert_eq!(expected, b?.bytes);
+    let raw = |input: String, units| {
+        workers[0].render_audio(AudioRender {
+            prompt: text::Prompt::Assembled(input),
+            interface: "download".to_owned(),
+            max_output_units: Some(units),
+            max_bytes: 172,
+        })
+    };
+    for invalid in [0, 65] {
+        let err = raw("the quick brown fox".into(), invalid)
+            .await
+            .expect_err("invalid unit budget");
+        assert!(format!("{err:#}").contains("max_output_units"), "{err:#}");
+    }
+    assert!(raw("x".repeat(8193), 1).await.is_err());
+    assert!(raw("the ".repeat(256), 1).await.is_err());
+    for valid in [1, 64] {
+        assert_eq!(
+            raw("the quick brown fox".into(), valid).await?.bytes,
+            expected
+        );
+    }
+    // Preassembled text must bypass the markdown transform applied to instructions.
+    assert_ne!(
+        raw("## the quick brown fox".into(), 1).await?.bytes,
+        expected
+    );
+    workers[0].unload().await?;
+    assert!(render(0).await.is_err());
+    assert_eq!(expected, render(1).await?.bytes);
+    host.shutdown().await?;
+    assert!(render(1).await.is_err());
+    Ok(())
 }

@@ -51,8 +51,14 @@ outputs. Dynamic requests supply rank-one UTF-8 uint8 tensors named input
 and optionally instructions. Unknown or duplicate fields fail.
 
 For buffered [audio](AUDIO.md), TextModel.render_audio and Model Host
-PreparedModel.render_audio take an explicit audio interface on the same
-program and a separate byte budget. The output must be a host float32
+PreparedModel.render_audio take an `AudioRender` request with a named
+audio interface on the same program and a separate byte budget.
+`AudioRender::new(input, instructions, interface, max_bytes)` supplies fields
+for text assembly. `Prompt::Assembled` accepts a complete prompt instead.
+Both forms enforce the byte and token limits, apply the special-token
+policy and produce the same guidance layout. A supplied `max_output_units`
+must be in the processor's range. A finite render invokes the whole program
+once. The unit limit does not truncate the waveform. The output must be a host float32
 tensor with shape [1, channels, samples]. The byte budget limits encoding
 after execution. It does not roll back an already committed program.
 
@@ -61,3 +67,17 @@ Rust SDK selection or Model Host selection before preparation. The selected
 text program must expose exactly one matching buffered audio interface.
 Pass its name to `render_audio` after preparation. An explicit name resolves
 ambiguity. An interface declared on a sibling program cannot supply a format.
+
+## Independent workers
+
+Use `Selection::text_worker_factory` to pin the product, step bindings,
+tokenizer and processor once. Build each worker on its execution thread.
+Workers share the resource manager and immutable weights. Each owns its
+graph sessions and request state. Removing the source directory after
+assembly does not require reopening the package to build a sibling.
+
+Model Host exposes `Selected::text_workers(count)` for a nonzero count.
+Each returned resident accepts an owned `AudioRender<String>`. Unloading
+one worker leaves its siblings live. Host shutdown retires all of them.
+The [offline assistant tests](../../crates/nxrt-serving/tests/offline_assistant.rs)
+exercise concurrent calls, invalid budgets and retries.

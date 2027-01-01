@@ -7,6 +7,7 @@ use nxrt_model_io::TokenizerProgram;
 use nxrt_session::Tensor;
 use regex::Regex;
 use serde::{Deserialize, Serialize};
+use std::sync::Arc;
 
 pub const ID: &str = "pkg.nxrt.text.assembly";
 pub const CONTRACT: &str = "pkg.nxrt.text.assembly@1";
@@ -99,6 +100,17 @@ impl PromptProcessor {
             );
         }
         Ok(processor)
+    }
+
+    /// Request admission in workflow units, independent of encoded bytes.
+    pub fn output_units(&self, requested: Option<usize>) -> Result<usize> {
+        let units = requested.unwrap_or(self.max_output_units);
+        ensure!(
+            (1..=self.max_output_units).contains(&units),
+            "max_output_units must be between 1 and {}",
+            self.max_output_units
+        );
+        Ok(units)
     }
 
     pub fn assemble(&self, input: &str, instructions: &str) -> anyhow::Result<String> {
@@ -312,11 +324,7 @@ impl TextInterface {
         Ok(binding)
     }
 
-    pub(super) fn bind(
-        self,
-        assembly: super::ProgramAssembly,
-        target: super::TensorEntry,
-    ) -> Result<TextModel> {
+    fn frontend(self, assembly: &super::ProgramAssembly) -> Result<Arc<TextFrontend>> {
         let assets = assembly.product.assets();
         let processor = PromptProcessor::parse(
             assets
@@ -360,47 +368,148 @@ impl TextInterface {
                 "tokens: processor supplies {rows} rows, check guidance_rows and the input shape"
             );
         }
-        let model = assembly.tensors(target)?;
-        Ok(TextModel {
+        Ok(Arc::new(TextFrontend {
             binding: self,
             processor,
             tokenizer,
-            model,
+        }))
+    }
+}
+
+struct TextFrontend {
+    binding: TextInterface,
+    processor: PromptProcessor,
+    tokenizer: TokenizerProgram,
+}
+
+/// One text interface assembled once for independent execution owners.
+pub struct TextWorkerFactory {
+    frontend: Arc<TextFrontend>,
+    workers: super::ProgramWorkers,
+}
+
+impl TextWorkerFactory {
+    pub(super) fn new(
+        binding: TextInterface,
+        assembly: super::ProgramAssembly,
+        target: super::TensorEntry,
+    ) -> Result<Self> {
+        Ok(Self {
+            frontend: binding.frontend(&assembly)?,
+            workers: super::ProgramWorkers::new(assembly, target),
         })
+    }
+
+    pub fn weight_stats(&self) -> nxrt_session::SharedWeightGroupStats {
+        self.workers.weights.stats()
+    }
+
+    /// Create and use each worker on its own execution thread.
+    pub fn build_worker(&self) -> Result<TextModel> {
+        Ok(TextModel {
+            frontend: self.frontend.clone(),
+            model: self.workers.build()?,
+        })
+    }
+}
+
+/// Preassembled text skips segment transforms only. Both forms apply the
+/// package tokenizer, guidance policy and request limits.
+#[derive(Debug, Clone)]
+pub enum Prompt<S> {
+    Fields { input: S, instructions: S },
+    Assembled(S),
+}
+
+/// Borrow strings for direct execution or own them across a worker boundary.
+#[derive(Debug, Clone)]
+pub struct AudioRender<S = String> {
+    pub prompt: Prompt<S>,
+    pub interface: S,
+    pub max_bytes: usize,
+    pub max_output_units: Option<usize>,
+}
+
+impl<S> AudioRender<S> {
+    pub fn new(input: S, instructions: S, interface: S, max_bytes: usize) -> Self {
+        Self {
+            prompt: Prompt::Fields {
+                input,
+                instructions,
+            },
+            interface,
+            max_bytes,
+            max_output_units: None,
+        }
     }
 }
 
 /// One prepared text interface and its underlying tensor program.
 pub struct TextModel {
-    binding: TextInterface,
-    processor: PromptProcessor,
-    tokenizer: TokenizerProgram,
+    frontend: Arc<TextFrontend>,
     model: TensorModel,
 }
 
 impl TextModel {
+    pub(super) fn new(
+        binding: TextInterface,
+        assembly: super::ProgramAssembly,
+        target: super::TensorEntry,
+    ) -> Result<Self> {
+        Ok(Self {
+            frontend: binding.frontend(&assembly)?,
+            model: assembly.tensors(target)?,
+        })
+    }
     /// Assemble the request and produce all conditional and guidance rows.
     pub fn encode(&self, input: &str, instructions: &str) -> Result<Tensor> {
-        let limit = self.binding.max_utf8_bytes;
-        ensure!(
-            input.len().saturating_add(instructions.len()) <= limit,
-            "input and instructions exceed {limit} UTF-8 bytes"
-        );
-        let text = self
-            .processor
-            .assemble_bounded(input, instructions, limit)?;
+        self.encode_prompt(&Prompt::Fields {
+            input,
+            instructions,
+        })
+    }
+
+    fn encode_prompt<S: AsRef<str>>(&self, prompt: &Prompt<S>) -> Result<Tensor> {
+        let limit = self.frontend.binding.max_utf8_bytes;
+        let assembled;
+        let text = match prompt {
+            Prompt::Fields {
+                input,
+                instructions,
+            } => {
+                let (input, instructions) = (input.as_ref(), instructions.as_ref());
+                ensure!(
+                    input.len().saturating_add(instructions.len()) <= limit,
+                    "input and instructions exceed {limit} UTF-8 bytes"
+                );
+                assembled = self
+                    .frontend
+                    .processor
+                    .assemble_bounded(input, instructions, limit)?;
+                assembled.as_str()
+            }
+            Prompt::Assembled(value) => {
+                let text = value.as_ref();
+                ensure!(
+                    text.len() <= limit,
+                    "assembled prompt exceeds {limit} UTF-8 bytes"
+                );
+                text
+            }
+        };
         let encoding = self
+            .frontend
             .tokenizer
-            .encode(text, self.binding.add_special_tokens)
+            .encode(text, self.frontend.binding.add_special_tokens)
             .map_err(|e| anyhow::anyhow!("encode assembled text: {e}"))?;
         let ids = encoding.get_ids();
         ensure!(
-            (1..=self.processor.max_input_tokens).contains(&ids.len()),
+            (1..=self.frontend.processor.max_input_tokens).contains(&ids.len()),
             "assembled prompt contains {} tokens, expected 1 to {}",
             ids.len(),
-            self.processor.max_input_tokens
+            self.frontend.processor.max_input_tokens
         );
-        let rows = self.processor.token_rows(ids.to_vec())?;
+        let rows = self.frontend.processor.token_rows(ids.to_vec())?;
         let shape = [rows.len(), ids.len()];
         let values = rows
             .into_iter()
@@ -418,7 +527,8 @@ impl TextModel {
     ) -> Result<Vec<Tensor>> {
         self.model.validate_outputs(outputs)?;
         let tokens = self.encode(input, instructions)?;
-        self.model.run(&[(&self.binding.tokens, &tokens)], outputs)
+        self.model
+            .run(&[(&self.frontend.binding.tokens, &tokens)], outputs)
     }
 
     /// Select an audio delivery contract only for this program.
@@ -432,23 +542,29 @@ impl TextModel {
     }
 
     /// Render one buffered response using a named format on the same program.
-    pub fn render_audio(
+    pub fn render_audio<S: AsRef<str>>(
         &mut self,
-        input: &str,
-        instructions: &str,
-        interface: &str,
-        max_bytes: usize,
+        request: AudioRender<S>,
     ) -> Result<crate::EncodedAudio> {
+        let interface = request.interface.as_ref();
         let audio = self.audio(interface)?;
+        self.frontend
+            .processor
+            .output_units(request.max_output_units)?;
         ensure!(
             audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered,
             "interfaces.{interface}: select buffered audio"
         );
+        let tokens = self.encode_prompt(&request.prompt)?;
         let waveform = self
-            .run(input, instructions, &[&audio.format().output])?
+            .model
+            .run(
+                &[(&self.frontend.binding.tokens, &tokens)],
+                &[&audio.format().output],
+            )?
             .pop()
             .context("missing audio output")?;
-        audio.encode_buffered(&waveform, max_bytes)
+        audio.encode_buffered(&waveform, request.max_bytes)
     }
 
     pub(super) fn dynamic(

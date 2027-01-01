@@ -32,6 +32,7 @@ fn port(dtype: Dtype, shape: &[Dim]) -> Result<Port> {
 }
 
 /// Programs and projections have independent namespaces.
+#[derive(Clone)]
 pub enum TensorEntry {
     Program(String),
     Projection(String),
