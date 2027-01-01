@@ -81,6 +81,11 @@ fn portable_categorical_intervals_and_filter_order() -> anyhow::Result<()> {
 
 #[test]
 fn portable_prefix_handles_mismatch_stop_bonus_and_budget() -> anyhow::Result<()> {
+    check_prefix(|g| Ok(InferenceSession::from_graph(g)?))
+}
+fn check_prefix(
+    prepare: impl FnOnce(nxrt_ir::Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
     let mut b = GraphBuilder::new(Limits {
         max_nodes: 64,
         max_inline_bytes: 4096,
@@ -93,7 +98,7 @@ fn portable_prefix_handles_mismatch_stop_bonus_and_budget() -> anyhow::Result<()
     let stop = op.onnx("Equal", &[(&target).into(), 99i64.into()], &[])?;
     let n = sampling::publication_count(&mut op, &target, &proposal, &stop, &remaining)?;
     b.output("count", &n)?;
-    let mut session = InferenceSession::from_graph(b.finish()?)?;
+    let mut session = prepare(b.finish()?)?;
     let target = Tensor::from_i64(&[5, 3], &[7, 8, 9, 1, 8, 9, 1, 2, 9, 1, 99, 9, 1, 2, 3])?;
     let proposal = Tensor::from_i64(
         &[5, 3],
@@ -134,6 +139,20 @@ fn metal_sampler_claim() -> anyhow::Result<()> {
         spec,
         options.allocator.provider().clone(),
     )?);
+    let prepare = |g| -> anyhow::Result<InferenceSession> {
+        let session = options
+            .resources
+            .clone()
+            .with_providers(nxrt_session::ExecutionProviderOrder::new(ep.clone()))
+            .builder()
+            .model_graph(g, Arc::default())
+            .build()?;
+        anyhow::ensure!(
+            session.execution_provider_fallback_report().is_none(),
+            "unexpected CPU fallback"
+        );
+        Ok(session)
+    };
     let all = Categorical {
         temperature: 1.,
         temperature_last: false,
@@ -154,22 +173,17 @@ fn metal_sampler_claim() -> anyhow::Result<()> {
         (1, Some(all)),
         (1, Some(ranked)),
         (3, Some(ranked)),
+        (1, Some(Categorical { top_k: 3, ..ranked })),
     ] {
         let verify = || -> anyhow::Result<()> {
-            let vocab = 1024;
+            let vocab = if policy.is_some_and(|p| p.top_k == 32) {
+                151936
+            } else {
+                1024
+            };
             let g = build(policy, rows, vocab)?;
             let mut reference = InferenceSession::from_graph(g.clone())?;
-            let mut session = options
-                .resources
-                .clone()
-                .with_providers(nxrt_session::ExecutionProviderOrder::new(ep.clone()))
-                .builder()
-                .model_graph(g, Arc::default())
-                .build()?;
-            anyhow::ensure!(
-                session.execution_provider_fallback_report().is_none(),
-                "unexpected CPU fallback"
-            );
+            let mut session = prepare(g)?;
             if policy.is_some_and(|p| p.top_k != 0) {
                 anyhow::ensure!(
                     session
@@ -182,7 +196,7 @@ fn metal_sampler_claim() -> anyhow::Result<()> {
                 );
             }
             // Exercise a masked first channel group in both bare Softmax
-            // and the ScatterElements output of a ranked distribution.
+            // and a ranked distribution with masked candidates.
             let scores = Tensor::from_f32(
                 &[rows, vocab],
                 &(0..rows * vocab)
@@ -209,6 +223,84 @@ fn metal_sampler_claim() -> anyhow::Result<()> {
             failures.push(format!("{rows} {policy:?} {e:#}"));
         }
     }
+    if let Err(err) = check_prefix(prepare) {
+        failures.push(format!("prefix: {err:#}"));
+    }
+    if let Err(err) = verify_rows(prepare) {
+        failures.push(format!("verification: {err:#}"));
+    }
     anyhow::ensure!(failures.is_empty(), "{}", failures.join("\n"));
+    Ok(())
+}
+
+#[test]
+fn portable_verification_matches_deterministic_proposals() -> anyhow::Result<()> {
+    verify_rows(|g| Ok(InferenceSession::from_graph(g)?))
+}
+
+fn verify_rows(
+    prepare: impl FnOnce(nxrt_ir::Graph) -> anyhow::Result<InferenceSession>,
+) -> anyhow::Result<()> {
+    use crate::native_decode::{StochasticVerifyOutcome, verify_draft_stochastic_f32};
+    let policy = Categorical {
+        temperature: 0.75,
+        temperature_last: true,
+        top_k: 3,
+        top_p: 0.95,
+        min_p: 0.05,
+    };
+    let scores = [
+        [1., 0., 0., -1.],
+        [1., 0., 0., -1.],
+        [1., 0., 0., -1.],
+        [1., 0., 0., -1.],
+        [0., 100., 0., 0.],
+    ];
+    let proposals = [0i64, 0, 0, 3, 1];
+    let accept = [0., 0.99, 0.99, 0., 0.99999994];
+    let resample = [0., 0., 0.99999994, 0., 0.];
+    let mut b = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 4096,
+    });
+    let x = b.input("scores", DataType::Float32, static_shape([5, 4]))?;
+    let d = b.input("draft", DataType::Int64, static_shape([5, 1]))?;
+    let a = b.input("accept", DataType::Float32, static_shape([5, 1]))?;
+    let r = b.input("resample", DataType::Float32, static_shape([5, 1]))?;
+    let verified = policy.verify_deterministic(&mut b.ops(), &x, &d, &a, &r)?;
+    b.output("selected", &verified)?;
+    let mut session = prepare(b.finish()?)?;
+    let actual = session.run(&[
+        ("scores", &Tensor::from_f32(&[5, 4], scores.as_flattened())?),
+        ("draft", &Tensor::from_i64(&[5, 1], &proposals)?),
+        ("accept", &Tensor::from_f32(&[5, 1], &accept)?),
+        ("resample", &Tensor::from_f32(&[5, 1], &resample)?),
+    ])?[0]
+        .to_vec_i64();
+    let params = nxrt_ir::sample_logits::DeviceSampleParams {
+        temperature: policy.temperature,
+        temperature_last: policy.temperature_last,
+        top_k: policy.top_k,
+        top_p: policy.top_p,
+        min_p: policy.min_p,
+        greedy: false,
+        rng_value: 0.,
+    };
+    let expected: Vec<_> = (0..5)
+        .map(|i| {
+            match verify_draft_stochastic_f32(
+                &scores[i],
+                proposals[i] as u32,
+                &params,
+                accept[i],
+                resample[i],
+            ) {
+                StochasticVerifyOutcome::Accepted => proposals[i],
+                StochasticVerifyOutcome::Rejected { bonus } => i64::from(bonus),
+            }
+        })
+        .collect();
+    assert_eq!(actual, expected);
+    assert_eq!(actual, [0, 1, 2, 0, 1]);
     Ok(())
 }

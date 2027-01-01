@@ -1208,7 +1208,12 @@ pub(crate) fn has_gpu_compute(graph: &Graph) -> bool {
                 None | Some(fixed::Kernel::Product(_))
             );
         }
-        crate::attention::AttentionSpec::parse(effective, version).is_some()
+        // A scan or selection with adjacent computation would otherwise
+        // materialize the intermediate row at the Host boundary.
+        (effective.is_default_domain()
+            && matches!(effective.op_type.as_str(), "CumSum" | "ArgMax" | "ArgMin")
+            && effective.output_values().any(|v| !graph.uses(v).is_empty()))
+            || crate::attention::AttentionSpec::parse(effective, version).is_some()
             || crate::packed_matmul::accepts_graph_at(effective, version)
             || crate::packed_grouped::accepts_graph_at(effective, version)
             || graph_indexed_scatter(graph, effective, version)

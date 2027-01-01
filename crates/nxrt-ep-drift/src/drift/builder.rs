@@ -736,6 +736,23 @@ MAIN_FUNCTION($0) {{
 
     pub(crate) fn softmax(&mut self, input: &Value) -> Result<Value> {
         self.check_value(input)?;
+        if matches!(input.tensor.scalar, Scalar::F32)
+            && self.supports_shader()
+            && let Some(grid) = super::channel_softmax::grid(input.shape())
+        {
+            // SAFETY: the grid assigns one distinct output row per invocation.
+            // Input and output have the same checked BHWC shape and scalar.
+            let out = unsafe {
+                self.shader(
+                    super::channel_softmax::ROW,
+                    &[(c"input", input)],
+                    &[(c"output", input.tensor)],
+                    Some(grid.map(|n| n as u32)),
+                    None,
+                )?
+            };
+            return Ok(out[0].clone());
+        }
         // The native online channel reduction can form -inf - -inf
         // before it encounters a finite lane. Reduce the whole row first
         // so masked prefixes contribute zero to a nonempty distribution.

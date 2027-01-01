@@ -17,6 +17,7 @@ use nxrt_ep_api::{EpError, Result};
 pub(crate) const DRIFT_DOMAIN: &str = "pkg.nxrt._private.drift";
 
 pub(crate) mod builder;
+pub(crate) mod channel_softmax;
 pub(crate) mod graph;
 mod packed_rhs_matmul;
 mod prologue_fusion;
