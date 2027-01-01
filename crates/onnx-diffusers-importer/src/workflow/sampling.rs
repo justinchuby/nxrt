@@ -48,6 +48,112 @@ pub(super) fn register(
     Ok((model, parts))
 }
 
+/// A package-local sampling loop shared by the seeded and supplied programs.
+/// Geometry checks, noise selection and output conversion stay in the caller.
+pub(super) struct SamplingLoop {
+    id: &'static str,
+    roles: Vec<&'static str>,
+}
+
+impl SamplingLoop {
+    pub fn define(
+        doc: &mut DocumentBuilder,
+        id: &'static str,
+        stages: &[&Stage],
+        state_port: (&str, &str),
+        schedule: &str,
+        build: impl FnOnce(&mut Body, &Components, &Names<Value>) -> MetaResult<Value>,
+    ) -> Result<Self> {
+        use nxrt_metadata::program::Formal;
+        use nxrt_mobius::assembly::program::tensor_ports;
+        let mut components: Names<Formal> = Names::new();
+        for stage in stages {
+            let (mut inputs, mut outputs) = tensor_ports(&stage.graph, stage.name)?;
+            // Graph dimension IDs are local to a graph. Function symbols share
+            // one scope, so only actual dataflow may link different graphs.
+            for ty in inputs.values_mut().chain(outputs.values_mut()) {
+                for dim in &mut ty.shape {
+                    if let Dim::Symbol(id) = dim {
+                        *id = format!("{}_{}", stage.name, id);
+                    }
+                }
+            }
+            components.insert(
+                stage.name.into(),
+                Formal {
+                    inputs,
+                    outputs,
+                    slots: Names::new(),
+                    contract: None,
+                },
+            );
+        }
+        let input = |(component, port): (&str, &str)| {
+            components
+                .get(component)
+                .and_then(|c| c.inputs.get(port))
+                .cloned()
+                .with_context(|| {
+                    format!("functions.{id}: bind a declared tensor input for {component}.{port}")
+                })
+        };
+        let state = input(state_port)?;
+        let inputs = Names::from([
+            ("initial".into(), state.clone()),
+            ("rows".into(), input((schedule, "schedule"))?),
+            (
+                "evaluations".into(),
+                TensorType {
+                    dtype: Dtype::Int64,
+                    shape: vec![],
+                },
+            ),
+            (
+                "repeat".into(),
+                TensorType {
+                    dtype: Dtype::Bool,
+                    shape: vec![],
+                },
+            ),
+        ]);
+
+        doc.define(id, components, inputs, |body, parts, args| {
+            let result = build(body, parts, args)?;
+            Ok(Names::from([("result".into(), (state, result))]))
+        })?;
+        Ok(Self {
+            id,
+            roles: stages.iter().map(|stage| stage.name).collect(),
+        })
+    }
+    pub fn call(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        schedule: &Names<Value>,
+        repeat: &Value,
+        initial: &Value,
+    ) -> MetaResult<Value> {
+        let mut outputs = body.call(
+            self.id,
+            self.roles
+                .iter()
+                .map(|&key| (key.into(), parts[key].clone()))
+                .collect(),
+            bind([
+                ("initial", initial),
+                ("repeat", repeat),
+                ("rows", &schedule["rows"]),
+                ("evaluations", &schedule["evaluations"]),
+            ]),
+            Names::new(),
+        )?;
+        Ok(outputs
+            .remove("result")
+            .expect("declared sampling loop result"))
+    }
+}
+
 pub(super) struct Sampling {
     pub initial: Value,
     pub grid: Names<Value>,

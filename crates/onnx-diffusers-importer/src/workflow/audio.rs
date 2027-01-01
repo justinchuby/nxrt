@@ -67,51 +67,24 @@ impl DanceDiffusion {
             "IPNDM requires 1 to {} steps, got {count}",
             ipndm::MAX_STEPS
         );
-        let stages = [
-            sampling::index_stage(limits)?,
-            Stage::policy("draw_noise", profile.draw(limits)?),
-            Stage::policy(
-                "sampling_grid",
-                ipndm::grid_with_geometry(limits, Some(profile))?,
-            ),
-            Stage::policy("coordinate", ipndm::coordinate(limits)?),
-            Stage::policy("update", ipndm::waveform_update(self.channels(), limits)?),
-            Stage::policy("clip_audio", profile.finish(limits)?),
-        ];
+        let index = sampling::index_stage(limits)?;
+        let coordinate = Stage::policy("coordinate", ipndm::coordinate(limits)?);
+        let update = Stage::policy("update", ipndm::waveform_update(self.channels(), limits)?);
         let unet = Stage::learned("unet", self.build_unet(weights, limits, admission, true)?)?;
         let mut doc = DocumentBuilder::new();
-        let (model, parts) = sampling::register(&mut doc, unet, stages)?;
-        let audio = wav(self.channels(), self.sample_rate())?;
-        let axes = [(
-            "audio_samples",
-            "samples_present",
-            i64::try_from(self.sample_size())?,
-        )];
-        let steps = i64::try_from(count)?;
-        let wave = waveform_shape(self.channels(), "padded_samples");
-        doc.default_program("seeded")?;
-        for entry in ["seeded", "supplied"] {
-            doc.program(entry, |body| {
-                body.output(
-                    "audio",
-                    sampling::result(waveform_shape(self.channels(), "output_samples")),
-                )?;
-                let Sampling {
-                    initial,
-                    mut grid,
-                    repeat,
-                } = sampling::inputs(body, &parts["draw_noise"], entry, steps, &wave, &axes)?;
-                grid.insert("wave".into(), initial.clone());
-                let schedule = body.invoke(
-                    &parts["sampling_grid"],
-                    grid,
-                    ["rows", "evaluations", "output_samples"].map(String::from),
-                )?;
-                let history =
-                    bind(["wave", "previous", "older", "oldest"].map(|key| (key, &initial)));
+        let denoise = sampling::SamplingLoop::define(
+            &mut doc,
+            "pkg.nxrt.denoise.ipndm@1",
+            &[&index, &coordinate, &unet, &update],
+            ("update", "wave"),
+            "coordinate",
+            |body, parts, schedule| {
+                let history = bind(
+                    ["wave", "previous", "older", "oldest"].map(|key| (key, &schedule["initial"])),
+                );
                 let final_state = body.repeat_indexed(
                     &schedule["evaluations"],
-                    &repeat,
+                    &schedule["repeat"],
                     history,
                     |body, carry, index| {
                         let step = body.invoke(
@@ -149,10 +122,52 @@ impl DanceDiffusion {
                         ]))
                     },
                 )?;
+                Ok(final_state["wave"].clone())
+            },
+        )?;
+        let stages = [
+            index,
+            Stage::policy("draw_noise", profile.draw(limits)?),
+            Stage::policy(
+                "sampling_grid",
+                ipndm::grid_with_geometry(limits, Some(profile))?,
+            ),
+            coordinate,
+            update,
+            Stage::policy("clip_audio", profile.finish(limits)?),
+        ];
+        let (model, parts) = sampling::register(&mut doc, unet, stages)?;
+        let audio = wav(self.channels(), self.sample_rate())?;
+        let axes = [(
+            "audio_samples",
+            "samples_present",
+            i64::try_from(self.sample_size())?,
+        )];
+        let steps = i64::try_from(count)?;
+        let wave = waveform_shape(self.channels(), "padded_samples");
+        doc.default_program("seeded")?;
+        for entry in ["seeded", "supplied"] {
+            doc.program(entry, |body| {
+                body.output(
+                    "audio",
+                    sampling::result(waveform_shape(self.channels(), "output_samples")),
+                )?;
+                let Sampling {
+                    initial,
+                    mut grid,
+                    repeat,
+                } = sampling::inputs(body, &parts["draw_noise"], entry, steps, &wave, &axes)?;
+                grid.insert("wave".into(), initial.clone());
+                let schedule = body.invoke(
+                    &parts["sampling_grid"],
+                    grid,
+                    ["rows", "evaluations", "output_samples"].map(String::from),
+                )?;
+                let final_state = denoise.call(body, &parts, &schedule, &repeat, &initial)?;
                 let clip = body.invoke(
                     &parts["clip_audio"],
                     bind([
-                        ("raw", &final_state["wave"]),
+                        ("raw", &final_state),
                         ("audio_samples", &schedule["output_samples"]),
                     ]),
                     ["audio".into()],

@@ -149,28 +149,44 @@ fn inputs(n: i64, paused: bool) -> Result<Names<Tensor>> {
 #[test]
 fn forecast_runs_summary_once_on_every_path() -> Result<()> {
     let mut rt = forecast()?;
-    for (n, paused) in [(2, false), (2, true), (0, false)] {
-        let result = rt.run("forecast", inputs(n, paused)?, BUDGET, &|| false)?;
-        let active = n != 0 && !paused;
-        assert_eq!(result.invocations, [if active { 2 } else { 0 }, 1]);
+    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+        rt.set_strategy(strategy);
+        let plan = rt.package().program("forecast")?;
+        let body = plan
+            .body
+            .iter()
+            .find_map(|op| match op {
+                Instruction::Loop { body, .. } => Some(body),
+                _ => None,
+            })
+            .unwrap();
         assert_eq!(
-            result.values["score"].to_vec_f32(),
-            [if active { 7. } else { 3. }]
+            specialize::EventLoop::select(body, strategy).is_some(),
+            strategy == Strategy::Specialize
         );
-        if active {
+        for (n, paused) in [(2, false), (2, true), (0, false)] {
+            let result = rt.run("forecast", inputs(n, paused)?, BUDGET, &|| false)?;
+            let active = n != 0 && !paused;
+            assert_eq!(result.invocations, [if active { 2 } else { 0 }, 1]);
             assert_eq!(
-                result
-                    .events
-                    .iter()
-                    .map(|(name, t)| {
-                        assert_eq!(name, "series");
-                        t.to_vec_f32()
-                    })
-                    .collect::<Vec<_>>(),
-                [[2., 3.], [3., 4.]]
+                result.values["score"].to_vec_f32(),
+                [if active { 7. } else { 3. }]
             );
-        } else {
-            assert!(result.events.is_empty());
+            if active {
+                assert_eq!(
+                    result
+                        .events
+                        .iter()
+                        .map(|(name, t)| {
+                            assert_eq!(name, "series");
+                            t.to_vec_f32()
+                        })
+                        .collect::<Vec<_>>(),
+                    [[2., 3.], [3., 4.]]
+                );
+            } else {
+                assert!(result.events.is_empty());
+            }
         }
     }
     Ok(())

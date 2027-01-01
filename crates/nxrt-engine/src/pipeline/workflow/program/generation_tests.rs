@@ -219,7 +219,7 @@ fn policies_preserve_body_changes_and_renaming() -> Result<()> {
                 unreachable!()
             };
             assert_eq!(
-                specialize::Pair::select(body, strategy).is_some(),
+                specialize::EventLoop::select(body, strategy).is_some(),
                 strategy == Strategy::Specialize && expected.len() == 2
             );
             assert_eq!(turn(&mut rt, 7, 3, &|| false)?, expected);

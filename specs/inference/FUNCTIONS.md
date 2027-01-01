@@ -140,11 +140,60 @@ mandatory for a core reader to optimize.
 The [native program runtime](../../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs)
 offers three dispatch strategies. `Reference` interprets the expanded block,
 `Reuse` retains simultaneous carry scratch across trips and `Specialize`
-also dispatches a matching pair of calls followed by one event directly.
+directly transfers a single carry with no varying axis, avoiding the
+extent and simultaneous-assignment vectors. It also dispatches one or two
+calls followed by one event directly.
 It checks the entire loop body and keeps the actual calls and the same
 cancellation boundaries. An extra event selects the general path.
 
-Run the CPU fixture with
+### Producer and execution coverage
+
+The function table is local to the package. There is no global function
+registry. These identities describe reusable bodies that ship with their
+callers. They do not select native code.
+
+| Producer | Function | Structural optimization |
+|---|---|---|
+| [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry moves directly. |
+| [Dance Diffusion](../../crates/onnx-diffusers-importer/src/workflow/audio.rs) | `pkg.nxrt.denoise.ipndm@1` | Four simultaneous carries retain shared scratch across iterations. |
+| Forecast example | `org.example.rollout@1` | One invocation and one event. |
+| Generation example | `org.example.generate@1` | Two invocations and one event. |
+
+Each denoising producer defines its loop once. The `seeded` and `supplied`
+programs bind the same components and pass their initial tensor, schedule
+rows, evaluation count and loop condition. They keep noise creation, shape
+admission and final output conversion outside the function. The private
+return creates no extra publication. The [shared authoring helper](../../crates/onnx-diffusers-importer/src/workflow/sampling.rs)
+derives formal tensor ports from the final graphs, isolating each graph's
+dimension symbols before resolving the actual dataflow.
+
+The two example identities are conformance fixtures. A decoder's
+`generate` interface can drive a `step` program without a function call.
+An interface name alone tells the runtime nothing about the loop body.
+
+### Further specialization
+
+1. For straight-line invocations, prebind register and component references
+   once in a prepared plan. Keep shape checks, effect order and cancellation
+   polls at the original instruction boundaries.
+2. For guided sampling, specialize only the selected branch. Keep the
+   original predictor, scheduler and RNG unless separately proven equivalent.
+3. For a device-resident loop, require compatible placement, buffer lifetimes,
+   synchronization, cancellation and publication guarantees across all
+   components. Fall back before the first effect if any proof is missing.
+   Never replay a partially executed region to try a different plan.
+
+Compare each candidate against the reference and scratch-reuse strategies.
+Measure preparation time and steady-state execution separately. Direct
+carry transfer and event dispatch do not imply graph fusion or device capture.
+
+Run `cargo test -p onnx-diffusers-importer --lib measure_denoise_functions -- --ignored --nocapture`
+for the small native CPU fixtures. Each entry uses three denoising steps.
+The probe rotates strategy order, warms up for three rounds and reports
+the median of 21 runs per strategy. It excludes preparation, input creation
+and result inspection. It checks output equality outside the timed region.
+
+Run the generation CPU fixture with
 `cargo test -p nxrt-engine --lib measure_steady_state_turns -- --ignored --nocapture`.
 The probe reports end-to-end turn latency after warmup, including input
 construction and output inspection. It excludes checkpoint restoration.
