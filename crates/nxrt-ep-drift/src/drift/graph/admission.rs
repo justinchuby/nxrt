@@ -181,6 +181,10 @@ fn is_shape_or_const_derived(
             | "Reshape"
             | "Identity"
             | "Range"
+            | "Greater"
+            | "Less"
+            | "And"
+            | "Where"
     ) {
         return p
             .inputs()
@@ -368,13 +372,12 @@ fn admits_grouped_projection<'g>(
     if !crate::grouped_matmul::matches(node) {
         return false;
     }
-    // The whole-graph emitter only lowers the packed replacement. Unfused
-    // dense banks belong to Drift's standalone GroupedMatMul kernel.
     let Ok((mut folded, replacement)) = nxrt_ir::quantized_grouped::recognize_packed(graph, node)
     else {
         // A newly admitted retained pair needs the whole-graph device contract
         // even when the caller forces whole-partition compilation.
-        return retained_grouped_replacement(graph, node, matcher).is_some()
+        return (retained_grouped_replacement(graph, node, matcher).is_some()
+            || crate::grouped_matmul::supports_graph(graph, node))
             && supports_whole_graph();
     };
     if !crate::packed_grouped::accepts_graph(&replacement)

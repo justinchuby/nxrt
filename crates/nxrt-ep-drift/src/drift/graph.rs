@@ -109,7 +109,7 @@ impl GraphIndexStatus {
             };
             for (index, id) in ids.into_iter().enumerate() {
                 crate::grouped_matmul::validate_route(
-                    format_args!("ML Drift v5: packed expert bank input {slot}"),
+                    format_args!("ML Drift v5: expert bank input {slot}"),
                     index,
                     id,
                     groups,
@@ -121,7 +121,7 @@ impl GraphIndexStatus {
             bounds.validate(&inputs[slot])?;
         }
         Err(nxrt_ep_api::EpError::InvalidTensorData {
-            reason: "ML Drift v5: whole graph index is outside the selected axis, rotary cache, packed row table, or packed expert bank, or Range limits disagree with its output shape".into(),
+            reason: "ML Drift v5: whole graph index is outside the selected axis, rotary cache, packed row table, or expert bank, or Range limits disagree with its output shape".into(),
         })
     }
 }

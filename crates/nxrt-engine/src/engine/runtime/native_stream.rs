@@ -7,8 +7,11 @@ use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerati
 mod priority;
 use priority::PausedNativeResponse;
 
+type BatchCallback<'a> = dyn FnMut(crate::CommittedTokenBatch) -> anyhow::Result<()> + 'a;
+
 enum NativeStreamDelivery<'a, 'callback> {
     Tokens(Option<&'a mut GenerateTokenCallback<'callback>>),
+    Direct(&'a mut BatchCallback<'callback>),
     Batches(&'a mut dyn crate::TokenBatchSink),
     Pcm {
         output: crate::pipeline::StreamingPcmOutput,
@@ -18,6 +21,7 @@ enum NativeStreamDelivery<'a, 'callback> {
 
 enum PreparedNativeDelivery<'a, 'b, 'callback> {
     Tokens(&'a mut Option<&'b mut GenerateTokenCallback<'callback>>),
+    Direct(&'a mut BatchCallback<'callback>),
     Batch(Box<dyn crate::TokenBatchPermit>),
     Pcm(Box<dyn crate::pipeline::PcmBatchPermit>),
 }
@@ -27,6 +31,23 @@ impl Engine {
     /// Authored suspension eligibility is checked separately before admission.
     pub fn has_native_decode_session(&self) -> bool {
         self.native_session.is_some()
+    }
+
+    /// Deliver whole committed blocks synchronously for an anonymous text request.
+    /// The callback may stop generation, but cannot roll back the delivered block.
+    pub fn generate_committed_blocks(
+        &mut self,
+        request: GenerateRequest,
+        callback: &mut BatchCallback<'_>,
+    ) -> anyhow::Result<GenerateResult> {
+        self.generate_committed_native_stream(
+            None,
+            request,
+            ToolCallPolicy::Disabled,
+            StreamingGenerationControl::new(),
+            None,
+            NativeStreamDelivery::Direct(callback),
+        )
     }
 
     /// Preserve the package's FIM stopping rules while selecting committed streaming.
@@ -362,7 +383,11 @@ impl Engine {
             ));
         }
         // Legacy per-token callbacks retain their single-token durable boundary.
-        let plan = if matches!(delivery, NativeStreamDelivery::Batches(_)) && observer.is_none() {
+        let plan = if matches!(
+            delivery,
+            NativeStreamDelivery::Batches(_) | NativeStreamDelivery::Direct(_)
+        ) && observer.is_none()
+        {
             executable_plan
         } else {
             None
@@ -580,6 +605,9 @@ impl Engine {
                 // Own queue capacity before decoder work and physical commit.
                 // The permit's publish operation cannot allocate, wait or fail.
                 let prepared_delivery = match &mut delivery {
+                    NativeStreamDelivery::Direct(callback) => {
+                        PreparedNativeDelivery::Direct(*callback)
+                    }
                     NativeStreamDelivery::Batches(sink) => {
                         PreparedNativeDelivery::Batch(sink.reserve()?)
                     }
@@ -638,6 +666,10 @@ impl Engine {
                 // The whole queue-admitted batch is durable. Per-frame/network
                 // cancellation cannot retroactively split its physical commit.
                 match prepared_delivery {
+                    PreparedNativeDelivery::Direct(callback) => {
+                        anyhow::ensure!(pcm.is_none(), "text callback cannot accept committed PCM");
+                        callback(events).context("deliver a committed Native block; the published prefix remains durable")?;
+                    }
                     PreparedNativeDelivery::Batch(permit) => {
                         anyhow::ensure!(
                             pcm.is_none(),
@@ -1545,6 +1577,37 @@ mod tests {
             },
         )
     }
+    #[test]
+    fn synchronous_blocks_keep_verified_drafts_and_propagate_delivery_failure() -> anyhow::Result<()>
+    {
+        let (root, ids) = ngram_cycle_fixture()?;
+        let generate = || request(ids.repeat(2), 6, false);
+        let expected = ngram_engine(root.path(), false)?.generate(generate())?;
+        let mut engine = ngram_engine(root.path(), true)?;
+        let mut tokens = Vec::new();
+        let mut widths = Vec::new();
+        let output = engine.generate_committed_blocks(generate(), &mut |batch| {
+            widths.push(batch.len());
+            tokens.extend(batch.into_iter().map(|event| event.token_id));
+            Ok(())
+        })?;
+        assert_eq!(tokens, expected.token_ids);
+        assert_eq!(output.token_ids, expected.token_ids);
+        assert!(widths.iter().any(|&width| width > 1), "{widths:?}");
+        assert!(engine.last_speculative_stats().accepted_tokens > 0);
+
+        let mut calls = 0;
+        let error = engine
+            .generate_committed_blocks(generate(), &mut |_| {
+                calls += 1;
+                anyhow::bail!("delivery stopped")
+            })
+            .unwrap_err();
+        assert_eq!(calls, 1);
+        assert_eq!(error.root_cause().to_string(), "delivery stopped");
+        Ok(())
+    }
+
     #[test]
     fn speculative_append_keeps_the_prompt_lazy_across_verified_blocks() -> anyhow::Result<()> {
         use crate::pipeline::{WORKFLOW_BORROWED_IDS, WORKFLOW_PROMPT_IDS};

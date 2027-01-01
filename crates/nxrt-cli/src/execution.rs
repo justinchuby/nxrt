@@ -368,6 +368,7 @@ impl Backend {
     pub(super) fn generate(
         &mut self,
         turn: TurnInput,
+        stream: bool,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
         anyhow::ensure!(
@@ -395,6 +396,15 @@ impl Backend {
                 prompt: GeneratePrompt::Text(turn.prompt),
                 options: turn.options,
             };
+            // Streaming commits each visible prefix. Ordinary requests keep
+            // the whole-response transaction, including buffered callbacks.
+            if stream && self.engine.has_native_decode_session() {
+                return self
+                    .engine
+                    .generate_committed_blocks(request, &mut |batch| {
+                        batch.into_iter().try_for_each(&mut *callback)
+                    });
+            }
             return self.engine.generate_with_callback(request, Some(callback));
         };
         let attachments = turn.images.len() + turn.audio.len();

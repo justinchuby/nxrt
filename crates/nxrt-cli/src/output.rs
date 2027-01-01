@@ -487,6 +487,7 @@ pub(super) fn run_generation_turn(
         }
         // Timed here, at the point the token reaches the caller, because that
         // is the latency a user actually experiences.
+        let _delivery = nxrt_tracer::prof_span!("cli.receive_token");
         timings.token();
         let response_output = response_stream.as_mut().map(|tracker| tracker.push(&token));
         let token_text = if let Some(response_output) = response_output.as_ref() {
@@ -521,7 +522,7 @@ pub(super) fn run_generation_turn(
         Ok(())
     };
 
-    let result = backend.generate(turn, &mut callback);
+    let result = backend.generate(turn, stream, &mut callback);
     if stream && let Some(tracker) = reasoning_stream.as_mut() {
         for segment in tracker.finish() {
             emit_reasoning_segment(&segment, dim_reasoning, &mut dimmed)?;
