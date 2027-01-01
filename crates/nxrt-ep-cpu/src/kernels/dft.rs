@@ -1,9 +1,9 @@
 //! ONNX `DFT` operator (opset 17+): the discrete Fourier transform.
 //!
 //! Supports real and complex input, forward and inverse, full and onesided output.
-//! On macOS/iOS the fast path uses Accelerate's vDSP DFT for power-of-two lengths;
-//! Float64 and other portable paths use a Cooley–Tukey radix-2 FFT for
-//! power-of-two lengths or a direct O(N²) DFT for other lengths.
+//! On macOS/iOS both float32 and float64 use precision-matched Accelerate vDSP
+//! plans for power-of-two lengths. Portable paths use a Cooley–Tukey radix-2 FFT
+//! for power-of-two lengths or a direct O(N²) DFT for other lengths.
 
 use std::cell::Cell;
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -17,6 +17,12 @@ use nxrt_ir::{
     DataType, Node,
     dft::{self, DftMode},
 };
+
+mod plan;
+
+pub(super) use plan::DftPlan;
+#[cfg(test)]
+use plan::LOCAL_PLAN_CREATES;
 
 use super::typed_workspace::TypedWorkspace;
 use crate::dtype::{
@@ -438,7 +444,7 @@ impl DftKernel {
             return super::write_dense_bytes(output, &[]);
         }
         if input.dtype == DataType::Float64 {
-            let inverse = self.mode.inverse();
+            let mut dft = None;
             let result = self.transform_batches(
                 &geometry,
                 input,
@@ -451,14 +457,9 @@ impl DftKernel {
                         .map(|b| f64::from_ne_bytes(b.try_into().expect("8-byte chunk")))
                         .collect::<Vec<_>>())
                 },
-                |real, imag, real_out, imag_out| {
-                    if real.len().is_power_of_two() && real.len() > 1 {
-                        real_out.copy_from_slice(real);
-                        imag_out.copy_from_slice(imag);
-                        fft_radix2_in_place(real_out, imag_out, inverse);
-                    } else {
-                        naive_dft_into(real, imag, real_out, imag_out, inverse);
-                    }
+                |r, i, ro, io| {
+                    dft.get_or_insert_with(|| DftPlan::new(geometry.n, self.mode.inverse()))
+                        .transform(r, i, ro, io)
                 },
             )?;
             let bytes: Vec<_> = result.into_iter().flat_map(f64::to_ne_bytes).collect();
@@ -617,127 +618,6 @@ fn compute_dft(
         imag_out.truncate(half);
     }
     (real_out, imag_out)
-}
-
-#[cfg(test)]
-thread_local! {
-    static LOCAL_PLAN_CREATES: Cell<usize> = const { Cell::new(0) };
-}
-
-/// A transform plan reusable across batches or STFT frames of one fixed length.
-pub(super) struct DftPlan {
-    n: usize,
-    inverse: bool,
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    vdsp_setup: VdspDftSetup,
-}
-
-impl DftPlan {
-    pub(super) fn new(n: usize, inverse: bool) -> Self {
-        #[cfg(test)]
-        LOCAL_PLAN_CREATES.with(|count| count.set(count.get() + 1));
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        let vdsp_setup = if n.is_power_of_two() && n >= 4 {
-            let direction = if inverse {
-                VDSP_DFT_INVERSE
-            } else {
-                VDSP_DFT_FORWARD
-            };
-            unsafe { vDSP_DFT_zop_CreateSetup(std::ptr::null(), n as u64, direction) }
-        } else {
-            std::ptr::null()
-        };
-        Self {
-            n,
-            inverse,
-            #[cfg(any(target_os = "macos", target_os = "ios"))]
-            vdsp_setup,
-        }
-    }
-
-    pub(super) fn transform(
-        &self,
-        real_in: &[f32],
-        imag_in: &[f32],
-        real_out: &mut [f32],
-        imag_out: &mut [f32],
-    ) {
-        debug_assert_eq!(real_in.len(), self.n);
-        debug_assert_eq!(imag_in.len(), self.n);
-        debug_assert_eq!(real_out.len(), self.n);
-        debug_assert_eq!(imag_out.len(), self.n);
-
-        #[cfg(any(target_os = "macos", target_os = "ios"))]
-        if !self.vdsp_setup.is_null() {
-            unsafe {
-                vDSP_DFT_Execute(
-                    self.vdsp_setup,
-                    real_in.as_ptr(),
-                    imag_in.as_ptr(),
-                    real_out.as_mut_ptr(),
-                    imag_out.as_mut_ptr(),
-                );
-            }
-            if self.inverse {
-                let scale = 1.0 / self.n as f32;
-                for value in real_out.iter_mut().chain(imag_out.iter_mut()) {
-                    *value *= scale;
-                }
-            }
-            DFT_VDSP_TEST_HITS.fetch_add(1, Ordering::Relaxed);
-            record_fast_path_hit();
-            return;
-        }
-
-        if self.n.is_power_of_two() && self.n > 1 {
-            DFT_FFT_TEST_HITS.fetch_add(1, Ordering::Relaxed);
-            record_fast_path_hit();
-            real_out.copy_from_slice(real_in);
-            imag_out.copy_from_slice(imag_in);
-            fft_radix2_in_place(real_out, imag_out, self.inverse);
-        } else {
-            naive_dft_into(real_in, imag_in, real_out, imag_out, self.inverse);
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-impl Drop for DftPlan {
-    fn drop(&mut self) {
-        if !self.vdsp_setup.is_null() {
-            unsafe {
-                vDSP_DFT_DestroySetup(self.vdsp_setup);
-            }
-        }
-    }
-}
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const VDSP_DFT_FORWARD: i32 = 1;
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-const VDSP_DFT_INVERSE: i32 = -1;
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-type VdspDftSetup = *const std::ffi::c_void;
-
-#[cfg(any(target_os = "macos", target_os = "ios"))]
-#[link(name = "Accelerate", kind = "framework")]
-unsafe extern "C" {
-    fn vDSP_DFT_zop_CreateSetup(
-        previous: VdspDftSetup,
-        length: u64,
-        direction: i32,
-    ) -> VdspDftSetup;
-
-    fn vDSP_DFT_Execute(
-        setup: VdspDftSetup,
-        ir: *const f32,
-        ii: *const f32,
-        or_: *mut f32,
-        oi: *mut f32,
-    );
-
-    fn vDSP_DFT_DestroySetup(setup: VdspDftSetup);
 }
 
 /// Cooley–Tukey radix-2 FFT for power-of-two lengths.
@@ -1145,7 +1025,7 @@ mod tests {
             "four transform-length buffers, not batch times that size"
         );
         let before = LOCAL_PLAN_CREATES.with(Cell::get);
-        let _control = DftPlan::new(2, false);
+        let _control = DftPlan::<f32>::new(2, false);
         assert_eq!(
             LOCAL_PLAN_CREATES.with(Cell::get),
             before + 1,
@@ -1163,6 +1043,79 @@ mod tests {
         for (frame, scale) in output.to_f32().chunks_exact(6).zip([1., 10., -1.]) {
             for (actual, expected) in frame.iter().zip([10., 0., -2., 2., -2., 0.]) {
                 assert!((actual - scale * expected).abs() < 1e-4);
+            }
+        }
+    }
+
+    #[test]
+    fn float64_batches_reuse_one_precision_matched_plan() {
+        let n = 8;
+        let delta = 2f64.powi(-40);
+        let mut samples = Vec::new();
+        for scale in [1., 2., -1.] {
+            samples.extend((0..n).map(|i| scale * (1. + if i == 0 { delta } else { 0. })));
+        }
+        let input = Owned::f64(&[3, n, 1], &samples);
+        let mut output = Owned::f64(&[3, n / 2 + 1, 2], &[f64::NAN; 30]);
+        let kernel = DftFactory.create(&make_dft_node(-2, 1), &[]).unwrap();
+        let before = LOCAL_PLAN_CREATES.with(Cell::get);
+        kernel
+            .execute_prepared(&[input.view()], &mut [output.view_mut()])
+            .unwrap();
+        assert_eq!(LOCAL_PLAN_CREATES.with(Cell::get), before + 1);
+        for (frame, scale) in output.bytes.chunks_exact(80).zip([1., 2., -1.]) {
+            for (index, bytes) in frame.chunks_exact(8).enumerate() {
+                let actual = f64::from_ne_bytes(bytes.try_into().unwrap());
+                let expected = if index % 2 != 0 {
+                    0.
+                } else if index == 0 {
+                    (n as f64 + delta) * scale
+                } else {
+                    delta * scale
+                };
+                assert!(
+                    (actual - expected).abs() < delta / 32.,
+                    "frame scale {scale}, component {index}: {actual} vs {expected}"
+                );
+            }
+        }
+    }
+    #[test]
+    fn float64_accelerated_real_and_complex_inverse_roundtrip() {
+        let n = 8;
+        let delta = 2f64.powi(-40);
+        let samples = [1. + delta, 2., -3., 4., 5., -6., 7., -8.];
+        let input = Owned::f64(&[1, n, 1], &samples);
+        for onesided in [0, 1] {
+            let bins = if onesided == 1 { n / 2 + 1 } else { n };
+            let mut spectrum = Owned::f64(&[1, bins, 2], &vec![f64::NAN; bins * 2]);
+            DftFactory
+                .create(&make_dft_node(-2, onesided), &[])
+                .unwrap()
+                .execute_prepared(&[input.view()], &mut [spectrum.view_mut()])
+                .unwrap();
+            let mut inverse = make_dft_node(-2, onesided);
+            inverse
+                .attributes
+                .insert("inverse".into(), Attribute::Int(1));
+            let components = if onesided == 1 { 1 } else { 2 };
+            let mut restored = Owned::f64(&[1, n, components], &vec![f64::NAN; n * components]);
+            DftFactory
+                .create(&inverse, &[])
+                .unwrap()
+                .execute_prepared(&[spectrum.view()], &mut [restored.view_mut()])
+                .unwrap();
+            for (i, bytes) in restored.bytes.chunks_exact(8).enumerate() {
+                let expected = if i % components == 0 {
+                    samples[i / components]
+                } else {
+                    0.
+                };
+                let actual = f64::from_ne_bytes(bytes.try_into().unwrap());
+                assert!(
+                    (actual - expected).abs() < delta / 32.,
+                    "onesided={onesided}, component={i}: {actual} vs {expected}"
+                );
             }
         }
     }
