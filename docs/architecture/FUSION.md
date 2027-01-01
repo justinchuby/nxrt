@@ -1216,6 +1216,58 @@ comparison against the previous build remains separate.
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
 
+#### Drift FP32 GroupSwish planning (#6928 P3, P5)
+
+[Terminal selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_regions.rs)
+reserves the private normalization edge and publishes the Swish output.
+Freeze a revision 1 GroupSwish before input binding. The emitter accepts
+the typed alpha and epsilon and never searches for a Swish consumer.
+[Geometry validation](../../crates/nxrt-ep-drift/src/drift/graph/group.rs)
+checks complete vectors and group size for both discovery and private
+decode. NCW and NCTHW remain eligible inside an existing partition.
+Only NCHW can start a partition on this pattern alone. A second reader,
+output or lexical capture of the normalization result blocks contraction.
+
+The Metal test `drift::graph::group::metal_spatial_group_matches_unfused_rounding`
+checks typed selection before binding, then serializes the final program,
+drops its source, reloads on a fresh device and checks discovery counts
+with fusion-ablation enabled. Eight NCHW cases exercise this private path
+at alpha 1. The same test checks shape equivalence and negative alpha.
+The plugin test below instead recompiles the public graph. It requires
+identical source nodes, a different partition under exact disable, and
+the original instructions and counts on public reload.
+
+Build release nxrt-ep-drift with fusion-ablation on 938b9faae (A) and
+this change (B). Use the #7129 Metal backend and one release nxrt-bench
+with ablate-drift. Set A and B to plugin paths. Run three times and
+then three more with the library arguments exchanged.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_spatial_ablation.py --group-matrix \
+  --bench "$BENCH" --baseline-library "$A" --library "$B" --runs 101
+```
+
+Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1. Each cell is A / B
+in ms, median of 12 process medians per build after five warmups per
+arm. Three ABBA and three BAAB sweeps gave 120 process pairs. Every
+arm recorded 101 prebind hits with stable entries and no misses,
+rebinds or evictions. Digests matched exactly across arms and builds.
+Maximum absolute error against the public ONNX reference was 1.79e-7.
+
+| NCHW | Groups | Alpha | Active | Exact disabled |
+|---|---:|---:|---:|---:|
+| 2×4×16×32 | 2 | 1 | 0.4225 / 0.4214 | 0.4285 / 0.4260 |
+| 2×4×43×12 | 2 | −0.75 | 0.4147 / 0.4164 | 0.4198 / 0.4240 |
+| 2×4×32×64 | 4 | 0.5 | 0.4120 / 0.4118 | 0.4179 / 0.4161 |
+| 2×4×129×260 | 2 | −0.75 | 0.5586 / 0.5574 | 0.5666 / 0.5703 |
+| 1×4×128×128 | 1 | 1 | 0.4506 / 0.4554 | 0.4535 / 0.4584 |
+
+Active deltas ranged from −0.26% to +1.06%. Each shape changed direction
+across sweeps. The largest pooled increase was on the tiled reduction,
+where the disabled control also rose by 1.1%. This comparison found no
+consistent latency effect. It does not measure application throughput.
+
 #### Drift narrow GroupNormSwish (#6928 P3–P5)
 
 The standalone DriftGroupNormSwish rewrite owns FP16 and, on capable

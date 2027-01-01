@@ -34,11 +34,16 @@ def cases():
             [n("Transpose", ["w"], ["z"], perm=perm), n(op, ["x", "z"], ["y"])],
             [],
         )
-    shape = [2, 4, 16, 32]
-    yield (
+    yield group_case(2, 16, 32, 2, 1.)
+
+
+def group_case(batch, height, width, groups, alpha):
+    shape = [batch, 4, height, width]
+    n = h.make_node
+    return (
         "DriftGroupSwish", {"x": shape, "w": [4], "b": [4]}, shape, shape,
-        [n("GroupNormalization", ["x", "w", "b"], ["z"], num_groups=2, epsilon=1e-5),
-         n("Swish", ["z"], ["y"], alpha=1.)],
+        [n("GroupNormalization", ["x", "w", "b"], ["z"], num_groups=groups, epsilon=1e-5),
+         n("Swish", ["z"], ["y"], alpha=alpha)],
         [],
     )
 
@@ -49,13 +54,18 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
 
     graph = h.make_graph(nodes, rule, [value(k, d) for k, d in feeds.items()],
                          [value("y", output)], init, value_info=[value("z", mid)])
-    model = root / f"{rule}-{nodes[-1].op_type}.onnx"
+    suffix = "-" + "x".join(map(str, output)) if args.group_matrix else ""
+    model = root / f"{rule}-{nodes[-1].op_type}{suffix}.onnx"
     # export-precision: synthetic convolution probes pin the selected spatial dtype
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
     save(proto, model)
     key = f"drift/{rule}"
     cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
-           "--atol", "1e-5", "--rtol", "0"]
+           "--atol", "0" if args.group_matrix else "1e-5", "--rtol", "0"]
+    if args.group_matrix:
+        # The two shader paths preserve operation order. Only the independent
+        # ONNX evaluator may use a different reduction order.
+        cmd.extend(["--reference-atol", "1e-5"])
     if args.runs:
         cmd.extend(["--runs", str(args.runs), "--warmup", "5"])
     else:
@@ -101,6 +111,13 @@ def measure(args, library, cmd, key, source):
     active, control, replay = map(json.loads, run.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
+    if args.group_matrix and args.runs:
+        for arm in ("default", "disabled"):
+            counters = control["kernel_cache"][arm]
+            if (counters["prebind_hits"] != args.runs
+                    or counters["entries_before"] != counters["entries_after"]
+                    or any(counters[k] for k in ("misses", "evictions", "rebinds"))):
+                raise RuntimeError(f"{key} unstable warm {arm} partition: {counters}")
     rows = active, control, replay
     stats = [row["stats"][key] for row in rows]
     # These are physical choices. Both nodes survive, including on fresh reload.
@@ -119,6 +136,8 @@ def measure(args, library, cmd, key, source):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--group-matrix", action="store_true",
+                        help="exercise aligned FP32 GroupSwish across reduction and affine layouts")
     parser.add_argument("--bench", required=True)
     parser.add_argument("--library", required=True, help="Drift plugin built with fusion-ablation")
     parser.add_argument("--baseline-library", help="compare plugin A to --library B in ABBA order")
@@ -130,5 +149,15 @@ if __name__ == "__main__":
             parser.error("use positive --repeat with a single timed build and standard cases")
         if options.baseline_library and options.runs <= 0:
             parser.error("paired timings require positive --runs")
-        for fixture in cases():
+        # Keep the four historical cases stable for saved plugin comparisons.
+        fixtures = cases()
+        if options.group_matrix:
+            fixtures = (
+                group_case(2, 16, 32, 2, 1.),
+                group_case(2, 43, 12, 2, -0.75),
+                group_case(2, 32, 64, 4, 0.5),
+                group_case(2, 129, 260, 2, -0.75),
+                group_case(1, 128, 128, 1, 1.),
+            )
+        for fixture in fixtures:
             check(options, Path(tmp), *fixture)
