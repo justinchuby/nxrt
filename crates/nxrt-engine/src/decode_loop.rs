@@ -317,6 +317,7 @@ pub(crate) trait DecodeLoopBackend {
         _options: &GenerateOptions,
         _temperature_last: bool,
         _rng: &SamplingRng,
+        _remaining: usize,
     ) -> anyhow::Result<Option<PresenceStep>> {
         Ok(None)
     }
@@ -452,8 +453,13 @@ fn forward_step_inner<B: DecodeLoopBackend + ?Sized>(
         && state.custom_sampler.is_none()
         && backend.sampled_fastpath_supported()
         && let Some(order) = crate::processors::verification_presence_order(chain, options)
-        && let Some(step) =
-            backend.sample_with_presence(&state.generated_tokens, options, order, &state.rng)?
+        && let Some(step) = backend.sample_with_presence(
+            &state.generated_tokens,
+            options,
+            order,
+            &state.rng,
+            remaining,
+        )?
     {
         return Ok(match step {
             PresenceStep::Logits(row) => ForwardOutcome::from_supplied_logits(row, None, None),
@@ -1769,6 +1775,7 @@ mod tests {
             _options: &GenerateOptions,
             _temperature_last: bool,
             _rng: &SamplingRng,
+            _remaining: usize,
         ) -> anyhow::Result<Option<PresenceStep>> {
             self.sampled_attempts += 1;
             match self.sampled_outcome {
