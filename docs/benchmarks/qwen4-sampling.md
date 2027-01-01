@@ -1,0 +1,192 @@
+# Qwen4 chat sampling on M5 Ultra
+
+Run the same local release CLI test and Drift Metal plugin across all
+rows. These measurements use NXRT 2a72f2827, the Q4_K_M target and
+BF16 MTP weights from
+[ggml-org](https://huggingface.co/ggml-org/Qwen4-35B-A3B-GGUF/tree/3491e7cd686ae33d406931faf76db98fc6cb9c06)
+and the Q8_0 [DFlash2 sidecar](https://huggingface.co/foobarbif/Qwen4-35B-A3B-DFlash2-GGUF/tree/72c677e09a6ef2359ddab22ba2aa8c0cafcbfd66).
+Use the first target shard. Keep tracing off and adaptive proposal
+widths on. Set `NXRT_DEVICE_TOKEN_LOOP` to the cap for MTP and zero
+otherwise. The connected MTP path remains opt-in.
+
+## Workloads
+
+Use [Qwen's recommended settings](https://huggingface.co/Qwen/Qwen4-35B-A3B)
+with seed 42, top-k 20, min-p 0 and repetition penalty 1.
+Both chat prompts ask the same CPU cache question. The rendered system
+message specifies the reasoning effort and the disabled prompt closes
+the thinking span. [Exact prompt and order of operations](device-verification.md#recommended-chat-sampling-profiles).
+
+| Chat profile | Effort | Temperature | Top-p | Presence penalty | Context |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Thinking | high | 1.0 | 0.95 | 0 | 256 |
+| Non-thinking | off | 0.7 | 0.80 | 1.5 | 256 |
+
+Greedy uses a separate raw completion, `The capital of France is`,
+with context 128. Compare strategies **within** a profile. Matching the
+sampling flags alone does not control for prompt rendering, quantization,
+sampler ordering, token history, context, warmup or the timing interval.
+No competing runtime was measured in this matrix.
+
+## Results
+
+Every request emitted 96 tokens including any reasoning. For each
+configuration, discard one warmup pair and alternate 12 measured pairs
+of Workflow Function and Inline dispatch. Each rate is the median of
+95 tokens divided by the interval from first to last publication in
+seconds. Only one token was published initially. Times are Function
+medians in ms. Total includes prompt processing and publication,
+excluding model load. This short run measures generation speed and
+does not assess answer quality or time to a completed answer.
+
+| Profile | Strategy | Draft cap | Accepted/proposed | Verifications | Function tok/s | Inline tok/s | First publication | Total |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| Greedy | Ordinary | — | — | 0 | 148.34 | 148.36 | 43.46 | 683.96 |
+| Greedy | MTP | 2 | 56/73 | 39 | 156.62 | 156.46 | 49.36 | 655.88 |
+| Greedy | MTP | 3 | 64/86 | 30 | 165.24 | 165.54 | 49.24 | 624.21 |
+| Greedy | MTP | 4 | 67/101 | 28 | 139.61 | 139.09 | 49.40 | 729.90 |
+| Greedy | DFlash2 | 4 | 44/109 | 47 | 96.75 | 96.52 | 46.37 | 1028.36 |
+| Thinking | Ordinary | — | — | 0 | 138.11 | 137.93 | 90.41 | 778.35 |
+| Thinking | MTP | 2 | 55/73 | 39 | 146.83 | 146.74 | 107.36 | 754.25 |
+| Thinking | MTP | 3 | 56/97 | 39 | 130.38 | 130.36 | 107.89 | 836.35 |
+| Thinking | MTP | 4 | 54/110 | 36 | 102.12 | 102.07 | 107.91 | 1038.01 |
+| Thinking | DFlash2 | 4 | 44/116 | 47 | 93.66 | 93.75 | 97.96 | 1112.24 |
+| Non-thinking | Ordinary | — | — | 0 | 135.44 | 135.52 | 90.96 | 792.46 |
+| Non-thinking | MTP | 2 | 46/78 | 46 | 120.80 | 120.71 | 109.85 | 896.27 |
+| Non-thinking | MTP | 3 | 61/92 | 34 | 142.17 | 142.34 | 108.74 | 776.76 |
+| Non-thinking | MTP | 4 | 49/118 | 43 | 91.83 | 91.78 | 109.87 | 1144.48 |
+| Non-thinking | DFlash2 | 4 | 47/122 | 48 | 89.17 | 89.19 | 99.59 | 1164.92 |
+
+[All 360 warm samples](qwen4-sampling.csv) include first and last
+publication times and elapsed request time in nanoseconds. The two
+SHA-256 columns identify the emitted ID list and publication size list
+from each cell's baseline. Hash the UTF-8 bytes of each list including
+brackets and comma-space separators, without a newline. The CSV uses
+`high` and `off` for the two chat profiles and zero for no draft.
+
+The harness checks every generated ID, publication size and speculation
+counter for equality across dispatches and repetitions. All greedy
+configurations also agreed across strategies. The stochastic strategies
+use different draw schedules, so their outputs may differ even with
+the same seed.
+
+Function and Inline medians differed by less than 0.4% in every cell.
+DFlash2 at cap four was slower than ordinary decoding in all three
+profiles. These observations apply to the tested weights and prompts.
+
+## What changed with draft width
+
+- Greedy reached 165.24 tok/s at cap three. Cap four saved two more
+  verifications but raised total time from 624.21 to 729.90 ms.
+- Thinking reached 146.83 tok/s at cap two. Cap three proposed 24
+  additional tokens for one more acceptance and still ran 39 verifications.
+- Non-thinking reached 142.17 tok/s at cap three. Compared with cap two
+  it needed 34 instead of 46 verifications. Its first publication still
+  took 17.78 ms longer than ordinary generation. The total saving over
+  ordinary generation was only 15.70 ms for this 96-token request.
+
+These results do not establish a universal best width. Even the fastest
+greedy runs fall short of the lower targets by 31.66 tok/s for ordinary
+decoding (180) and 34.76 tok/s for MTP (200). At fixed publication counts
+that requires saving about 1.19 and 1.05 ms per generated token respectively.
+
+See the [kernel experiments and connected-graph controls](device-verification.md)
+for separate comparisons against the same proposal width with the
+connection disabled. The Function and Inline columns here are two ways
+to dispatch the same backend work.
+
+## Separate GPU timing check
+
+Repeat greedy MTP cap two with six generated tokens,
+`NXRT_DRIFT_METAL_TIMING=1` and `NXRT_DEVICE_TOKEN_LOOP=0` to expose
+individual calls. Group the Metal records by graph size and exclude
+the first two requests. The percentiles below use linear interpolation
+at (N − 1) × 0.95. GPU intervals exclude host work.
+
+| Stage | Nodes | Warm calls | Median ms | p95 ms | Maximum ms | Above target |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Single-token BF16 draft | 83 | 96 | 1.341 | 1.375 | 1.396 | 0/96 above 2 ms |
+| Three-row verification | 1,444 | 48 | 9.945 | 10.031 | 10.050 | 9/48 above 10 ms |
+
+Across all 26 requests including warmup, the verification median was
+9.950 ms with 13/52 calls over 10 ms. The warm median meets the target
+but 18.75% of warm calls exceeded it. These are measurements from
+one short trace. They do not establish a latency guarantee.
+
+With `NXRT_DEVICE_TOKEN_LOOP=2` the same trace reproduced IDs, boundaries
+and counters. The connected graphs took 12.741 ms with no refresh
+(1,618 nodes) and 13.031 ms with a refresh (1,646 nodes), each over 24
+warm calls. These times include proposals and verification together.
+
+## Reproduce the comparison
+
+Build in a checkout of the revision above. Set `MODEL`, `MTP` and
+`DFLASH` to absolute local file paths. Set `NXRT_ML_DRIFT_BACKEND_LIBRARY`
+to the Metal backend library and `NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR`
+to a writable cache directory shared across runs. Run from the repository
+root on an otherwise idle host. Save the following Python block in
+`/tmp/compare_sampling.py`. Each cell runs in its own process. Logs
+include the baseline IDs, publication sizes, proposal counts and all
+per-request measurements. The printed columns are the configuration,
+Function tok/s, first publication ms and total ms.
+
+```sh
+bazelisk build -c opt //:_nxrt-cli-test //:nxrt-ep-drift-shared
+export PLUGIN="$PWD/bazel-bin/libnxrt_ep_drift.dylib"
+unset NXRT_DRIFT_METAL_TIMING NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE NXRT_SPEC_DYNAMIC_K
+scripts/hostlock.sh run --reason "Compare decoder sampling profiles" -- python3 /tmp/compare_sampling.py
+```
+
+```python
+import json
+import os
+from pathlib import Path
+from statistics import median
+import subprocess
+import tempfile
+
+env = os.environ.copy()
+out = Path(tempfile.mkdtemp(prefix="nxrt-compare-"))
+print("Run logs", out, flush=True)
+question = ("Explain how a CPU cache works. Include a concrete example and discuss "
+            "the trade-offs between cache size, latency, and hit rate.")
+for mode in ("greedy", "high", "off"):
+    prompt = "The capital of France is"
+    policy = ["--greedy", "--max-context", "128"]
+    if mode != "greedy":
+        prompt = (f"<|im_start|>system\nReasoning effort is set to {mode}.<|im_end|>\n"
+                  f"<|im_start|>user\n{question}<|im_end|>\n<|im_start|>assistant\n<think>")
+        temp, p, penalty = "1.0", "0.95", "0.0"
+        if mode == "off":
+            prompt += "</think>"
+            temp, p, penalty = "0.7", "0.80", "1.5"
+        policy = ["--no-greedy", "--max-context", "256", "--seed", "42",
+                  "--top-k", "20", "--top-p", p, "--temperature", temp,
+                  "--presence-penalty", penalty]
+    for kind, cap in [("plain", 0), ("mtp", 2), ("mtp", 3), ("mtp", 4), ("dflash2", 4)]:
+        key = f"{mode}-{kind}-{cap}"
+        args = ["nxrt", "--profile-json", str(out / (key + ".json")),
+                "generate", env["MODEL"], prompt, "--raw", "--stream",
+                "--drift-metal", env["PLUGIN"], "--max-new-tokens", "96",
+                "--host-ram-limit", "76GiB", *policy]
+        if cap:
+            args += ["--spec-type", kind, "--spec-draft-max", str(cap)]
+            args += (["--mtp-model", env["MTP"]] if kind == "mtp"
+                     else ["--dflash-model", env["DFLASH"]])
+        env["NXRT_DEVICE_TOKEN_LOOP"] = str(cap if kind == "mtp" else 0)
+        env["NXRT_DECODER_BENCH_ARGS"] = json.dumps(args)
+        log = out / (key + ".txt")
+        with log.open("w") as stream:
+            subprocess.run(["bazel-bin/_nxrt-cli-test", "--ignored", "--exact",
+                            "execution::compare_decoder_dispatch", "--nocapture",
+                            "--test-threads=1"], env=env, stdout=stream,
+                           stderr=subprocess.STDOUT, check=True)
+        samples = []
+        for line in log.read_text().splitlines():
+            if line.startswith("SAMPLE,") and ",Function," in line:
+                n, first, start, end, total = map(int, line.split(",")[3:])
+                assert n == 96 and end > start
+                samples.append(((n-first)*1e9/(end-start), start/1e6, total/1e6))
+        assert len(samples) == 12
+        print(key, *(round(median(col), 2) for col in zip(*samples)), flush=True)
+```
