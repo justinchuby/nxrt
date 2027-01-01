@@ -227,8 +227,7 @@ MAIN_FUNCTION($0) {{
     }
 }
 
-const TRANSPOSED_RHS_SUBGROUP_PAIR: &str = concat!(
-    r#"
+const TRANSPOSED_RHS_SUBGROUP_PAIR: &str = r#"
 MAIN_FUNCTION($0) {
   int lane = ucl::GetGlobalId<0>();
   int row = ucl::GetGlobalId<1>();
@@ -239,21 +238,25 @@ MAIN_FUNCTION($0) {
   int inner_slices = args.x.Slices();
   float sum = 0.0f;
   if (is_scalar) {
-    for (int first = 0; first < inner_slices; first += 8) {
-      int k = first + tile_lane;
+    // Load one independent dot per lane. Broadcast in increasing K
+    // order so lane zero retains the original serial accumulation.
+    for (int first = 0; first < inner_slices; first += 32) {
+      int k = first + lane;
       float partial = 0.0f;
-      if (column == 0 && k < inner_slices) {
+      if (k < inner_slices) {
         float4 weight = args.scalar_weights.Read(0, 0, k);
         float4 x = args.x.Read(row, 0, k);
         partial = dot(weight, x);
       }
-"#,
-    ordered_tile!(),
-    r#"
+      #pragma unroll
+      for (int i = 0; i < 32; ++i) {
+        sum += ucl::SubGroupBroadcast(partial, ucl::Convert<uint>(i));
+      }
     }
   } else {
     // Accumulate lane-local partials before one subgroup reduction.
     if (column < args.out_router.Channels()) {
+      #pragma unroll 16
       for (int k = tile_lane; k < inner_slices; k += 8) {
         float4 weight = args.router_weights.Read(column, 0, k);
         float4 x = args.x.Read(row, 0, k);
@@ -276,5 +279,4 @@ MAIN_FUNCTION($0) {
     }
   }
 }
-"#
-);
+"#;
