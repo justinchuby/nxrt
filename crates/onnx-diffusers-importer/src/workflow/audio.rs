@@ -428,6 +428,7 @@ fn sample(
             doc.interface(
                 &format!("{entry}_prompts"),
                 nxrt_metadata::program::prompts::PromptRows {
+                    layout: nxrt_metadata::program::prompts::PromptLayout::NegativeFirst,
                     tokenizer: "tokenizer.json".into(),
                     tokens: "input_ids".into(),
                     negative_present: Some("negative_present".into()),

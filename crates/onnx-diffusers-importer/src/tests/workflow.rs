@@ -3002,9 +3002,8 @@ fn cfg_switch_matches_fixed_branches_and_restores_positive_default() -> Result<(
 
 #[test]
 fn shared_prompts_reach_both_clip_towers_once_per_active_group() -> Result<()> {
-    use nxrt_mobius::models::diffusion::policy::{
-        geometry::PromptLayout, guidance_rows, optional_negative_rows,
-    };
+    use nxrt_metadata::program::prompts::PromptLayout;
+    use nxrt_mobius::models::diffusion::policy::{guidance_rows, optional_negative_rows};
     use nxrt_session::{InferenceSession, Tensor};
     let limits = media_options(NoiseInput::Supplied, 1, 2).graph_limits;
     for present in [None, Some(true), Some(false)] {

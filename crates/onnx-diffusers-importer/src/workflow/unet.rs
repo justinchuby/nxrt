@@ -31,7 +31,6 @@ struct Clip {
     xl: bool,
     zero_omitted: bool,
     inpaint: bool,
-    prompt_rows: Dim,
 }
 enum Source {
     Generate,
@@ -127,11 +126,6 @@ impl Recipe {
             seq,
             xl,
             zero_omitted,
-            prompt_rows: if assets.is_some() {
-                Dim::Fixed(layout.groups() as u64)
-            } else {
-                Dim::Symbol("prompt_rows".into())
-            },
         };
         let mut doc = DocumentBuilder::new();
         let (mut model, parts) = sampling::register(&mut doc, clip, stages)?;
@@ -153,6 +147,7 @@ impl Recipe {
             doc.project_all_inputs(&key, &key, outputs)?;
             for asset in &assets {
                 let rows = PromptRows {
+                    layout,
                     tokenizer: asset.file.into(),
                     tokens: asset.input.into(),
                     negative_present: (zero_omitted && asset.input == "input_ids")
@@ -226,7 +221,10 @@ impl Recipe {
                     key,
                     TensorType {
                         dtype: Dtype::Int64,
-                        shape: vec![clip.prompt_rows.clone(), Dim::Fixed(clip.seq as u64)],
+                        shape: vec![
+                            Dim::Symbol("prompt_rows".into()),
+                            Dim::Fixed(clip.seq as u64),
+                        ],
                     },
                 )?,
             );

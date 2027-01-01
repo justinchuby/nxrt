@@ -8,6 +8,8 @@ use crate::{
 };
 use nxrt_ir::{Attribute, DataType, Dim, Graph};
 
+use nxrt_metadata::program::prompts::PromptLayout;
+
 pub mod edm;
 pub mod geometry;
 pub mod ipndm;
@@ -602,7 +604,7 @@ fn prompt_rows(g: &mut GraphBuilder, dual_encoder: bool) -> Result<(Value, Optio
 
 fn prompt_batch(
     op: &mut OpBuilder<'_>,
-    layout: geometry::PromptLayout,
+    layout: PromptLayout,
     ids: &Value,
     second: Option<&Value>,
     batch: &Value,
@@ -617,8 +619,8 @@ fn prompt_batch(
     )?;
     let mut valid = op.onnx("Greater", &[(&count).into(), Input::I64(0)], &[])?;
     let images = match layout {
-        geometry::PromptLayout::Positive => count.clone(),
-        geometry::PromptLayout::NegativeFirst => {
+        PromptLayout::Positive => count.clone(),
+        PromptLayout::NegativeFirst => {
             let half = op.onnx("Div", &[(&count).into(), Input::I64(2)], &[])?;
             let restored = op.add(&half, &half)?;
             let even = op.onnx("Equal", &[(&count).into(), (&restored).into()], &[])?;
@@ -652,29 +654,20 @@ fn prompt_batch(
 /// Select the positive suffix or both prompt groups before either text tower runs.
 /// Encode shared prompts once per active group. Gather the tower outputs with
 /// `conditioning_rows` to restore image order before the denoising loop.
-pub fn guidance_rows(
-    limits: Limits,
-    dual_encoder: bool,
-    layout: geometry::PromptLayout,
-) -> Result<Graph> {
+pub fn guidance_rows(limits: Limits, dual_encoder: bool, layout: PromptLayout) -> Result<Graph> {
     build_guidance_rows(limits, dual_encoder, layout, false)
 }
 
 /// Use with mask_negative_conditioning when omitted negative prompts mean
 /// zero features. An explicitly supplied empty string still runs both groups.
 pub fn optional_negative_rows(limits: Limits, dual_encoder: bool) -> Result<Graph> {
-    build_guidance_rows(
-        limits,
-        dual_encoder,
-        geometry::PromptLayout::NegativeFirst,
-        true,
-    )
+    build_guidance_rows(limits, dual_encoder, PromptLayout::NegativeFirst, true)
 }
 
 fn build_guidance_rows(
     limits: Limits,
     dual_encoder: bool,
-    layout: geometry::PromptLayout,
+    layout: PromptLayout,
     zero_omitted: bool,
 ) -> Result<Graph> {
     let mut g = GraphBuilder::new(limits);
@@ -688,7 +681,7 @@ fn build_guidance_rows(
     )?;
     let prompts = g.ops().div(&batch, &stride)?;
     let (indices, paired) = match layout {
-        geometry::PromptLayout::Positive => (
+        PromptLayout::Positive => (
             g.ops().onnx(
                 "Range",
                 &[Input::I64(0), (&prompts).into(), Input::I64(1)],
@@ -696,7 +689,7 @@ fn build_guidance_rows(
             )?,
             None,
         ),
-        geometry::PromptLayout::NegativeFirst => {
+        PromptLayout::NegativeFirst => {
             let scale = g.input("scale", F, vec![])?;
             let (enabled, indices) = cfg_rows(&mut g.ops(), &scale, (&prompts).into())?;
             g.output("enabled", &enabled)?;

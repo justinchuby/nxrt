@@ -3,21 +3,6 @@ use super::*;
 use crate::state::RngDistribution;
 
 #[derive(Clone, Copy)]
-pub enum PromptLayout {
-    Positive,
-    NegativeFirst,
-}
-
-impl PromptLayout {
-    pub fn groups(self) -> usize {
-        match self {
-            Self::Positive => 1,
-            Self::NegativeFirst => 2,
-        }
-    }
-}
-
-#[derive(Clone, Copy)]
 pub enum ImageBatch {
     Fixed,
     /// One NCTHW clip. The request count selects frames up to this limit.

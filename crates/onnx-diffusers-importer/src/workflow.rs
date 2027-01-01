@@ -2,6 +2,7 @@
 use super::*;
 use nxrt_ir::{Attribute, DataType, Graph, TensorData};
 use nxrt_loader::{ExternalMappingAdmission, WeightStore, bind_graph_keyed_weights};
+use nxrt_metadata::program::prompts::PromptLayout;
 use nxrt_metadata::{
     BatchLayout, ComponentPorts, LiteralValue, MetadataBuilder, ScalarValue, TensorContract,
     TensorDimension, WorkflowBuilder, WorkflowCarry, WorkflowEmitMode, WorkflowLoopIteration,
@@ -13,7 +14,7 @@ use nxrt_mobius::{
     component::ComponentArtifact,
     models::diffusion::policy::{
         LatentShape,
-        geometry::{EditSource, ImageBatch, ImageGeometry, PromptLayout},
+        geometry::{EditSource, ImageBatch, ImageGeometry},
         schedule::EditStrength,
     },
 };

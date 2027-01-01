@@ -235,6 +235,16 @@ Use `with_negative_prompt` or `nxrt generate --negative-prompt` to supply
 it. Each tower encodes the same text with its own tokenizer. For different
 prompts per image, supply complete token matrices and omit negative text.
 Combining explicit matrices with a negative prompt fails before execution.
+V3 programs with tokenizer assets expose one `pkg.nxrt.prompt_rows@1`
+interface per tower and entry. Its required `layout` is `positive` for one
+row or `negative_first` for a negative and positive pair. A fixed leading
+dimension must match that count. A symbolic dimension also admits per-image
+matrices subject to the program's geometry checks. Pass the selected adapter
+names, prompt, optional negative prompt and tensor inputs to
+`ApplicationModel::encode_prompts` before dispatch. Each adapter owns its
+output names exclusively. For raw tensor calls bypass the adapters and
+supply all declared token inputs and any presence flag directly.
+
 Use `import_token_pipeline` for packages without tokenizer assets.
 Dynamic spatial SD and SDXL token imports return `DiffusersExport::Program`.
 Publish that product with `nxrt_model_io::program::write`. Select the

@@ -687,6 +687,27 @@ pub struct PromptEncoder {
 }
 
 impl super::ApplicationModel {
+    /// Encode one prompt across the selected adapters, rejecting collisions with
+    /// caller inputs and other adapters before dispatching any graph.
+    pub fn encode_prompts(
+        &self,
+        adapters: &[String],
+        prompt: &str,
+        negative: Option<&str>,
+        mut inputs: super::Inputs,
+    ) -> Result<super::Inputs> {
+        ensure!(!adapters.is_empty(), "select at least one prompt adapter");
+        for key in adapters {
+            for (name, arg) in self.prompts(key)?.encode(prompt, negative)? {
+                ensure!(
+                    inputs.insert(name.clone(), arg).is_none(),
+                    "interfaces.{key}: prompt input {name} conflicts with explicit tokens or another prompt binding"
+                );
+            }
+        }
+        Ok(inputs)
+    }
+
     /// Resolve a prompt adapter without requiring it for raw tensor calls.
     pub fn prompts(&self, key: &str) -> Result<PromptEncoder> {
         let super::Backend::Program(owner) = &self.backend else {

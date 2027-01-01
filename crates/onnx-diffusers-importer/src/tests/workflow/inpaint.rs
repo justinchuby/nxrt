@@ -61,6 +61,22 @@ fn inpaint_xl_uses_prompt_and_runtime_geometry() -> Result<()> {
     else {
         panic!("expected V3")
     };
+    let doc = model.metadata().unwrap().declaration().document();
+    let view = &doc.interfaces["supplied_input_ids"];
+    let mut programs = doc.programs.clone();
+    use nxrt_metadata::program::{Dim, prompts::PromptRows};
+    let (_, shape) = PromptRows::bind(view, &programs)?;
+    assert_eq!(shape, [2, 3]);
+    for rows in [1, 2, 4] {
+        programs
+            .get_mut("supplied")
+            .unwrap()
+            .inputs
+            .get_mut("input_ids")
+            .unwrap()
+            .shape[0] = Dim::Fixed(rows);
+        assert_eq!(PromptRows::bind(view, &programs).is_ok(), rows == 2);
+    }
     let mut engine = sampler(path, *model)?;
     let request = |batch: usize, rows: usize| -> Result<_> {
         let b = batch as i64;
@@ -80,6 +96,42 @@ fn inpaint_xl_uses_prompt_and_runtime_geometry() -> Result<()> {
     };
     assert!(engine.run(request(1, 1)?).is_err());
     let out = engine.run(request(2, 10)?)?;
+    let explicit = |last: i64| -> Result<_> {
+        let mut raw = request(2, 10)?;
+        raw.text = None;
+        for (key, pad) in [("input_ids", 2), ("input_ids_2", 0)] {
+            raw = raw.with_input(
+                key,
+                Tensor::from_slice_i64(&[1, 2, pad, 1, 2, pad, 1, 6, 2, 1, last, 2], &[4, 3])?,
+            );
+        }
+        Ok(raw)
+    };
+    let mismatch = explicit(6)?.with_input(
+        "input_ids",
+        Tensor::from_slice_i64(&[1, 2, 2, 1, 6, 2], &[2, 3])?,
+    );
+    assert!(engine.run(mismatch).is_err());
+    let same = engine.run(explicit(6)?)?.to_vec_f32()?;
+    assert_prompt_batch_parity(&same, &out.to_vec_f32()?);
+    let varied = engine.run(explicit(4)?)?.to_vec_f32()?;
+    let half = same.len() / 2;
+    assert_eq!(same[..half], varied[..half]);
+    assert_ne!(same[half..], varied[half..]);
+    let conflict = request(2, 10)?.with_input(
+        "input_ids_2",
+        Tensor::from_slice_i64(&[1, 2, 0, 1, 6, 2], &[2, 3])?,
+    );
+    assert!(
+        format!(
+            "{:#}",
+            engine
+                .call(None, conflict)
+                .err()
+                .context("expected conflict")?
+        )
+        .contains("conflicts with explicit tokens")
+    );
     assert_eq!(out.shape(), [2, 3, 10, 6]);
     assert_eq!(engine.component_invocations()["unet"], 3);
     let req = request(1, 10)?

@@ -49,6 +49,7 @@ impl Recipe {
             if let Some(text) = &self.text {
                 for asset in &text.assets {
                     let binding = nxrt_metadata::program::prompts::PromptRows {
+                        layout: nxrt_metadata::program::prompts::PromptLayout::NegativeFirst,
                         tokenizer: asset.file.into(),
                         tokens: asset.input.into(),
                         negative_present: None,
