@@ -267,6 +267,10 @@ impl InspectedModel {
                 };
                 let (contract, version, inspect) = if id == acoustic::CONTRACT {
                     (acoustic::ID, 1, None)
+                } else if id == classification::CONTRACT {
+                    (classification::ID, 1, None)
+                } else if id == foreground::CONTRACT {
+                    (foreground::ID, 1, None)
                 } else if id == speech::CONTRACT {
                     (paired::ID, 1, None)
                 } else if id == feedback::CONTRACT {
@@ -309,6 +313,9 @@ impl InspectedModel {
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"
                     );
+                    if matches!(id, classification::CONTRACT | foreground::CONTRACT) {
+                        return super::vision(id, view, &doc.programs);
+                    }
                     if id == speech::CONTRACT {
                         return speech::Roles::read(view, &doc.programs)
                             .map(|roles| Interface::Speech(roles.profile.into()));
@@ -466,14 +473,8 @@ impl InspectedModel {
             (entailment::ID, |m, io| {
                 EntailmentInterface::read(m, io).map(Interface::Entailment)
             }),
-            (classification::ID, |m, io| {
-                ClassificationInterface::read(m, io).map(Interface::Classification)
-            }),
             (synthesis::ID, |m, io| {
                 SynthesisInterface::read(m, io).map(Interface::Synthesis)
-            }),
-            (foreground::ID, |m, io| {
-                ForegroundInterface::read(m, io).map(Interface::Foreground)
             }),
         ];
         for &(id, bind) in drivers {
@@ -926,15 +927,20 @@ impl Selection {
         Ok(Synthesizer { model, io, table })
     }
 
-    pub fn prepare_foreground(mut self) -> Result<ForegroundModel> {
+    pub fn prepare_foreground(self) -> Result<ForegroundModel> {
+        ensure!(
+            self.descriptor().contract == foreground::ID,
+            "select the foreground interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
         let Availability::NeedsPreparation {
             io: Interface::Foreground(io),
-        } = self.model.descriptors.remove(self.index).availability
+        } = availability
         else {
             bail!("select the foreground interface before preparing a segmentation model")
         };
         Ok(ForegroundModel {
-            model: self.model.prepare_tensors(None)?,
+            model: assembly.tensors(target)?,
             io,
         })
     }
@@ -1000,27 +1006,35 @@ impl Selection {
         Ok(TensorModel(self.prepare_application()?))
     }
 
-    pub fn prepare_classifier(mut self) -> Result<Classifier> {
+    pub fn prepare_classifier(self) -> Result<Classifier> {
+        ensure!(
+            self.descriptor().contract == classification::ID,
+            "select the classification interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
         let Availability::NeedsPreparation {
             io: Interface::Classification(io),
-        } = self.model.descriptors.remove(self.index).availability
+        } = availability
         else {
             bail!("select the classification interface before preparing a classifier")
         };
-        let labels = io
-            .labels()
-            .map(|l| {
-                let text = self
-                    .model
-                    .package
-                    .workflow()?
-                    .text_artifact(&l.path, "classification labels")?;
-                l.parse(&text, io.classes)
-            })
-            .transpose()?;
+        let labels =
+            io.labels()
+                .map(|l| {
+                    let bytes =
+                        assembly.product.assets().get(&l.path).with_context(|| {
+                            format!("include classification labels {:?}", l.path)
+                        })?;
+                    l.parse(
+                        std::str::from_utf8(bytes.as_slice())
+                            .context("encode classification labels as UTF-8")?,
+                        io.classes,
+                    )
+                })
+                .transpose()?;
         Ok(Classifier {
             labels,
-            model: self.model.prepare_tensors(None)?,
+            model: assembly.tensors(target)?,
             io,
         })
     }

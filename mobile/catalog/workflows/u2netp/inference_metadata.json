@@ -1,39 +1,92 @@
 {
-  "schema_version": "v2",
-  "extensions": {
-    "pkg.nxrt.foreground": {
-      "version": "1",
-      "requirement": "ignorable",
-      "config": {"rgb": "canvas", "mask": "mask", "canvas": {"mode": "letterbox", "pad_rgb": [0, 0, 0]}}
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "normalize": {
+      "graph": "input.onnx.textproto"
+    },
+    "u2netp": {
+      "graph": "model.onnx"
     }
   },
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "programs": {
+    "main": {
       "inputs": {
-        "canvas": {"contract": {"dtype": "uint8", "shape": [1, 320, 320, 3]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "canvas"}}
+        "canvas": {
+          "dtype": "uint8",
+          "shape": [
+            1,
+            320,
+            320,
+            3
+          ]
+        }
       },
       "outputs": {
-        "mask": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 1, 320, 320]}, "role": "tensor", "stage": "pre_adapter"}
+        "mask": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            1,
+            320,
+            320
+          ]
+        }
       },
-      "components": {
-        "normalize": {"implementation": {"kind": "onnx", "artifact": "input.onnx.textproto"}},
-        "u2netp": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}
-      },
-      "steps": [
-        {"kind": "invoke", "component": "normalize", "inputs": {"rgb": "canvas"}, "outputs": {"input": "image"}},
+      "body": [
         {
-          "kind": "invoke",
-          "component": "u2netp",
-          "inputs": {
-            "input.1": "image"
-          },
-          "outputs": {
-            "1959": "r.mask"
+          "invoke": {
+            "component": "normalize",
+            "inputs": {
+              "rgb": "canvas"
+            },
+            "outputs": {
+              "input": "image"
+            }
           }
         },
-        {"kind": "emit", "value": "r.mask", "output": "mask", "mode": "replace"}
+        {
+          "invoke": {
+            "component": "u2netp",
+            "inputs": {
+              "input.1": "image"
+            },
+            "outputs": {
+              "1959": "r.mask",
+              "1960": "aux1",
+              "1961": "aux2",
+              "1962": "aux3",
+              "1963": "aux4",
+              "1964": "aux5",
+              "1965": "aux6"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "mask",
+            "value": "r.mask"
+          }
+        }
       ]
+    }
+  },
+  "interfaces": {
+    "foreground": {
+      "program": "main",
+      "contract": "pkg.nxrt.foreground@1",
+      "parameters": {
+        "rgb": "canvas",
+        "mask": "mask",
+        "canvas": {
+          "mode": "letterbox",
+          "pad_rgb": [
+            0,
+            0,
+            0
+          ]
+        }
+      }
     }
   }
 }

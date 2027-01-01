@@ -7,6 +7,7 @@ use nxrt_session::Tensor;
 use serde::{Deserialize, Serialize};
 
 pub const ID: &str = "pkg.nxrt.foreground";
+pub(crate) const CONTRACT: &str = "pkg.nxrt.foreground@1";
 
 #[derive(Debug, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -28,19 +29,10 @@ pub struct ForegroundInterface {
 
 impl ForegroundInterface {
     pub(super) fn read(
-        metadata: &nxrt_metadata::InferenceMetadata,
+        parameters: Option<&nxrt_metadata::program::Parameters>,
         io: &ApplicationIo,
     ) -> Result<Self> {
-        let ext = metadata
-            .extensions
-            .get(ID)
-            .context("declare a foreground extension")?;
-        ensure!(
-            ext.version == "1",
-            "unsupported foreground version {:?}, use version 1",
-            ext.version
-        );
-        let binding: Binding = serde_json::from_value(serde_json::to_value(&ext.config)?)
+        let binding: Binding = serde_json::from_value(serde_json::to_value(parameters)?)
             .context("bind rgb and mask to workflow keys")?;
         let Some(Input::Tensor {
             port: rgb,

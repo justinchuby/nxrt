@@ -52,6 +52,8 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "kolam"
                     | "mnist"
                     | "mobilenet"
+                    | "mobilenet-rgb"
+                    | "u2netp"
                     | "nanoEncoder"
                     | "nanoDecoder"
                     | "nanoFeatures"
@@ -72,6 +74,8 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     .join("../../../../mobile/catalog/workflows")
                     .join(if stage == "nemo-ctc" {
                         "nemo/ctc.json".to_owned()
+                    } else if stage == "mobilenet-rgb" {
+                        "mobilenet/rgb.json".to_owned()
                     } else if stage == "nanoFeatures-paired" {
                         "nanoFeatures/paired.json".to_owned()
                     } else if stage == "starlingEncoder-transducer" {

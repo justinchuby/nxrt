@@ -36,6 +36,16 @@ packages the mobile JSON with its graph and compares the logical result
 to a bare Native session on zero and seeded inputs (rtol and atol 1e-5).
 This checks package binding and repeated calls. Both sides use the same CPU kernels.
 
+With the same root, `-k pinned_rgb_pipeline` checks both invocations of
+MobileNet RGB and U²-Net. The reference computes normalization and layout
+in NumPy, then runs the bare CPU graph. Black and seeded dark images
+distinguish fixed scaling from per-image peak scaling. The comparison covers
+the complete public result. Six auxiliary segmentation outputs remain local.
+Temporary Swift and Kotlin consumers on simulators also exercised center
+cropping, 1,000 ranked labels and letterbox padding. Both returned class
+111 on a uniform gray rectangle. The sampled mask values differed by
+about 6e-8. Full cross-platform mask parity was not measured.
+
 With the same root, run `pytest crates/nxrt-python/tests/test_program_catalogue.py -k stages`
 to exercise the five standalone speech programs. Keep the original pinned
 filenames in each stage directory, including Cohere external data. The test
@@ -132,7 +142,7 @@ one scalar per position. These results establish tensor behavior only.
 | [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
+| [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | Pass | Pass | NumPy RGB normalization and all 1,000 scores |
 | [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Prompt, next logits and 16 successors |
 | [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Hidden states and both timing heads |
@@ -151,7 +161,7 @@ one scalar per position. These results establish tensor behavior only.
 | [starlingFeatures](mobile/starlingFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two overlapping windows |
 | [starlingJoiner](mobile/starlingJoiner.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Two score vectors |
 | [tiny](mobile/tiny.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Greedy story prefix and feedback sizes over 32 selections |
-| [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
+| [u2netp](mobile/u2netp.yaml) | `main` | Pass | `input.onnx.textproto` | Pass | Pass | NumPy peak normalization and full primary mask |
 | [decision](../../../specs/contracts/examples/decision.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Packed head formula |
 | [tools](../../../specs/contracts/examples/tools.yaml) | `generate` | Pass | `generate.onnx` | Pass | Pass | Echo IDs |
 | [classify](../../../specs/inference/examples/classify.yaml) | `predict` | Pass | `graphs/classifier.onnx` | Pass | Pass | Expected scores |

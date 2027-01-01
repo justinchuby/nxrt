@@ -86,6 +86,14 @@ impl Environment for NativeDrivers {
                 .map(|_| ())
                 .map_err(|e| Issue::Unavailable(format!("{e:#}")));
         }
+        if matches!(
+            contract,
+            crate::application::classification::CONTRACT | crate::application::foreground::CONTRACT
+        ) {
+            return crate::application::vision(contract, view, programs)
+                .map(|_| ())
+                .map_err(|e| Issue::Unavailable(format!("{e:#}")));
+        }
         if contract == crate::transcription::acoustic::CONTRACT {
             return crate::transcription::acoustic::AcousticInterface::read(view, programs)
                 .map(|_| ())

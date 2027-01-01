@@ -18,8 +18,8 @@ encoder, predictor and joiner, and TinyStories use v3.
 For standalone Starling encoding and Cohere decoding, the optional
 `pkg.nxrt.tensor_feedback@1` driver owns one sequence per preparation.
 Use the tensor program directly for explicit cache inputs and outputs.
-The NeMo CTC, Starling transducer and paired speech packages also use v3.
-RGB classification, segmentation, entailment and synthesis still use v2.
+The NeMo CTC, Starling transducer, paired speech, RGB classification and
+foreground segmentation packages also use v3. Entailment and synthesis still use v2.
 Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 
