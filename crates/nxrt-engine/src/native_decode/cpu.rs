@@ -1356,6 +1356,7 @@ impl CpuKvBindingGeometry {
 
 #[derive(Clone, Copy)]
 pub(super) enum NativeCpuSelection<'a> {
+    Selected(usize),
     Logits,
     Greedy,
     Sampled(&'a nxrt_ir::sample_logits::DeviceSampleParams),

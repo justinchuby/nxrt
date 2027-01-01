@@ -343,6 +343,7 @@ impl NativeDecodeSession {
                     && pipeline.accepts_state_counts(bound.len(), self.kv_inputs.len()),
             )
         });
+        let mut selection = selection;
         let run_result: anyhow::Result<_> = {
             // A guarded pipeline reuses the whole decoder for unmatched prompts,
             // continuations and idle service. Keep the slot until both stages exit.
@@ -387,9 +388,43 @@ impl NativeDecodeSession {
                             (&self.shared_state_allocator, &self.semantic_payload_scope)
                             && shared_outputs
                         {
+                            let mut profile_inputs;
+                            let mut profile = &mut self.session;
+                            let draw;
+                            let mut feeds = bindings.as_slice();
+                            if sequence_rows == 1
+                                && logits_rows == 1
+                                && self.fixed_pipeline.is_none()
+                                && let Some(sampler) = self.device_sampler.as_mut()
+                                && let Some((joined, vocab, arg)) = sampler.transition(
+                                    profile,
+                                    &self.logits,
+                                    selection,
+                                    |sibling| {
+                                        self.state_bindings.admits_sibling(
+                                            sibling,
+                                            self.step_inputs
+                                                .iter()
+                                                .find(|b| {
+                                                    b.source == NativeStepInputSource::PositionIds
+                                                })
+                                                .map(|b| b.name.as_str()),
+                                        )
+                                    },
+                                )?
+                            {
+                                profile = joined;
+                                selection = NativeCpuSelection::Selected(vocab);
+                                draw = arg;
+                                if let Some((name, ref t)) = draw {
+                                    profile_inputs = bindings.clone();
+                                    profile_inputs.push((name, t));
+                                    feeds = &profile_inputs;
+                                }
+                            }
                             return Self::run_with_shared_state(
-                                &mut self.session,
-                                &bindings,
+                                profile,
+                                feeds,
                                 allocator,
                                 scope,
                                 &self.present_to_past,
