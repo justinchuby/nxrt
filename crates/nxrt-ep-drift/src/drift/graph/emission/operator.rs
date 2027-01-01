@@ -449,7 +449,6 @@ impl Emitter<'_, '_> {
         } else {
             None
         };
-        let mut destination = *output;
         let result = if self.plan.subgroup
             && node.op_type == "Resize"
             && let [x] = inputs.as_slice()
@@ -514,34 +513,14 @@ impl Emitter<'_, '_> {
             && node.is_default_domain()
             && let Some(eps) = graph_channel_norm(graph, node, version)
         {
-            let (result, fused) = group::lower(
+            group::lower(
                 graph,
                 node,
                 &mut self.builder,
                 [x, scale, bias],
                 (eps, None),
                 self.plan.subgroup,
-                |activation| {
-                    upgrade!(
-                        DriftGroupSwish,
-                        api,
-                        self.plan.selection,
-                        self.plan.skipped_views,
-                        id,
-                        [activation.id],
-                        [activation.output]
-                    )
-                },
-            )?;
-            if let Some(activation) = fused {
-                self.revision.upgrade(
-                    &self.plan.selection,
-                    id,
-                    fixed::spatial::Spatial::group(graph, node, &activation),
-                )?;
-                destination = activation.output;
-            }
-            result
+            )?
         } else {
             emit(
                 graph,
@@ -563,7 +542,7 @@ impl Emitter<'_, '_> {
                 ),
             ));
         }
-        self.inputs.values.insert(destination, result);
+        self.inputs.values.insert(*output, result);
 
         Ok(())
     }
@@ -585,18 +564,14 @@ impl Emitter<'_, '_> {
             })
             .collect::<Result<Vec<_>>>()?;
         let value = match &op {
-            Spatial::Group { alpha, epsilon, .. } => {
-                group::lower(
-                    graph,
-                    node,
-                    &mut self.builder,
-                    [&inputs[0], &inputs[1], &inputs[2]],
-                    (*epsilon, Some(*alpha)),
-                    self.plan.subgroup,
-                    |_| false,
-                )?
-                .0
-            }
+            Spatial::Group { alpha, epsilon, .. } => group::lower(
+                graph,
+                node,
+                &mut self.builder,
+                [&inputs[0], &inputs[1], &inputs[2]],
+                (*epsilon, Some(*alpha)),
+                self.plan.subgroup,
+            )?,
             Spatial::Conv { ohwi, doubled, .. } => {
                 if node.op_type == "ConvTranspose" {
                     spatial::emit_transpose_patches(

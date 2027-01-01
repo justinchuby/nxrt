@@ -73,7 +73,7 @@ impl Operator<'_> for Spatial {
             {
                 return None;
             }
-            let epsilon = graph_channel_norm(g, &node, v)?;
+            let epsilon = group::aligned_group(g, &node, v)?;
             return Some(Self::Group {
                 node,
                 alpha,

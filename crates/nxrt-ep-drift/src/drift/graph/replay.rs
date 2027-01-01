@@ -27,6 +27,14 @@ pub(in crate::drift) fn bound_with_inputs(
         };
         let prepared = prepare::prepare(&api, &info, subgroup, &source)?;
         let plan = plan::discover(prepared.as_ref(), &info, subgroup, &[], &api)?;
+        if expected == "GroupSwish" {
+            let frozen = plan.program.graph();
+            anyhow::ensure!(
+                frozen.nodes().values().any(|node| node.op_type == expected
+                    && matches!(fixed::select(frozen, node), Some(fixed::Kernel::Spatial(_)))),
+                "expected a typed {expected} before binding any Metal ports"
+            );
+        }
         let mut builder = device.builder()?;
         let inputs = bindings::bind(&plan.layout, &mut builder, &|_| false, limit, None)?;
         let mut graph = emission::lower(plan, inputs, builder, &info, limit, &api)?
