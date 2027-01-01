@@ -797,3 +797,29 @@ On this turn the higher cap saved 12 verifications with thinking off.
 With thinking on it saved none. This does not establish the best cap
 for other prompts. Even the faster greedy trace remains 0.194 ms over
 the 10 ms target for three rows.
+
+## Reuse order keys in fused expert routing
+
+The single-row Q4_K gate computes an ordered integer key for each
+probability once and reuses it across ranks. After the subgroup chooses
+the maximum key and lowest matching index, it clears that key and
+assigns the slot an index beyond the last expert. That index keeps a
+consumed slot behind any valid zero key. The arithmetic for probabilities
+and normalized weights is unchanged.
+
+With the same M5 Ultra setup and ordinary greedy completion, one run
+measured 147.71 tok/s (interquartile range 147.52–147.76), followed by
+146.31 (146.15–146.45) with the original shader. Total request times
+were 686.74 and 692.88 ms respectively. A separate prototype that
+stopped selecting after the workgroup found its own expert measured
+142.01 and 142.49 tok/s in two runs. The early exit was discarded.
+
+Both recommended ordinary chat runs reproduced the prior token IDs and
+publication boundaries. Thinking measured 136.95 tok/s (90.69 ms first
+publication, 784.43 ms total) and non-thinking 128.96 (92.18 ms,
+828.53 ms). The baseline table uses a different process for each
+measurement. These small differences may reflect system load.
+
+The next greedy repeat with reused keys measured 147.34 tok/s
+(147.30–147.42), 43.61 ms to first publication and 688.33 ms total.
+Both greedy runs matched the original sequence and publication sizes.

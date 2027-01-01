@@ -710,27 +710,28 @@ pub(super) fn fast_q4k_swiglu(
     for (int j = 0; j < {groups}; ++j) probs[j] *= inv;
     float chosen[{top_k}];
     int indices[{top_k}];
-    int previous = -1;
-    uint previous_key = 0u;
+    // Compute the total-order keys once. Removing a winner sets its ID
+    // past every valid index so a real zero key still wins a tie.
+    uint keys[{parts}];
+    int ids[{parts}];
+    for (int part = 0; part < {parts}; ++part) {{
+      ids[part] = (part / 4 * 32 + lane) * 4 + part % 4;
+      uint order_bits = ucl::Reinterpret<float, uint>(probs[part / 4][part % 4]);
+      uint key;
+      {float_order}
+      keys[part] = key;
+    }}
     for (int rank = 0; rank < {top_k}; ++rank) {{
       uint best = 0u;
-      int id = {channels};
-      for (int part = 0; part < {parts}; ++part) {{
-        int index = (part / 4 * 32 + lane) * 4 + part % 4;
-        float prob = probs[part / 4][part % 4];
-        uint order_bits = ucl::Reinterpret<float, uint>(prob);
-        uint key;
-        {float_order}
-        if ((previous < 0 || key < previous_key || (key == previous_key && index > previous))
-            && (key > best || (key == best && index < id))) {{
-          best = key;
-          id = index;
-        }}
-      }}
+      for (int part = 0; part < {parts}; ++part) best = max(best, keys[part]);
       uint group_best = simd_max(best);
-      int winner = simd_min(best == group_best ? id : {channels});
-      previous = winner;
-      previous_key = group_best;
+      int id = {channels};
+      for (int part = 0; part < {parts}; ++part)
+        id = min(id, keys[part] == group_best ? ids[part] : {channels});
+      int winner = simd_min(id);
+      for (int part = 0; part < {parts}; ++part) {{
+        if (ids[part] == winner) {{ keys[part] = 0u; ids[part] = {channels}; }}
+      }}
       uint bits = (group_best & 0x80000000u) != 0u ? group_best ^ 0x80000000u : ~group_best;
       chosen[rank] = ucl::Reinterpret<uint, float>(bits);
       indices[rank] = winner;

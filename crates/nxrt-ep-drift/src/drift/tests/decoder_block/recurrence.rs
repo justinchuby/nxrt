@@ -619,15 +619,21 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
-    check_router_packed_grouped(Some(metal_device()?))
+    check_router_packed_grouped(Some(metal_device()?), 4, false)?;
+    check_router_packed_grouped(Some(metal_device()?), 8, false)?;
+    check_router_packed_grouped(Some(metal_device()?), 8, true)
 }
 
 #[test]
 fn topk_router_fuses_into_q4k_experts_only_for_private_routes() -> anyhow::Result<()> {
-    check_router_packed_grouped(None)
+    check_router_packed_grouped(None, 4, false)
 }
 
-fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
+fn check_router_packed_grouped(
+    device: Option<Device>,
+    top_k: usize,
+    tied: bool,
+) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         dequantize_packed::Format, static_shape,
@@ -635,7 +641,6 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
     use std::sync::Arc;
 
     let experts = 128usize;
-    let top_k = 4usize;
     let hidden = 256usize;
     let inter = 256usize;
     let (q4k_w, q4k_b) = Format::Q4K.block();
@@ -785,7 +790,13 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
         .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
         .collect();
     let sv: Vec<f32> = (0..experts)
-        .map(|i| (((i * 37) % 101) as f32 - 50.0) * 0.04)
+        .map(|i| {
+            if tied {
+                0.0
+            } else {
+                (((i * 37) % 101) as f32 - 50.0) * 0.04
+            }
+        })
         .collect();
     let make_q4k = |total_bytes: usize, seed: usize| -> Vec<u8> {
         let mut buf = vec![0u8; total_bytes];
