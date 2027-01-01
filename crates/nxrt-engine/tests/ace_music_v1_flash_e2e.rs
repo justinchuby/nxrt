@@ -786,10 +786,10 @@ fn v3_streaming_parity() -> anyhow::Result<()> {
     let bytes = windows
         .committed
         .iter()
-        .map(|w| audio.encode(2, w))
+        .map(|w| audio.encode(2, w, 384))
         .collect::<anyhow::Result<Vec<_>>>()?
         .concat();
-    assert_eq!(bytes, audio.encode(2, &pcm)?);
+    assert_eq!(bytes, audio.encode(2, &pcm, 384)?);
     for (x, y) in pcm.iter().zip(parity.pcm) {
         assert!((x - y).abs() < 1e-4, "{x} vs {y}");
     }

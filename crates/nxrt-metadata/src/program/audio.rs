@@ -13,6 +13,8 @@ pub struct Audio {
     pub encoding: MediaEncoding,
     pub channels: NonZeroU16,
     pub sample_rate_hz: NonZeroU32,
+    /// The waveform rate before buffered conversion. Defaults to the delivery rate.
+    pub source_sample_rate_hz: Option<NonZeroU32>,
     pub delivery: MediaDelivery,
     #[serde(default)]
     pub prevent_clipping: bool,
@@ -50,6 +52,15 @@ impl Audio {
                 "parameters.channels: bind {:?} to required float32 [rows, {}, samples]",
                 audio.output, audio.channels
             )));
+        }
+        if audio.delivery == MediaDelivery::Streaming
+            && audio
+                .source_sample_rate_hz
+                .is_some_and(|source| source != audio.sample_rate_hz)
+        {
+            return Err(error(
+                "parameters.source_sample_rate_hz: streaming requires the producer and delivery rates to match",
+            ));
         }
         let family = match audio.delivery {
             MediaDelivery::Buffered => Family::Materialized,

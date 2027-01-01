@@ -56,6 +56,97 @@ fn header_u32(bytes: &[u8], offset: usize) -> u32 {
     ])
 }
 
+/// Drive the same graph through a v3 program with renamed ports and three
+/// independently selected encodings. Compare every byte with the packaged render.
+fn compare_program_delivery(wav: &[u8], pcm16: &[u8], float: &[u8]) -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::program::{Budget, NativeDrivers, ProgramRuntime};
+    use nxrt_metadata::program::{Limits, Names};
+    use nxrt_session::{HostTensorAllocator, Tensor};
+    use std::sync::Arc;
+
+    let root = tempfile::tempdir()?;
+    std::fs::copy(
+        fixture("speech_wav").join("vocoder/model.onnx.textproto"),
+        root.path().join("render.onnx.textproto"),
+    )?;
+    let mut doc = serde_json::json!({
+        "schema_version":"v3",
+        "components":{"sound":{"graph":"render.onnx.textproto"}},
+        "programs":{"render":{
+            "inputs":{"prompt":{"dtype":"int64","shape":["batch","sequence"]}},
+            "outputs":{"samples":{"dtype":"float32","shape":["batch",2,64]}},
+            "body":[
+                {"invoke":{"component":"sound","inputs":{"prompt_tokens":"prompt"},"outputs":{"audio":"result"}}},
+                {"emit":{"output":"samples","value":"result"}}
+            ]
+        }},
+        "interfaces":{}
+    });
+    let cases = [
+        ("download", "wav", "pcm_s16_le", wav),
+        ("speaker", "raw", "pcm_s16_le", pcm16),
+        ("edit", "raw", "pcm_f32_le", float),
+    ];
+    for (key, container, encoding, _) in cases {
+        doc["interfaces"][key] = serde_json::json!({
+            "program":"render","contract":"pkg.nxrt.audio@1",
+            "parameters":{
+                "output":"samples","delivery":"buffered","channels":2,
+                "source_sample_rate_hz":48000,"sample_rate_hz":24000,
+                "container":container,"encoding":encoding
+            }
+        });
+    }
+    std::fs::write(
+        root.path().join("inference_metadata.json"),
+        serde_json::to_vec(&doc)?,
+    )?;
+    let product = nxrt_model_io::program::Inspection::discover(
+        root.path(),
+        Limits::default(),
+        &Default::default(),
+    )?
+    .unwrap()
+    .prepare_in(None, &[], 1 << 20, None, &NativeDrivers)?;
+    let resources = nxrt_session::ExecutionProviderOrder::new(Arc::new(
+        nxrt_ep_cpu::CpuExecutionProvider::new()?,
+    ))
+    .into();
+    let mut runtime = ProgramRuntime::from_product(
+        &product,
+        &["render"],
+        &resources,
+        &Names::new(),
+        Names::new(),
+        HostTensorAllocator::standalone(),
+    )?;
+    let render = runtime.run(
+        "render",
+        Names::from([(
+            "prompt".into(),
+            Tensor::from_i64(&[1, 6], &[2, 6, 7, 8, 9, 3])?,
+        )]),
+        Budget {
+            instructions: 4,
+            bytes: 4096,
+            events: 1,
+        },
+        &|| false,
+    )?;
+    for (key, _, _, expected) in cases {
+        let delivery = runtime.audio(key)?;
+        assert_eq!(delivery.program(), "render");
+        let samples = render.values[&delivery.format().output].to_vec_f32();
+        assert!(delivery.encode(2, &samples, expected.len() - 1).is_err());
+        assert_eq!(
+            delivery.encode(2, &samples, expected.len())?,
+            expected,
+            "{key}"
+        );
+    }
+    Ok(())
+}
+
 /// The tiny in-tree speech package executes and its audio output resamples and
 /// PCM16-encodes into a valid buffered WAV that honours the declared `media`
 /// contract (24 kHz, two channels, 16-bit).
@@ -113,6 +204,7 @@ fn onnx_owned_speech_workflow_encodes_buffered_pcm16_wav() -> anyhow::Result<()>
         float.content_type,
         "audio/pcm;rate=24000;channels=2;encoding=float;bits=32"
     );
+    compare_program_delivery(wav, &pcm16.bytes, &float.bytes)?;
     let floats: Vec<f32> = float
         .bytes
         .chunks_exact(4)
