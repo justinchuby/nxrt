@@ -1079,7 +1079,10 @@ impl Executor {
         // kernels explicitly advertising dynamic output ownership may
         // execute without a complete set of resolved shapes.
         let unresolved_leaf = !graph_kernel && output_shapes.len() != outputs.len();
-        if unresolved_leaf && !kernel.has_kernel_sized_outputs() {
+        if unresolved_leaf
+            && !kernel.has_kernel_sized_outputs()
+            && !kernel.supports_metadata_output_shapes()
+        {
             let vid = outputs
                 .iter()
                 .find(|v| !resolved.contains_key(v))
@@ -1095,7 +1098,7 @@ impl Executor {
                 op: node.op_type.clone(),
             });
         }
-        if unresolved_leaf || (graph_kernel && kernel.has_kernel_sized_outputs()) {
+        if (unresolved_leaf || graph_kernel) && kernel.has_kernel_sized_outputs() {
             use nxrt_ep_api::{KernelSizedOutputPolicy, kernel::validate_kernel_sized_outputs};
             if kernel.kernel_sized_output_policy() != KernelSizedOutputPolicy::HostOwned {
                 return Err(EpError::KernelFailed(format!(
@@ -1293,7 +1296,7 @@ impl Executor {
             }
             return Ok(());
         }
-        if graph_kernel && output_shapes.len() != outputs.len() {
+        if output_shapes.len() != outputs.len() {
             let metadata: SmallVec<TensorMetadata<'_>, 16> = in_infos
                 .iter()
                 .map(|info| {

@@ -96,8 +96,31 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
     let mut g = Graph::new();
     g.set_opset_import("", 21);
     g.set_opset_import("com.microsoft", 1);
-    let x = g.create_named_value("X", DataType::Float32, static_shape([1, 32]));
+    let dynamic = scenario == "filtered_bias";
+    let rows = if dynamic { 3 } else { 1 };
+    let x = g.create_named_value("X", DataType::Float32, static_shape([rows, 32]));
     g.add_input(x);
+    let x = if dynamic {
+        let mask = g.create_named_value("mask", DataType::Bool, static_shape([rows]));
+        g.add_input(mask);
+        let extent = g.create_symbol(Some("selected_rows".into()));
+        let filtered = g.create_named_value(
+            "selected",
+            DataType::Float32,
+            vec![nxrt_ir::Dim::Symbolic(extent), nxrt_ir::Dim::Static(32)],
+        );
+        let mut node = Node::new(
+            NodeId(0),
+            "Compress",
+            vec![Some(x), Some(mask)],
+            vec![filtered],
+        );
+        node.attributes.insert("axis".into(), Attribute::Int(0));
+        g.insert_node(node);
+        filtered
+    } else {
+        x
+    };
     let floats = |values: [f32; 2]| {
         values
             .into_iter()
@@ -138,8 +161,8 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
         op(&mut g, &format!("{name}_raw"), "MatMulNBits", &inputs)
     };
     let gate = projection("gate", 1, [0.25, 0.125]);
-    let up = projection("up", 5, [0.5, 0.375]);
-    let input = if matches!(scenario, "bias" | "exposed_bias") {
+    let up = (!dynamic).then(|| projection("up", 5, [0.5, 0.375]));
+    let input = if matches!(scenario, "bias" | "exposed_bias" | "filtered_bias") {
         let bias = initializer(
             &mut g,
             "gate_bias",
@@ -150,6 +173,16 @@ fn model_bytes(scenario: &str) -> Vec<u8> {
         op(&mut g, "gate_biased", "Add", &[gate, bias])
     } else {
         gate
+    };
+    let Some(up) = up else {
+        let mut shape = g.value(x).shape().to_vec();
+        shape[1] = nxrt_ir::Dim::Static(2);
+        g.value_mut(gate).set_shape(shape.clone());
+        g.value_mut(input).set_shape(shape.clone());
+        let output = op(&mut g, "Y", "Neg", &[input]);
+        g.value_mut(output).set_shape(shape);
+        g.add_output(output);
+        return nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
     };
     let activation = if scenario == "decomposed" {
         let sigmoid = op(&mut g, "gate_sigmoid", "Sigmoid", &[input]);
@@ -387,4 +420,19 @@ fn projection_fusion_materializes_int64_split_initializer() {
         .map(|bytes| i64::from_le_bytes(*bytes))
         .collect::<Vec<_>>();
     assert_eq!(sizes, vec![2, 2]);
+}
+
+#[test]
+fn biased_projection_resolves_filtered_rows_on_each_run() {
+    let _lock = env_lock();
+    let mut session = build(&model_bytes("filtered_bias"), true);
+    assert_eq!(count(session.graph(), "MatMulNBitsBias"), 1);
+    let x = Tensor::from_f32(&[3, 32], &[0.; 96]).unwrap();
+    for (mask, rows) in [([1, 0, 1], 2), ([0, 1, 0], 1), ([1, 1, 1], 3)] {
+        let mask = Tensor::from_raw(DataType::Bool, vec![3], &mask).unwrap();
+        let output = session.run(&[("X", &x), ("mask", &mask)]).unwrap();
+        let expected = Tensor::from_f32(&[rows, 2], &[-0.1, 0.2].repeat(rows)).unwrap();
+        assert_eq!(output[0].shape, [rows, 2]);
+        assert_eq!(output[0].as_bytes(), expected.as_bytes());
+    }
 }
