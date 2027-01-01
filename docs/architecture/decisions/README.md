@@ -1,6 +1,6 @@
 # Runtime design decisions
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T08:13:27-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 Read these notes after the [architecture overview](../RUNTIME_ARCHITECTURE.md)
 or alongside [Part II of the white paper](../../whitepaper/05-portability.md).
@@ -38,6 +38,7 @@ The issue numbers identify the original discussions for readers who want the his
 | Speech over a slow audio sink | [Voice interruption](hosting.md#prove-the-design-offline) | [Streaming credits](../STREAMING_WORKFLOW.md#backpressure-and-cancellation) |
 | A smaller memory budget | [Actual reclaim](host.md#a-request-to-return-memory) | [Backing lifetime](../TENSOR_BACKING_LIFETIME.md#unproven-completion-permanently-revokes-the-original-owner) |
 | Four Macs or one constrained GPU | [Stage boundaries](placement.md#why-shapes-are-insufficient) | [Where to run a cold expert](placement.md#move-weights-or-move-work) |
+| Prepared artifact reuse | [Validity, misses and live admission](future.md#which-result-can-we-reuse) | [Break-even cost](../../whitepaper/extension-a-intelligence.md#the-break-even-point) |
 | Fixed hardware | [Build outputs](future.md#what-would-ship-on-a-microcontroller) | [How to evaluate the next version](../../whitepaper/01-search.md#who-is-the-optimizer) |
 
 ## One request across the decisions

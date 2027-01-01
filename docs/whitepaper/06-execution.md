@@ -1,6 +1,6 @@
 # 6 · The cost of a prepared call
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 Imagine hand-writing the inner loop of a model. The weights are already
 packed. The buffer offsets are known. The loop calls a handful of tuned
@@ -106,5 +106,7 @@ the work at the next. Probe the actual route and count the conversions,
 transfers and waits that the user pays for.
 
 [Technical note · Region selection, replay and provider experiments](../architecture/decisions/execution.md)
+
+[Optional extension B · When can the runtime disappear?](extension-b-deployment.md)
 
 [Contents](README.md) · [Next — State](07-state.md)

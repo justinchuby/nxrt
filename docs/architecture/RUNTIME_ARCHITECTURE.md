@@ -1,6 +1,6 @@
 # How NXRT prepares computation and schedules inference
 
-Created `2026-12-30T22:07:20-08:00` · Last updated `2026-12-31T13:18:51-08:00`
+Created `2026-12-30T22:07:20-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 **Any Model, Anywhere.**
 
@@ -382,6 +382,18 @@ Keep this choice outside the task API. Deployment tooling or host policy
 selects a compatible target. A fixed firmware entry can expose a smaller
 interface than the desktop SDK. Preserve the declared outputs, numerical
 bounds and state transitions on the supported input domain.
+
+The [deployment thought experiment](../whitepaper/extension-b-deployment.md)
+gives a decision rule. Specialize a region where the assumptions can be
+checked and expected reuse pays for preparation. Keep a live decision when
+no fixed plan covers the supported range. A linked speech recognizer, an
+AOT vision variant and a newly downloaded model can all need the same NPU.
+The provider supplies a legal implementation and its requirements. The
+host still arbitrates overlapping work. A cache hit cannot reserve memory.
+
+See [reuse, invalidation and admission](decisions/future.md#which-result-can-we-reuse)
+for the boundary between a stale implementation, a shape miss and a
+temporary shortage.
 
 ## Three meanings of scheduling
 

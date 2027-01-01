@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:13:27-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 *A white paper on agent-driven software engineering and inference runtime design*
 
@@ -71,6 +71,15 @@ For a worked example that connects the product chapters, follow
 [a coding assistant from package selection to a resumed call](../architecture/decisions/README.md#one-request-across-the-decisions).
 The [technical notes](../architecture/decisions/README.md) explain the
 alternatives, failure paths and evidence behind each decision.
+
+### Optional extensions
+
+- [A · Software as a cache of intelligence](extension-a-intelligence.md)
+  asks when the cost of discovering a solution can be recovered through
+  reuse. A simulated hand and a matrix kernel illustrate different contracts.
+- [B · When can the runtime disappear?](extension-b-deployment.md)
+  compares a vehicle camera, a downloaded model and an OS scheduling both
+  precompiled and dynamically prepared components.
 
 Each chapter stands on its own. For a product-first reading, start with
 [chapter 5](05-portability.md). For implementation boundaries, see the
