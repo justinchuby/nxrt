@@ -513,3 +513,44 @@ An ordinary decode control on the parent build measured 128.35 tok/s,
 range (127.90–128.77 tok/s) overlaps the optimized cap-three interval
 (127.83–128.30 tok/s). The scatter change improved both speculative
 configurations. Ordinary decoding still finished earlier on this turn.
+
+## Paired FP32 projection
+
+A wide transposed projection and a scalar sigmoid gate can share one
+dispatch. Each subgroup computes either four wide outputs or one scalar.
+The scalar used only eight lanes for loads. Using all 32 for independent
+float4 dots and broadcasting them in increasing K order keeps its serial
+sum. Unrolling the companion wide loop exposes additional loads while
+retaining its lane-local accumulation order.
+
+With individual dispatch timing enabled in a window of the three-row
+graph, two sampled instances took 28 and 27 microseconds before the
+change and 12 microseconds each after it. Changing only the scalar or
+unrolling the wide loop by eight in isolation left both near 28
+microseconds. Baking the inner extent into the shader was unnecessary.
+Individual dispatch timing adds submission overhead and is excluded from
+the throughput measurements.
+
+For the raw greedy cap-two benchmark the parent and candidate both
+accepted 56/73 proposals in 39 calls. Throughput rose from 139.90 to
+145.95 tok/s and total time fell from 729.03 to 700.24 ms. The paired
+kernel applies to multi-row verification. Ordinary decode can use a
+different fusion and should be measured separately.
+
+Without the per-dispatch instrumentation, the six-token greedy trace
+measured 10.659 ms for the three-row target (52 calls) and 1.337 ms for
+a single draft (104 calls). The chat runs used the recommended profiles,
+96 new tokens and the same warm measurement protocol.
+
+| Profile | MTP cap | Accepted/proposed | tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 2 | 55/73 | 135.45 | 107.63 | 808.77 |
+| Thinking | 3 | 56/97 | 119.66 | 107.39 | 901.41 |
+| Non-thinking | 2 | 46/78 | 111.48 | 109.82 | 961.89 |
+| Non-thinking | 3 | 61/92 | 132.00 | 108.89 | 827.97 |
+
+All four runs matched the IDs, publication boundaries and counters from
+the corresponding earlier runs. At cap three the non-thinking result
+exceeded the earlier ordinary rate by 2.8%, but total time improved by
+only 3.96 ms because the first publication took longer. This comparison
+is specific to one prompt, seed, model revision and device.

@@ -766,7 +766,12 @@ fn metal_v5_paired_projection_preserves_small_accumulated_terms() -> anyhow::Res
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let activation = shared(&device, &vec![1.0; depth])?;
     let wide = shared(&device, &weights.repeat(columns))?;
-    let scalar = shared(&device, &vec![0.0; depth])?;
+    // The scalar branch must still add each dot in K order. The
+    // leading one absorbs the half-ulp terms, then cancels exactly.
+    // Reassociating across lanes would leave a visible sigmoid error.
+    let mut gate_weights = weights.clone();
+    gate_weights[depth - 4..].copy_from_slice(&[-1.0, 0.0, 0.0, 0.0]);
+    let scalar = shared(&device, &gate_weights)?;
     let mut output = device.allocate(columns * 4, true)?;
     let mut emitted_gate = device.allocate(4, true)?;
     device.execute(&[Dispatch {
