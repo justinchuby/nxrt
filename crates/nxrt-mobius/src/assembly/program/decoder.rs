@@ -165,3 +165,162 @@ pub fn decoder_product<W: InitializerResolver>(
     }
     assembly.finish_program(doc.check(Limits::default()).map_err(invalid)?)
 }
+
+/// A request-local decoder participant owns the pending input, feedback and
+/// policy. Its result contains only accepted IDs, padded with -1 to the bound.
+#[derive(Clone, Copy)]
+pub enum DecoderTransition {
+    Token,
+    Linear { capacity: std::num::NonZeroUsize },
+}
+
+impl DecoderTransition {
+    pub fn contract(self) -> &'static str {
+        match self {
+            Self::Token => "pkg.nxrt.native.decode_token@1",
+            Self::Linear { .. } => "pkg.nxrt.native.verify_block@1",
+        }
+    }
+    pub fn capacity(self) -> usize {
+        match self {
+            Self::Token => 1,
+            Self::Linear { capacity } => capacity.get(),
+        }
+    }
+    pub fn signature(self) -> Signature {
+        let flag = TensorType {
+            dtype: Dtype::Bool,
+            shape: vec![],
+        };
+        Signature {
+            inputs: [("active".into(), flag.clone())].into(),
+            outputs: [
+                ("more".into(), flag),
+                (
+                    "tokens".into(),
+                    TensorType {
+                        dtype: Dtype::Int64,
+                        shape: vec![Dim::Fixed(self.capacity() as u64)],
+                    },
+                ),
+            ]
+            .into(),
+            effects: ["decoder".into()].into(),
+            ..Default::default()
+        }
+    }
+
+    /// Author the same transition for in-memory use and inspection. The
+    /// host binding is request-scoped and cannot reopen a model by name.
+    pub fn declaration(self, inline: bool) -> Result<CheckedDocument> {
+        let name = match self {
+            Self::Token => "pkg.nxrt.generate.autoregressive@1",
+            Self::Linear { .. } => "pkg.nxrt.generate.speculative.linear@1",
+        };
+        let sig = self.signature();
+        let limit = TensorType {
+            dtype: Dtype::Int64,
+            shape: vec![],
+        };
+        let blocks = Output {
+            dtype: Dtype::Int64,
+            shape: sig.outputs["tokens"].shape.clone(),
+            family: Family::Events,
+            optional: false,
+            protocol: None,
+        };
+        let mut builder = builder::DocumentBuilder::new();
+        let transition = builder
+            .component(
+                "transition",
+                Component::Host {
+                    host: self.contract().into(),
+                    parameters: Names::new(),
+                    slots: Names::new(),
+                },
+            )
+            .map_err(invalid)?;
+        // The condition names the carried value, not its initial literal.
+        let body = vec![Step::Loop(Loop {
+            setup: vec![],
+            limit: Operand::Name("limit".into()),
+            r#while: Operand::Name("active".into()),
+            index: None,
+            carry: [(
+                "active".into(),
+                Carry {
+                    initial: Operand::Boolean(true),
+                    next: Operand::Name("running".into()),
+                    bound: None,
+                },
+            )]
+            .into(),
+            body: vec![
+                Step::Invoke(Invoke {
+                    component: "transition".into(),
+                    inputs: [("active".into(), Operand::Name("active".into()))].into(),
+                    outputs: [
+                        ("more".into(), "running".into()),
+                        ("tokens".into(), "selected".into()),
+                    ]
+                    .into(),
+                }),
+                Step::Emit(Emit {
+                    output: "blocks".into(),
+                    mode: Mode::Event,
+                    value: Some(Operand::Name("selected".into())),
+                    axis: None,
+                    parameters: None,
+                }),
+            ],
+        })];
+        builder
+            .function(
+                name,
+                Function {
+                    inputs: [("limit".into(), limit.clone())].into(),
+                    outputs: [("blocks".into(), blocks.clone())].into(),
+                    returns: Names::new(),
+                    components: [(
+                        "transition".into(),
+                        Formal {
+                            inputs: sig.inputs,
+                            outputs: sig.outputs,
+                            slots: Names::new(),
+                            contract: Some(self.contract().into()),
+                        },
+                    )]
+                    .into(),
+                    body,
+                },
+            )
+            .map_err(invalid)?;
+        builder
+            .program("generate", |p| {
+                let limit = p.input("limit", limit)?;
+                p.output("blocks", blocks)?;
+                p.call(
+                    name,
+                    [("transition".into(), transition)].into(),
+                    [("limit".into(), limit)].into(),
+                    [("blocks".into(), "blocks".into())].into(),
+                )?;
+                Ok(())
+            })
+            .map_err(invalid)?;
+        builder.default_program("generate").map_err(invalid)?;
+        let mut doc = builder.into_document();
+        if inline {
+            // Identity bindings above make direct substitution hygienic.
+            let function = doc
+                .functions
+                .remove(name)
+                .ok_or_else(|| invalid("missing decoder function"))?;
+            doc.programs
+                .get_mut("generate")
+                .ok_or_else(|| invalid("missing decoder program"))?
+                .body = function.body;
+        }
+        doc.check(Limits::default()).map_err(invalid)
+    }
+}

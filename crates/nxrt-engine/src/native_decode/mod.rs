@@ -199,7 +199,9 @@ mod state_file;
 mod stream_cursor;
 pub(crate) use state_file::NativePastPortableLayout;
 pub use state_file::NativeStateFileLimits;
-pub(crate) use stream_cursor::{NativeGenerationCursor, NativeQuantumContinuation, StreamPrompt};
+pub(crate) use stream_cursor::{
+    NativeGenerationCursor, NativeQuantumContinuation, PendingNativeQuantum, StreamPrompt,
+};
 mod tensor;
 pub use csa::{
     CompressedStateLoadRefusal, CompressedStateTensorPhase, CompressedStateTransitionRefusal,
@@ -298,6 +300,9 @@ pub struct NativeDecodeSession {
     target_verification: nxrt_metadata::TargetVerification,
     physical_output_origin: Arc<()>,
     cpu_owner_isolation: bool,
+    /// The importer built a standalone token decoder, without authored
+    /// producer graphs, auxiliary publication or workflow state.
+    pub(crate) standalone_token_decoder: bool,
     semantic_payload_scope: Option<crate::ProcessorAllocationScope>,
     shared_state_allocator:
         Option<Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>>,

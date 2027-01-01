@@ -9,7 +9,7 @@ mod decision;
 pub use decision::decision_product;
 mod decoder;
 mod encoder;
-pub use decoder::{DecoderAssets, DecoderChat, decoder_product};
+pub use decoder::{DecoderAssets, DecoderChat, DecoderTransition, decoder_product};
 pub use encoder::{encoder_pooling, encoder_product};
 
 struct Facts<'a>(Names<Signature>, &'a dyn Environment);

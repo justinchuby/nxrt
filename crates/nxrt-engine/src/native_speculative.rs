@@ -43,7 +43,7 @@ pub(crate) struct PendingNativeBufferedGeneration {
 }
 struct NativeBufferedOutput {
     result: GenerateResult,
-    publications: crate::pipeline::PreparedNativePublications,
+    publications: Option<crate::pipeline::PreparedNativePublications>,
     authority: crate::engine::NativeTurnOutputAuthority,
     runtime: std::rc::Rc<crate::pipeline::WorkflowRuntime>,
 }
@@ -98,7 +98,9 @@ impl PreparedNativeBufferedGeneration {
             "Native buffered output belongs to another physical turn; retain its admitted Native participant until successful completion"
         );
         let map = self.map.map(|map| map.commit(&committed)).transpose()?;
-        self.output.publications.publish(&self.output.runtime)?;
+        if let Some(publications) = self.output.publications {
+            publications.publish(&self.output.runtime)?;
+        }
         Ok((self.output.result, map))
     }
 }
@@ -731,7 +733,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
     pub(crate) fn advance_stream_cursor(
         &mut self,
         runtime: &crate::pipeline::WorkflowRuntime,
-        cursor: &mut crate::pipeline::WorkflowGenerationCursor,
+        cursor: Option<&mut crate::pipeline::WorkflowGenerationCursor>,
         prompt: &[TokenId],
         options: &GenerateOptions,
         chain: &ProcessorChain,
@@ -754,7 +756,12 @@ impl<'a> NativeSpeculativeDriver<'a> {
             Some(callback),
             false,
         );
-        let ran = host.advance(runtime, cursor)?;
+        let ran = if let Some(cursor) = cursor {
+            host.advance(runtime, cursor)?
+        } else {
+            host.finished = host.driver.advance_block(&mut host.block)?;
+            true
+        };
         let reason = host
             .finished
             .take()
@@ -898,8 +905,52 @@ impl<'a> NativeSpeculativeDriver<'a> {
             callback,
             phase_profile,
         );
-        let mut cursor = host.start(&runtime, publication_destination)?;
-        while host.advance(&runtime, &mut cursor)? {}
+        let cursor = if host.driver.session.standalone_token_decoder {
+            use crate::pipeline::program::{DecoderDispatch, decoder};
+            let allocator = host
+                .driver
+                .session
+                .inference_session()
+                .host_tensor_allocator()?;
+            let width = host.driver.execution.event_bound()?;
+            let mut before = 0;
+            decoder::run(
+                DecoderDispatch::Specialize,
+                allocator,
+                options.max_new_tokens,
+                Some(width),
+                |action| {
+                    match action {
+                        decoder::Action::Stage(block) => {
+                            before = host.block.state.generated_tokens.len();
+                            host.finished = host.driver.advance_block(&mut host.block)?;
+                            block.tokens.extend(
+                                host.block.state.generated_tokens[before..]
+                                    .iter()
+                                    .copied()
+                                    .map(i64::from),
+                            );
+                            block.more = host.finished.is_none();
+                        }
+                        decoder::Action::Publish(value) => {
+                            decoder::verify(
+                                value,
+                                host.block.state.generated_tokens[before..]
+                                    .iter()
+                                    .copied()
+                                    .map(i64::from),
+                            )?;
+                        }
+                    }
+                    Ok(())
+                },
+            )?;
+            None
+        } else {
+            let mut cursor = host.start(&runtime, publication_destination)?;
+            while host.advance(&runtime, &mut cursor)? {}
+            Some(cursor)
+        };
         let NativeSpeculativeBlockHost {
             block, finished, ..
         } = host;
@@ -910,11 +961,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
         if phase_profile {
             self.report_phase_profile();
         }
-        crate::pipeline::generation::verify_emitted_tokens(
-            &runtime,
-            &cursor,
-            &block.state.generated_tokens,
-        )?;
+        if let Some(cursor) = &cursor {
+            crate::pipeline::generation::verify_emitted_tokens(
+                &runtime,
+                cursor,
+                &block.state.generated_tokens,
+            )?;
+        }
         let result = match finished {
             Some(result) => Ok(result),
             None => finish_result(
@@ -929,7 +982,9 @@ impl<'a> NativeSpeculativeDriver<'a> {
         };
         result.and_then(|mut result| {
             result.timings = block.state.clock.snapshot();
-            let publications = cursor.finish_native_publications(&runtime)?;
+            let publications = cursor
+                .map(|cursor| cursor.finish_native_publications(&runtime))
+                .transpose()?;
             Ok(PendingNativeBufferedGeneration {
                 output: NativeBufferedOutput {
                     result,

@@ -496,6 +496,17 @@ pub(crate) struct NativeLoopAdapter<'a> {
 }
 
 impl DecodeLoopBackend for NativeLoopAdapter<'_> {
+    fn standalone_program_allocator(
+        &self,
+    ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
+        if self.session.standalone_token_decoder && self.resident.is_none() {
+            return Ok(Some(
+                self.session.inference_session().host_tensor_allocator()?,
+            ));
+        }
+        Ok(None)
+    }
+
     fn needs_workflow_inputs(
         &self,
         bindings: &std::collections::BTreeMap<String, String>,

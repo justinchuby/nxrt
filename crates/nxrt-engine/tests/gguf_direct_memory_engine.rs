@@ -1783,3 +1783,32 @@ fn qwen4_unequal(config: EngineConfig, chunks: &[usize]) -> anyhow::Result<()> {
     );
     Ok(())
 }
+
+#[test]
+fn bare_decoder_v3_dispatch_matches_independent_greedy_and_buffered_output() -> anyhow::Result<()> {
+    use nxrt_engine::pipeline::program::DecoderDispatch::*;
+    let (_root, path, fixture) = source()?;
+    let prompt = [1, 3, 2];
+    let expected = greedy(&fixture, &prompt, 4);
+    let mut engine = Engine::from_dir(&path, config())?;
+    let generate = || {
+        let mut req = request(&prompt, 4);
+        req.options.cold_start = true;
+        req
+    };
+    let buffered = engine.generate(generate())?;
+    assert_eq!(buffered.token_ids.as_slice(), expected);
+    for dispatch in [Inline, Reference, Specialize] {
+        let mut ids = Vec::new();
+        let result = engine.generate_committed_blocks(generate(), dispatch, &mut |batch| {
+            assert_eq!(batch.len(), 1);
+            ids.extend(batch.into_iter().map(|e| e.token_id));
+            Ok(())
+        })?;
+        assert_eq!(ids, expected);
+        assert_eq!(result.token_ids.as_slice(), expected);
+        assert_eq!(result.text.as_str(), buffered.text.as_str());
+        assert_eq!(result.finish_reason, buffered.finish_reason);
+    }
+    Ok(())
+}

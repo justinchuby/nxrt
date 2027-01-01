@@ -202,6 +202,12 @@ impl Backend {
         }
     }
 
+    pub(super) fn supports_decoder_dispatch(&self) -> bool {
+        self.engine.has_native_decode_session()
+            && self.projected_media.is_none()
+            && self.multimodal.is_none()
+    }
+
     pub(super) fn prompt_template_source(&self) -> &PromptTemplateSource {
         &self.prompt_template_source
     }
@@ -368,7 +374,7 @@ impl Backend {
     pub(super) fn generate(
         &mut self,
         turn: TurnInput,
-        stream: bool,
+        dispatch: Option<nxrt_engine::pipeline::program::DecoderDispatch>,
         callback: &mut GenerateTokenCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
         anyhow::ensure!(
@@ -398,10 +404,12 @@ impl Backend {
             };
             // Streaming commits each visible prefix. Ordinary requests keep
             // the whole-response transaction, including buffered callbacks.
-            if stream && self.engine.has_native_decode_session() {
+            if let Some(dispatch) = dispatch
+                && self.engine.has_native_decode_session()
+            {
                 return self
                     .engine
-                    .generate_committed_blocks(request, &mut |batch| {
+                    .generate_committed_blocks(request, dispatch, &mut |batch| {
                         batch.into_iter().try_for_each(&mut *callback)
                     });
             }
@@ -617,4 +625,65 @@ pub(super) fn read_attachment(path: &Path, kind: &str) -> anyhow::Result<Vec<u8>
             path.display()
         )
     })
+}
+
+#[test]
+#[ignore = "requires NXRT_DECODER_BENCH_ARGS with JSON generate arguments and a local model"]
+fn compare_decoder_dispatch() -> anyhow::Result<()> {
+    use clap::Parser;
+    use nxrt_engine::pipeline::program::DecoderDispatch::{Inline, Reference, Specialize};
+    let argv: Vec<String> = serde_json::from_str(&std::env::var("NXRT_DECODER_BENCH_ARGS")?)?;
+    let super::Commands::Generate(mut args) = super::Cli::try_parse_from(argv)?.command else {
+        anyhow::bail!("supply nxrt generate arguments")
+    };
+    let prompt = args.take_prompt().map_err(anyhow::Error::msg)?;
+    args.cpu.apply().map_err(anyhow::Error::msg)?;
+    let mut backend = Backend::load(&args.model, None, super::generate::load_config(&args)?)?;
+    let mut options = args.sampling.to_options();
+    backend.resolve_sampling(&mut options, &args.sampling)?;
+    options.cold_start = true;
+    let mut expected = None;
+    let cases = [Inline, Reference, Specialize];
+    for round in 0..=12 {
+        for j in 0..3 {
+            let dispatch = cases[((round / 2) + if round % 2 == 0 { j } else { 2 - j }) % 3];
+            let request = GenerateRequest {
+                prompt: GeneratePrompt::Text(prompt.clone()),
+                options: options.clone(),
+            };
+            let mut ids = Vec::with_capacity(options.max_new_tokens);
+            let mut stamps = Vec::with_capacity(options.max_new_tokens);
+            let started = std::time::Instant::now();
+            let result =
+                backend
+                    .engine
+                    .generate_committed_blocks(request, dispatch, &mut |batch| {
+                        stamps.push((started.elapsed(), batch.len()));
+                        ids.extend(batch.into_iter().map(|t| t.token_id));
+                        Ok(())
+                    })?;
+            let elapsed = started.elapsed();
+            let stats = backend.engine.last_speculative_stats();
+            assert_eq!(ids, result.token_ids.as_slice());
+            let (first, n) = stamps[0];
+            let answer = (ids, stamps.iter().map(|s| s.1).collect::<Vec<_>>(), stats);
+            if let Some(prior) = &expected {
+                assert_eq!(&answer, prior)
+            } else {
+                eprintln!("baseline {answer:?}");
+                expected = Some(answer);
+            }
+            if round > 0 {
+                eprintln!(
+                    "SAMPLE,{round},{dispatch:?},{},{},{},{},{}",
+                    result.token_ids.len(),
+                    n,
+                    first.as_nanos(),
+                    stamps.last().unwrap().0.as_nanos(),
+                    elapsed.as_nanos()
+                );
+            }
+        }
+    }
+    Ok(())
 }

@@ -4,6 +4,7 @@ use super::*;
 use crate::native_decode::{NativeGenerationCursor, NativeQuantumContinuation};
 use crate::pipeline::{GenerationBoundary, GenerationCancelled, StreamingGenerationControl};
 
+use crate::pipeline::program::{DecoderDispatch, decoder};
 mod priority;
 use priority::PausedNativeResponse;
 
@@ -11,7 +12,7 @@ type BatchCallback<'a> = dyn FnMut(crate::CommittedTokenBatch) -> anyhow::Result
 
 enum NativeStreamDelivery<'a, 'callback> {
     Tokens(Option<&'a mut GenerateTokenCallback<'callback>>),
-    Direct(&'a mut BatchCallback<'callback>),
+    Direct(DecoderDispatch, &'a mut BatchCallback<'callback>),
     Batches(&'a mut dyn crate::TokenBatchSink),
     Pcm {
         output: crate::pipeline::StreamingPcmOutput,
@@ -21,7 +22,6 @@ enum NativeStreamDelivery<'a, 'callback> {
 
 enum PreparedNativeDelivery<'a, 'b, 'callback> {
     Tokens(&'a mut Option<&'b mut GenerateTokenCallback<'callback>>),
-    Direct(&'a mut BatchCallback<'callback>),
     Batch(Box<dyn crate::TokenBatchPermit>),
     Pcm(Box<dyn crate::pipeline::PcmBatchPermit>),
 }
@@ -38,6 +38,7 @@ impl Engine {
     pub fn generate_committed_blocks(
         &mut self,
         request: GenerateRequest,
+        dispatch: DecoderDispatch,
         callback: &mut BatchCallback<'_>,
     ) -> anyhow::Result<GenerateResult> {
         self.generate_committed_native_stream(
@@ -46,7 +47,7 @@ impl Engine {
             ToolCallPolicy::Disabled,
             StreamingGenerationControl::new(),
             None,
-            NativeStreamDelivery::Direct(callback),
+            NativeStreamDelivery::Direct(dispatch, callback),
         )
     }
 
@@ -221,6 +222,22 @@ impl Engine {
                 _ => None,
             },
         )?;
+        self.commit_staged_step(id, pending, quantum, turn, next_version, breaks_fork)
+    }
+
+    fn commit_staged_step(
+        &mut self,
+        id: SessionId,
+        pending: crate::native_decode::PendingNativeQuantum,
+        quantum: crate::pipeline::StreamingQuantum,
+        turn: &mut Option<NativeDecoderTurnParticipant>,
+        next_version: super::super::model::NativeSessionCommitVersion,
+        breaks_fork: bool,
+    ) -> anyhow::Result<(
+        crate::CommittedTokenBatch,
+        Option<crate::pipeline::CommittedPcmBatch>,
+        NativeQuantumContinuation,
+    )> {
         let speculative_stats = pending.speculative_stats();
         let owner = self.native_sessions.get_mut(&id).context(
             "Native streaming lost its session before history publication, reopen the session",
@@ -385,21 +402,29 @@ impl Engine {
         // Legacy per-token callbacks retain their single-token durable boundary.
         let plan = if matches!(
             delivery,
-            NativeStreamDelivery::Batches(_) | NativeStreamDelivery::Direct(_)
+            NativeStreamDelivery::Batches(_) | NativeStreamDelivery::Direct(..)
         ) && observer.is_none()
         {
             executable_plan
         } else {
             None
         };
-        let runtime = if plan.is_some() {
+        let standalone = matches!(delivery, NativeStreamDelivery::Direct(..))
+            && observer.is_none()
+            && self
+                .native_session
+                .as_ref()
+                .is_some_and(|s| s.standalone_token_decoder);
+        let runtime = if plan.is_some() && !standalone {
             Some(self.workflow.iteration_runtime(
                 nxrt_metadata::decoder_workflow::IterationPolicy::SpeculativeBlock,
             )?)
         } else {
             None
         };
-        NativeGenerationCursor::validate(runtime.as_deref().unwrap_or(&self.workflow))?;
+        if !standalone {
+            NativeGenerationCursor::validate(runtime.as_deref().unwrap_or(&self.workflow))?;
+        }
         let target = match session_id {
             Some(id) => NativeSessionTarget::Conversation(id),
             None => NativeSessionTarget::CachedRequest(self.default_native_session()?),
@@ -579,12 +604,14 @@ impl Engine {
                 admitted();
             }
             let pending = prompt[resume..].to_vec();
+            let limit = options.max_new_tokens;
+            let width = speculation.as_ref().map(|s| s.event_bound()).transpose()?;
             let mut cursor = NativeGenerationCursor::start(
                 self.native_session
                     .as_mut()
                     .context("Native streaming decoder session is unavailable")?,
                 runtime.as_deref().unwrap_or(&self.workflow),
-                &self.workflow,
+                (!standalone).then_some(&*self.workflow),
                 self.tokenizer
                     .as_deref()
                     .context("Native streaming requires the package tokenizer")?,
@@ -601,35 +628,10 @@ impl Engine {
                     _ => None,
                 },
             )?;
-            loop {
-                // Own queue capacity before decoder work and physical commit.
-                // The permit's publish operation cannot allocate, wait or fail.
-                let prepared_delivery = match &mut delivery {
-                    NativeStreamDelivery::Direct(callback) => {
-                        PreparedNativeDelivery::Direct(*callback)
-                    }
-                    NativeStreamDelivery::Batches(sink) => {
-                        PreparedNativeDelivery::Batch(sink.reserve()?)
-                    }
-                    NativeStreamDelivery::Tokens(callback) => {
-                        PreparedNativeDelivery::Tokens(callback)
-                    }
-                    NativeStreamDelivery::Pcm { sink, .. } => {
-                        PreparedNativeDelivery::Pcm(sink.reserve()?)
-                    }
-                };
-                let (events, pcm, continuation) = self.commit_native_cursor_step(
-                    id,
-                    cursor,
-                    runtime.as_deref(),
-                    quantum,
-                    &mut turn,
-                    next_version,
-                    prepared.breaks_fork,
-                )?;
-                let speculative_stats = self.last_speculative_stats;
+            let mut record = |engine: &Engine| {
+                let speculative_stats = engine.last_speculative_stats;
                 if let Some(p) = &plan
-                    && let Ok(mut pool) = self.proposer_pool.lock()
+                    && let Ok(mut pool) = engine.proposer_pool.lock()
                 {
                     let strategy = match p.kind {
                         NativeSpeculationKind::GgufMtp => "mtp",
@@ -663,115 +665,221 @@ impl Engine {
                     recorded_stream_request = true;
                     prev_recorded_stats = speculative_stats;
                 }
-                // The whole queue-admitted batch is durable. Per-frame/network
-                // cancellation cannot retroactively split its physical commit.
-                match prepared_delivery {
-                    PreparedNativeDelivery::Direct(callback) => {
-                        anyhow::ensure!(pcm.is_none(), "text callback cannot accept committed PCM");
-                        callback(events).context("deliver a committed Native block; the published prefix remains durable")?;
-                    }
-                    PreparedNativeDelivery::Batch(permit) => {
-                        anyhow::ensure!(
-                            pcm.is_none(),
-                            "token-only batch sink cannot consume a committed PCM participant; use the typed PCM streaming entry"
-                        );
-                        #[cfg(any(test, feature = "test-output-staging"))]
-                        let published_count = events.len();
-                        permit.publish(events);
-                        #[cfg(any(test, feature = "test-output-staging"))]
-                        if let Some(gate) = &self.native_stream_test_gate {
-                            gate.after_batch(
-                                published_count,
-                                authority.generation_control().clone(),
-                            );
+            };
+            let response = if let NativeStreamDelivery::Direct(dispatch, callback) = delivery {
+                let allocator = self
+                    .native_session
+                    .as_ref()
+                    .context("missing admitted decoder")?
+                    .inference_session()
+                    .host_tensor_allocator()?;
+                let mut current = Some(cursor);
+                let mut active = Some(quantum);
+                let mut staged = None;
+                let mut terminal = None;
+                decoder::run(dispatch, allocator, limit.max(1), width, |action| {
+                    match action {
+                        decoder::Action::Stage(block) => {
+                            let current = current
+                                .take()
+                                .context("decoder step requires a committed predecessor")?;
+                            if active.is_none() {
+                                active = Some(authority.begin_quantum()?);
+                                let context = self
+                                    .native_sessions
+                                    .get(&id)
+                                    .context("missing committed decoder history")?
+                                    .tokens
+                                    .clone();
+                                next_version = self.next_native_commit_version(id)?;
+                                turn = Some(NativeDecoderTurnParticipant::admit(
+                                    self,
+                                    NativeSessionTarget::Conversation(id),
+                                    &context,
+                                )?);
+                            }
+                            let pending = current.advance_with_resident(
+                                self.native_session
+                                    .as_mut()
+                                    .context("missing Native decoder")?,
+                                runtime.as_deref().unwrap_or(&self.workflow),
+                                self.tokenizer
+                                    .as_deref()
+                                    .context("missing decoder tokenizer")?,
+                                active.as_ref().context("missing active quantum")?,
+                                &turn
+                                    .as_ref()
+                                    .context("missing physical turn")?
+                                    .output_authority,
+                                None,
+                            )?;
+                            block.more = !pending.is_terminal();
+                            block.tokens.extend(pending.staged_tokens());
+                            staged = Some(pending);
                         }
-                    }
-                    PreparedNativeDelivery::Tokens(callback) => {
-                        anyhow::ensure!(
-                            pcm.is_none(),
-                            "token callback cannot consume a committed PCM participant; use the typed PCM streaming entry"
-                        );
-                        for event in events {
-                            if authority
-                                .generation_control()
-                                .observe_after_commit(GenerationBoundary::BeforeOutputPublication)?
-                            {
-                                return Err(GenerationCancelled {
-                                    boundary: GenerationBoundary::BeforeOutputPublication,
+                        decoder::Action::Publish(value) => {
+                            let pending = staged
+                                .take()
+                                .context("decoder emit needs a staged transition")?;
+                            decoder::verify(value, pending.staged_tokens())?;
+                            let (events, pcm, continuation) = self.commit_staged_step(
+                                id,
+                                pending,
+                                active.take().context("duplicate decoder publication")?,
+                                &mut turn,
+                                next_version,
+                                prepared.breaks_fork,
+                            )?;
+                            record(self);
+                            anyhow::ensure!(
+                                pcm.is_none(),
+                                "text callback cannot accept committed PCM"
+                            );
+                            callback(events).context("deliver a committed Native block; the published prefix remains durable")?;
+                            match continuation {
+                                NativeQuantumContinuation::Terminal(response) => {
+                                    terminal = Some(response)
                                 }
-                                .into());
-                            }
-                            if let Some(deliver) = callback.as_deref_mut() {
-                                deliver(event).context("deliver a committed Native streaming quantum; the published prefix remains durable")?;
+                                NativeQuantumContinuation::Continue(next) => current = Some(next),
                             }
                         }
                     }
-                    PreparedNativeDelivery::Pcm(permit) => {
-                        let batch = pcm.context("PCM sink has no matching committed waveform participant; refuse a token-only result")?;
-                        #[cfg(any(test, feature = "test-output-staging"))]
-                        let published_count = events.len();
-                        drop(events);
-                        permit.publish(batch);
-                        #[cfg(any(test, feature = "test-output-staging"))]
-                        if let Some(gate) = &self.native_stream_test_gate {
-                            gate.after_batch(
-                                published_count,
-                                authority.generation_control().clone(),
+                    Ok(())
+                })?;
+                terminal.context("V3 decoder exhausted its bound without a terminal result")?
+            } else {
+                loop {
+                    // Own queue capacity before decoder work and physical commit.
+                    // The permit's publish operation cannot allocate, wait or fail.
+                    let prepared_delivery = match &mut delivery {
+                        NativeStreamDelivery::Direct(..) => anyhow::bail!(
+                            "synchronous decoder must bind its V3 driver before dispatch"
+                        ),
+                        NativeStreamDelivery::Batches(sink) => {
+                            PreparedNativeDelivery::Batch(sink.reserve()?)
+                        }
+                        NativeStreamDelivery::Tokens(callback) => {
+                            PreparedNativeDelivery::Tokens(callback)
+                        }
+                        NativeStreamDelivery::Pcm { sink, .. } => {
+                            PreparedNativeDelivery::Pcm(sink.reserve()?)
+                        }
+                    };
+                    let (events, pcm, continuation) = self.commit_native_cursor_step(
+                        id,
+                        cursor,
+                        runtime.as_deref(),
+                        quantum,
+                        &mut turn,
+                        next_version,
+                        prepared.breaks_fork,
+                    )?;
+                    record(self);
+                    // The whole queue-admitted batch is durable. Per-frame/network
+                    // cancellation cannot retroactively split its physical commit.
+                    match prepared_delivery {
+                        PreparedNativeDelivery::Batch(permit) => {
+                            anyhow::ensure!(
+                                pcm.is_none(),
+                                "token-only batch sink cannot consume a committed PCM participant; use the typed PCM streaming entry"
                             );
+                            #[cfg(any(test, feature = "test-output-staging"))]
+                            let published_count = events.len();
+                            permit.publish(events);
+                            #[cfg(any(test, feature = "test-output-staging"))]
+                            if let Some(gate) = &self.native_stream_test_gate {
+                                gate.after_batch(
+                                    published_count,
+                                    authority.generation_control().clone(),
+                                );
+                            }
+                        }
+                        PreparedNativeDelivery::Tokens(callback) => {
+                            anyhow::ensure!(
+                                pcm.is_none(),
+                                "token callback cannot consume a committed PCM participant; use the typed PCM streaming entry"
+                            );
+                            for event in events {
+                                if authority.generation_control().observe_after_commit(
+                                    GenerationBoundary::BeforeOutputPublication,
+                                )? {
+                                    return Err(GenerationCancelled {
+                                        boundary: GenerationBoundary::BeforeOutputPublication,
+                                    }
+                                    .into());
+                                }
+                                if let Some(deliver) = callback.as_deref_mut() {
+                                    deliver(event).context("deliver a committed Native streaming quantum; the published prefix remains durable")?;
+                                }
+                            }
+                        }
+                        PreparedNativeDelivery::Pcm(permit) => {
+                            let batch = pcm.context("PCM sink has no matching committed waveform participant; refuse a token-only result")?;
+                            #[cfg(any(test, feature = "test-output-staging"))]
+                            let published_count = events.len();
+                            drop(events);
+                            permit.publish(batch);
+                            #[cfg(any(test, feature = "test-output-staging"))]
+                            if let Some(gate) = &self.native_stream_test_gate {
+                                gate.after_batch(
+                                    published_count,
+                                    authority.generation_control().clone(),
+                                );
+                            }
                         }
                     }
+                    match continuation {
+                        NativeQuantumContinuation::Terminal(response) => break response,
+                        NativeQuantumContinuation::Continue(next) => {
+                            self.last_speculative_stats = next.speculative_stats();
+                            if let Some(slot) = suspension {
+                                *slot = Some(PausedNativeResponse {
+                                    version: NativeSessionVersion::capture(
+                                        self.session_fork_origin,
+                                        id,
+                                        &self.native_sessions[&id],
+                                    ),
+                                    cursor: next,
+                                    pending_prefix: prepared.pending_prefix,
+                                    budget_cap,
+                                    authority: authority.clone(),
+                                });
+                                return Ok(None);
+                            }
+                            cursor = next;
+                        }
+                    }
+                    quantum = authority.begin_quantum()?;
+                    let context = self
+                        .native_sessions
+                        .get(&id)
+                        .context("committed Native streaming session disappeared")?
+                        .tokens
+                        .clone();
+                    next_version = self.next_native_commit_version(id)?;
+                    turn = Some(NativeDecoderTurnParticipant::admit(
+                        self,
+                        NativeSessionTarget::Conversation(id),
+                        &context,
+                    )?);
                 }
-                match continuation {
-                    NativeQuantumContinuation::Terminal(response) => {
-                        let completed = authority.finish_response()?;
-                        let mut result = response
-                            .complete(runtime.as_deref().unwrap_or(&self.workflow), completed)?;
-                        result.budget_cap = budget_cap;
-                        result.retained_cache_tokens = self
-                            .native_session
-                            .as_ref()
-                            .context("committed Native streaming cache is unavailable")?
-                            .current_len();
-                        if let Some(prefix) = prepared.pending_prefix {
-                            prefix.publish(self);
-                        }
-                        self.publish_connector(id);
-                        self.evict_native_sessions(id);
-                        return Ok(Some(result));
-                    }
-                    NativeQuantumContinuation::Continue(next) => {
-                        self.last_speculative_stats = next.speculative_stats();
-                        if let Some(slot) = suspension {
-                            *slot = Some(PausedNativeResponse {
-                                version: NativeSessionVersion::capture(
-                                    self.session_fork_origin,
-                                    id,
-                                    &self.native_sessions[&id],
-                                ),
-                                cursor: next,
-                                pending_prefix: prepared.pending_prefix,
-                                budget_cap,
-                                authority: authority.clone(),
-                            });
-                            return Ok(None);
-                        }
-                        cursor = next;
-                    }
-                }
-                quantum = authority.begin_quantum()?;
-                let context = self
-                    .native_sessions
-                    .get(&id)
-                    .context("committed Native streaming session disappeared")?
-                    .tokens
-                    .clone();
-                next_version = self.next_native_commit_version(id)?;
-                turn = Some(NativeDecoderTurnParticipant::admit(
-                    self,
-                    NativeSessionTarget::Conversation(id),
-                    &context,
-                )?);
+            };
+
+            let completed = authority.finish_response()?;
+            let mut result =
+                response.complete(runtime.as_deref().unwrap_or(&self.workflow), completed)?;
+            result.budget_cap = budget_cap;
+            result.retained_cache_tokens = self
+                .native_session
+                .as_ref()
+                .context("committed Native streaming cache is unavailable")?
+                .current_len();
+            if let Some(prefix) = prepared.pending_prefix {
+                prefix.publish(self);
             }
+            self.publish_connector(id);
+            self.evict_native_sessions(id);
+            Ok(Some(result))
         })();
         let result = match result {
             Ok(result) => Ok(result),
@@ -1586,11 +1694,15 @@ mod tests {
         let mut engine = ngram_engine(root.path(), true)?;
         let mut tokens = Vec::new();
         let mut widths = Vec::new();
-        let output = engine.generate_committed_blocks(generate(), &mut |batch| {
-            widths.push(batch.len());
-            tokens.extend(batch.into_iter().map(|event| event.token_id));
-            Ok(())
-        })?;
+        let output = engine.generate_committed_blocks(
+            generate(),
+            DecoderDispatch::Specialize,
+            &mut |batch| {
+                widths.push(batch.len());
+                tokens.extend(batch.into_iter().map(|event| event.token_id));
+                Ok(())
+            },
+        )?;
         assert_eq!(tokens, expected.token_ids);
         assert_eq!(output.token_ids, expected.token_ids);
         assert!(widths.iter().any(|&width| width > 1), "{widths:?}");
@@ -1598,7 +1710,7 @@ mod tests {
 
         let mut calls = 0;
         let error = engine
-            .generate_committed_blocks(generate(), &mut |_| {
+            .generate_committed_blocks(generate(), DecoderDispatch::Specialize, &mut |_| {
                 calls += 1;
                 anyhow::bail!("delivery stopped")
             })

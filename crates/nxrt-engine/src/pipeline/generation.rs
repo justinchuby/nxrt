@@ -505,16 +505,17 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         self.pending_forward.is_none()
     }
 
-    fn run_decode_node(&mut self, request: &WorkflowNodeRequest<'_>) -> anyhow::Result<()> {
+    fn run_decode_node(&mut self, request: Option<&WorkflowNodeRequest<'_>>) -> anyhow::Result<()> {
         anyhow::ensure!(
             self.pending_forward.is_none(),
             "the generation loop ran two decoder forward passes without applying its token \
              policy between them; the second pass's scores would replace the first's unread"
         );
-        let uses_producer = self
-            .backend
-            .needs_workflow_inputs(request.inputs, request.values);
-        let context_len = if uses_producer {
+        let producer = request.filter(|request| {
+            self.backend
+                .needs_workflow_inputs(request.inputs, request.values)
+        });
+        let context_len = if let Some(request) = producer {
             self.backend
                 .workflow_context_len(request.inputs, request.values)?
         } else {
@@ -523,7 +524,7 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         // Producer-backed inputs reveal their physical extent only here. The
         // effective generation bound is already resolved by the caller; reject
         // before decoder work, including a cached step that would fill it.
-        if uses_producer
+        if producer.is_some()
             && let Some(maximum) = self.max_context
             && context_len >= maximum
         {
@@ -571,7 +572,7 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
             self.backend.set_prefill_progress(Some(scope));
         }
         let guard = ClearPrefillProgress(&mut *self.backend, installed);
-        let forward_result = if uses_producer {
+        let forward_result = if let Some(request) = producer {
             let mut backend = WorkflowInputBackend {
                 backend: guard.0,
                 component: request.component,
@@ -602,7 +603,7 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
         Ok(())
     }
 
-    fn run_policy_node(&mut self, request: &mut WorkflowNodeRequest<'_>) -> anyhow::Result<()> {
+    fn select_token(&mut self) -> anyhow::Result<crate::TokenId> {
         let forward = self.pending_forward.take().context(
             "the generation loop applied its token policy before any decoder forward pass \
              produced logits",
@@ -657,7 +658,16 @@ impl<'a, 'c, B: DecodeLoopBackend + ?Sized> GenerationNodeHost<'a, 'c, B> {
             event.finish_reason = reason.clone();
             callback(event)?;
         }
-        self.publish_policy_outputs(request, token, reason.is_some())
+        Ok(token)
+    }
+
+    /// A bound token transition needs no tensor intermediates or producer graph.
+    pub(crate) fn advance_token(&mut self) -> anyhow::Result<()> {
+        self.observe_boundary(super::GenerationBoundary::BeforeWorkflowNode)?;
+        self.run_decode_node(None)?;
+        self.observe_boundary(super::GenerationBoundary::BeforeWorkflowNode)?;
+        self.select_token()?;
+        Ok(())
     }
 
     /// Define the SSA values the policy node declares.
@@ -829,7 +839,7 @@ impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, 
     ) -> anyhow::Result<bool> {
         match request.contract {
             AUTOREGRESSIVE_DECODE_CONTRACT => {
-                self.run_decode_node(&request)?;
+                self.run_decode_node(Some(&request))?;
                 *self
                     .executed
                     .entry(AUTOREGRESSIVE_DECODE_CONTRACT)
@@ -837,7 +847,8 @@ impl<B: DecodeLoopBackend + ?Sized> WorkflowNodeHost for GenerationNodeHost<'_, 
                 Ok(true)
             }
             TOKEN_POLICY_CONTRACT => {
-                self.run_policy_node(&mut request)?;
+                let token = self.select_token()?;
+                self.publish_policy_outputs(&mut request, token, self.finish.is_some())?;
                 *self.executed.entry(TOKEN_POLICY_CONTRACT).or_default() += 1;
                 Ok(true)
             }
@@ -1692,6 +1703,57 @@ pub(crate) fn generate_with_decode_core_and_staged_observer<B: DecodeLoopBackend
         );
     }
     let tokenizer = request.tokenizer;
+    if pipeline_request.is_none()
+        && staged_output_observer.is_none()
+        && let Some(allocator) = backend.standalone_program_allocator()?
+    {
+        use super::program::{DecoderDispatch, decoder};
+        let mut host = GenerationNodeHost::new(backend, state, &request, callback);
+        let limit = request.options.max_new_tokens;
+        decoder::run(
+            DecoderDispatch::Specialize,
+            allocator,
+            limit,
+            None,
+            |action| {
+                match action {
+                    decoder::Action::Stage(block) => {
+                        host.advance_token()?;
+                        let id = host
+                            .state
+                            .generated_tokens
+                            .last()
+                            .context("decoder transition produced no selection")?;
+                        block.tokens.push(i64::from(*id));
+                        block.more = host.reached_finish().is_none() && host.state.step < limit;
+                    }
+                    decoder::Action::Publish(value) => {
+                        decoder::verify(
+                            value,
+                            host.state
+                                .generated_tokens
+                                .last()
+                                .into_iter()
+                                .copied()
+                                .map(i64::from),
+                        )?;
+                    }
+                }
+                Ok(())
+            },
+        )?;
+        let mut result = finish_result(
+            tokenizer,
+            &host.state.generated_tokens,
+            host.reached_finish().unwrap_or(FinishReason::MaxTokens),
+            host.state.prefix_cache_hit_len,
+            host.state.logprobs.as_deref(),
+            request.options,
+            crate::publication_decoder::PublicationContext::from_chain(request.chain),
+        )?;
+        result.timings = host.state.clock.snapshot();
+        return Ok(result);
+    }
     let pipeline_request = match pipeline_request {
         Some(request) => request.into(),
         None => super::WorkflowRequest::Decoder {

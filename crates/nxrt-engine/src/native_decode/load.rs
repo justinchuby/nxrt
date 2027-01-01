@@ -2046,6 +2046,7 @@ impl NativeDecodeSession {
             fixed_prefix_identity: None,
             physical_output_origin: Arc::new(()),
             cpu_owner_isolation: false,
+            standalone_token_decoder: false,
             placement_run: None,
             prefill_worker: None,
             prefill_load: None,
