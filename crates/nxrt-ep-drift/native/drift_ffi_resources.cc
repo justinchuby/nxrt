@@ -337,6 +337,9 @@ NxrtDriftStatus DeviceInfo(const NxrtDriftDevice *device,
     if (backend.SupportsSharedBatch()) {
       out->capabilities |= NXRT_DRIFT_FFI_ORDERED_BATCH;
     }
+    if (backend.SupportsRetainedFill()) {
+      out->capabilities |= NXRT_DRIFT_FFI_RETAINED_FILL;
+    }
     if (gpu.supported_wave_sizes.size() == 1) {
       out->subgroup_width = positive(gpu.supported_wave_sizes.front());
     }

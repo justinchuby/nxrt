@@ -4715,6 +4715,44 @@ for cap in 1 2 4 9; do
 done
 ```
 
+### Drift retained input fills (#6928 P7)
+
+A writable input callback alone promises access for one call. V5
+capability `NXRT_DRIFT_FFI_RETAINED_FILL` additionally promises byte
+preservation across consecutive successful filled runs of the same
+executable on the same input port and span. No table or descriptor
+size changes. Legacy backends keep receiving full writes. The Metal
+implementation lends the external port's owned idle tensor under
+the run lock. Other backends default to transient input.
+
+The EP checks the device bit and function pointer together. Only
+immutable banks can skip writes. Dense and parallel packed projections
+and projected LinearAttention take the previous address out of the
+cache before the call and publish it again only on synchronous success.
+A decline invalidates it before ordinary execution. Routed projections
+also match the expert IDs in each slot and invalidate their slot list
+on failure. The compiled tile owns these records. They never cross
+graph replacement or private serialization.
+
+Run the host callback checks and the real filled projection separately.
+
+```sh
+cargo test --locked -p nxrt-ep-drift --lib weight_fill_reuse
+cargo test --locked -p nxrt-ep-drift --lib expert_fill_checks
+tq run cargo test --locked --release -p nxrt-ep-drift --lib -- \
+    --ignored --exact packed_matmul::metal_retained_weight_fill --nocapture
+```
+
+On M5 Ultra (Virtual) the same Rust test loaded the pre-change Metal
+backend and a rebuilt one, both using ML Drift a575efa02. For a 128 KiB
+FP16 bank the old backend reported false and retained no address. The
+new backend reported true and lent the same span three times. Changing
+the activation to 1, 2 and −3 produced 256, 512 and −768 respectively
+in every output column on both builds. Host tests poison a slot to
+distinguish actual writes from reuse, including failed and unsupported
+calls followed by retry. The real Metal run covers successful fills.
+It does not inject GPU failure or measure an application speedup.
+
 ### P7 guarded CPU dispatch (#6928)
 
 The selected executor already guards prebound calls by input shapes, shape

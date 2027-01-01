@@ -26,6 +26,7 @@ pub(crate) struct Api {
     max_workgroup_bytes: u32,
     max_workgroup_x: u32,
     tensor_ops: bool,
+    retained_fill: bool,
     needs_gles_log: bool,
 }
 
@@ -42,6 +43,7 @@ impl Api {
             max_workgroup_bytes: info.max_workgroup_bytes,
             max_workgroup_x: info.max_group_size[0].min(info.max_threads_per_group),
             tensor_ops,
+            retained_fill: caps & u64::from(ffi::NXRT_DRIFT_FFI_RETAINED_FILL) != 0,
             needs_gles_log: backend_name == "opengl_es",
         })
     }
@@ -60,6 +62,10 @@ impl Api {
 
     pub(crate) fn supports_tensor_ops(&self) -> bool {
         self.tensor_ops && self.table().shader.is_some()
+    }
+
+    pub(crate) fn supports_retained_fill(&self) -> bool {
+        self.retained_fill && self.table().run_host_filled.is_some()
     }
 
     pub(crate) fn supports_shader(&self) -> bool {
@@ -2643,6 +2649,7 @@ MAIN_FUNCTION($0) {
             max_workgroup_bytes: 0,
             max_workgroup_x: 0,
             tensor_ops: false,
+            retained_fill: false,
         }
     }
 

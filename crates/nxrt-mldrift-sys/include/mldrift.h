@@ -59,6 +59,11 @@ enum {
   NXRT_DRIFT_FFI_THREAD_TRANSFER = 1u << 4,
   NXRT_DRIFT_FFI_SUBGROUP_32 = 1u << 5,
   NXRT_DRIFT_FFI_TENSOR_OPS = 1u << 6,
+  // For consecutive successful run_host_filled calls on one executable
+  // and input index, an unchanged span retains its previous input bytes.
+  // A different span, intervening run, failure or UNSUPPORTED ends reuse.
+  // Without this bit the callback must overwrite the entire span each time.
+  NXRT_DRIFT_FFI_RETAINED_FILL = 1u << 7,
 };
 
 // A zero limit means the backend did not report it.

@@ -1762,8 +1762,9 @@ impl Kernel for LinearAttention {
             .cache
             .lock()
             .map_err(|_| error("compiled graph lock is poisoned; recreate the session"))?;
-        let compiled = &mut compiled
-            [usize::from(seq == 1 && self.immutable_weights && self.backend.supports_filled_run())];
+        let compiled = &mut compiled[usize::from(
+            seq == 1 && self.immutable_weights && self.backend.builder_api.supports_retained_fill(),
+        )];
         let mut failure = [0; 1024];
         if compiled
             .as_ref()
@@ -1837,27 +1838,31 @@ impl Kernel for LinearAttention {
                 let combined;
                 if !banks.is_empty() {
                     if self.immutable_weights && self.backend.supports_filled_run() {
-                        let mut fill = super::packed_matmul::FillWeights {
+                        let status = super::packed_matmul::with_weight_fill(
                             banks,
-                            resident: &mut entry.resident_weights,
-                        };
-                        // SAFETY: pointers and callback borrow the live bindings for the synchronous run.
-                        let status = unsafe {
-                            graph.handle.run_filled(
-                                &source_ptrs,
-                                target,
-                                weight_port,
-                                Some(super::packed_matmul::fill_weights),
-                                (&mut fill as *mut super::packed_matmul::FillWeights<'_>).cast(),
-                                &mut failure,
-                            )
-                        };
+                            self.backend.builder_api.supports_retained_fill(),
+                            &mut entry.resident_weights,
+                            |context| {
+                                // SAFETY: the synchronous call borrows the bindings and callback.
+                                unsafe {
+                                    graph.handle.run_filled(
+                                        &source_ptrs,
+                                        target,
+                                        weight_port,
+                                        Some(super::packed_matmul::fill_weights),
+                                        context,
+                                        &mut failure,
+                                    )
+                                }
+                            },
+                        );
                         match status {
                             0 => return Ok(()),
                             2 => {}
                             _ => return Err(diagnostic("run projected LinearAttention", &failure)),
                         }
                     }
+                    entry.resident_weights = None;
                     if let [bank] = banks {
                         one_bank = WordInput::new(bank);
                         source_ptrs[weight_port] = one_bank.as_ptr().cast();

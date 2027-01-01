@@ -53,6 +53,7 @@ pub const NXRT_DRIFT_FFI_TYPED_F16: _bindgen_ty_3 = 8;
 pub const NXRT_DRIFT_FFI_THREAD_TRANSFER: _bindgen_ty_3 = 16;
 pub const NXRT_DRIFT_FFI_SUBGROUP_32: _bindgen_ty_3 = 32;
 pub const NXRT_DRIFT_FFI_TENSOR_OPS: _bindgen_ty_3 = 64;
+pub const NXRT_DRIFT_FFI_RETAINED_FILL: _bindgen_ty_3 = 128;
 pub type _bindgen_ty_3 = ::std::os::raw::c_uint;
 #[repr(C)]
 #[derive(Debug, Copy, Clone)]
