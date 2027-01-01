@@ -146,8 +146,18 @@ fn program_io(
     Ok(io)
 }
 
+pub(crate) fn finite_driver_id(contract: &str) -> Option<&'static str> {
+    match contract {
+        super::classification::CONTRACT => Some(super::classification::ID),
+        super::foreground::CONTRACT => Some(super::foreground::ID),
+        super::entailment::CONTRACT => Some(super::entailment::ID),
+        super::synthesis::CONTRACT => Some(super::synthesis::ID),
+        _ => None,
+    }
+}
+
 /// Validate application roles against the same ports used by direct execution.
-pub(crate) fn vision(
+pub(crate) fn finite_interface(
     contract: &str,
     view: &nxrt_metadata::program::Interface,
     programs: &Names<nxrt_metadata::program::Program>,
@@ -159,10 +169,10 @@ pub(crate) fn vision(
     let key = view
         .program
         .as_deref()
-        .context("select one public vision program")?;
+        .context("select one public tensor program")?;
     let program = programs
         .get(key)
-        .with_context(|| format!("unknown vision program {key}"))?;
+        .with_context(|| format!("unknown tensor program {key}"))?;
     ensure!(
         program.publication == nxrt_metadata::program::Publication::CommitOnly
             && program
@@ -180,7 +190,12 @@ pub(crate) fn vision(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
-        _ => bail!("select an installed vision contract, got {contract}"),
+        super::entailment::CONTRACT => super::entailment::EntailmentInterface::read(params, &io)
+            .map(super::Interface::Entailment),
+        super::synthesis::CONTRACT => {
+            super::synthesis::SynthesisInterface::read(params, &io).map(super::Interface::Synthesis)
+        }
+        _ => bail!("select an installed finite contract, got {contract}"),
     }
 }
 

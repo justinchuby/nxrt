@@ -78,7 +78,7 @@ func runCatalogStages() async throws {
   _ = try await run("kolam", ["picture"], ["noise": zeros([1, 100])])
   let ids = try Tensor(int64: [1, 2, 3], shape: [1, 3])
   var text = try ["input_ids": ids, "attention_mask": Tensor(int64: [1, 1, 1], shape: [1, 3])]
-  _ = try await run("mms", ["waveform"], text, execution: .privateNodes)
+  _ = try await run("mms", ["waveform"], text)
   text["token_type_ids"] = try Tensor(int64: [0, 0, 1], shape: [1, 3])
   _ = try await run("mnli", ["logits"], text)
   text["token_type_ids"] = nil

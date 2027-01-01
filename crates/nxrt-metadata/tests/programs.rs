@@ -45,44 +45,16 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 .unwrap_or_else(|e| panic!("{} after JSON encoding: {e}", path.display()));
             assert_eq!(checked.document(), again.document());
             assert_eq!(checked.assets(), again.assets());
-            let stage = path.file_stem().unwrap().to_str().unwrap();
-            if matches!(
-                stage,
-                "tiny"
-                    | "kolam"
-                    | "mnist"
-                    | "mobilenet"
-                    | "mobilenet-rgb"
-                    | "u2netp"
-                    | "nanoEncoder"
-                    | "nanoDecoder"
-                    | "nanoFeatures"
-                    | "nanoFeatures-paired"
-                    | "nemo"
-                    | "nemo-ctc"
-                    | "nemoFeatures"
-                    | "normalize"
-                    | "starlingEncoder"
-                    | "starlingEncoder-transducer"
-                    | "starlingDecoder"
-                    | "starlingFeatures"
-                    | "starlingJoiner"
-            ) {
-                let staged = path
-                    .parent()
-                    .unwrap()
+            let parent = path.parent().unwrap();
+            if parent.ends_with("mobile") {
+                let stage = path.file_stem().unwrap().to_str().unwrap();
+                let (folder, document) = stage
+                    .split_once('-')
+                    .unwrap_or((stage, "inference_metadata"));
+                let staged = parent
                     .join("../../../../mobile/catalog/workflows")
-                    .join(if stage == "nemo-ctc" {
-                        "nemo/ctc.json".to_owned()
-                    } else if stage == "mobilenet-rgb" {
-                        "mobilenet/rgb.json".to_owned()
-                    } else if stage == "nanoFeatures-paired" {
-                        "nanoFeatures/paired.json".to_owned()
-                    } else if stage == "starlingEncoder-transducer" {
-                        "starlingEncoder/transducer.json".to_owned()
-                    } else {
-                        format!("{stage}/inference_metadata.json")
-                    });
+                    .join(folder)
+                    .join(format!("{document}.json"));
                 let mobile = fs::read_to_string(&staged).unwrap();
                 let bundled = parse(&mobile, Limits::default()).unwrap();
                 assert_eq!(

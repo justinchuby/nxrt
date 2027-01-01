@@ -3,7 +3,6 @@ package ai.nxrt.playground
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.Model
 import ai.nxrt.Tensor
-import ai.nxrt.Workflow
 import java.io.Closeable
 import java.io.File
 import java.io.IOException
@@ -15,7 +14,7 @@ internal class Stage private constructor(
     private val directory: File,
     private val invoke: (Map<String, Tensor>, List<String>) -> Map<String, Tensor>
 ) : Closeable {
-    enum class Execution { TENSORS, PRIVATE_NODES, FEEDBACK }
+    enum class Execution { TENSORS, FEEDBACK }
 
     companion object {
         fun assemble(document: String, files: List<Pair<File, String>>): File {
@@ -64,11 +63,6 @@ internal class Stage private constructor(
             val leaf = if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx"
             val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to leaf, externalData))
             try {
-                if (execution == Execution.PRIVATE_NODES) {
-                    val session = Workflow.open(folder.absolutePath,
-                        maxLoadBytes = maxLoadBytes, admission = admission)
-                    return Stage(session, folder, session::run)
-                }
                 val model = Model.inspect(folder.absolutePath, maxLoadBytes, admission)
                 try {
                     val contract = if (execution == Execution.FEEDBACK) "pkg.nxrt.tensor_feedback" else "nxrt.tensor"

@@ -267,10 +267,8 @@ impl InspectedModel {
                 };
                 let (contract, version, inspect) = if id == acoustic::CONTRACT {
                     (acoustic::ID, 1, None)
-                } else if id == classification::CONTRACT {
-                    (classification::ID, 1, None)
-                } else if id == foreground::CONTRACT {
-                    (foreground::ID, 1, None)
+                } else if let Some(name) = super::finite_driver_id(id) {
+                    (name, 1, None)
                 } else if id == speech::CONTRACT {
                     (paired::ID, 1, None)
                 } else if id == feedback::CONTRACT {
@@ -313,8 +311,8 @@ impl InspectedModel {
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"
                     );
-                    if matches!(id, classification::CONTRACT | foreground::CONTRACT) {
-                        return super::vision(id, view, &doc.programs);
+                    if super::finite_driver_id(id).is_some() {
+                        return super::finite_interface(id, view, &doc.programs);
                     }
                     if id == speech::CONTRACT {
                         return speech::Roles::read(view, &doc.programs)
@@ -466,47 +464,6 @@ impl InspectedModel {
                 },
                 version: 1,
                 availability,
-            });
-        }
-        type Project = fn(&nxrt_metadata::InferenceMetadata, &ApplicationIo) -> Result<Interface>;
-        let drivers: &[(&str, Project)] = &[
-            (entailment::ID, |m, io| {
-                EntailmentInterface::read(m, io).map(Interface::Entailment)
-            }),
-            (synthesis::ID, |m, io| {
-                SynthesisInterface::read(m, io).map(Interface::Synthesis)
-            }),
-        ];
-        for &(id, bind) in drivers {
-            let version = 1;
-            if !metadata.extensions.contains_key(id) {
-                continue;
-            }
-            let root = &descriptors[0];
-            let result = match &root.availability {
-                Availability::NeedsPreparation {
-                    io: Interface::Application(io),
-                } if root.contract == "nxrt.tensor" => bind(metadata, io),
-                Availability::Unavailable { reason, .. } => {
-                    Err(anyhow::anyhow!("root tensor program unavailable: {reason}"))
-                }
-                _ => Err(anyhow::anyhow!(
-                    "{id} v{version} requires a root tensor workflow"
-                )),
-            };
-            descriptors.push(Descriptor {
-                generation: Default::default(),
-                entry: None,
-                execution: descriptors[0].execution.clone(),
-                contract: id,
-                version,
-                availability: match result {
-                    Ok(io) => Availability::NeedsPreparation { io },
-                    Err(error) => Availability::Unavailable {
-                        field: format!("extensions.{id}"),
-                        reason: format!("{error:#}"),
-                    },
-                },
             });
         }
         if metadata.extensions.contains_key(paired::ID) {
@@ -820,19 +777,27 @@ impl Selection {
         )
     }
 
-    pub fn prepare_entailment(mut self) -> Result<EntailmentModel> {
+    pub fn prepare_entailment(self) -> Result<EntailmentModel> {
+        ensure!(
+            self.descriptor().contract == entailment::ID,
+            "select the entailment interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
         let Availability::NeedsPreparation {
             io: Interface::Entailment(io),
-        } = self.model.descriptors.remove(self.index).availability
+        } = availability
         else {
             bail!("select an entailment interface before preparing text pairs")
         };
-        let text = self
-            .model
-            .package
-            .workflow()?
-            .text_artifact(&io.tokenizer, "pair tokenizer")?;
-        io.bind(&text, || self.model.prepare_tensors(None))
+        let bytes = assembly
+            .product
+            .assets()
+            .get(&io.tokenizer)
+            .with_context(|| format!("include pair tokenizer {:?}", io.tokenizer))?
+            .clone();
+        let text =
+            std::str::from_utf8(bytes.as_slice()).context("encode the pair tokenizer as UTF-8")?;
+        io.bind(text, || assembly.tensors(target))
     }
 
     fn driver_program(
@@ -891,17 +856,28 @@ impl Selection {
         io.bind(text, || assembly.tensors(target))
     }
 
-    pub fn prepare_synthesis(mut self) -> Result<Synthesizer> {
+    pub fn prepare_synthesis(self) -> Result<Synthesizer> {
+        ensure!(
+            self.descriptor().contract == synthesis::ID,
+            "select the synthesis interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
         let Availability::NeedsPreparation {
             io: Interface::Synthesis(io),
-        } = self.model.descriptors.remove(self.index).availability
+        } = availability
         else {
             bail!("select character synthesis before preparing speech output")
         };
-        let package = self.model.package.workflow()?;
-        let text = package.text_artifact(&io.vocabulary, "synthesis vocabulary")?;
-        let table: std::collections::BTreeMap<char, i64> = serde_json::from_str(&text)
-            .context("expected a JSON map of characters to token IDs")?;
+        let bytes = assembly
+            .product
+            .assets()
+            .get(&io.vocabulary)
+            .with_context(|| format!("include synthesis vocabulary {:?}", io.vocabulary))?
+            .clone();
+        let text = std::str::from_utf8(bytes.as_slice())
+            .context("encode the synthesis vocabulary as UTF-8")?;
+        let table: std::collections::BTreeMap<char, i64> =
+            serde_json::from_str(text).context("expected a JSON map of characters to token IDs")?;
         ensure!(
             io.alphabet
                 .chars()
@@ -909,22 +885,11 @@ impl Selection {
                 .all(|c| table.get(&c).is_some_and(|&id| id >= 0)),
             "incomplete synthesis vocabulary, supply nonnegative IDs for the alphabet and separator space"
         );
-        let model = if io.private_nodes {
-            // The directory interpreter owns node-local state such as random operators.
-            // Recheck the installed document before graph loading and the admitted
-            // metadata before exposing this prepared executor.
-            let root = package.checked_directory()?;
-            let engine = crate::Engine::from_dir(root, self.model.config)?;
-            ensure!(
-                serde_json::to_value(engine.metadata())?
-                    == serde_json::to_value(package.metadata())?,
-                "synthesis metadata changed during preparation, inspect the installation again"
-            );
-            TensorModel(ApplicationModel::bind(engine, None)?)
-        } else {
-            self.model.prepare_tensors(None)?
-        };
-        Ok(Synthesizer { model, io, table })
+        Ok(Synthesizer {
+            model: assembly.tensors(target)?,
+            io,
+            table,
+        })
     }
 
     pub fn prepare_foreground(self) -> Result<ForegroundModel> {

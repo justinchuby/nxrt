@@ -8,6 +8,7 @@ use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 pub const ID: &str = "pkg.nxrt.synthesis.characters";
+pub(crate) const CONTRACT: &str = "pkg.nxrt.synthesis.characters@1";
 
 #[derive(Debug, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
@@ -27,24 +28,14 @@ pub struct SynthesisInterface {
     pub lowercase_ascii: bool,
     pub max_utf8_bytes: usize,
     pub sample_rate: u32,
-    pub(super) private_nodes: bool,
 }
 
 impl SynthesisInterface {
     pub(super) fn read(
-        metadata: &nxrt_metadata::InferenceMetadata,
+        parameters: Option<&nxrt_metadata::program::Parameters>,
         io: &ApplicationIo,
     ) -> Result<Self> {
-        let ext = metadata
-            .extensions
-            .get(ID)
-            .context("declare the character synthesis extension")?;
-        ensure!(
-            ext.version == "1",
-            "unsupported synthesis version {:?}, select version 1",
-            ext.version
-        );
-        let config: Self = serde_json::from_value(serde_json::to_value(&ext.config)?)
+        let config: Self = serde_json::from_value(serde_json::to_value(parameters)?)
             .context("check character synthesis fields")?;
         ensure!(
             config.sample_rate > 0
