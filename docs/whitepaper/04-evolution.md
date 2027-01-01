@@ -1,6 +1,6 @@
 # 4 · Designing the optimizer
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T07:50:31-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 Suppose we give a hundred agents the same profiler trace. If all of them
 rewrite the hottest loop, we have bought a hundred attempts at one idea.
@@ -191,5 +191,7 @@ last decision and name an experiment that might overturn it?
 So far we have treated the program as the object of a search. What
 happens when the program we build must itself choose among implementations
 every time a request arrives? That is the design problem of Part II.
+
+[Optional extension A · Software as a cache of intelligence](extension-a-intelligence.md)
 
 [Contents](README.md) · [Next — One model, many executions](05-portability.md)

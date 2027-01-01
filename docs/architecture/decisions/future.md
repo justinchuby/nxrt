@@ -1,6 +1,6 @@
 # How little runtime can a deployment need?
 
-Created `2026-12-30T22:32:49-08:00` · Last updated `2026-12-31T07:32:08-08:00`
+Created `2026-12-30T22:32:49-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 
 **Thought experiment.** Suppose an agent can write an excellent program
 for every model and hardware becomes cheap enough to dedicate a chip to
@@ -50,6 +50,70 @@ its declared assumptions remain true. Treat implementation replacement as
 a lifecycle operation. Validate compatibility, keep the old owner alive for
 in-flight requests, switch new work at a safe boundary and retain a known
 good rollback option.
+
+## Which result can we reuse?
+
+**Design guidance.** The [white paper](../../whitepaper/extension-a-intelligence.md)
+separates discovering a method from running it. The runtime sees artifacts
+at several granularities. A change at one boundary need not evict everything
+below it. These are logical responsibilities. A deployment may fuse or
+omit stages, and no shared cache service is required.
+
+```text
+algorithm or recipe → source → portable graph or workflow
+                                      │
+                         validated region and effects
+                                      │
+                         target lowering and kernels
+                                      │
+                         executable plan and guards
+                                      │
+                            live call on hardware
+```
+
+| Reusable result | Evidence to retain | What can change independently |
+| --- | --- | --- |
+| Workflow specialization | Body and reachable callees, bindings, effects, publication and numerical permissions | An unrecognized selector can run generically while the decoder stays optimized. |
+| Provider artifact | Lowered region, target features, provider ABI, compiler options and compatible driver revisions | Changing weight values need invalidate code only when baked in or otherwise assumed. Revalidate weight bindings separately. |
+| Prepared execution | Shape and layout guards, owner generation, device context and capture restrictions | A new request supplies inputs, compatible state and current resource grants. |
+| Invocation | Current ownership, admission, completion fences and publication rights | These expire with the operation. A persisted plan cannot supply them. |
+
+Use identity to find candidates, then check their actual assumptions. Apply
+the same checks to a distributed AOT artifact and a local build. Only load
+code authorized by the host. The loader checks source and asset identity.
+The provider checks its private compatibility rules. Admission evaluates
+the current demand together with competing work.
+
+```mermaid
+flowchart TD
+  Q["Request for a region"] --> L["Look up compatible candidates"]
+  L --> G{"Identity and guards valid?"}
+  G -->|yes| A{"Live resources granted?"}
+  G -->|no| M["Choose another legal variant or prepare one"]
+  M -->|new candidate| G
+  M -->|none feasible| X["Report unmet constraint"]
+  A -->|yes| E["Bind and execute"]
+  A -->|no| B["Keep valid artifact and honor request policy"]
+  B -->|smaller variant| M
+  B -->|wait within deadline| A
+  B -->|deadline exhausted| X
+  E --> F["Resolve effects and retire leases after completion"]
+```
+
+A shape outside a bucket leaves that bucket usable for other requests.
+A driver incompatibility excludes affected code on that stack. An expired
+workspace grant requires new admission. Bound retries and search by the
+request's budget. Never replay published effects to recover a cache miss.
+
+**Test the distinction.** Use the [two camera modes](../../whitepaper/extension-b-deployment.md#which-variables-are-still-free).
+Alternate grants and deadlines while holding the device and model fixed.
+Count compilation, selected variants and grants separately. After warm-up,
+switching modes should reuse both variants. Deny an impossible request
+before dispatch. Change one compiled assumption and check that only affected
+artifacts are excluded. Compare outputs, state and publications with the
+reference, including an in-flight call on the prior version. Report cold
+preparation, warm guard cost, misses and useful calls before invalidation
+to test the [break-even estimate](../../whitepaper/extension-a-intelligence.md#the-break-even-point).
 
 ## What would ship on a microcontroller?
 
