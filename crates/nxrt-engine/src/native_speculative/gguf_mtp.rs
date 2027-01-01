@@ -323,8 +323,7 @@ impl GgufMtpRunner {
         chain: &crate::ProcessorChain,
         rng: &crate::sampling::SamplingRng,
     ) -> anyhow::Result<Option<(Vec<TokenId>, crate::native_decode::connected::Candidate)>> {
-        if !(1..=2).contains(&k)
-            || !crate::native_decode::connected::enabled()
+        if !crate::native_decode::connected::enabled(k)
             || crate::processors::verification_presence_order(chain, options).is_some()
             || self.session.has_non_kv_recurrent_state()
         {

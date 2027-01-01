@@ -3,6 +3,7 @@
 //! proposal state stays internal. The target remains private until the normal
 //! verifier boundary, where existing accepted-prefix handling takes over.
 use super::*;
+use crate::native_speculative::dynamic_k::DynamicDraftWidth;
 use crate::{config::GenerateOptions, sampling::SamplingRng};
 use device_sampler::verify::Plan;
 use nxrt_mobius::nn::sampling::Categorical;
@@ -11,8 +12,13 @@ mod graph;
 #[cfg(test)]
 pub(crate) use graph::check;
 const FIRST: &str = "__nxrt_peer_a_";
-const SECOND: &str = "__nxrt_peer_b_";
 const DRAFT: &str = "__nxrt_selection_draft";
+
+// Only the anchor exports exact recurrent state. Subsequent steps expose
+// just the proposed ID and feed their transient state to the next copy.
+fn step_prefix(step: usize) -> String {
+    format!("__nxrt_peer_step_{step}_")
+}
 
 #[derive(Default)]
 pub(crate) struct Cache {
@@ -88,8 +94,10 @@ impl Cache {
         rng: &SamplingRng,
     ) -> anyhow::Result<Option<(Vec<TokenId>, Candidate)>> {
         anyhow::ensure!(
-            (1..=2).contains(&k) && hidden.len() == 1 && !tokens.is_empty(),
-            "connected proposal expects one activation and one or two proposals"
+            (1..=super::super::backend::DEVICE_TOKEN_LOOP_MAX_K).contains(&k)
+                && hidden.len() == 1
+                && !tokens.is_empty(),
+            "connected proposal expects one activation and a bounded proposal chain"
         );
         let rows = k + 1;
         if !eligible(target, rows)
@@ -195,14 +203,16 @@ impl Cache {
                     s.outputs().len() == n + m + k - 1
                         && matches(&s.outputs()[..n], target, "")
                         && matches(&s.outputs()[n..n + m], peer, FIRST)
-                        && (k == 1
-                            || s.outputs()[n + m].name.strip_prefix(SECOND)
-                                == Some(device_sampler::transition::TOKEN)),
+                        && s.outputs()[n + m..].iter().enumerate().all(|(i, output)| {
+                            output.dtype == DataType::Int64
+                                && output.name.strip_prefix(&step_prefix(i + 1))
+                                    == Some(device_sampler::transition::TOKEN)
+                        }),
                     "connected profile changed component output order"
                 );
                 Ok(s)
             };
-            if self.entries.len() == 2 {
+            if self.entries.len() == DynamicDraftWidth::MAX_RUNGS {
                 self.entries.remove(0);
             }
             self.entries.push((
@@ -251,12 +261,13 @@ impl Cache {
                 .into_iter()
                 .map(|(name, t)| (format!("{FIRST}{name}"), t)),
         );
-        if k == 2 {
+        for step in 1..k {
+            let prefix = step_prefix(step);
             let extra = peer.prepare_cpu_step_inputs_with_cache(
                 &[0],
                 1,
-                base + 1,
-                base + 2,
+                base + step,
+                base + step + 1,
                 &[(hidden[0].0.clone(), Tensor::from_f32(&[1, 1, 1], &[0.])?)],
                 true,
                 false,
@@ -265,7 +276,7 @@ impl Cache {
                 if name != hidden[0].0
                     && Some(name.as_str()) != peer.step_input_name(NativeStepInputSource::TokenIds)
                 {
-                    owned.push((format!("{SECOND}{name}"), t));
+                    owned.push((format!("{prefix}{name}"), t));
                 }
             }
         }
@@ -326,19 +337,24 @@ impl Cache {
             &[],
             None,
         )?;
+        anyhow::ensure!(
+            outputs.len() == profile.outputs().len(),
+            "connected output count changed"
+        );
         let mut first = outputs.split_off(target.session.outputs().len());
-        let second = if k == 2 {
-            let t = first.pop().flatten().context("missing second proposal")?;
+        // Validate every tentative ID before committing the exact anchor.
+        let mut draft = Vec::with_capacity(k);
+        draft.push(0);
+        for output in first.drain(peer.session.outputs().len()..) {
+            let t = output.context("missing proposal")?;
             anyhow::ensure!(
                 t.dtype == DataType::Int64 && t.shape == [1, 1, 1],
                 "proposal must be a single INT64 value"
             );
             let id = TokenId::try_from(t.to_vec_i64()[0])?;
-            anyhow::ensure!((id as usize) < size, "invalid second proposal");
-            Some(id)
-        } else {
-            None
-        };
+            anyhow::ensure!((id as usize) < size, "invalid proposal");
+            draft.push(id);
+        }
         let result = peer.with_host_past(|s, previous, undo| {
             s.decode_cpu_step(
                 tokens,
@@ -354,8 +370,7 @@ impl Cache {
         let NativeCpuDecodeResult::Token(id) = result else {
             bail!("missing first proposal")
         };
-        let mut draft = vec![id];
-        draft.extend(second);
+        draft[0] = id;
         Ok(Some((
             draft,
             Candidate {
@@ -367,6 +382,6 @@ impl Cache {
         )))
     }
 }
-pub(crate) fn enabled() -> bool {
-    super::super::backend::device_token_loop_k_from_env() >= 2
+pub(crate) fn enabled(k: usize) -> bool {
+    k > 0 && super::super::backend::device_token_loop_k_from_env() >= k.max(2)
 }
