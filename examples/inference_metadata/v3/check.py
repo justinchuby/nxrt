@@ -21,8 +21,36 @@ def source_calls(steps):
             yield from source_calls([step["default"]])
 
 
-def check_program(doc, program, original, components):
-    calls = iter(source_calls(original["steps"]))
+def check_source_call(c, args, src, components):
+    impl = components[src["component"]]["implementation"]
+    if "slots" in c:
+        assert len(c["slots"]) == len(src["state_groups"])
+        assert c["graph"] == f"opaque/{src['component']}.onnx"
+    elif "artifact" in impl:
+        assert c["graph"] == impl["artifact"]
+    else:
+        assert "@" in c["host"]
+    expected = src["inputs"].copy()
+    if src["component"] == "decoder" and "latent" in args["inputs"]:
+        expected["latent"] = "latent"
+    assert expected.items() <= args["inputs"].items()
+    expected_outputs = src["outputs"].copy()
+    if "slots" not in c and src.get("state_groups"):
+        # The tiny fixture keeps one explicit tensor ABI per pass.
+        prefix = src["state_groups"][0].removesuffix("_kv").removeprefix("recur_")
+        for name, past, present in (
+            ("k", "past_key.0", "present_key.0"),
+            ("v", "past_value.0", "present_value.0"),
+            ("ssm", "ssm_in.0", "ssm_out.0"),
+            ("conv", "conv_in.0", "conv_out.0"),
+        ):
+            assert args["inputs"][past] == f"{prefix}.{name}"
+            expected_outputs[present] = f"next.{prefix}.{name}"
+    assert args["outputs"] == expected_outputs
+
+
+def check_program(doc, program, original=None, components=None):
+    calls = source_calls(original["steps"]) if original is not None else None
     outputs = program["outputs"]
     names = set(program["inputs"])
     guarded = {}
@@ -50,33 +78,9 @@ def check_program(doc, program, original, components):
         for step in body:
             [(op, args)] = step.items()
             if op == "invoke":
-                src = next(calls)
                 c = doc["components"][args["component"]]
-                impl = components[src["component"]]["implementation"]
-                if "slots" in c:
-                    assert len(c["slots"]) == len(src["state_groups"])
-                    assert c["graph"] == f"opaque/{src['component']}.onnx"
-                elif "artifact" in impl:
-                    assert c["graph"] == impl["artifact"]
-                else:
-                    assert "@" in c["host"]
-                expected = src["inputs"].copy()
-                if src["component"] == "decoder" and "latent" in args["inputs"]:
-                    expected["latent"] = "latent"
-                assert expected.items() <= args["inputs"].items()
-                expected_outputs = src["outputs"].copy()
-                if "slots" not in c and src.get("state_groups"):
-                    # The tiny fixture keeps one explicit tensor ABI per pass.
-                    prefix = src["state_groups"][0].removesuffix("_kv").removeprefix("recur_")
-                    for name, past, present in (
-                        ("k", "past_key.0", "present_key.0"),
-                        ("v", "past_value.0", "present_value.0"),
-                        ("ssm", "ssm_in.0", "ssm_out.0"),
-                        ("conv", "conv_in.0", "conv_out.0"),
-                    ):
-                        assert args["inputs"][past] == f"{prefix}.{name}"
-                        expected_outputs[present] = f"next.{prefix}.{name}"
-                assert args["outputs"] == expected_outputs
+                if calls is not None:
+                    check_source_call(c, args, next(calls), components)
                 for value in args["inputs"].values():
                     read(value)
                 for value in args["outputs"].values():
@@ -129,7 +133,7 @@ def check_program(doc, program, original, components):
         return guaranteed
 
     published = walk(program["body"], names)
-    assert next(calls, None) is None
+    assert calls is None or next(calls, None) is None
     assert all(k in published or v.get("optional") for k, v in outputs.items())
 
 
@@ -239,13 +243,18 @@ def check_contract_examples():
 def check(path):
     text = path.read_text()
     source = ROOT / text.splitlines()[0].removeprefix("# Source: ")
-    pipeline = yaml.safe_load(source.read_text())["pipeline"]
+    authored = yaml.safe_load(source.read_text())
     doc = yaml.safe_load(text)
     assert doc["schema_version"] == "v3"
     programs = doc["programs"]
-    if path.name.startswith(("20-", "22-", "24-")):
-        check_split(doc, pipeline["workflow"])
+    if authored.get("schema_version") == "v3":
+        assert authored == doc, f"{source}: v3 source and catalogue differ"
+        for program in programs.values():
+            check_program(doc, program)
+    elif path.name.startswith(("20-", "22-", "24-")):
+        check_split(doc, authored["pipeline"]["workflow"])
     else:
+        pipeline = authored["pipeline"]
         workflows = {
             doc["default"]: pipeline["workflow"],
             **pipeline.get("additional_workflows", {}),
@@ -317,11 +326,11 @@ if __name__ == "__main__":
         seen.add(source)
         count += n
     catalogue = set((HERE.parent / "catalogue").glob("*.yaml"))
-    mobile = {
-        p
-        for p in (ROOT / "mobile/catalog/workflows").glob("*/*.json")
-        if "pipeline" in yaml.safe_load(p.read_text())
-    }
+    mobile = set()
+    for p in (ROOT / "mobile/catalog/workflows").glob("*/*.json"):
+        data = yaml.safe_load(p.read_text())
+        if "pipeline" in data or data.get("schema_version") == "v3":
+            mobile.add(p)
     assert (catalogue | mobile) <= seen, (catalogue | mobile) - seen
     assert len(seen) == len(catalogue) + len(mobile) + 3
     print(f"Checked {len(seen)} documents and {count} programs")

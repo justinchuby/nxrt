@@ -211,6 +211,8 @@ python3 examples/inference_metadata/v3/reference.py
 
 The first check compares source coverage, ordered graph calls, bindings,
 scope, publication paths, slot membership and selected speech contracts.
+For a source already on v3 it also requires the entire parsed document to
+match its catalogue counterpart, including every interface and parameter.
 The second runs 28 and 30 through ONNX ReferenceEvaluator against the
 repository reference arrays. The ACE graph arguments and successors are explicit loop carries. It also checks
 two overlapping Starling windows against the encoder input signature.
