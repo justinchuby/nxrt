@@ -736,6 +736,16 @@ MAIN_FUNCTION($0) {{
 
     pub(crate) fn softmax(&mut self, input: &Value) -> Result<Value> {
         self.check_value(input)?;
+        // The native online channel reduction can form -inf - -inf
+        // before it encounters a finite lane. Reduce the whole row first
+        // so masked prefixes contribute zero to a nonempty distribution.
+        if matches!(input.tensor.scalar, Scalar::F32) {
+            let maximum = self.reduce(Reduction::Max, input, 1 << 3)?;
+            let centered = self.binary(Binary::Sub, input, &maximum)?;
+            let weights = self.unary(Unary::Exp, &centered)?;
+            let sum = self.reduce(Reduction::Sum, &weights, 1 << 3)?;
+            return self.binary(Binary::Div, &weights, &sum);
+        }
         let input_id = self.materialize(input)?;
         let native = entry(self.device.table().softmax, "softmax")?;
         self.emit(
