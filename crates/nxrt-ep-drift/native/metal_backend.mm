@@ -1537,6 +1537,9 @@ public:
   }
 
   bool SupportsSharedBatch() const override { return true; }
+  // WritableInput lends only the external port's owned idle tensor.
+  // It remains bound and read-only across consecutive filled runs.
+  bool SupportsRetainedFill() const override { return true; }
 
   bool RunSharedBatch(std::span<const SharedGraphRun> runs) override {
     @autoreleasepool {

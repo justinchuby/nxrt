@@ -1446,8 +1446,12 @@ impl Kernel for PackedGrouped {
             }
             let tile = compiled.as_mut().expect("expert graph was compiled");
             let graph = &tile.graph;
-            if self.immutable_weights {
+            let retain =
+                self.immutable_weights && graph.backend.builder_api.supports_retained_fill();
+            if retain {
                 tile.resident.retain_slots(&mut selected, &mut route_slots);
+            } else {
+                tile.resident.slots.clear();
             }
             let activation_words = WordInput::new(&window.bytes);
             let experts = SelectedExperts {
@@ -1486,7 +1490,7 @@ impl Kernel for PackedGrouped {
                     if graph.backend.supports_filled_run() {
                         let mut fill = FillExperts {
                             selected: &experts,
-                            resident: self.immutable_weights.then_some(&mut tile.resident),
+                            resident: retain.then_some(&mut tile.resident),
                         };
                         let status = graph.handle.run_filled(
                             &pointers[..input_count],
@@ -1544,7 +1548,50 @@ impl Kernel for PackedGrouped {
 
 #[cfg(test)]
 mod tests {
-    use super::ResidentExperts;
+    use super::{FillExperts, ResidentExperts, SelectedExperts, fill_selected_experts};
+
+    #[test]
+    fn expert_fill_checks_port_identity_and_rewrites_unretained_slots() {
+        let mut resident = ResidentExperts::default();
+        let mut invoke = |port: &mut [u8; 8], ids: &[i32; 2], retain: bool| {
+            let selected = SelectedExperts {
+                gate: &[1, 2, 3],
+                up: None,
+                down: None,
+                up_bytes: 0,
+                down_bytes: 0,
+                experts: ids,
+                expert_bytes: 4,
+                gate_bytes: 1,
+            };
+            let mut fill = FillExperts {
+                selected: &selected,
+                resident: retain.then_some(&mut resident),
+            };
+            // SAFETY: two four-byte slots are exclusive during the callback.
+            let status = unsafe {
+                fill_selected_experts(
+                    std::ptr::from_mut(&mut fill).cast(),
+                    port.as_mut_ptr().cast(),
+                    port.len(),
+                )
+            };
+            assert_eq!(status, 0);
+        };
+        let mut first = [9; 8];
+        invoke(&mut first, &[0, 1], true);
+        assert_eq!(first, [1, 0, 0, 0, 2, 0, 0, 0]);
+        // A sentinel makes skipping the unchanged slot observable.
+        first.fill(9);
+        invoke(&mut first, &[0, 2], true);
+        assert_eq!(first, [9, 9, 9, 9, 3, 0, 0, 0]);
+        let mut second = [9; 8];
+        invoke(&mut second, &[0, 2], true);
+        assert_eq!(second, [1, 0, 0, 0, 3, 0, 0, 0]);
+        second.fill(9);
+        invoke(&mut second, &[0, 2], false);
+        assert_eq!(second, [1, 0, 0, 0, 3, 0, 0, 0]);
+    }
 
     #[test]
     fn retained_expert_slots_preserve_route_order_and_token_indices() {

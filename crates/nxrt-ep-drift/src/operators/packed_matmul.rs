@@ -1237,9 +1237,29 @@ fn cached_tiles_keep_alternating_shapes_and_retry_failed_builds() {
     assert_eq!(builds, 5);
 }
 
-pub(super) struct FillWeights<'a> {
-    pub banks: &'a [&'a [u8]],
-    pub resident: &'a mut Option<usize>,
+struct FillWeights<'a> {
+    banks: &'a [&'a [u8]],
+    resident: Option<usize>,
+}
+
+// The callback runs before submission. Only a successful synchronous
+// return certifies the bytes for the next call. A decline can be followed
+// by an ordinary run on the same port, so it invalidates the claim too.
+pub(super) fn with_weight_fill(
+    banks: &[&[u8]],
+    retain: bool,
+    previous: &mut Option<usize>,
+    run: impl FnOnce(*mut c_void) -> i32,
+) -> i32 {
+    let mut fill = FillWeights {
+        banks,
+        resident: previous.take().filter(|_| retain),
+    };
+    let status = run(std::ptr::from_mut(&mut fill).cast());
+    if status == 0 && retain {
+        *previous = fill.resident;
+    }
+    status
 }
 
 pub(super) unsafe extern "C" fn fill_weights(
@@ -1255,11 +1275,11 @@ pub(super) unsafe extern "C" fn fill_weights(
         return 1;
     }
     let address = destination as usize;
-    if *fill.resident != Some(address) {
+    if fill.resident != Some(address) {
         // SAFETY: the callback provides a writable span disjoint from the bank sources.
         let output = unsafe { std::slice::from_raw_parts_mut(destination.cast::<u8>(), bytes) };
         copy_banks(fill.banks, output);
-        *fill.resident = Some(address);
+        fill.resident = Some(address);
     }
     0
 }
@@ -1271,6 +1291,90 @@ pub(super) fn copy_banks(banks: &[&[u8]], mut destination: &mut [u8]) {
         destination = rest;
     }
     destination.fill(0);
+}
+
+#[test]
+fn weight_fill_reuse_requires_success_and_preserved_storage() {
+    let mut previous = None;
+    let mut port = [0u8; 4];
+    let bank = [1, 2, 3];
+    let mut invoke = |retain, port: &mut [u8; 4], status| {
+        with_weight_fill(&[&bank], retain, &mut previous, |context| {
+            // SAFETY: the stack port is exclusive and includes one padding byte.
+            assert_eq!(
+                unsafe { fill_weights(context, port.as_mut_ptr().cast(), port.len()) },
+                0
+            );
+            status
+        });
+    };
+    invoke(true, &mut port, 0);
+    assert_eq!(port, [1, 2, 3, 0]);
+    // Poison the test span to observe whether the callback actually copies.
+    port.fill(17);
+    invoke(true, &mut port, 0);
+    assert_eq!(port, [17; 4]);
+    let mut replacement = [9; 4];
+    invoke(true, &mut replacement, 0);
+    assert_eq!(replacement, [1, 2, 3, 0]);
+    for status in [1, 2] {
+        invoke(true, &mut replacement, status);
+        replacement.fill(11);
+        invoke(true, &mut replacement, 0);
+        assert_eq!(replacement, [1, 2, 3, 0]);
+    }
+    for _ in 0..2 {
+        replacement.fill(11);
+        invoke(false, &mut replacement, 0);
+        assert_eq!(replacement, [1, 2, 3, 0]);
+    }
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_retained_weight_fill() -> anyhow::Result<()> {
+    let path = std::env::var_os(crate::BACKEND_PATH).expect("set NXRT_ML_DRIFT_BACKEND_LIBRARY");
+    let backend = Backend::load(std::path::Path::new(&path))?;
+    let api = &backend.builder_api;
+    let retain = api.supports_retained_fill();
+    let graph = builder::transposed_half_matrix(
+        api,
+        [1, 1, 1, 256],
+        [1, 1, 1, 32768],
+        [1, 1, 1, 256],
+        &half_transpose(DataType::Float16, 256),
+    )?;
+    let mut previous = None;
+    let mut error = [0; 1024];
+    let mut output = [0.0f32; 256];
+    let weights = half::f16::ONE.to_bits().to_ne_bytes().repeat(256 * 256);
+    for factor in [1.0f32, 2.0, -3.0] {
+        let activation = [factor; 256];
+        let before = previous;
+        let status = with_weight_fill(&[&weights], retain, &mut previous, |context| {
+            // SAFETY: the compiled input and output sizes match the stack arrays.
+            unsafe {
+                graph.run_filled(
+                    &[activation.as_ptr().cast(), std::ptr::null()],
+                    &[output.as_mut_ptr().cast()],
+                    1,
+                    Some(fill_weights),
+                    context,
+                    &mut error,
+                )
+            }
+        });
+        if status != 0 {
+            return Err(diagnostic("execute filled FP16 projection", &error).into());
+        }
+        assert_eq!(output, [factor * 256.0; 256]);
+        assert_eq!(previous.is_some(), retain);
+        if before.is_some() {
+            assert_eq!(previous, before);
+        }
+    }
+    eprintln!("Metal retained fill capability = {retain}");
+    Ok(())
 }
 
 impl Kernel for PackedMatMul {
@@ -1345,8 +1449,10 @@ impl Kernel for PackedMatMul {
         let fill =
             self.immutable_weights && mapping.is_none() && self.backend.supports_filled_run();
         let standard_tile = WEIGHT_TILE_BYTES / row_bytes;
-        let resident_decode =
-            fill && rows == 1 && n.div_ceil(standard_tile) <= MAX_RESIDENT_DECODE_TILES;
+        let resident_decode = fill
+            && self.backend.builder_api.supports_retained_fill()
+            && rows == 1
+            && n.div_ceil(standard_tile) <= MAX_RESIDENT_DECODE_TILES;
         // Use wider mapped tiles only for one-dispatch decode. Keep each
         // tile aligned to the Metal input vector so it can borrow the mapping.
         let mapped_decode = self.immutable_weights
@@ -1470,29 +1576,31 @@ impl Kernel for PackedMatMul {
                         && (columns == n || keep_decode_tiles)
                         && graph.backend.supports_filled_run()
                     {
-                        let mut fill = FillWeights {
-                            banks: std::slice::from_ref(&weights),
-                            resident: &mut tile.resident_weights,
-                        };
-                        // SAFETY: the callback context and activation are valid
-                        // through the synchronous run and the port is never rebound
-                        // by another launch while holding this cache lock.
-                        let status = unsafe {
-                            graph.handle.run_filled(
-                                &[activation.as_ptr().cast(), std::ptr::null()],
-                                &outputs,
-                                1,
-                                Some(fill_weights),
-                                (&mut fill as *mut FillWeights<'_>).cast(),
-                                &mut error,
-                            )
-                        };
+                        let status = with_weight_fill(
+                            std::slice::from_ref(&weights),
+                            graph.backend.builder_api.supports_retained_fill(),
+                            &mut tile.resident_weights,
+                            |context| {
+                                // SAFETY: the callback and all bindings live through the synchronous run.
+                                unsafe {
+                                    graph.handle.run_filled(
+                                        &[activation.as_ptr().cast(), std::ptr::null()],
+                                        &outputs,
+                                        1,
+                                        Some(fill_weights),
+                                        context,
+                                        &mut error,
+                                    )
+                                }
+                            },
+                        );
                         match status {
                             0 => return Ok(()),
                             2 => {}
                             _ => return Err(diagnostic("execute resident packed MatMul", &error)),
                         }
                     }
+                    tile.resident_weights = None;
                     let weight_words = WordInput::new(weights);
                     let pointers = [activation.as_ptr().cast(), weight_words.as_ptr().cast()];
                     // SAFETY: the two source tiles and destination have compiled extents.
@@ -5659,12 +5767,14 @@ MAIN_FUNCTION($0) {{
                     )
                 });
                 // The final prefill row can reuse the immutable decode bank.
-                let slots =
-                    if count == 1 && self.immutable_weights && self.backend.supports_filled_run() {
-                        std::slice::from_mut(&mut compiled[2])
-                    } else {
-                        &mut compiled[..2]
-                    };
+                let slots = if count == 1
+                    && self.immutable_weights
+                    && self.backend.builder_api.supports_retained_fill()
+                {
+                    std::slice::from_mut(&mut compiled[2])
+                } else {
+                    &mut compiled[..2]
+                };
                 let tile = cached_tile(
                     slots,
                     |tile| tile.dimensions[0] == count,
@@ -5675,26 +5785,25 @@ MAIN_FUNCTION($0) {{
                     let mut error = [0; 1024];
                     let mut sources = [activation.as_ptr().cast(), std::ptr::null()];
                     if graph.backend.supports_filled_run() {
-                        let mut transient = None;
-                        let mut fill = FillWeights {
-                            banks: &weights,
-                            resident: if self.immutable_weights {
-                                &mut tile.resident_weights
-                            } else {
-                                &mut transient
+                        let status = with_weight_fill(
+                            &weights,
+                            self.immutable_weights
+                                && graph.backend.builder_api.supports_retained_fill(),
+                            &mut tile.resident_weights,
+                            |context| {
+                                // SAFETY: the callback and all bindings live through the synchronous run.
+                                unsafe {
+                                    graph.handle.run_filled(
+                                        &sources,
+                                        destinations,
+                                        1,
+                                        Some(fill_weights),
+                                        context,
+                                        &mut error,
+                                    )
+                                }
                             },
-                        };
-                        // SAFETY: buffers and the callback context remain valid through the synchronous run.
-                        let status = unsafe {
-                            graph.handle.run_filled(
-                                &sources,
-                                destinations,
-                                1,
-                                Some(fill_weights),
-                                (&mut fill as *mut FillWeights<'_>).cast(),
-                                &mut error,
-                            )
-                        };
+                        );
                         match status {
                             0 => return Ok(()),
                             2 => {}

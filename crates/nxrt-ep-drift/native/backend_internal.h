@@ -90,6 +90,7 @@ public:
     Run(input_ports, output_ports, input_ids, output_ids, inputs, outputs);
   }
   virtual bool SupportsSharedBatch() const { return false; }
+  virtual bool SupportsRetainedFill() const { return false; }
   // Runs graphs in order and waits for the results. False leaves every
   // executable and bound buffer ready for ordinary synchronous execution.
   virtual bool RunSharedBatch(std::span<const SharedGraphRun>) { return false; }
