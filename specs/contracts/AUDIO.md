@@ -15,6 +15,24 @@ Interleave channels in sample order at the byte boundary. Only complete
 sample frames may cross it. Honor the declared `prevent_clipping` policy.
 Reject unsupported encoding or processing combinations.
 
+### Rates and byte limits
+
+`sample_rate_hz` is the delivery rate. Optional positive integer
+`source_sample_rate_hz` defaults to it. For buffered delivery resample each
+channel from the source rate to the delivery rate before computing gain.
+Use the [planar resampler](../../crates/nxrt-engine/src/pipeline/audio.rs).
+Round the source frame count times the rate ratio to the nearest frame,
+with halves rounded up. Validate every input sample even when no frames
+remain. Streaming windows require matching rates because resampling each
+window independently would reset the filter and clock.
+
+Use `ProgramAudio::encoded_len(source_frames)` to plan admission.
+`ProgramAudio::encode(channels, planar, max_bytes)` checks the final byte
+count before conversion. Include all channels and the 44-byte header for
+WAV. The limit covers the encoded result. Scratch space and the source
+waveform are separate. With 64 stereo source frames at 48 kHz and PCM16
+delivery at 24 kHz, reserve 128 bytes for raw output or 172 for WAV.
+
 ### Sample conversion
 
 After resampling, use binary32 arithmetic. Raw float32 preserves finite

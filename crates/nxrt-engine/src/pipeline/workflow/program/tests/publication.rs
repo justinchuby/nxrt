@@ -104,7 +104,7 @@ fn atomic_streams() -> Result<()> {
     assert!(rt.run("duplex", inputs()?, ROOM, &cancelled).is_err());
     let audio = rt.audio("listen")?;
     let out = rt.run_revising("duplex", inputs()?, ROOM, &cancelled, tx(1), &mut sink)?;
-    let bytes = audio.encode(2, &out.values["a"].to_vec_f32())?;
+    let bytes = audio.encode(2, &out.values["a"].to_vec_f32(), 4)?;
     assert_eq!(
         bytes,
         [30719i16.to_le_bytes(), 15360i16.to_le_bytes()].concat()
