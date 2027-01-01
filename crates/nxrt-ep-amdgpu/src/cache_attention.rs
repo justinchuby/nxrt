@@ -25,7 +25,7 @@ use std::{ffi::c_void, sync::Arc};
 use crate::hip::{GraphApi, HipKernel, InvocationGraph, mask_conversion_grid, overlaps, ptr_arg};
 use crate::{
     attention::{self, MaskBinding},
-    closed::DOMAIN,
+    closed::{DOMAIN, Profile},
 };
 
 const OP: &str = "AttentionF16Cache";
@@ -192,8 +192,25 @@ pub(crate) fn matches(node: &Node) -> bool {
     node.domain() == DOMAIN && matches!(node.op_type.as_str(), OP | MASKED_OP | SHARED_FLASH)
 }
 
-pub(crate) fn is_masked(node: &Node) -> bool {
-    mask_binding(node).is_some() || is_mask_conversion(node)
+// Aggregate graph recording owns a shared conversion and its readers.
+// Only per-region recording has an exclusive raw-mask kernel.
+fn supports(profile: Profile, binding: Option<MaskBinding>) -> bool {
+    matches!(
+        (profile, binding),
+        (Profile::HipRtc, None)
+            | (Profile::Masked, Some(_))
+            | (Profile::Aggregate, Some(MaskBinding::Converted))
+    )
+}
+
+/// Check the physical mode before decoding a private call. The conversion
+/// and every BOOL reader have the same profile requirements.
+pub(crate) fn eligible(profile: Profile, node: &Node) -> bool {
+    if is_mask_conversion(node) {
+        supports(profile, Some(MaskBinding::Converted))
+    } else {
+        matches(node) && supports(profile, mask_binding(node))
+    }
 }
 
 pub(crate) fn mask_binding(node: &Node) -> Option<MaskBinding> {
@@ -322,7 +339,7 @@ fn plain_cast(graph: &Graph, from: ValueId, to: ValueId, src: DataType, dst: Dat
 }
 
 pub(crate) struct Fuse;
-pub(crate) struct MaskedFuse;
+pub(crate) struct MaskedFuse(pub(crate) Profile);
 
 impl OptimizationPass for MaskedFuse {
     fn name(&self) -> &str {
@@ -336,8 +353,13 @@ impl OptimizationPass for MaskedFuse {
     fn closed_replacements(&self, graph: &Graph) -> graph_rewrite::Result<Vec<ClosedReplacement>> {
         let session = MatchSession::new(graph)?;
         let mut planner = crate::closed::Planner::new(graph);
-        let mut proposals = select(graph, &session, Some(MaskBinding::Raw), &mut planner)?;
-        proposals.extend(shared_replacements(graph, &session, &mut planner)?);
+        let mut proposals = Vec::new();
+        if supports(self.0, Some(MaskBinding::Raw)) {
+            proposals = select(graph, &session, Some(MaskBinding::Raw), &mut planner)?;
+        }
+        if supports(self.0, Some(MaskBinding::Converted)) {
+            proposals.extend(shared_replacements(graph, &session, &mut planner)?);
+        }
         Ok(proposals)
     }
 }
@@ -851,6 +873,7 @@ pub(crate) fn retained_context_width(graph: &Graph, node: &Node) -> Result<Optio
 #[cfg(test)]
 mod tests {
     use super::*;
+    const MASKED: MaskedFuse = MaskedFuse(Profile::Masked);
     use nxrt_ir::{Attribute, Dim, NodeId};
 
     fn cast(graph: &mut Graph, input: ValueId, dtype: DataType) -> ValueId {
@@ -926,7 +949,7 @@ mod tests {
             let replacements = if kind == OP {
                 Fuse.closed_replacements(&graph)
             } else {
-                MaskedFuse.closed_replacements(&graph)
+                MASKED.closed_replacements(&graph)
             }
             .unwrap();
             assert_eq!(replacements.len(), if kind == SHARED_FLASH { 3 } else { 1 });
@@ -955,7 +978,19 @@ mod tests {
             for &id in &order {
                 let node = loaded.node(id);
                 assert!(!node.has_runtime_artifact());
-                assert_eq!(is_masked(node), kind != OP);
+                for (profile, allowed) in [
+                    (Profile::Disabled, false),
+                    (Profile::HipRtc, kind == OP),
+                    (Profile::Masked, kind != OP),
+                    (Profile::Aggregate, kind == SHARED_FLASH),
+                ] {
+                    assert_eq!(
+                        eligible(profile, node),
+                        allowed,
+                        "{profile:?} {}",
+                        node.op_type
+                    );
+                }
                 if is_mask_conversion(node) {
                     check_conversion(&loaded, node, 1).unwrap();
                     continue;
@@ -1061,7 +1096,7 @@ mod tests {
         let mut inputs = masked.node(attention).inputs().to_vec();
         inputs[3] = Some(mask);
         masked.set_node_inputs(attention, inputs);
-        assert!(MaskedFuse.closed_replacements(&masked).unwrap().is_empty());
+        assert!(MASKED.closed_replacements(&masked).unwrap().is_empty());
 
         let mut bad_output = graph.clone();
         let y = bad_output.outputs()[0];
@@ -1148,13 +1183,19 @@ mod tests {
     fn masked_flash_owns_the_closed_mask_program_and_exact_state_ports() {
         let (mut graph, raw, _, _, mask, kh) = masked_region(false);
         #[cfg(feature = "fusion-ablation")]
-        crate::closed::check_ablation(
+        crate::closed::check_profile_ablation(
             &graph,
             crate::fusion::Rules::AmdgpuFuseGraphMaskedF16CacheAttention,
-            1,
+            |profile| usize::from(profile == Profile::Masked),
+        );
+        assert!(
+            MaskedFuse(Profile::Aggregate)
+                .closed_replacements(&graph)
+                .unwrap()
+                .is_empty()
         );
         assert!(Fuse.closed_replacements(&graph).unwrap().is_empty());
-        let mut rewrites = MaskedFuse.closed_replacements(&graph).unwrap();
+        let mut rewrites = MASKED.closed_replacements(&graph).unwrap();
         assert_eq!(rewrites.len(), 1);
         let rewrite = rewrites.pop().unwrap();
         assert_eq!(rewrite.source_nodes.len(), 11);
@@ -1166,17 +1207,12 @@ mod tests {
         assert!(check_node(&graph, &rewrite.replacement, 1).is_err());
         let mut escaped = graph.clone();
         escaped.insert_output(3, kh);
-        assert!(MaskedFuse.closed_replacements(&escaped).unwrap().is_empty());
+        assert!(MASKED.closed_replacements(&escaped).unwrap().is_empty());
         let mut shared_mask = graph.clone();
         shared_mask.insert_output(3, mask);
-        assert!(
-            MaskedFuse
-                .closed_replacements(&shared_mask)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(MASKED.closed_replacements(&shared_mask).unwrap().is_empty());
         graph.value_mut(mask).set_dim(1, Dim::Static(3));
-        assert!(MaskedFuse.closed_replacements(&graph).unwrap().is_empty());
+        assert!(MASKED.closed_replacements(&graph).unwrap().is_empty());
     }
 
     #[test]
@@ -1190,7 +1226,7 @@ mod tests {
         );
         let inputs = graph.inputs().to_vec();
         let outputs = graph.outputs().to_vec();
-        let replacements = MaskedFuse.closed_replacements(&graph).unwrap();
+        let replacements = MASKED.closed_replacements(&graph).unwrap();
         let [converter, first, second] = replacements.as_slice() else {
             panic!("expected a conversion followed by two masked Flash regions");
         };
@@ -1278,7 +1314,7 @@ mod tests {
             .node_mut(call)
             .set_verified_function_specialization(tag);
         graph.set_opset_import(DOMAIN, 1);
-        for replacement in MaskedFuse.closed_replacements(&graph).unwrap() {
+        for replacement in MASKED.closed_replacements(&graph).unwrap() {
             let root = replacement.replacement.id();
             graph.replace_node(root, replacement.replacement);
             for id in replacement
@@ -1315,7 +1351,7 @@ mod tests {
         for value in [converted, mask, kh] {
             let mut escaped = graph.clone();
             escaped.insert_output(escaped.outputs().len(), value);
-            assert!(MaskedFuse.closed_replacements(&escaped).unwrap().is_empty());
+            assert!(MASKED.closed_replacements(&escaped).unwrap().is_empty());
         }
         let mut observed = graph.clone();
         let alias = observed.create_value(DataType::Bool, observed.value(mask).shape().to_vec());
@@ -1325,24 +1361,14 @@ mod tests {
             vec![Some(mask)],
             vec![alias],
         ));
-        assert!(
-            MaskedFuse
-                .closed_replacements(&observed)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(MASKED.closed_replacements(&observed).unwrap().is_empty());
         let mut mutated = graph.clone();
         mutated.remove_initializer(axes).unwrap();
         mutated.insert_input(mutated.inputs().len(), axes);
-        assert!(MaskedFuse.closed_replacements(&mutated).unwrap().is_empty());
+        assert!(MASKED.closed_replacements(&mutated).unwrap().is_empty());
         let mut wrong_shape = graph;
         wrong_shape.value_mut(mask).set_dim(2, Dim::Static(2));
-        assert!(
-            MaskedFuse
-                .closed_replacements(&wrong_shape)
-                .unwrap()
-                .is_empty()
-        );
+        assert!(MASKED.closed_replacements(&wrong_shape).unwrap().is_empty());
     }
 
     #[test]

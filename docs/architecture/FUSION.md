@@ -3482,10 +3482,20 @@ path. Aggregate takes precedence over masked-only, then HIPRTC.
 The catalog must match the union of private passes across these modes.
 For each rule, compare the active list with that exact rule disabled.
 Check sibling order, source membership, ordered ports, proposal counts
-and skips. Reconstruct the disjoint calls together before ONNX reload.
+and skips. Resolve overlaps separately for both arms because disabling
+a rule may expose another candidate. Reload each arm from ONNX and
+check public port order and the named inputs and outputs of every
+surviving private call, including absent and repeated slots.
 The paired Q8 FFN route needs the preceding residual calls, and shared
 mask conversion needs both readers. Recheck the live revision and
 operator contracts without runtime artifacts.
+
+Cache attention uses the same mode restrictions during proposal,
+graph claim and kernel binding. HIPRTC takes unmasked calls only.
+Per-region recording accepts an exclusive raw mask or a shared
+conversion with its readers. Aggregate recording accepts only the
+converted form. A raw-only fixture must produce no aggregate proposal.
+Mode eligibility still requires separate live tensor and fanout checks.
 
 These fixtures count zero applied changes. Strict Device partition
 admission, owned packed routing, HIP execution parity and steady-state

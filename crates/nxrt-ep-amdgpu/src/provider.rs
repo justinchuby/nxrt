@@ -205,6 +205,25 @@ impl AmdGpuExecutionProvider {
         })
     }
 
+    fn closed_profile(&self) -> crate::closed::Profile {
+        crate::closed::Profile::select(
+            self.governed.is_some(),
+            self.masked_flash_aggregate,
+            self.masked_flash_graph,
+            self.hiprtc.is_ok(),
+        )
+    }
+
+    // Aggregate-only corridor members have already been handled. A
+    // recording factory cannot accept ordinary eager leaves here.
+    fn admits_leaf(&self, node: &Node) -> bool {
+        if cache_attention::matches(node) || cache_attention::is_mask_conversion(node) {
+            cache_attention::eligible(self.closed_profile(), node)
+        } else {
+            !self.masked_flash_graph
+        }
+    }
+
     fn hip_kernel(
         &self,
         module: &OnceLock<Result<Arc<HipKernel>>>,
@@ -521,12 +540,7 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
     }
 
     fn custom_passes(&self) -> Vec<Box<dyn nxrt_ir::graph_rewrite::OptimizationPass>> {
-        let profile = crate::closed::Profile::select(
-            self.governed.is_some(),
-            self.masked_flash_aggregate,
-            self.masked_flash_graph,
-            self.hiprtc.is_ok(),
-        );
+        let profile = self.closed_profile();
         #[cfg(feature = "fusion-ablation")]
         let passes = profile.controlled(&self.ablation);
         #[cfg(not(feature = "fusion-ablation"))]
@@ -598,10 +612,10 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 claims.push(node.id());
                 continue;
             }
-            if self.masked_flash_graph && !cache_attention::is_masked(node) {
+            if !self.admits_leaf(node) {
                 continue;
             }
-            if self.masked_flash_graph && cache_attention::is_mask_conversion(node) {
+            if cache_attention::is_mask_conversion(node) {
                 cache_attention::check_conversion(graph, node, opset)?;
                 claims.push(node.id());
             } else if rotary_phase::matches(node) {
@@ -866,10 +880,12 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
                 retained,
             }));
         }
-        if self.masked_flash_graph != cache_attention::is_masked(request.node) {
-            return Err(EpError::KernelFailed(
-                "AMD masked Flash requires its graph-only Device factory; other operators cannot run eagerly in that factory".into(),
-            ));
+        if !self.admits_leaf(request.node) {
+            return Err(EpError::KernelFailed(format!(
+                "AMD GPU {} is incompatible with {:?} recording. Use HIPRTC for unmasked attention, amdgpu.masked_flash_graph=1 for raw masks or aggregate recording with shared converted masks",
+                request.node.op_type,
+                self.closed_profile()
+            )));
         }
         if cache_attention::is_mask_conversion(request.node) {
             cache_attention::check_conversion(request.graph, request.node, opset)?;
@@ -901,11 +917,6 @@ impl ExecutionProvider for AmdGpuExecutionProvider {
         if cache_attention::matches(request.node) {
             let spec = cache_attention::check_node(request.graph, request.node, opset)?;
             if let Some(binding) = cache_attention::mask_binding(request.node) {
-                if self.masked_flash_aggregate && binding != attention::MaskBinding::Converted {
-                    return Err(EpError::KernelFailed(
-                        "AMD aggregate Flash requires closed Flash regions with a shared converted mask; use amdgpu.masked_flash_graph=1 for exclusive mask regions".into(),
-                    ));
-                }
                 let context_width = if self.masked_flash_aggregate {
                     cache_attention::retained_context_width(request.graph, request.node)?
                 } else {
