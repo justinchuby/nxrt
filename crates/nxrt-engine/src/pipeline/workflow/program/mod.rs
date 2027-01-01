@@ -451,6 +451,34 @@ impl StepBindings {
     }
 }
 impl ProgramRuntime {
+    pub(crate) fn greedy_token(&self, entry: &str, logits: &Tensor) -> Result<Option<u32>> {
+        if self.strategy != Strategy::Specialize
+            || self.placements.is_empty()
+            || nxrt_ir::sample_logits::single_row_vocab(&logits.shape).is_none()
+            || logits.dtype != DataType::Float32
+        {
+            return Ok(None);
+        }
+        let plan = self.resolved.program(entry)?;
+        let [
+            Instruction::Invoke {
+                component, outputs, ..
+            },
+            tail @ ..,
+        ] = plan.body.as_slice()
+        else {
+            return Ok(None);
+        };
+        if !tail.iter().all(|op| matches!(op, Instruction::Emit { value: Some(value), .. } if outputs.contains(value))) {
+            return Ok(None);
+        }
+        let key = &self.resolved.components()[component.0].0;
+        match self.placements.get(key) {
+            Some(owner) => owner.greedy_token(logits),
+            None => Ok(None),
+        }
+    }
+
     /// Explicit provider assignments committed for the selected graph sessions.
     pub fn component_providers(&self) -> Names<String> {
         self.placements

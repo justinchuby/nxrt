@@ -90,6 +90,13 @@ pub trait HostPlacementRun: Send + Sync {
         None
     }
 
+    /// Reduce one dense FP32 row on its producing provider. Return the
+    /// lowest maximal token, rejecting any nonfinite score. Decline with
+    /// None if unavailable. Never modify the input or advance model state.
+    fn greedy_token(&self, _logits: &nxrt_session::Tensor) -> anyhow::Result<Option<u32>> {
+        Ok(None)
+    }
+
     /// Optional shared occupancy for placements combining concurrent rows.
     fn active_decoders(&self) -> Option<&std::sync::atomic::AtomicUsize> {
         None
