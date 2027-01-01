@@ -292,11 +292,14 @@ impl<'a> Builder<'a> {
     }
 
     pub(crate) fn softmax(&mut self, input: Value) -> Result<Value> {
-        let softmax = entry(self.api.table().softmax, "softmax")?;
-        self.value("softmax", input.shape, |handle, out, error| {
-            // SAFETY: the operand belongs to this builder.
-            unsafe { softmax(handle, input.id, out, error) }
-        })
+        // Match graph lowering for masked rows, including a leading
+        // block of negative infinities followed by finite candidates.
+        let shape = input.shape;
+        let maximum = self.reduce(input, ReductionPrimitive::Maximum, 1 << 3)?;
+        let centered = self.elementwise(ElementwiseOperation::Sub, input, maximum, shape)?;
+        let weights = self.unary(centered, UnaryPrimitive::Exp)?;
+        let sum = self.reduce(weights, ReductionPrimitive::Sum, 1 << 3)?;
+        self.elementwise(ElementwiseOperation::Div, weights, sum, shape)
     }
 
     fn channel_mean(&mut self, input: Value) -> Result<Value> {
