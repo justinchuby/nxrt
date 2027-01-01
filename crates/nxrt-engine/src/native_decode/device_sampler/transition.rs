@@ -1,6 +1,7 @@
 //! Bind selection or verification directly to the forward's terminal score edge.
 use super::super::cpu::NativeCpuSelection;
 use super::*;
+use crate::native_speculative::dynamic_k::DynamicDraftWidth;
 use nxrt_ir::{Attribute, static_shape};
 use nxrt_mobius::{
     builder::{GraphBuilder, Input, Limits},
@@ -13,6 +14,25 @@ pub(in super::super) const TOKEN: &str = "__nxrt_selection_id";
 #[derive(Default)]
 pub(super) struct Cache {
     profiles: Vec<(super::verify::Plan, Option<InferenceSession>)>,
+}
+
+impl Cache {
+    fn get_or_compile(
+        &mut self,
+        plan: super::verify::Plan,
+        compile: impl FnOnce() -> Option<InferenceSession>,
+    ) -> Option<&mut InferenceSession> {
+        if let Some(slot) = self.profiles.iter().position(|(p, _)| *p == plan) {
+            return self.profiles[slot].1.as_mut();
+        }
+        let compiled = compile();
+        // A plain cooldown step must not evict an adaptive verification width.
+        if self.profiles.len() == DynamicDraftWidth::MAX_RUNGS + 1 {
+            self.profiles.remove(0);
+        }
+        self.profiles.push((plan, compiled));
+        self.profiles.last_mut()?.1.as_mut()
+    }
 }
 
 pub(in super::super) fn selector(
@@ -279,10 +299,8 @@ impl DeviceLogitsSampler {
             presence_slots,
             policy,
         };
-        let slot = if let Some(i) = cache.profiles.iter().position(|(p, _)| *p == plan) {
-            i
-        } else {
-            let compiled = compile(source, session, port, plan)
+        let Some(s) = cache.get_or_compile(plan, || {
+            compile(source, session, port, plan)
                 .and_then(|s| {
                     anyhow::ensure!(
                         admits(&s),
@@ -291,14 +309,8 @@ impl DeviceLogitsSampler {
                     Ok(s)
                 })
                 .map_err(|err| tracing::debug!(%err,"provider declined joined selection"))
-                .ok();
-            if cache.profiles.len() == 3 {
-                cache.profiles.remove(0);
-            }
-            cache.profiles.push((plan, compiled));
-            cache.profiles.len() - 1
-        };
-        let Some(s) = cache.profiles[slot].1.as_mut() else {
+                .ok()
+        }) else {
             return Ok(None);
         };
         let mut args = Vec::new();
@@ -370,6 +382,38 @@ impl super::super::NativeDecodeSession {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn cooldown_keeps_all_verifier_profiles_and_bounds_other_policies() {
+        let mut cache = Cache::default();
+        let mut misses = 0;
+        let mut probe = |rows, vocab| {
+            let plan = super::super::verify::Plan {
+                rows,
+                vocab,
+                presence_slots: 0,
+                policy: None,
+            };
+            // Declined profiles follow the same cache path without a device.
+            assert!(
+                cache
+                    .get_or_compile(plan, || {
+                        misses += 1;
+                        None
+                    })
+                    .is_none()
+            );
+            misses
+        };
+        for (i, rows) in [4, 5, 2, 1].into_iter().enumerate() {
+            assert_eq!(probe(rows, 32), i + 1);
+        }
+        for rows in [4, 5, 2, 1] {
+            assert_eq!(probe(rows, 32), 4);
+        }
+        assert_eq!(probe(4, 64), 5);
+        assert_eq!(probe(4, 32), 6);
+    }
+
     fn check(prepare: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
         let policy = Categorical {
             temperature: 0.75,

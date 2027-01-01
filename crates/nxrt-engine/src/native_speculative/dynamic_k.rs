@@ -30,13 +30,16 @@ pub(crate) struct DynamicDraftWidth {
 }
 
 impl DynamicDraftWidth {
+    pub(crate) const MAX_RUNGS: usize = 3;
+
     /// Discrete adaptive draft-width ladder for `max_k`: `[1, min(3, max_k), max_k]`
     /// sorted and deduplicated. Both runtime transitions and startup warmup derive
     /// their verify widths from this single source of truth.
     fn rungs(max_k: usize) -> Vec<usize> {
         let max_k = max_k.max(1);
-        let mut rungs = Vec::with_capacity(3);
-        for candidate in [1usize, max_k.min(3), max_k] {
+        let candidates: [usize; Self::MAX_RUNGS] = [1, max_k.min(3), max_k];
+        let mut rungs = Vec::with_capacity(candidates.len());
+        for candidate in candidates {
             if !rungs.contains(&candidate) {
                 rungs.push(candidate);
             }
