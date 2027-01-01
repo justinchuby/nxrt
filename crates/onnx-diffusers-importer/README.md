@@ -1100,6 +1100,22 @@ with one for valid positions. For `use_latent_condition`, also provide
 and zeros at padded frames. Text encoding, integration and audio decoding
 remain external.
 
+### V3 video sampling programs
+
+The CogVideoX, Wan 2.1 and distilled HunyuanVideo importers publish
+`seeded` and `supplied` programs sharing the same components. Select the
+first for a UINT64 scalar seed or the second for explicit FP32 latent noise.
+Each program returns `video`. Its same-name projection exposes that output
+as `rgb_tchw_01` for ordered RGB frames. The CLI writes a PNG directory or,
+with an explicit playback rate, an MP4 file.
+
+Text packages also expose `seeded_prompts` and `supplied_prompts`. For
+example, use `app.prompts("seeded_prompts")?.encode("a kite", None)?`
+to prepare the token inputs for the seeded projection, then add `seed`.
+Single-row programs accept only positive text. Paired programs tokenize
+the negative prompt first, using the empty string when omitted. The
+tensor program remains usable without the prompt adapter.
+
 ### Wan 2.1 sampling from text or precomputed UMT5 states
 
 The CLI accepts the latent frame count alongside the latent height and width.
@@ -1497,8 +1513,8 @@ noise and step controls as the precomputed caption workflow apply.
 
 ### CogVideoX sampling with precomputed captions
 
-`import_conditioned_video(root, latent_frames, admission, options)` builds a
-single inference metadata workflow for CogVideoX-2B. Set batch to one,
+`import_conditioned_video(root, latent_frames, admission, options)` builds
+the two sampling programs for CogVideoX-2B. Set batch to one,
 supply both latent dimensions and an odd latent frame count, and use
 `NoiseInput::Supplied`. For example, three latent frames at 12 by 16
 produce nine 96 by 128 RGB frames. The output budget covers all nine frames.

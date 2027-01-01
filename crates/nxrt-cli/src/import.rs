@@ -429,12 +429,13 @@ impl DiffusionArgs {
             // The serialized fast UMT5 tokenizer exceeds the CLIP JSON budget.
             let mut options = options;
             options.config_limits.max_config_bytes = 32 << 20;
-            onnx_diffusers_importer::import_text_video(
+            let product = onnx_diffusers_importer::import_text_video(
                 source,
                 frames.get(),
                 mapping_budget(),
                 options,
-            )?
+            )?;
+            return nxrt_model_io::program::write(&product, dir, format, mode);
         } else if let Some(control) = self.controlnet_dir {
             onnx_diffusers_importer::import_controlnet(source, &control, mapping_budget(), options)?
         } else if let Some(motion) = self.motion_dir {

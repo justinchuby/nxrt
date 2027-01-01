@@ -177,6 +177,115 @@ fn video_fixture(text: usize) -> Result<TempDir> {
     Ok(tmp)
 }
 
+use nxrt_engine::application::{ApplicationModel, Argument, Tensor as Native, TensorEntry};
+use nxrt_metadata::program::Names;
+
+pub(super) struct Clip {
+    direct: ApplicationModel,
+    archived: ApplicationModel,
+    entry: String,
+    calls: Names<usize>,
+}
+impl Clip {
+    pub(super) fn open(
+        root: &std::path::Path,
+        product: nxrt_model_io::program::Product,
+        entry: &str,
+    ) -> Result<Self> {
+        check_components(&product);
+        let path = root.join("clip.nxrtpackage");
+        nxrt_model_io::program::write(
+            &product,
+            &path,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+        let direct = ApplicationModel::from_product(
+            &product,
+            Default::default(),
+            Some(TensorEntry::Program(entry.into())),
+        )?;
+        let archived = ApplicationModel::open_tensors(
+            &path,
+            Default::default(),
+            TensorEntry::Projection(entry.into()),
+        )?;
+        let calls = product
+            .metadata()
+            .unwrap()
+            .components()
+            .iter()
+            .map(|(key, _)| (key.clone(), 0))
+            .collect();
+        Ok(Self {
+            direct,
+            archived,
+            entry: entry.into(),
+            calls,
+        })
+    }
+    fn prompt(&self, text: &str, negative: Option<&str>) -> Result<Names<Native>> {
+        self.archived
+            .prompts(&format!("{}_prompts", self.entry))?
+            .encode(text, negative)?
+            .into_iter()
+            .map(|(name, arg)| {
+                let Argument::Tensor(t) = arg else {
+                    panic!("expected token tensor")
+                };
+                Ok((name, t))
+            })
+            .collect()
+    }
+    pub(super) fn render(&mut self, args: Names<Native>, shape: [usize; 4]) -> Result<Vec<f32>> {
+        let budget = || nxrt_engine::pipeline::program::Budget {
+            instructions: 1024,
+            events: 0,
+            bytes: 32 << 20,
+        };
+        let result = self.archived.call(
+            &TensorEntry::Projection(self.entry.clone()),
+            args.clone(),
+            budget(),
+            &|| false,
+        )?;
+        let direct = self.direct.call(
+            &TensorEntry::Program(self.entry.clone()),
+            args,
+            budget(),
+            &|| false,
+        )?;
+        assert_eq!(result.invocations, direct.invocations);
+        assert_eq!(self.calls.len(), result.invocations.len());
+        for (n, count) in self.calls.values_mut().zip(result.invocations) {
+            *n = count;
+        }
+        let video = &result.values["rgb_tchw_01"];
+        assert_eq!(video.shape, shape);
+        let data = video.to_vec_f32();
+        assert_eq!(data, direct.values["video"].to_vec_f32());
+        assert!(data.iter().all(|x| (0.0..=1.0).contains(x)));
+        Ok(data)
+    }
+    pub(super) fn component_invocations(&self) -> &Names<usize> {
+        &self.calls
+    }
+}
+fn conditioned(n: usize, dims: &[usize], steps: i64) -> Result<Names<Native>> {
+    Ok([
+        (
+            "noise".into(),
+            Native::from_f32(dims, &distinct_weights("noise", n))?,
+        ),
+        (
+            "encoder_hidden_states".into(),
+            Native::from_f32(&[2, 3, 10], &distinct_weights("text", 60))?,
+        ),
+        ("steps".into(), Native::from_i64(&[], &[steps])?),
+    ]
+    .into())
+}
+
 #[test]
 fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
     let tmp = video_fixture(10)?;
@@ -190,22 +299,8 @@ fn video_caption_sampling_and_decode_share_one_request() -> Result<()> {
         import_conditioned_video(root, 3, Arc::new(Admission), o)
     };
     assert!(import(159).is_err());
-    let mut engine = package(root, import(160)?)?;
-    let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-        .with_input(
-            "noise",
-            Tensor::from_slice_f32(&distinct_weights("noise", 48), &[1, 3, 2, 2, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&distinct_weights("text", 60), &[2, 3, 10])?,
-        )
-        .with_input("steps", Tensor::from_slice_i64(&[2], &[])?);
-    let result = engine.run_pipeline_outputs(req)?;
-    let video = result.aggregate("video").unwrap();
-    assert_eq!(video.shape(), &[5, 3, 4, 8]);
-    let data = video.to_vec_f32()?;
-    assert!(data.iter().all(|x| (0.0..=1.0).contains(x)));
+    let mut engine = Clip::open(root, import(160)?, "supplied")?;
+    let data = engine.render(conditioned(48, &[1, 3, 2, 2, 4], 2)?, [5, 3, 4, 8])?;
     // Diffusers 0.44.0 FP32, two trailing DDIM steps with CFG 3.
     // Pixel (0, 1) from all three channels across the causal boundary.
     for (c, reference) in [
@@ -253,18 +348,18 @@ fn video_caption_prompt_runs_once_before_guided_sampling() -> Result<()> {
     o.latent_width = Some(4);
     o.max_output_pixels = 160;
     o.guidance_scale = Some(3.);
-    let mut engine = package(root, import_diffusers(root, Arc::new(Admission), o)?)?;
-    let run = |engine: &mut Engine, text: &str, negative: &str| -> Result<_> {
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
-                .with_negative_prompt(negative)
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&distinct_weights("noise", 48), &[1, 3, 2, 2, 4])?,
-                );
-        let result = engine.run_pipeline_outputs(req)?;
-        let video = result.aggregate("video").unwrap();
-        assert_eq!(video.shape(), &[5, 3, 4, 8]);
+    let DiffusersExport::Program(model) = crate::import_diffusers(root, Arc::new(Admission), o)?
+    else {
+        panic!("expected video program")
+    };
+    let mut engine = Clip::open(root, *model, "supplied")?;
+    let run = |engine: &mut Clip, text: &str, negative: &str| -> Result<_> {
+        let mut args = engine.prompt(text, Some(negative))?;
+        args.insert(
+            "noise".into(),
+            Native::from_f32(&[1, 3, 2, 2, 4], &distinct_weights("noise", 48))?,
+        );
+        let data = engine.render(args, [5, 3, 4, 8])?;
         let calls = engine.component_invocations();
         for key in ["t5", "vae"] {
             assert_eq!(calls[key], 1);
@@ -272,7 +367,7 @@ fn video_caption_prompt_runs_once_before_guided_sampling() -> Result<()> {
         for key in ["transformer", "guidance"] {
             assert_eq!(calls[key], 2);
         }
-        Ok(video.to_vec_f32()?)
+        Ok(data)
     };
     let a = run(&mut engine, "a", "b")?;
     // Transformers T5EncoderModel without a padding mask on [[4,1,0],[3,1,0]],
@@ -304,26 +399,20 @@ fn video_caption_seed_uses_checkpoint_grid_and_explicit_clip_length() -> Result<
         import_text_video(root, frames, Arc::new(Admission), o)
     };
     assert!(import(2).is_err());
-    let mut engine = package(root, import(1)?)?;
+    let mut engine = Clip::open(root, import(1)?, "seeded")?;
+    assert!(engine.prompt("ab", Some("b")).is_err());
     let mut render = |seed: u64| -> Result<_> {
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text("ab".into())))
-                .with_input(
-                    "seed",
-                    Tensor::from_raw_bytes(
-                        seed.to_le_bytes().to_vec(),
-                        &[],
-                        nxrt_model_io::DataType::Uint64,
-                    )?,
-                );
-        let output = engine.run_pipeline_outputs(req)?;
-        let video = output.aggregate("video").unwrap();
-        assert_eq!(video.shape(), &[1, 3, 8, 12]);
+        let mut args = engine.prompt("ab", None)?;
+        args.insert(
+            "seed".into(),
+            Native::from_raw(nxrt_ir::DataType::Uint64, vec![], &seed.to_le_bytes())?,
+        );
+        let data = engine.render(args, [1, 3, 8, 12])?;
         let calls = engine.component_invocations();
         assert_eq!(calls["draw_noise"], 1);
         assert_eq!(calls["t5"], 1);
         assert!(!calls.contains_key("guidance"));
-        Ok(video.to_vec_f32()?)
+        Ok(data)
     };
     let first = render(42)?;
     assert_ne!(first, render(43)?);
@@ -500,25 +589,9 @@ fn wan_sampling_replays_with_request_local_history() -> Result<()> {
     assert!(import(640).is_err());
     wan_scheduler(root, 2);
     assert!(import(639).is_err());
-    let mut engine = package(root, import(640)?)?;
-    let render = |engine: &mut Engine, steps: i64| -> Result<Vec<f32>> {
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&distinct_weights("noise", 32), &[1, 2, 2, 2, 4])?,
-                )
-                .with_input(
-                    "encoder_hidden_states",
-                    Tensor::from_slice_f32(&distinct_weights("text", 60), &[2, 3, 10])?,
-                )
-                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
-        let result = engine.run_pipeline_outputs(req)?;
-        let video = result.aggregate("video").unwrap();
-        assert_eq!(video.shape(), &[5, 3, 8, 16]);
-        let data = video.to_vec_f32()?;
-        assert!(data.iter().all(|x| (0.0..=1.0).contains(x)));
-        Ok(data)
+    let mut engine = Clip::open(root, import(640)?, "supplied")?;
+    let render = |engine: &mut Clip, steps: i64| {
+        engine.render(conditioned(32, &[1, 2, 2, 2, 4], steps)?, [5, 3, 8, 16])
     };
     let first = render(&mut engine, 3)?;
     // Diffusers 0.44 FP32, CFG 3 and three UniPC steps. Check each frame
@@ -551,8 +624,7 @@ fn wan_sampling_replays_with_request_local_history() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
+fn wan_prompt_fixture() -> Result<TempDir> {
     let tmp = wan_fixture(32);
     let root = tmp.path();
     let flow = flow_text_snapshot()?;
@@ -570,30 +642,36 @@ fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
     cfg["architectures"] = json!(["UMT5EncoderModel"]);
     cfg["feed_forward_proj"] = json!("relu");
     write(root, file, cfg);
+    Ok(tmp)
+}
+#[test]
+fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
+    let tmp = wan_prompt_fixture()?;
+    let root = tmp.path();
     let mut o = media_options(NoiseInput::Supplied, 1, 2);
     o.t5_tokens = std::num::NonZeroUsize::new(3);
     o.latent_height = Some(2);
     o.latent_width = Some(4);
     o.max_output_pixels = 640;
     o.guidance_scale = Some(3.);
-    let mut engine = package(root, import_text_video(root, 2, Arc::new(Admission), o)?)?;
+    let mut engine = Clip::open(
+        root,
+        import_text_video(root, 2, Arc::new(Admission), o)?,
+        "supplied",
+    )?;
     let mut run = |text: &str| -> Result<_> {
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::Text(text.into())))
-                .with_negative_prompt("b")
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&distinct_weights("noise", 32), &[1, 2, 2, 2, 4])?,
-                );
-        let result = engine.run_pipeline_outputs(req)?;
-        let video = result.aggregate("video").unwrap();
-        assert_eq!(video.shape(), &[5, 3, 8, 16]);
+        let mut args = engine.prompt(text, Some("b"))?;
+        args.insert(
+            "noise".into(),
+            Native::from_f32(&[1, 2, 2, 2, 4], &distinct_weights("noise", 32))?,
+        );
+        let data = engine.render(args, [5, 3, 8, 16])?;
         let calls = engine.component_invocations();
         for key in ["padding", "t5", "mask_caption", "vae"] {
             assert_eq!(calls[key], 1);
         }
         assert_eq!(calls["transformer"], 2);
-        Ok(video.to_vec_f32()?)
+        Ok(data)
     };
     let first = run("a")?;
     // Transformers UMT5 on [[4,1,0],[3,1,0]] with masked keys and zeroed
@@ -781,5 +859,132 @@ fn hunyuan_video_decoder_matches_frame_prefix_attention_and_replicated_edges() -
     cfg["temporal_compression_ratio"] = json!(2);
     write(&dir, "config.json", cfg);
     assert!(import(2).is_err());
+    Ok(())
+}
+
+#[test]
+fn video_programs_survive_relocation() -> Result<()> {
+    const REOPEN: &str = "NXRT_TEST_VIDEO_REOPEN";
+    const PROFILES: [&str; 3] = ["cog", "wan", "distilled"];
+    const ENTRIES: [&str; 2] = ["seeded", "supplied"];
+    fn evaluate(
+        mut model: ApplicationModel,
+        profile: &str,
+        entry: &str,
+        key: &str,
+    ) -> Result<Vec<u8>> {
+        let mut args = if profile == "distilled" {
+            [
+                (
+                    "encoder_hidden_states".into(),
+                    Argument::Tensor(Native::from_f32(&[1, 3, 10], &values(30))?),
+                ),
+                (
+                    "pooled_projections".into(),
+                    Argument::Tensor(Native::from_f32(&[1, 8], &values(8))?),
+                ),
+            ]
+            .into()
+        } else {
+            model
+                .prompts(&format!("{entry}_prompts"))?
+                .encode("a", Some("b"))?
+        };
+        if entry == "seeded" {
+            args.insert(
+                "seed".into(),
+                Argument::Tensor(Native::from_raw(
+                    nxrt_ir::DataType::Uint64,
+                    vec![],
+                    &42u64.to_le_bytes(),
+                )?),
+            );
+        } else {
+            let shape = match profile {
+                "cog" => [1, 3, 2, 2, 4],
+                "wan" => [1, 2, 2, 2, 4],
+                _ => [1, 2, 2, 4, 4],
+            };
+            args.insert(
+                "noise".into(),
+                Argument::Tensor(Native::from_f32(&shape, &values(shape.iter().product()))?),
+            );
+        }
+        Ok(model.run(args)?[key]
+            .to_vec_f32()
+            .into_iter()
+            .flat_map(f32::to_le_bytes)
+            .collect())
+    }
+    if let Some(dir) = std::env::var_os(REOPEN) {
+        let dir = std::path::Path::new(&dir);
+        for profile in PROFILES {
+            for entry in ENTRIES {
+                let app = ApplicationModel::open_tensors(
+                    &dir.join(format!("{profile}.nxrtpackage")),
+                    Default::default(),
+                    TensorEntry::Projection(entry.into()),
+                )?;
+                let actual = evaluate(app, profile, entry, "rgb_tchw_01")?;
+                let expected = fs::read(dir.join(format!("{profile}.{entry}.rgb")))?;
+                assert!(
+                    actual == expected,
+                    "different {profile} {entry} pixels after relocation"
+                );
+            }
+        }
+        println!("verified relocated video programs");
+        return Ok(());
+    }
+    let dir = tempdir()?;
+    for profile in PROFILES {
+        let (source, frames, height) = match profile {
+            "cog" => (prompt_fixture()?, 3, 2),
+            "wan" => (wan_prompt_fixture()?, 2, 2),
+            _ => (super::joint_video::distilled_fixture()?, 2, 4),
+        };
+        let root = source.path();
+        let mut o = media_options(NoiseInput::Supplied, 1, 2);
+        o.latent_height = Some(height);
+        o.latent_width = Some(4);
+        o.max_output_pixels = 1280;
+        if profile != "cog" {
+            o.t5_tokens = std::num::NonZeroUsize::new(3);
+        }
+        let product = if profile == "distilled" {
+            import_conditioned_video(root, frames, Arc::new(Admission), o)?
+        } else {
+            o.guidance_scale = Some(3.);
+            import_text_video(root, frames, Arc::new(Admission), o)?
+        };
+        check_components(&product);
+        let archive = root.join("clip.nxrtpackage");
+        nxrt_model_io::program::write(
+            &product,
+            &archive,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+        fs::rename(archive, dir.path().join(format!("{profile}.nxrtpackage")))?;
+        for entry in ENTRIES {
+            let app = ApplicationModel::from_product(
+                &product,
+                Default::default(),
+                Some(TensorEntry::Program(entry.into())),
+            )?;
+            let bytes = evaluate(app, profile, entry, "video")?;
+            fs::write(dir.path().join(format!("{profile}.{entry}.rgb")), bytes)?;
+        }
+    }
+    let child = std::process::Command::new(std::env::current_exe()?)
+        .args(["video_programs_survive_relocation", "--nocapture"])
+        .env(REOPEN, dir.path())
+        .output()?;
+    let stdout = String::from_utf8_lossy(&child.stdout);
+    assert!(
+        child.status.success() && stdout.contains("verified relocated video programs"),
+        "{stdout}\n{}",
+        String::from_utf8_lossy(&child.stderr)
+    );
     Ok(())
 }

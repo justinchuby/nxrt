@@ -215,3 +215,48 @@ pub(super) fn denoise(
 
     Ok(final_state["state"].clone())
 }
+
+pub(super) fn initial_noise(
+    body: &mut Body,
+    parts: &Components,
+    seeded: bool,
+    source: Value,
+) -> Result<Value, MetadataError> {
+    if !seeded {
+        return Ok(source);
+    }
+    Ok(body.invoke(
+        &parts["draw_noise"],
+        bind([("seed", &source)]),
+        ["samples".into()],
+    )?["samples"]
+        .clone())
+}
+
+pub(super) fn guidance_input(
+    body: &mut Body,
+    scale: &serde_json::Number,
+) -> Result<Value, MetadataError> {
+    body.input_spec(
+        "guidance_scale",
+        Input {
+            dtype: Dtype::Float32,
+            shape: vec![],
+            default: Some(Scalar::Number(scale.clone())),
+            present_as: None,
+        },
+    )
+}
+
+pub(super) fn checked_scale(
+    body: &mut Body,
+    parts: &Components,
+    scale: &Value,
+) -> Result<Value, MetadataError> {
+    Ok(body.invoke(
+        &parts["finite_guidance"],
+        bind([("guidance_scale", scale)]),
+        ["scale".into()],
+    )?["scale"]
+        .clone())
+}

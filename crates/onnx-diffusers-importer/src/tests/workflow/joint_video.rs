@@ -682,8 +682,7 @@ fn video_config() -> serde_json::Value {
         "text_embed_dim":10,"rope_theta":256.0,"rope_axes_dim":[4,2,2]
     })
 }
-#[test]
-fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
+pub(super) fn distilled_fixture() -> Result<TempDir> {
     let tmp = tempdir()?;
     let root = tmp.path();
     super::volume::grouped_fixture(&root.join("vae"));
@@ -704,6 +703,12 @@ fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
         "scheduler/scheduler_config.json",
         json!({"_class_name":"FlowMatchEulerDiscreteScheduler","num_train_timesteps":1000,"shift":7.,"use_dynamic_shifting":false}),
     );
+    Ok(tmp)
+}
+#[test]
+fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
+    let tmp = distilled_fixture()?;
+    let root = tmp.path();
     let import = |budget| {
         let mut o = media_options(NoiseInput::Supplied, 1, 2);
         o.t5_tokens = std::num::NonZeroUsize::new(3);
@@ -713,7 +718,8 @@ fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
         import_conditioned_video(root, 2, Arc::new(Admission), o)
     };
     assert!(import(1279).is_err());
-    let mut engine = package(root, import(1280)?)?;
+    use nxrt_engine::application::Tensor as Native;
+    let mut engine = super::volume::Clip::open(root, import(1280)?, "supplied")?;
     // Diffusers 0.44.0, explicit unit sigmas, shift 7. Model time and
     // distilled guidance both use training units. Green channel at (3,4).
     for (steps, scale, expected) in [
@@ -733,29 +739,25 @@ fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
             [0.38817444, 0.38828138, 0.38851768, 0.3887446, 0.38890195],
         ),
     ] {
-        let mut req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
-                )
-                .with_input(
-                    "encoder_hidden_states",
-                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-                )
-                .with_input(
-                    "pooled_projections",
-                    Tensor::from_slice_f32(&values(8), &[1, 8])?,
-                );
+        let mut args = nxrt_metadata::program::Names::from([
+            (
+                "noise".into(),
+                Native::from_f32(&[1, 2, 2, 4, 4], &values(64))?,
+            ),
+            (
+                "encoder_hidden_states".into(),
+                Native::from_f32(&[1, 3, 10], &values(30))?,
+            ),
+            (
+                "pooled_projections".into(),
+                Native::from_f32(&[1, 8], &values(8))?,
+            ),
+        ]);
         if let Some(v) = scale {
-            req = req
-                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?)
-                .with_input("guidance_scale", Tensor::from_slice_f32(&[v], &[])?);
+            args.insert("steps".into(), Native::from_i64(&[], &[steps])?);
+            args.insert("guidance_scale".into(), Native::from_f32(&[], &[v])?);
         }
-        let out = engine.run_pipeline_outputs(req)?;
-        let y = out.aggregate("video").unwrap();
-        assert_eq!(y.shape(), &[5, 3, 16, 16]);
-        let data = y.to_vec_f32()?;
+        let data = engine.render(args, [5, 3, 16, 16])?;
         for (frame, v) in expected.into_iter().enumerate() {
             let actual = data[(3 * frame + 1) * 256 + 52];
             assert!(
@@ -764,7 +766,7 @@ fn hunyuan_distilled_flow_runs_once_per_step() -> Result<()> {
             );
         }
         let calls = engine.component_invocations();
-        assert_eq!(calls["transformer"], steps as u64);
+        assert_eq!(calls["transformer"], steps as usize);
         for name in ["sampling_grid", "distill", "vae"] {
             assert_eq!(calls[name], 1);
         }
