@@ -11,6 +11,7 @@ ship a driver, grant access to assets or certify an implementation.
 | Contract | Binding boundary | Why it exists |
 | --- | --- | --- |
 | [Tensor feedback](TENSOR_STATE_BINDING.md) | Checked tensor ABI | Preserve externally observable tensor encodings and recovery |
+| [Text embeddings](TEXT_EMBEDDING.md) | Application driver | Reduce one token sequence to a vector with an explicit pooling policy |
 | [Generation](GENERATION.md) | Application driver | Coordinate token selection, feedback and stopping |
 | [Speculation](SPECULATIVE_DECODING.md) | Application driver | Select a consistent accepted prefix across resources |
 | [Parameter adapters](ADAPTERS.md) | Host step | Apply explicitly selected weights |

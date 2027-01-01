@@ -7,6 +7,7 @@ pub mod decoder;
 mod discovery;
 mod execution;
 pub use execution::Execution;
+pub mod embedding;
 pub mod entailment;
 pub mod foreground;
 pub use discovery::{

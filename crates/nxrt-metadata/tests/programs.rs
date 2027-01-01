@@ -938,3 +938,48 @@ fn assistant_graphs_expose_explicit_tensor_entries() {
         }
     }
 }
+
+#[test]
+fn embedding_binds_token_rows_and_tracks_the_tokenizer_before_preparation() {
+    let source = r#"
+schema_version: v3
+components:
+  net: {graph: graph.onnx}
+programs:
+  rows:
+    inputs: {tokens: {dtype: int64, shape: [1, length]}}
+    outputs: {vectors: {dtype: float32, shape: [1, length, 8]}}
+    body:
+    - invoke: {component: net, inputs: {x: tokens}, outputs: {y: result}}
+    - emit: {output: vectors, value: result}
+interfaces:
+  search:
+    contract: pkg.nxrt.text.embedding@1
+    program: rows
+    parameters:
+      tokenizer: assets/vocab.json
+      add_special: true
+      ids: tokens
+      hidden: vectors
+      input_vocab: 12
+      max_tokens: 16
+      pooling: mean
+      normalize: true
+"#;
+    let checked = parse(source, Limits::default()).unwrap();
+    assert!(checked.assets().contains_key("assets/vocab.json"));
+    for (old, new) in [
+        ("length, 8", "other, 8"),
+        ("max_tokens: 16", "max_tokens: 0"),
+        ("pooling: mean", "pooling: rank"),
+        ("ids: tokens", "ids: missing"),
+        ("hidden: vectors", "hidden: absent"),
+        ("assets/vocab.json", "../outside.json"),
+        ("float32", "int32"),
+    ] {
+        assert!(
+            parse(&source.replace(old, new), Limits::default()).is_err(),
+            "accepted {new}"
+        );
+    }
+}

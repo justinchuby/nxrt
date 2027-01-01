@@ -83,6 +83,35 @@ pub fn generation_template(
     Ok(template)
 }
 
+pub fn validate_embedding_tokenizer(
+    tokenizer: &crate::Tokenizer,
+    rows: usize,
+) -> anyhow::Result<()> {
+    ensure!(
+        tokenizer
+            .maximum_token_id()
+            .is_some_and(|id| u64::from(id) < rows as u64),
+        "encoder tokenizer maximum token ID {:?} exceeds embedding rows {rows}",
+        tokenizer.maximum_token_id()
+    );
+    Ok(())
+}
+
+/// Resolve the same tokenizer before publication and application preparation.
+pub fn embedding_tokenizer(
+    product: &Product,
+    binding: &embedding::Embedding,
+) -> Result<crate::Tokenizer> {
+    let path = &binding.tokenizer;
+    let source = product
+        .assets()
+        .get(path)
+        .with_context(|| format!("include embedding tokenizer {path}"))?;
+    let tokenizer = crate::Tokenizer::from_json_bytes(source.as_slice(), path)?;
+    validate_embedding_tokenizer(&tokenizer, binding.input_vocab)?;
+    Ok(tokenizer)
+}
+
 /// Resolve the actual vocabulary before publishing or preparing a decoder.
 /// Padded output columns are allowed. Every stop ID must be selectable.
 pub fn generation_tokenizer(
@@ -139,6 +168,11 @@ pub fn write(
         .context("publication needs an assembled program")?
         .declaration();
     for (key, view) in &checked.document().interfaces {
+        if view.contract.as_deref() == Some(embedding::CONTRACT) {
+            let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
+            embedding_tokenizer(product, &binding)
+                .with_context(|| format!("interfaces.{key}: validate embedding tokenizer"))?;
+        }
         if view.contract.as_deref() == Some(generation::CONTRACT) {
             let binding = generation::Generation::decode(view)?;
             if let Some(chat) = &binding.chat {

@@ -1,6 +1,7 @@
 //! Model-independent discovery. A finite tensor interface does not prove
 //! incremental input, even for recurrent graphs or symbolic time axes.
 use super::classification::{self, ClassificationInterface, Classifier};
+use super::embedding::{self, EmbeddingModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::speculation::{self, SpeculativeDecoder};
@@ -40,6 +41,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Embedding(nxrt_metadata::program::embedding::Embedding),
     Entailment(EntailmentInterface),
     Acoustic(AcousticInterface),
     Transducer(Box<Profile>),
@@ -725,6 +727,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    Embedding(Box<EmbeddingModel>),
     Entailment(Box<EntailmentModel>),
     Acoustic(AcousticModel),
     Classification(Classifier),
@@ -754,6 +757,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Embedding(model) => model.run(inputs, outputs),
             Self::Entailment(model) => model.run(inputs, outputs),
             Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
@@ -821,6 +825,10 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" | "nxrt.projection" => self.prepare_tensors().map(FiniteModel::Tensors),
+            embedding::ID => self
+                .prepare_embedding()
+                .map(Box::new)
+                .map(FiniteModel::Embedding),
             entailment::ID => self
                 .prepare_entailment()
                 .map(Box::new)
@@ -1060,6 +1068,22 @@ impl Selection {
             bail!("select an available text assembly interface")
         };
         Ok((binding, assembly, target))
+    }
+
+    pub fn prepare_embedding(self) -> Result<EmbeddingModel> {
+        ensure!(
+            self.descriptor().contract == embedding::ID,
+            "select the embedding interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Embedding(io),
+        } = availability
+        else {
+            bail!("select a supported embedding interface")
+        };
+        let tokenizer = nxrt_model_io::program::embedding_tokenizer(&assembly.product, &io)?;
+        EmbeddingModel::bind(io, tokenizer, || assembly.tensors(target))
     }
 
     pub fn prepare_entailment(self) -> Result<EntailmentModel> {
@@ -1404,6 +1428,11 @@ impl InspectedModel {
 
     pub fn prepare_text(self) -> Result<TextModel> {
         self.resolve(None, Some((text::ID, 1)))?.prepare_text()
+    }
+
+    pub fn prepare_embedding(self) -> Result<EmbeddingModel> {
+        self.resolve(None, Some((embedding::ID, 1)))?
+            .prepare_embedding()
     }
 
     pub fn prepare_entailment(self) -> Result<EntailmentModel> {

@@ -7,25 +7,10 @@ use super::prepared_import::hash_gguf_program;
 use crate::pipeline::{NativeComponentGraph, PreparedWorkflow};
 use anyhow::{Context, ensure};
 use nxrt_metadata::InferenceMetadata;
-use nxrt_mobius::models::encoder::EncoderPooling;
 use nxrt_model_io::Tokenizer;
 use onnx_gguf_importer::ResolvedDecoder;
 use sha2::{Digest, Sha256};
 use std::{collections::BTreeMap, num::NonZeroUsize, sync::Arc};
-
-fn pooling_wire(pooling: EncoderPooling) -> anyhow::Result<&'static str> {
-    match pooling {
-        EncoderPooling::Mean => Ok("mean"),
-        EncoderPooling::Cls => Ok("cls"),
-        EncoderPooling::LastToken => Ok("last_token"),
-        EncoderPooling::Rank => anyhow::bail!(
-            "GGUF declares pooling_type=RANK (reranker classifier head), which cannot be silently served as mean embeddings; load it through a reranking/classification workflow"
-        ),
-        EncoderPooling::None => anyhow::bail!(
-            "GGUF declares pooling_type=NONE (unpooled per-token embeddings); select a model with mean/cls/last pooling for Engine::embed"
-        ),
-    }
-}
 
 #[allow(clippy::too_many_arguments)]
 pub(super) fn build_embedding_workflow(
@@ -54,17 +39,10 @@ pub(super) fn build_embedding_workflow(
         .context("construct Native non-causal encoder graph from admitted GGUF source")?;
     arithmetic.stamp_model_metadata(&mut built.graph);
     let tokenizer_vocab = tokenizer.inner().get_vocab_size(true);
-    ensure!(
-        tokenizer
-            .maximum_token_id()
-            .is_some_and(|id| u64::from(id) < built.input_vocab as u64),
-        "GGUF encoder tokenizer maximum token ID {:?} exceeds embedding rows {}",
-        tokenizer.maximum_token_id(),
-        built.input_vocab
-    );
+    nxrt_model_io::program::validate_embedding_tokenizer(tokenizer, built.input_vocab)?;
     let output_dim = i64::try_from(built.output_dim)
         .context("encoder output feature dimension exceeds INT64")?;
-    let pooling = pooling_wire(built.pooling)?;
+    let pooling = nxrt_mobius::assembly::program::encoder_pooling(built.pooling)?;
 
     let document = serde_json::json!({
         "schema_version": nxrt_metadata::SCHEMA_VERSION,
@@ -402,17 +380,62 @@ mod tests {
 
     #[test]
     fn bare_bert_gguf_loads_and_runs_engine_embed() {
-        let dir = tempfile::tempdir().unwrap();
-        let path = write_tiny_bert_gguf(dir.path());
+        const REOPEN: &str = "NXRT_TEST_REOPEN_EMBEDDING";
+        use crate::application::{InspectedModel, embedding::EmbeddingModel};
         let config = EngineConfig {
             decode_backend: EngineDecodeBackend::Native,
             native_device: Some(crate::NativeDecodeDevice::Cpu),
             ..Default::default()
         };
+        if let Some(moved) = std::env::var_os(REOPEN) {
+            let moved = std::path::PathBuf::from(moved);
+            let mut relocated = InspectedModel::inspect(&moved, config.clone())
+                .unwrap()
+                .prepare_embedding()
+                .unwrap();
+            let ids = relocated.tokenize("Hello world").unwrap();
+            let vec = relocated.embed_text("Hello world").unwrap();
+            let mut disabled = config.clone();
+            disabled
+                .disabled_workflow_drivers
+                .insert(nxrt_metadata::program::embedding::CONTRACT.into());
+            assert!(
+                InspectedModel::inspect(&moved, disabled.clone())
+                    .unwrap()
+                    .prepare_embedding()
+                    .is_err()
+            );
+            let mut raw = InspectedModel::inspect(&moved, disabled)
+                .unwrap()
+                .prepare_tensors(Some("encode"))
+                .unwrap();
+            let tensor = nxrt_session::Tensor::from_i64(&[1, 5], &[2, 4, 5, 6, 3]).unwrap();
+            let hidden = raw
+                .run(&[("input_ids", &tensor)], &[&relocated.interface().hidden])
+                .unwrap();
+            assert_eq!(hidden[0].shape, [1, 5, 8]);
+            let mut dynamic = InspectedModel::inspect(&moved, config)
+                .unwrap()
+                .resolve(Some("embed"), None)
+                .unwrap()
+                .prepare_finite()
+                .unwrap();
+            let text =
+                nxrt_session::Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![11], b"Hello world")
+                    .unwrap();
+            let result = dynamic.run(&[("text", &text)], &["embedding"]).unwrap();
+            assert_eq!(result[0].try_as_slice_f32().unwrap(), vec);
+            println!("embedding={ids:?}/{vec:?}");
+            return;
+        }
+        let dir = tempfile::tempdir().unwrap();
+        let path = write_tiny_bert_gguf(dir.path());
         let prepared =
             Engine::prepare_model_source(&path, &config, None, ModelLoadControl::default())
                 .expect("prepare bare BERT GGUF");
-        let mut engine = Engine::from_prepared(prepared, config).expect("load bare BERT GGUF");
+        let mapping = prepared.import().unwrap().mapping.clone();
+        let mut engine =
+            Engine::from_prepared(prepared, config.clone()).expect("load bare BERT GGUF");
         assert!(
             embedding_contract(engine.metadata())
                 .expect("embedding contract")
@@ -433,6 +456,48 @@ mod tests {
         assert!(
             (norm - 1.0).abs() < 1e-4,
             "expected unit L2 norm, got {norm}"
+        );
+        drop(engine);
+
+        use crate::engine::{GgufExport, GgufTarget, import_gguf_decoder};
+        use nxrt_model_io::{ModelFormat, WeightExport, program};
+        let dest = tempfile::tempdir().unwrap();
+        let moved = dest.path().join("portable.nxrtpackage");
+        {
+            let GgufExport::Programs(product) =
+                import_gguf_decoder(&path, mapping, GgufTarget::Package("encoder.onnx")).unwrap()
+            else {
+                panic!("expected a program")
+            };
+            let mut direct =
+                EmbeddingModel::from_product(&product, config.clone(), "embed").unwrap();
+            assert_eq!(direct.tokenize("Hello world").unwrap(), ids);
+            assert_eq!(direct.embed(&ids).unwrap(), vec);
+            assert!(direct.embed(&[]).is_err());
+            assert!(direct.embed(&[u32::MAX]).is_err());
+            let too_many = vec![0; direct.interface().max_tokens + 1];
+            assert!(direct.embed(&too_many).is_err());
+            let export = dir.path().join("export.nxrtpackage");
+            program::write(
+                &product,
+                &export,
+                ModelFormat::Binary,
+                WeightExport::External,
+            )
+            .unwrap();
+            std::fs::rename(export, &moved).unwrap();
+        }
+        dir.close().unwrap();
+        let child = std::process::Command::new(std::env::current_exe().unwrap())
+            .args(["bare_bert_gguf_loads_and_runs_engine_embed", "--nocapture"])
+            .env(REOPEN, &moved)
+            .current_dir(dest.path())
+            .output()
+            .unwrap();
+        assert!(child.status.success(), "{child:?}");
+        assert!(
+            String::from_utf8_lossy(&child.stdout).contains(&format!("embedding={ids:?}/{vec:?}")),
+            "{child:?}"
         );
     }
 }
