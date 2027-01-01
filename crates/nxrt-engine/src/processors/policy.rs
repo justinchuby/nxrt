@@ -200,6 +200,7 @@ pub struct TokenSelector {
     rng: crate::sampling::SamplingRng,
     inventory: nxrt_metadata::TokenIdInventory,
     width: usize,
+    pub(crate) sampler: Option<Box<dyn crate::Sampler>>,
 }
 
 impl TokenSelector {
@@ -208,7 +209,7 @@ impl TokenSelector {
     }
 
     pub(crate) fn needs_text(&self) -> bool {
-        self.options.constraint.is_some()
+        self.sampler.is_some() || self.options.constraint.is_some()
     }
     /// Bind the token-selection part of a generation interface. The caller
     /// resolves the tokenizer asset and graph ports before starting a row.
@@ -350,6 +351,7 @@ impl TokenSelector {
                 rng,
                 inventory: inventory.clone(),
                 width,
+                sampler: None,
             },
             observer,
         ))
@@ -374,11 +376,16 @@ impl TokenSelector {
                 .all(|&id| row.get(id as usize).is_none_or(|v| v.is_finite())),
             "nonfinite score for a defined token"
         );
-        let token =
-            select_next_token_with_rng(row, context, &self.options, &self.chain, &mut self.rng)?;
+        let token = match self.sampler.as_deref_mut() {
+            Some(sampler) => select_next_token_with_sampler(row, context, &self.chain, sampler)?,
+            None => {
+                select_next_token_with_rng(row, context, &self.options, &self.chain, &mut self.rng)?
+            }
+        };
         ensure!(
-            self.inventory.contains(token) && row[token as usize].is_finite(),
-            "no eligible token after sampling"
+            self.inventory.contains(token)
+                && row.get(token as usize).is_some_and(|v| v.is_finite()),
+            "no eligible token after sampling: token {token} is undefined or masked, choose a finite vocabulary entry"
         );
         Ok((token, self.options.eos_token_ids.contains(&token)))
     }

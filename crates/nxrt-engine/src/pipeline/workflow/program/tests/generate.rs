@@ -129,6 +129,62 @@ fn product(requirement: Requirement) -> Result<program::Product> {
     .map_err(Into::into)
 }
 
+#[test]
+fn decoder_requires_an_unambiguous_view_and_validates_custom_selection() -> Result<()> {
+    use crate::application::decoder::DecoderRunner;
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("multiple.nxrtpackage");
+    let product = product(Requirement::Optional)?;
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let Err(error) = DecoderRunner::open(&path, Default::default()) else {
+        bail!("decoder silently chose between two generation views")
+    };
+    let message = format!("{error:#}");
+    for expected in ["step", "named token stream", "sample", "generate"] {
+        assert!(message.contains(expected), "{message}");
+    }
+
+    struct Fixed(u32);
+    impl crate::Sampler for Fixed {
+        fn name(&self) -> &str {
+            "forced"
+        }
+        fn sample(
+            &mut self,
+            logits: &[f32],
+            context: &crate::ProcessorContext,
+            _: &crate::ProcessorAllocationScope,
+        ) -> u32 {
+            assert_eq!(logits.len(), 4);
+            assert_eq!(context.step, context.generated_tokens.len());
+            if context.step == 0 {
+                assert!(context.generated_text.is_empty());
+                self.0
+            } else {
+                assert_eq!(context.generated_text, "c");
+                3
+            }
+        }
+    }
+    let mut model = ApplicationModel::from_product(&product, Default::default(), None)?;
+    let mut generator = model.generator("generate")?;
+    let invalid = generator
+        .generate_text(&[0], 2, Some(Box::new(Fixed(4))), BUDGET)
+        .unwrap_err();
+    assert!(format!("{invalid:#}").contains("outside vocabulary"));
+    assert_eq!(
+        generator
+            .generate_text(&[0], 2, Some(Box::new(Fixed(2))), BUDGET)?
+            .as_str(),
+        "c"
+    );
+    assert_eq!(
+        generator.generate_text(&[0], 3, None, BUDGET)?.as_str(),
+        "b c"
+    );
+    Ok(())
+}
+
 fn chat_limits() -> nxrt_model_io::TemplateLimits {
     nxrt_model_io::TemplateLimits {
         max_output_bytes: 128.try_into().unwrap(),

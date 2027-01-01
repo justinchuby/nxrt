@@ -1,61 +1,103 @@
-"""Build a variable-length text workflow from the fixed-width generation fixture.
+"""Build both mobile text packages from a V3 logits program with growing feedback."""
 
-Run with uv run --with onnx==1.24.0 mobile/native/chat_fixture.py.
-"""
-
+from io import BytesIO
 import json
 from pathlib import Path
 import struct
 import zipfile
 
-import onnx
+TEMPLATE = (
+    "{% for message in messages %}{{ message.role }} {{ message.content }} {% endfor %}"
+    "{% if add_generation_prompt %}assistant{% endif %}"
+)
+
+TOKENIZER = {
+    "version": "1.0",
+    "pre_tokenizer": {"type": "WhitespaceSplit"},
+    "added_tokens": [
+        dict(id=5, content="[EOS]", special=True, normalized=False, single_word=False, lstrip=False, rstrip=False)
+    ],
+    "model": {
+        "type": "WordLevel",
+        "vocab": {"[UNK]": 0, "user": 1, "hello": 2, "assistant": 3, "reply": 4, "[EOS]": 5},
+        "unk_token": "[UNK]",
+    },
+}
+
+# Append only consumed IDs' embeddings. Positive history selects reply,
+# negative history selects EOS. All scores are produced by the graph.
+GRAPH = b"""ir_version: 11
+opset_import { version: 21 }
+graph {
+  name: "history"
+  input { name:"tokens" type { tensor_type { elem_type:7 shape { dim {dim_value:1} dim {dim_param:"seq"} } } } }
+  input { name:"past" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_param:"prior"} dim {dim_value:1} } } } }
+  initializer { name:"embeddings" data_type:1 dims:6 dims:1 float_data:[0,-5,8,0,-8,0] }
+  initializer { name:"axis" data_type:7 dims:1 int64_data:1 }
+  initializer { name:"head" data_type:1 dims:6 float_data:[0,0,0,0,1,-1] }
+  node { op_type:"Gather" input:"embeddings" input:"tokens" output:"current" }
+  node { op_type:"Concat" input:"past" input:"current" output:"present" attribute { name:"axis" type:INT i:1 } }
+  node { op_type:"ReduceSum" input:"present" input:"axis" output:"sum" }
+  node { op_type:"Mul" input:"sum" input:"head" output:"scores" }
+  output { name:"present" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_param:"total"} dim {dim_value:1} } } } }
+  output { name:"scores" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_value:1} dim {dim_value:6} } } } }
+}
+"""
 
 
-def build(root: Path) -> bytes:
-    from io import BytesIO
-
-    with zipfile.ZipFile(root / "generation.nxrtpackage") as source:
-        entries = {name: source.read(name) for name in source.namelist()}
-
-    # The prompt encoder gathers one row per ID and adds the head axis.
-    for name in ("prompt.onnx", "prefill.onnx", "embed.onnx"):
-        model = onnx.load_from_string(entries[name])
-        graph = model.graph
-        if name == "prompt.onnx":
-            graph.input[0].type.tensor_type.shape.dim[1].dim_param = "history"
-            graph.output[0].type.tensor_type.shape.dim[2].dim_param = "history"
-            graph.value_info[0].type.tensor_type.shape.dim[1].dim_param = "history"
-            shape = graph.initializer[1]
-            shape.CopyFrom(onnx.helper.make_tensor(shape.name, onnx.TensorProto.INT64, [4], [1, 1, -1, 2]))
-        if name == "prefill.onnx":
-            value = next(port for port in graph.input if port.name == "x")
-            value.type.tensor_type.shape.dim[2].dim_param = "history"
-        else:
-            # The zero query scores the mean. Positive selects reply (-8),
-            # negative selects EOS. With history, the next prompt scores
-            # 3 - 8 + 11 = 6. In isolation it scores 11 and emits twice.
-            table = graph.initializer[0]
-            table.CopyFrom(onnx.helper.make_tensor(
-                table.name, onnx.TensorProto.FLOAT, [6, 2],
-                [0, 0, -5, 0, 8, 0, 0, 0, -8, 0, 0, 0],
-            ))
-        entries[name] = model.SerializeToString()
-
-    metadata = json.loads(entries["inference_metadata.json"])
-    workflow = metadata["pipeline"]["workflow"]
-    workflow["inputs"]["prompt"]["contract"]["shape"][1] = "history"
-    encode = workflow["components"]["encode"]["ports"]
-    encode["inputs"]["id"]["shape"][1] = "history"
-    encode["outputs"]["row"]["shape"][2] = "history"
-    workflow["components"]["prefill"]["ports"]["inputs"]["x"]["shape"][2] = "history"
-    entries["inference_metadata.json"] = json.dumps(metadata, separators=(",", ":")).encode()
-
+def build(max_rows: int) -> bytes:
+    step = {
+        "inputs": {
+            "ids": {"dtype": "int64", "shape": [1, "seq"]},
+            "history": {"dtype": "float32", "shape": [1, "prior", 1]},
+        },
+        "outputs": {
+            "logits": {"dtype": "float32", "shape": [1, 1, 6]},
+            "history": {"dtype": "float32", "shape": [1, "total", 1]},
+        },
+        "body": [
+            {"invoke": {
+                "component": "decoder",
+                "inputs": {"tokens": "ids", "past": "history"},
+                "outputs": {"present": "next", "scores": "row"},
+            }},
+            {"emit": {"value": "next", "output": "history"}},
+            {"emit": {"value": "row", "output": "logits"}},
+        ],
+    }
+    parameters = {
+        "tokenizer": "tokenizer.json",
+        "chat": {"template": "chat.jinja", "add_special": False, "parse_special": False},
+        "add_special": False,
+        "parse_special": False,
+        "ids": "ids",
+        "logits": "logits",
+        "feedback": "matching_zero",
+        "max_rows": max_rows,
+        "vocab_size": 6,
+        "stop_ids": [5],
+        "sampling": {"select": "greedy"},
+    }
+    metadata = {
+        "schema_version": "v3",
+        "default": "step",
+        "components": {"decoder": {"graph": "step.onnx.textproto"}},
+        "programs": {"step": step},
+        "interfaces": {
+            "reply": {"program": "step", "contract": "pkg.nxrt.text.generate@1", "parameters": parameters}
+        },
+    }
+    entries = {
+        "chat.jinja": TEMPLATE.encode(),
+        "step.onnx.textproto": GRAPH,
+        "inference_metadata.json": json.dumps(metadata, separators=(",", ":")).encode(),
+        "tokenizer.json": json.dumps(TOKENIZER, separators=(",", ":")).encode(),
+    }
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name, data in sorted(entries.items()):
             info = zipfile.ZipInfo(name)
             info.create_system = 3
-            # Keep stored model data page aligned for direct mapping.
             padding = -(buffer.tell() + 30 + len(name) + 4) % 4096
             info.extra = struct.pack("<HH", 0xFFFF, padding) + bytes(padding)
             archive.writestr(info, data)
@@ -64,4 +106,5 @@ def build(root: Path) -> bytes:
 
 if __name__ == "__main__":
     root = Path(__file__).parent
-    (root / "chat.nxrtpackage").write_bytes(build(root))
+    (root / "generation.nxrtpackage").write_bytes(build(6))
+    (root / "chat.nxrtpackage").write_bytes(build(4096))

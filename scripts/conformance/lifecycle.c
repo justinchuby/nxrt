@@ -169,7 +169,25 @@ static void check_decoder(NxrtModel *model, NxrtGeneratedText *reference, Mode m
 
 static void check_chat(const char *archive) {
     NxrtModel *model = NULL;
-    assert(!nxrt_open_decoder(archive, &model));
+    NxrtStatus *load = nxrt_open_decoder(archive, &model);
+    if (load) fprintf(stderr, "open decoder: %s\n", nxrt_get_error_message(load));
+    assert(!load);
+    Counts counts = {0, 0};
+    NxrtGeneratedText *generated = NULL;
+    NxrtStatus *failure = nxrt_generate_decoder(model, "user hello assistant", 5,
+                                                make_sampler(&counts), &generated);
+    assert(failure && !generated && !counts.calls && counts.drops == 1);
+    nxrt_release_status(failure);
+    Counts valid = {0, 0};
+    failure = nxrt_generate_decoder(model, "user hello assistant", 4,
+                                    make_sampler(&valid), &generated);
+    if (failure) fprintf(stderr, "generate: %s\n", nxrt_get_error_message(failure));
+    assert(!failure && generated && valid.calls == 2 && valid.drops == 1);
+    const uint8_t *text = NULL;
+    size_t size = 0;
+    assert(!nxrt_generated_text_bytes(generated, &text, &size));
+    assert(size == 5 && !memcmp(text, "reply", size));
+    nxrt_release_generated_text(generated);
     const uint8_t invalid[] = "[]";
     NxrtStreamRun *run = NULL;
     NxrtStatus *error = nxrt_start_decoder(model, invalid, sizeof(invalid) - 1, 1, 4, 1, 64, &run);

@@ -305,6 +305,7 @@ pub unsafe extern "C" fn nxrt_text_next(
         *status = match &r.0 {
             Stream::Transducer(p) => read(p, Text::Append, out, info)?,
             Stream::Decoder(p) => read(p, Text::Decoder, out, info)?,
+            Stream::ProgramTurn(p) => read(p, Text::Decoder, out, info)?,
             Stream::Tokens(p) => read(p, Text::Token, out, info)?,
             _ => {
                 return Err(invalid(

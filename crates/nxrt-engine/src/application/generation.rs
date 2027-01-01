@@ -444,7 +444,37 @@ impl TextGenerator<'_> {
         )
     }
 
-    fn prepare(
+    /// Replace only final token selection. The declared processors and
+    /// vocabulary checks still apply to every custom selection.
+    pub fn generate_text(
+        &mut self,
+        prompt: &[u32],
+        limit: usize,
+        sampler: Option<Box<dyn crate::Sampler>>,
+        budget: Budget,
+    ) -> Result<crate::Utf8Text> {
+        let mut selector = self.prepare(prompt, limit, Default::default())?;
+        selector.sampler = sampler;
+        let tokens = self.drive(
+            prompt,
+            limit,
+            &mut selector,
+            budget,
+            &|| false,
+            |_, _, _| Ok(()),
+        )?;
+        let visible = &tokens.selected[..tokens.selected.len() - usize::from(tokens.stopped)];
+        let text = selector.decode(&self.tokenizer, visible)?;
+        let mut output = crate::Utf8TextBuilder::new(
+            self.scope.clone(),
+            text.len(),
+            crate::ProcessorAllocationRole::Output,
+        );
+        output.append(&text)?;
+        Ok(output.snapshot())
+    }
+
+    pub(super) fn prepare(
         &self,
         prompt: &[u32],
         limit: usize,
@@ -536,7 +566,7 @@ impl TextGenerator<'_> {
         Ok((result, reply))
     }
 
-    fn drive(
+    pub(super) fn drive(
         &mut self,
         prompt: &[u32],
         limit: usize,

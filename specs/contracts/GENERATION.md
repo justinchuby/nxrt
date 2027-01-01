@@ -26,6 +26,21 @@ to disable that contract at runtime. A required driver fails preparation.
 Optional driver loss preserves direct calls. A projection-only handle
 cannot open a generation driver or call its underlying program directly.
 
+## Independent decoder turns
+
+`nxrt_open_decoder` supports a V3 default tensor program with one available
+generation view. If several qualify, select the program and use
+`nxrt_start_tokens` with an explicit interface name. The append-only
+`nxrt_start_decoder` delivers token IDs and UTF-8 fragments, including a
+terminal ID for EOS. A tokenizer that revises already published text needs
+replacement snapshots. The append stream fails if a revision is detected.
+
+`TextGenerator::generate_text` accepts an optional request-owned sampler.
+`nxrt_generate_decoder` transfers its foreign sampler to this path for V3.
+The callback sees the processed logits, generated IDs and step. The selected
+ID must be defined and have a finite score. A rejected request drops its
+sampler and leaves the prepared program available for another request.
+
 ## Chat prompts
 
 An optional `parameters.chat` binding on a generation interface names the

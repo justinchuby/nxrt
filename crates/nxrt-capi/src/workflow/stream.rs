@@ -46,6 +46,7 @@ where
 pub struct NxrtStreamRun(pub(super) Stream);
 pub(super) enum Stream {
     Speech(Ports<SpeechRequest>),
+    ProgramTurn(Ports<nxrt_engine::application::decoder::ProgramTurn>),
     Decoder(Ports<nxrt_engine::application::decoder::DecoderStream>),
     Tokens(Ports<nxrt_engine::application::TokenStream>),
     Transducer(Ports<nxrt_engine::transcription::transducer::Request>),
@@ -58,6 +59,7 @@ impl NxrtStreamRun {
         match &self.0 {
             Stream::Preview(p) => p.control.clone(),
             Stream::Decoder(p) => p.control.clone(),
+            Stream::ProgramTurn(p) => p.control.clone(),
             Stream::Tokens(p) => p.control.clone(),
             Stream::Transducer(p) => p.control.clone(),
             Stream::Speech(p) => p.control.clone(),
@@ -146,6 +148,7 @@ pub unsafe extern "C" fn nxrt_stream_finish(run: *const NxrtStreamRun) -> *mut O
         match &r.0 {
             Stream::Preview(ports) => ports.finish(),
             Stream::Decoder(ports) => ports.finish(),
+            Stream::ProgramTurn(ports) => ports.finish(),
             Stream::Tokens(ports) => ports.finish(),
             Stream::Transducer(ports) => ports.finish(),
             Stream::Speech(ports) => ports.finish(),

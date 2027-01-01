@@ -33,7 +33,7 @@ catalogue parsing do not establish end-to-end support.
 | Tiny graph generators | Pass | Pass | Pass | Pass | [18 builders](../../scripts/test_tiny_graph_workflows.py) use [one writer](../../scripts/tiny_graph_workflows.py) for independent stages and explicit links. Native CPU executes all 62 generated programs after relocation. These are synthetic fixtures, separate from the model catalogue. |
 | Speech WAV generator | Pass | Pass | Pass | Pass | The [generator](../../scripts/build_tiny_speech_wav.py) produces five [v3 packages](../../tests/fixtures/programs/). The [SDK](../../crates/nxrt-engine/tests/onnx_owned_audio_conformance.rs) compares WAV, PCM16 and float32 bytes after relocation. [Reference tests](../../crates/nxrt-engine/src/native_workflow_parity.rs) compare all four buffered programs with checked opset 28 conversions in ORT, including both mono and stereo outputs. A fresh [Model Host process](../../crates/nxrt-serving/tests/offline_assistant.rs) selects mono or stereo and checks ambiguous delivery and text interfaces. Buffered [/tts and /v1/audio/speech](../../crates/nxrt-server/src/tests_speech_multipart.rs) use v3. [PCM route tests](../../crates/nxrt-server/src/tests_speech_sampling.rs) exercise a three-window v3 loop with both encodings, early disconnect and retry. The separate native decoder, legacy loop and session tests still use earlier fixtures. |
 | Axis rewriting | Pass | — | — | — | [Axis naming](../../scripts/name_sequence_axes.py) follows direct v3 invoke and emit bindings. [Tests](../../scripts/test_name_sequence_axes.py) cover renamed ports, mixed cache widths, conflicting aliases and comment preservation. |
-| Mobile staging | — | — | — | — | The [chat fixture](../../mobile/native/chat_fixture.py) still reads the v2 generation package. Check downstream staging on simulators. |
+| Mobile staging | Pass | Pass | Pass | Pass | [Chat fixtures](../../mobile/native/chat_fixture.py) author a V3 history graph and generation binding. [Foreign lifecycle](../../scripts/conformance/lifecycle.c) reopens the short archive, checks sampler ownership, admission, text and EOS. The Playground archive uses the same graph with a larger row budget. |
 | Gemma assistant | Pass | Pass | Pass | Pass | [Standard](../../scripts/build_tiny_gemma4_assistant.py) and [mixed](../../scripts/build_tiny_gemma4_assistant_mixed.py) builders expose target and assistant tensor programs. [Native relocation tests](../../scripts/test_tiny_graph_workflows.py) compare all four entries against direct execution and check projected state and logits against NumPy. Generation policy belongs to separate packages. |
 | External data repacker | Preserve | Partial | Partial | — | [Six offline cases](../../scripts/test_repack_external_data.py) cover shared ranges, nested attributes, missing data, output equivalence and overwrite refusal. Repeat through Native. |
 | Legacy migration tools | — | — | — | — | Remove [migrate_model_io](../../crates/nxrt-engine/src/bin/migrate_model_io.rs) and v2-only rewriters at cutover. |
@@ -104,7 +104,9 @@ checks an archived projection and optional versus required driver loss.
 The mobile results use CPU execution on simulators. The explicit decoder
 binding shares the Workflow model and stream ABI. Its descriptor list is
 empty. It does not establish v3 discovery or projection support for a raw
-decoder directory. The v3 fixture uses a separate inspected program.
+decoder directory. For a V3 package it binds the default logits program
+only when one generation view is available. Multiple views require explicit
+selection on an inspected program.
 The ctypes result covers C ownership only. Python application parity needs
 independent tests.
 

@@ -120,7 +120,7 @@ fun checkDecoders(context: Context) {
                         if (managed) {
                             check(raw.toList() == events)
                             val turns = listOf(user, ChatMessage(ChatMessage.Role.ASSISTANT, "reply"), user)
-                            // The full history exceeds this fixture's exact [1, 3] prompt contract.
+                            // The full history exceeds this fixture's six-row context.
                             check(runCatching { model.chat(turns, 3).toList() }.exceptionOrNull() is NxrtException)
                             check(events == listOf(
                                 GenerationEvent.Token(4u, "reply"), GenerationEvent.Token(5u, ""),

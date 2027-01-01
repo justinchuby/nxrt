@@ -263,7 +263,7 @@ enum ModelState {
     Preview(Box<StreamRunner<PreviewModel>>),
     Upload(Box<StreamRunner<TensorModel>>),
     TensorStream(Box<StreamRunner<TensorModel>>),
-    Decoder(Box<StreamRunner<nxrt_engine::Engine>>),
+    Decoder(Box<nxrt_engine::application::decoder::DecoderRunner>),
     Transducer(Box<StreamRunner<Transducer>>),
     Speech(Box<StreamRunner<SpeechModel>>),
     Failed,

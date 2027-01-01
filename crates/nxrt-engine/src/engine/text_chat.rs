@@ -9,7 +9,7 @@ struct Message {
     content: String,
 }
 
-fn render(template: &ChatTemplate, json: &str) -> Result<String> {
+pub(crate) fn history(json: &str) -> Result<Vec<ChatMessage>> {
     ensure!(json.len() <= 1024 * 1024, "chat history exceeds 1 MiB");
     let history: Vec<Message> = serde_json::from_str(json)
         .context("provide a JSON array of text messages with role and content")?;
@@ -27,18 +27,20 @@ fn render(template: &ChatTemplate, json: &str) -> Result<String> {
             Ok(ChatMessage::new(message.role.as_str(), message.content))
         })
         .collect::<Result<Vec<_>>>()?;
+    Ok(messages)
+}
+
+pub(crate) fn limits() -> TemplateLimits {
+    TemplateLimits {
+        max_output_bytes: 1_048_576.try_into().unwrap(),
+        max_operations: 1_000_000.try_into().unwrap(),
+    }
+}
+
+fn render(template: &ChatTemplate, json: &str) -> Result<String> {
+    let messages = history(json)?;
     template
-        .render_with_limited_kwargs(
-            &messages,
-            None,
-            true,
-            None,
-            &Default::default(),
-            TemplateLimits {
-                max_output_bytes: 1_048_576.try_into().unwrap(),
-                max_operations: 1_000_000.try_into().unwrap(),
-            },
-        )
+        .render_with_limited_kwargs(&messages, None, true, None, &Default::default(), limits())
         .context("render package.prompt_template for text chat")
 }
 
