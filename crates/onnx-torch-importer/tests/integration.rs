@@ -2593,9 +2593,9 @@ fn stateful_mutated_buffer_overridable_initializer_and_metadata() {
     assert_eq!(view.contract.as_deref(), Some("pkg.nxrt.tensor_feedback@1"));
     let binding = &view.parameters.as_ref().unwrap()["bindings"]["state_in_acc"];
     assert_eq!(binding["output"], "state_out_acc");
-    assert_eq!(binding["graph_default"], true);
+    assert_eq!(binding["initial"], "graph_default");
     for (field, value) in [
-        ("graph_default", json!(false)),
+        ("initial", json!("input")),
         ("output", json!("absent")),
         ("hints", json!({"sequence_axis":2})),
         ("typo", json!(true)),

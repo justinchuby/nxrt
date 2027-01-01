@@ -29,8 +29,8 @@ interfaces:
     programs: {initial: update, advance: update}
     parameters:
       bindings:
-        codes: {output: next_codes, graph_default: false, hints: {group: paired}}
-        scales: {output: next_scales, graph_default: false, hints: {group: paired}}
+        codes: {output: next_codes, initial: input, hints: {group: paired}}
+        scales: {output: next_scales, initial: input, hints: {group: paired}}
 "#;
 
 fn cache() -> Result<InferenceSession> {

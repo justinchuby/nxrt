@@ -9,8 +9,8 @@ use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel};
 use crate::transcription::transducer::{self, Profile, Transducer};
 use anyhow::{Context, Result, bail, ensure};
-use nxrt_metadata::transcription::paired;
 use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
+use nxrt_metadata::{program::feedback, transcription::paired};
 use nxrt_model_io::InspectedPackage;
 use serde::Serialize;
 
@@ -19,6 +19,11 @@ use serde::Serialize;
 pub enum Interface {
     Application(ApplicationIo),
     Registered(serde_json::Value),
+    Feedback {
+        #[serde(flatten)]
+        ports: ApplicationIo,
+        feedback: feedback::Feedback,
+    },
     Publications {
         #[serde(flatten)]
         ports: ApplicationIo,
@@ -245,6 +250,8 @@ impl InspectedModel {
                 };
                 let (contract, version, inspect) = if id == acoustic::CONTRACT {
                     (acoustic::ID, 1, None)
+                } else if id == feedback::CONTRACT {
+                    (feedback::ID, 1, None)
                 } else if id == transducer::CONTRACT {
                     (transducer::ID, 1, None)
                 } else if let Some(&(name, revision, inspect)) = registry.entries.get(id) {
@@ -283,6 +290,25 @@ impl InspectedModel {
                         !config.disabled_workflow_drivers.contains(id),
                         "enable application driver {id} in EngineConfig"
                     );
+                    if id == feedback::CONTRACT {
+                        use nxrt_metadata::program::resolve::Environment;
+                        crate::pipeline::program::NativeDrivers.driver(id, view, &doc.programs)?;
+                        let roles = view.programs.as_ref().context("missing feedback roles")?;
+                        let mut io = super::finite::declared_io(
+                            &super::TensorEntry::Program(roles["initial"].clone()),
+                            doc,
+                        )?;
+                        let bindings = feedback::Feedback::decode(view, &doc.programs)?;
+                        for (name, binding) in &bindings.bindings {
+                            if binding.initial == feedback::Initial::Zeros {
+                                io.inputs.remove(name);
+                            }
+                        }
+                        return Ok(Interface::Feedback {
+                            ports: io,
+                            feedback: bindings,
+                        });
+                    }
                     if id == transducer::CONTRACT {
                         return Profile::read(view, &doc.programs)
                             .map(Box::new)
@@ -645,6 +671,52 @@ impl FiniteModel {
     }
 }
 
+struct FeedbackModel {
+    runtime: crate::pipeline::program::ProgramRuntime,
+    state: crate::pipeline::program::FeedbackState,
+    io: ApplicationIo,
+    resources: crate::EngineResources,
+}
+
+impl super::TensorExecutor for FeedbackModel {
+    fn run(
+        &mut self,
+        inputs: &[(&str, &nxrt_session::Tensor)],
+        outputs: &[&str],
+    ) -> Result<Vec<nxrt_session::Tensor>> {
+        TensorModel::check_outputs(&self.io, outputs)?;
+        let mut feeds = std::collections::BTreeMap::new();
+        for &(name, tensor) in inputs {
+            ensure!(
+                self.io.inputs.contains_key(name) && !feeds.contains_key(name),
+                "unknown or duplicate input {name:?}, inspect the feedback interface"
+            );
+            feeds.insert(name.to_owned(), tensor.try_clone()?);
+        }
+        self.state.run(
+            &mut self.runtime,
+            feeds,
+            super::finite_budget(&self.resources),
+            &|| false,
+            |mut result| {
+                outputs
+                    .iter()
+                    .map(|name| {
+                        let value = result
+                            .values
+                            .remove(*name)
+                            .with_context(|| format!("missing feedback program output {name}"))?;
+                        match std::sync::Arc::try_unwrap(value) {
+                            Ok(t) => Ok(t),
+                            Err(value) => Ok(value.try_clone()?),
+                        }
+                    })
+                    .collect()
+            },
+        )
+    }
+}
+
 impl Selection {
     pub fn prepare_finite(mut self) -> Result<FiniteModel> {
         if let Some(prepare) = self.model.adapters.remove(&self.index) {
@@ -660,12 +732,55 @@ impl Selection {
                 .prepare_entailment()
                 .map(Box::new)
                 .map(FiniteModel::Entailment),
+            feedback::ID => self.prepare_feedback(),
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
             synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
             id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
         }
+    }
+
+    fn prepare_feedback(self) -> Result<FiniteModel> {
+        let key = self
+            .descriptor()
+            .entry
+            .clone()
+            .context("select a named feedback interface")?;
+        let Source::Program(inspection) = self.model.package else {
+            bail!("select a v3 feedback interface")
+        };
+        let assembly =
+            ApplicationModel::assemble_program(*inspection, self.model.config, self.model.proofs)?;
+        let doc = assembly
+            .product
+            .metadata()
+            .context("missing checked declaration")?
+            .declaration()
+            .document();
+        let roles = doc.interfaces[&key]
+            .programs
+            .as_ref()
+            .context("bind feedback roles")?;
+        let io = super::finite::declared_io(
+            &super::TensorEntry::Program(roles["advance"].clone()),
+            doc,
+        )?;
+        let runtime = assembly.steps.prepare(
+            &assembly.product,
+            &[&roles["initial"], &roles["advance"]],
+            &assembly.options.resources,
+            &Default::default(),
+            Default::default(),
+            assembly.options.allocator,
+        )?;
+        let state = runtime.feedback_state(&key)?;
+        Ok(FiniteModel::Registered(Box::new(FeedbackModel {
+            runtime,
+            state,
+            io,
+            resources: assembly.resources,
+        })))
     }
 
     pub fn prepare_transducer(mut self) -> Result<Transducer> {

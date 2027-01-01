@@ -14,14 +14,6 @@ public final class Stage: Sendable {
   }
 
   private let executor: Executor
-  public var workflow: Workflow {
-    get throws {
-      guard case let .workflow(session) = executor else {
-        throw NXRTError("This stage has no decoder state. Load a feedback workflow to reset or inspect it.")
-      }
-      return session
-    }
-  }
   private let directory: URL
 
   private init(_ executor: Executor, directory: URL) {
@@ -87,14 +79,15 @@ public final class Stage: Sendable {
     let fm = FileManager.default
     let directory = try stage(name, graph, metadataRoot, externalData)
     do {
-      if execution != .tensors {
-        let session = try await Workflow.load(directory, feedback: execution == .feedback, maxLoadBytes: maxLoadBytes,
+      if execution == .privateNodes {
+        let session = try await Workflow.load(directory, maxLoadBytes: maxLoadBytes,
                                               admission: admission)
         return Stage(.workflow(session), directory: directory)
       }
       let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
       do {
-        return Stage(.tensors(try await model.prepareTensors()), directory: directory)
+        let contract = execution == .feedback ? "pkg.nxrt.tensor_feedback" : "nxrt.tensor"
+        return Stage(.tensors(try await model.prepareTensors(contract: contract)), directory: directory)
       } catch {
         await model.close()
         throw error

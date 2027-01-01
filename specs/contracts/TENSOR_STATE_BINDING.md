@@ -39,8 +39,7 @@ no corresponding wire field.
 The application driver `pkg.nxrt.tensor_feedback@1` binds exactly two
 program roles, `initial` and `advance`. Its only parameter is a nonempty
 `bindings` map keyed by advance input. Each binding names one distinct
-materialized output, declares whether the graph supplies the initial
-value and provides explicit hints. For example
+materialized output, declares an initialization policy and provides explicit hints. For example
 
 ```yaml
 interfaces:
@@ -50,7 +49,7 @@ interfaces:
     programs: {initial: initial, advance: advance}
     parameters:
       bindings:
-        prior: {output: next, graph_default: true, hints: {}}
+        prior: {output: next, initial: graph_default, hints: {}}
 ```
 
 Use a single direct invocation with committed replacement outputs.
@@ -60,8 +59,15 @@ one graph result under two feedback names cannot establish independent
 successors.
 The two programs must agree except for the listed defaulted inputs and
 their feeds. The graph owner must prove each omitted initializer. Without
-defaults the roles may reference the same entry. The caller supplies all
-other inputs on the first call. After a successful commit the caller can
+defaults the roles may reference the same entry.
+
+- `initial: input` requires a caller value on the first call.
+- `initial: graph_default` omits the port in the initial role.
+- `initial: zeros` allocates a zero tensor of the declared type and fixed
+  extents. For bounded recurrence only the varying axis is symbolic and
+  starts at length zero. The caller omits this port on every call.
+
+The caller supplies all ordinary inputs on every call. After a successful commit the caller can
 feed each successor to its paired input. A failed call leaves the previous
 values intact. A missing driver leaves the ordinary programs usable.
 
@@ -74,8 +80,11 @@ constraint before advertising the driver. This revision requires a legal
 separate-storage path. Hints alone never prove alias safety, graph write
 semantics or a recovery strategy.
 
-The Native Rust driver `ProgramRuntime::tensor_feedback` supports invariant
-contiguous replacements on tensor-only graphs without a batching override.
+The Native Rust driver `ProgramRuntime::tensor_feedback` supports contiguous
+replacement on tensor-only graphs without a batching override. Shapes are
+invariant by default. With `recurrence: {kind: bounded, axis: 2, max: "4096"}`
+only the specified zero-based axis may vary. Supply a positive decimal
+extent as a string. Check the input and successor against that limit.
 It holds one set of committed tensor references. A fresh sequence starts
 from the initial role. A caller cannot replace a managed input during a
 sequence. Use the explicit entry to take control of individual feeds.

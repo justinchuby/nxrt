@@ -53,6 +53,7 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     | "mnist"
                     | "mobilenet"
                     | "nanoEncoder"
+                    | "nanoDecoder"
                     | "nanoFeatures"
                     | "nemo"
                     | "nemo-ctc"

@@ -121,8 +121,10 @@ func runCatalogStages() async throws {
   _ = try await run("nemo", ["logprobs"], audio)
   let block = try await run("starlingFeatures", ["x"], ["pcm": zeros([7440])])
   let encoder = try await open("starlingEncoder", execution: .feedback)
-  for _ in 0..<2 {
-    _ = try await encoder.run(block, outputs: ["encoder_out"])
+  for expected in [Int64(16), 32] {
+    let result = try await encoder.run(block, outputs: ["encoder_out", "cache115"])
+    let count = try result["cache115"]?.int64s()
+    #expect(count == [expected])
   }
   await encoder.close()
   var prediction = try await run("starlingDecoder", ["decoder_out"],
@@ -131,14 +133,17 @@ func runCatalogStages() async throws {
   _ = try await run("starlingJoiner", ["logit"], prediction)
   let features = try await run("nanoFeatures", ["input_features"], pcm)
   let encoded = try await run("nanoEncoder", ["last_hidden_state", "word_timestamp_logits", "word_boundary_logits"], features)
-  let nano = try await open("nanoDecoder", execution: .feedback)
-  var decoder: [String: Tensor] = [:]
-  decoder["encoder_hidden_states"] = encoded["last_hidden_state"]
-  decoder["input_ids"] = ids
   for _ in 0..<2 {
-    _ = try await nano.run(decoder, outputs: ["logits"])
-    decoder["input_ids"] = try Tensor(int64: [1], shape: [1, 1])
+    let nano = try await open("nanoDecoder", execution: .feedback)
+    var decoder: [String: Tensor] = [:]
+    decoder["encoder_hidden_states"] = encoded["last_hidden_state"]
+    decoder["input_ids"] = ids
+    for expected in [Int64(3), 4] {
+      let result = try await nano.run(decoder, outputs: ["logits", "cache0"])
+      #expect(result["cache0"]?.shape[2] == expected)
+      decoder["input_ids"] = try Tensor(int64: [1], shape: [1, 1])
+    }
+    await nano.close()
   }
-  await nano.close()
 }
 #endif

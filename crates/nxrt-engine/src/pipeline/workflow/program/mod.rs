@@ -27,6 +27,7 @@ mod tensor_feedback;
 #[cfg(test)]
 mod tests;
 mod values;
+pub(crate) use tensor_feedback::FeedbackState;
 pub use tensor_feedback::TensorFeedback;
 
 #[derive(Clone, Copy, Debug)]

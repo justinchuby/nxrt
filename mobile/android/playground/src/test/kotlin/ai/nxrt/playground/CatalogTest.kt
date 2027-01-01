@@ -49,17 +49,22 @@ class CatalogTest {
         run("nemo", run("nemoFeatures", audio, "audio_signal", "length"), "logprobs")
         val block = run("starlingFeatures", mapOf("pcm" to zeros(7440)), "x")
         open("starlingEncoder", execution = Stage.Execution.FEEDBACK).use { encoder ->
-            repeat(2) { encoder.run(block, listOf("encoder_out")) }
+            for (expected in listOf(16L, 32L)) {
+                val result = encoder.run(block, listOf("encoder_out", "cache115"))
+                assertEquals(expected, result.getValue("cache115").toLongArray().single())
+            }
         }
         val prediction = run("starlingDecoder", mapOf("y" to ids(-1, 0)), "decoder_out")
         run("starlingJoiner", prediction + ("encoder_out" to zeros(1, 512)), "logit")
         val features = run("nanoFeatures", audio, "input_features")
         val encoded = run("nanoEncoder", features, "last_hidden_state", "word_timestamp_logits", "word_boundary_logits")
-        open("nanoDecoder", execution = Stage.Execution.FEEDBACK).use { decoder ->
-            decoder.workflow.reset()
-            for (input in listOf(tokens, ids(1))) {
-                decoder.run(mapOf("input_ids" to input, "encoder_hidden_states" to encoded.getValue("last_hidden_state")),
-                    listOf("logits"))
+        repeat(2) {
+            open("nanoDecoder", execution = Stage.Execution.FEEDBACK).use { decoder ->
+                for ((index, input) in listOf(tokens, ids(1)).withIndex()) {
+                    val result = decoder.run(mapOf("input_ids" to input, "encoder_hidden_states" to encoded.getValue("last_hidden_state")),
+                        listOf("logits", "cache0"))
+                    assertEquals(3L + index, result.getValue("cache0").shape[2])
+                }
             }
         }
     }

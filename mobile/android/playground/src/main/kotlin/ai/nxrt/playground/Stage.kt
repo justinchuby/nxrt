@@ -17,10 +17,6 @@ internal class Stage private constructor(
 ) : Closeable {
     enum class Execution { TENSORS, PRIVATE_NODES, FEEDBACK }
 
-    val workflow: Workflow get() = checkNotNull(owner as? Workflow) {
-        "This stage has no decoder state. Load a feedback workflow to reset or inspect it."
-    }
-
     companion object {
         fun assemble(document: String, files: List<Pair<File, String>>): File {
             val folder = Files.createTempDirectory("nxrt-workflow").toFile()
@@ -68,14 +64,15 @@ internal class Stage private constructor(
             val leaf = if (graph.extension == "textproto") "model.onnx.textproto" else "model.onnx"
             val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to leaf, externalData))
             try {
-                if (execution != Execution.TENSORS) {
-                    val session = Workflow.open(folder.absolutePath, feedback = execution == Execution.FEEDBACK,
+                if (execution == Execution.PRIVATE_NODES) {
+                    val session = Workflow.open(folder.absolutePath,
                         maxLoadBytes = maxLoadBytes, admission = admission)
                     return Stage(session, folder, session::run)
                 }
                 val model = Model.inspect(folder.absolutePath, maxLoadBytes, admission)
                 try {
-                    return Stage(model, folder, model.prepareTensors()::run)
+                    val contract = if (execution == Execution.FEEDBACK) "pkg.nxrt.tensor_feedback" else "nxrt.tensor"
+                    return Stage(model, folder, model.prepareTensors(contract = contract)::run)
                 } catch (error: Throwable) {
                     model.close()
                     throw error
