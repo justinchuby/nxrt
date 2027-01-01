@@ -41,6 +41,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Tools(nxrt_metadata::program::ToolBinding),
     DecisionSet(Box<nxrt_metadata::program::DecisionSetBinding>),
     Decision(Box<nxrt_metadata::program::text_decision::TextDecision>),
     Embedding(nxrt_metadata::program::embedding::Embedding),
@@ -729,6 +730,7 @@ impl InspectedModel {
 pub enum FiniteModel {
     Tensors(TensorModel),
     Registered(Box<dyn super::TensorExecutor>),
+    Tools(Box<super::tools::ToolModel>),
     DecisionSet(Box<crate::decision::DecisionSetModel>),
     Decision(Box<crate::decision::DecisionModel>),
     Embedding(Box<EmbeddingModel>),
@@ -761,6 +763,7 @@ impl FiniteModel {
         match self {
             Self::Registered(model) => model.run(inputs, outputs),
             Self::Tensors(model) => model.run(inputs, outputs),
+            Self::Tools(model) => model.run(inputs, outputs),
             Self::DecisionSet(model) => model.run(inputs, outputs),
             Self::Decision(model) => model.run(inputs, outputs),
             Self::Embedding(model) => model.run(inputs, outputs),
@@ -831,6 +834,7 @@ impl Selection {
         }
         match self.descriptor().contract {
             "nxrt.tensor" | "nxrt.projection" => self.prepare_tensors().map(FiniteModel::Tensors),
+            super::tools::ID => self.prepare_tools().map(Box::new).map(FiniteModel::Tools),
             crate::decision::ID if self.descriptor().version == 4 => self
                 .prepare_decision_set()
                 .map(Box::new)
@@ -1082,6 +1086,29 @@ impl Selection {
             bail!("select an available text assembly interface")
         };
         Ok((binding, assembly, target))
+    }
+
+    pub fn prepare_tools(self) -> Result<super::tools::ToolModel> {
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Tools(binding),
+        } = availability
+        else {
+            bail!("select a supported chat tools interface")
+        };
+        let super::TensorEntry::Program(key) = &target else {
+            bail!("select a token program")
+        };
+        let program = &assembly
+            .product
+            .metadata()
+            .context("missing tool declaration")?
+            .declaration()
+            .document()
+            .programs[key];
+        let dtype = program.inputs[&binding.prompt].dtype;
+        let tokenizer = nxrt_model_io::program::tool_tokenizer(&assembly.product, &binding)?;
+        super::tools::ToolModel::bind(binding, dtype, tokenizer, assembly.tensors(target)?)
     }
 
     pub fn prepare_decision_set(self) -> Result<crate::decision::DecisionSetModel> {
@@ -1496,6 +1523,11 @@ impl InspectedModel {
 
     pub fn prepare_text(self) -> Result<TextModel> {
         self.resolve(None, Some((text::ID, 1)))?.prepare_text()
+    }
+
+    pub fn prepare_tools(self) -> Result<super::tools::ToolModel> {
+        self.resolve(None, Some((super::tools::ID, 1)))?
+            .prepare_tools()
     }
 
     pub fn prepare_decision_set(self) -> Result<crate::decision::DecisionSetModel> {

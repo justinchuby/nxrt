@@ -102,6 +102,7 @@ pub(crate) use recurrent_prefix::{
     NativePrefixSnapshot, PendingNativePrefix, PrefixCapture, RecurrentPrefixes,
 };
 mod runtime;
+pub(crate) use runtime::preserve_tool_protocol_markers;
 pub(crate) mod turn_lifecycle;
 pub(crate) use runtime::{EndTokenPolicy, apply_eos_policy};
 mod session_fork;

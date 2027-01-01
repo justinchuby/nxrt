@@ -37,6 +37,7 @@ pub use tensor_map::{StreamOutcome, TensorMap, TensorPacket};
 pub mod speculation;
 pub mod synthesis;
 pub mod text;
+pub mod tools;
 pub mod transport;
 mod upload;
 mod upload_run;

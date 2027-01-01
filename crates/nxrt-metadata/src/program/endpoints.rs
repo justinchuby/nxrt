@@ -5,15 +5,29 @@ use crate::{
     schema::{DecisionSpec, TokenizerFacts},
 };
 
-pub(super) const TOOLS: &str = "pkg.nxrt.chat.tools@1";
+pub const TOOLS: &str = "pkg.nxrt.chat.tools@1";
 pub const DECISION_SET: &str = "pkg.nxrt.decision@4";
 
-#[derive(Deserialize)]
-struct Tools {
-    protocol: String,
-    prompt: String,
-    reply: String,
-    tokenizer: String,
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolBinding {
+    pub protocol: String,
+    pub prompt: String,
+    pub reply: String,
+    pub tokenizer: String,
+}
+impl ToolBinding {
+    /// Resolve only at driver admission. An unavailable optional protocol
+    /// must leave the public token program accessible.
+    pub fn resolve(&self) -> Result<crate::ToolProtocol, crate::ToolProtocolError> {
+        let (identity, version) = self.protocol.split_once('@').ok_or_else(|| {
+            crate::ToolProtocolError("provide a tool protocol name@revision".into())
+        })?;
+        crate::ToolProtocol::from_declaration(&crate::ToolProtocolDeclaration {
+            identity: identity.into(),
+            version: version.into(),
+        })
+    }
 }
 
 fn entry<'a>(
@@ -34,7 +48,7 @@ pub(super) fn tools(
     field: &str,
 ) -> Result<String, MetadataError> {
     let program = entry(doc, view, field)?;
-    let t: Tools = decode(params, field)?;
+    let t: ToolBinding = decode(params, field)?;
     if !matches!(t.protocol.split_once('@'), Some((name,rev)) if !name.is_empty() && !rev.is_empty() && !rev.contains('@'))
     {
         return Err(error(format!(

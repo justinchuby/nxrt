@@ -188,6 +188,7 @@ fn program_io(
 pub(crate) fn finite_driver_id(contract: &str) -> Option<(&'static str, u32)> {
     let name = match contract {
         nxrt_metadata::program::DECISION_SET => return Some((crate::decision::ID, 4)),
+        nxrt_metadata::program::TOOLS => Some(super::tools::ID),
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
         nxrt_metadata::program::text_decision::CONTRACT => Some(crate::decision::ID),
@@ -240,6 +241,9 @@ pub(crate) fn finite_interface(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
+        nxrt_metadata::program::TOOLS => {
+            super::tools::inspect(params, program).map(super::Interface::Tools)
+        }
         nxrt_metadata::program::DECISION_SET => Ok(super::Interface::DecisionSet(Box::new(
             serde_json::from_value(serde_json::to_value(params)?)?,
         ))),
