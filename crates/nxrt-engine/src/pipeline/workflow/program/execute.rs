@@ -226,7 +226,7 @@ impl<'a> Frame<'a> {
             ensure!(
                 accepted,
                 "component {} input {port} cannot consume {device:?}, bind a compatible step or transfer explicitly",
-                id.0
+                bound.key
             );
         }
         let results = match &bound.target {
@@ -262,12 +262,19 @@ impl<'a> Frame<'a> {
                 names,
             ),
         }
-        .with_context(|| format!("component {} failed", id.0))?;
+        .with_context(|| {
+            let ports = feeds
+                .iter()
+                .map(|(name, value)| format!("{name} {:?}{:?}", value.dtype, value.shape))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!("component {} failed with inputs [{ports}]", bound.key)
+        })?;
         self.calls[id.0] += 1;
         ensure!(
             results.len() == outputs.len(),
             "component {} changed its output count, prepare again",
-            id.0
+            bound.key
         );
         for (t, &port) in results.into_iter().zip(&bound.outputs) {
             self.budget.charge(t.validated_byte_len()?)?;

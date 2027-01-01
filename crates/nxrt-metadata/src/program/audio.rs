@@ -5,7 +5,7 @@ use std::num::{NonZeroU16, NonZeroU32};
 
 pub const CONTRACT: &str = "pkg.nxrt.audio@1";
 
-#[derive(Clone, Debug, Deserialize, PartialEq, Eq)]
+#[derive(Clone, Debug, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
 pub struct Audio {
     pub output: String,
@@ -14,6 +14,7 @@ pub struct Audio {
     pub channels: NonZeroU16,
     pub sample_rate_hz: NonZeroU32,
     /// The waveform rate before buffered conversion. Defaults to the delivery rate.
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub source_sample_rate_hz: Option<NonZeroU32>,
     pub delivery: MediaDelivery,
     #[serde(default)]
@@ -21,6 +22,21 @@ pub struct Audio {
 }
 
 impl Audio {
+    /// Keep raw waveform execution available without a delivery driver.
+    pub fn interface(&self, program: &str) -> Result<Interface, MetadataError> {
+        let parameters =
+            serde_json::from_value(serde_json::to_value(self).map_err(|e| error(e.to_string()))?)
+                .map_err(|e| error(e.to_string()))?;
+        Ok(Interface {
+            program: Some(program.into()),
+            programs: None,
+            inputs: None,
+            outputs: None,
+            contract: Some(CONTRACT.into()),
+            parameters: Some(parameters),
+            requirement: Requirement::Optional,
+        })
+    }
     pub fn from_interface(
         view: &Interface,
         programs: &Names<Program>,

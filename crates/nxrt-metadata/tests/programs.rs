@@ -151,6 +151,19 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                     for (id, view) in &doc.interfaces {
                         let audio = Audio::from_interface(view, &doc.programs).unwrap();
                         let name = view.program.as_deref().unwrap();
+                        let encoded = audio.interface(name).unwrap();
+                        assert!(
+                            !encoded
+                                .parameters
+                                .as_ref()
+                                .unwrap()
+                                .values()
+                                .any(serde_json::Value::is_null)
+                        );
+                        assert_eq!(
+                            Audio::from_interface(&encoded, &doc.programs).unwrap(),
+                            audio
+                        );
                         assert_eq!(id, &format!("listen_{name}"));
                         assert!(bound.insert(name));
                         assert_eq!(audio.channels.get(), 2);

@@ -1,10 +1,7 @@
 //! Direct pixel diffusion, without a latent codec or a text tower.
+use super::sampling::{self, Sampling, bind};
 use super::*;
-use nxrt_metadata::program::{
-    Constant, Dim, Dtype, Input, Mode, Names, Output, Scalar, TensorType,
-    builder::{DocumentBuilder, Value},
-    resolve::ResolvedPackage,
-};
+use nxrt_metadata::program::{Dim, Mode, builder::DocumentBuilder, resolve::ResolvedPackage};
 
 pub struct PixelOptions {
     pub steps: usize,
@@ -68,12 +65,8 @@ pub fn import_ddim(
         time_id_rows: None,
     };
     let step = schedule.step(shape);
-    let mut index = GraphBuilder::new(limits);
-    let iteration = index.input("iteration", DataType::Int64, vec![1usize.into()])?;
-    let scalar = index.ops().reshape_to(&iteration, &[])?;
-    index.output("step", &scalar)?;
     let stages = [
-        Stage::policy("index", index.finish()?),
+        sampling::index_stage(limits)?,
         Stage::policy("draw_noise", profile.draw(limits)?),
         Stage::policy(
             "sampling_grid",
@@ -84,24 +77,7 @@ pub fn import_ddim(
         transform("pixels", limits, &dims, 0.5, 0.5, true)?,
     ];
     let mut doc = DocumentBuilder::new();
-    let mut model = ModelAssembly::new(
-        primary.name,
-        ComponentArtifact::from_graph(primary.graph),
-        primary.weights,
-    );
-    let unet = doc.graph(primary.name, "unet.onnx")?;
-    let mut parts = Names::new();
-    for stage in stages {
-        parts.insert(
-            stage.name.into(),
-            doc.graph(stage.name, &format!("{}.onnx", stage.name))?,
-        );
-        model = model.component(
-            stage.name,
-            ComponentArtifact::from_graph(stage.graph),
-            stage.weights,
-        )?;
-    }
+    let (model, parts) = sampling::register(&mut doc, primary, stages)?;
     let shape = vec![
         Dim::Symbol("batch_size".into()),
         Dim::Fixed(3),
@@ -109,98 +85,20 @@ pub fn import_ddim(
         Dim::Symbol("columns".into()),
     ];
     let axes = [
-        ("batch", i64::try_from(o.batch)?),
-        ("height", i64::try_from(height)?),
-        ("width", i64::try_from(width)?),
+        ("batch", "batch_present", i64::try_from(o.batch)?),
+        ("height", "height_present", i64::try_from(height)?),
+        ("width", "width_present", i64::try_from(width)?),
     ];
     let steps = i64::try_from(o.steps)?;
     doc.default_program("seeded")?;
     for entry in ["seeded", "supplied"] {
         doc.program(entry, |body| {
-            let steps = body.input_spec(
-                "steps",
-                Input {
-                    dtype: Dtype::Int64,
-                    shape: vec![],
-                    default: Some(Scalar::Number(steps.into())),
-                    present_as: None,
-                },
-            )?;
-            let repeat = body.constant(
-                "repeat",
-                Constant {
-                    dtype: Dtype::Bool,
-                    shape: vec![],
-                    fill: Scalar::Boolean(true),
-                },
-            )?;
-            let seeded = entry == "seeded";
-            let source = if seeded {
-                body.input(
-                    "seed",
-                    TensorType {
-                        dtype: Dtype::Uint64,
-                        shape: vec![],
-                    },
-                )?
-            } else {
-                body.input(
-                    "noise",
-                    TensorType {
-                        dtype: Dtype::Float32,
-                        shape: shape.clone(),
-                    },
-                )?
-            };
-            body.output(
-                "image",
-                Output {
-                    dtype: Dtype::Float32,
-                    shape: shape.clone(),
-                    family: Default::default(),
-                    optional: false,
-                    protocol: None,
-                },
-            )?;
-            let mut dimensions = vec![];
-            for (axis, n) in axes {
-                let flag = format!("{axis}_present");
-                let (value, present) = body.optional_input(
-                    axis,
-                    TensorType {
-                        dtype: Dtype::Int64,
-                        shape: vec![],
-                    },
-                    &flag,
-                )?;
-                let default = body.constant(
-                    &format!("default_{axis}"),
-                    Constant {
-                        dtype: Dtype::Int64,
-                        shape: vec![],
-                        fill: Scalar::Number(n.into()),
-                    },
-                )?;
-                dimensions.push((axis, flag, value, present, default));
-            }
-            let mut draw = Names::new();
-            let mut grid = Names::from([("steps".into(), steps)]);
-            for (axis, flag, value, present, default) in dimensions {
-                let selected = body.branch(
-                    &present,
-                    |_| Ok(bind([("extent", &value)])),
-                    |_| Ok(bind([("extent", &default)])),
-                )?;
-                grid.insert(flag, present);
-                grid.insert(axis.into(), selected["extent"].clone());
-                draw.insert(axis.into(), selected["extent"].clone());
-            }
-            let initial = if seeded {
-                draw.insert("seed".into(), source);
-                body.invoke(&parts["draw_noise"], draw, ["samples".into()])?["samples"].clone()
-            } else {
-                source
-            };
+            body.output("image", sampling::result(shape.clone()))?;
+            let Sampling {
+                initial,
+                mut grid,
+                repeat,
+            } = sampling::inputs(body, &parts["draw_noise"], entry, steps, &shape, &axes)?;
             grid.insert("latent".into(), initial.clone());
             let schedule = body.invoke(
                 &parts["sampling_grid"],
@@ -234,7 +132,7 @@ pub fn import_ddim(
                         ["sample".into(), "timestep".into()],
                     )?;
                     let noise = body.invoke(
-                        &unet,
+                        &parts["unet"],
                         bind([
                             ("sample", &sample["sample"]),
                             ("timestep", &sample["timestep"]),
@@ -270,11 +168,4 @@ pub fn import_ddim(
         )?;
     }
     Ok(model.finish_program(doc.finish(Default::default())?)?)
-}
-
-fn bind<const N: usize>(ports: [(&str, &Value); N]) -> Names<Value> {
-    ports
-        .into_iter()
-        .map(|(name, value)| (name.into(), value.clone()))
-        .collect()
 }

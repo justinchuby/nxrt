@@ -491,26 +491,40 @@ fn oobleck_decodes_dynamic_stereo_and_exports_wav() -> Result<()> {
                 Arc::new(Admission),
             )
         };
-        let mut engine = package(root.path(), build()?)?;
+        use nxrt_engine::application::{ApplicationModel, Argument, Tensor, TensorEntry};
+        let product = build()?;
+        check_components(&product);
+        let path = root.path().join("decoder");
+        nxrt_model_io::program::write(
+            &product,
+            &path,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+        let mut engine = ApplicationModel::open_tensors(
+            &path,
+            Default::default(),
+            TensorEntry::Program("decode".into()),
+        )?;
         for (frames, samples) in [(2, 10), (3, 16), (2, 10)] {
-            let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(
-                vec![],
-            )))
-            .with_input(
-                "latent",
-                Tensor::from_slice_f32(&values(frames * 2), &[1, 2, frames as i64])?,
-            );
-            let outputs = engine.run_pipeline_outputs(req)?;
-            let wave = outputs.aggregate("audio").unwrap();
-            assert_eq!(wave.shape(), [1, 2, samples]);
-            let data = wave.to_vec_f32()?;
+            let args = || -> Result<_> {
+                Ok([(
+                    "latent".into(),
+                    Argument::Tensor(Tensor::from_f32(&[1, 2, frames], &values(frames * 2))?),
+                )]
+                .into())
+            };
+            let outputs = engine.run(args()?)?;
+            let wave = &outputs["audio"];
+            assert_eq!(wave.shape, [1, 2, samples]);
+            let data = wave.to_vec_f32();
             assert!(data.iter().all(|v| v.is_finite()));
             let expected = if frames == 2 {
                 [0.053935345, 0.037688784, -0.058920085, -0.11654045]
             } else {
                 [0.054130927, 0.03767056, -0.059006352, -0.11646006]
             };
-            for (i, v) in [0, samples as usize - 1, samples as usize, data.len() - 1]
+            for (i, v) in [0, samples - 1, samples, data.len() - 1]
                 .into_iter()
                 .zip(expected)
             {
@@ -520,11 +534,7 @@ fn oobleck_decodes_dynamic_stereo_and_exports_wav() -> Result<()> {
                     data[i]
                 );
             }
-            let wav = engine.encode_audio_output(
-                &outputs,
-                "audio",
-                nxrt_engine::AudioOutputFormat::Wav,
-            )?;
+            let wav = engine.render_audio("wav", args()?)?;
             assert_eq!((wav.channels, wav.sample_rate_hz), (2, 16000));
             assert_eq!(&wav.bytes[..4], b"RIFF");
         }

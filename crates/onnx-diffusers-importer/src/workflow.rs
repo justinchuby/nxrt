@@ -323,7 +323,7 @@ pub fn import_with_audio_limit(
                 options.graph_limits,
                 admission,
             )
-            .map(workflow);
+            .map(|model| DiffusersExport::Program(Box::new(model)));
     }
     import_ddim(
         root,
@@ -1840,6 +1840,7 @@ fn conditioning(
 }
 
 mod audio;
+mod sampling;
 pub use audio::{
     import_ace_step_from_embeddings, import_ace_step_from_tokens, import_conditioned_ace_step,
     import_conditioned_stable_audio, import_oobleck_decoder, import_seeded_ace_step,

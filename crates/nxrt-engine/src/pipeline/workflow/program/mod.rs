@@ -165,6 +165,7 @@ enum Target {
     State(Vec<String>),
 }
 struct Bound {
+    key: String,
     target: Target,
     inputs: Vec<String>,
     outputs: Vec<usize>,
@@ -344,6 +345,7 @@ impl StepBindings {
             let Component::Graph { graph, .. } = &resolved.declaration().document().components[key]
             else {
                 bindings.push(Some(Bound {
+                    key: key.clone(),
                     target: Target::Host(self.bind_step(key, &allocator)?),
                     inputs: sig.inputs.keys().cloned().collect(),
                     outputs: (0..sig.outputs.len()).collect(),
@@ -352,6 +354,7 @@ impl StepBindings {
             };
             if state.signatures.contains_key(key) {
                 bindings.push(Some(Bound {
+                    key: key.clone(),
                     target: Target::State(sig.outputs.keys().cloned().collect()),
                     inputs: sig.inputs.keys().cloned().collect(),
                     outputs: (0..sig.outputs.len()).collect(),
@@ -369,6 +372,7 @@ impl StepBindings {
                 })
                 .collect::<Result<_>>()?;
             bindings.push(Some(Bound {
+                key: key.clone(),
                 target: Target::Tensor(paths[graph]),
                 inputs: sig.inputs.keys().cloned().collect(),
                 outputs,

@@ -460,15 +460,6 @@ fn step_defaults_change_only_metadata() -> Result<()> {
             import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))
         })?;
     }
-    {
-        let snapshot = dance::snapshot();
-        check_step_default(|steps| {
-            let mut o = media_options(NoiseInput::Supplied, 1, steps);
-            o.latent_height = None;
-            o.latent_width = None;
-            import_diffusers(snapshot.path(), Arc::new(Admission), o)
-        })?;
-    }
     Ok(())
 }
 
@@ -1952,211 +1943,6 @@ fn video_walk_preserves_endpoints_and_matches_independent_frame_renders() -> Res
 }
 
 #[test]
-fn waveform_length_aligns_before_sampling_and_crops_each_channel() -> Result<()> {
-    let root = dance::snapshot();
-    let build = |limit| {
-        let mut options = media_options(NoiseInput::Supplied, 1, 3);
-        options.latent_height = None;
-        options.latent_width = None;
-        import_with_audio_limit(root.path(), Arc::new(Admission), options, Some(limit))
-            .map(workflow_product)
-    };
-    assert!(build(28).is_err());
-    assert!(build(39).is_err());
-    let mut engine = package(root.path(), build(40)?)?;
-    let mut render = |length: Option<i64>, noise: Option<usize>| -> Result<Vec<f32>> {
-        let mut request =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])));
-        request = if let Some(n) = noise {
-            request.with_input(
-                "noise",
-                Tensor::from_slice_f32(&dance::signal(n * 2), &[1, 2, n as i64])?,
-            )
-        } else {
-            request.with_input(
-                "seed",
-                Tensor::from_raw_bytes(
-                    42u64.to_le_bytes().to_vec(),
-                    &[],
-                    nxrt_model_io::DataType::Uint64,
-                )?,
-            )
-        };
-        if let Some(n) = length {
-            request = request.with_input("audio_samples", Tensor::from_slice_i64(&[n], &[])?);
-        }
-        let out = engine.run_pipeline_outputs(request)?;
-        let audio = out.aggregate("audio").unwrap();
-        let n = length.unwrap_or(noise.unwrap_or(32) as i64);
-        assert_eq!(audio.shape(), [1, 2, n]);
-        let wav = engine.encode_audio_output(&out, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
-        assert_eq!(wav.bytes.len(), 44 + n as usize * 4);
-        Ok(audio.to_vec_f32()?)
-    };
-    let default = render(None, None)?;
-    let padded = render(Some(16), None)?;
-    let cropped = render(Some(13), None)?;
-    for (channel, full) in cropped.chunks_exact(13).zip(padded.chunks_exact(16)) {
-        assert_eq!(channel, &full[..13]);
-    }
-    for n in [i64::MIN, 0, 11, 41, i64::MAX] {
-        assert!(render(Some(n), None).is_err());
-    }
-    for n in [12, 15, 20] {
-        assert!(render(Some(13), Some(n)).is_err());
-    }
-    assert!(render(None, Some(15)).is_err());
-    // Diffusers 0.35.2 UNet1DModel and IPNDMScheduler, three steps,
-    // dance::signal for all parameters and both channels of the aligned input.
-    let short: [f32; 32] = [
-        -0.2390078, -0.2085539, -0.2191951, -0.2097239, -0.1994758, -0.1852195, -0.1721345,
-        -0.1624259, -0.1564078, -0.1487819, -0.1394735, -0.1308798, -0.113875, -0.1058363,
-        -0.0767768, -0.07598, 0.4190587, 0.4223787, 0.4179077, 0.2023658, 0.2153711, 0.228924,
-        0.2409084, 0.2545267, 0.2698944, 0.2849042, 0.2994269, 0.3144284, 0.3256029, 0.3206243,
-        0.2746761, 0.2281305,
-    ];
-    let long: [f32; 80] = [
-        -0.2419683, -0.212308, -0.2209273, -0.2104043, -0.1984684, -0.1839219, -0.170477,
-        -0.1586666, -0.1490151, -0.1390378, -0.1285387, -0.1172227, -0.1050843, -0.0930099,
-        -0.0813275, -0.0709235, -0.0609198, -0.0503781, -0.0385294, -0.2726403, -0.2577916,
-        -0.2434749, -0.2301245, -0.2173921, -0.2048759, -0.1921287, -0.1791939, -0.1660792,
-        -0.1527927, -0.1397073, -0.1268796, -0.115567, -0.1053247, -0.0943147, -0.0831484,
-        -0.0740387, -0.0586897, -0.0506016, -0.2680619, -0.2649231, 0.2570312, 0.2580413,
-        0.2513225, 0.2616758, 0.2748644, 0.2901717, 0.3048274, 0.3203237, 0.3365302, 0.3514853,
-        0.3653891, 0.3784533, 0.3907356, 0.4031581, 0.4162621, 0.429022, 0.4417509, 0.2269477,
-        0.2382486, 0.2613566, 0.2703533, 0.2797446, 0.2903708, 0.3007976, 0.3111854, 0.3216153,
-        0.3320605, 0.3425918, 0.3531823, 0.3634176, 0.3732297, 0.3833737, 0.3939994, 0.4060438,
-        0.4176778, 0.4303787, 0.2143921, 0.2086762, 0.1769439, 0.1314564,
-    ];
-    for (n, expected) in [(16, short.as_slice()), (40, long.as_slice())] {
-        let full = render(None, Some(n))?;
-        for (&a, &b) in full.iter().zip(expected) {
-            assert!((a - b).abs() < 2e-5, "{n} samples: {a} vs {b}");
-        }
-        let clipped = render(Some(n as i64 - 3), Some(n))?;
-        for (channel, aligned) in clipped.chunks_exact(n - 3).zip(full.chunks_exact(n)) {
-            assert_eq!(channel, &aligned[..n - 3]);
-        }
-    }
-    assert_eq!(render(Some(12), None)?.len(), 24);
-    assert_eq!(render(None, None)?, default);
-    Ok(())
-}
-
-#[test]
-fn native_audio_rebuilds_ipndm_grid_and_resets_history() -> Result<()> {
-    let root = dance::snapshot();
-    let d = inspect_dance_diffusion(root.path(), Limits::default())?;
-    let build = |batch, steps, guidance| {
-        let mut o = media_options(NoiseInput::Supplied, batch, steps);
-        o.latent_height = None;
-        o.latent_width = None;
-        o.guidance_scale = guidance;
-        import_diffusers(root.path(), Arc::new(Admission), o)
-    };
-    assert!(build(1, 0, None).is_err());
-    assert!(build(2, 5, None).is_err());
-    assert!(build(1, 5, Some(2.)).is_err());
-    let model = build(1, 5, None)?;
-    let output = &model
-        .metadata()
-        .unwrap()
-        .pipeline
-        .as_ref()
-        .unwrap()
-        .workflow
-        .outputs["audio"];
-    assert_eq!(output.role, nxrt_metadata::WorkflowOutputRole::Audio);
-    let media = output.media.as_ref().unwrap();
-    assert_eq!(media.channels, Some(d.channels().try_into()?));
-    assert_eq!(media.sample_rate_hz, Some(d.sample_rate().try_into()?));
-    assert_eq!(media.container, nxrt_metadata::schema::MediaContainer::Wav);
-    assert_eq!(
-        media.encoding,
-        nxrt_metadata::schema::MediaEncoding::PcmS16Le
-    );
-    let mut engine = package(root.path(), model)?;
-    let expected: [f32; 64] = [
-        -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
-        -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
-        -0.1162659, -0.1026631, -0.0894044, -0.0759349, -0.0606845, -0.3289861, -0.3129963,
-        -0.2973874, -0.2834379, -0.2735646, -0.265846, -0.2558921, -0.2444687, -0.2323073,
-        -0.2103796, -0.200536, -0.1641448, -0.1630615, 0.4764406, 0.4754743, 0.4669063, 0.4800615,
-        0.4974857, 0.5173064, 0.2842455, 0.3031565, 0.3206611, 0.3366355, 0.3512523, 0.3653551,
-        0.3787746, 0.3919736, 0.4049319, 0.4161087, 0.42667, 0.4368865, 0.4464781, 0.4754699,
-        0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264, 0.3213396,
-        0.3309398, 0.3220196, 0.2637693, 0.2054281,
-    ];
-    // Diffusers 0.35.2 UNet1DModel with each parameter and the input
-    // initialized by dance::signal, IPNDMScheduler.set_timesteps per run.
-    let two: [f32; 64] = [
-        -0.1839251, -0.1612317, -0.1668485, -0.1591696, -0.1507881, -0.1404973, -0.131066,
-        -0.1224139, -0.1144299, -0.1062308, -0.0975643, -0.0881659, -0.0779724, -0.0680728,
-        -0.05847, -0.0491776, -0.0401651, -0.0308837, -0.0207748, -0.2055185, -0.1947384,
-        -0.1841103, -0.174144, -0.1660487, -0.1590998, -0.1510129, -0.1420493, -0.1330923,
-        -0.1182452, -0.1099449, -0.0872674, -0.0849132, 0.2953916, 0.2974899, 0.2927389, 0.3017389,
-        0.3131002, 0.3263793, 0.1544459, 0.1674892, 0.1802501, 0.1920495, 0.2030583, 0.2136188,
-        0.223671, 0.2335543, 0.2432494, 0.2521778, 0.2607951, 0.2692344, 0.2774203, 0.291898,
-        0.2998239, 0.3078795, 0.3166521, 0.3259498, 0.3355375, 0.1606203, 0.1705515, 0.1805631,
-        0.1883015, 0.1833594, 0.1496601, 0.114043,
-    ];
-    let seven: [f32; 64] = [
-        -0.3063782, -0.2675433, -0.2808793, -0.2692187, -0.2595587, -0.2463758, -0.2345267,
-        -0.2233603, -0.2118901, -0.2000669, -0.1872297, -0.17307, -0.1573723, -0.1422059,
-        -0.1275672, -0.1134809, -0.0997391, -0.0857882, -0.0698975, -0.3483632, -0.3317082,
-        -0.3154806, -0.3010613, -0.2910609, -0.2833727, -0.2732825, -0.2616518, -0.2492278,
-        -0.226457, -0.2166829, -0.1782232, -0.177606, 0.503599, 0.5019509, 0.4928528, 0.506484,
-        0.5246641, 0.5452822, 0.3057547, 0.3253866, 0.3434543, 0.3599111, 0.3749222, 0.3894032,
-        0.4031707, 0.4167094, 0.4299985, 0.4413705, 0.4520792, 0.462418, 0.4720675, 0.503323,
-        0.5124309, 0.5220621, 0.5339804, 0.5472484, 0.5612032, 0.3158494, 0.3300655, 0.3442094,
-        0.3539394, 0.3444442, 0.2823063, 0.2205621,
-    ];
-    let request = |steps: Option<i64>| -> Result<_> {
-        let mut request =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&dance::signal(64), &[1, 2, 32])?,
-                );
-        if let Some(steps) = steps {
-            request = request.with_input("steps", Tensor::from_slice_i64(&[steps], &[])?);
-        }
-        Ok(request)
-    };
-    for (steps, expected) in [
-        (None, expected),
-        (Some(2), two),
-        (Some(7), seven),
-        (Some(1), [0.; 64]),
-        (None, expected),
-    ] {
-        if steps == Some(7) {
-            for bad in [0, -1, 10001, i64::MAX] {
-                assert!(engine.run_pipeline_outputs(request(Some(bad))?).is_err());
-            }
-        }
-        let request = request(steps)?;
-        let outputs = engine.run_pipeline_outputs(request)?;
-        let wav =
-            engine.encode_audio_output(&outputs, "audio", nxrt_engine::AudioOutputFormat::Wav)?;
-        assert_eq!(wav.channels, 2);
-        assert_eq!(wav.sample_rate_hz, u32::try_from(d.sample_rate())?);
-        assert_eq!(&wav.bytes[..4], b"RIFF");
-        assert_eq!(&wav.bytes[8..12], b"WAVE");
-        assert_eq!(wav.bytes.len(), 44 + 2 * expected.len());
-        let actual = outputs.aggregate("audio").unwrap().to_vec_f32()?;
-        assert_eq!(actual.len(), expected.len());
-        for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
-            assert!(
-                (x - y).abs() < 2e-5,
-                "steps {steps:?}, audio sample {i}: {x} vs {y}"
-            );
-        }
-    }
-    Ok(())
-}
-
-#[test]
 fn rgb_edit_matches_diffusers_posterior_mode() -> Result<()> {
     // Diffusers 0.35.2 AutoencoderKL.encode(2*image-1).latent_dist.mode()*0.18215
     let reference: [f32; 60] = [
@@ -2311,7 +2097,7 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
     Ok(())
 }
 
-mod pixel {
+mod unconditional {
     use super::*;
     use nxrt_engine::application::{ApplicationModel, Argument, Inputs, TensorEntry};
     use nxrt_model_io::program;
@@ -2336,21 +2122,248 @@ mod pixel {
             &42u64.to_le_bytes(),
         )?))
     }
-    fn pixel_product(path: &Path, options: TokenPipelineOptions) -> Result<program::Product> {
+    fn sampling_product(path: &Path, options: TokenPipelineOptions) -> Result<program::Product> {
         let DiffusersExport::Program(product) =
             crate::import_diffusers(path, Arc::new(Admission), options)?
         else {
-            panic!("expected DDIM programs")
+            panic!("expected unconditional sampling programs")
         };
         check_components(&product);
         Ok(*product)
     }
+    #[test]
+    fn waveform_length_aligns_before_sampling_and_crops_each_channel() -> Result<()> {
+        let root = dance::snapshot();
+        let build = |limit| {
+            let mut options = media_options(NoiseInput::Supplied, 1, 3);
+            options.latent_height = None;
+            options.latent_width = None;
+            import_with_audio_limit(root.path(), Arc::new(Admission), options, Some(limit)).map(
+                |export| {
+                    let DiffusersExport::Program(model) = export else {
+                        panic!("expected audio programs")
+                    };
+                    *model
+                },
+            )
+        };
+        assert!(build(28).is_err());
+        assert!(build(39).is_err());
+        let product = build(40)?;
+        check_components(&product);
+        let file = root.path().join("dance.nxrtpackage");
+        program::write(&product, &file, ModelFormat::Binary, WeightExport::External)?;
+        let moved = root.path().join("moved.nxrtpackage");
+        fs::rename(file, &moved)?;
+        let pair = |name: &str| -> Result<_> {
+            let entry = || TensorEntry::Program(name.into());
+            Ok((
+                ApplicationModel::from_product(&product, Default::default(), Some(entry()))?,
+                ApplicationModel::open_tensors(&moved, Default::default(), entry())?,
+            ))
+        };
+        let mut seeded = pair("seeded")?;
+        let mut supplied = pair("supplied")?;
+        assert!(seeded.0.audio("supplied").is_err());
+        drop(product);
+        let mut render = |length: Option<i64>, noise: Option<usize>| -> Result<Vec<f32>> {
+            let (entry, (direct, reopened)) = if noise.is_some() {
+                ("supplied", &mut supplied)
+            } else {
+                ("seeded", &mut seeded)
+            };
+            let request = || -> Result<Inputs> {
+                let mut inputs: Inputs = if let Some(n) = noise {
+                    [(
+                        "noise".into(),
+                        Argument::Tensor(Native::from_f32(&[1, 2, n], &dance::signal(n * 2))?),
+                    )]
+                    .into()
+                } else {
+                    [("seed".into(), seed()?)].into()
+                };
+                if let Some(n) = length {
+                    inputs.insert("audio_samples".into(), scalar(n)?);
+                }
+                Ok(inputs)
+            };
+            let out = reopened.run(request()?)?;
+            let audio = &out["audio"];
+            let n = usize::try_from(length.unwrap_or(noise.unwrap_or(32) as i64))?;
+            assert_eq!(audio.shape, [1, 2, n]);
+            assert_eq!(
+                audio.to_vec_f32(),
+                direct.run(request()?)?["audio"].to_vec_f32()
+            );
+            let wav = reopened.audio(entry)?.encode_buffered(audio, 44 + n * 4)?;
+            assert_eq!(wav.bytes.len(), 44 + n * 4);
+            assert_eq!(wav.bytes, direct.render_audio(entry, request()?)?.bytes);
+            Ok(audio.to_vec_f32())
+        };
+        let default = render(None, None)?;
+        let padded = render(Some(16), None)?;
+        let cropped = render(Some(13), None)?;
+        for (channel, full) in cropped.chunks_exact(13).zip(padded.chunks_exact(16)) {
+            assert_eq!(channel, &full[..13]);
+        }
+        for n in [i64::MIN, 0, 11, 41, i64::MAX] {
+            let err = render(Some(n), None).unwrap_err();
+            let message = format!("{err:#}");
+            assert!(
+                message.contains("draw_noise") && message.contains("audio_samples"),
+                "{message}"
+            );
+        }
+        for n in [12, 15, 20] {
+            assert!(render(Some(13), Some(n)).is_err());
+        }
+        assert!(render(None, Some(15)).is_err());
+        // Diffusers 0.35.2 UNet1DModel and IPNDMScheduler, three steps,
+        // dance::signal for all parameters and both channels of the aligned input.
+        let short: [f32; 32] = [
+            -0.2390078, -0.2085539, -0.2191951, -0.2097239, -0.1994758, -0.1852195, -0.1721345,
+            -0.1624259, -0.1564078, -0.1487819, -0.1394735, -0.1308798, -0.113875, -0.1058363,
+            -0.0767768, -0.07598, 0.4190587, 0.4223787, 0.4179077, 0.2023658, 0.2153711, 0.228924,
+            0.2409084, 0.2545267, 0.2698944, 0.2849042, 0.2994269, 0.3144284, 0.3256029, 0.3206243,
+            0.2746761, 0.2281305,
+        ];
+        let long: [f32; 80] = [
+            -0.2419683, -0.212308, -0.2209273, -0.2104043, -0.1984684, -0.1839219, -0.170477,
+            -0.1586666, -0.1490151, -0.1390378, -0.1285387, -0.1172227, -0.1050843, -0.0930099,
+            -0.0813275, -0.0709235, -0.0609198, -0.0503781, -0.0385294, -0.2726403, -0.2577916,
+            -0.2434749, -0.2301245, -0.2173921, -0.2048759, -0.1921287, -0.1791939, -0.1660792,
+            -0.1527927, -0.1397073, -0.1268796, -0.115567, -0.1053247, -0.0943147, -0.0831484,
+            -0.0740387, -0.0586897, -0.0506016, -0.2680619, -0.2649231, 0.2570312, 0.2580413,
+            0.2513225, 0.2616758, 0.2748644, 0.2901717, 0.3048274, 0.3203237, 0.3365302, 0.3514853,
+            0.3653891, 0.3784533, 0.3907356, 0.4031581, 0.4162621, 0.429022, 0.4417509, 0.2269477,
+            0.2382486, 0.2613566, 0.2703533, 0.2797446, 0.2903708, 0.3007976, 0.3111854, 0.3216153,
+            0.3320605, 0.3425918, 0.3531823, 0.3634176, 0.3732297, 0.3833737, 0.3939994, 0.4060438,
+            0.4176778, 0.4303787, 0.2143921, 0.2086762, 0.1769439, 0.1314564,
+        ];
+        for (n, expected) in [(16, short.as_slice()), (40, long.as_slice())] {
+            let full = render(None, Some(n))?;
+            for (&a, &b) in full.iter().zip(expected) {
+                assert!((a - b).abs() < 2e-5, "{n} samples: {a} vs {b}");
+            }
+            let clipped = render(Some(n as i64 - 3), Some(n))?;
+            for (channel, aligned) in clipped.chunks_exact(n - 3).zip(full.chunks_exact(n)) {
+                assert_eq!(channel, &aligned[..n - 3]);
+            }
+        }
+        assert_eq!(render(Some(12), None)?.len(), 24);
+        assert_eq!(render(None, None)?, default);
+        Ok(())
+    }
+
+    #[test]
+    fn native_audio_rebuilds_ipndm_grid_and_resets_history() -> Result<()> {
+        let root = dance::snapshot();
+        let d = inspect_dance_diffusion(root.path(), Limits::default())?;
+        let build = |batch, steps, guidance| {
+            let mut o = media_options(NoiseInput::Supplied, batch, steps);
+            o.latent_height = None;
+            o.latent_width = None;
+            o.guidance_scale = guidance;
+            sampling_product(root.path(), o)
+        };
+        assert!(build(1, 0, None).is_err());
+        assert!(build(2, 5, None).is_err());
+        assert!(build(1, 5, Some(2.)).is_err());
+        let model = build(1, 5, None)?;
+        let mut engine = ApplicationModel::from_product(
+            &model,
+            Default::default(),
+            Some(TensorEntry::Program("supplied".into())),
+        )?;
+        let delivery = engine.audio("supplied")?;
+        let media = delivery.format();
+        assert_eq!(usize::from(media.channels.get()), d.channels());
+        assert_eq!(media.sample_rate_hz.get(), u32::try_from(d.sample_rate())?);
+        assert_eq!(media.container, nxrt_metadata::MediaContainer::Wav);
+        assert_eq!(media.encoding, nxrt_metadata::MediaEncoding::PcmS16Le);
+        let expected: [f32; 64] = [
+            -0.2900089, -0.2532775, -0.2653009, -0.2541113, -0.2444577, -0.2315181, -0.2198541,
+            -0.2088699, -0.197704, -0.1862045, -0.1737744, -0.1601023, -0.1449939, -0.1303826,
+            -0.1162659, -0.1026631, -0.0894044, -0.0759349, -0.0606845, -0.3289861, -0.3129963,
+            -0.2973874, -0.2834379, -0.2735646, -0.265846, -0.2558921, -0.2444687, -0.2323073,
+            -0.2103796, -0.200536, -0.1641448, -0.1630615, 0.4764406, 0.4754743, 0.4669063,
+            0.4800615, 0.4974857, 0.5173064, 0.2842455, 0.3031565, 0.3206611, 0.3366355, 0.3512523,
+            0.3653551, 0.3787746, 0.3919736, 0.4049319, 0.4161087, 0.42667, 0.4368865, 0.4464781,
+            0.4754699, 0.4845614, 0.4941395, 0.5058293, 0.5187612, 0.5323201, 0.2938209, 0.3076264,
+            0.3213396, 0.3309398, 0.3220196, 0.2637693, 0.2054281,
+        ];
+        // Diffusers 0.35.2 UNet1DModel with each parameter and the input
+        // initialized by dance::signal, IPNDMScheduler.set_timesteps per run.
+        let two: [f32; 64] = [
+            -0.1839251, -0.1612317, -0.1668485, -0.1591696, -0.1507881, -0.1404973, -0.131066,
+            -0.1224139, -0.1144299, -0.1062308, -0.0975643, -0.0881659, -0.0779724, -0.0680728,
+            -0.05847, -0.0491776, -0.0401651, -0.0308837, -0.0207748, -0.2055185, -0.1947384,
+            -0.1841103, -0.174144, -0.1660487, -0.1590998, -0.1510129, -0.1420493, -0.1330923,
+            -0.1182452, -0.1099449, -0.0872674, -0.0849132, 0.2953916, 0.2974899, 0.2927389,
+            0.3017389, 0.3131002, 0.3263793, 0.1544459, 0.1674892, 0.1802501, 0.1920495, 0.2030583,
+            0.2136188, 0.223671, 0.2335543, 0.2432494, 0.2521778, 0.2607951, 0.2692344, 0.2774203,
+            0.291898, 0.2998239, 0.3078795, 0.3166521, 0.3259498, 0.3355375, 0.1606203, 0.1705515,
+            0.1805631, 0.1883015, 0.1833594, 0.1496601, 0.114043,
+        ];
+        let seven: [f32; 64] = [
+            -0.3063782, -0.2675433, -0.2808793, -0.2692187, -0.2595587, -0.2463758, -0.2345267,
+            -0.2233603, -0.2118901, -0.2000669, -0.1872297, -0.17307, -0.1573723, -0.1422059,
+            -0.1275672, -0.1134809, -0.0997391, -0.0857882, -0.0698975, -0.3483632, -0.3317082,
+            -0.3154806, -0.3010613, -0.2910609, -0.2833727, -0.2732825, -0.2616518, -0.2492278,
+            -0.226457, -0.2166829, -0.1782232, -0.177606, 0.503599, 0.5019509, 0.4928528, 0.506484,
+            0.5246641, 0.5452822, 0.3057547, 0.3253866, 0.3434543, 0.3599111, 0.3749222, 0.3894032,
+            0.4031707, 0.4167094, 0.4299985, 0.4413705, 0.4520792, 0.462418, 0.4720675, 0.503323,
+            0.5124309, 0.5220621, 0.5339804, 0.5472484, 0.5612032, 0.3158494, 0.3300655, 0.3442094,
+            0.3539394, 0.3444442, 0.2823063, 0.2205621,
+        ];
+        let request = |steps: Option<i64>| -> Result<Inputs> {
+            let mut inputs: Inputs = [(
+                "noise".into(),
+                Argument::Tensor(Native::from_f32(&[1, 2, 32], &dance::signal(64))?),
+            )]
+            .into();
+            if let Some(n) = steps {
+                inputs.insert("steps".into(), scalar(n)?);
+            }
+            Ok(inputs)
+        };
+        for (steps, expected) in [
+            (None, expected),
+            (Some(2), two),
+            (Some(7), seven),
+            (Some(1), [0.; 64]),
+            (None, expected),
+        ] {
+            if steps == Some(7) {
+                for bad in [0, -1, 10001, i64::MAX] {
+                    assert!(engine.run(request(Some(bad))?).is_err());
+                }
+            }
+            let outputs = engine.run(request(steps)?)?;
+            let wav = delivery.encode_buffered(&outputs["audio"], 44 + 2 * expected.len())?;
+            assert_eq!(wav.channels, 2);
+            assert_eq!(wav.sample_rate_hz, u32::try_from(d.sample_rate())?);
+            assert_eq!(&wav.bytes[..4], b"RIFF");
+            assert_eq!(&wav.bytes[8..12], b"WAVE");
+            assert_eq!(wav.bytes.len(), 44 + 2 * expected.len());
+            let actual = outputs["audio"].to_vec_f32();
+            assert_eq!(actual.len(), expected.len());
+            for (i, (x, y)) in actual.iter().zip(expected).enumerate() {
+                assert!(
+                    (x - y).abs() < 2e-5,
+                    "steps {steps:?}, audio sample {i}: {x} vs {y}"
+                );
+            }
+        }
+        Ok(())
+    }
+
     fn open_pixel(
         path: &Path,
         options: TokenPipelineOptions,
         entry: &str,
     ) -> Result<ApplicationModel> {
-        let product = pixel_product(path, options)?;
+        let product = sampling_product(path, options)?;
         let out = path.join("package");
         program::write(&product, &out, ModelFormat::Binary, WeightExport::External)?;
         let moved = path.join("moved");
@@ -2384,40 +2397,41 @@ mod pixel {
     }
     #[test]
     fn step_defaults_do_not_specialize_graphs() -> Result<()> {
-        let root = unet::pixel_checkpoint();
-        let export = |steps| -> Result<_> {
-            let mut options = media_options(NoiseInput::Supplied, 1, steps);
-            options.latent_height = None;
-            options.latent_width = None;
-            let product = pixel_product(root.path(), options)?;
-            let mut doc = product.metadata().unwrap().declaration().document().clone();
-            for program in doc.programs.values_mut() {
-                assert_eq!(
-                    program.inputs.get_mut("steps").unwrap().default.take(),
-                    Some(nxrt_metadata::program::Scalar::Number(steps.into()))
-                );
-            }
-            let dir = tempdir()?;
-            program::write(
-                &product,
-                dir.path().join("pkg").as_path(),
-                ModelFormat::Binary,
-                WeightExport::ByName,
-            )?;
-            let mut graphs = std::collections::BTreeMap::new();
-            for file in fs::read_dir(dir.path().join("pkg/portable"))? {
-                let file = file?;
-                if file.path().extension().is_some_and(|ext| ext == "onnx") {
-                    graphs.insert(file.file_name(), fs::read(file.path())?);
+        for root in [unet::pixel_checkpoint(), dance::snapshot()] {
+            let export = |steps| -> Result<_> {
+                let mut options = media_options(NoiseInput::Supplied, 1, steps);
+                options.latent_height = None;
+                options.latent_width = None;
+                let product = sampling_product(root.path(), options)?;
+                let mut doc = product.metadata().unwrap().declaration().document().clone();
+                for program in doc.programs.values_mut() {
+                    assert_eq!(
+                        program.inputs.get_mut("steps").unwrap().default.take(),
+                        Some(nxrt_metadata::program::Scalar::Number(steps.into()))
+                    );
                 }
-            }
-            assert_eq!(graphs.len(), product.components().count());
-            Ok((doc, graphs))
-        };
-        let (a, x) = export(2)?;
-        let (b, y) = export(7)?;
-        assert_eq!(a, b);
-        assert!(x == y);
+                let dir = tempdir()?;
+                program::write(
+                    &product,
+                    dir.path().join("pkg").as_path(),
+                    ModelFormat::Binary,
+                    WeightExport::ByName,
+                )?;
+                let mut graphs = std::collections::BTreeMap::new();
+                for file in fs::read_dir(dir.path().join("pkg/portable"))? {
+                    let file = file?;
+                    if file.path().extension().is_some_and(|ext| ext == "onnx") {
+                        graphs.insert(file.file_name(), fs::read(file.path())?);
+                    }
+                }
+                assert_eq!(graphs.len(), product.components().count());
+                Ok((doc, graphs))
+            };
+            let (a, x) = export(2)?;
+            let (b, y) = export(7)?;
+            assert_eq!(a, b);
+            assert!(x == y);
+        }
         Ok(())
     }
     #[test]
@@ -2550,7 +2564,7 @@ mod pixel {
             o.max_output_pixels = max_pixels;
             o.latent_height = None;
             o.latent_width = None;
-            pixel_product(root.path(), o)
+            sampling_product(root.path(), o)
         };
         assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
         let product = build(16)?;

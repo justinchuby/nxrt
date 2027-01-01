@@ -615,12 +615,7 @@ impl TextModel {
 
     /// Select an audio delivery contract only for this program.
     pub fn audio(&self, key: &str) -> Result<crate::pipeline::ProgramAudio> {
-        let super::Backend::Program(owner) = &self.model.0.backend else {
-            bail!("text assembly requires a v3 program")
-        };
-        let audio = owner.runtime.audio(key)?;
-        owner.authorize(&super::TensorEntry::Program(audio.program().to_owned()))?;
-        Ok(audio)
+        self.model.0.audio(key)
     }
 
     /// Render one buffered response using a named format on the same program.

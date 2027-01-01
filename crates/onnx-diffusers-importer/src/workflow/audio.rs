@@ -1,5 +1,30 @@
 //! Waveform and latent audio sampling workflows.
+use super::sampling::{self, Sampling, bind};
 use super::*;
+use nxrt_metadata::program::{
+    Dim, Mode, audio::Audio, builder::DocumentBuilder, resolve::ResolvedPackage,
+};
+
+fn wav(channels: usize, rate: usize) -> Result<Audio> {
+    Ok(Audio {
+        output: "audio".into(),
+        container: nxrt_metadata::MediaContainer::Wav,
+        encoding: nxrt_metadata::MediaEncoding::PcmS16Le,
+        channels: u16::try_from(channels)?.try_into()?,
+        sample_rate_hz: u32::try_from(rate)?.try_into()?,
+        source_sample_rate_hz: None,
+        delivery: nxrt_metadata::MediaDelivery::Buffered,
+        prevent_clipping: false,
+    })
+}
+fn waveform_shape(channels: usize, axis: &str) -> Vec<Dim> {
+    vec![
+        Dim::Fixed(1),
+        Dim::Fixed(channels as u64),
+        Dim::Symbol(axis.into()),
+    ]
+}
+
 mod ace;
 pub use ace::{
     import_ace_step_from_embeddings, import_ace_step_from_tokens, import_conditioned_ace_step,
@@ -17,7 +42,7 @@ impl DanceDiffusion {
         weights: WeightLimits,
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
-    ) -> Result<ModelArtifact<WeightStore>> {
+    ) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
         self.import_with_sample_limit(count, self.sample_size(), weights, limits, admission)
     }
 
@@ -29,7 +54,7 @@ impl DanceDiffusion {
         weights: WeightLimits,
         limits: GraphLimits,
         admission: Arc<dyn ExternalMappingAdmission>,
-    ) -> Result<ModelArtifact<WeightStore>> {
+    ) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
         ensure!(
             max_samples >= self.sample_size() && max_samples.is_multiple_of(self.alignment()),
             "audio limit must cover the checkpoint default {} and be a multiple of {}",
@@ -42,42 +67,9 @@ impl DanceDiffusion {
             "IPNDM requires 1 to {} steps, got {count}",
             ipndm::MAX_STEPS
         );
-        let mut wave = contract("float32", &[1, self.channels(), self.sample_size()])?;
-        wave.shape[2] = TensorDimension::Symbol("padded_samples".into());
-        let mut output = wave.clone();
-        output.shape[2] = TensorDimension::Symbol("output_samples".into());
-        let (wf, draw) = noise::waveform(limits, wave.clone(), profile, self.sample_size())?;
-        let mut wf = step_control(wf, count)?.step(invoke(
-            "sampling_grid",
-            [
-                ("steps", "steps"),
-                ("wave", "initial_noise"),
-                ("samples_present", "samples_present"),
-                ("audio_samples", "requested_audio_samples"),
-            ],
-            [
-                ("rows", "schedule"),
-                ("evaluations", "count"),
-                ("output_samples", "clip_length"),
-            ],
-        ));
-        wf = waveform_output(wf, output, self.sample_rate(), self.channels())?;
-        let mut carried = vec![];
-        for (name, next) in [
-            ("wave", "updated"),
-            ("previous", "current"),
-            ("older", "previous"),
-            ("oldest", "older"),
-        ] {
-            wf = wf.state(name, state_cell(wave.clone(), "initial_noise"));
-            carried.push(WorkflowCarry {
-                cell: name.into(),
-                initial: Some("initial_noise".into()),
-                next: next.into(),
-            });
-        }
         let stages = [
-            draw,
+            sampling::index_stage(limits)?,
+            Stage::policy("draw_noise", profile.draw(limits)?),
             Stage::policy(
                 "sampling_grid",
                 ipndm::grid_with_geometry(limits, Some(profile))?,
@@ -87,42 +79,89 @@ impl DanceDiffusion {
             Stage::policy("clip_audio", profile.finish(limits)?),
         ];
         let unet = Stage::learned("unet", self.build_unet(weights, limits, admission, true)?)?;
-        let (mut wf, model) = register_stages(wf, unet, stages)?;
-        let steps = vec![
-            invoke(
-                "coordinate",
-                [("schedule", "schedule"), ("step", "index")],
-                [("time", "time"), ("row", "row")],
-            ),
-            invoke(
-                "unet",
-                [("sample", "wave"), ("time", "time")],
-                [("prediction", "prediction")],
-            ),
-            invoke(
-                "update",
-                [
-                    ("step", "index"),
-                    ("wave", "wave"),
-                    ("row", "row"),
-                    ("prediction", "prediction"),
-                    ("previous", "previous"),
-                    ("older", "older"),
-                    ("oldest", "oldest"),
-                ],
-                [("next", "updated"), ("current", "current")],
-            ),
-        ];
-        wf = wf
-            .step(sampling_loop(steps, carried)?)
-            .step(invoke(
-                "clip_audio",
-                [("raw", "wave"), ("audio_samples", "clip_length")],
-                [("audio", "pcm")],
-            ))
-            .emit("audio", "pcm", WorkflowEmitMode::Replace);
-        let metadata = MetadataBuilder::new().workflow(wf.build()?).build()?;
-        Ok(model.metadata(metadata)?.finish()?)
+        let mut doc = DocumentBuilder::new();
+        let (model, parts) = sampling::register(&mut doc, unet, stages)?;
+        let audio = wav(self.channels(), self.sample_rate())?;
+        let axes = [(
+            "audio_samples",
+            "samples_present",
+            i64::try_from(self.sample_size())?,
+        )];
+        let steps = i64::try_from(count)?;
+        let wave = waveform_shape(self.channels(), "padded_samples");
+        doc.default_program("seeded")?;
+        for entry in ["seeded", "supplied"] {
+            doc.program(entry, |body| {
+                body.output(
+                    "audio",
+                    sampling::result(waveform_shape(self.channels(), "output_samples")),
+                )?;
+                let Sampling {
+                    initial,
+                    mut grid,
+                    repeat,
+                } = sampling::inputs(body, &parts["draw_noise"], entry, steps, &wave, &axes)?;
+                grid.insert("wave".into(), initial.clone());
+                let schedule = body.invoke(
+                    &parts["sampling_grid"],
+                    grid,
+                    ["rows", "evaluations", "output_samples"].map(String::from),
+                )?;
+                let history =
+                    bind(["wave", "previous", "older", "oldest"].map(|key| (key, &initial)));
+                let final_state = body.repeat_indexed(
+                    &schedule["evaluations"],
+                    &repeat,
+                    history,
+                    |body, carry, index| {
+                        let step = body.invoke(
+                            &parts["index"],
+                            bind([("iteration", index)]),
+                            ["step".into()],
+                        )?;
+                        let step = &step["step"];
+                        let coordinate = body.invoke(
+                            &parts["coordinate"],
+                            bind([("schedule", &schedule["rows"]), ("step", step)]),
+                            ["time".into(), "row".into()],
+                        )?;
+                        let estimate = body.invoke(
+                            &parts["unet"],
+                            bind([("sample", &carry["wave"]), ("time", &coordinate["time"])]),
+                            ["prediction".into()],
+                        )?;
+                        let mut inputs = carry.clone();
+                        inputs.extend(bind([
+                            ("step", step),
+                            ("row", &coordinate["row"]),
+                            ("prediction", &estimate["prediction"]),
+                        ]));
+                        let updated = body.invoke(
+                            &parts["update"],
+                            inputs,
+                            ["next".into(), "current".into()],
+                        )?;
+                        Ok(bind([
+                            ("wave", &updated["next"]),
+                            ("previous", &updated["current"]),
+                            ("older", &carry["previous"]),
+                            ("oldest", &carry["older"]),
+                        ]))
+                    },
+                )?;
+                let clip = body.invoke(
+                    &parts["clip_audio"],
+                    bind([
+                        ("raw", &final_state["wave"]),
+                        ("audio_samples", &schedule["output_samples"]),
+                    ]),
+                    ["audio".into()],
+                )?;
+                body.emit("audio", &clip["audio"], Mode::Replace, None)
+            })?;
+            doc.interface(entry, audio.interface(entry)?)?;
+        }
+        Ok(model.finish_program(doc.finish(Default::default())?)?)
     }
 }
 
@@ -156,17 +195,30 @@ pub fn import_oobleck_decoder(
     weights: WeightLimits,
     limits: GraphLimits,
     admission: Arc<dyn ExternalMappingAdmission>,
-) -> Result<ModelArtifact<WeightStore>> {
+) -> Result<ModelArtifact<WeightStore, ResolvedPackage>> {
     let decoder = crate::audio::oobleck::decode(dir, config, weights, limits, admission)?;
     let stage = Stage::learned("vae", decoder.component)?;
-    let ports = stage.ports()?;
-    let wf = WorkflowBuilder::new().application_input(
-        "latent",
-        "latent",
-        ports.inputs["latent"].clone(),
-    );
-    let (wf, model) = register_stages(wf, stage, [])?;
-    finish_decoder(wf, model, decoder.channels, decoder.sample_rate, None)
+    let (mut inputs, _) = nxrt_mobius::assembly::program::tensor_ports(&stage.graph, stage.name)?;
+    let latent = inputs
+        .remove("latent")
+        .context("expected decoder input latent")?;
+    let mut doc = DocumentBuilder::new();
+    let (model, parts) = sampling::register(&mut doc, stage, [])?;
+    doc.program("decode", |body| {
+        let latent = body.input("latent", latent)?;
+        body.output(
+            "audio",
+            sampling::result(waveform_shape(decoder.channels, "samples")),
+        )?;
+        let decoded = body.invoke(&parts["vae"], bind([("latent", &latent)]), ["audio".into()])?;
+        body.emit("audio", &decoded["audio"], Mode::Replace, None)
+    })?;
+    doc.default_program("decode")?;
+    doc.interface(
+        "wav",
+        wav(decoder.channels, decoder.sample_rate)?.interface("decode")?,
+    )?;
+    Ok(model.finish_program(doc.finish(Default::default())?)?)
 }
 
 fn finish_decoder(
