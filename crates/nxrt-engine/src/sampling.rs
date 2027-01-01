@@ -403,3 +403,6 @@ mod allocation_free_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod onnx;
