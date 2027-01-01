@@ -542,7 +542,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         options: &crate::config::GenerateOptions,
         remaining: usize,
     ) -> anyhow::Result<Option<TokenId>> {
-        self.advance_window(params, preview, options, remaining)
+        self.advance_window(params, preview, options, remaining, None)
     }
     fn standalone_program_allocator(
         &self,
@@ -768,6 +768,7 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         options: &crate::config::GenerateOptions,
         temperature_last: bool,
         rng: &crate::sampling::SamplingRng,
+        remaining: usize,
     ) -> anyhow::Result<Option<crate::decode_loop::PresenceStep>> {
         use crate::decode_loop::PresenceStep;
         let pending = &self.state.pending_tokens;
@@ -790,6 +791,25 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         let base = session.current_len();
         session.check_fixed_attention_context(base, 1)?;
         let history = [self.prompt_tokens, generated].concat();
+        if device_token_loop_k_from_env() >= 2 {
+            let mut preview = rng.clone();
+            let params = nxrt_ir::sample_logits::DeviceSampleParams {
+                temperature: options.temperature,
+                top_k: options.top_k,
+                top_p: options.top_p,
+                min_p: options.min_p,
+                greedy: false,
+                rng_value: preview.value_for(options),
+                temperature_last,
+            };
+            if let Some(token) =
+                self.advance_window(Some(&params), &preview, options, remaining, Some(&history))?
+            {
+                return Ok(Some(PresenceStep::Selected(token)));
+            }
+        }
+        let pending = &self.state.pending_tokens;
+        let session = &mut self.session;
         let request =
             device_sampler::transition::Draft::single(&history, options, temperature_last, rng);
         let step = session.decode_cpu_with_selection(

@@ -60,7 +60,7 @@ impl Plan {
     // Later rows include exactly the preceding proposals. Testing whether the
     // count is positive collapses repeated IDs across history and proposal steps,
     // including zero padding and the final inactive sentinel.
-    fn connected_presence(
+    pub(in super::super) fn connected_presence(
         self,
         b: &mut GraphBuilder,
         scores: &Value,
@@ -122,6 +122,15 @@ impl Plan {
         history: &[TokenId],
         penalty: f32,
     ) -> anyhow::Result<[(&'static str, Tensor); 3]> {
+        self.prefix_feeds(history, penalty, false)
+    }
+
+    pub(in super::super) fn prefix_feeds(
+        self,
+        history: &[TokenId],
+        penalty: f32,
+        include_current: bool,
+    ) -> anyhow::Result<[(&'static str, Tensor); 3]> {
         let slots = self.presence_slots;
         let total = slots + self.rows;
         let mut ids = vec![0i64; slots];
@@ -133,7 +142,7 @@ impl Plan {
             }
             for (r, flags) in updates.chunks_exact_mut(total).enumerate() {
                 flags[..seen.len()].fill(1.);
-                flags[slots..slots + r].fill(1.);
+                flags[slots..slots + r + usize::from(include_current)].fill(1.);
             }
             Ok(())
         })?;

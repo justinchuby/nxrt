@@ -1,7 +1,8 @@
 //! Two dependent invocations in one graph. Only the first candidate becomes
 //! current. The second is leased to the continuation until its next policy call.
 use super::*;
-use device_sampler::transition::{DRAW, TOKEN, append, selection_graph};
+use device_sampler::transition::{DRAW, RECENT, TOKEN, append, window_graph};
+use device_sampler::verify::Plan;
 use nxrt_ir::{Graph, ValueId, sample_logits::DeviceSampleParams};
 use nxrt_mobius::nn::sampling::Categorical;
 use nxrt_session::DeviceBindingOutputs;
@@ -11,6 +12,7 @@ pub(crate) struct Staged {
     version: past_state::NativePastVersion,
     seed: TokenId,
     params: Option<DeviceSampleParams>,
+    presence: Option<(Vec<TokenId>, f32)>,
     vocab: usize,
     base: usize,
 }
@@ -22,6 +24,7 @@ pub(in super::super) struct Cache {
 
 struct Profile {
     policy: Option<Categorical>,
+    presence_slots: usize,
     stops: Vec<TokenId>,
     session: Option<InferenceSession>,
 }
@@ -74,7 +77,9 @@ pub(in super::super) fn pair(
         }
         let v = g.value(id);
         let name = v.name.as_deref().context("unnamed loop input")?;
-        let next = if changing.contains(&name) || name == DRAW {
+        let next = if name == RECENT {
+            feedback
+        } else if changing.contains(&name) || name == DRAW {
             let input =
                 g.create_named_value(format!("{PREFIX}{name}"), v.dtype(), v.shape().to_vec());
             g.add_input(input);
@@ -162,6 +167,7 @@ impl NativeLoopAdapter<'_> {
         preview: &crate::sampling::SamplingRng,
         options: &crate::config::GenerateOptions,
         remaining: usize,
+        history: Option<&[TokenId]>,
     ) -> anyhow::Result<Option<TokenId>> {
         let s = &mut *self.session;
         let [seed] = self.state.pending_tokens.as_slice() else {
@@ -174,6 +180,11 @@ impl NativeLoopAdapter<'_> {
             && seed == staged.seed
             && staged.version.matches(&s.past)
             && params.copied() == staged.params
+            && staged
+                .presence
+                .as_ref()
+                .map(|(ids, penalty)| (ids.as_slice(), *penalty))
+                == history.map(|ids| (ids, options.presence_penalty))
         {
             drop(staged.version);
             return s
@@ -223,6 +234,18 @@ impl NativeLoopAdapter<'_> {
             return Ok(None);
         };
         let vocab = *vocab;
+        let presence_slots = if let Some(ids) = history {
+            if ids.last() != Some(&seed)
+                || seed as usize >= vocab
+                || ids.len() >= Plan::PREFIX_CAPACITY
+                || options.top_k >= vocab
+            {
+                return Ok(None);
+            }
+            vocab.min(Plan::PREFIX_CAPACITY)
+        } else {
+            0
+        };
         let policy = params.map(|p| Categorical {
             temperature: p.temperature,
             temperature_last: p.temperature_last,
@@ -265,13 +288,15 @@ impl NativeLoopAdapter<'_> {
             stops.extend(options.eos_token_id);
             stops.extend(options.eos_token_ids.iter().copied());
         }
-        if !matches!(&cache.profile,Some(p) if p.policy==policy && p.stops==stops) {
+        if !cache.profile.as_ref().is_some_and(|p| {
+            p.policy == policy && p.stops == stops && p.presence_slots == presence_slots
+        }) {
             let build = || -> anyhow::Result<InferenceSession> {
                 let mut g = source.graph().clone();
                 append(
                     &mut g,
                     &s.logits,
-                    &selection_graph(vocab, policy, Some(&stops))?,
+                    &window_graph(vocab, policy, Some(&stops), presence_slots)?,
                 )?;
                 pair(
                     &mut g,
@@ -318,6 +343,7 @@ impl NativeLoopAdapter<'_> {
                 .ok();
             cache.profile = Some(Profile {
                 policy,
+                presence_slots,
                 stops,
                 session,
             });
@@ -352,6 +378,24 @@ impl NativeLoopAdapter<'_> {
             owned.push((
                 format!("{PREFIX}{DRAW}"),
                 Tensor::from_f32(&[1, 1, 1], &[q.rng_value])?,
+            ));
+        }
+        if let Some(ids) = history {
+            // Both rows see the same prefix. The first row repeats its last
+            // ID, the second adds the safe feedback ID. Counts are tested
+            // for membership so neither duplicates nor padding change it.
+            let plan = Plan {
+                rows: 1,
+                vocab,
+                presence_slots,
+                policy,
+            };
+            for (name, t) in plan.prefix_feeds(ids, options.presence_penalty, true)? {
+                owned.push((name.to_owned(), t));
+            }
+            owned.push((
+                RECENT.to_owned(),
+                Tensor::from_i64(&[1, 1], &[i64::from(seed)])?,
             ));
         }
         s.release_step_transient_buffers();
@@ -413,6 +457,11 @@ impl NativeLoopAdapter<'_> {
                 version,
                 seed: first,
                 params: next,
+                presence: history.map(|ids| {
+                    let mut expected = ids.to_vec();
+                    expected.push(first);
+                    (expected, options.presence_penalty)
+                }),
                 vocab,
                 base: base + 1,
             }));

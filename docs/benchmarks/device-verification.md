@@ -1213,3 +1213,31 @@ tok/s, 42.93 ms to first publication and 669.87 ms total. Pairing saved
 5.22 ms overall but delayed first publication by 5.38 ms. The window
 remains opt-in. A separate 32-token connected greedy MTP trace at cap
 three still had five output copy dispatches on the 1,731-node graph.
+
+### Two-step presence sampling
+
+Repeat the preceding experiment with the release CLI rebuilt before
+and after the engine change. Both builds use the c38dcc6f4 plugin.
+Set `NXRT_DEVICE_TOKEN_LOOP=2`. For a leading full-history presence
+penalty, share the prefix across both calls. Include the pending ID in
+the membership counts. On step one it is already in the prefix. On
+step two it is the safe token selected by the first call. Check counts
+for positivity so a duplicate incurs the penalty just once. The second
+result is provisional until its history, penalty, draw, policy, seed,
+cursor and state version match. Both histories must fit 256 tokens.
+
+With 12 non-thinking tokens and Metal timing enabled, 24 warm requests
+went from 264 single forwards to 120 pairs and 24 final single calls.
+The 1,217-node paired graph used ten median submissions and zero output
+copy dispatches. Median GPU time was 12.702 ms per pair. The extra
+history inputs and feedback were part of the claimed graph.
+
+With timing disabled and 96 tokens, non-thinking improved from 138.04
+to 142.52 tok/s (12 warm Function samples per process, interquartile
+ranges 138.01–138.10 and 142.30–142.55). First publication took
+90.47 → 96.57 ms. Total time fell from 778.64 to 763.81 ms.
+The first build of this change measured 142.13 tok/s before a cache
+predicate cleanup. Thinking, which already used the paired graph,
+measured 144.46 tok/s compared with 144.49 in the previous section.
+Both chat profiles reproduced their original 96 IDs, one-token
+publication sizes and counters. These checks cover a single seed.

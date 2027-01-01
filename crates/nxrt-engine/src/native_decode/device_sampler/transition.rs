@@ -8,6 +8,7 @@ use nxrt_mobius::{
     nn::sampling::{self, Categorical},
 };
 
+pub(in super::super) const RECENT: &str = "__nxrt_selection_recent";
 pub(in super::super) const DRAW: &str = "__nxrt_selection_draw";
 pub(in super::super) const TOKEN: &str = "__nxrt_selection_id";
 
@@ -47,11 +48,34 @@ pub(in super::super) fn selection_graph(
     policy: Option<Categorical>,
     stops: Option<&[TokenId]>,
 ) -> anyhow::Result<Graph> {
+    window_graph(vocab, policy, stops, 0)
+}
+
+pub(in super::super) fn window_graph(
+    vocab: usize,
+    policy: Option<Categorical>,
+    stops: Option<&[TokenId]>,
+    presence_slots: usize,
+) -> anyhow::Result<Graph> {
     let mut b = GraphBuilder::new(Limits {
         max_nodes: 96,
         max_inline_bytes: 4096,
     });
     let x = b.input("scores", DataType::Float32, static_shape([1, 1, vocab]))?;
+    let x = if presence_slots > 0 {
+        let recent = b.input(RECENT, DataType::Int64, static_shape([1, 1]))?;
+        let scores = b.ops().reshape_to(&x, &[1, vocab as i64])?;
+        let plan = super::verify::Plan {
+            rows: 1,
+            vocab,
+            presence_slots,
+            policy,
+        };
+        let adjusted = plan.connected_presence(&mut b, &scores, &recent)?;
+        b.ops().reshape_to(&adjusted, &[1, 1, vocab as i64])?
+    } else {
+        x
+    };
     let id = if let Some(policy) = policy {
         let draw = b.input(DRAW, DataType::Float32, static_shape([1, 1, 1]))?;
         policy.add_to(&mut b.ops(), &x, &draw)?
@@ -460,6 +484,61 @@ mod tests {
             b.output("logits", &scores)?;
             b.output("present", &present)?;
             let mut graph = b.finish()?;
+            if mode.is_some() {
+                let plan = super::super::verify::Plan {
+                    rows: 1,
+                    presence_slots: 8,
+                    vocab: 8,
+                    policy: Some(Categorical { top_k: 1, ..policy }),
+                };
+                let mut paired = graph.clone();
+                append(
+                    &mut paired,
+                    "logits",
+                    &window_graph(8, plan.policy, Some(&[4]), plan.presence_slots)?,
+                )?;
+                crate::native_decode::cpu::window::pair(
+                    &mut paired,
+                    "seed",
+                    &[("present".into(), "past".into())].into(),
+                    &[],
+                )?;
+                let mut session = prepare(paired)?;
+                let draw = Tensor::from_f32(&[1, 1, 1], &[0.5])?;
+                let past = Tensor::from_f32(&[1, 1], &[2.])?;
+                // The first selection is 3. At the next position it loses
+                // to 5 only if the feedback ID is counted. When already
+                // present it must not pay a second penalty.
+                for (history, alternative, expected) in [(vec![1, 1], 8., 5), (vec![3, 1], 9.5, 3)]
+                {
+                    let seed = Tensor::from_i64(&[1, 1], &[1])?;
+                    let bins = Tensor::from_f32(
+                        &[1, 1, 8],
+                        &[99., 99., 99., 4.5, 99., alternative, 99., 99.],
+                    )?;
+                    let feeds = plan.prefix_feeds(&history, 1.5, true)?;
+                    let mut inputs = vec![
+                        ("seed", &seed),
+                        ("past", &past),
+                        ("bins", &bins),
+                        (RECENT, &seed),
+                        (DRAW, &draw),
+                        ("__nxrt_next___nxrt_selection_draw", &draw),
+                    ];
+                    inputs.extend(feeds.iter().map(|(name, t)| (*name, t)));
+                    let outputs = session.run(&inputs)?;
+                    assert_eq!(outputs[0].to_vec_i64(), [3]);
+                    assert_eq!(outputs[2].to_vec_i64(), [expected]);
+                    assert_eq!(outputs[4].to_vec_i64(), [2]);
+
+                    let eos =
+                        Tensor::from_f32(&[1, 1, 8], &[99., 99., 99., 99., 3., 99., 99., 99.])?;
+                    inputs[2] = ("bins", &eos);
+                    let stopped = session.run(&inputs)?;
+                    assert_eq!(stopped[0].to_vec_i64(), [4]);
+                    assert_eq!(stopped[4].to_vec_i64(), [1]);
+                }
+            }
             append(
                 &mut graph,
                 "logits",
