@@ -1132,6 +1132,28 @@ impl KernelFactory for MatMulNBitsFactory {
 }
 
 impl Kernel for MatMulNBitsKernel {
+    fn supports_metadata_output_shapes(&self) -> bool {
+        true
+    }
+
+    fn resolve_output_shapes(
+        &self,
+        inputs: &[TensorMetadata<'_>],
+    ) -> Result<Option<Vec<Vec<usize>>>> {
+        // A post-store bias preserves the projection's leading axes even
+        // when they only become concrete after an earlier dynamic operator.
+        let activation = inputs
+            .first()
+            .filter(|input| input.present)
+            .ok_or_else(|| {
+                error("missing activation A at input 0; supply its shape and floating-point dtype")
+            })?;
+        self.validate_activation_geometry(activation.dtype, activation.shape)?;
+        let mut shape = activation.shape.to_vec();
+        *shape.last_mut().expect("validated activation rank") = self.n;
+        Ok(Some(vec![shape]))
+    }
+
     fn set_constant_inputs(&mut self, constant_inputs: &[bool]) {
         for (index, is_constant) in self.constant_inputs.iter_mut().enumerate() {
             *is_constant = constant_inputs.get(index).copied().unwrap_or(false);
@@ -11973,6 +11995,25 @@ mod tests {
             shared_pack_registry: Arc::new(SharedNBitsPackRegistry::default()),
             shared_pack_entry: None,
         }
+    }
+
+    #[test]
+    fn projection_resolves_runtime_axes_before_output_allocation() {
+        let mut kernel = test_kernel(16, 7, 16);
+        kernel.post_store_bias = true;
+        assert!(kernel.supports_metadata_output_shapes());
+        let resolve = |dims: &[usize]| {
+            kernel.resolve_output_shapes(&[TensorMetadata::new(DataType::Float32, dims, true)])
+        };
+        for rows in [0, 3, 11] {
+            assert_eq!(
+                resolve(&[2, rows, 16]).unwrap(),
+                Some(vec![vec![2, rows, 7]])
+            );
+        }
+        assert!(resolve(&[2, 3, 15]).is_err());
+        assert!(resolve(&[]).is_err());
+        assert!(kernel.resolve_output_shapes(&[]).is_err());
     }
 
     #[test]

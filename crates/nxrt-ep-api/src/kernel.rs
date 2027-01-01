@@ -1681,25 +1681,25 @@ pub trait Kernel: Send + KernelType {
         let _ = facts;
     }
 
+    /// Opt a leaf kernel into metadata-only shape resolution when ordinary
+    /// inference leaves an output unresolved. Kernel-sized outputs take precedence.
+    fn supports_metadata_output_shapes(&self) -> bool {
+        false
+    }
+
     /// Resolve concrete output shapes from actual input metadata before allocation.
     ///
-    /// This is an optional metadata-only capability for graph-backed kernels
+    /// This is an optional metadata-only capability for graph and leaf kernels
     /// whose output geometry follows input shapes/dtypes. Implementations must
     /// not read tensor payloads, execute a body, allocate output storage or change
-    /// semantic state. Returning `None` leaves the executor's existing shape or
-    /// kernel-sized output path in charge.
+    /// semantic state. Returning `None` provides no shape evidence. Execution
+    /// fails if the output is still unresolved and no other owner can size it.
     ///
     /// `Some` returns one shape per positional output slot, including omitted
     /// optional slots (whose placeholder shape is ignored). The executor must
     /// validate arity, present outputs' graph facts and addressable byte extents
     /// before allocating through its ordinary output owner. A scalar is `[]`;
     /// an unknown shape must not be represented as a scalar.
-    /// Whether this kernel implements [`Self::resolve_output_shapes`] for
-    /// symbolic/dynamic graph-kernel outputs.
-    fn supports_metadata_output_shapes(&self) -> bool {
-        false
-    }
-
     fn resolve_output_shapes(
         &self,
         _inputs: &[crate::TensorMetadata<'_>],
