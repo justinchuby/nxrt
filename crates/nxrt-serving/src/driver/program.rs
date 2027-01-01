@@ -17,7 +17,7 @@ pub(crate) struct ProgramDriver {
     pub workers: WorkerPool,
     pub parallel_policy: WorkerPolicyResolution,
     pub resources: Arc<nxrt_engine::EngineResources>,
-    formats: Vec<(AudioOutputFormat, MediaDelivery, String)>,
+    pub(crate) formats: Vec<(AudioOutputFormat, MediaDelivery, String)>,
     next_transaction: AtomicU64,
     capacity: Arc<Semaphore>,
     metrics: Arc<nxrt_engine::execution_metrics::ExecutionMetrics>,

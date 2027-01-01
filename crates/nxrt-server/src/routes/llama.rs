@@ -39,15 +39,29 @@ pub(super) async fn queried_model(
     state: &AppState,
     query: &ModelQuery,
 ) -> Result<Arc<ModelHandle>, ApiError> {
+    queried_resident(state, query)
+        .await?
+        .into_engine()
+        .map_err(map_resolution_error)
+}
+
+pub(super) async fn queried_resident(
+    state: &AppState,
+    query: &ModelQuery,
+) -> Result<crate::registry::LoadedModel, ApiError> {
     if let Some(handle) = state
         .registry
-        .lookup_loaded(&query.model)
+        .lookup_resident(&query.model)
         .map_err(map_registry_error)?
     {
         return Ok(handle);
     }
     if query.autoload {
-        resolve_model(&state.registry, &query.model).await
+        state
+            .registry
+            .resolve_or_load_resident(&query.model)
+            .await
+            .map_err(map_resolution_error)
     } else {
         Err(ApiError::not_found(format!(
             "model '{}' is not loaded; load it first or use autoload=true",
@@ -77,7 +91,34 @@ pub(crate) async fn props(
             "build_info": concat!("nxrt ", env!("CARGO_PKG_VERSION"))
         })));
     }
-    let handle = queried_model(&state, &query).await?;
+    let resident = queried_resident(&state, &query).await?;
+    let handle = match &resident {
+        crate::registry::LoadedModel::Engine(handle) => handle,
+        crate::registry::LoadedModel::Program(handle) => {
+            use nxrt_engine::AudioOutputFormat;
+            let interfaces = handle
+                .audio_interfaces()
+                .map(|(format, delivery, name)| {
+                    let encoding = match format {
+                        AudioOutputFormat::Wav => "wav",
+                        AudioOutputFormat::PcmS16Le => "pcm_s16_le",
+                        AudioOutputFormat::PcmF32Le => "pcm_f32_le",
+                    };
+                    json!({"interface":name,"format":encoding,"delivery":delivery})
+                })
+                .collect::<Vec<_>>();
+            return Ok(Json(json!({
+                "role":"model","model_alias":resident.id(),"model_path":handle.path().to_string_lossy(),
+                "total_slots":handle.worker_count(),"endpoint_slots":false,
+                "endpoint_props":state.config.endpoint_props,
+                "endpoint_metrics":cfg!(feature="metrics") && state.config.endpoint_metrics,
+                "nxrt_capabilities":{"parallel_policy":handle.parallel_policy(),"speech_outputs":interfaces,
+                    "resumable_streams":false, "server_tools":false,
+                    "model_management":state.model_manager.is_some(),"managed_model_formats":managed_model_formats(&state)},
+                "build_info":concat!("nxrt ",env!("CARGO_PKG_VERSION"))
+            })));
+        }
+    };
     let mut options = GenerateOptions::default();
     options.resolve_sampling_defaults(handle.generation_defaults(), &SamplingOverrides::default());
     let modalities = handle.multimodal.as_ref();
@@ -171,7 +212,7 @@ pub(crate) async fn props(
     {
         properties["chat_template_tool_use"] = json!(source);
     }
-    if let Some(meta) = build_llama_model_meta(&handle) {
+    if let Some(meta) = build_llama_model_meta(handle) {
         if let Some(gguf) = meta.get("gguf").cloned() {
             properties["gguf"] = gguf;
         }

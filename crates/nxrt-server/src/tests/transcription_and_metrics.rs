@@ -1989,9 +1989,21 @@ async fn native_parallel_mtp_owners_execute_real_heads_and_match_an_independent_
 #[tokio::test(flavor = "multi_thread", worker_threads = 2)]
 async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capability() {
     async fn check(state: AppState, expected: usize, native: bool) {
-        let handle = state.registry.lookup_loaded("props-pool").unwrap().unwrap();
-        assert_eq!(handle.engine.test_workers().len(), expected);
-        assert_eq!(handle.engine.parallel_policy.resolved, expected);
+        let resident = state
+            .registry
+            .lookup_resident("props-pool")
+            .unwrap()
+            .unwrap();
+        match &resident {
+            crate::registry::LoadedModel::Engine(handle) => {
+                assert_eq!(handle.engine.test_workers().len(), expected);
+                assert_eq!(handle.engine.parallel_policy.resolved, expected);
+            }
+            crate::registry::LoadedModel::Program(handle) => {
+                assert_eq!(handle.worker_count(), expected);
+                assert_eq!(handle.parallel_policy().resolved, expected);
+            }
+        }
         let router = app(state);
         let response = router
             .clone()
@@ -2011,6 +2023,20 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
             json!(expected)
         );
         assert_eq!(props["endpoint_slots"], native);
+        if let crate::registry::LoadedModel::Program(handle) = &resident {
+            let outputs = props["nxrt_capabilities"]["speech_outputs"]
+                .as_array()
+                .unwrap();
+            assert_eq!(outputs.len(), handle.audio_interfaces().count());
+            for (_, delivery, name) in handle.audio_interfaces() {
+                assert!(
+                    outputs
+                        .iter()
+                        .any(|row| row["interface"] == name && row["delivery"] == json!(delivery))
+                );
+            }
+            assert!(props.get("default_generation_settings").is_none());
+        }
         let response = router
             .oneshot(
                 Request::get("/slots?model=props-pool")
@@ -2042,7 +2068,7 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
                 "{slots}"
             );
         }
-        handle.engine.shutdown();
+        resident.shutdown();
     }
     let fixtures = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures");
     for (parallel, expected) in [
@@ -2066,16 +2092,22 @@ async fn model_props_total_slots_reports_real_owner_pool_and_native_slot_capabil
         .unwrap();
         check(state, expected, true).await;
     }
-    let state = AppState::load_with_config(
-        &fixtures.join("onnx_genai_workflows/speech_wav"),
-        Some("props-pool".into()),
-        ServerConfig {
-            parallel: ParallelWorkerCount::Auto,
-            ..Default::default()
-        },
-    )
-    .unwrap();
-    check(state, 1, false).await;
+    for fixture in [
+        "programs/speech_wav",
+        "programs/speech_pcm_stream",
+        "programs/speech_wav_mixed_audio",
+    ] {
+        let state = AppState::load_with_config(
+            &fixtures.join(fixture),
+            Some("props-pool".into()),
+            ServerConfig {
+                parallel: ParallelWorkerCount::Auto,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        check(state, 1, false).await;
+    }
     let state = AppState::load_with_config(
         &fixtures.join("tiny-llm"),
         Some("props-pool".into()),

@@ -23,16 +23,6 @@ pub fn tiny_png() -> Vec<u8> {
     ]
 }
 
-pub fn speech_request(
-    prompt_tokens: &[u32],
-    max_new_tokens: usize,
-) -> anyhow::Result<PipelineGenerateRequest> {
-    Ok(PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenRows(vec![prompt_tokens.to_vec()]),
-        options: options(max_new_tokens),
-    }))
-}
-
 pub fn vlm_request(
     prompt_tokens: &[u32],
     max_new_tokens: usize,

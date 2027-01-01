@@ -831,57 +831,91 @@ fn video_workflow_parity() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The authored speech fixture proves native parity on the speech-capable
-/// audio publication path without any producer-supplied package.
+/// Compare the authored v3 public outputs against a checked conversion of the
+/// packaged graph executed directly by ORT. Optional text and audio adapters do not take
+/// part in either tensor execution, including when selection is ambiguous.
+fn speech_program_parity(name: &str, ports: &[(&str, &str)]) -> anyhow::Result<()> {
+    use nxrt_ort::{Environment, Session, SessionOptions};
+    let root = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/programs")
+        .join(name);
+    let environment = Environment::new("speech-program-reference")?;
+    // ORT 1.32 supports through opset 28. Use the checked conversion
+    // produced from these exact source bytes, outside the deployment.
+    use sha2::{Digest, Sha256};
+    let key = Sha256::digest(fs::read(root.join("render.onnx.textproto"))?);
+    let oracle = Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/ort_reference/speech")
+        .join(format!("{}.onnx.textproto", hex::encode(key)));
+    anyhow::ensure!(
+        oracle.is_file(),
+        "regenerate {} with scripts/build_tiny_speech_wav.py --ort-references tests/fixtures/ort_reference/speech",
+        oracle.display()
+    );
+    let reference = Session::new(
+        &environment,
+        &oracle,
+        SessionOptions::default().with_intra_op_threads(1),
+    )?;
+    let ids = [2, 6, 7, 8, 9, 3];
+    let prompt = Value::from_vec_i64(ids.to_vec(), &[1, 6])?;
+    let expected = reference.run(&[("prompt_tokens", &prompt)])?;
+    assert_eq!(expected.len(), ports.len());
+    let mut config = EngineConfig::default();
+    config.disabled_workflow_drivers.extend([
+        crate::application::text::CONTRACT.into(),
+        nxrt_metadata::program::audio::CONTRACT.into(),
+    ]);
+    let mut model =
+        crate::application::InspectedModel::inspect(&root, config)?.prepare_tensors(None)?;
+    let requested = ports.iter().map(|(_, public)| *public).collect::<Vec<_>>();
+    let result = model.run(
+        &[("prompt", &nxrt_session::Tensor::from_i64(&[1, 6], &ids)?)],
+        &requested,
+    )?;
+    assert_eq!(result.len(), ports.len());
+    for ((graph, public), tensor) in ports.iter().zip(result) {
+        let idx = reference
+            .output_names()
+            .iter()
+            .position(|s| s == graph)
+            .ok_or_else(|| anyhow::anyhow!("missing graph reference output {graph}"))?;
+        let shape = tensor
+            .shape
+            .iter()
+            .copied()
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        assert_values_match(
+            public,
+            &expected[idx],
+            &Value::from_vec_f32(tensor.to_vec_f32(), &shape)?,
+        )?;
+    }
+    Ok(())
+}
+
 #[test]
 fn speech_wav_workflow_parity() -> anyhow::Result<()> {
-    let root = fixture("speech_wav");
-    assert_parity(
-        &root,
-        || hermetic_workflows::speech_request(&[2, 6, 7, 8, 9, 3], 8),
-        &["audio"],
-    )?;
-    Ok(())
+    speech_program_parity("speech_wav", &[("audio", "samples")])
 }
-
-/// The mixed-audio speech sibling publishes two different audio outputs; both
-/// raw tensors must still agree exactly across ORT and native.
 #[test]
 fn speech_wav_mixed_audio_workflow_parity() -> anyhow::Result<()> {
-    let root = fixture("speech_wav_mixed_audio");
-    assert_parity(
-        &root,
-        || hermetic_workflows::speech_request(&[2, 6, 7, 8, 9, 3], 8),
-        &["audio", "waveform"],
-    )?;
-    Ok(())
+    speech_program_parity(
+        "speech_wav_mixed_audio",
+        &[("audio", "samples"), ("waveform", "mono")],
+    )
 }
-
-/// Multiple compatible audio outputs are an API-level ambiguity, not an
-/// execution-path difference, so the underlying workflow still must run
-/// identically on ORT and native.
 #[test]
 fn speech_wav_two_audio_workflow_parity() -> anyhow::Result<()> {
-    let root = fixture("speech_wav_two_audio");
-    assert_parity(
-        &root,
-        || hermetic_workflows::speech_request(&[2, 6, 7, 8, 9, 3], 8),
-        &["audio", "waveform"],
-    )?;
-    Ok(())
+    speech_program_parity(
+        "speech_wav_two_audio",
+        &[("audio", "samples"), ("waveform", "mono")],
+    )
 }
-
-/// Multiple text-assembly adapters are ambiguous for the speech endpoint, but
-/// the engine-level vocoder path still needs the same native-vs-ORT coverage.
 #[test]
 fn speech_wav_two_adapters_workflow_parity() -> anyhow::Result<()> {
-    let root = fixture("speech_wav_two_adapters");
-    assert_parity(
-        &root,
-        || hermetic_workflows::speech_request(&[2, 6, 7, 8, 9, 3], 8),
-        &["audio"],
-    )?;
-    Ok(())
+    speech_program_parity("speech_wav_two_adapters", &[("audio", "samples")])
 }
 
 /// Blocker 1: under the Native backend the pipeline builds **zero** ORT

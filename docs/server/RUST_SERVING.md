@@ -159,6 +159,12 @@ Only a successful terminal commit releases windows to the transport.
 There is no early playback of uncommitted samples. Buffered-only packages
 reject streaming and streaming-only packages reject buffered delivery.
 
+Use `GET /props?model=<id>` to inspect the resident's
+`nxrt_capabilities.speech_outputs`. Each item names its interface, format
+and delivery. `total_slots` reports the number of workers. These speech
+programs have no Native decoder slots, so `endpoint_slots` is false and
+`/slots` returns an unsupported-operation response.
+
 The [generated PCM example](../../tests/fixtures/programs/speech_pcm_stream/)
 produces three separate stereo windows at 48 kHz. Use `pcm` for signed
 16-bit samples on `/v1/audio/speech`. On `/tts`, use `pcm16` for signed

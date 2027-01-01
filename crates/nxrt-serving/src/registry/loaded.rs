@@ -9,6 +9,7 @@ pub enum LoadedModel {
 }
 
 pub struct ProgramHandle {
+    path: Arc<std::path::Path>,
     id: String,
     pinned: AtomicBool,
     last_request_at: AtomicU64,
@@ -16,6 +17,26 @@ pub struct ProgramHandle {
     pub(crate) driver: ProgramDriver,
 }
 impl ProgramHandle {
+    pub fn path(&self) -> &std::path::Path {
+        &self.path
+    }
+    pub fn audio_interfaces(
+        &self,
+    ) -> impl Iterator<
+        Item = (
+            nxrt_engine::AudioOutputFormat,
+            nxrt_metadata::MediaDelivery,
+            &str,
+        ),
+    > {
+        self.driver
+            .formats
+            .iter()
+            .map(|(format, delivery, name)| (*format, *delivery, name.as_str()))
+    }
+    pub fn worker_count(&self) -> usize {
+        self.driver.workers.len()
+    }
     pub fn parallel_policy(&self) -> &crate::driver::WorkerPolicyResolution {
         &self.driver.parallel_policy
     }
@@ -73,6 +94,7 @@ impl LoadedModel {
                 );
                 let driver = ProgramDriver::start(model, &selected, &control)?;
                 return Ok(Self::Program(Arc::new(ProgramHandle {
+                    path: spec.path.clone(),
                     id: spec.id.clone(),
                     pinned: AtomicBool::new(spec.pinned),
                     last_request_at: AtomicU64::new(now_millis()),
