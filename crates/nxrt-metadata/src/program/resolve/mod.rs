@@ -175,7 +175,45 @@ fn optional<T>(value: Outcome<T>, required: bool) -> Outcome<Outcome<T>> {
     }
 }
 
+fn resolve_component(
+    doc: &Document,
+    key: &str,
+    c: &Component,
+    env: &impl Environment,
+) -> Outcome<Signature> {
+    let (signature, boundary) = match c {
+        Component::Graph { graph, .. } => (env.graph(key, graph), format!("graph {graph}")),
+        Component::Host {
+            host, parameters, ..
+        } => (env.host(key, host, parameters), format!("host step {host}")),
+    };
+    signature
+        .and_then(|s| check_ports(doc, c, s))
+        .map_err(|e| e.at(&format!("components.{key} ({boundary})")))
+}
+
 impl CheckedDocument {
+    /// Inspect host requirements before graph loading. Use the same component
+    /// checks as full resolution and keep failures local to dependent programs.
+    pub fn host_failures(&self, env: &impl Environment) -> Outcome<Names<Issue>> {
+        let doc = self.document();
+        let mut missing = Names::new();
+        for (key, c) in &doc.components {
+            if matches!(c, Component::Host { .. })
+                && let Err(issue) = optional(resolve_component(doc, key, c, env), false)?
+            {
+                missing.insert(key.clone(), issue);
+            }
+        }
+        let mut failures = Names::new();
+        for name in doc.programs.keys() {
+            if let Some(issue) = self.hosts(name).iter().find_map(|key| missing.get(key)) {
+                failures.insert(name.clone(), issue.clone().at(&format!("programs.{name}")));
+            }
+        }
+        Ok(failures)
+    }
+
     pub fn resolve(self, env: &impl Environment) -> Outcome<ResolvedPackage> {
         let doc = self.document();
         let mut extensions = Names::new();
@@ -191,15 +229,7 @@ impl CheckedDocument {
         let mut components = vec![];
         let mut indices = Names::new();
         for (key, c) in &doc.components {
-            let (signature, boundary) = match c {
-                Component::Graph { graph, .. } => (env.graph(key, graph), format!("graph {graph}")),
-                Component::Host {
-                    host, parameters, ..
-                } => (env.host(key, host, parameters), format!("host step {host}")),
-            };
-            let result = signature
-                .and_then(|s| check_ports(doc, c, s))
-                .map_err(|e| e.at(&format!("components.{key} ({boundary})")));
+            let result = resolve_component(doc, key, c, env);
             indices.insert(key.clone(), ComponentIndex(components.len()));
             components.push((key.clone(), optional(result, false)?));
         }

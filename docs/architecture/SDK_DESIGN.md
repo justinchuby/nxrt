@@ -213,6 +213,14 @@ the same worker and close it. Kotlin tensor views depend on the owning
 model remaining open. Opening two independent entries today requires
 independent inspections. Do not assume two wrappers imply two owners.
 
+For v3 programs, inspection resolves registered host steps once per declared
+component. It checks each program and its interfaces against those choices,
+including function arguments and control flow. Missing steps disable dependent
+entries. A required interface failure blocks the package. Application drivers
+cannot authorize tensor steps. Preparation reuses the inspected choices and
+checks revocation before creating a step. After replacing a provider, inspect
+again. Graph signatures, placement and capacity still require preparation.
+
 **Target for packages with multiple entries.** Separate immutable inspection
 from mutable execution. Give each preparation an independent lifetime.
 This is compatible with consuming a lightweight selection once.

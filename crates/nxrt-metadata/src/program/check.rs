@@ -24,7 +24,7 @@ impl Default for Limits {
 pub struct CheckedDocument {
     doc: Document,
     owners: Names<String>,
-    costs: Names<usize>,
+    requirements: Names<super::scope::Requirements>,
     assets: Names<String>,
 }
 impl CheckedDocument {
@@ -37,7 +37,10 @@ impl CheckedDocument {
         &self.assets
     }
     pub fn expanded_steps(&self, program: &str) -> Option<usize> {
-        self.costs.get(program).copied()
+        self.requirements.get(program).map(|r| r.steps)
+    }
+    pub(super) fn hosts(&self, program: &str) -> &[String] {
+        &self.requirements[program].hosts
     }
     /// Checkpoint, restore and fork all use this directed closure. A singleton
     /// outside any group never gains fork permission from a caller.
@@ -166,13 +169,13 @@ impl Document {
             self.check_view(view)
                 .map_err(|e| error(format!("interfaces.{id}: {e}")))?;
         }
-        let costs = super::scope::validate(&self, limits)?;
+        let requirements = super::scope::validate(&self, limits)?;
         let assets = super::assets::collect(&self)?;
         Ok(CheckedDocument {
             assets,
             doc: self,
             owners,
-            costs,
+            requirements,
         })
     }
 

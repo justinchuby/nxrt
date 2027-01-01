@@ -229,9 +229,23 @@ fn inspect_declared_ports_before_binding_the_selected_projection() -> Result<()>
     program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
     let inspect = |config| InspectedModel::inspect(&path, config);
     let unbound = inspect(Default::default())?;
+    assert!(unbound.descriptors().iter().all(|d|matches!(&d.availability,crate::application::Availability::Unavailable{reason,..} if reason.contains("components.shift") && reason.contains(ID))));
     let missing = unbound.prepare_tensors(None).err().unwrap();
     assert!(format!("{missing:#}").contains(ID), "{missing:#}");
+    let mut stale_config = config.clone();
+    stale_config.workflow_steps = Default::default();
+    stale_config.workflow_steps.register(ID, provider.clone())?;
+    let stale =
+        inspect(stale_config.clone())?.resolve(Some("classify"), Some(("nxrt.projection", 1)))?;
+    assert!(stale_config.workflow_steps.revoke(ID));
+    stale_config
+        .workflow_steps
+        .register(ID, Arc::new(Offset::default()))?;
+    let err = stale.prepare_finite().err().unwrap();
+    assert!(format!("{err:#}").contains("revoked"), "{err:#}");
+    let before = provider.resolved.load(SeqCst);
     let inspected = inspect(config)?;
+    assert_eq!(provider.resolved.load(SeqCst), before + 1);
     let descriptors: serde_json::Value = serde_json::from_str(&inspected.describe_json()?)?;
     assert_eq!(descriptors.as_array().unwrap().len(), 2);
     let view = &descriptors[1];
@@ -256,6 +270,7 @@ fn inspect_declared_ports_before_binding_the_selected_projection() -> Result<()>
         model.run(&[("sample", &input)], &["confidence"])?[0].to_vec_f32(),
         [35.; 4]
     );
+    assert_eq!(provider.resolved.load(SeqCst), before + 1);
     assert_eq!(provider.prepared.load(SeqCst), 1);
     Ok(())
 }

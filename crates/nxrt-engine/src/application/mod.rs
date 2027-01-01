@@ -146,6 +146,25 @@ pub(crate) fn feedback_dtype(
         _ => bail!("{name}: unsupported feedback dtype {dtype:?}"),
     })
 }
+/// Pin provider choices with the declaration that was inspected. Live
+/// revocation is still checked when preparing and invoking the selected step.
+struct ProgramInspection {
+    package: nxrt_model_io::program::Inspection,
+    steps: crate::pipeline::program::StepBindings,
+}
+impl ProgramInspection {
+    fn new(package: nxrt_model_io::program::Inspection, config: &EngineConfig) -> Self {
+        let steps = config
+            .workflow_steps
+            .resolve(package.declaration())
+            .configure(config.disabled_workflow_drivers.clone());
+        Self { package, steps }
+    }
+    fn declaration(&self) -> &nxrt_metadata::program::CheckedDocument {
+        self.package.declaration()
+    }
+}
+
 /// Bound package assets before any graph session is constructed.
 struct ProgramAssembly {
     product: nxrt_model_io::program::Product,
@@ -226,7 +245,8 @@ impl ApplicationModel {
         config: EngineConfig,
         selected: Option<TensorEntry>,
     ) -> Result<Self> {
-        let assembly = Self::assemble_program(inspection, config, vec![])?;
+        let assembly =
+            Self::assemble_program(ProgramInspection::new(inspection, &config), config, vec![])?;
         Self::bind_product(
             &assembly.product,
             assembly.options,
@@ -237,17 +257,17 @@ impl ApplicationModel {
     }
 
     fn assemble_program(
-        inspection: nxrt_model_io::program::Inspection,
+        inspection: ProgramInspection,
         config: EngineConfig,
         adapters: Vec<nxrt_metadata::program::Interface>,
     ) -> Result<ProgramAssembly> {
         validate_drivers(&config)?;
         let (options, resources) =
             crate::managed::ManagedLoadOptions::for_host(&config, std::num::NonZeroUsize::MIN)?;
-        let mut steps = config
-            .workflow_steps
-            .resolve(inspection.declaration())
-            .configure(config.disabled_workflow_drivers);
+        let ProgramInspection {
+            package: inspection,
+            mut steps,
+        } = inspection;
         steps.adapters = adapters;
         let product = inspection.prepare_in(
             None,
