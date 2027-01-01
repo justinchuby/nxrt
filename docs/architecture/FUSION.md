@@ -1179,7 +1179,8 @@ The [host matrix](../../crates/nxrt-ep-drift/src/registry/tests.rs) checks disab
 source bytes, enabled rule counts and actual ONNX reload without node-local
 version hints. It checks incompatible imports, overloads and stale output
 geometry. The [workflow](../../.github/workflows/fusion-registry.yml) runs
-seven region cases and nine transposed products in one fixture directory. On Metal use the
+seven region cases, nine transposed products and ten narrow GroupNormSwish
+cases in one fixture directory. On Metal use the
 same backend and bench as the terminal math procedure below.
 
 ```sh
@@ -1215,12 +1216,65 @@ comparison against the previous build remains separate.
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
 
+#### Drift narrow GroupNormSwish (#6928 P3–P5)
+
+The standalone DriftGroupNormSwish rewrite owns FP16 and, on capable
+Metal devices, BF16. DriftGroupSwish controls a separate FP32 spatial
+partition. Use optimizer Selection's exposed values to limit the narrow
+rewrite at each observable edge. A subgraph reading the residual sum
+keeps Add outside the private call. A reader of the normalization result
+keeps both source operators. Reading the original input still permits
+the full fusion. The residual geometry test checks these If captures on
+the host. The measured graphs contain no If nodes.
+
+Use the release ablate-drift bench at #7137 (A) and this change (B) with
+the same #7129 backend in NXRT_ML_DRIFT_BACKEND_LIBRARY and the same
+Drift library path. Only the linked provider runs here.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_ablation.py --group-swish --context-memory \
+  --bench "$B/nxrt-bench" --library "$PLUGIN"
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_ablation.py --group-swish --runs 101 \
+  --bench "$B/nxrt-bench" --baseline-bench "$A/nxrt-bench" \
+  --library "$PLUGIN" --baseline-library "$PLUGIN"
+```
+
+Require a single private call, an exact disabled plan matching every
+authored node, and a fresh reload. The ONNX evaluator's default narrow
+Swish differed by up to 0.0009765625 for FP16 and 0.0078125 for BF16.
+Expand its ONNX function and evaluate only the interior of Sigmoid
+in FP32. Retain narrow results at both multiplies and the Sigmoid
+boundary. Both arms matched this independent reference at zero tolerance
+on all 80 process pairs. Digests agreed across builds. No warmed cache
+miss, rebind, eviction or entry count change occurred.
+
+Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1. ABBABAAB per case,
+five warmups and 101 timed calls per arm. Cells show active / disabled
+medians in ms across four B processes. All eight processes per case
+favored fusion. These comparisons measure the existing fusion benefit.
+The capture change only affects graphs with relevant subgraphs.
+
+| Residual | FP16 | BF16 | Intermediate bytes, active / disabled |
+|---|---:|---:|---:|
+| None | 0.3833 / 0.7612 | 0.3759 / 0.7629 | 2480 / 4928 |
+| Dense | 0.3886 / 1.1495 | 0.3853 / 1.1632 | 2480 / 7376 |
+| Channel | 0.3897 / 1.1718 | 0.3905 / 1.1728 | 2480 / 7376 |
+| Channel first | 0.3898 / 1.1601 | 0.3895 / 1.1502 | 2480 / 7376 |
+| Channel, long | 0.4433 / 1.2318 | 0.4317 / 1.1933 | 32 / 32 |
+
+Both types used [2,4,9,17] or [2,4,1,16385] with two groups, epsilon
+0.0001 and alpha 0.75. All ten reloads matched the active Metal context
+counts and bytes. External ports and peak allocation are outside this
+measurement.
+
 #### Drift transposed products (#6928 P3–P5)
 
 Use release nxrt-bench with ablate-drift, the fusion-ablation plugin and
 the #7129 Metal backend. Set NXRT_ML_DRIFT_BACKEND_LIBRARY to that backend.
-The host workflow generates both --region-calls and --transposed-products
-in NXRT_DRIFT_TEST_MODELS before running registry::tests::region_call_matrix.
+The host workflow generates --region-calls, --transposed-products and
+--group-swish in NXRT_DRIFT_TEST_MODELS before running registry::tests::region_call_matrix.
 
 ```sh
 for options in "--context-memory" "--repeat 5 --runs 101"; do
