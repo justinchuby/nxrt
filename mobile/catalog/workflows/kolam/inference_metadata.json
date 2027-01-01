@@ -1,27 +1,50 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "kolam": {
+      "graph": "model.onnx"
+    }
+  },
+  "programs": {
+    "main": {
       "inputs": {
-        "noise": {"contract": {"dtype": "float32", "shape": [1, 100]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "noise"}}
+        "noise": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            100
+          ]
+        }
       },
       "outputs": {
-        "picture": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": [1, 64, 64]}, "role": "tensor", "stage": "pre_adapter"}
+        "picture": {
+          "dtype": "float32",
+          "shape": [
+            1,
+            64,
+            64
+          ]
+        }
       },
-      "components": {"kolam": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "kolam",
-          "inputs": {
-            "z": "noise"
-          },
-          "outputs": {
-            "picture": "r.picture"
+          "invoke": {
+            "component": "kolam",
+            "inputs": {
+              "z": "noise"
+            },
+            "outputs": {
+              "picture": "r.picture"
+            }
           }
         },
-        {"kind": "emit", "value": "r.picture", "output": "picture", "mode": "replace"}
+        {
+          "emit": {
+            "output": "picture",
+            "value": "r.picture"
+          }
+        }
       ]
     }
   }

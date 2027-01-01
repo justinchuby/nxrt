@@ -45,6 +45,34 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 .unwrap_or_else(|e| panic!("{} after JSON encoding: {e}", path.display()));
             assert_eq!(checked.document(), again.document());
             assert_eq!(checked.assets(), again.assets());
+            let stage = path.file_stem().unwrap().to_str().unwrap();
+            if matches!(
+                stage,
+                "tiny"
+                    | "kolam"
+                    | "mnist"
+                    | "mobilenet"
+                    | "nanoFeatures"
+                    | "nemo"
+                    | "nemoFeatures"
+                    | "normalize"
+                    | "starlingFeatures"
+            ) {
+                let staged = path
+                    .parent()
+                    .unwrap()
+                    .join("../../../../mobile/catalog/workflows")
+                    .join(stage)
+                    .join("inference_metadata.json");
+                let mobile = fs::read_to_string(&staged).unwrap();
+                let bundled = parse(&mobile, Limits::default()).unwrap();
+                assert_eq!(
+                    bundled.document(),
+                    checked.document(),
+                    "{}",
+                    staged.display()
+                );
+            }
             match path.file_name().unwrap().to_str().unwrap() {
                 "tools.yaml" | "decision.yaml" => {
                     assert!(checked.assets().contains_key("tokenizer.json"));
@@ -145,16 +173,6 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 }
                 "mnli.yaml" => assert!(checked.assets().contains_key("pair.json")),
                 "tiny.yaml" => {
-                    let mobile =
-                        std::fs::read_to_string(path.parent().unwrap().join(
-                            "../../../../mobile/catalog/workflows/tiny/inference_metadata.json",
-                        ))
-                        .unwrap();
-                    let staged = parse(&mobile, Limits::default()).unwrap();
-                    assert_eq!(
-                        serde_json::to_value(staged.document()).unwrap(),
-                        serde_json::to_value(checked.document()).unwrap()
-                    );
                     assert_eq!(checked.assets().len(), 1);
                     assert!(checked.assets().contains_key("text.json"));
                     let views = &checked.document().interfaces;

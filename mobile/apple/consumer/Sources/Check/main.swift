@@ -530,11 +530,6 @@ func checkInspectedTensors(_ catalog: URL) async throws {
                   to: root.appendingPathComponent("inference_metadata.json"))
   try fm.copyItem(at: catalog.appendingPathComponent("mobilenet_input.onnx.textproto"),
                   to: root.appendingPathComponent("model.onnx.textproto"))
-  let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(count: 224 * 224 * 3))
-  let direct = try await Workflow.load(root)
-  let reference = try await direct.run(["rgb": rgb], outputs: ["input"])
-  await direct.close()
-  guard let expected = reference["input"] else { fatalError("Missing normalized tensor") }
   let strict = try await Model.inspect(root, placement: .require(.webGPU))
   precondition(strict.descriptors.first?.availability.field == "execution.device")
   await strict.close()
@@ -544,10 +539,19 @@ func checkInspectedTensors(_ catalog: URL) async throws {
   precondition(execution.workflowIOBytes == 224 * 224 * 3 * 5)
   precondition(inspected.speech == nil && inspected.descriptors.map(\.contract) == ["nxrt.tensor"])
   let prepared = try await inspected.prepareTensors()
-  for _ in 0..<2 {
+  let plane = 224 * 224
+  let mean: [Float] = [0.485, 0.456, 0.406]
+  let std: [Float] = [0.229, 0.224, 0.225]
+  for pixel: UInt8 in [0, 255] {
+    let rgb = Tensor(dataType: 2, shape: [1, 224, 224, 3], bytes: Data(repeating: pixel, count: plane * 3))
     let outputs = try await prepared.run(["rgb": rgb], outputs: ["input"])
-    precondition(outputs["input"]?.shape == [1, 3, 224, 224])
-    precondition(outputs["input"]?.bytes == expected.bytes)
+    guard let input = outputs["input"] else { fatalError("Missing normalized tensor") }
+    precondition(input.shape == [1, 3, 224, 224])
+    let values = try input.floats()
+    for channel in 0..<3 {
+      let expected = (Float(pixel) / 255 - mean[channel]) / std[channel]
+      precondition(values[(channel * plane)..<((channel + 1) * plane)].allSatisfy { abs($0 - expected) < 1e-5 })
+    }
   }
   await inspected.close()
 }

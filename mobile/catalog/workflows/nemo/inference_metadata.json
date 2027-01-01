@@ -1,29 +1,58 @@
 {
-  "schema_version": "v2",
-  "pipeline": {
-    "workflow": {
-      "publication_mode": "commit_only",
+  "schema_version": "v3",
+  "default": "main",
+  "components": {
+    "nemo": {
+      "graph": "model.onnx"
+    }
+  },
+  "programs": {
+    "main": {
       "inputs": {
-        "audio_signal": {"contract": {"dtype": "float32", "shape": ["audio_signal_dynamic_axes_1", 80, "audio_signal_dynamic_axes_2"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "audio_signal"}},
-        "length": {"contract": {"dtype": "int64", "shape": ["length_dynamic_axes_1"]}, "role": {"kind": "opaque"}, "source": {"kind": "application", "name": "length"}}
+        "audio_signal": {
+          "dtype": "float32",
+          "shape": [
+            "audio_signal_dynamic_axes_1",
+            80,
+            "audio_signal_dynamic_axes_2"
+          ]
+        },
+        "length": {
+          "dtype": "int64",
+          "shape": [
+            "length_dynamic_axes_1"
+          ]
+        }
       },
       "outputs": {
-        "logprobs": {"family": {"kind": "materialized"}, "contract": {"dtype": "float32", "shape": ["LogSoftmaxlogprobs_dim_0", "LogSoftmaxlogprobs_dim_1", 1025]}, "role": "tensor", "stage": "pre_adapter"}
+        "logprobs": {
+          "dtype": "float32",
+          "shape": [
+            "LogSoftmaxlogprobs_dim_0",
+            "LogSoftmaxlogprobs_dim_1",
+            1025
+          ]
+        }
       },
-      "components": {"nemo": {"implementation": {"kind": "onnx", "artifact": "model.onnx"}}},
-      "steps": [
+      "body": [
         {
-          "kind": "invoke",
-          "component": "nemo",
-          "inputs": {
-            "audio_signal": "audio_signal",
-            "length": "length"
-          },
-          "outputs": {
-            "logprobs": "r.logprobs"
+          "invoke": {
+            "component": "nemo",
+            "inputs": {
+              "audio_signal": "audio_signal",
+              "length": "length"
+            },
+            "outputs": {
+              "logprobs": "r.logprobs"
+            }
           }
         },
-        {"kind": "emit", "value": "r.logprobs", "output": "logprobs", "mode": "replace"}
+        {
+          "emit": {
+            "output": "logprobs",
+            "value": "r.logprobs"
+          }
+        }
       ]
     }
   }

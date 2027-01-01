@@ -12,7 +12,9 @@ which model assumptions still live in the apps.
 
 The pins in this directory select bytes. The [inference metadata](workflows)
 selects graph ports, tensor contracts, emitted values and decoder vocabulary
-and stop IDs. TinyStories uses v3. The other stages still use v2.
+and stop IDs. The standalone MNIST, MobileNet, RGB normalization, Kolam,
+NeMo acoustic model, three speech feature stages and TinyStories use v3.
+The composite speech and RGB workflows still use v2.
 Both apps consume the same declarations. Changes to a physical
 port name belong in the corresponding Invoke step.
 

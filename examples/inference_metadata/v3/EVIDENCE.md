@@ -28,6 +28,14 @@ The catalogue test checks that the mobile JSON and YAML declare the same
 program. The story test checks the expected opening and cache growth.
 It does not compare all logits or the categorical trajectory.
 
+For MNIST, MobileNet, Kolam and NeMo, set `NXRT_CATALOG_ROOT` as described
+in the [mobile catalogue](../../../mobile/catalog/README.md#what-controls-execution)
+and run `pytest crates/nxrt-python/tests/test_program_catalogue.py -k pinned_program`
+with the Native extension installed. Each test verifies the pinned bytes,
+packages the mobile JSON with its graph and compares the logical result
+to a bare Native session on zero and seeded inputs (rtol and atol 1e-5).
+This checks package binding and repeated calls. Both sides use the same CPU kernels.
+
 Frontend arrays are checked against ONNX ReferenceEvaluator at 1e-4 absolute
 and relative tolerance. These tests use the CPU binding on the host. The CTC case uses a nearest-center graph and an explicit valid prefix per row.
 The tools case uses an identity graph.
@@ -76,19 +84,19 @@ one scalar per position. These results establish tensor behavior only.
 | [29-ace-music-package](29-ace-music-package.yaml) | `render_audio` | Pass | `prompt_encoder.onnx.textproto` | — | — | — |
 | [29-ace-music-package](29-ace-music-package.yaml) | `stream_audio` | Pass | `org.example.chunks@1` | — | — | — |
 | [30-ace-music-streaming](30-ace-music-streaming.yaml) | `main` | Pass | `org.example.chunks@1` | Pass | Pass | 8 tokens and 48 stereo frames |
-| [kolam](mobile/kolam.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [kolam](mobile/kolam.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [mms](mobile/mms.yaml) | `main` | Pass | `model.onnx` | — | — | — |
-| [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mnist](mobile/mnist.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [mnli](mobile/mnli.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [mobilenet-rgb](mobile/mobilenet-rgb.yaml) | `main` | Pass | `input.onnx.textproto` | — | — | — |
-| [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
 | [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
 | [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two PCM lengths |
 | [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | — | — | — |
-| [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | — | — | — |
+| [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nemoFeatures](mobile/nemoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two feature and length pairs |
 | [normalize](mobile/normalize.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | RGB tensor |
 | [starlingDecoder](mobile/starlingDecoder.yaml) | `main` | Pass | `model.onnx` | — | — | — |

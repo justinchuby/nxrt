@@ -71,20 +71,12 @@ const fn tensor_stage(path: &'static str) -> Row {
 const MATRIX: &[Row] = &[
     // These catalog stages expose application tensors, including the two
     // explicit-feedback logits stages. None is a generation entrypoint.
-    tensor_stage("mobile/catalog/workflows/kolam/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/mms/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/mnist/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/mnli/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/mobilenet/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/nanoDecoder/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/nanoEncoder/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/nanoFeatures/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/nemo/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/nemoFeatures/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/normalize/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/starlingDecoder/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/starlingEncoder/inference_metadata.json"),
-    tensor_stage("mobile/catalog/workflows/starlingFeatures/inference_metadata.json"),
     tensor_stage("mobile/catalog/workflows/starlingJoiner/inference_metadata.json"),
     // The native smoke fixture maps application pixels to scores in one graph.
     tensor_stage("mobile/native/tests/workflow/inference_metadata.json"),
