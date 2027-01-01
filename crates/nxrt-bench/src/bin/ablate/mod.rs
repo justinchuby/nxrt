@@ -38,7 +38,8 @@ pub struct Args {
     /// Include exact qualification output fingerprints for paired timing comparisons.
     #[arg(long, conflicts_with = "verify_only")]
     output_digest: bool,
-    /// After validation, reload the final ONNX graph with optional graph rewrites disabled.
+    /// Reload the enabled ONNX graph with optional rewrites disabled.
+    /// A declined or unverified control still fails an explicit request.
     #[arg(long)]
     verify_reload: bool,
     /// Fixed-shape output feedback and exact per-step references (JSON).
@@ -490,14 +491,8 @@ impl Args {
             catalog.import(&off, control_id)?;
             let other = plan(&control, &off)?;
             let observed_rules = verified_changes(&on, &off, &original, &other);
-            if observed_rules.is_empty() {
-                println!(
-                    "{}",
-                    json!({"rules":names,"status":"unverified","stats":report(&off),"plan":other})
-                );
-                failures += usize::from(!sweep);
-                continue;
-            }
+            // Even an unchanged plan can produce wrong values. Check every
+            // completed control before deciding whether it qualifies for timing.
             let control_error =
                 self.compare_reference(golden.as_deref(), &actual, "disabled path")?;
             let (max_error, ok) = self.compare(&expected, &actual)?;
@@ -517,6 +512,12 @@ impl Args {
             if let Some(t) = &trajectory {
                 result["feedback_steps"] = json!(t.len());
                 result["timing_scope"] = json!("sum_session_run_ms_per_sequence");
+            }
+            if observed_rules.is_empty() {
+                result["status"] = json!("unverified");
+                println!("{result}");
+                failures += usize::from(!sweep);
+                continue;
             }
             if self.verify_only {
                 println!("{result}");
@@ -565,10 +566,9 @@ impl Args {
             }
             println!("{result}");
         }
-        ensure!(
-            failures == 0,
-            "{failures} ablation arms failed validation, inspect the JSON status and check --list"
-        );
+        // Reload qualifies only the enabled session. A provider may safely
+        // refuse the disabled path (for example, expanding a packed bank).
+        // Preserve the original control failure after independent replay.
         if self.verify_reload {
             drop((g, w, on));
             self.verify_reload(
@@ -580,6 +580,10 @@ impl Args {
                 trajectory.as_ref(),
             )?;
         }
+        ensure!(
+            failures == 0,
+            "{failures} ablation arms failed validation, inspect the JSON status and check --list"
+        );
         Ok(())
     }
 }

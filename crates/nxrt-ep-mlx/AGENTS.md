@@ -102,8 +102,10 @@ refused disabled path can prove active correctness only. Require actual
 device evidence for placement, kernel hits and performance.
 
 Check the complete public graph and partition in both ablation arms.
-Report public ONNX reload as recompilation. Keep independent private
-call reload and invalid contract tests in the strict Metal suite.
+Require public replay for grouped banks even when the disabled provider
+declines expansion, and for empty outputs with no dispatch. Both cases
+remain ineligible for timing. Report public ONNX reload as recompilation.
+Keep independent private call reload and invalid contract tests in the strict Metal suite.
 Do not credit a capture receipt as an individual kernel launch or a
 private artifact reload. When adding an exact libtest filter, verify it
 matches a test before treating a successful process exit as evidence.

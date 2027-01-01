@@ -221,11 +221,17 @@ def smoke(binary, registry, mlx_library=None, drift_library=None, amdgpu_library
                 raise SystemExit("A pure Swish graph cannot verify partial MLX capture")
             print("Verified MLX execution evidence and inactive regional control")
         cmd[cmd.index("Activation")] = "CpuStorageAttentionFusion"
+        # An explicit miss must still replay the active graph and fail without timing.
+        cmd[-1:] = ["--verify-reload", "--warmup", "1", "--runs", "3"]
         negative = subprocess.run(cmd, capture_output=True, text=True, check=False)
-        outcome = json.loads(negative.stdout.splitlines()[-1])
-        check_untimed(outcome)
-        if negative.returncode == 0 or outcome["status"] != "unverified":
-            raise SystemExit("Unmatched explicit request must fail without reporting speedup")
+        active, outcome, replay = map(json.loads, negative.stdout.splitlines())
+        for record in (active, outcome, replay):
+            check_untimed(record)
+        if (negative.returncode != 1 or "1 ablation arms failed validation" not in negative.stderr
+                or outcome["status"] != "unverified" or outcome["observed_rules"]
+                or outcome["max_abs"] != 0 or replay["status"] != "reloaded"
+                or replay["plan"] != active["plan"] or replay["outputs"] != 1 or replay["bytes"] <= 0):
+            raise SystemExit(negative.stdout + negative.stderr)
 
 
 if __name__ == "__main__":
