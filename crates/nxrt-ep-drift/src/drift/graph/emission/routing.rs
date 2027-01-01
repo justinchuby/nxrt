@@ -111,10 +111,27 @@ impl Emitter<'_, '_> {
     pub(super) fn routed_expert(&mut self, op: fixed::compound::Expert) -> Result<()> {
         let graph = self.revision.graph();
         let node = &op.bank;
-        if (op.shared.is_some() && !crate::drift::builder::supports_x(self.device_info, 96))
-            || (op.route.is_some() && !self.plan.subgroup)
+        if (op.shared.is_some()
+            && (!self.plan.subgroup
+                || !crate::packed_grouped::supports_shared(
+                    self.device_info,
+                    node.attr("mixture_selections")
+                        .and_then(|v| v.as_int())
+                        .unwrap_or_default(),
+                )))
+            || (op.route.is_some()
+                && (!self.plan.subgroup
+                    || !crate::packed_grouped::supports_router(self.device_info)))
         {
-            return Err(unsupported(node, "unsupported expert dispatch geometry"));
+            return Err(unsupported(
+                node,
+                format!(
+                    "fused expert needs subgroup execution and sufficient threadgroup storage (subgroup={}, X limit={}, bytes={}). Recompile the source graph for this device to select separate projections",
+                    self.plan.subgroup,
+                    self.device_info.max_group_size[0].min(self.device_info.max_threads_per_group),
+                    self.device_info.max_workgroup_bytes,
+                ),
+            ));
         }
         let [Some(output)] = node.outputs() else {
             return Err(unsupported(node, "expected one tensor output"));
@@ -209,6 +226,7 @@ impl Emitter<'_, '_> {
             &logical_shape(graph, *output)?,
             expected,
             self.plan.subgroup,
+            self.device_info,
             None,
             shared_down,
             op.route

@@ -173,6 +173,7 @@ impl Emitter<'_, '_> {
                 &logical_shape(graph, *output)?,
                 expected,
                 self.plan.subgroup,
+                self.device_info,
                 ids.get(2)
                     .and_then(|id| self.scratch.topk_index_limits.get(id))
                     .copied(),

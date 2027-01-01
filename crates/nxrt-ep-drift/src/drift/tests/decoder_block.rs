@@ -7822,6 +7822,20 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
         separate.sort_unstable();
         assert_eq!(fused, [(1, 2), (3, 1), (4, 1), (7, 1)]);
         assert_eq!(separate, [(1, 2), (3, 1), (4, 1), (4, 1), (4, 1)]);
+        // Two expert float4 slots plus the shared result. Insufficient
+        // storage must decline the compound before it takes either input.
+        let mut limited = super::record_shader_ports_with_limits::<96, 47>(|api| {
+            crate::drift::graph::prepare(api, &g)?;
+            Ok(())
+        })?;
+        limited.sort_unstable();
+        assert_eq!(limited, separate);
+        let mut exact = super::record_shader_ports_with_limits::<64, 48>(|api| {
+            crate::drift::graph::prepare(api, &g)?;
+            Ok(())
+        })?;
+        exact.sort_unstable();
+        assert_eq!(exact, fused);
         return Ok(());
     }
 
@@ -7860,6 +7874,17 @@ fn check_grouped_shared_down(run_metal: bool) -> anyhow::Result<()> {
             &float_bytes(&sc_gate_v),
         ],
     )?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        // No public source remains to recover the missing shader resources.
+        let mut limited = backend.primitive_api.clone();
+        limited.test_workgroup_limit = 47;
+        let err = crate::drift::graph::prepare(limited, &g)
+            .err()
+            .expect("reject undersized private SharedDown replay");
+        assert!(err.to_string().contains("bytes=47"), "{err}");
+    }
+
     let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &g)?;
     let mut actual = vec![0.0_f32; flat];
 
@@ -8784,6 +8809,12 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
         assert_eq!(ports(&g_fused)?, [(4, 3), (4, 1)]);
         // Either public route output must keep the standalone router.
         let separate = [(1, 2), (4, 1), (4, 1)];
+        let limited = super::record_shader_ports_with_limits::<128, 0>(|api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &g_fused)?;
+            Ok(())
+        })?;
+        assert_eq!(limited, separate);
         assert_eq!(ports(&g_ref)?, separate);
         let mut export_indices = g_fused;
         export_indices.add_output(indices);
@@ -8825,6 +8856,17 @@ fn check_router_packed_grouped(device: Option<Device>) -> anyhow::Result<()> {
             &wd_bytes,
         ],
     )?;
+    #[cfg(feature = "fusion-ablation")]
+    {
+        // No public source remains to recover the missing shader resources.
+        let mut limited = device.api().clone();
+        limited.test_workgroup_limit = 0;
+        let err = crate::drift::graph::prepare(limited, &g_fused)
+            .err()
+            .expect("reject undersized private RoutedExpert replay");
+        assert!(err.to_string().contains("bytes=0"), "{err}");
+    }
+
     let exe_fused = crate::drift::graph::compile(&device, &g_fused)?;
     let b_x = shared(&device, &xv)?;
     let b_s = shared(&device, &sv)?;
@@ -11545,12 +11587,21 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<()> {
+    let _ = metal_device()?;
+    check_grouped_prefill(true)
+}
+
+#[test]
+fn grouped_prefill_checks_device_limits_before_binning() -> anyhow::Result<()> {
+    check_grouped_prefill(false)
+}
+
+fn check_grouped_prefill(run_metal: bool) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format,
         quantized_grouped::PACKED_EXPERT_MLP_OP, static_shape,
     };
 
-    let _ = metal_device()?;
     let (tokens, groups, selections, k, inter, width) =
         (40usize, 8usize, 2usize, 256usize, 256usize, 72usize);
 
@@ -11637,10 +11688,37 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
         g
     };
 
+    if !run_metal {
+        fn ports<const X: u32, const BYTES: u32>(
+            graph: &nxrt_ir::Graph,
+        ) -> anyhow::Result<Vec<(usize, usize)>> {
+            super::record_shader_ports_with_limits::<X, BYTES>(|api| {
+                crate::drift::graph::prepare(api, graph)?;
+                Ok(())
+            })
+        }
+        let routed = [(1, 2), (1, 1), (4, 1), (4, 1)];
+        let binned = [(1, 2), (1, 1), (1, 2), (5, 1), (4, 1), (3, 1)];
+        let g = build_graph(16);
+        assert_eq!(ports::<256, 14080>(&g)?, binned);
+        assert_eq!(ports::<256, 14079>(&g)?, routed);
+        assert_eq!(ports::<255, 32768>(&g)?, routed);
+        assert_eq!(ports::<32, 0>(&g)?, routed);
+        assert_eq!(ports::<256, 14080>(&build_graph(15))?, routed);
+        return Ok(());
+    }
+
     let path = std::env::var_os(crate::BACKEND_PATH).unwrap();
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
     let kernel_batched =
         crate::drift::graph::prepare(backend.primitive_api.clone(), &build_graph(tokens))?;
+    let limited = |bytes| {
+        let mut api = backend.primitive_api.clone();
+        api.test_workgroup_limit = bytes;
+        crate::drift::graph::prepare(api, &build_graph(tokens))
+    };
+    let routed = limited(14079)?;
+    let serial = limited(0)?;
     let kernel_single =
         crate::drift::graph::prepare(backend.primitive_api.clone(), &build_graph(1))?;
 
@@ -11667,62 +11745,67 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
     let s_pg = [p_gate.len()];
     let s_pu = [p_up.len()];
     let s_pd = [p_down.len()];
-    let run = |vroutes: &[i64], vcoeffs: &[f32]| -> anyhow::Result<_> {
-        let mut actual = vec![0.0_f32; tokens * width];
-        kernel_batched.execute(
-            &[
-                TensorView::new(
-                    DevicePtr(vx.as_ptr().cast()),
+    let batch =
+        |kernel: &dyn nxrt_ep_api::Kernel, vroutes: &[i64], vcoeffs: &[f32]| -> anyhow::Result<_> {
+            let mut actual = vec![0.0_f32; tokens * width];
+            kernel.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(vx.as_ptr().cast()),
+                        DataType::Float32,
+                        &[tokens, k],
+                        &[k as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_gate.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pg,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(vroutes.as_ptr().cast()),
+                        DataType::Int64,
+                        &[tokens, selections],
+                        &[selections as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_up.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pu,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_down.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pd,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(vcoeffs.as_ptr().cast()),
+                        DataType::Float32,
+                        &[tokens, selections],
+                        &[selections as i64, 1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(actual.as_mut_ptr().cast()),
                     DataType::Float32,
-                    &[tokens, k],
-                    &[k as i64, 1],
+                    &[tokens, width],
+                    &[width as i64, 1],
                     cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(p_gate.as_ptr().cast()),
-                    DataType::Uint8,
-                    &s_pg,
-                    &[1],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(vroutes.as_ptr().cast()),
-                    DataType::Int64,
-                    &[tokens, selections],
-                    &[selections as i64, 1],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(p_up.as_ptr().cast()),
-                    DataType::Uint8,
-                    &s_pu,
-                    &[1],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(p_down.as_ptr().cast()),
-                    DataType::Uint8,
-                    &s_pd,
-                    &[1],
-                    cpu,
-                ),
-                TensorView::new(
-                    DevicePtr(vcoeffs.as_ptr().cast()),
-                    DataType::Float32,
-                    &[tokens, selections],
-                    &[selections as i64, 1],
-                    cpu,
-                ),
-            ],
-            &mut [TensorMut::new(
-                DevicePtrMut(actual.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[tokens, width],
-                &[width as i64, 1],
-                cpu,
-            )],
-        )?;
+                )],
+            )?;
 
+            Ok(actual)
+        };
+    let run = |vroutes: &[i64], vcoeffs: &[f32]| -> anyhow::Result<_> {
+        let actual = batch(kernel_batched.as_ref(), vroutes, vcoeffs)?;
         // Compare every token against single-token decode path.
         let mut expected = vec![0.0_f32; tokens * width];
         for t in 0..tokens {
@@ -11885,6 +11968,13 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
             &single.iter().copied().map(f64::from).collect::<Vec<_>>(),
         );
         check("prefill vs FP64", &batched, &reference);
+        for (label, kernel) in [("routed vs FP64", &routed), ("serial vs FP64", &serial)] {
+            let result = batch(kernel.as_ref(), ids, &vcoeffs)?;
+            check(label, &result, &reference);
+            if ids == &skipped {
+                assert_eq!(result, batch(kernel.as_ref(), &vroutes, &masked)?);
+            }
+        }
         check("decode vs FP64", &single, &reference);
     }
     Ok(())

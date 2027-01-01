@@ -1,6 +1,9 @@
 //! Metal routed projections read GGUF blocks directly and stage only selected experts.
 
+mod kernel;
 mod shader;
+use kernel::{Gate, Mixture};
+pub(crate) use kernel::{supports_router, supports_shared};
 
 use std::{
     borrow::Cow,
@@ -334,12 +337,14 @@ pub(crate) fn emit_graph(
     output_shape: &[usize],
     output: crate::drift::builder::Tensor,
     subgroup: bool,
+    device: &mldrift_sys::v5::NxrtDriftDeviceInfo,
     topk_index_limit: Option<usize>,
     shared_down: Option<FusedSharedDown<'_>>,
     fused_router: Option<FusedRouter<'_>>,
 ) -> Result<(crate::drift::builder::Value, Option<RouteCheck>)> {
     use crate::drift::builder::{Reduction, Scalar, Tensor};
 
+    let subgroup = subgroup && crate::drift::builder::supports_x(device, 32);
     let [activation, bank, indices, extra @ ..] = inputs else {
         return Err(invalid(
             "packed projection requires activation, bank and routes",
@@ -554,32 +559,25 @@ pub(crate) fn emit_graph(
         shader::RouteRow::Encoded
     };
     let bytes = expert_bytes(&metadata);
-    let fast_q4k = subgroup
-        && metadata.format() == Format::Q4K
-        && bytes.is_multiple_of(4)
-        && up
-            .as_ref()
-            .is_some_and(|(up, _)| up.format() == Format::Q4K && expert_bytes(up) == bytes)
-        && layout.k.is_multiple_of(Format::Q4K.block().0);
-    // Multi-token prefill: bin routes by expert and run 32x32x32
-    // simdgroup_float8x8 Q4_K GEMMs for gate+up SwiGLU and down projection so
-    // each active expert's Q4_K weights are read once per 32 routed tokens
-    // instead of once per token.
-    if fast_q4k
-        && tokens >= 16
-        && fused_router.is_none()
-        && shared_down.is_none()
-        && layout.groups <= 512
-        && layout.n >= 32
-        && layout.selections <= 8
-        && let (Some((down_meta, down_weights)), Some(coefficients), Some((_, up_weights))) =
+    let kernel = Gate::select(
+        device,
+        layout,
+        tokens,
+        &metadata,
+        up.as_ref().map(|(m, _)| m),
+        down.as_ref()
+            .filter(|_| coefficients.is_some() && shared_down.is_none() && fused_router.is_none())
+            .map(|(m, _)| m),
+        subgroup,
+    );
+    if kernel == Gate::Binned {
+        let (Some((down_meta, down_weights)), Some(coefficients), Some((_, up_weights))) =
             (&down, &coefficients, &up)
-        && down_meta.format() == Format::Q4K
-        && expert_bytes(down_meta).is_multiple_of(4)
-        && layout.n.is_multiple_of(Format::Q4K.block().0)
-        && down_meta.shape()[1] >= 32
-        && graph.supports_x_workgroup(256)?
-    {
+        else {
+            return Err(invalid(
+                "binned Q4_K requires both expert projections and mixture coefficients",
+            ));
+        };
         let width = extent(down_meta.shape()[1])?;
         let down_bytes = expert_bytes(down_meta);
         let routes_val = routes.as_ref().expect("routes prepared");
@@ -598,8 +596,8 @@ pub(crate) fn emit_graph(
                         Tensor::new([1, 1, extent(max_tiles)?, 4], Scalar::I32)?,
                     ),
                 ],
-                Some([256, 1, 1]),
-                Some([256, 1, 1]),
+                Some(Gate::BIN),
+                Some(Gate::BIN),
             )
         }?;
         let sorted = &binned[0];
@@ -621,8 +619,8 @@ pub(crate) fn emit_graph(
                     (c"tiles", tiles),
                 ],
                 &[(c"output", Tensor::new([1, 1, rows, columns], Scalar::F32)?)],
-                Some([128, max_tiles as u32, swiglu_col_tiles]),
-                Some([128, 1, 1]),
+                Some([Gate::GEMM[0], max_tiles as u32, swiglu_col_tiles]),
+                Some(Gate::GEMM),
             )
         }?;
 
@@ -637,8 +635,8 @@ pub(crate) fn emit_graph(
                     (c"tiles", tiles),
                 ],
                 &[(c"output", Tensor::new([1, 1, rows, width], Scalar::F32)?)],
-                Some([128, max_tiles as u32, (width as u32).div_ceil(64)]),
-                Some([128, 1, 1]),
+                Some([Gate::GEMM[0], max_tiles as u32, (width as u32).div_ceil(64)]),
+                Some(Gate::GEMM),
             )
         }?;
 
@@ -661,6 +659,7 @@ pub(crate) fn emit_graph(
         }?;
         return Ok((graph.reshape(&mixed[0], output.shape())?, failed));
     }
+    let fast_q4k = matches!(kernel, Gate::OneSubgroup | Gate::FourSubgroups);
     if let Some(fr) = &fused_router
         && (!fast_q4k
             || tokens != 1
@@ -679,7 +678,7 @@ pub(crate) fn emit_graph(
         ));
     }
     let slices = (columns as u32).div_ceil(4);
-    let sg_per_wg = if fast_q4k && slices >= 4 && graph.supports_x_workgroup(128)? {
+    let sg_per_wg = if kernel == Gate::FourSubgroups {
         4usize
     } else {
         1usize
@@ -773,57 +772,39 @@ pub(crate) fn emit_graph(
             let fast_down = down.format() == Format::Q4K
                 && bytes.is_multiple_of(4)
                 && layout.n.is_multiple_of(Format::Q4K.block().0);
-            let groups = if fast_down {
-                layout.selections.div_ceil(4).max(1)
-            } else {
-                layout.selections.min(4)
-            };
-            let workgroup = groups as u32 * 32;
             let shared_blocks = shared_down.as_ref().map(|s| s.k / 32);
-            let total_threads = if shared_blocks.is_some() {
-                workgroup + 32
-            } else {
-                workgroup
-            };
-            let parallel = (groups > 1 || shared_blocks.is_some())
-                && graph.supports_x_workgroup(total_threads)?;
-            if shared_down.is_some() && !(fast_down && parallel) {
+            let Some((kind, threads)) = Mixture::select(
+                device,
+                fast_down,
+                layout.selections,
+                shared_blocks.is_some(),
+            ) else {
                 return Err(invalid(
-                    "fused shared_down requires fast Q4_K down mixture with subgroup workgroup support",
+                    "expert mixture exceeds device thread or threadgroup storage limits, use a compatible unfused projection",
                 ));
-            }
-            let (source, threads) =
-                if fast_down && (groups == 1 && shared_blocks.is_none() || parallel) {
-                    (
-                        shader::fast_q4k_down_mixture(
-                            width as usize,
-                            layout.n,
-                            bytes,
-                            layout.selections,
-                            shared_blocks,
-                            skip,
-                        ),
-                        total_threads,
-                    )
-                } else if parallel {
-                    (
-                        shader::parallel_down_mixture(
-                            down.format(),
-                            width as usize,
-                            layout.n,
-                            bytes,
-                            layout.selections,
-                            groups,
-                            skip,
-                        ),
-                        workgroup,
-                    )
-                } else {
-                    (
-                        shader::down_mixture(down.format(), width as usize, layout.n, bytes, skip),
-                        32,
-                    )
-                };
+            };
+            let source = match kind {
+                Mixture::Q4K => shader::fast_q4k_down_mixture(
+                    width as usize,
+                    layout.n,
+                    bytes,
+                    layout.selections,
+                    shared_blocks,
+                    skip,
+                ),
+                Mixture::Parallel => shader::parallel_down_mixture(
+                    down.format(),
+                    width as usize,
+                    layout.n,
+                    bytes,
+                    layout.selections,
+                    threads as usize / 32,
+                    skip,
+                ),
+                Mixture::Serial => {
+                    shader::down_mixture(down.format(), width as usize, layout.n, bytes, skip)
+                }
+            };
             let shared_x_wire = shared_down
                 .as_ref()
                 .map(|s| graph.reshape(s.x, [1, 1, extent(tokens)?, extent(s.k)?]))

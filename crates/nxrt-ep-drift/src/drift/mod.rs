@@ -118,6 +118,9 @@ type BorrowHostBuffer = unsafe extern "C" fn(
 
 #[derive(Clone)]
 pub(crate) struct Api {
+    // Per-instance limit for exercising fallback with real Metal execution.
+    #[cfg(test)]
+    test_workgroup_limit: u32,
     #[cfg(feature = "fusion-ablation")]
     pub(crate) ablation: nxrt_optimizer::ablation::Ablation,
     table: ffi::NxrtDriftApiV5,
@@ -139,6 +142,8 @@ impl Api {
             matrix_input: None,
             #[cfg(feature = "fusion-ablation")]
             ablation: Default::default(),
+            #[cfg(test)]
+            test_workgroup_limit: u32::MAX,
             _library: None,
         }
     }
@@ -177,6 +182,8 @@ impl Api {
             matrix_input,
             #[cfg(feature = "fusion-ablation")]
             ablation: Default::default(),
+            #[cfg(test)]
+            test_workgroup_limit: u32::MAX,
             _library: Some(library),
         }))
     }
@@ -403,7 +410,15 @@ impl Device {
             unsafe { function(self.0.handle.ptr(), info.as_mut_ptr(), error) }
         })?;
         // SAFETY: the v5 contract initializes the descriptor on success.
-        Ok(unsafe { info.assume_init() })
+        let info = unsafe { info.assume_init() };
+        #[cfg(test)]
+        let info = ffi::NxrtDriftDeviceInfo {
+            max_workgroup_bytes: info
+                .max_workgroup_bytes
+                .min(self.0.api.test_workgroup_limit),
+            ..info
+        };
+        Ok(info)
     }
 
     pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {

@@ -20,7 +20,7 @@ impl Discovery<'_> {
         // into `expert_weighted_down` (`PackedGroupedMatMul` Q4_K down mixture) when
         // both feed the same 4-input `DriftStreamWriteback` (`-40` dispatches,
         // overlapping 44 MB shared_down with MoE down and dropping `second_block`).
-        if crate::drift::builder::supports_x(device_info, 96) {
+        if subgroup {
             // Map each output produced by `q8_swiglu_routers` to its anchor position.
             let mut anchor_pos_by_val: HashMap<ValueId, usize> = HashMap::new();
             for (&anchor_id, (sw, [wide, gate])) in &self.quantized.q8_swiglu_routers {
@@ -139,7 +139,7 @@ impl Discovery<'_> {
                     let Some(sel) = pg.attr("mixture_selections").and_then(|v| v.as_int()) else {
                         continue;
                     };
-                    if !(1..=8).contains(&sel) {
+                    if !crate::packed_grouped::supports_shared(device_info, sel) {
                         continue;
                     }
                     if ![sh_gated.activation, sh_gated.weights, sh_gated.gate_scalar]
@@ -230,13 +230,15 @@ impl Discovery<'_> {
                 if act_shape.first().copied() != Some(1) {
                     continue;
                 }
-                if !crate::packed_grouped::can_fuse_router(
-                    pg_node,
-                    1,
-                    router.channels,
-                    router.k,
-                    subgroup,
-                ) {
+                if !crate::packed_grouped::supports_router(device_info)
+                    || !crate::packed_grouped::can_fuse_router(
+                        pg_node,
+                        1,
+                        router.channels,
+                        router.k,
+                        subgroup,
+                    )
+                {
                     continue;
                 }
                 matched_rg.push((topk_id, pg_id));

@@ -1,0 +1,115 @@
+//! Physical kernels for a validated routed projection. No device limits are
+//! serialized into the semantic call. Recheck them on every compilation.
+
+use super::{Format, Metadata, expert_bytes};
+use crate::drift::builder::supports_x;
+use mldrift_sys::v5::NxrtDriftDeviceInfo as Device;
+use nxrt_ep_api::{packed_routed::GroupLayout, registry::select_kernel};
+
+// Independent dispatches reuse threadgroup storage. The binning shader needs
+// one atomic per group (at most 512). Both GEMMs stage padded FP32 tiles.
+const GATE_BYTES: u32 = 4 * (2 * 32 + 3 * 32 * 36);
+const DOWN_BYTES: u32 = 4 * (32 + 32 * 36 + 32 * 68);
+const BIN_THREADS: u32 = 256;
+const GEMM_THREADS: u32 = 128;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Gate {
+    Binned,
+    FourSubgroups,
+    OneSubgroup,
+    General,
+}
+
+impl Gate {
+    pub(super) const BIN: [u32; 3] = [BIN_THREADS, 1, 1];
+    pub(super) const GEMM: [u32; 3] = [GEMM_THREADS, 1, 1];
+
+    pub(super) fn select(
+        device: &Device,
+        layout: GroupLayout,
+        tokens: usize,
+        gate: &Metadata,
+        up: Option<&Metadata>,
+        // Only a standalone weighted mixture can use the two binned GEMMs.
+        mixture_down: Option<&Metadata>,
+        subgroup: bool,
+    ) -> Self {
+        let aligned = subgroup
+            && gate.format() == Format::Q4K
+            && expert_bytes(gate).is_multiple_of(4)
+            && up.is_some_and(|u| {
+                u.format() == Format::Q4K && expert_bytes(u) == expert_bytes(gate)
+            })
+            && layout.k.is_multiple_of(Format::Q4K.block().0);
+        use Gate::*;
+        *select_kernel(
+            &[Binned, FourSubgroups, OneSubgroup, General],
+            |kernel| match kernel {
+                Binned => {
+                    aligned
+                        && tokens >= 16
+                        && layout.groups <= 512
+                        && layout.selections <= 8
+                        && layout.n.is_multiple_of(Format::Q4K.block().0)
+                        && mixture_down.is_some_and(|d| {
+                            d.format() == Format::Q4K
+                                && expert_bytes(d).is_multiple_of(4)
+                                && d.shape()[1] >= 32
+                        })
+                        && supports_x(device, BIN_THREADS)
+                        && device.max_workgroup_bytes >= GATE_BYTES.max(DOWN_BYTES)
+                }
+                FourSubgroups => aligned && layout.n.div_ceil(4) >= 4 && supports_x(device, 128),
+                OneSubgroup => aligned,
+                General => true,
+            },
+        )
+        .expect("general projection is unconditional")
+        .implementation
+    }
+}
+
+pub(crate) fn supports_router(device: &Device) -> bool {
+    // fast_q4k_swiglu broadcasts one expert ID across the workgroup.
+    supports_x(device, 32) && device.max_workgroup_bytes >= 4
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Mixture {
+    Q4K,
+    Parallel,
+    Serial,
+}
+
+impl Mixture {
+    pub(super) fn select(
+        device: &Device,
+        fast_down: bool,
+        selections: usize,
+        shared: bool,
+    ) -> Option<(Self, u32)> {
+        use Mixture::*;
+        let groups = if fast_down {
+            selections.div_ceil(4)
+        } else {
+            selections.min(4)
+        };
+        let threads = 32 * (groups as u32 + u32::from(shared));
+        // Each expert writes one float4. A fused shared projection adds one.
+        let fits = supports_x(device, threads)
+            && device.max_workgroup_bytes >= 16 * (selections as u32 + u32::from(shared));
+        let choice = select_kernel(&[Q4K, Parallel, Serial], |kernel| match kernel {
+            Q4K => fast_down && fits,
+            Parallel => !shared && groups > 1 && fits,
+            Serial => !shared && supports_x(device, 32),
+        })?;
+        let kind = *choice.implementation;
+        Some((kind, if kind == Serial { 32 } else { threads }))
+    }
+}
+
+pub(crate) fn supports_shared(device: &Device, selections: i64) -> bool {
+    (1..=8).contains(&selections)
+        && Mixture::select(device, true, selections as usize, true).is_some()
+}

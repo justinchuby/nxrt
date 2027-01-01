@@ -142,10 +142,17 @@ pub(super) fn assert_single_shader(graph: &nxrt_ir::Graph) -> anyhow::Result<()>
 fn record_shader_ports(
     compile: impl FnOnce(Api) -> anyhow::Result<()>,
 ) -> anyhow::Result<Vec<(usize, usize)>> {
+    record_shader_ports_with_limits::<512, 32768>(compile)
+}
+
+#[cfg(target_os = "macos")]
+fn record_shader_ports_with_limits<const THREADS: u32, const BYTES: u32>(
+    compile: impl FnOnce(Api) -> anyhow::Result<()>,
+) -> anyhow::Result<Vec<(usize, usize)>> {
     thread_local! {
         static PORTS: std::cell::RefCell<Vec<(usize, usize)>> = const { std::cell::RefCell::new(Vec::new()) };
     }
-    unsafe extern "C" fn info(
+    unsafe extern "C" fn info<const X: u32, const STORAGE: u32>(
         _: *const ffi::NxrtDriftDevice,
         out: *mut ffi::NxrtDriftDeviceInfo,
         _: ffi::NxrtDriftError,
@@ -160,9 +167,9 @@ fn record_shader_ports(
                 ),
                 subgroup_width: 32,
                 max_threads_per_group: 512,
-                max_group_size: [512, 512, 64],
+                max_group_size: [X, 512, 64],
                 max_buffer_arguments: 31,
-                max_workgroup_bytes: 32768,
+                max_workgroup_bytes: STORAGE,
             })
         };
         0
@@ -180,6 +187,21 @@ fn record_shader_ports(
             // SAFETY: i is within the output array.
             unsafe { out.add(i).write(i as u32) };
         }
+        0
+    }
+    // Include native reductions in dispatch counts. In particular, the
+    // validation flag for multi-token routes needs a max reduction.
+    unsafe extern "C" fn reduce(
+        _: *mut ffi::NxrtDriftBuilder,
+        _: u32,
+        _: u32,
+        _: u32,
+        out: *mut u32,
+        _: ffi::NxrtDriftError,
+    ) -> i32 {
+        PORTS.with_borrow_mut(|calls| calls.push((1, 1)));
+        // SAFETY: Builder::reduce supplies a writable output ID.
+        unsafe { out.write(9) };
         0
     }
     unsafe extern "C" fn reshape(
@@ -208,7 +230,8 @@ fn record_shader_ports(
     let mut table = test_table();
     table.constant = Some(constant);
     table.reshape = Some(reshape);
-    table.device_info = Some(info);
+    table.device_info = Some(info::<THREADS, BYTES>);
+    table.reduce = Some(reduce);
     table.shader = Some(shader);
     PORTS.take();
     compile(Api::from_test_table(table))?;
