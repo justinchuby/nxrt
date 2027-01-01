@@ -87,6 +87,8 @@ cargo_build_script(
 
 cargo_build_script(
     name = "server-assets",
+    crate_features = ["web-ui"],
+    deps = all_crate_deps(package_name = "crates/nxrt-server", build = True),
     srcs = ["crates/nxrt-server/build.rs"],
     build_script_env = {"CARGO_MANIFEST_DIR": "crates/nxrt-server"},
     crate_root = "crates/nxrt-server/build.rs",

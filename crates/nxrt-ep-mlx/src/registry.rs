@@ -398,6 +398,7 @@ pub fn requires_inverse_eager_boundary(node: &NodeView) -> bool {
 fn register_builtin_ops(registry: &mut OpRegistry) {
     crate::ops::elementwise::register(registry);
     crate::ops::elementary_contrib::register(registry);
+    #[cfg(feature = "image-decoder")]
     crate::ops::image::register(registry);
     crate::ops::nonzero::register(registry);
     crate::ops::unique::register(registry);
@@ -2049,6 +2050,16 @@ mod tests {
             node.op_type = "InvalidatedOp".into();
             assert!(handler(&node).is_err());
         }
+    }
+
+    #[test]
+    fn image_decoder_feature_controls_admission() {
+        assert_eq!(
+            registry()
+                .find_entry("", "ImageDecoder", nxrt_ir::TARGET_ONNX_OPSET as i32)
+                .is_some(),
+            cfg!(feature = "image-decoder")
+        );
     }
 
     #[test]

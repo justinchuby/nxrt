@@ -170,7 +170,7 @@ mod tests {
             crate::AppState::load_with_config(&root, Some("auth-native".into()), config).unwrap();
         let router = crate::app(state.clone());
         for (path, expected) in [
-            ("/", 200),
+            ("/", if cfg!(feature = "web-ui") { 200 } else { 401 }),
             ("/health", 200),
             ("/props", 401),
             ("/v1/models", 401),
@@ -311,8 +311,18 @@ mod tests {
             ("/v1/models", Some(""), Some("first"), 204),
             ("/health", None, None, 204),
             ("/v1/health", None, None, 204),
-            ("/", None, None, 204),
-            ("/index.html", None, None, 204),
+            (
+                "/",
+                None,
+                None,
+                if cfg!(feature = "web-ui") { 204 } else { 401 },
+            ),
+            (
+                "/index.html",
+                None,
+                None,
+                if cfg!(feature = "web-ui") { 204 } else { 401 },
+            ),
             ("/missing.js", None, None, 401),
             ("/v1/realtime", None, None, 401),
             ("/v1/stream?conv_id=x", None, None, 401),

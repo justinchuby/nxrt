@@ -12,11 +12,16 @@ categories = ["web-programming::http-server", "science"]
 ane = ["dep:nxrt-apple-placement"]
 # Test-only provider-return/selection gate; no HTTP or CLI surface.
 workflow-test-support = ["nxrt-serving/workflow-test-support", "nxrt-engine/workflow-test-support"]
-default = ["metrics"]
+default = ["metrics", "web-ui"]
+web-ui = ["dep:flate2"]
 # Exposes the allocation-free atomic registry at GET /metrics in Prometheus format.
 metrics = []
 
+[build-dependencies]
+flate2 = { version = "1", optional = true }
+
 [dependencies]
+flate2 = { version = "1", optional = true }
 nxrt-serving.workspace = true
 nxrt-model-io = { workspace = true }
 nxrt-engine = { path = "../nxrt-engine", version = "=0.1.0-dev.9", default-features = false }

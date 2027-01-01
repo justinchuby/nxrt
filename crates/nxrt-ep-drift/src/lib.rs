@@ -93,6 +93,7 @@ mod grid_sample;
 mod group_query_attention;
 #[path = "operators/grouped_matmul.rs"]
 mod grouped_matmul;
+#[cfg(feature = "image-decoder")]
 #[path = "operators/image_decoder.rs"]
 mod image_decoder;
 #[path = "operators/label_encoder.rs"]

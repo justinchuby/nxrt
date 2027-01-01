@@ -23,6 +23,7 @@ pub(super) enum GraphOp<'a> {
     Elementary(elementary_contrib::Spec),
     Normalization(layer_normalization::Spec),
     PackedNormalization(axis_math::Operation),
+    #[cfg(feature = "image-decoder")]
     Decode(image_decoder::DecodeImage),
     SigmoidMul(usize),
     NarrowBinary(u32),
@@ -141,6 +142,7 @@ impl<'a> GraphOp<'a> {
         if let Some(op) = axis_math::packed_normalization(node, graph, opset) {
             return Some(Self::PackedNormalization(op));
         }
+        #[cfg(feature = "image-decoder")]
         if let Some(image) = image_decoder::claim(node, graph, opset) {
             return Some(Self::Decode(image));
         }
@@ -215,6 +217,7 @@ impl<'a> GraphOp<'a> {
             Self::Elementary(spec) => Ok(spec.prepare(Arc::clone(backend))),
             Self::Normalization(spec) => Ok(spec.prepare(Arc::clone(backend))),
             Self::PackedNormalization(op) => Ok(op.prepare(Arc::clone(backend))),
+            #[cfg(feature = "image-decoder")]
             Self::Decode(image) => Ok(Box::new(image)),
             Self::SigmoidMul(slot) => {
                 Ok(elementwise::prepare_sigmoid_mul(Arc::clone(backend), slot))

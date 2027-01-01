@@ -18097,6 +18097,7 @@ fn check_non_max_suppression(
     Ok(())
 }
 
+#[cfg(feature = "image-decoder")]
 fn check_image_decoder(
     build: impl Fn(Graph) -> anyhow::Result<InferenceSession>,
 ) -> anyhow::Result<()> {
@@ -26073,6 +26074,7 @@ fn strict_session() -> anyhow::Result<()> {
     check_unique(build)?;
     check_non_max_suppression(build)?;
     check_nonzero(build)?;
+    #[cfg(feature = "image-decoder")]
     check_image_decoder(build)?;
     check_max_unpool(build)?;
     check_max_roi_pool(build)?;

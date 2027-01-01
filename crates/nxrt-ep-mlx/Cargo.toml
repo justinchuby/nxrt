@@ -11,6 +11,8 @@ publish = false
 crate-type = ["cdylib"]
 
 [features]
+default = ["image-decoder"]
+image-decoder = ["nxrt-ep-ops/image-decoder"]
 fusion-ablation = ["nxrt-optimizer/fusion-ablation"]
 completion-test-probe = ["nxrt-mlx-sys/completion-test-probe"]
 
@@ -21,7 +23,7 @@ nxrt-ep-api.workspace = true
 nxrt-ir.workspace = true
 nxrt-optimizer.workspace = true
 nxrt-tracer.workspace = true
-nxrt-ep-ops = { workspace = true, features = ["image-decoder", "onnx-passes"] }
+nxrt-ep-ops = { workspace = true, features = ["onnx-passes"] }
 log = { version = "0.4", features = ["std"] }
 half.workspace = true
 libc = "0.2"

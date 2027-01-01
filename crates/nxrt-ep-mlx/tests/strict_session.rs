@@ -92,6 +92,7 @@ fn matmul_relu_rebinds_inputs_across_shapes() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[cfg(feature = "image-decoder")]
 #[test]
 #[ignore = "requires a built MLX dylib and Metal GPU"]
 fn shared_image_decode_publishes_actual_shape() -> anyhow::Result<()> {

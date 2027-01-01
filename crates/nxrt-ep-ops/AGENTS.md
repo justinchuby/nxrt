@@ -47,3 +47,5 @@ separate index bounds, data type and feature width checks.
 ## Module boundaries
 
 Separate compressed attention admission from state handling, compression and attention arithmetic. Group tests by geometry, state and numerical behavior. Preserve operation order and storage precision when moving an implementation.
+
+Keep host image codecs behind `image-decoder`. Each EP owns its opt-in and must guard registration locally even when another root enables the shared code.

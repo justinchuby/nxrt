@@ -8,6 +8,7 @@ pub mod elementary_contrib;
 pub mod elementwise;
 pub(crate) mod float8;
 mod host_scan;
+#[cfg(feature = "image-decoder")]
 pub mod image;
 mod kv_cache;
 pub(crate) mod lut4;
