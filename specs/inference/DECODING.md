@@ -5,6 +5,21 @@ is the executable contract. A reader may expand either function without
 recognizing its identity. Treat the following as design targets until an
 export and its runtime pass the checks below.
 
+## Executable coverage
+
+[Autoregressive](examples/generate.yaml) binds a scalar decoder with an
+opaque history and a selector. [Linear speculation](examples/speculative.yaml)
+binds stateless single-token transitions with a deterministic target. The
+target computes its choice for the current token and a bonus for the proposed
+token. Accepting a matching proposal with room left emits both. Rejection
+or a one-token budget emits the target choice with a padding value of -1.
+Only the final valid token becomes pending. This profile has no stop IDs.
+The acceptance graph computes the remaining budget and continuation flag.
+
+These two conformance fixtures exercise expansion and direct dispatch.
+Neither establishes checkpoint migration or device placement. The remaining
+sections specify the broader contracts for model producers.
+
 ## Shared boundary
 
 Bind concrete tensor ports, dtypes, vocabulary mapping, history axes, limits,

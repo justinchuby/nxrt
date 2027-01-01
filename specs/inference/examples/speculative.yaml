@@ -1,0 +1,74 @@
+schema_version: v3
+default: generate
+components:
+  draft: {graph: graphs/draft.onnx}
+  target: {graph: graphs/target.onnx}
+  policy: {graph: graphs/policy.onnx}
+functions:
+  pkg.nxrt.generate.speculative.linear@1:
+    components:
+      propose:
+        inputs:
+          token: {dtype: int64, shape: []}
+        outputs:
+          candidate: {dtype: int64, shape: []}
+      verify:
+        inputs:
+          token: {dtype: int64, shape: []}
+          candidate: {dtype: int64, shape: []}
+        outputs:
+          choice: {dtype: int64, shape: []}
+          bonus: {dtype: int64, shape: []}
+      accept:
+        inputs:
+          candidate: {dtype: int64, shape: []}
+          choice: {dtype: int64, shape: []}
+          bonus: {dtype: int64, shape: []}
+          remaining: {dtype: int64, shape: []}
+        outputs:
+          pending: {dtype: int64, shape: []}
+          left: {dtype: int64, shape: []}
+          more: {dtype: bool, shape: []}
+          tokens: {dtype: int64, shape: [2]}
+    inputs:
+      seed: {dtype: int64, shape: []}
+      bound: {dtype: int64, shape: []}
+    outputs:
+      stream: {dtype: int64, shape: [2], family: events}
+    body:
+      - loop:
+          limit: bound
+          while: active
+          carry:
+            current: {initial: seed, next: chosen}
+            remaining: {initial: bound, next: available}
+            active: {initial: true, next: running}
+          body:
+            - invoke:
+                component: propose
+                inputs: {token: current}
+                outputs: {candidate: proposal}
+            - invoke:
+                component: verify
+                inputs: {token: current, candidate: proposal}
+                outputs: {choice: first, bonus: second}
+            - invoke:
+                component: accept
+                inputs: {candidate: proposal, choice: first, bonus: second, remaining: remaining}
+                outputs: {pending: chosen, left: available, more: running, tokens: block}
+            - emit: {output: stream, mode: event, value: block}
+programs:
+  generate:
+    inputs:
+      start: {dtype: int64, shape: []}
+      limit: {dtype: int64, shape: []}
+    outputs:
+      tokens: {dtype: int64, shape: [2], family: events}
+    body:
+      - call:
+          function: pkg.nxrt.generate.speculative.linear@1
+          components: {propose: draft, verify: target, accept: policy}
+          inputs: {seed: start, bound: limit}
+          outputs: {stream: tokens}
+interfaces:
+  generate_ids: {program: generate}

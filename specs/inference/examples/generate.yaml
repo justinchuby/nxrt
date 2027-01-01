@@ -13,7 +13,7 @@ components:
     graph: graphs/greedy.onnx
 
 functions:
-  org.example.generate@1:
+  pkg.nxrt.generate.autoregressive@1:
     components:
       step:
         inputs:
@@ -60,7 +60,7 @@ programs:
       tokens: {dtype: int64, shape: [], family: events}
     body:
       - call:
-          function: org.example.generate@1
+          function: pkg.nxrt.generate.autoregressive@1
           components:
             step: {component: decoder, slots: {cache: history}}
             select: greedy

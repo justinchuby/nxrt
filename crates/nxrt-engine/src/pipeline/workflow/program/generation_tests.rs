@@ -207,7 +207,7 @@ fn policies_preserve_body_changes_and_renaming() -> Result<()> {
         for (source, expected) in [
             (&extra, vec![8, 8, 9, 9]),
             (
-                &SOURCE.replace("org.example.generate@1", "org.example.unknown@9"),
+                &SOURCE.replace("pkg.nxrt.generate.autoregressive@1", "org.example.unknown@9"),
                 vec![8, 9],
             ),
         ] {
@@ -375,3 +375,4 @@ fn offline_generation_matches_in_memory_and_retains_owner_after_drop() -> Result
     assert_eq!(history(&reopened)?, [7., 8., 9.]);
     Ok(())
 }
+mod linear;
