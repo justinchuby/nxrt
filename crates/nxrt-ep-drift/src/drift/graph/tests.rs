@@ -304,3 +304,64 @@ fn terminal_projection_replay_checks_all_ports_and_preserves_selection() -> anyh
     assert!(plan::lowered(&g, true)?.is_none());
     Ok(())
 }
+
+fn mask_max_graph(columns: usize) -> Graph {
+    use nxrt_ir::{Attribute, static_shape};
+    let mut g = Graph::new();
+    g.set_opset_import("", 29);
+    let [x, y, scores] =
+        [(); 3].map(|_| g.create_value(DataType::Float32, static_shape([1, columns])));
+    let mask = g.create_value(DataType::Bool, static_shape([1, columns]));
+    let max = g.create_value(DataType::Float32, static_shape([1, 1]));
+    g.set_inputs(vec![x, y]);
+    g.set_outputs(vec![max]);
+    g.insert_node(Node::new(
+        NodeId(0),
+        "Less",
+        vec![Some(x), Some(y)],
+        vec![mask],
+    ));
+    let mut cast = Node::new(NodeId(1), "Cast", vec![Some(mask)], vec![scores]);
+    cast.attributes
+        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+    g.insert_node(cast);
+    g.insert_node(Node::new(
+        NodeId(2),
+        "ReduceMax",
+        vec![Some(scores)],
+        vec![max],
+    ));
+    g
+}
+
+#[test]
+#[ignore = "requires the native Drift Metal backend"]
+fn metal_wide_mask_max_includes_last_tile() -> anyhow::Result<()> {
+    for n in [65535, 65536, 65792, 65793] {
+        let g = mask_max_graph(n);
+        let zeros = vec![0.; n];
+        let mut flags = zeros.clone();
+        assert_eq!(run_static_metal(&g, &[&zeros, &flags])?, [0.]);
+        flags[n - 1] = 1.;
+        assert_eq!(run_static_metal(&g, &[&zeros, &flags])?, [1.]);
+    }
+    Ok(())
+}
+
+#[test]
+fn wide_mask_tiles_require_exact_boolean_values_and_complete_tiles() {
+    use super::operators::wide_mask_tiles;
+    let graph = mask_max_graph(65536);
+    let max = graph.node(graph.value(graph.outputs()[0]).producer().unwrap());
+    let input = max.input_values().next().unwrap();
+    let shape = [1, 1, 1, 65536];
+    assert_eq!(
+        wide_mask_tiles(&graph, input, shape, 8),
+        Some([1, 1, 256, 256])
+    );
+    assert_eq!(wide_mask_tiles(&graph, graph.inputs()[0], shape, 8), None);
+    assert_eq!(wide_mask_tiles(&graph, input, shape, 4), None);
+    for other in [[1, 1, 1, 65280], [1, 1, 1, 65537], [1, 1, 2, 65536]] {
+        assert_eq!(wide_mask_tiles(&graph, input, other, 8), None);
+    }
+}
