@@ -2335,6 +2335,9 @@ impl Engine {
         ) {
             workflow.install_structured_decoder_sibling(&native_session)?;
         }
+        native_session.standalone_token_decoder = prepared.import().is_some_and(|product| {
+            product.paired_workflow.is_none() && product.windowed_image.is_none()
+        });
         let trunk_gguf_sources = prepared
             .import()
             .map(|imp| imp.sources.clone())

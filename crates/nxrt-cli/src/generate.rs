@@ -71,6 +71,10 @@ fn generate_text(
     let load_started = std::time::Instant::now();
     let engine_config = load_config(&args)?;
     let mut backend = Backend::load(model_dir, args.workflow.as_deref(), engine_config)?;
+    anyhow::ensure!(
+        args.decoder_dispatch.is_none() || backend.supports_decoder_dispatch(),
+        "--decoder-dispatch needs a Native text decoder; remove the dispatch override for other workflows"
+    );
     profile.execution_provider = backend.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(backend.decode_backend()).to_string());
     profile.phase("model load", load_started.elapsed());
@@ -130,7 +134,11 @@ fn generate_text(
     match run_generation_turn(
         &mut backend,
         turn,
-        args.stream,
+        args.stream.then(|| {
+            args.decoder_dispatch
+                .unwrap_or(super::DecoderDispatch::Specialize)
+                .into()
+        }),
         Some(&mut profile),
         reasoning.as_ref(),
         response.as_ref(),

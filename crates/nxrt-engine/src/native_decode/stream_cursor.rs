@@ -86,7 +86,7 @@ impl NativeGenerationCursor {
     pub(crate) fn start(
         native: &mut NativeDecodeSession,
         runtime: &WorkflowRuntime,
-        publication_destination: &WorkflowRuntime,
+        publication_destination: Option<&WorkflowRuntime>,
         tokenizer: &Tokenizer,
         prompt_tokens: StreamPrompt,
         pending_tokens: Vec<TokenId>,
@@ -99,7 +99,14 @@ impl NativeGenerationCursor {
         pcm: Option<crate::pipeline::StreamingPcmOutput>,
     ) -> anyhow::Result<Self> {
         runtime.discard_committed_output_publications();
-        Self::validate(runtime)?;
+        if publication_destination.is_some() {
+            Self::validate(runtime)?;
+        } else {
+            anyhow::ensure!(
+                native.standalone_token_decoder && pcm.is_none() && observer.is_none(),
+                "a fused V3 transition requires a standalone decoder with token-only publication"
+            );
+        }
         if let Some(output) = &pcm {
             WorkflowGenerationCursor::validate_selected_pcm(runtime, output)?;
             anyhow::ensure!(
@@ -148,82 +155,87 @@ impl NativeGenerationCursor {
             StreamPrompt::Append(staged) => crate::pipeline::DecoderPrompt::History(staged),
             _ => crate::pipeline::DecoderPrompt::Slice(&prompt_tokens),
         };
-        let workflow = if let Some(execution) = speculation.take() {
-            anyhow::ensure!(
-                observer.is_none(),
-                "ngram-simple streaming does not own a tool-protocol observer; use the ordinary token cursor for tool-aware requests"
-            );
-            let mut driver = crate::native_speculative::NativeSpeculativeDriver::from_execution(
-                native, execution,
-            );
-            let (workflow, next_state, pending) = driver.start_stream_cursor(
-                runtime,
-                publication_destination,
-                prompt,
-                &options,
-                &chain,
-                tokenizer,
-                state,
-                std::mem::take(&mut backend_state.pending_tokens),
-                &mut speculative_stats,
-                authority.generation_control(),
-            )?;
-            state = next_state;
-            backend_state.pending_tokens = pending;
-            speculation = Some(driver.into_execution());
-            workflow
-        } else {
-            let request = crate::pipeline::WorkflowRequest::Decoder {
-                prompt,
-                options: &options,
-            };
-            let mut backend = NativeLoopAdapter {
-                prompt_tokens: &prompt_tokens,
-                session: native,
-                state: &mut backend_state,
-                resident: None,
-            };
-            let mut host = GenerationNodeHost::new(
-                &mut backend,
-                &mut state,
-                &GenerationRequest {
-                    control: Some(authority.generation_control()),
-                    options: &options,
-                    chain: &chain,
+        let workflow = if let Some(publication_destination) = publication_destination {
+            let workflow = if let Some(execution) = speculation.take() {
+                anyhow::ensure!(
+                    observer.is_none(),
+                    "ngram-simple streaming does not own a tool-protocol observer; use the ordinary token cursor for tool-aware requests"
+                );
+                let mut driver = crate::native_speculative::NativeSpeculativeDriver::from_execution(
+                    native, execution,
+                );
+                let (workflow, next_state, pending) = driver.start_stream_cursor(
+                    runtime,
+                    publication_destination,
+                    prompt,
+                    &options,
+                    &chain,
                     tokenizer,
-                    max_context: options.max_context,
-                },
-                None,
-            );
-            let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
-            let workflow = WorkflowGenerationCursor::start_native_publications(
-                runtime,
-                request,
-                DECODE_CORE_CONTRACTS,
-                &mut hosted,
-                publication_destination,
-                pcm.as_ref().map(|output| output.name.as_str()),
-            )?;
+                    state,
+                    std::mem::take(&mut backend_state.pending_tokens),
+                    &mut speculative_stats,
+                    authority.generation_control(),
+                )?;
+                state = next_state;
+                backend_state.pending_tokens = pending;
+                speculation = Some(driver.into_execution());
+                workflow
+            } else {
+                let request = crate::pipeline::WorkflowRequest::Decoder {
+                    prompt,
+                    options: &options,
+                };
+                let mut backend = NativeLoopAdapter {
+                    prompt_tokens: &prompt_tokens,
+                    session: native,
+                    state: &mut backend_state,
+                    resident: None,
+                };
+                let mut host = GenerationNodeHost::new(
+                    &mut backend,
+                    &mut state,
+                    &GenerationRequest {
+                        control: Some(authority.generation_control()),
+                        options: &options,
+                        chain: &chain,
+                        tokenizer,
+                        max_context: options.max_context,
+                    },
+                    None,
+                );
+                let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
+                let workflow = WorkflowGenerationCursor::start_native_publications(
+                    runtime,
+                    request,
+                    DECODE_CORE_CONTRACTS,
+                    &mut hosted,
+                    publication_destination,
+                    pcm.as_ref().map(|output| output.name.as_str()),
+                )?;
+                anyhow::ensure!(
+                    host.can_suspend(),
+                    "Native streaming setup left an unread decoder forward; select an authored loop with a complete suspension boundary"
+                );
+                anyhow::ensure!(
+                    host.reached_finish().is_none(),
+                    "Native streaming setup selected a terminal token before its first quantum; move token policy into the declared iteration"
+                );
+                workflow
+            };
             anyhow::ensure!(
-                host.can_suspend(),
-                "Native streaming setup left an unread decoder forward; select an authored loop with a complete suspension boundary"
+                state.generated_tokens.is_empty(),
+                "Native streaming setup selected tokens outside its declared quantum; no setup token may be silently dropped"
             );
-            anyhow::ensure!(
-                host.reached_finish().is_none(),
-                "Native streaming setup selected a terminal token before its first quantum; move token policy into the declared iteration"
-            );
-            workflow
+            verify_emitted_tokens(runtime, &workflow, &state.generated_tokens)?;
+            Some(workflow)
+        } else {
+            None
         };
-        anyhow::ensure!(
-            state.generated_tokens.is_empty(),
-            "Native streaming setup selected tokens outside its declared quantum; no setup token may be silently dropped"
-        );
-        verify_emitted_tokens(runtime, &workflow, &state.generated_tokens)?;
         authority
             .generation_control()
             .check(GenerationBoundary::AfterLoopSetup)?;
         Ok(Self {
-            workflow: Some(workflow),
+            workflow,
             backend: backend_state,
             prompt_reader: match &prompt_tokens {
                 StreamPrompt::Append(staged) => staged.reader(),
@@ -345,9 +357,7 @@ impl NativeGenerationCursor {
                 );
                 let (state, pending, finish) = driver.advance_stream_cursor(
                     runtime,
-                    self.workflow.as_mut().context(
-                        "Native speculative workflow was finalized before its next quantum",
-                    )?,
+                    self.workflow.as_mut(),
                     &self.prompt,
                     &self.options,
                     &self.chain,
@@ -385,8 +395,13 @@ impl NativeGenerationCursor {
                         Some(&mut collect),
                         self.observer.as_mut(),
                     );
-                    let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
-                    let ran = self.workflow.as_mut().context("Native streaming cursor was already finalized; consume each committed continuation once")?.advance(runtime, &mut hosted)?;
+                    let ran = if let Some(workflow) = self.workflow.as_mut() {
+                        let mut hosted: Option<&mut dyn WorkflowNodeHost> = Some(&mut host);
+                        workflow.advance(runtime, &mut hosted)?
+                    } else {
+                        host.advance_token()?;
+                        true
+                    };
                     anyhow::ensure!(
                         host.can_suspend(),
                         "Native streaming iteration left an unread decoder forward; abort this quantum before publishing output"
@@ -402,13 +417,17 @@ impl NativeGenerationCursor {
             self.state.generated_tokens.len() == before + events.len(),
             "Native streaming local event count differs from newly selected token IDs; refuse divergent output before physical commit"
         );
-        verify_emitted_tokens(
-            runtime,
-            self.workflow
-                .as_ref()
-                .context("Native streaming workflow disappeared before emit verification")?,
-            &self.state.generated_tokens,
-        )?;
+        if let Some(workflow) = self.workflow.as_ref() {
+            verify_emitted_tokens(runtime, workflow, &self.state.generated_tokens)?;
+        } else {
+            anyhow::ensure!(
+                events
+                    .iter()
+                    .map(|e| e.token_id)
+                    .eq(self.state.generated_tokens[before..].iter().copied()),
+                "V3 decoder selected different tokens from its staged output, refusing physical commit"
+            );
+        }
         if reason.is_none() && self.state.step >= self.options.max_new_tokens {
             reason = Some(FinishReason::MaxTokens);
         }
@@ -450,8 +469,8 @@ impl NativeGenerationCursor {
             let publications = self
                 .workflow
                 .take()
-                .context("Native streaming workflow was already finalized")?
-                .finish_native_publications(runtime)?;
+                .map(|w| w.finish_native_publications(runtime))
+                .transpose()?;
             PendingDisposition::Terminal {
                 result,
                 publications,
@@ -509,7 +528,10 @@ impl PendingNativeQuantum {
     fn prompt_tokens(&self) -> &[TokenId] {
         &self.cursor.prompt
     }
-    #[cfg(test)]
+    pub(crate) fn staged_tokens(&self) -> impl ExactSizeIterator<Item = i64> + '_ {
+        self.events.iter().map(|event| i64::from(event.token_id))
+    }
+
     pub(crate) fn is_terminal(&self) -> bool {
         matches!(self.disposition, PendingDisposition::Terminal { .. })
     }
@@ -699,7 +721,7 @@ enum PendingDisposition {
     Continue,
     Terminal {
         result: GenerateResult,
-        publications: PreparedNativePublications,
+        publications: Option<PreparedNativePublications>,
     },
 }
 
@@ -715,7 +737,7 @@ pub(crate) enum NativeQuantumContinuation {
 #[must_use = "complete the response with its successful response proof before accessing its result"]
 pub(crate) struct NativeResponseCommit {
     result: GenerateResult,
-    prepared: PreparedNativePublications,
+    prepared: Option<PreparedNativePublications>,
     authority: StreamingGenerationControl,
     quantum: StreamingQuantumId,
 }
@@ -730,7 +752,9 @@ impl NativeResponseCommit {
                 && self.quantum.get().checked_add(1) == Some(completed.committed_quanta()),
             "Native response output completion proof does not match its final quantum; publish only the completed response that owns these outputs"
         );
-        self.prepared.publish(runtime)?;
+        if let Some(prepared) = self.prepared {
+            prepared.publish(runtime)?;
+        }
         Ok(self.result)
     }
 }
@@ -828,7 +852,7 @@ mod tests {
         NativeGenerationCursor::start(
             native,
             &engine.workflow,
-            &engine.workflow,
+            Some(&engine.workflow),
             &tokenizer,
             StreamPrompt::Full(prompt.clone()),
             prompt,
@@ -940,7 +964,7 @@ mod tests {
         let mut cursor = NativeGenerationCursor::start(
             engine.native_session.as_mut().unwrap(),
             &runtime,
-            &engine.workflow,
+            Some(&engine.workflow),
             &tokenizer,
             StreamPrompt::Full(prompt.to_vec()),
             prompt.to_vec(),
@@ -1964,7 +1988,7 @@ mod tests {
         NativeGenerationCursor::start(
             native,
             &engine.workflow,
-            &engine.workflow,
+            Some(&engine.workflow),
             &tokenizer,
             StreamPrompt::Full(vec![0]),
             vec![0],

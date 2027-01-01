@@ -437,11 +437,12 @@ pub(super) fn build_turn_prompt(
 pub(super) fn run_generation_turn(
     backend: &mut Backend,
     turn: TurnInput,
-    stream: bool,
+    dispatch: Option<nxrt_engine::pipeline::program::DecoderDispatch>,
     profile: Option<&mut RunProfile>,
     reasoning: Option<&ReasoningConfig>,
     response: Option<&ResponseConfig>,
 ) -> anyhow::Result<String> {
+    let stream = dispatch.is_some();
     INTERRUPT_REQUESTED.store(false, Ordering::SeqCst);
     GENERATING.store(true, Ordering::SeqCst);
     // Guarantees the streaming flag is cleared and any diagnostics buffered
@@ -522,7 +523,7 @@ pub(super) fn run_generation_turn(
         Ok(())
     };
 
-    let result = backend.generate(turn, stream, &mut callback);
+    let result = backend.generate(turn, dispatch, &mut callback);
     if stream && let Some(tracker) = reasoning_stream.as_mut() {
         for segment in tracker.finish() {
             emit_reasoning_segment(&segment, dim_reasoning, &mut dimmed)?;

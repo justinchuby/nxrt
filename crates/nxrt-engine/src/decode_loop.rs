@@ -229,6 +229,13 @@ impl DecodeLoopState {
 }
 
 pub(crate) trait DecodeLoopBackend {
+    /// Available only for imported standalone token transitions with no
+    /// auxiliary producer, external state ports or additional publications.
+    fn standalone_program_allocator(
+        &self,
+    ) -> anyhow::Result<Option<nxrt_session::HostTensorAllocator>> {
+        Ok(None)
+    }
     /// Whether this executor needs materialized producer values at this invocation.
     fn needs_workflow_inputs(
         &self,

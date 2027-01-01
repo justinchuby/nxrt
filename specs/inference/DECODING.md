@@ -20,6 +20,34 @@ These two conformance fixtures exercise expansion and direct dispatch.
 Neither establishes checkpoint migration or device placement. The remaining
 sections specify the broader contracts for model producers.
 
+### Standalone GGUF text generation
+
+For direct standalone Native text generation, Mobius authors a checked V3
+program in memory. The engine binds one request-scoped transition to the
+loaded session. The autoregressive function calls
+`pkg.nxrt.native.decode_token@1`. Linear speculation calls
+`pkg.nxrt.native.verify_block@1`. The V3 loop owns the trip bound,
+continuation predicate and block events. The transition owns the pending
+input, forward pass, sampling, verification and provisional KV changes.
+Only a continuation flag and fixed-width token IDs cross back into V3.
+Unused lanes contain -1. The engine checks the event against staged IDs
+before publication. Streaming commits a block before delivering it.
+Buffered generation retains the whole-turn transaction.
+
+The function names are local to the document. This profile fuses the
+roles described below into one component. A reader must check the body
+and its binding before selecting a specialization.
+
+This binding requires a Native participant. It does not export independent
+draft and verifier graphs. Authored package workflows, paired media and
+queued server requests have separate entry points.
+
+Use `nxrt generate model.gguf "The capital of France is" --raw --greedy
+--stream --decoder-dispatch inline` to interpret the loop directly.
+`reference` expands the local function and interprets it. The default
+`specialize` expands the function and runs the structurally matched event
+loop. All three share the same transition and provider kernels.
+
 ## Shared boundary
 
 Bind concrete tensor ports, dtypes, vocabulary mapping, history axes, limits,
@@ -99,3 +127,42 @@ preparation separately from warm time to first token and steady-state
 latency per delivered token. Record acceptance rate, verifier calls,
 replay work, host-visible bytes, transfer bytes in each direction and
 synchronization counts per provider. Unknown counters stay unreported.
+
+### Measuring V3 dispatch with a loaded GGUF
+
+Build the opt-in comparison harness and run it with a local checkpoint
+and a compatible Drift Metal plugin. Set up the backend library as for
+`nxrt generate`. The argument array includes the executable name.
+
+```sh
+bazelisk build -c opt //:_nxrt-cli-test
+export NXRT_DECODER_BENCH_ARGS='["nxrt","generate","model.gguf","The capital of France is","--raw","--stream","--drift-metal","plugin.dylib","--max-context","128","--max-new-tokens","96","--greedy","--host-ram-limit","76GiB"]'
+bazel-bin/_nxrt-cli-test --ignored compare_decoder_dispatch --nocapture
+```
+
+For MTP append `"--spec-type","mtp","--mtp-model","mtp.gguf","--spec-draft-max","2"`
+to the array. Each invocation loads the model once, resets history per
+request, warms all three modes and rotates through all six permutations
+twice. The harness asserts identical IDs, block sizes and speculation
+statistics. Each SAMPLE records round, mode, token count, first block size
+and elapsed nanoseconds at first callback, last callback and return.
+Measure steady throughput as tokens after the first block divided by time
+between first and last callbacks. Use at least two visible blocks.
+
+On an Apple M5 Ultra with Drift Metal, Qwen4-35B-A3B Q4_K_M and the
+optional BF16 MTP companion (ggml-org revision
+`3491e7cd686ae33d406931faf76db98fc6cb9c06`), the above 96-token run gave
+these median steady rates in tokens/s. The final column shows the median
+within-round percentage change from inline to specialized, with a
+descriptive 95% bootstrap interval over the 12 pairs (10,000 resamples).
+
+| Generation | Inline | Reference | Specialized | Paired change |
+| --- | ---: | ---: | ---: | ---: |
+| Autoregressive | 125.17 | 124.98 | 125.02 | -0.03% [-0.27%, +0.16%] |
+| MTP, width 2 | 67.29 | 67.04 | 67.45 | +0.23% [-0.33%, +0.49%] |
+
+All modes produced the same 96 token IDs. MTP accepted 56 of 73 proposals
+in 39 verification steps per request. Both intervals include zero.
+This single prompt gives no evidence of a throughput gain from loop
+specialization. It cannot isolate the cost of moving a selection or
+verification operation across the device boundary.

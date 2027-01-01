@@ -17,6 +17,8 @@ pub(super) struct Frame<'a> {
     pub(super) sink: Option<(RevisionId, &'a mut dyn RevisionSink)>,
     streams: Vec<Option<revisions::Stream>>,
     pub(super) strategy: Strategy,
+    // Only the private decoder driver can attach a request-scoped participant.
+    pub(super) decoder: Option<&'a mut dyn decoder::Participant>,
     pub(super) candidate: Option<Arc<StateSlots>>,
 }
 impl<'a> Frame<'a> {
@@ -46,6 +48,7 @@ impl<'a> Frame<'a> {
             sink: None,
             streams: vec![],
             strategy: Strategy::default(),
+            decoder: None,
         }
     }
     fn check_steps(&self) -> Result<()> {
@@ -205,6 +208,25 @@ impl<'a> Frame<'a> {
         inputs: &[Option<Register>],
         outputs: &[Register],
     ) -> Result<()> {
+        if self.decoder.is_some() {
+            let ([Some(active)], [more, tokens]) = (inputs, outputs) else {
+                bail!("decoder transition requires an active predicate and two outputs")
+            };
+            ensure!(
+                id.0 == 0 && predicate(self.get(*active)?)?,
+                "invalid decoder transition or inactive cursor"
+            );
+            let (running, block) = self
+                .decoder
+                .as_deref_mut()
+                .context("missing decoder participant")?
+                .stage(self.allocator)?;
+            self.calls[id.0] += 1;
+            self.budget.charge(running.validated_byte_len()?)?;
+            self.budget.charge(block.validated_byte_len()?)?;
+            self.set(*more, Arc::new(running))?;
+            return self.set(*tokens, Arc::new(block));
+        }
         let bound = self.bindings[id.0]
             .as_ref()
             .context("component lacks a bound session, prepare the requested graph")?;
@@ -294,6 +316,10 @@ impl<'a> Frame<'a> {
             .events
             .checked_sub(1)
             .context("event budget exhausted, shorten the turn or increase capacity")?;
+        if let Some(decoder) = &mut self.decoder {
+            ensure!(output == 0, "decoder stream has only one bound output");
+            return decoder.publish(&value);
+        }
         self.events.push((output, value));
         Ok(())
     }
@@ -400,6 +426,12 @@ impl<'a> Frame<'a> {
                     };
                     let mut pending = Vec::new();
                     let events = specialize::EventLoop::select(body, self.strategy);
+                    if self.decoder.is_some() && self.strategy == Strategy::Specialize {
+                        ensure!(
+                            events.is_some() && direct.is_some(),
+                            "decoder specialization requires a proven event loop and invariant single carry"
+                        );
+                    }
                     let mut transfer = |frame: &mut Self, initial: bool| {
                         if let Some(edge) = direct {
                             let src = if initial { edge.initial } else { edge.next };

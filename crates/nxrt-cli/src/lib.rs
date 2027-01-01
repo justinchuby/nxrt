@@ -349,6 +349,22 @@ struct AttachmentArgs {
     videos: Vec<PathBuf>,
 }
 
+#[derive(Debug, Clone, Copy, clap::ValueEnum)]
+enum DecoderDispatch {
+    Inline,
+    Reference,
+    Specialize,
+}
+impl From<DecoderDispatch> for nxrt_engine::pipeline::program::DecoderDispatch {
+    fn from(value: DecoderDispatch) -> Self {
+        match value {
+            DecoderDispatch::Inline => Self::Inline,
+            DecoderDispatch::Reference => Self::Reference,
+            DecoderDispatch::Specialize => Self::Specialize,
+        }
+    }
+}
+
 #[derive(Debug, Args)]
 struct GenerateArgs {
     #[command(flatten)]
@@ -379,6 +395,9 @@ struct GenerateArgs {
     /// Print generated tokens as they arrive.
     #[arg(long)]
     stream: bool,
+    /// Select V3 loop dispatch for Native text streaming (default: specialize).
+    #[arg(long, value_enum, requires = "stream")]
+    decoder_dispatch: Option<DecoderDispatch>,
 
     /// Do not show compact per-turn stats by default in an interactive terminal.
     #[arg(long)]
