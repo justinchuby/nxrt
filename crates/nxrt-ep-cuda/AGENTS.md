@@ -34,7 +34,9 @@ a pass changes graph outputs or nested captures.
 
 Extend the source ablation matrix for every new graph pass. Assert that
 exact disable changes only the requested optional registration. Required
-and cleanup passes stay present. Check original boundary names and slots
+and cleanup passes stay present. Run both arms in isolation and in full
+provider order. Check which calls survive later passes, including shared
+operators and unaffected siblings. Check original boundary names and slots
 after reload. Preserve lexical captures when transferring output producers.
 
 ## Typed lowering
