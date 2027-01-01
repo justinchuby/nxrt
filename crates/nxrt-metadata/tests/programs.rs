@@ -65,6 +65,25 @@ fn check_dir(path: &Path, validator: &jsonschema::Validator) -> (usize, usize) {
                 );
             }
             match path.file_name().unwrap().to_str().unwrap() {
+                "22-qwen3-chained-speculative-decoding.yaml" => {
+                    assert_eq!(checked.assets().len(), 2);
+                    for (asset, key) in [
+                        ("draft_to_target.i64", "vocabulary.artifact"),
+                        ("target_embedding.f32", "shared_weight"),
+                    ] {
+                        assert_eq!(
+                            checked.assets()[asset],
+                            format!("interfaces.speculate.parameters.{key}")
+                        );
+                        rejects(&source.replace(asset, "../outside"), key);
+                    }
+                }
+                "24-gemma4-e2b-assistant-speculative.yaml" => {
+                    assert_eq!(
+                        checked.assets()["model.embed_tokens.weight"],
+                        "interfaces.speculate.parameters.shared_weight"
+                    );
+                }
                 "tools.yaml" | "decision.yaml" => {
                     assert!(checked.assets().contains_key("tokenizer.json"));
                     if path.ends_with("tools.yaml") {

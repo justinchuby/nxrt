@@ -268,3 +268,6 @@ fn chained_roles_require_public_exports() -> Result<()> {
     }
     Ok(())
 }
+
+#[path = "chained_tests.rs"]
+mod chained;
