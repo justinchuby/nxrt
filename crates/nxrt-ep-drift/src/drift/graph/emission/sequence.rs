@@ -167,6 +167,7 @@ impl Emitter<'_, '_> {
                 let q = bind_value(graph, &mut self.builder, &mut self.inputs.values, q)?;
                 let k = bind_value(graph, &mut self.builder, &mut self.inputs.values, k)?;
                 let heads = target.shape()[2] as u32;
+                let rows = target.shape()[1] as u32;
                 let shader = paired_l2_normalize(q_epsilon, k_epsilon);
                 // SAFETY: each 32-thread group reads one complete head and
                 // writes to disjoint channel slices of exactly one port.
@@ -175,7 +176,7 @@ impl Emitter<'_, '_> {
                         &shader,
                         &[(c"q", &q), (c"k", &k)],
                         &[(c"q_out", target), (c"k_out", target)],
-                        Some([heads * 32, 1, 2]),
+                        Some([heads * 32, rows, 2]),
                         Some([32, 1, 1]),
                     )
                 }?;

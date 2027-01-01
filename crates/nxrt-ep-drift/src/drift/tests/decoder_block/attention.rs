@@ -3,17 +3,24 @@ use super::*;
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
+    for rows in [1, 3] {
+        check_paired_l2(rows)?;
+    }
+    Ok(())
+}
+
+fn check_paired_l2(rows: usize) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
 
     let device = metal_device()?;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
-    let q = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
-    let k = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
-    let v = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
-    let beta = graph.create_value(DataType::Float32, static_shape([1, 1, 1]));
-    let decay = graph.create_value(DataType::Float32, static_shape([1, 1, 1]));
+    let q = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
+    let k = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
+    let v = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
+    let beta = graph.create_value(DataType::Float32, static_shape([1, rows, 1]));
+    let decay = graph.create_value(DataType::Float32, static_shape([1, rows, 1]));
     let past = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
     for id in [q, k, v, beta, decay, past] {
         graph.add_input(id);
@@ -43,17 +50,17 @@ fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
             &mut graph,
             DataType::Int64,
             vec![3],
-            [1_i64, 1, 128]
+            [1_i64, rows as i64, 128]
                 .into_iter()
                 .flat_map(i64::to_le_bytes)
                 .collect(),
         );
-        let square = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
-        let sum = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
-        let shifted = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
-        let norm = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 1]));
-        let divided = graph.create_value(DataType::Float32, static_shape([1, 1, 1, 128]));
-        let output = graph.create_value(DataType::Float32, static_shape([1, 1, 128]));
+        let square = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
+        let sum = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
+        let shifted = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
+        let norm = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 1]));
+        let divided = graph.create_value(DataType::Float32, static_shape([1, rows, 1, 128]));
+        let output = graph.create_value(DataType::Float32, static_shape([1, rows, 128]));
         for (op, inputs, output) in [
             ("Mul", vec![input, input], square),
             ("ReduceSum", vec![square, axes], sum),
@@ -73,7 +80,7 @@ fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
     };
     let query = normalize(q, 0.25);
     let key = normalize(k, 0.50);
-    let output = graph.create_value(DataType::Float32, static_shape([1, 1, 4]));
+    let output = graph.create_value(DataType::Float32, static_shape([1, rows, 4]));
     let present = graph.create_value(DataType::Float32, static_shape([1, 1, 128, 4]));
     let mut recurrence = Node::new(
         NodeId(0),
@@ -104,26 +111,35 @@ fn metal_v5_whole_graph_pairs_query_and_key_l2() -> anyhow::Result<()> {
 
     let executable = crate::drift::graph::compile(&device, &graph)?;
     let mut values = vec![
-        vec![0.; 128],
-        vec![0.; 128],
-        vec![2., 4., 6., 8.],
-        vec![0.5],
-        vec![0.0],
+        vec![0.; rows * 128],
+        vec![0.; rows * 128],
+        [2., 4., 6., 8.].repeat(rows),
+        vec![0.5; rows],
+        vec![0.0; rows],
         vec![0.; 128 * 4],
-        vec![0.; 4],
-        vec![0.; 128 * 4],
+        vec![f32::NAN; rows * 4],
+        vec![f32::NAN; 128 * 4],
     ];
-    values[0][127] = 2.0;
-    values[1][127] = -3.0;
-    host_run(&executable, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7])?;
-    let query = 2.0 / 4.25_f32.sqrt();
-    let key = -3.0 / 9.5_f32.sqrt();
-    for lane in 0..4 {
-        let state = key * 0.5 * values[2][lane];
-        assert!((values[6][lane] - query * state).abs() < 1e-6);
-        assert!((values[7][127 * 4 + lane] - state).abs() < 1e-6);
+    // Orthogonal keys write independent state rows. Reading the first
+    // token again would change both the update and its readout.
+    for row in 0..rows {
+        let at = row * 128 + 127 - row;
+        values[0][at] = 2.0 + row as f32;
+        values[1][at] = -3.0 - row as f32;
     }
-    assert!(values[7][..127 * 4].iter().all(|&x| x == 0.0));
+    host_run(&executable, &mut values, &[0, 1, 2, 3, 4, 5], &[6, 7])?;
+    for row in 0..rows {
+        let q = 2.0 + row as f32;
+        let k = -3.0 - row as f32;
+        let query = q / (q * q + 0.25).sqrt();
+        let key = k / (k * k + 0.5).sqrt();
+        for lane in 0..4 {
+            let state = key * 0.5 * values[2][row * 4 + lane];
+            assert!((values[6][row * 4 + lane] - query * state).abs() < 1e-6);
+            assert!((values[7][(127 - row) * 4 + lane] - state).abs() < 1e-6);
+        }
+    }
+    assert!(values[7][..(128 - rows) * 4].iter().all(|&x| x == 0.0));
     Ok(())
 }
 

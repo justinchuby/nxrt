@@ -326,13 +326,14 @@ impl Emitter<'_, '_> {
         }
         let target = tensor(graph, output)?;
         let heads = target.shape()[2] as u32;
+        let rows = target.shape()[1] as u32;
         // SAFETY: one group computes a complete head of 32 aligned vectors.
         let result = unsafe {
             self.builder.shader(
                 L2_SUM_OF_SQUARES,
                 &[(c"x", &x)],
                 &[(c"output", target)],
-                Some([heads * 32, 1, 1]),
+                Some([heads * 32, rows, 1]),
                 Some([32, 1, 1]),
             )
         }?;
