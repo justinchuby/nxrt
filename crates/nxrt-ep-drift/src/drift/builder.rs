@@ -194,6 +194,15 @@ impl Builder {
         self.device.table().shader.is_some()
     }
 
+    pub(crate) fn is_metal(&self) -> bool {
+        self.device.api().is_metal()
+    }
+
+    pub(crate) fn max_workgroup_x(&self) -> Result<u32> {
+        let info = self.device.info()?;
+        Ok(info.max_group_size[0].min(info.max_threads_per_group))
+    }
+
     pub(crate) fn max_workgroup_bytes(&self) -> Result<u32> {
         Ok(self.device.info()?.max_workgroup_bytes)
     }

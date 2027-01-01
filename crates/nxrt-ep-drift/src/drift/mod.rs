@@ -1,7 +1,7 @@
 //! Safe ownership and graph assembly for the primitive Drift ABI.
 
 use std::{
-    ffi::{c_char, c_void},
+    ffi::{CStr, c_char, c_void},
     ops::Range,
     path::Path,
     ptr::{self, NonNull},
@@ -133,6 +133,16 @@ pub(crate) struct Api {
 impl Api {
     pub(crate) fn table(&self) -> &ffi::NxrtDriftApiV5 {
         &self.table
+    }
+
+    pub(crate) fn is_metal(&self) -> bool {
+        let Some(name) = self.table.backend_name else {
+            return false;
+        };
+        // SAFETY: the trusted loaded backend retains this static C string for
+        // the lifetime of its API table, which owns the library reference.
+        let name = unsafe { name() };
+        !name.is_null() && unsafe { CStr::from_ptr(name) }.to_bytes() == b"metal"
     }
 
     #[cfg(test)]

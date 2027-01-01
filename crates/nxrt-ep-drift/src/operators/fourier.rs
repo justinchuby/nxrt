@@ -350,6 +350,9 @@ fn coefficients(length: usize, fft_len: usize, mode: DftMode) -> (Vec<[f32; 2]>,
     (twiddles, tables)
 }
 
+#[path = "fourier/workgroup.rs"]
+mod workgroup;
+
 use crate::drift::builder as graph;
 use std::ffi::CStr;
 
@@ -357,18 +360,26 @@ use std::ffi::CStr;
 // the FFT schedule, coefficients, dispatch grids and shader sources.
 trait FourierBuilder {
     type Wire: Clone;
+    fn local_fft_threads(&self, length: i32) -> Result<Option<u32>>;
     fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Self::Wire>;
     fn dispatch(
         &mut self,
         inputs: &[(&CStr, Self::Wire)],
         count: i32,
         grid: [i32; 3],
+        group: Option<[u32; 3]>,
         source: &str,
     ) -> Result<Self::Wire>;
 }
 
 impl FourierBuilder for Builder<'_> {
     type Wire = Value;
+    fn local_fft_threads(&self, length: i32) -> Result<Option<u32>> {
+        Ok(self
+            .is_metal()
+            .then(|| workgroup::threads(length, self.max_workgroup_x(), self.max_workgroup_bytes()))
+            .flatten())
+    }
     fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Value> {
         self.float_constant(shape, data)
     }
@@ -377,13 +388,28 @@ impl FourierBuilder for Builder<'_> {
         inputs: &[(&CStr, Value)],
         count: i32,
         grid: [i32; 3],
+        group: Option<[u32; 3]>,
         source: &str,
     ) -> Result<Value> {
-        self.named_shader_grid(inputs, flat(count), Some(grid), source)
+        if let Some(group) = group {
+            self.named_shader_workgroup(inputs, flat(count), grid, group, source)
+        } else {
+            self.named_shader_grid(inputs, flat(count), Some(grid), source)
+        }
     }
 }
 impl FourierBuilder for graph::Builder {
     type Wire = graph::Value;
+    fn local_fft_threads(&self, length: i32) -> Result<Option<u32>> {
+        if !self.is_metal() {
+            return Ok(None);
+        }
+        Ok(workgroup::threads(
+            length,
+            self.max_workgroup_x()?,
+            self.max_workgroup_bytes()?,
+        ))
+    }
     fn table(&mut self, shape: [i32; 4], data: &[f32]) -> Result<Self::Wire> {
         let bytes = data
             .iter()
@@ -396,6 +422,7 @@ impl FourierBuilder for graph::Builder {
         inputs: &[(&CStr, Self::Wire)],
         count: i32,
         grid: [i32; 3],
+        group: Option<[u32; 3]>,
         source: &str,
     ) -> Result<Self::Wire> {
         let inputs = inputs
@@ -411,7 +438,7 @@ impl FourierBuilder for graph::Builder {
                 &inputs,
                 &[(c"output", output)],
                 Some(grid.map(|x| x as u32)),
-                None,
+                group,
             )
         }?;
         Ok(result[0].clone())
@@ -520,6 +547,15 @@ fn emit<B: FourierBuilder>(
     let mut work = stage(builder, &load_inputs, workspace, &load, &params)?;
     let twiddle = builder.table(flat(fft_len.max(2)), twiddles.as_flattened())?;
     let transform = |builder: &mut B, mut input, backward| {
+        if let Some(threads) = builder.local_fft_threads(fft_len)? {
+            return builder.dispatch(
+                &[(c"input", input), (c"twiddle", twiddle.clone())],
+                workspace,
+                [threads as i32, outer * inner, 1],
+                Some([threads, 1, 1]),
+                &workgroup::shader(fft_len, threads, backward),
+            );
+        }
         let butterfly = BUTTERFLY.replace("args.sign", if backward { "1.0f" } else { "-1.0f" });
         for level in 0..stages {
             let half = 1 << level;
@@ -596,5 +632,9 @@ fn stage<B: FourierBuilder>(
     for &(name, value) in params {
         source = source.replace(&format!("args.{name}"), &value.to_string());
     }
-    builder.dispatch(inputs, count, grid, &source)
+    builder.dispatch(inputs, count, grid, None, &source)
 }
+
+#[cfg(test)]
+#[path = "fourier/tests.rs"]
+mod tests;

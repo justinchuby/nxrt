@@ -705,6 +705,10 @@ impl<'a> Builder<'a> {
         )
     }
 
+    pub(crate) fn is_metal(&self) -> bool {
+        self.api.primitive().is_metal()
+    }
+
     pub(crate) fn max_workgroup_x(&self) -> u32 {
         self.api.max_workgroup_x
     }
