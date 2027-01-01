@@ -36,8 +36,14 @@ def main(library: str) -> None:
             check(api.nxrt_open_decoder(os.fsencode(path), ffi.byref(self.handle)))
             self.close = weakref.finalize(self, api.nxrt_release_workflow_model, self.handle)
 
-    fixture = Path("tests/fixtures/tiny-llm")
-    for explicit in (True, False, True, False):
+    cases = [
+        (Path("tests/fixtures/tiny-llm"), b"a", 2, None),
+        (Path("mobile/native/generation.nxrtpackage"), b"user hello assistant", 4, "reply"),
+        (Path("mobile/native/chat.nxrtpackage"), b"user hello hello assistant", 4, "reply reply"),
+    ]
+    for fixture, prompt, limit, expected, explicit in (
+        (*case, close) for case in cases for close in (True, False)
+    ):
         try:
             Model(fixture / "missing")
         except RuntimeError as error:
@@ -52,7 +58,7 @@ def main(library: str) -> None:
             assert error.args[0] and not result
         else:
             raise AssertionError("null prompt accepted")
-        check(api.nxrt_generate_decoder(model.handle, b"a", 2, None, ffi.byref(result)))
+        check(api.nxrt_generate_decoder(model.handle, prompt, limit, None, ffi.byref(result)))
         try:
             finalizer = model.close
             if explicit:
@@ -62,7 +68,8 @@ def main(library: str) -> None:
             assert not finalizer.alive
             data, size = pointer(), ffi.c_size_t()
             check(api.nxrt_generated_text_bytes(result, ffi.byref(data), ffi.byref(size)))
-            assert ffi.string_at(data, size.value).decode("utf-8")
+            actual = ffi.string_at(data, size.value).decode("utf-8")
+            assert actual and (expected is None or actual == expected), (fixture, actual)
         finally:
             api.nxrt_release_generated_text(result)
 

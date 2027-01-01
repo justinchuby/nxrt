@@ -10,7 +10,7 @@ use crate::{
     GenerationControl, ToolCallPolicy, managed::PreparedWorkflowPackage,
     pipeline::StreamingGenerationControl,
 };
-use anyhow::{Result, ensure};
+use anyhow::{Context, Result, ensure};
 use std::{
     ops::ControlFlow,
     path::Path,
@@ -26,6 +26,138 @@ pub fn open_decoder(path: &Path, config: EngineConfig) -> Result<Engine> {
         package.into_engine(capacity, None)
     } else {
         Engine::from_dir(path, config)
+    }
+}
+
+/// Independent turns on a pinned default program or a native decoder.
+pub enum DecoderRunner {
+    Program(super::StreamRunner<ProgramDecoder>),
+    Engine(super::StreamRunner<Engine>),
+}
+
+impl DecoderRunner {
+    pub fn open(path: &Path, config: EngineConfig) -> Result<Self> {
+        let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+            path,
+            Default::default(),
+            &config.onnx_load_limits,
+        )?
+        else {
+            let path = path.to_owned();
+            return super::StreamRunner::prepare(move || open_decoder(&path, config), None)
+                .map(Self::Engine);
+        };
+        super::StreamRunner::prepare(move || {
+            let entry = inspection.declaration().document().default.clone()
+                .context("declare a default logits program or explicitly select a tensor entry")?;
+            let selection = super::InspectedModel::from_program(inspection, config)?
+                .resolve(Some(&entry), Some(("nxrt.tensor", 1)))?;
+            let views = &selection.descriptor().generation;
+            let candidates = views.iter()
+                .filter_map(|(name, view)| {
+                    matches!(view, super::GenerationView::NeedsPreparation { .. }).then_some(name)
+                })
+                .collect::<Vec<_>>();
+            let [name] = candidates.as_slice() else {
+                anyhow::bail!("default program {entry:?} needs one available generation interface, select a named token stream explicitly for multiple views: {views:?}");
+            };
+            let interface = (*name).clone();
+            let mut model = selection.prepare_tensors()?;
+            model.generator(&interface)?;
+            Ok(ProgramDecoder { model, interface })
+        }, None).map(Self::Program)
+    }
+}
+
+/// A default logits entry and its unique generation binding.
+pub struct ProgramDecoder {
+    model: super::TensorModel,
+    interface: String,
+}
+
+impl ProgramDecoder {
+    pub fn generate(
+        &mut self,
+        text: &str,
+        limit: usize,
+        sampler: Option<Box<dyn crate::Sampler>>,
+    ) -> Result<crate::Utf8Text> {
+        ensure!(limit > 0, "set max_new_tokens to a positive decoder limit");
+        let budget = self.model.generation_budget()?;
+        let mut generator = self.model.generator(&self.interface)?;
+        let prompt = generator.encode(text)?;
+        generator.generate_text(&prompt, limit, sampler, budget)
+    }
+}
+
+pub struct ProgramTurn {
+    pub prompt: String,
+    pub chat: bool,
+    pub limit: usize,
+    pub output: Limits,
+}
+
+impl StreamRequest for ProgramTurn {
+    type Model = ProgramDecoder;
+    type Input = NoInput;
+    type Output = DecoderToken;
+    type Outcome = DecoderOutcome;
+
+    fn open<'a>(
+        &'a self,
+        owner: &'a mut ProgramDecoder,
+    ) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
+        use crate::engine::text_chat;
+        ensure!(
+            self.limit > 0,
+            "set max_new_tokens to a positive decoder limit"
+        );
+        let budget = owner.model.generation_budget()?;
+        let mut generator = owner.model.generator(&owner.interface)?;
+        let ids = if self.chat {
+            generator.encode_chat(
+                &text_chat::history(&self.prompt)?,
+                None,
+                text_chat::limits(),
+            )?
+        } else {
+            generator.encode(&self.prompt)?
+        };
+        let mut selector = generator.prepare(&ids, self.limit, Default::default())?;
+        let mut ports = transport::open(
+            self.output,
+            self.output,
+            DecoderOutcome::Failed(anyhow::anyhow!("decoder worker stopped, reopen the model")),
+        );
+        ports.sender.finish();
+        Ok(StreamRun::bind(ports, move |mut worker| {
+            let control = worker.control();
+            let mut published = String::new();
+            let result = generator.drive(&ids, self.limit, &mut selector, budget, &|| control.cancelled(),
+                |event, tokenizer, visible| {
+                    let snapshot = tokenizer.decode(visible)?;
+                    // A byte fallback token can end part way through a Unicode scalar.
+                    let stable = if event.stopped || visible.len() == self.limit { snapshot.as_str() }
+                        else { snapshot.trim_end_matches(char::REPLACEMENT_CHARACTER) };
+                    let delta = stable.strip_prefix(&published).context(
+                        "tokenizer revised an earlier decoder fragment, use a token stream with replacement snapshots")?;
+                    ensure!(delta.len() <= self.output.bytes.get(),
+                        "decoder event needs {} bytes, increase output capacity from {}", delta.len(), self.output.bytes);
+                    published.push_str(delta);
+                    ensure!(worker.publish_interruptible(DecoderToken { id: event.token, text: delta.into() },
+                        "decoder token")?.is_continue(), "decoder stream cancelled");
+                    Ok(())
+                });
+            worker.complete(match result {
+                Err(_) if control.cancelled() => DecoderOutcome::Cancelled,
+                Ok(tokens) => DecoderOutcome::Finished(if tokens.stopped {
+                    FinishReason::EosToken
+                } else {
+                    FinishReason::MaxTokens
+                }),
+                Err(error) => DecoderOutcome::Failed(error),
+            });
+        }))
     }
 }
 

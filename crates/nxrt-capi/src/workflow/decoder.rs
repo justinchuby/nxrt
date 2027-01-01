@@ -1,13 +1,13 @@
 //! Decoder ingress and foreign token selection on the Workflow model owner.
 use super::{
-    ModelState, NxrtModel, OrtStatus, StreamRunner, create, failed, guard, inputs, invalid,
+    ModelState, NxrtModel, OrtStatus, create, failed, guard, inputs, invalid,
     stream::{NxrtStreamRun, Ports, Stream},
     text,
 };
 use nxrt_engine::{
     GenerateRequest, ProcessorContext, Sampler, TokenId,
     application::{
-        decoder::{DecoderStream, open_decoder},
+        decoder::{DecoderRunner, DecoderStream, ProgramTurn},
         transport::Limits,
     },
 };
@@ -30,9 +30,7 @@ pub unsafe extern "C" fn nxrt_open_decoder(
     unsafe {
         create(out, || {
             let path = PathBuf::from(text(path)?);
-            let runner =
-                StreamRunner::prepare(move || open_decoder(&path, Default::default()), None)
-                    .map_err(failed)?;
+            let runner = DecoderRunner::open(&path, Default::default()).map_err(failed)?;
             Ok(NxrtModel {
                 host: None,
                 descriptors: "[]".into(),
@@ -81,14 +79,33 @@ pub unsafe extern "C" fn nxrt_start_decoder(
             let prompt = std::str::from_utf8(inputs(prompt, length)?)
                 .map_err(|e| invalid(format!("supply valid UTF-8 prompt bytes: {e}")))?
                 .to_owned();
-            let mut request = match chat {
-                0 => GenerateRequest::new(prompt),
-                1 => GenerateRequest::new(
+            let chat = match chat {
+                0 => false,
+                1 => true,
+                _ => return Err(invalid("set chat to 0 for raw text or 1 for messages")),
+            };
+            let runner = match runner.as_mut() {
+                DecoderRunner::Program(owner) => {
+                    let run = owner
+                        .start(ProgramTurn {
+                            prompt,
+                            chat,
+                            limit: max_new_tokens,
+                            output,
+                        })
+                        .map_err(failed)?;
+                    return Ok(NxrtStreamRun(Stream::ProgramTurn(Ports::new(run, 0))));
+                }
+                DecoderRunner::Engine(owner) => owner,
+            };
+            let mut request = if chat {
+                GenerateRequest::new(
                     runner
                         .call(move |engine| engine.text_chat_prompt(&prompt))
                         .map_err(failed)?,
-                ),
-                _ => return Err(invalid("set chat to 0 for raw text or 1 for messages")),
+                )
+            } else {
+                GenerateRequest::new(prompt)
             };
             request.options.max_new_tokens = max_new_tokens;
             let run = runner
@@ -240,7 +257,24 @@ pub unsafe extern "C" fn nxrt_generate_decoder(
             if prompt.is_null() {
                 return Err(invalid("provide a UTF-8 decoder prompt"));
             }
-            let mut request = GenerateRequest::new(text(prompt)?);
+            let prompt = text(prompt)?.to_owned();
+            let runner = match runner.as_mut() {
+                DecoderRunner::Program(owner) => {
+                    return owner
+                        .call(move |model| {
+                            model
+                                .generate(
+                                    &prompt,
+                                    max_new_tokens,
+                                    sampler.map(|s| s as Box<dyn Sampler>),
+                                )
+                                .map(NxrtGeneratedText)
+                        })
+                        .map_err(failed);
+                }
+                DecoderRunner::Engine(owner) => owner,
+            };
+            let mut request = GenerateRequest::new(prompt);
             request.options.max_new_tokens = max_new_tokens;
             runner
                 .call(move |engine| {

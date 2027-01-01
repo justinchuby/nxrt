@@ -1006,7 +1006,6 @@ pub(crate) fn select_next_token_with_rng(
         &mut prepared,
     )
 }
-#[cfg(test)]
 pub(crate) fn select_next_token_with_sampler(
     logits: &mut [f32],
     context: &ProcessorContext,

@@ -93,7 +93,7 @@ func managedArchiveCancellationAndEOS() async throws {
   let raw = try await collect(model.generate("user hello assistant", maxNewTokens: 3))
   #expect(raw == output)
   let history = [ChatMessage(.user, "hello"), .init(.assistant, "reply"), .init(.user, "hello")]
-  // This fixture has an exact [1, 3] prompt contract. A second turn
+  // This fixture admits six consumed rows. A second turn
   // exceeds it and must not be silently truncated to the last message.
   await #expect(throws: NXRTError.self) { try await collect(model.chat(history, maxNewTokens: 3)) }
   let retried = try await collect(sequence)
@@ -113,7 +113,7 @@ func scopedCancellationAndFailure() async throws {
   do {
     try await Model.withDecoder(package) { model in
       held = model
-      let sequence = model.generate(prompt)
+      let sequence = model.generate(prompt, maxNewTokens: 4)
       let first = sequence.makeAsyncIterator()
       _ = try await first.next()
       let cancelled = sequence.makeAsyncIterator()
@@ -131,7 +131,7 @@ func scopedCancellationAndFailure() async throws {
   let closed = try #require(held)
   await #expect(throws: NXRTError.self) { try await collect(closed.generate(prompt)) }
   let events = try await Model.withDecoder(package) { model in
-    try await collect(model.generate(prompt))
+    try await collect(model.generate(prompt, maxNewTokens: 4))
   }
   #expect(events.last == .finished(.eos))
 }

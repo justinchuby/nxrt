@@ -32,7 +32,8 @@ public enum GenerationEvent: Sendable, Equatable {
 }
 
 extension Model {
-  /// Bind a decoder directory or a managed package with a default text workflow.
+  /// Bind a decoder directory or the default generation entry of a package.
+  /// For V3, use a named token stream if multiple generation views are available.
   public static func openDecoder(_ url: URL) async throws -> Model {
     try Task.checkCancellation()
     let path = url.path(percentEncoded: false)
@@ -72,7 +73,7 @@ extension Model {
     Generation(model: self, prompt: .raw(prompt), limit: maxNewTokens)
   }
 
-  /// Stream a reply using package.prompt_template. Supply the complete history
+  /// Stream a reply using the package chat template. Supply the complete history
   /// on every call. Missing templates fail on first demand.
   public func chat(_ messages: [ChatMessage], maxNewTokens: Int = 128) -> Generation {
     Generation(model: self, prompt: .chat(messages), limit: maxNewTokens)

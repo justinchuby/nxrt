@@ -137,7 +137,10 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             return describe(ptr)
         }
 
-        /** Open a local decoder directory or managed package on a private worker. */
+        /**
+         * Open a local decoder directory or the default generation entry on a private worker.
+         * For V3, use a named token stream if multiple generation views are available.
+         */
         suspend fun openDecoder(file: File): Model {
             val path = file.absolutePath.utf8("Model path")
             val owner = DecoderOwner()
