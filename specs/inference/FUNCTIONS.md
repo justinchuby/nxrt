@@ -119,8 +119,7 @@ The default publication mode buffers events until commit.
 
 Use a deterministic test decoder that records its input tokens and a
 selector returning `(8, true)` followed by `(9, false)`. Start at 7 with
-empty history. Compare expanded, partially optimized and fully specialized
-execution, including the committed state observed by a later reader.
+empty history. Compare reference and automatic execution, including the committed state observed by a later reader.
 
 | Limit or perturbation | Required observation |
 | --- | --- |
@@ -138,13 +137,12 @@ denoiser or call a [forecast function](examples/forecast.yaml). No function iden
 mandatory for a core reader to optimize.
 
 The [native program runtime](../../crates/nxrt-engine/src/pipeline/workflow/program/mod.rs)
-offers three dispatch strategies. `Reference` interprets the expanded block,
-`Reuse` retains simultaneous carry scratch across trips and `Specialize`
-directly transfers a single carry with no varying axis, avoiding the
-extent and simultaneous-assignment vectors. It also dispatches one to three
-calls followed by one event directly.
-It checks the entire loop body and keeps the actual calls and the same
-cancellation boundaries. An extra event selects the general path.
+interprets one expanded instruction stream for all bodies. Every loop uses
+frame-local scratch for simultaneous carry assignment. Index tensors can be
+rewritten only when both the register and allocation are exclusive. A
+retained event or carry pins its original value. Logical byte charges apply
+on every write even when storage is reused. `Strategy::Reference` disables
+optional provider operations. `Automatic` enables them.
 
 ### Producer and execution coverage
 
@@ -152,9 +150,9 @@ The function table is local to the package. There is no global function
 registry. These identities describe reusable bodies that ship with their
 callers. They do not select native code.
 
-| Producer | Function | Structural optimization |
+| Producer | Function | Loop body |
 |---|---|---|
-| [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry moves directly. |
+| [Pixel DDIM](../../crates/onnx-diffusers-importer/src/workflow/pixel.rs) | `pkg.nxrt.denoise.ddim@1` | One invariant carry. |
 | [Dance Diffusion](../../crates/onnx-diffusers-importer/src/workflow/audio.rs) | `pkg.nxrt.denoise.ipndm@1` | Four simultaneous carries retain shared scratch across iterations. |
 | Forecast example | `org.example.rollout@1` | One invocation and one event. |
 | Generation example | `pkg.nxrt.generate.autoregressive@1` | Two invocations and one event. |
@@ -172,6 +170,42 @@ The forecast and generation examples are conformance fixtures. A decoder's
 `generate` interface can drive a `step` program without a function call.
 An interface name alone tells the runtime nothing about the loop body.
 
+### Device execution
+
+Call `ProgramRuntime::prepare_device(entry)` to offer a checked tensor program
+to a trusted compiler. This is a grant to inspect the entire program and its
+inputs. Every reachable prepared step must offer a `DeviceOperation` owned
+by the same compiler instance. Operation numbers are private to that owner.
+Compiler identity is stronger than a device ordinal. A package cannot grant
+itself access by naming a function or step.
+
+The compiler receives the expanded `TypedPlan`, including register types,
+both arms of every branch, loop setup, trip bounds and parallel assignment.
+It can keep intermediate tensors, predicates, counters and loop variables
+on device. It must decline unsupported bodies before issuing work. A prepared
+executable must also accept the actual register layouts and leases. The
+generic interpreter handles declines. After submission, errors and cancellation
+discard the candidate without replay. The provider drains all work and
+reports logical calls, bytes and instructions. The frame checks the report,
+output residency, types and shapes, cancellation and registration liveness
+before publication. Cache storage retains executables and empty register
+capacity across requests. It releases candidate tensors on failure.
+
+This initial capability covers pure registered steps with required
+materialized outputs and commit-only publication. Ordinary graph sessions,
+opaque state, native token commits and event or revision streams keep their
+existing execution boundaries. No production Drift decoder is captured
+through this API. The software conformance queue checks opaque device
+leases and compares submission counts. Its optional Metal probe transfers
+the seed and final result at the harness boundary and runs a branch and
+bounded loop in one compute dispatch. It measures correctness only.
+
+```sh
+xcrun swiftc -O scripts/v3_control_probe.swift -o /tmp/nxrt-control
+bazelisk build -c opt //:_nxrt-engine-test
+NXRT_METAL_CONTROL_PROBE=/tmp/nxrt-control bazel-bin/_nxrt-engine-test --ignored metal_resident_control
+```
+
 ### Further specialization
 
 1. For straight-line invocations, prebind register and component references
@@ -184,9 +218,9 @@ An interface name alone tells the runtime nothing about the loop body.
    components. Fall back before the first effect if any proof is missing.
    Never replay a partially executed region to try a different plan.
 
-Compare each candidate against the reference and scratch-reuse strategies.
-Measure preparation time and steady-state execution separately. Direct
-carry transfer and event dispatch do not imply graph fusion or device capture.
+Compare each candidate against reference execution.
+Measure preparation time and steady-state execution separately. Carry
+reuse does not imply graph fusion or device capture.
 
 Run `cargo test -p onnx-diffusers-importer --lib measure_denoise_functions -- --ignored --nocapture`
 for the small native CPU fixtures. Each entry uses three denoising steps.

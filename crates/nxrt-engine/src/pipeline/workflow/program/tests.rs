@@ -149,21 +149,8 @@ fn inputs(n: i64, paused: bool) -> Result<Names<Tensor>> {
 #[test]
 fn forecast_runs_summary_once_on_every_path() -> Result<()> {
     let mut rt = forecast()?;
-    for strategy in [Strategy::Reference, Strategy::Reuse, Strategy::Specialize] {
+    for strategy in [Strategy::Reference, Strategy::Automatic] {
         rt.set_strategy(strategy);
-        let plan = rt.package().program("forecast")?;
-        let body = plan
-            .body
-            .iter()
-            .find_map(|op| match op {
-                Instruction::Loop { body, .. } => Some(body),
-                _ => None,
-            })
-            .unwrap();
-        assert_eq!(
-            specialize::EventLoop::select(body, strategy).is_some(),
-            strategy == Strategy::Specialize
-        );
         for (n, paused) in [(2, false), (2, true), (0, false)] {
             let result = rt.run("forecast", inputs(n, paused)?, BUDGET, &|| false)?;
             let active = n != 0 && !paused;

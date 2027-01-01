@@ -631,7 +631,7 @@ pub(super) fn read_attachment(path: &Path, kind: &str) -> anyhow::Result<Vec<u8>
 #[ignore = "requires NXRT_DECODER_BENCH_ARGS with JSON generate arguments and a local model"]
 fn compare_decoder_dispatch() -> anyhow::Result<()> {
     use clap::Parser;
-    use nxrt_engine::pipeline::program::DecoderDispatch::{Inline, Reference, Specialize};
+    use nxrt_engine::pipeline::program::DecoderDispatch::{Function, Inline};
     let argv: Vec<String> = serde_json::from_str(&std::env::var("NXRT_DECODER_BENCH_ARGS")?)?;
     let super::Commands::Generate(mut args) = super::Cli::try_parse_from(argv)?.command else {
         anyhow::bail!("supply nxrt generate arguments")
@@ -643,10 +643,10 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
     backend.resolve_sampling(&mut options, &args.sampling)?;
     options.cold_start = true;
     let mut expected = None;
-    let cases = [Inline, Reference, Specialize];
+    let cases = [Inline, Function];
     for round in 0..=12 {
-        for j in 0..3 {
-            let dispatch = cases[((round / 2) + if round % 2 == 0 { j } else { 2 - j }) % 3];
+        for j in 0..cases.len() {
+            let dispatch = cases[(round + j) % cases.len()];
             let request = GenerateRequest {
                 prompt: GeneratePrompt::Text(prompt.clone()),
                 options: options.clone(),

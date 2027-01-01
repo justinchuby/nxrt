@@ -16,7 +16,7 @@ or a one-token budget emits the target choice with a padding value of -1.
 Only the final valid token becomes pending. This profile has no stop IDs.
 The acceptance graph computes the remaining budget and continuation flag.
 
-These two conformance fixtures exercise expansion and direct dispatch.
+These two conformance fixtures exercise expansion and loop execution.
 Neither establishes checkpoint migration or device placement. The remaining
 sections specify the broader contracts for model producers.
 
@@ -44,9 +44,8 @@ queued server requests have separate entry points.
 
 Use `nxrt generate model.gguf "The capital of France is" --raw --greedy
 --stream --decoder-dispatch inline` to interpret the loop directly.
-`reference` expands the local function and interprets it. The default
-`specialize` expands the function and runs the structurally matched event
-loop. All three share the same transition and provider kernels.
+The default `function` expands the local function. Both paths execute the
+same generic loop with the same transition and provider kernels.
 
 ## Shared boundary
 
@@ -142,14 +141,17 @@ bazel-bin/_nxrt-cli-test --ignored compare_decoder_dispatch --nocapture
 
 For MTP append `"--spec-type","mtp","--mtp-model","mtp.gguf","--spec-draft-max","2"`
 to the array. Each invocation loads the model once, resets history per
-request, warms all three modes and rotates through all six permutations
-twice. The harness asserts identical IDs, block sizes and speculation
+request, warms both modes and alternates their order for
+12 rounds. The harness asserts identical IDs, block sizes and speculation
 statistics. Each SAMPLE records round, mode, token count, first block size
 and elapsed nanoseconds at first callback, last callback and return.
 Measure steady throughput as tokens after the first block divided by time
 between first and last callbacks. Use at least two visible blocks.
 
-On an Apple M5 Ultra with Drift Metal, Qwen4-35B-A3B Q4_K_M and the
+### Historical comparison before removing event-loop specialization
+
+At [6300b01](https://github.com/justinchuby/nxrt/commit/6300b01b9b9cc52fc4ffe7e658c3cbd09128d02c)
+on an Apple M5 Ultra with Drift Metal, Qwen4-35B-A3B Q4_K_M and the
 optional BF16 MTP companion (ggml-org revision
 `3491e7cd686ae33d406931faf76db98fc6cb9c06`), the above 96-token run gave
 these median steady rates in tokens/s. The final column shows the median

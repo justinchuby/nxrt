@@ -915,7 +915,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
             let width = host.driver.execution.event_bound()?;
             let mut before = 0;
             decoder::run(
-                DecoderDispatch::Specialize,
+                DecoderDispatch::Function,
                 allocator,
                 options.max_new_tokens,
                 Some(width),
