@@ -14,7 +14,7 @@ use std::collections::HashSet;
 
 /// Values known only after binding. These never participate in discovery.
 #[derive(Default)]
-struct Scratch<'g> {
+struct Scratch {
     gate_transposes: HashMap<ValueId, [i32; 2]>,
     failed: Vec<Value>,
     broadcast_indices: HashMap<ValueId, ValueId>,
@@ -28,14 +28,13 @@ struct Scratch<'g> {
     topk_index_limits: HashMap<ValueId, usize>,
     visibility_bounds: HashMap<ValueId, Value>,
     rotary_views: BTreeSet<ValueId>,
-    deferred_resizes: HashMap<NodeId, (&'g Node, Value)>,
 }
 struct Emitter<'g, 'env> {
     revision: private::Revision<'g>,
     plan: plan::Layout<'g>,
     inputs: bindings::Inputs,
     builder: Builder,
-    scratch: Scratch<'g>,
+    scratch: Scratch,
     device_info: &'env ffi::NxrtDriftDeviceInfo,
     chunk_limit: usize,
     #[cfg(feature = "fusion-ablation")]

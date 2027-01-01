@@ -1216,6 +1216,60 @@ comparison against the previous build remains separate.
 | HalfConv-fp16 | 0.406 | 0.832 |
 | HalfConv-bf16 | 0.407 | 0.837 |
 
+#### Drift ResizeConv planning (#6928 P3, P5)
+
+[Terminal selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_regions.rs)
+contracts a private nearest, asymmetric, floor 2× spatial Resize into its
+Conv before binding. Check the device limits, filter representation and
+[direct convolution geometry](../../crates/nxrt-ep-drift/src/region/spatial.rs)
+before reserving either node. Keep both source operations on rejection.
+The revision 1 private call retains the original image, logical filter,
+optional bias and Conv attributes. Reload checks the doubled shape and
+reconstructs eligible half filter bindings from the retained Cast.
+
+Run `drift::graph::tests::metal_doubled_resize_checks_halos_and_fallback`
+with fusion-ablation and the #7129 Metal backend. It checks private
+reload for FP32, FP16, BF16 and FP32 with a BF16 filter, border taps,
+12-channel fallback and insufficient workgroup memory. The public
+matrix below separately checks partition changes on exact disable,
+recompilation on reload and ONNX parity. Half references widen Conv
+accumulation and round the output once.
+
+Use release nxrt-ep-drift with fusion-ablation at 7893c09ee (A) and
+this change (B), the same backend and release nxrt-bench with ablate-drift.
+Run three times in each order, with the plugin paths exchanged for BAAB.
+
+```sh
+export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR=$(mktemp -d)
+tq run python3 scripts/check_drift_spatial_ablation.py --resize-matrix \
+  --bench "$BENCH" --baseline-library "$A" --library "$B" --runs 101
+```
+
+Apple M5 Ultra (Virtual), macOS 27.2, Rust 1.100.1. Inputs have shape
+2×32×3×W with bias at W=12 only. Each cell shows A / B in ms, median
+of twelve process medians per build from ABBA and BAAB. Each arm uses
+five warmups and 101 measured calls.
+
+| Precision | W | Active | Exact disabled |
+|---|---:|---:|---:|
+| FP32 | 4 | 0.4462 / 0.4422 | 0.4523 / 0.4447 |
+| FP32 | 12 | 0.4963 / 0.4846 | 0.5144 / 0.4984 |
+| FP32 | 16 | 0.5015 / 0.5108 | 0.5052 / 0.5191 |
+| FP16 | 4 | 0.4520 / 0.4327 | 0.4609 / 0.4301 |
+| FP16 | 12 | 0.4817 / 0.4662 | 0.4869 / 0.4781 |
+| FP16 | 16 | 0.4734 / 0.4820 | 0.4841 / 0.4934 |
+| BF16 | 4 | 0.4566 / 0.4410 | 0.4768 / 0.4481 |
+| BF16 | 12 | 0.4822 / 0.4658 | 0.4904 / 0.4727 |
+| BF16 | 16 | 0.4892 / 0.4891 | 0.5044 / 0.5003 |
+
+Across 216 process pairs, both arms and builds matched each other
+and the reference exactly. Every arm had 101 prebind hits, stable
+entry counts and zero misses, rebinds or evictions. At W=16 FP32
+and FP16 active medians rose 1.86% and 1.81%. Disabled medians rose
+2.75% and 1.92%. Individual sweeps changed direction and varied by
+up to 40%. These timings do not establish performance equivalence
+or a speedup. Keep application performance verification open.
+
 #### Drift FP32 GroupSwish planning (#6928 P3, P5)
 
 [Terminal selection](../../crates/nxrt-ep-drift/src/drift/graph/plan/terminal_regions.rs)

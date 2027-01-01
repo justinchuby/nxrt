@@ -4428,6 +4428,18 @@ fn doubled_resize_requires_private_exact_sampling() {
         let n = g.node(NodeId(0));
         doubled_conv(g, n, n.outputs()[0].unwrap())
     };
+    for dtype in [DataType::Float32, DataType::Float16, DataType::BFloat16] {
+        for channels in [12, 32] {
+            let source = doubled_graph(channels, 12, dtype);
+            let conv = source.node(matched(&source).unwrap());
+            let mut call =
+                fixed::spatial::Spatial::conv(&source, conv, None, Some(source.inputs()[0]));
+            assert_eq!(fixed::select(&source, &call).is_some(), channels == 32);
+            call.attributes
+                .insert("pads".into(), nxrt_ir::Attribute::Ints(vec![0; 4]));
+            assert!(fixed::select(&source, &call).is_none());
+        }
+    }
     let mut g = doubled_graph(32, 12, DataType::Float32);
     assert_eq!(matched(&g), Some(NodeId(1)));
     assert!(matched(&doubled_graph(32, 11, DataType::Float32)).is_none());
@@ -4473,6 +4485,44 @@ fn doubled_resize_requires_private_exact_sampling() {
 #[test]
 #[ignore = "requires the native Drift Metal backend"]
 fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    let device = {
+        let path = std::env::var_os(crate::BACKEND_PATH)
+            .ok_or_else(|| anyhow::anyhow!("select the native Drift Metal backend"))?;
+        let backend = crate::Backend::load(std::path::Path::new(&path))?;
+        Device::open_device(backend.primitive_api.clone(), 0)?
+    };
+    #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+    {
+        // A serialized call retains the logical FP32 filter and its Cast.
+        // Replay must bind the raw half port without rediscovering the region.
+        let mut mixed = doubled_graph(32, 12, DataType::Float32);
+        let x = mixed.inputs()[0];
+        let w = mixed.inputs()[1];
+        let raw = mixed.create_value(DataType::BFloat16, nxrt_ir::static_shape([32, 32, 3, 3]));
+        mixed.set_inputs(vec![x, raw]);
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(raw)], vec![w]);
+        cast.attributes.insert(
+            "to".into(),
+            nxrt_ir::Attribute::Int(DataType::Float32.to_onnx().into()),
+        );
+        mixed.insert_node(cast);
+        let activations = (0..2 * 32 * 3 * 12)
+            .flat_map(|i| ((i % 7) as f32 / 8.).to_le_bytes())
+            .collect::<Vec<_>>();
+        let weights = (0..32 * 32 * 9)
+            .flat_map(|i| {
+                half::bf16::from_f32(((i % 5) as f32 - 2.) / 16.)
+                    .to_bits()
+                    .to_le_bytes()
+            })
+            .collect::<Vec<_>>();
+        crate::drift::graph::replay::bound_with_inputs(
+            mixed,
+            "ResizeConv",
+            &[&activations, &weights],
+        )?;
+    }
     // Every tap, partial tiles, multiple batches, and a filter that
     // cannot take the direct path. Preserve low FP32 bits and skip
     // padded Inf products in the border repair.
@@ -4485,10 +4535,41 @@ fn metal_doubled_resize_checks_halos_and_fallback() -> anyhow::Result<()> {
     ] {
         let g = doubled_graph(channels, 12, dtype);
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-        let g = if channels == 32 && dtype == DataType::Float32 {
-            crate::drift::graph::replay::bound(g, "ResizeConv")?
-        } else {
-            g
+        let g = {
+            let mut info = device.info()?;
+            let program = plan::discover(&g, &info, true, &[], device.api())?;
+            let planned = program.program.graph();
+            let calls = |graph: &Graph| {
+                graph
+                    .nodes()
+                    .values()
+                    .filter(|n| n.op_type == "ResizeConv")
+                    .count()
+            };
+            assert_eq!(calls(planned), usize::from(channels == 32));
+            info.max_workgroup_bytes = 0;
+            assert_eq!(
+                calls(
+                    plan::discover(&g, &info, true, &[], device.api())?
+                        .program
+                        .graph()
+                ),
+                0
+            );
+            if channels != 32 {
+                assert_eq!(planned.num_nodes(), 2);
+                g
+            } else if dtype == DataType::Float32 {
+                crate::drift::graph::replay::bound(g, "ResizeConv")?
+            } else {
+                let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(planned))?;
+                drop(program);
+                drop(g);
+                let reloaded = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+                assert!(plan::lowered(&reloaded, true)?.is_some());
+                assert!(dense_filter_port(&reloaded, reloaded.inputs()[1]).is_none());
+                reloaded
+            }
         };
         let gain = if dtype == DataType::Float32 {
             1. + 1. / 8192.

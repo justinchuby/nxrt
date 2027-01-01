@@ -786,7 +786,7 @@ pub(super) fn emit(
             .map_err(|error| unsupported(node, error));
     }
     if packed_convolution(graph, node) {
-        return emit_spatial_conv(graph, builder, node, inputs, output, subgroup, None);
+        return emit_spatial_conv(graph, builder, node, inputs, output, subgroup);
     }
     if is_graph_resize(graph, node) {
         let [x] = inputs else {

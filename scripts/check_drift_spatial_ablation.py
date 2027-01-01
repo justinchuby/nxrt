@@ -9,21 +9,14 @@ from pathlib import Path
 
 import numpy as np
 from ablation_outputs import paired_timings, reference_args, repeated_timings
+from onnx import TensorProto as T
 from onnx import helper as h
 from onnx import save
 
 
 def cases():
     n = h.make_node
-    yield (
-        "DriftResizeConv",
-        {"x": [2, 32, 3, 12], "w": [32, 32, 3, 3]},
-        [2, 32, 6, 24], [2, 32, 6, 24],
-        [n("Resize", ["x", "", "scales"], ["z"], axes=[-1, 2],
-           coordinate_transformation_mode="asymmetric", nearest_mode="floor"),
-         n("Conv", ["z", "w"], ["y"], pads=[1] * 4)],
-        [h.make_tensor("scales", 1, [2], [2., 2.])],
-    )
+    yield resize_case(12, False, T.FLOAT)
     for op, perm, dims, output in [
         ("Conv", [0, 3, 1, 2], [3, 5, 2, 3], [2, 3, 3, 7]),
         ("ConvTranspose", [3, 0, 1, 2], [5, 3, 2, 3], [2, 3, 5, 11]),
@@ -37,6 +30,20 @@ def cases():
     yield group_case(2, 16, 32, 2, 1.)
 
 
+def resize_case(width, bias, dtype):
+    shape = [2, 32, 6, width * 2]
+    feeds = {"x": [2, 32, 3, width], "w": [32, 32, 3, 3]}
+    if bias:
+        feeds["b"] = [32]
+    return (
+        "DriftResizeConv", feeds, shape, shape,
+        [h.make_node("Resize", ["x", "", "scales"], ["z"], axes=[-1, 2],
+                     coordinate_transformation_mode="asymmetric", nearest_mode="floor"),
+         h.make_node("Conv", ["z", "w", "b"] if bias else ["z", "w"], ["y"], pads=[1] * 4)],
+        [h.make_tensor("scales", T.FLOAT, [2], [2., 2.])], dtype,
+    )
+
+
 def group_case(batch, height, width, groups, alpha):
     shape = [batch, 4, height, width]
     n = h.make_node
@@ -48,20 +55,22 @@ def group_case(batch, height, width, groups, alpha):
     )
 
 
-def check(args, root, rule, feeds, mid, output, nodes, init):
+def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
     def value(name, shape):
-        return h.make_tensor_value_info(name, 1, shape)
+        return h.make_tensor_value_info(name, dtype, shape)
 
     graph = h.make_graph(nodes, rule, [value(k, d) for k, d in feeds.items()],
                          [value("y", output)], init, value_info=[value("z", mid)])
     suffix = "-" + "x".join(map(str, output)) if args.group_matrix else ""
+    if args.resize_matrix:
+        suffix = f"-{T.DataType.Name(dtype)}-{output[-1]}-bias{int('b' in feeds)}"
     model = root / f"{rule}-{nodes[-1].op_type}{suffix}.onnx"
     # export-precision: synthetic convolution probes pin the selected spatial dtype
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
     save(proto, model)
     key = f"drift/{rule}"
     cmd = ["--model", model, "--fusion", key, "--exact", "--verify-reload",
-           "--atol", "0" if args.group_matrix else "1e-5", "--rtol", "0"]
+           "--atol", "0" if args.group_matrix or args.resize_matrix else "1e-5", "--rtol", "0"]
     if args.group_matrix:
         # The two shader paths preserve operation order. Only the independent
         # ONNX evaluator may use a different reduction order.
@@ -75,10 +84,20 @@ def check(args, root, rule, feeds, mid, output, nodes, init):
     arrays = {}
     for name, shape in feeds.items():
         data = root / name
-        arrays[name] = ((np.arange(np.prod(shape)) % 19 - 9) / 16).astype("<f4").reshape(shape)
+        arrays[name] = ((np.arange(np.prod(shape)) % 19 - 9) / 16).astype(h.tensor_dtype_to_np_dtype(dtype)).reshape(shape)
         arrays[name].tofile(data)
         cmd.extend(["--input", f"{name}={data}"])
     # Run the public graph independently, before either plugin is loaded.
+    if dtype != T.FLOAT:
+        # Preserve the nearest Resize boundary. Compute the Conv sum in
+        # FP32, then round once to the declared output type.
+        conv = graph.node[-1]
+        wide = [f"{v}_wide" for v in conv.input]
+        casts = [h.make_node("Cast", [v], [w], to=T.FLOAT) for v, w in zip(conv.input, wide, strict=True)]
+        del proto.graph.node[-1]
+        proto.graph.node.extend(casts)
+        proto.graph.node.append(h.make_node("Conv", wide, ["sum"], pads=[1] * 4))
+        proto.graph.node.append(h.make_node("Cast", ["sum"], ["y"], to=dtype))
     cmd.extend(reference_args(proto, arrays, root))
     source = ["::" + node.op_type for node in nodes]
     order = "ABBA" if args.baseline_library else "B" * args.repeat
@@ -111,7 +130,7 @@ def measure(args, library, cmd, key, source):
     active, control, replay = map(json.loads, run.stdout.splitlines())
     if args.runs and active["profile"] != "release":
         raise RuntimeError("timed Drift evidence requires a release bench")
-    if args.group_matrix and args.runs:
+    if (args.group_matrix or args.resize_matrix) and args.runs:
         for arm in ("default", "disabled"):
             counters = control["kernel_cache"][arm]
             if (counters["prebind_hits"] != args.runs
@@ -136,7 +155,10 @@ def measure(args, library, cmd, key, source):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--group-matrix", action="store_true",
+    matrix = parser.add_mutually_exclusive_group()
+    matrix.add_argument("--resize-matrix", action="store_true",
+                        help="check FP32, FP16 and BF16 resize tiles, partial rows and bias")
+    matrix.add_argument("--group-matrix", action="store_true",
                         help="exercise aligned FP32 GroupSwish across reduction and affine layouts")
     parser.add_argument("--bench", required=True)
     parser.add_argument("--library", required=True, help="Drift plugin built with fusion-ablation")
@@ -151,7 +173,11 @@ if __name__ == "__main__":
             parser.error("paired timings require positive --runs")
         # Keep the four historical cases stable for saved plugin comparisons.
         fixtures = cases()
-        if options.group_matrix:
+        if options.resize_matrix:
+            fixtures = (resize_case(width, bias, dtype)
+                        for dtype in (T.FLOAT, T.FLOAT16, T.BFLOAT16)
+                        for width, bias in ((4, False), (12, True), (16, False)))
+        elif options.group_matrix:
             fixtures = (
                 group_case(2, 16, 32, 2, 1.),
                 group_case(2, 43, 12, 2, -0.75),

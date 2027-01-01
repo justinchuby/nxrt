@@ -27,7 +27,7 @@ pub(in crate::drift) fn bound_with_inputs(
         };
         let prepared = prepare::prepare(&api, &info, subgroup, &source)?;
         let plan = plan::discover(prepared.as_ref(), &info, subgroup, &[], &api)?;
-        if expected == "GroupSwish" {
+        if matches!(expected, "GroupSwish" | "ResizeConv") {
             let frozen = plan.program.graph();
             anyhow::ensure!(
                 frozen.nodes().values().any(|node| node.op_type == expected

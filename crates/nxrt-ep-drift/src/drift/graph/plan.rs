@@ -453,13 +453,15 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
         Vec::new()
     };
     let packed = packed_attention_casts(graph);
+    let filters = half_conv_weight_casts(graph);
     let mut samplers = HashSet::new();
     let mut convs = HashSet::new();
     let mut pairs = Vec::new();
     let mut parameters = HashSet::new();
     for &id in prefix {
         let n = graph.node(id);
-        if fixed_parameter(graph, n) || matches!(n.outputs(), [Some(id)] if packed.contains_key(id))
+        if fixed_parameter(graph, n)
+            || matches!(n.outputs(), [Some(id)] if packed.contains_key(id) || filters.contains_key(id))
         {
             parameters.insert(n.id());
         } else if subgroup && crate::sample_logits::accepts_graph(graph, n) {
@@ -485,6 +487,7 @@ pub(super) fn lowered(graph: &Graph, subgroup: bool) -> Result<Option<LoweringPl
     }
     let mut layout = Layout::new(graph, &order, subgroup)?;
     layout.packed_cache_casts = packed;
+    layout.half_conv_casts = filters;
     for op in pairs {
         layout.pair_layout(op.ports(graph)?)?;
     }
@@ -910,6 +913,9 @@ impl<'g> Discovery<'g> {
                 id,
                 fixed::compound::Sparse::call(self.layout.graph.node(id), indices, width),
             );
+        }
+        for (id, call) in self.terminal.resize_convs.drain() {
+            schedule.fixed(&mut signatures, id, call);
         }
         for (id, activation) in self.terminal.group_swishes.drain() {
             schedule.fixed(

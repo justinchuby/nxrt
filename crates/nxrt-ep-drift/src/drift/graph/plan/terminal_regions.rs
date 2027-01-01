@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
+    pub(super) resize_convs: HashMap<NodeId, Node>,
     pub(super) group_swishes: HashMap<NodeId, group::Activation>,
     pub(super) flat_norms: HashMap<NodeId, FlatStreamRms>,
     pub(super) fused_ngram_gates: HashMap<NodeId, fixed::Ngram>,
@@ -330,6 +331,18 @@ impl Discovery<'_> {
 
         if subgroup {
             for &id in &self.order {
+                if let Some((anchor, call)) = resize_call(graph, graph.node(id), device_info)
+                    && admit!(
+                        DriftResizeConv,
+                        api,
+                        self.layout.selection,
+                        self.layout.skipped_views,
+                        anchor,
+                        [id]
+                    )
+                {
+                    self.terminal.resize_convs.insert(anchor, call);
+                }
                 if let Some(activation) = group::candidate(graph, graph.node(id))
                     && admit!(
                         DriftGroupSwish,

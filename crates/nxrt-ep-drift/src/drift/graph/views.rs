@@ -54,23 +54,9 @@ pub(super) fn dense_filter_port(graph: &Graph, id: ValueId) -> Option<Tensor> {
         return None;
     };
     let node = graph.node(consumer);
-    // A contracted resize keeps the same physical OIHW input. Rebuild
-    // its flat word port from the decoded schema, never from a name alone.
-    let dense = if node.is_default_domain() {
-        node.op_type == "Conv" && is_graph_conv_or_transpose(graph, node)
-    } else if let Some(fixed::Kernel::Spatial(op)) = fixed::select(graph, node) {
-        matches!(
-            *op,
-            fixed::spatial::Spatial::Conv {
-                doubled: true,
-                ohwi: false,
-                ..
-            }
-        )
-    } else {
-        false
-    };
-    if !dense
+    // Private half filters keep two elements per word after replay.
+    // Only FP32 uses a full word for every OIHW element.
+    if !float_conv_consumer(graph, node)
         || graph.outputs().contains(&id)
         || node.attr("group").and_then(|a| a.as_int()).unwrap_or(1) != 1
     {
