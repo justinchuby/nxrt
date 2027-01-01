@@ -184,7 +184,9 @@ impl NativeDecodeSession {
                 cpu::NativeCpuForwardPurpose::Generation,
             )? {
                 NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
-                NativeCpuDecodeResult::Logits(_) => unreachable!("greedy token decode requested"),
+                NativeCpuDecodeResult::Logits(_) | NativeCpuDecodeResult::Verified(..) => {
+                    unreachable!("greedy token decode requested")
+                }
             };
         }
         match self.decode_cpu(
@@ -195,7 +197,9 @@ impl NativeDecodeSession {
             cpu::NativeCpuForwardPurpose::Generation,
         )? {
             NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
-            NativeCpuDecodeResult::Logits(_) => unreachable!("greedy token decode requested"),
+            NativeCpuDecodeResult::Logits(_) | NativeCpuDecodeResult::Verified(..) => {
+                unreachable!("greedy token decode requested")
+            }
         }
     }
 
@@ -234,7 +238,9 @@ impl NativeDecodeSession {
         };
         match res {
             NativeCpuDecodeResult::Token(token) => Ok(token),
-            NativeCpuDecodeResult::Logits(_) => unreachable!("sampled token decode requested"),
+            NativeCpuDecodeResult::Logits(_) | NativeCpuDecodeResult::Verified(..) => {
+                unreachable!("sampled token decode requested")
+            }
         }
     }
 
@@ -744,7 +750,9 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
         };
         match res {
             NativeCpuDecodeResult::Token(token) => Ok(Some(token)),
-            NativeCpuDecodeResult::Logits(_) => unreachable!("sampled token decode requested"),
+            NativeCpuDecodeResult::Logits(_) | NativeCpuDecodeResult::Verified(..) => {
+                unreachable!("sampled token decode requested")
+            }
         }
     }
 

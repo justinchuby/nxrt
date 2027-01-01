@@ -10,10 +10,10 @@ use nxrt_mobius::{
 use nxrt_session::HostTensorRef;
 
 #[derive(Clone, Copy, PartialEq)]
-struct Plan {
-    rows: usize,
-    vocab: usize,
-    policy: Option<Categorical>,
+pub(super) struct Plan {
+    pub(super) rows: usize,
+    pub(super) vocab: usize,
+    pub(super) policy: Option<Categorical>,
 }
 
 #[derive(Default)]
@@ -21,20 +21,33 @@ pub(super) struct Cache(std::sync::Mutex<Vec<(Plan, Option<InferenceSession>)>>)
 
 impl Plan {
     fn graph(self) -> anyhow::Result<Graph> {
+        self.build(false)
+    }
+    pub(super) fn build(self, joined: bool) -> anyhow::Result<Graph> {
         let mut b = GraphBuilder::new(Limits {
             max_nodes: 96,
             max_inline_bytes: 4096,
         });
         let shape = static_shape([self.rows, 1]);
-        let x = b.input(
-            "scores",
-            DataType::Float32,
-            static_shape([self.rows, self.vocab]),
-        )?;
-        let d = b.input("draft", DataType::Int64, shape.clone())?;
+        let x = if joined {
+            let raw = b.input(
+                "scores",
+                DataType::Float32,
+                static_shape([1, self.rows, self.vocab]),
+            )?;
+            b.ops()
+                .reshape_to(&raw, &[self.rows as i64, self.vocab as i64])?
+        } else {
+            b.input(
+                "scores",
+                DataType::Float32,
+                static_shape([self.rows, self.vocab]),
+            )?
+        };
+        let d = b.input("__nxrt_selection_draft", DataType::Int64, shape.clone())?;
         let ids = if let Some(policy) = self.policy {
-            let a = b.input("accept", DataType::Float32, shape.clone())?;
-            let r = b.input("resample", DataType::Float32, shape)?;
+            let a = b.input("__nxrt_selection_accept", DataType::Float32, shape.clone())?;
+            let r = b.input("__nxrt_selection_resample", DataType::Float32, shape)?;
             policy.verify_deterministic(&mut b.ops(), &x, &d, &a, &r)?
         } else {
             sampling::greedy(&mut b.ops(), &x)?
@@ -51,8 +64,24 @@ impl Plan {
             &[(&ids).into(), (&index).into()],
             &[("axis", Attribute::Int(-1))],
         )?;
-        b.output("accepted", &index)?;
-        b.output("bonus", &token)?;
+        if joined {
+            let scores = op.reshape_to(&x, &[1, (self.rows * self.vocab) as i64])?;
+            let valid = super::transition::finite(&mut op, &scores)?;
+            let token = op.onnx(
+                "Where",
+                &[(&valid).into(), (&token).into(), (-1i64).into()],
+                &[],
+            )?;
+            let pair = op.onnx(
+                "Concat",
+                &[(&index).into(), (&token).into()],
+                &[("axis", Attribute::Int(1))],
+            )?;
+            b.output("verified", &pair)?;
+        } else {
+            b.output("accepted", &index)?;
+            b.output("bonus", &token)?;
+        }
         Ok(b.finish()?)
     }
 
@@ -76,14 +105,12 @@ impl Plan {
         Ok(session)
     }
 
-    fn run(
+    pub(super) fn feeds(
         self,
-        session: &mut InferenceSession,
-        scores: &[u8],
         draft: &[TokenId],
         options: &GenerateOptions,
-        rng: &mut SamplingRng,
-    ) -> anyhow::Result<(usize, TokenId)> {
+        rng: &SamplingRng,
+    ) -> anyhow::Result<Vec<(&'static str, Tensor)>> {
         anyhow::ensure!(
             draft.len().checked_add(1) == Some(self.rows),
             "verification requires a bonus row"
@@ -91,18 +118,7 @@ impl Plan {
         let shape = [self.rows, 1];
         let ids: Vec<_> = draft.iter().map(|&t| i64::from(t)).chain([-1]).collect();
         let proposals = Tensor::from_i64(&shape, &ids)?;
-        let geometry = [self.rows, self.vocab];
-        let mut inputs = vec![
-            (
-                "scores",
-                HostTensorRef::new(DataType::Float32, &geometry, scores)?,
-            ),
-            (
-                "draft",
-                HostTensorRef::new(DataType::Int64, &shape, proposals.as_bytes())?,
-            ),
-        ];
-        let (accept, resample);
+        let mut inputs = vec![("__nxrt_selection_draft", proposals)];
         if self.policy.is_some() {
             // Speculate on a clone. A rejected prefix consumes two draws
             // per attempted proposal, and never consumes the suffix.
@@ -113,16 +129,28 @@ impl Plan {
                 .unzip();
             a.push(0.);
             r.push(stream.value_for(options));
-            accept = Tensor::from_f32(&shape, &a)?;
-            resample = Tensor::from_f32(&shape, &r)?;
-            inputs.push((
-                "accept",
-                HostTensorRef::new(DataType::Float32, &shape, accept.as_bytes())?,
-            ));
-            inputs.push((
-                "resample",
-                HostTensorRef::new(DataType::Float32, &shape, resample.as_bytes())?,
-            ));
+            inputs.push(("__nxrt_selection_accept", Tensor::from_f32(&shape, &a)?));
+            inputs.push(("__nxrt_selection_resample", Tensor::from_f32(&shape, &r)?));
+        }
+        Ok(inputs)
+    }
+
+    fn run(
+        self,
+        session: &mut InferenceSession,
+        scores: &[u8],
+        draft: &[TokenId],
+        options: &GenerateOptions,
+        rng: &mut SamplingRng,
+    ) -> anyhow::Result<(usize, TokenId)> {
+        let geometry = [self.rows, self.vocab];
+        let feeds = self.feeds(draft, options, rng)?;
+        let mut inputs = vec![(
+            "scores",
+            HostTensorRef::new(DataType::Float32, &geometry, scores)?,
+        )];
+        for (name, t) in &feeds {
+            inputs.push((*name, HostTensorRef::new(t.dtype, &t.shape, t.as_bytes())?));
         }
         let outputs = session.run_scoped_host_inputs(&inputs)?;
         let [n, t] = outputs.as_slice() else {
@@ -141,11 +169,7 @@ impl Plan {
             accepted <= draft.len() && (token as usize) < self.vocab,
             "invalid provider verification result"
         );
-        if self.policy.is_some() {
-            for _ in 0..2 * accepted + if accepted == draft.len() { 1 } else { 2 } {
-                rng.value_for(options);
-            }
-        }
+        rng.commit_verification(options, draft.len(), accepted);
         Ok((accepted, token))
     }
 }

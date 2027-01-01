@@ -24,6 +24,21 @@ impl SamplingRng {
         Self::new(seed)
     }
 
+    /// A verifier speculates on a clone. Each attempted proposal consumes
+    /// an acceptance and a residual draw. Only full acceptance draws a bonus.
+    pub(crate) fn commit_verification(
+        &mut self,
+        options: &GenerateOptions,
+        draft: usize,
+        accepted: usize,
+    ) {
+        if !options.selects_greedily() {
+            for _ in 0..2 * accepted + if accepted == draft { 1 } else { 2 } {
+                self.value_for(options);
+            }
+        }
+    }
+
     pub(crate) fn value_for(&mut self, options: &GenerateOptions) -> f32 {
         if options.selects_greedily() {
             0.0

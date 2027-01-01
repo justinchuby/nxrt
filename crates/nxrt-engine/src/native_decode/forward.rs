@@ -295,12 +295,16 @@ impl NativeDecodeSession {
                 purpose,
             )? {
                 NativeCpuDecodeResult::Logits(logits) => Ok(logits),
-                NativeCpuDecodeResult::Token(_) => unreachable!("logits decode requested"),
+                NativeCpuDecodeResult::Token(_) | NativeCpuDecodeResult::Verified(..) => {
+                    unreachable!("logits decode requested")
+                }
             };
         }
         match self.decode_cpu(token_ids, past_len, false, step_inputs, purpose)? {
             NativeCpuDecodeResult::Logits(logits) => Ok(logits),
-            NativeCpuDecodeResult::Token(_) => unreachable!("logits decode requested"),
+            NativeCpuDecodeResult::Token(_) | NativeCpuDecodeResult::Verified(..) => {
+                unreachable!("logits decode requested")
+            }
         }
     }
 

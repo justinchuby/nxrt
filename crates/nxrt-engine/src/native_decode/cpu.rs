@@ -236,6 +236,7 @@ pub(super) enum NativeCpuForwardPurpose<'a> {
 }
 
 pub(crate) enum NativeCpuDecodeResult {
+    Verified(usize, TokenId),
     Logits(LogitsBatch),
     Token(TokenId),
 }
@@ -1356,6 +1357,8 @@ impl CpuKvBindingGeometry {
 
 #[derive(Clone, Copy)]
 pub(super) enum NativeCpuSelection<'a> {
+    Verify(&'a device_sampler::transition::Draft<'a>),
+    Verified { vocab: usize, rows: usize },
     Selected(usize),
     Logits,
     Greedy,

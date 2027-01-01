@@ -296,6 +296,21 @@ impl NativeDecodeSession {
         let logits = logits
             .with_context(|| format!("native decoder omitted logits output '{}'", self.logits))?;
         let result = match selection {
+            NativeCpuSelection::Verified { vocab, rows } => {
+                anyhow::ensure!(
+                    logits.dtype == DataType::Int64 && logits.shape == [1, 2],
+                    "verification requires one INT64 prefix length and token"
+                );
+                let pair = logits.to_vec_i64();
+                anyhow::ensure!(pair[1] != -1, "native decoder produced non-finite logits");
+                let count = usize::try_from(pair[0])?;
+                let token = TokenId::try_from(pair[1])?;
+                anyhow::ensure!(
+                    count < rows && (token as usize) < vocab,
+                    "provider returned a verification result outside the draft or vocabulary"
+                );
+                NativeCpuDecodeResult::Verified(count, token)
+            }
             NativeCpuSelection::Selected(vocab) => {
                 anyhow::ensure!(
                     logits.dtype == DataType::Int64 && logits.shape == [1, 1, 1],
@@ -331,7 +346,7 @@ impl NativeDecodeSession {
                 };
                 NativeCpuDecodeResult::Token(token)
             }
-            NativeCpuSelection::Logits => {
+            NativeCpuSelection::Logits | NativeCpuSelection::Verify(_) => {
                 let logits = tensor::extract_owned_logits(
                     logits,
                     &tensor::host_tensors_for_session(&self.session)?,
