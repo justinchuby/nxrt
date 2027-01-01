@@ -33,6 +33,15 @@ impl ProgramAudio {
         &self.format
     }
 
+    pub fn output_format(&self) -> AudioOutputFormat {
+        let f = &self.format;
+        match (f.container, f.encoding) {
+            (MediaContainer::Wav, _) => AudioOutputFormat::Wav,
+            (_, MediaEncoding::PcmS16Le) => AudioOutputFormat::PcmS16Le,
+            (_, MediaEncoding::PcmF32Le) => AudioOutputFormat::PcmF32Le,
+        }
+    }
+
     /// Encode a single committed waveform with its transport metadata.
     pub fn encode_buffered(
         &self,
@@ -55,11 +64,7 @@ impl ProgramAudio {
         let samples = waveform
             .try_as_slice_f32()
             .context("supply host float32 audio samples")?;
-        let format = match (f.container, f.encoding) {
-            (MediaContainer::Wav, _) => AudioOutputFormat::Wav,
-            (_, MediaEncoding::PcmS16Le) => AudioOutputFormat::PcmS16Le,
-            (_, MediaEncoding::PcmF32Le) => AudioOutputFormat::PcmF32Le,
-        };
+        let format = self.output_format();
         Ok(EncodedAudio {
             bytes: self.encode(usize::from(channels), samples, max_bytes)?,
             content_type: format.content_type(sample_rate_hz, channels),

@@ -885,6 +885,64 @@ impl Selection {
         )
     }
 
+    /// Resolve an unambiguous buffered encoding on this text program.
+    /// Explicit selection by name remains available when several views match.
+    pub fn buffered_audio_interface(&self, format: crate::AudioOutputFormat) -> Result<String> {
+        use nxrt_metadata::program::audio::CONTRACT;
+        let descriptor = self.descriptor();
+        ensure!(
+            matches!(
+                &descriptor.availability,
+                Availability::NeedsPreparation {
+                    io: Interface::Text(_)
+                }
+            ),
+            "select an available text assembly interface"
+        );
+        ensure!(
+            !self
+                .model
+                .config
+                .disabled_workflow_drivers
+                .contains(CONTRACT),
+            "enable application driver {CONTRACT} in EngineConfig"
+        );
+        let Source::Program(inspection) = &self.model.package else {
+            bail!("select a v3 program interface")
+        };
+        let checked = inspection.declaration();
+        let views = &checked.document().interfaces;
+        let key = descriptor
+            .entry
+            .as_ref()
+            .context("select a named text interface")?;
+        let program = views[key]
+            .program
+            .as_deref()
+            .context("bind text assembly to one program")?;
+        let mut candidates = Vec::new();
+        for (name, view) in views {
+            if view.program.as_deref() != Some(program)
+                || view.contract.as_deref() != Some(CONTRACT)
+            {
+                continue;
+            }
+            let audio = crate::pipeline::ProgramAudio::bind(checked, name)?;
+            if audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered
+                && audio.output_format() == format
+            {
+                candidates.push(name);
+            }
+        }
+        match candidates.as_slice() {
+            [name] => Ok((*name).clone()),
+            [] => bail!("programs.{program}: declare a buffered {format:?} interface"),
+            _ => bail!(
+                "programs.{program}: select one buffered {format:?} interface by name from {candidates:?}"
+            ),
+        }
+    }
+
     pub fn prepare_text(self) -> Result<TextModel> {
         ensure!(
             self.descriptor().contract == text::ID,

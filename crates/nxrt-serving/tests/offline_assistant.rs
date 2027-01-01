@@ -92,3 +92,65 @@ graph {
     assert!(projected().await.is_err());
     host.shutdown().await
 }
+
+#[tokio::test]
+async fn generated_speech_packages_resolve_delivery_before_preparation() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        AudioOutputFormat,
+        application::{TensorRegistry, text},
+    };
+    let root =
+        std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs");
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let select = |fixture: &str, entry: Option<&str>| {
+        host.inspect_package(root.join(fixture), &TensorRegistry::default())?
+            .resolve(entry, (text::ID, 1))
+    };
+    for (fixture, rate, channels) in [
+        ("speech_wav", 24000, 2),
+        ("speech_wav_mixed_audio", 16000, 1),
+    ] {
+        let selected = select(fixture, None)?;
+        let key = selected.buffered_audio_interface(AudioOutputFormat::Wav)?;
+        let float = selected.buffered_audio_interface(AudioOutputFormat::PcmF32Le)?;
+        let resident = selected.finite().await?;
+        let wav = resident
+            .render_audio("brown fox".into(), "## the quick".into(), key, 172)
+            .await?;
+        assert_eq!((wav.sample_rate_hz, wav.channels), (rate, channels));
+        assert_eq!(wav.bytes.len(), 172);
+        assert_eq!(&wav.bytes[..4], b"RIFF");
+        let raw = resident
+            .render_audio("brown fox".into(), "## the quick".into(), float, 256)
+            .await?;
+        assert_eq!(
+            (raw.sample_rate_hz, raw.channels, raw.bytes.len()),
+            (24000, 2, 256)
+        );
+        resident.unload().await?;
+    }
+    let two = select("speech_wav_two_audio", None)?;
+    let why = two
+        .buffered_audio_interface(AudioOutputFormat::Wav)
+        .unwrap_err()
+        .to_string();
+    assert!(why.contains("download") && why.contains("voice"), "{why}");
+    let resident = two.finite().await?;
+    let mono = resident
+        .render_audio("hello".into(), String::new(), "voice".into(), 172)
+        .await?;
+    assert_eq!(mono.channels, 1);
+    resident.unload().await?;
+    assert!(select("speech_wav_two_adapters", None).is_err());
+    let named = select("speech_wav_two_adapters", Some("alternate"))?;
+    assert_eq!(
+        named.buffered_audio_interface(AudioOutputFormat::Wav)?,
+        "download"
+    );
+    let resident = named.finite().await?;
+    resident.unload().await?;
+    host.shutdown().await
+}
