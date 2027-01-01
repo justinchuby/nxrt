@@ -232,10 +232,16 @@ attribute decoders with emission. Preserve ordinary producers for possible
 source fusion. Add new terminal families to the host port tests, independent
 Metal reference and `check_drift_ablation.py --terminal-math` together.
 
-Keep FP32 cache alias admission and flat wire selection on the same
-Attention port proof. Check every use of the cache, including repeated
+Keep FP32 cache alias admission and flat layout selection for Attention
+readers on the same port proof. Check every use of the cache, including repeated
 ports on one node. Exercise the exact same scratch addresses for prefill
 and decode with optional masks and external KV lengths.
+
+For terminal out-of-place scatter, a flat physical layout grants no alias
+rights. Require an exclusive past input and an unconsumed public result.
+Check each side independently on standard nodes and typed private calls.
+Run `check_drift_ablation.py --scatter-only` with memory and timed arms
+separately. Context bytes exclude external buffers and staging.
 
 Validate terminal math chains one edge at a time. Only a data input
 may consume an intermediate. Keep both the direct fan-out and shared

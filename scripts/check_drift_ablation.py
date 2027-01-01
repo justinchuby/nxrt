@@ -810,7 +810,9 @@ def check(args, case, path, route):
 
 
 def run_suite(args, root):
-    if args.region_calls:
+    if args.scatter_only:
+        cases = list(scatters())
+    elif args.region_calls:
         cases = list(region_calls())
     elif args.terminal_math:
         cases = [terminal_math(), terminal_math(chained=True)]
@@ -895,6 +897,8 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     family = parser.add_mutually_exclusive_group()
     family.add_argument("--replay-log", type=Path, help="summarize a complete serial Metal replay timing log")
+    family.add_argument("--scatter-only", action="store_true",
+                        help="run both paired cache writer families including packed controls")
     family.add_argument("--partitioned-only", action="store_true",
                         help="compare the 51 common cases with builds predating standalone calls")
     family.add_argument("--immutable-calls", action="store_true",

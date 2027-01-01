@@ -187,6 +187,7 @@ mod tests {
     #[test]
     fn elements_pair_preserves_shared_broadcast_and_rejects_dependencies() -> anyhow::Result<()> {
         let mut g = source();
+        assert_eq!(terminal_cache_layouts(&g)?.len(), 4);
         let idx = g.node(NodeId(0)).outputs()[0].unwrap();
         g.add_output(idx);
         FuseElementsPair.run(&mut g, &PassContext::new())?;
@@ -208,6 +209,10 @@ mod tests {
         let n = g.nodes().values().next().unwrap();
         assert!(standalone_graph_op(&g, n));
         assert!(discover_host_alias_pairs(&g).is_empty());
+        let layout = plan::lowered(&g, true)?.unwrap().layout;
+        assert_eq!(layout.flat_cache_layouts.len(), 4);
+        assert!(layout.in_place_scatter_outputs.is_empty());
+        drop(layout);
         let ids = g.inputs().to_vec();
         for i in [1, 3] {
             g.value_mut(ids[i])

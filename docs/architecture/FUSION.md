@@ -5084,6 +5084,96 @@ and 17,920 for the plugin. Keep these distinct controls separate when
 deciding which dispatches to retain. These first-call snapshots establish
 neither application lifetime peaks nor latency savings.
 
+#### Drift terminal scatter layouts (#6928 P3–P7)
+
+An exclusive FP32 cache input and its terminal result can use the
+writer's flat buffer layout at both boundaries. This avoids materializing
+cache reshapes around the shader. Keep the ONNX shapes intact. Check
+both sides independently, including single-use past, no result reader,
+equal static rank-four geometry, four-lane alignment and bounded indexing.
+Reject initializer pasts and graphs with subgraphs on this path. Recheck
+the typed pair on the live graph. Use the same bindings for standard
+writers and combined or separate dispatches after private replay.
+Alias admission still needs its own live proof. This optimization
+does not convert the out-of-place kernel into a row-only update.
+
+Build A at 33927e509 and B with the layout change. For each build run
+`cargo build --locked --release -p nxrt-bench --bin nxrt-bench --features ablate-drift`
+and `cargo build --locked --release -p nxrt-ep-drift --features fusion-ablation`.
+Copy the two release files to target/flat-A or target/flat-B. Use the
+same #7129 Metal backend for both via `NXRT_ML_DRIFT_BACKEND_LIBRARY`.
+Run from B with the Python dependencies for the source matrix.
+
+```sh
+for legs in "Am Bm A1 B1 B2 A2" "B3 A3 A4 B4"; do
+  export NXRT_DRIFT_METAL_PIPELINE_CACHE_DIR="$(mktemp -d)"
+  tq run bash -c '
+    set -e
+    for leg in $1; do
+      dir="$PWD/target/flat-${leg:0:1}"
+      case "$leg" in
+        *m) opts=(--context-memory) ;;
+        *[12]) opts=(--runs 101 --repeat 2) ;;
+        *) opts=(--runs 151 --repeat 2) ;;
+      esac
+      python3 scripts/check_drift_ablation.py --scatter-only --bench "$dir/nxrt-bench" \
+        --library "$dir/libnxrt_ep_drift.dylib" "${opts[@]}" >"scatter-$leg.jsonl"
+    done' _ "$legs"
+done
+```
+
+macOS 27.2, Apple M5 Ultra (Virtual), Rust 1.100.1. Each timed row used
+five warmups and alternating run order. Across 336 fresh processes both
+output hashes agreed between arms and builds for every case. The ONNX
+reference error was zero. No warm kernel cache misses, rebinds, evictions
+or entry count changes occurred. Each pair below is A / B, taking the
+median of eight process medians per build. Startup sums provider, session
+and first run for the active arm, which runs first.
+
+| Fixture | Control | Active µs | Disabled µs | Active startup ms |
+| --- | --- | ---: | ---: | ---: |
+| ScatterElementsPair-shared | rewrite | 439.42 / 378.79 | 741.12 / 733.54 | 65.13 / 63.71 |
+| ScatterElementsPair-shared | compiler | 436.50 / 376.77 | 435.44 / 386.27 | 64.23 / 63.07 |
+| ScatterElementsPair-shared | plugin | 450.19 / 384.73 | 454.35 / 389.27 | 68.16 / 65.66 |
+| ScatterElementsPair-separate | rewrite | 431.31 / 378.94 | 730.67 / 737.38 | 65.15 / 62.77 |
+| ScatterElementsPair-separate | compiler | 432.48 / 378.73 | 433.92 / 386.90 | 64.46 / 61.75 |
+| ScatterElementsPair-separate | plugin | 441.94 / 388.17 | 448.77 / 393.81 | 68.81 / 65.36 |
+| ScatterElementsPair-half | rewrite | 390.17 / 386.94 | 1441.60 / 1423.77 | 63.61 / 62.82 |
+| ScatterElementsPair-half | compiler | 391.60 / 386.67 | 397.13 / 395.58 | 61.44 / 62.31 |
+| ScatterElementsPair-half | plugin | 394.35 / 390.52 | 402.90 / 399.23 | 66.30 / 66.95 |
+| TensorScatterPair-zero | rewrite | 431.90 / 377.56 | 783.29 / 723.25 | 67.44 / 64.08 |
+| TensorScatterPair-zero | compiler | 429.98 / 377.98 | 432.08 / 383.23 | 64.73 / 62.72 |
+| TensorScatterPair-zero | plugin | 429.77 / 375.48 | 437.27 / 378.83 | 69.06 / 65.82 |
+| TensorScatterPair-linear | rewrite | 436.04 / 407.96 | 800.42 / 772.00 | 65.76 / 65.58 |
+| TensorScatterPair-linear | compiler | 440.81 / 389.54 | 444.33 / 396.54 | 65.75 / 64.58 |
+| TensorScatterPair-linear | plugin | 441.33 / 391.17 | 443.02 / 398.75 | 67.87 / 68.03 |
+| TensorScatterPair-circular | rewrite | 435.83 / 384.56 | 792.75 / 745.75 | 64.61 / 64.70 |
+| TensorScatterPair-circular | compiler | 437.85 / 389.62 | 443.81 / 401.04 | 65.20 / 63.41 |
+| TensorScatterPair-circular | plugin | 443.81 / 390.79 | 448.96 / 400.85 | 67.74 / 66.04 |
+| TensorScatterPair-half | rewrite | 392.35 / 388.88 | 1439.79 / 1435.60 | 62.87 / 64.80 |
+| TensorScatterPair-half | compiler | 391.44 / 402.60 | 402.48 / 408.19 | 63.26 / 64.45 |
+| TensorScatterPair-half | plugin | 404.65 / 394.27 | 413.88 / 407.15 | 69.59 / 67.35 |
+
+Keep the layout for FP32. All 15 pooled active medians improved by
+6.4–14.5%. The shared ScatterElements rewrite lost 3.2% in the reverse
+sweep alone and its disabled arm lost 17.2% there. The separate-index
+rewrite control lost 0.9% pooled. FP16 kept its prior layout and active
+changes ranged from 2.6% faster to 2.9% slower. These data support the
+layout change, not a universal benefit from pairing writers.
+
+At the observed medians the linear plugin and circular rewrite need
+about four and two calls respectively to offset extra startup. The other
+FP32 rows had no positive startup gap. These are rough estimates under
+a shared archive, not cold application guarantees.
+
+In separate release diagnostics, active intermediate pool capacity
+dropped from 526,368 to 3,088 bytes for FP32 ScatterElements, and from
+530,432–530,464 to 9,216 for FP32 TensorScatter. External buffers and
+staging are excluded. Both physical controls now have identical pool
+sizes to the active arm. The full 190-pair B matrix and 78 independent
+reloads passed. Eleven pairs retained larger intermediate pools than
+their controls, down from 21 before the change.
+
 #### Drift Metal archive lifetime (#6928 P7–P8)
 
 The default-cache failure in the preceding sweep occurred after the

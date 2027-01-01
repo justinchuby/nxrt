@@ -133,7 +133,7 @@ impl<'g> Layout<'g> {
             fused_visibility_bound: Default::default(),
             matcher,
             recurrent_layouts: Default::default(),
-            flat_cache_layouts: Default::default(),
+            flat_cache_layouts: terminal_cache_layouts(graph)?,
             tail_layouts: Default::default(),
             packed_cache_casts: Default::default(),
             packed_update_casts: Default::default(),
@@ -697,7 +697,7 @@ pub(super) fn discover<'g>(
     let gate_views = recurrent_gate_transposes(graph)?;
     let mut layout = Layout::new(graph, &order, subgroup)?;
     layout.recurrent_layouts = recurrent_layouts;
-    layout.flat_cache_layouts = flat_cache_layouts;
+    layout.flat_cache_layouts.extend(flat_cache_layouts);
     layout.tail_layouts = tail_layouts;
     layout.packed_cache_casts = packed_cache_casts;
     layout.packed_update_casts = packed_update_casts;

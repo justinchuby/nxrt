@@ -339,6 +339,45 @@ mod tests {
     }
 
     #[test]
+    fn terminal_layout_survives_reload_without_donating_the_past() -> anyhow::Result<()> {
+        let mut g = source(true, false);
+        assert_eq!(terminal_cache_layouts(&g)?.len(), 4);
+        FuseTensorPair.run(&mut g, &PassContext::new())?;
+        let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g))?;
+        drop(g);
+        let mut g = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default())?;
+        let [a, b] = [g.inputs()[0], g.inputs()[2]];
+        let [x, y] = [g.outputs()[0], g.outputs()[1]];
+        let layout = plan::lowered(&g, true)?.unwrap().layout;
+        assert!(layout.aliased_inputs.is_empty());
+        assert!(layout.in_place_scatter_outputs.is_empty());
+        for edge in [a, b, x, y] {
+            assert_eq!(layout.flat_cache_layouts[&edge].shape(), [1, 1, 1, 128]);
+        }
+        drop(layout);
+
+        // A reader of A still expects the logical layout. It does not
+        // prevent a flat binding on the independent B side.
+        for input in [a, x] {
+            let mut shared = g.clone();
+            let out = shared.create_value(DataType::Float32, static_shape([2, 2, 8, 4]));
+            shared.insert_node(Node::new(
+                NodeId(0),
+                "Identity",
+                vec![Some(input)],
+                vec![out],
+            ));
+            shared.add_output(out);
+            let ports = terminal_cache_layouts(&shared)?;
+            assert_eq!(ports.len(), 2);
+            assert!(ports.contains_key(&b) && ports.contains_key(&y));
+        }
+        g.set_opset_import(crate::drift::DRIFT_DOMAIN, 2);
+        assert!(terminal_cache_layouts(&g)?.is_empty());
+        Ok(())
+    }
+
+    #[test]
     fn tensor_pair_requires_independent_matching_writers() -> anyhow::Result<()> {
         let mut g = source(true, false);
         // The control arm separates Cast from TensorScatter. Check that
