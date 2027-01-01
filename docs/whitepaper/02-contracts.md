@@ -1,6 +1,6 @@
 # 2 · Contracts define the limits of autonomy
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:35:25-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 Consider a projection that adds bias and then applies an activation. An agent
 proposes folding all three operations into one kernel. The dimensions match,
@@ -74,24 +74,22 @@ Integration decides whether the local winners compose.
 
 ## What decision would disappear?
 
-Ask three agents to prevent a model from exhausting memory. One adds a
-budget check to the loader. Another adds a controller to the engine. A
-third protects the server. Every patch can pass its own tests while two
-models spend the same last gigabyte. Each check saw the same free memory.
+Suppose two models each request 800 MiB. The loader checks available
+memory and sees 1 GiB free. Before the loader reserves anything, a second
+request reaches the server, which sees the same 1 GiB. Both checks pass.
+Adding a third check in the engine leaves the race intact if another
+request can slip in between checking and reserving.
 
-**Every authority must own a distinct decision. Every resource must have
-a clear owner. Every abstraction must justify its existence.**
+In a design review, trace the first request until you find the point where
+its 800 MiB becomes unavailable to the second. That operation has to
+account for every grant against the shared budget. The loader and server
+can still estimate demand independently, and a scheduler can decide who
+goes first.
 
-Ask what decision a proposed object owns, which invariant it protects
-and what capability would disappear if an existing owner took its place.
-This is one way to regularize the search for better software. Count
-independent places that can grant the same capacity. A smaller class
-count alone tells us little.
-
-When models share memory, many callers may estimate demand. One authority must account for the contested bytes.
-The scheduler can choose a different caller without changing that fact.
-A test that races two requests against one budget protects this boundary
-even if every implementation behind it changes.
+This gives us a way to judge a proposed abstraction. If we folded its
+decision into the existing budget owner, what capability would we lose? We
+can try the simpler design and race the two requests against one budget.
+At most one grant may be outstanding.
 
 ## Would the contract notice a broken implementation?
 
@@ -124,10 +122,6 @@ An implementation still has to demonstrate how its observable actions map
 to the model. An independent trace checker can reject a release that came
 too early, even if a particular run happened to return the right number.
 
-This adds a second test to the agent's loop. A candidate must satisfy the
-contract. The contract must also reject a known bad candidate. Otherwise
-an optimizer can improve the score by finding a gap in the evaluation.
-
 ## Make the boundary useful to both sides
 
 For the projection, the caller promises valid geometry, declared aliasing
@@ -141,8 +135,7 @@ and independent reference tests where semantics are subtle. Document what
 remains a judgment call. The wider the freedom inside a module, the more
 important it is that its contract covers behavior visible outside it.
 
-Now suppose two implementations keep every promise. One starts quickly.
-The other spends longer preparing and runs faster thereafter. Which
-should the agent submit?
+Even a sound contract leaves us with decisions like the one on Monday
+morning. How much extra startup time is a faster kernel worth?
 
 [Contents](README.md) · [Next — Evaluation](03-evaluation.md)

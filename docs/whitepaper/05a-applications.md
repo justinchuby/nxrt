@@ -1,16 +1,18 @@
 # 5a · From models to applications
 
-Created `2026-12-30T23:08:44-08:00` · Last updated `2026-12-31T08:46:52-08:00`
+Created `2026-12-30T23:08:44-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
-A developer ships live captions. Six months later a better recognizer comes
-along. The old model uses an encoder and a decoder. Its replacement uses a
-transducer. **Which lines of the application should have to change?**
+Six months after you ship live captions, someone releases a better speech
+recognizer. It uses a transducer, so the encoder and decoder calls in your
+app no longer make sense. How did the old model's internal structure end
+up in your UI code?
 
-If both models satisfy the same caption contract, choosing the new package
-might be the entire change. If the replacement produces text only after the
-recording ends, the developer deserves to know that *before* opening the
-microphone. Both models can transcribe. Only one meets this application's
-deadline for useful feedback, and even that requires a fast enough device.
+Ideally you could point the app at the new package and try it. The first
+thing to check is whether the recognizer can produce partial text while
+the microphone is open. A recognizer that waits for the end of the
+recording could transcribe a memo perfectly and still be useless for live
+captions. Once you know the package supports partial results, you can
+measure how quickly they arrive on the phone.
 
 ## Three promises
 
@@ -186,10 +188,12 @@ drive a real model such as Cosmos through a supported subset without a
 private shortcut. The [validation matrix](../architecture/decisions/usage.md)
 keeps these claims separate.
 
-This brings us back to software overfitting. The first recognizer helped us
-design the interface. **The second recognizer tests whether we discovered
-the contract or merely described the first model.** Try an incompatible
-third one too. A good interface can explain why the swap would fail.
+The recognizer swap is a test for [software
+overfitting](03-evaluation.md). If the caption view still has to know how
+to advance the old decoder, we have built that particular model into the
+application interface. A third recognizer that produces only final
+transcripts gives us a useful failure case to test before opening the
+microphone.
 
 [SDK design](../architecture/SDK_DESIGN.md) · [Streaming semantics](../architecture/STREAMING_WORKFLOW.md) · [Binding boundaries](../architecture/RUNTIME_ARCHITECTURE.md#language-bindings-and-binary-boundaries)
 

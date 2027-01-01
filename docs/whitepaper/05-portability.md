@@ -1,6 +1,6 @@
 # 5 · One model, many executions
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T13:18:51-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 Part II follows **NXRT**, an inference runtime that loads models and
 executes them on CPUs, GPUs and specialized accelerators. It has two roles
@@ -14,15 +14,15 @@ from Part I leave room for better implementations.
 >
 > **Keep the core small. Make capabilities composable. Pay only for what you use.**
 
-A model author ships a multimodal assistant. A laptop runs the language
-decoder on its GPU. A phone can also use a neural accelerator for images.
-A server receives many text-only requests. Must the author maintain three
-versions of the application to use the hardware well?
+A user opens a multimodal assistant on a phone and asks about a
+photograph. The phone can run the image encoder on a neural accelerator.
+Later the user asks a text-only question on a laptop with a GPU. On a
+server handling thousands of such questions, it might be worth keeping the
+image encoder out of memory altogether.
 
-In [chapter 3](03-evaluation.md) the winning implementation depended on
-how long the application lived. Here it also depends on which components
-run and where. Freezing one answer into the model would force the author
-to predict all three deployments at export time.
+How much of that should the model author decide at export time? Even the
+lifetime of the application, which determined the winner in [chapter
+3](03-evaluation.md), may be unknown.
 
 NXRT's goal is to let the author describe the computation once and let each
 deployment select a compatible implementation. A device still needs the
@@ -30,17 +30,17 @@ required capabilities. When a requirement cannot be met, the useful answer
 names it and explains what the caller can change. Portability includes the
 ability to find out where a model will fail before committing a request.
 
-What exactly does the author describe? A graph can say how to compute
-one prediction. **Inference metadata** can say how to turn predictions
-into a result. A host can discover the entry points, follow the declared
-workflow and choose a local execution plan for each component.
+For instance, the image encoder graph describes how to compute features
+from pixels. To answer the user's question the host also needs to know
+when to run the encoder and where to send its output. **Inference
+metadata** describes that workflow and exposes its entry points so the
+host can choose an execution plan for each component.
 
 ## Two moments of optimization
 
-During development, agents search over programs. During inference,
-the resulting program chooses how to run a particular request. Every
-choice settled during development narrows the second search. Which
-decisions can we afford to settle early?
+An agent working on the runtime today can prepare a fast path for images
+of a particular size. The runtime may have to wait until a user selects a
+photograph to find out whether that path applies.
 
 | | During development | During inference |
 | --- | --- | --- |

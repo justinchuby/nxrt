@@ -1,6 +1,6 @@
 # Designing for continuous optimization
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
 *A white paper on agent-driven software engineering and inference runtime design*
 
@@ -11,20 +11,17 @@ Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:16:08-08:00`
 Suppose that tomorrow an agent can rewrite any module in your system in
 an afternoon. What would you want to have written down tonight?
 
-The obvious answer is what the module does. Try handing that description
-to a second agent, whose job is to decide whether to accept the rewrite.
-It will want to know what callers are entitled to rely on, which users the
-rewrite should help, how much memory it may spend, and what evidence would
-change your mind. Writing those things down is already an act of design.
+A description of the module will help the agent write its replacement. Now
+imagine reviewing the patch. It cuts a minute off a long job by spending
+two extra seconds at startup. You open the benchmark report to see how
+often your users run long jobs. That number is missing.
 
-**Software engineering is a constrained optimization problem.** The program
-is a candidate solution. Agents search for better ones. Contracts define the
-feasible set. Architecture shapes which changes can be tried independently,
-and how much complexity survives each round. The workloads we reward teach
-the optimizer what kind of software to build. They can also teach it the
-wrong lesson.
-
-> **Specify the invariants. Make the contracts explicit. Leave the implementation open.**
+The missing number belongs in the problem statement. We can treat
+**software engineering as a constrained optimization problem** in which
+agents search over programs that satisfy the contracts we give them. The
+architecture determines how much of the system an agent has to change to
+try an idea. Our choice of workloads determines whether the idea survives
+review.
 
 Part I asks how to organize a search over programs when generating
 another implementation is cheap. We use inference examples throughout

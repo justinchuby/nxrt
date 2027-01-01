@@ -1,17 +1,15 @@
 # Extension A · Software as a cache of intelligence
 
-Created `2027-01-01T08:16:08-08:00` · Last updated `2027-01-01T08:16:08-08:00`
+Created `2027-01-01T08:16:08-08:00` · Last updated `2027-01-01T08:23:20-08:00`
 
 *Optional reading after [Part I](04-evolution.md). A thought experiment about
 what an optimizer leaves behind.*
 
 > Code is a cache layer for neural nets.
 
-A compiler engineer offered this observation in a conversation about a
-robot hand spinning a pen. Imagine paying for the most capable reasoning
-model available to find a way to keep the pen aloft. How often should we
-pay for that reasoning again? Every second? Every revolution? Every time
-the pen slips?
+A compiler engineer made this remark about a robot hand spinning a pen.
+What caught our attention was how little of the machinery that found the
+solution had to be present each time the hand caught the pen.
 
 In a [December 28 update](https://github.com/Trinkle23897/beating-neural-nets/blob/main/beating-neural-nets.en.md),
 Jiayi Weng reports that an agent found a 365-byte Python controller in
@@ -21,15 +19,17 @@ rate fell to 85%. These are the author's simulation results. The byte count
 describes the controller alone. It excludes the search, interpreter and
 simulator. Physical deployment remains a separate question.
 
-The thicker pen is the interesting part. The controller survived a change
-in its input. How far can that change go before we need to think again?
+The trial with the thicker pen tells us something the byte count can't.
+The same code still worked much of the time after the geometry changed.
+What, exactly, had the agent managed to save?
 
 ## What did we save?
 
-Memoizing an answer saves the work of solving the same instance again.
-A program can preserve a **method** across instances the search never saw.
-The hand still has to react to each new observation. It can do so without
-asking the model that discovered the method for its next move.
+Imagine recording the finger motions from a successful trial and playing
+them back. A pen that falls a little to the left could slip through the
+fingers. A controller can use the new observation to adjust the grip. In
+that sense the code caches a **method** that can produce a fresh answer on
+every call.
 
 ```mermaid
 flowchart TD
@@ -52,10 +52,10 @@ each change needs evidence. For a robot, the fallback may be to stop
 safely. Waiting for an agent to invent a better grip mid-fall is a poor
 recovery plan.
 
-Consider a robot moving a tool across a room. A planner might compose
-grasping, walking and navigation skills. Each controller closes a fast
-feedback loop. The planner can reconsider the route if a door closes.
-Reuse leaves room for intelligence at a different timescale.
+Now give the robot a tool to carry across a room. Halfway across, a door
+swings shut. While the planner works out a new route, the fingers still
+have to hold the tool. The grasp controller can keep adjusting pressure
+throughout the delay.
 
 ```mermaid
 flowchart TD
@@ -99,10 +99,11 @@ environment changes after 30 uses, we spent 930 units to avoid spending
 300. If execution costs as much as direct inference, no amount of reuse
 recovers a positive build cost under this model.
 
-Cheaper intelligence can move both sides of the inequality. Cheaper
-search makes more specialized programs worth writing. Cheaper direct
-inference can make some of them uneconomical. The answer depends on which
-price falls faster and how long the solution remains valid.
+Suppose a new generation of models cuts the cost of discovery in half.
+With the same per-use saving, we now break even at 50 uses. But those
+models might also make direct inference cheaper. Before investing in
+another round of search, we need to update both prices and estimate how
+long the controller will remain useful.
 
 ## What a compiler can promise
 
@@ -124,15 +125,14 @@ flowchart TD
   R -->|new workload evidence| S
 ```
 
-There is an important boundary here. Compiling a neural controller into
-machine code can remove the graph interpreter while still evaluating the
-network on every observation. Replacing it with a short algorithm changes
-the solution to the task. A compiler owes the caller the specified model
-semantics. A replacement controller needs a task-level contract and new
-evidence about success, safety and generalization. An optimizer authorized
-only to lower the network cannot quietly make the second trade.
+Go back to the hand and suppose its owner gives us a neural controller to
+compile. Even if we eliminate the entire graph interpreter, the resulting
+code still evaluates the network on each observation. To substitute a
+365-byte controller we would need the owner's permission to change the
+algorithm. We would also need to agree on what counts as success with
+different pens and what the hand should do when it loses its grip.
 
-The distinction changes what an agent is free to search.
+The tests we owe the owner depend on how much freedom we asked for.
 
 | Search space | What the agent may change | What must be tested |
 | --- | --- | --- |
@@ -160,10 +160,9 @@ flowchart LR
   E -->|reject with evidence| A
 ```
 
-The cache analogy has limits. A specification can record human intent,
-and a test can preserve a failure that nobody wants to repeat. Neither
-should disappear when we evict a compiled binary. What we can afford to
-forget is a particular solution, provided we retain enough information
-to find and recognize a good one again.
+Suppose a new processor makes our winning kernel obsolete. We can discard
+the binary. We will still want the input that exposed a rounding error in
+an earlier candidate, along with the specification that told us which
+result was right. Both will be useful on the first day of the next search.
 
 [Contents](README.md) · [Extension B · When can the runtime disappear?](extension-b-deployment.md) · [Continue to Part II](05-portability.md)

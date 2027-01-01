@@ -1,20 +1,19 @@
 # Extension B · When can the runtime disappear?
 
-Created `2027-01-01T08:16:08-08:00` · Last updated `2027-01-01T08:16:08-08:00`
+Created `2027-01-01T08:16:08-08:00` · Last updated `2027-01-01T08:23:20-08:00`
 
 *Optional reading after [Chapter 6](06-execution.md). A deployment thought
 experiment building on [the economics of reuse](extension-a-intelligence.md).*
 
-Suppose a compiler can turn every model into an excellent program. What
-work is left for an inference runtime?
+Imagine spending three days of compiler time to cut the energy cost of a
+camera feature by 5%. Would you run the build again for another 1%?
 
-Consider a camera feature in a million vehicles of one design, running
-for ten years. The team knows the sensor resolution, accelerator revision,
-memory allocation and frame deadline. Even several days of search might
-be worth a 5% energy saving. These numbers are hypothetical. Now consider
-a laptop owner who downloads a model from Hugging Face, tries it twice
-and deletes it. The same search could cost more than the entire useful
-life of that installation.
+On a fleet of a million vehicles running the same camera for ten years,
+even a small saving per frame can justify days of search. A laptop owner
+who downloads a model from Hugging Face might try it twice and delete it
+before the compiler finishes. In the hypothetical fleet, we also know
+enough about the sensor and the accelerator to do much of the work before
+the first car ships.
 
 ## A model as a single call
 
@@ -40,9 +39,9 @@ can invalidate the proof.
 | Memory and concurrency | Reserved arena and known peers | Tabs and unrelated applications compete |
 | Update and search budget | Fleet-wide validation before OTA | Cold start may allow only milliseconds |
 
-The unit of analysis is the **feature**. An open infotainment app in
-the same vehicle might belong in the right column. A desktop can also
-ship a fixed speech recognizer.
+The useful boundary here runs right through the dashboard. An infotainment
+app that lets the driver download models faces many of the uncertainties
+in the right column, even if it shares a chip with the camera.
 
 ## Which variables are still free?
 
@@ -68,12 +67,14 @@ P_{\mathrm{fixed}} \in
 \bigcap_{(H,W,R)\in D} \mathcal{F}(M_0,H,W,R).
 $$
 
-The intersection can be empty even when each individual case has a
-solution. A fast plan needs 64 MiB and finishes in 4 ms. A compact plan
-needs 16 MiB and takes 9 ms. One mode grants 64 MiB with a 5 ms deadline.
-Another grants 16 MiB with a 12 ms deadline. Neither plan covers both
-modes. Two precompiled variants and a small selector suffice. With 16 MiB
-and a 5 ms deadline, neither is legal. Report that fact before dispatch.
+Suppose the camera has two modes. At full speed it has 64 MiB and 5 ms per
+frame. A low-memory mode allows 12 ms but grants only 16 MiB. We have a
+fast plan that takes 4 ms in 64 MiB and a compact one that takes 9 ms in
+16 MiB. Switching modes forces us to switch plans, so the intersection
+above is empty for these two candidates. We can still ship both binaries
+and select one when the mode changes. If the system ever offers just 16
+MiB with a 5 ms deadline, the selector must report that it cannot meet the
+deadline before submitting work.
 
 ## Specialize in stages
 
@@ -98,10 +99,10 @@ flowchart TD
 | Desktop or browser | Supply reusable kernels | Import a new model | Recheck guards and competing work |
 | Cloud serving | Prebuild common regions | Bind workers and topology | Admit batches and coordinate devices |
 
-**Resolve each decision as early as its assumptions allow, and as late as
-its uncertainty requires.** The economic test from Extension A still
-applies. Sometimes the best plan is a good existing kernel that can run
-immediately.
+In practice, the camera team can choose both kernels at build time and
+leave a single mode check in the firmware. For the laptop owner, the
+[break-even calculation](extension-a-intelligence.md#the-break-even-point)
+may favor calling an existing kernel immediately.
 
 The same portable model can therefore yield a spectrum of deployments.
 The arrow describes increasing uncertainty left to the running system.
@@ -129,21 +130,23 @@ flowchart TD
   H -->|pressure and completion| R
 ```
 
-If speech needs its next audio frame processed now, which model yields
-the NPU? The compiler for each model can describe resource needs and safe
-stopping points. None of the three knows when the user will speak.
-A system still needs an owner for that decision. It might be the OS,
-a host or a small application scheduler.
+Now the user starts speaking. The recognizer needs the NPU for the next
+audio frame, and the decoder has work queued there. Even a perfect
+compilation of each model leaves someone responsible for deciding when the
+decoder should yield. The OS or application scheduler can use the resource
+requirements and safe stopping points supplied by the compilers to make
+that decision.
 
-In NXRT this separates provider preparation from live admission. An
-accelerator binary can remain valid for years, a batch plan for a request,
-and a scratch lease for one token. A lost lease need not invalidate the
-binary. An incompatible driver update might. A changed selector need not
-throw away an otherwise valid decoder kernel.
+In NXRT the provider prepares the executable and the host decides when to
+admit work. Suppose we return the decoder's scratch memory so that speech
+can run. When the decoder resumes, it needs a fresh grant for scratch
+space. Recompiling the decoder would accomplish nothing. A driver update
+that invalidates the binary is a different matter.
 
-The [architecture note](../architecture/decisions/future.md#which-result-can-we-reuse)
-turns these distinctions into a cache design and a test. The question
-for a design review is precise. If we removed the next runtime decision,
-who could have made it earlier, and what evidence would keep it valid?
+The [architecture
+note](../architecture/decisions/future.md#which-result-can-we-reuse) shows
+how to test those cases independently. For the camera, we could remove
+even the mode check by building firmware for a single mode. To do the same
+for the decoder, we would have to know when the user was going to speak.
 
 [Contents](README.md) · [Deployment evidence](09-evidence.md) · [Continue to state](07-state.md)

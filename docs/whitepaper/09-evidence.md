@@ -1,10 +1,11 @@
 # 9 · What would convince us?
 
-Created `2026-12-30T22:27:37-08:00` · Last updated `2026-12-31T08:01:32-08:00`
+Created `2026-12-30T22:27:37-08:00` · Last updated `2027-01-01T08:22:35-08:00`
 
-NXRT faces two separate tests. Can it run a workload well? Does the proposed
-development method help people and agents improve it? A fast runtime can
-answer the first question while leaving the second open.
+Suppose NXRT runs a workload twice as fast after six months of agent
+development. How much of that gain can we attribute to the way we
+organized the work? To answer that, we need evidence about the development
+process as well as the runtime.
 
 ## Could we ship a new workflow to an unchanged runtime?
 
@@ -117,16 +118,13 @@ has to arbitrate resources when two tabs and a voice call compete. The
 a test for the architecture. Can a known deployment eliminate a decision
 that a shared host must keep open, while both preserve the same result?
 
-Return to the three proposals from the opening chapter. Test the new kernel
-on unseen shapes. Check cache ownership across users. Measure the work moved
-to startup over the lifetime of a real deployment. Then run the surviving
-changes together. We want the next agent to inherit both a better program
-and a better way to decide what belongs in it.
+Back on Monday morning, we can now explain why the benchmark improved
+while the laptop job slowed down. If we add a short, cold launch to the
+evaluation and record how often it occurs, the next agent can discover the
+problem before we try its patch over breakfast.
 
 If an agent can rewrite a module in an afternoon, the most valuable thing
 we wrote the night before may be the test that tells us when to throw the
 rewrite away.
-
-**Specify the invariants. Make the contracts explicit. Leave the implementation open.**
 
 [Contents](README.md) · [Return to the thesis](01-search.md)
