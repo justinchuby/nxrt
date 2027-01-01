@@ -1,6 +1,7 @@
 """Stage native Release products, retaining the matching originals in Cargo's output."""
 
 import argparse
+import hashlib
 import json
 import os
 import shutil
@@ -85,16 +86,30 @@ def main() -> None:
     archive.mkdir(parents=True, exist_ok=True)
     for source in args.products:
         dest = args.out / source.name
-        original = archive / source.name
         if source.resolve() == dest.resolve():
             parser.error(f"choose an output directory separate from {source}")
-        shutil.copy2(source, original)
-        if sys.platform == "win32":
-            pdb = source.with_name(source.stem.replace("-", "_") + ".pdb")
-            if pdb.exists():
-                shutil.copy2(pdb, archive)
-        stage(original, dest)
-        print(f"{source} ({source.stat().st_size} bytes) -> {dest} ({dest.stat().st_size} bytes)")
+        # Freeze the input before invoking strip. A failed strip or signing step
+        # must leave the previous binary and its matching symbols intact.
+        args.out.mkdir(parents=True, exist_ok=True)
+        with tempfile.TemporaryDirectory(dir=args.out) as scratch:
+            staged = Path(scratch) / source.name
+            with tempfile.TemporaryDirectory(dir=archive) as snapshot:
+                original = Path(snapshot) / source.name
+                shutil.copy2(source, original)
+                stage(original, staged)
+                digest = hashlib.sha256()
+                with original.open("rb") as stream:
+                    for chunk in iter(lambda: stream.read(1024 * 1024), b""):
+                        digest.update(chunk)
+                symbols = archive / digest.hexdigest()
+                symbols.mkdir(exist_ok=True)
+                if sys.platform == "win32":
+                    pdb = source.with_name(source.stem.replace("-", "_") + ".pdb")
+                    if pdb.exists():
+                        shutil.copy2(pdb, symbols)
+                original.replace(symbols / source.name)
+            staged.replace(dest)
+        print(f"{source} -> {dest} ({dest.stat().st_size} bytes), symbols in {symbols}")
 
 
 if __name__ == "__main__":

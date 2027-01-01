@@ -30,9 +30,9 @@ and authentication grants no public asset exceptions.
 
 ## Symbols and packaging
 
-The helper archives exact unstripped originals under `target/native-symbols/<variant>`
-(or `--symbols DIR`) and strips only a staged copy. Preserve each archive with
-its matching release before rebuilding the same variant. Plain Cargo release
+The helper archives exact unstripped originals under `target/native-symbols/<variant>/<sha256>`
+(or `--symbols DIR`) and strips only a staged copy. The digest identifies the unstripped input. Keep the
+printed archive path with each release. Plain Cargo release
 builds retain symbols. macOS staging applies an ad hoc signature, so apply
 distribution signing afterward. Linux uses `strip --strip-unneeded`. MSVC
 keeps debug information in separate PDBs when available. These archives preserve

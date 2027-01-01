@@ -19,6 +19,24 @@ class Packaging(unittest.TestCase):
         self.assertIn("--no-default-features", command)
         self.assertEqual(command[command.index("--features") + 1], "metrics")
 
+    def test_failed_rebuild_preserves_matching_archive(self):
+        with tempfile.TemporaryDirectory() as directory:
+            root = Path(directory)
+            source = root / "libnxrt.so"
+            output = root / "dist"
+            symbols = root / "symbols"
+            argv = ["package_native", str(source), "--out", str(output), "--symbols", str(symbols)]
+            with patch.object(package_native.sys, "argv", argv):
+                source.write_bytes(b"original")
+                with patch.object(subprocess, "run"):
+                    package_native.main()
+                source.write_bytes(b"new")
+                with patch.object(package_native, "stage", side_effect=OSError("strip failed")):
+                    with self.assertRaisesRegex(OSError, "strip failed"):
+                        package_native.main()
+            self.assertEqual((output / source.name).read_bytes(), b"original")
+            self.assertEqual([p.read_bytes() for p in symbols.rglob(source.name)], [b"original"])
+
     def test_strip_only_the_copy_and_do_not_publish_failed_output(self):
         with tempfile.TemporaryDirectory() as directory:
             original = Path(directory) / "libnxrt.so"
