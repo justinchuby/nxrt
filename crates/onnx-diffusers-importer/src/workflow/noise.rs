@@ -111,20 +111,13 @@ pub(super) fn spatial_requests(
             limits,
             latent,
             profile,
-            Some(SpatialSource::Edit(EditSource::Latent)),
+            Some(EditSource::Latent),
             stages,
         )?)
     } else {
         None
     };
-    let request = spatial(
-        base,
-        limits,
-        latent,
-        profile,
-        source.map(SpatialSource::Edit),
-        stages,
-    )?;
+    let request = spatial(base, limits, latent, profile, source, stages)?;
     stages.push(Stage::policy("draw_noise", profile.draw(limits)?));
     Ok(ImageRequests {
         primary: request,
@@ -133,18 +126,12 @@ pub(super) fn spatial_requests(
     })
 }
 
-#[derive(Clone, Copy)]
-pub(super) enum SpatialSource {
-    Edit(EditSource),
-    Control,
-}
-
-pub(super) fn spatial(
+fn spatial(
     mut wf: WorkflowBuilder,
     limits: GraphLimits,
     latent: [usize; 4],
     profile: ImageGeometry,
-    source: Option<SpatialSource>,
+    source: Option<EditSource>,
     stages: &mut Vec<Stage>,
 ) -> Result<WorkflowBuilder> {
     let mut axes = vec![
@@ -205,9 +192,8 @@ pub(super) fn spatial(
     }
     if let Some(input) = source {
         let (source, name) = match input {
-            SpatialSource::Edit(EditSource::Rgb) => (EditSource::Rgb, "source_image"),
-            SpatialSource::Edit(EditSource::Latent) => (EditSource::Latent, "source_latent"),
-            SpatialSource::Control => (EditSource::Rgb, "control_image"),
+            EditSource::Rgb => (EditSource::Rgb, "source_image"),
+            EditSource::Latent => (EditSource::Latent, "source_latent"),
         };
         let dims = match source {
             EditSource::Latent => latent,
@@ -256,7 +242,7 @@ pub(super) fn spatial(
         wf,
         latent_contract(&latent, profile.batch)?,
         feeds,
-        if matches!(source, Some(SpatialSource::Edit(_))) {
+        if source.is_some() {
             "edit_noise"
         } else {
             "initial_noise"

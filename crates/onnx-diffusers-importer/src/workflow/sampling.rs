@@ -260,3 +260,128 @@ pub(super) fn checked_scale(
     )?["scale"]
         .clone())
 }
+
+pub(super) enum Solver {
+    Single,
+    Midpoint,
+    Multistep,
+}
+type MetaResult<T> = Result<T, MetadataError>;
+pub(super) struct Plan {
+    pub initial: Value,
+    pub schedule: Names<Value>,
+    pub repeat: Value,
+    pub conditioning: Names<Value>,
+    pub scale: Option<Value>,
+    pub enabled: Option<Value>,
+}
+impl Plan {
+    pub fn denoise(
+        &self,
+        body: &mut Body,
+        parts: &Components,
+        solver: Solver,
+        prepare_inputs: Names<Value>,
+        predict_noise: impl Fn(&mut Body, Names<Value>) -> MetaResult<Names<Value>>,
+    ) -> MetaResult<Value> {
+        let mut init = bind([("state", &self.initial)]);
+        if matches!(solver, Solver::Midpoint) {
+            init.insert("previous".into(), self.initial.clone());
+        }
+        if matches!(solver, Solver::Multistep) {
+            init.extend(bind(
+                ["previous", "older", "oldest"].map(|key| (key, &self.initial)),
+            ));
+        }
+        let result = body.repeat_indexed(
+            &self.schedule["evaluations"],
+            &self.repeat,
+            init,
+            |b, carry, i| {
+                let index = b.invoke(&parts["index"], bind([("iteration", i)]), ["step".into()])?;
+                let args = bind([
+                    ("state", &carry["state"]),
+                    ("step", &index["step"]),
+                    ("schedule", &self.schedule["rows"]),
+                ]);
+                let predict = |b: &mut Body, scale: Option<&Value>| -> MetaResult<Names<Value>> {
+                    let prepare = if scale.is_none() && self.enabled.is_some() {
+                        "prepare_positive"
+                    } else {
+                        "prepare"
+                    };
+                    let mut feeds = self.conditioning.clone();
+                    let mut prepare_args = args.clone();
+                    prepare_args.extend(prepare_inputs.clone());
+                    feeds.extend(b.invoke(
+                        &parts[prepare],
+                        prepare_args,
+                        ["sample".into(), "timestep".into()],
+                    )?);
+                    let p = predict_noise(b, feeds)?;
+                    if let Some(gain) = scale {
+                        b.invoke(
+                            &parts["guidance"],
+                            bind([("prediction", &p["noise_pred"]), ("guidance_scale", gain)]),
+                            ["estimate".into()],
+                        )
+                    } else {
+                        Ok(bind([("estimate", &p["noise_pred"])]))
+                    }
+                };
+                let p = if let Some(enabled) = &self.enabled {
+                    b.branch(
+                        enabled,
+                        |b| predict(b, self.scale.as_ref()),
+                        |b| predict(b, None),
+                    )?
+                } else {
+                    predict(b, self.scale.as_ref())?
+                };
+                let mut inputs = args;
+                if matches!(solver, Solver::Midpoint) {
+                    inputs.extend(bind([
+                        ("prediction", &p["estimate"]),
+                        ("previous", &carry["previous"]),
+                    ]));
+                    let y =
+                        b.invoke(&parts["solver"], inputs, ["next".into(), "current".into()])?;
+                    Ok(bind([("state", &y["next"]), ("previous", &y["current"])]))
+                } else {
+                    let mut next = Names::new();
+                    if matches!(solver, Solver::Multistep) {
+                        let mut history = bind([
+                            ("step", &index["step"]),
+                            ("state", &carry["state"]),
+                            ("initial", &self.initial),
+                            ("estimate", &p["estimate"]),
+                        ]);
+                        history.extend(bind(
+                            ["previous", "older", "oldest"].map(|key| (key, &carry[key])),
+                        ));
+                        let corrected = b.invoke(
+                            &parts["history"],
+                            history,
+                            ["base", "corrected", "newest"].map(String::from),
+                        )?;
+                        inputs.extend(bind([
+                            ("state", &corrected["base"]),
+                            ("estimate", &corrected["corrected"]),
+                        ]));
+                        next.extend(bind([
+                            ("previous", &corrected["newest"]),
+                            ("older", &carry["previous"]),
+                            ("oldest", &carry["older"]),
+                        ]));
+                    } else {
+                        inputs.extend(p);
+                    }
+                    let y = b.invoke(&parts["solver"], inputs, ["next_state".into()])?;
+                    next.insert("state".into(), y["next_state"].clone());
+                    Ok(next)
+                }
+            },
+        )?;
+        Ok(result["state"].clone())
+    }
+}

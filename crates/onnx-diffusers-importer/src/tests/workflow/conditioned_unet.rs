@@ -405,6 +405,7 @@ fn render_clip(guidance: Option<f32>, xl: bool) -> Result<()> {
             Arc::new(Admission),
             options,
         )
+        .map(workflow_product)
     };
     let build = |frames| export(NoiseInput::Supplied, frames, 2, 4, guidance);
     assert!(build(1).is_err());
