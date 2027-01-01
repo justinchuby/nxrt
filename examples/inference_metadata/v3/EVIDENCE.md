@@ -92,6 +92,12 @@ and three during drain. On the host, the Rust `transducer_packet_parity`
 test also produced the same text at both packet sizes before and after
 the v3 migration. This checks the hop and padding policy.
 
+The [graph acceptance tests](../../../crates/nxrt-engine/src/application/speculation/acceptance_tests.rs)
+load example 11 unchanged with synthetic graphs. A verifier accepts 8 for
+prompt [7] and corrects the same draft to 6 for [3,5]. Compare raw program,
+typed and dynamic SDK output bytes. This checks routing and consumption,
+without establishing stochastic equivalence.
+
 The [hybrid decoding test](../../../crates/nxrt-engine/src/application/speculation/tests.rs)
 loads example 20 unchanged with two synthetic Native graphs. The proposal
 graph returns three IDs. The verifier produces FP16 logits, appends IDs
@@ -134,7 +140,7 @@ one scalar per position. These results establish tensor behavior only.
 | [08-qwen-image-edit](08-qwen-image-edit.yaml) | `main` | Pass | `qwen_image_edit/text_encoder.onnx.textproto` | — | — | — |
 | [09-cogvideox-text-to-video](09-cogvideox-text-to-video.yaml) | `main` | Pass | `cogvideox/text_encoder.onnx.textproto` | — | — | — |
 | [10-lora-adapter-selection](10-lora-adapter-selection.yaml) | `main` | Pass | `pkg.nxrt.adapter_overlay@1` | — | — | — |
-| [11-speculative-proposer-verifier](11-speculative-proposer-verifier.yaml) | `main` | Pass | `speculative/proposer.onnx.textproto` | — | — | — |
+| [11-speculative-proposer-verifier](11-speculative-proposer-verifier.yaml) | `main` | Pass | `speculative/proposer.onnx.textproto` | Pass | Pass | Synthetic acceptance and correction across three APIs |
 | [12-esm2-protein-encoder](12-esm2-protein-encoder.yaml) | `main` | Pass | `esm2/encoder.onnx.textproto` | — | — | — |
 | [13-protbert-protein-encoder](13-protbert-protein-encoder.yaml) | `main` | Pass | `protbert/encoder.onnx.textproto` | — | — | — |
 | [14-weathernext-rollout](14-weathernext-rollout.yaml) | `main` | Pass | `weathernext/forecast_step.onnx.textproto` | — | — | — |

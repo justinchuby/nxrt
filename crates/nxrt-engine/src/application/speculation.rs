@@ -1,5 +1,7 @@
-//! Split-role greedy decoding over public, effect-free tensor programs.
+//! Graph acceptance and split-role greedy decoding over public tensor programs.
 //! A round owns its tentative feedback until acceptance and replay succeed.
+mod acceptance;
+pub use acceptance::AcceptedTokens;
 mod chain;
 use super::ProgramAssembly;
 use crate::pipeline::program::{Budget, ProgramRuntime};
@@ -66,8 +68,10 @@ fn ids(dtype: Dtype, shape: &[Dim]) -> bool {
 }
 impl Roles {
     pub(crate) fn read(view: &Interface, programs: &Names<Program>) -> Result<Self> {
-        let roles = view.programs.as_ref()
-            .context("graph acceptance requires a separate accepted-output proof, bind propose and verify for split speculation")?;
+        let roles = view
+            .programs
+            .as_ref()
+            .context("bind propose and verify for split speculation")?;
         ensure!(
             roles.len() == 2 && view.program.is_none(),
             "bind exactly propose and verify"

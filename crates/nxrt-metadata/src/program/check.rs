@@ -23,11 +23,15 @@ impl Default for Limits {
 #[derive(Clone, Debug)]
 pub struct CheckedDocument {
     doc: Document,
+    acceptance: Names<GraphAcceptance>,
     owners: Names<String>,
     requirements: Names<super::scope::Requirements>,
     assets: Names<String>,
 }
 impl CheckedDocument {
+    pub fn graph_acceptance(&self, key: &str) -> Option<&GraphAcceptance> {
+        self.acceptance.get(key)
+    }
     pub fn document(&self) -> &Document {
         &self.doc
     }
@@ -165,13 +169,23 @@ impl Document {
         for id in self.extensions.keys() {
             contract(id)?;
         }
+        let mut acceptance = Names::new();
         for (id, view) in &self.interfaces {
             self.check_view(view)
+                .and_then(|()| {
+                    if view.contract.as_deref() == Some(SPECULATION) && view.program.is_some() {
+                        let binding = GraphAcceptance::read(view, &self.programs)?;
+                        binding.check_components(&self)?;
+                        acceptance.insert(id.clone(), binding);
+                    }
+                    Ok(())
+                })
                 .map_err(|e| error(format!("interfaces.{id}: {e}")))?;
         }
         let requirements = super::scope::validate(&self, limits)?;
         let assets = super::assets::collect(&self)?;
         Ok(CheckedDocument {
+            acceptance,
             assets,
             doc: self,
             owners,

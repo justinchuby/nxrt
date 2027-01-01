@@ -12,6 +12,13 @@ pub struct CarryEdge {
 }
 #[derive(Debug)]
 pub enum Instruction {
+    CheckExtent {
+        value: Register,
+        axis: usize,
+        min: usize,
+        max: usize,
+        field: &'static str,
+    },
     /// Port order is the sorted signature order, independent of graph storage.
     Invoke {
         component: ComponentIndex,
