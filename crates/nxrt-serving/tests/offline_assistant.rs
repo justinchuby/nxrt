@@ -404,3 +404,184 @@ async fn decision_set_resident_rejects_wrong_revision_and_retries() -> anyhow::R
     assert!(run(packet(questions)?).await.is_err());
     host.shutdown().await
 }
+
+#[tokio::test]
+async fn complete_tool_reply_uses_exact_protocol_and_request_authority() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        GenerationControl, ToolCallPolicy,
+        application::{InspectedModel, TensorRegistry},
+    };
+    use nxrt_serving::host::ToolTurn;
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    let doc = include_str!("../../../specs/contracts/examples/tools.yaml")
+        .replace("generate.onnx", "generate.onnx.textproto");
+    let metadata = path.join("inference_metadata.yaml");
+    fs::write(&metadata, &doc)?;
+    // The first prompt token selects a complete reply. A different prefix
+    // produces plain text, so successful rendering is observable.
+    fs::write(
+        path.join("generate.onnx.textproto"),
+        r#"
+ir_version:11
+opset_import {version:29}
+graph {
+ name:"tool"
+ input {name:"input_ids" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"prompt"}}}}}
+ initializer {name:"first" data_type:7 dims:1 int64_data:0}
+ initializer {name:"table" data_type:7 dims:7 int64_data:0 int64_data:3 int64_data:4 int64_data:0 int64_data:0 int64_data:6 int64_data:0}
+ node {op_type:"Gather" input:"input_ids" input:"first" output:"choice" attribute {name:"axis" type:INT i:1}}
+ node {op_type:"Gather" input:"table" input:"choice" output:"tokens"}
+ output {name:"tokens" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_value:1}}}}}
+}"#,
+    )?;
+    let wire = r#"<tool_call>{"name":"read","arguments":{"city":"東京"}}</tool_call>"#;
+    let tokenizer = serde_json::json!({"version":"1.0","pre_tokenizer":{"type":"WhitespaceSplit"},"model":{"type":"WordLevel","unk_token":"plain","vocab":{
+        "plain":0,"<|tools|>":1,"bad":2,(wire):3,"<tool_call>{":4,"twice":5,(wire.repeat(2)):6
+    }}});
+    fs::write(path.join("tokenizer.json"), serde_json::to_vec(&tokenizer)?)?;
+    let inspect = || InspectedModel::inspect(path, Default::default());
+    let mut typed = inspect()?.prepare_tools()?;
+    let schema = serde_json::json!({"type":"object","properties":{"city":{"type":"string"}},"required":["city"]});
+    let policy = |name: &str| {
+        ToolCallPolicy::Auto.with_parameter_schemas([(name.into(), schema.clone())].into())
+    };
+    let reply = |model: &mut nxrt_engine::application::tools::ToolModel, prompt: &str, policy| {
+        model.reply(prompt, policy, GenerationControl::new())
+    };
+    assert!(reply(&mut typed, "bad", policy("read")).is_err());
+    assert!(reply(&mut typed, "<|tools|>", policy("write")).is_err());
+    assert!(reply(&mut typed, "<|tools|>", ToolCallPolicy::Required).is_err());
+    assert!(
+        reply(
+            &mut typed,
+            "<|tools|>",
+            ToolCallPolicy::Auto.with_parameter_schemas(
+                [(
+                    "read".into(),
+                    serde_json::json!({"type":"object","required":["missing"]})
+                )]
+                .into()
+            )
+        )
+        .is_err()
+    );
+    let cancelled = GenerationControl::new();
+    cancelled.cancel();
+    assert!(typed.reply("<|tools|>", policy("read"), cancelled).is_err());
+    let rejected = GenerationControl::new().with_checkpoint(|boundary| {
+        if matches!(
+            boundary,
+            nxrt_engine::GenerationBoundary::BeforeOutputPublication
+        ) {
+            anyhow::bail!("withhold completed tool calls")
+        }
+        Ok(())
+    });
+    assert!(
+        typed
+            .reply("<|tools|>", policy("read"), rejected)
+            .unwrap_err()
+            .to_string()
+            .contains("withhold")
+    );
+    assert!(reply(&mut typed, "plain", policy("read"))?.calls.is_empty());
+    let result = reply(&mut typed, "<|tools|>", policy("read"))?;
+    assert_eq!(result.wire, wire);
+    assert_eq!(result.calls[0].name, "read");
+    assert_eq!(reply(&mut typed, "twice", policy("read"))?.calls.len(), 2);
+    let mut dynamic = inspect()?.resolve(Some("chat"), None)?.prepare_finite()?;
+    let bytes = |data: &[u8]| {
+        nxrt_session::Tensor::from_raw(nxrt_model_io::DataType::Uint8, vec![data.len()], data)
+    };
+    let prompt = bytes(b"<|tools|>")?;
+    let schemas = bytes(&serde_json::to_vec(&serde_json::json!({"read":schema}))?)?;
+    let outputs = dynamic.run(
+        &[("prompt", &prompt), ("schemas", &schemas)],
+        &["calls", "wire"],
+    )?;
+    assert_eq!(outputs[1].try_as_host_bytes()?, wire.as_bytes());
+    let calls: serde_json::Value = serde_json::from_slice(outputs[0].try_as_host_bytes()?)?;
+    assert_eq!(calls[0]["arguments"], result.calls[0].arguments);
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let resident = host
+        .inspect_package(path, &TensorRegistry::default())?
+        .resolve(None, ("pkg.nxrt.chat.tools", 1))?
+        .finite()
+        .await?;
+    let turn = |choice: &str| {
+        serde_json::from_value::<ToolTurn>(
+            serde_json::json!({"messages":[{"role":"user","content":"where"}],"tools":[{"type":"function","function":{"name":"read","parameters":schema}}],"tool_choice":choice}),
+        )
+    };
+    let mut repeated = turn("auto")?;
+    repeated.messages = serde_json::from_value(serde_json::json!([
+        {"role":"assistant","tool_calls":[{"id":"issued","type":"function","function":{"name":"read","arguments":"{}"}}]},
+        {"role":"tool","tool_call_id":"issued","content":"ok"},
+        {"role":"tool","tool_call_id":"issued","content":"again"}
+    ]))?;
+    assert!(resident.tool_reply(repeated).await.is_err());
+    assert!(resident.tool_reply(turn("required")?).await.is_err());
+    assert_eq!(
+        resident.tool_reply(turn("auto")?).await?.calls,
+        result.calls
+    );
+    resident.unload().await?;
+    host.shutdown().await?;
+    for (protocol, response) in [
+        (
+            "atem-xml@v1",
+            r#"<atem:invoke name="read"><atem:parameter name="city">"東京"</atem:parameter></atem:invoke>"#,
+        ),
+        (
+            "function-key-json@v1",
+            r#"<|tools_prefix|>[{"read":{"city":"東京"}}]<|tools_suffix|>"#,
+        ),
+        (
+            "channel-xml@v1",
+            r#"<|im_start|>assistant<|channel_start|>analysis<|content|>why<|channel_end|><|channel_start|>tools<|content|><toolcalls><call id="a"><name>read</name><arguments>{"city":"東京"}</arguments></call></toolcalls><|channel_end|><|im_end|>"#,
+        ),
+    ] {
+        fs::write(&metadata, doc.replace("tagged-json@v1", protocol))?;
+        let mut variant = tokenizer.clone();
+        let vocab = variant["model"]["vocab"].as_object_mut().unwrap();
+        vocab.remove(wire);
+        vocab.insert(response.into(), 3.into());
+        fs::write(path.join("tokenizer.json"), serde_json::to_vec(&variant)?)?;
+        let mut selected = inspect()?.prepare_tools()?;
+        let parsed = reply(&mut selected, "<|tools|>", policy("read"))?;
+        assert_eq!(parsed.calls.len(), 1, "{protocol}");
+        assert_eq!(
+            parsed.calls[0].arguments, result.calls[0].arguments,
+            "{protocol}"
+        );
+    }
+    fs::write(path.join("tokenizer.json"), serde_json::to_vec(&tokenizer)?)?;
+    fs::write(&metadata, doc.replace("tagged-json@v1", "unknown@v9"))?;
+    assert!(inspect()?.prepare_tools().is_err());
+    inspect()?.prepare_tensors(Some("generate"))?;
+    fs::write(&metadata, doc)?;
+    use nxrt_model_io::{ModelFormat, WeightExport, program};
+    let dest = tempfile::tempdir()?;
+    let archive = dest.path().join("chat.nxrtpackage");
+    {
+        let product = program::open(path, "generator", Default::default(), &Default::default())?;
+        program::write(
+            &product,
+            &archive,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+    }
+    root.close()?;
+    let mut reopened = InspectedModel::inspect(&archive, Default::default())?.prepare_tools()?;
+    assert_eq!(
+        reply(&mut reopened, "<|tools|>", policy("read"))?.calls,
+        result.calls
+    );
+    Ok(())
+}

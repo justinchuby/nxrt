@@ -49,6 +49,10 @@ pub struct RenderedToolRequest {
 pub struct ToolProtocol(ParsedToolProtocol);
 
 impl ToolProtocol {
+    pub(crate) fn from_resolved(protocol: ParsedToolProtocol) -> Self {
+        Self(protocol)
+    }
+
     pub fn parsed(&self) -> ParsedToolProtocol {
         self.0
     }

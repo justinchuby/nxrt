@@ -349,7 +349,61 @@ impl<R: StreamRequest> PreparedStream<R> {
 
 #[derive(Clone)]
 pub struct PreparedModel(Lease<StreamRunner<FiniteModel>>);
+/// Inputs for a graph that returns a complete tool reply. The graph owns
+/// token generation, so the caller cannot override sampling or token limits.
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ToolTurn {
+    pub messages: Vec<crate::ChatMessage>,
+    pub tools: Vec<crate::types::ChatTool>,
+    pub tool_choice: Option<crate::types::ToolChoice>,
+    pub parallel_tool_calls: Option<bool>,
+}
+
 impl PreparedModel {
+    /// Render and validate on the owner thread. Dropping the future cancels
+    /// uncommitted work. The caller controls any subsequent tool invocation.
+    pub async fn tool_reply(
+        &self,
+        turn: ToolTurn,
+    ) -> Result<nxrt_engine::application::tools::ToolReply> {
+        let (cancel, receiver) = tokio::sync::oneshot::channel::<()>();
+        let result = self
+            .0
+            .with(move |worker| {
+                worker.call(move |model| {
+                    let FiniteModel::Tools(model) = model else {
+                        bail!("select a chat tools interface")
+                    };
+                    let protocol =
+                        crate::tool_protocol::ToolProtocol::from_resolved(model.protocol());
+                    let mut request = crate::ChatCompletionRequest::new(turn.messages);
+                    request.tools = Some(turn.tools);
+                    request.tool_choice = turn.tool_choice;
+                    request.parallel_tool_calls = turn.parallel_tool_calls;
+                    crate::tool_protocol::validate_request(&request, Some(&protocol), None)?;
+                    let policy = crate::tool_protocol::request_policy(&request, Some(&protocol))?;
+                    let rendered = protocol.render(&request)?;
+                    let prompt = crate::prompt::build_prompt_with_tool_prefix(
+                        &request,
+                        &rendered.fallback_prefix,
+                        None,
+                        Some(model.protocol()),
+                    )?;
+                    model.reply(
+                        &prompt,
+                        policy,
+                        nxrt_engine::GenerationControl::from_cancellation_probe(move || {
+                            cancel.is_closed()
+                        }),
+                    )
+                })
+            })
+            .await;
+        drop(receiver);
+        result
+    }
+
     /// Start bounded generation using the same resident as tensor calls.
     pub async fn start_tokens(&self, request: TokenStream) -> Result<StreamRun<TokenStream>> {
         self.0

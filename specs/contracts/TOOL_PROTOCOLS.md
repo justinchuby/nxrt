@@ -9,6 +9,29 @@ asset), `prompt` and `reply` (integer token ports). The fixture uses
 the tagged JSON fallback renderer with no template. Reject a missing
 reply port or unknown protocol before accepting a tool request.
 
+## Complete token replies
+
+Use `InspectedModel::prepare_tools()` to select the exact protocol and its
+local tokenizer. The Rust `ToolModel::reply` call takes a prompt rendered
+for `model.protocol()`, an automatic `ToolCallPolicy` with a parameter
+schema for each allowed function, and cancellation control. It returns
+the decoded wire text and ordered, validated calls. A standalone channel
+document must include its assistant opener.
+
+The finite tensor adapter accepts two uint8 vectors, UTF-8 `prompt` and a
+JSON `schemas` map keyed by allowed name. Request `wire`, `calls` or both.
+The calls vector encodes a JSON array with `id`, `name` and `arguments`.
+Each arguments string contains the canonical JSON object.
+
+Use `PreparedModel::tool_reply` on a serving resident to supply message
+history, definitions, choice and parallel-call policy. This path validates
+history and uses the registered fallback renderer before invoking the
+same driver. Complete replies support automatic choice. Forced selection
+requires control over logits and fails before invocation here. The public
+token program remains available without an optional tool driver.
+
+## Protocol obligations
+
 A tool-enabled interface binds the program that consumes rendered input
 and produces text or tokens. Its typed parameters must select an exact
 protocol identity and revision, the renderer and tokenizer assets, and

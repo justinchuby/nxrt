@@ -17,7 +17,7 @@ pub use check::contract as validate_contract;
 pub mod ctc;
 pub mod embedding;
 mod endpoints;
-pub use endpoints::{DECISION_SET, DecisionSetBinding, DecisionSetResults};
+pub use endpoints::{DECISION_SET, DecisionSetBinding, DecisionSetResults, TOOLS, ToolBinding};
 pub mod text_decision;
 pub const SPECULATION: &str = "pkg.nxrt.speculation@1";
 pub mod feedback;

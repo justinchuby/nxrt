@@ -187,7 +187,7 @@ pub(crate) fn apply_eos_policy(
     Ok(())
 }
 
-pub(super) fn preserve_tool_protocol_markers(
+pub(crate) fn preserve_tool_protocol_markers(
     tokenizer: &nxrt_model_io::Tokenizer,
     protocol: nxrt_metadata::ToolProtocol,
     preserved: &mut std::collections::BTreeSet<TokenId>,

@@ -68,7 +68,7 @@ mod output_policy;
 mod session_stores;
 #[cfg(feature = "test-output-staging")]
 use output_policy::TEST_NATIVE_OUTPUT_STAGE_LIMIT;
-use output_policy::preserve_tool_protocol_markers;
+pub(crate) use output_policy::preserve_tool_protocol_markers;
 #[cfg(test)]
 pub(crate) use output_policy::with_native_owner_admission_hook;
 pub(crate) use output_policy::{CommitOnlyTokenStager, native_output_stage_limit};

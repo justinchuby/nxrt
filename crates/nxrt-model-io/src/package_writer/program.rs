@@ -97,6 +97,16 @@ pub fn validate_embedding_tokenizer(
     Ok(())
 }
 
+/// Load exactly the local tokenizer named by the tool interface.
+pub fn tool_tokenizer(product: &Product, binding: &ToolBinding) -> Result<crate::Tokenizer> {
+    let path = &binding.tokenizer;
+    let bytes = product
+        .assets()
+        .get(path)
+        .with_context(|| format!("include tool tokenizer {path}"))?;
+    Ok(crate::Tokenizer::from_json_bytes(bytes.as_slice(), path)?)
+}
+
 /// Read the bound tokenizer and check each authored template before export or execution.
 pub fn decision_set_tokenizer(
     product: &Product,
@@ -222,6 +232,11 @@ pub fn write(
         .context("publication needs an assembled program")?
         .declaration();
     for (key, view) in &checked.document().interfaces {
+        if view.contract.as_deref() == Some(TOOLS) {
+            let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
+            tool_tokenizer(product, &binding)
+                .with_context(|| format!("interfaces.{key}: validate tool tokenizer"))?;
+        }
         if view.contract.as_deref() == Some(DECISION_SET) {
             let binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)?;
             decision_set_tokenizer(product, &binding).with_context(|| {
