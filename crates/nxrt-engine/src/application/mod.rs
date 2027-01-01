@@ -50,7 +50,7 @@ use nxrt_ir::DataType;
 pub use nxrt_metadata::application::{ApplicationIo, Binding, Input, ScalarKind};
 use nxrt_metadata::application::{ApplicationProgram, Transform, Usage};
 use nxrt_model_io::Value;
-use nxrt_session::Tensor;
+pub use nxrt_session::Tensor;
 use std::{collections::BTreeMap, path::Path, sync::Arc};
 pub use upload::TensorUpload;
 pub use upload_run::{TensorChunk, UploadRequest, UploadResult};
@@ -286,7 +286,8 @@ impl ApplicationModel {
         Self::prepare_program(inspection, config, Some(entry))
     }
 
-    fn prepare_program(
+    /// Bind a selected entry from the same inspection used for discovery.
+    pub fn prepare_program(
         inspection: nxrt_model_io::program::Inspection,
         config: EngineConfig,
         selected: Option<TensorEntry>,

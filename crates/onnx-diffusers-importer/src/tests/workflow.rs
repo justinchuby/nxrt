@@ -15,6 +15,23 @@ use nxrt_model_io::{ModelFormat, WeightExport, WorkflowPackage};
 use precision::References;
 use std::sync::Arc;
 
+fn workflow_product(
+    export: DiffusersExport,
+) -> nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore> {
+    let DiffusersExport::Workflow(product) = export else {
+        panic!("expected a workflow")
+    };
+    *product
+}
+
+fn import_diffusers(
+    root: &Path,
+    admission: Arc<dyn nxrt_loader::ExternalMappingAdmission>,
+    options: TokenPipelineOptions,
+) -> Result<nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>> {
+    crate::import_diffusers(root, admission, options).map(workflow_product)
+}
+
 fn data(n: usize) -> Vec<f32> {
     (0..n).map(|i| ((i % 17) as f32 - 8.) / 32.).collect()
 }
@@ -443,7 +460,8 @@ fn step_defaults_change_only_metadata() -> Result<()> {
             import_token_pipeline(path, Arc::new(Admission), media_options(mode, 1, steps))
         })?;
     }
-    for snapshot in [dance::snapshot(), unet::pixel_checkpoint()] {
+    {
+        let snapshot = dance::snapshot();
         check_step_default(|steps| {
             let mut o = media_options(NoiseInput::Supplied, 1, steps);
             o.latent_height = None;
@@ -608,6 +626,11 @@ fn check_video_edit(
 fn checked_package(
     model: &nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
 ) -> Result<WorkflowPackage<'_>> {
+    check_components(model);
+    WorkflowPackage::from_assembly(model)
+}
+#[track_caller]
+fn check_components<M>(model: &nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore, M>) {
     let mut issues = Vec::new();
     for (name, part) in model.components() {
         let first = issues.len();
@@ -621,7 +644,6 @@ fn checked_package(
         "Mobius workflow quality violations\n{}",
         issues.join("\n")
     );
-    WorkflowPackage::from_assembly(model)
 }
 
 fn package(
@@ -1937,6 +1959,7 @@ fn waveform_length_aligns_before_sampling_and_crops_each_channel() -> Result<()>
         options.latent_height = None;
         options.latent_width = None;
         import_with_audio_limit(root.path(), Arc::new(Admission), options, Some(limit))
+            .map(workflow_product)
     };
     assert!(build(28).is_err());
     assert!(build(39).is_err());
@@ -2288,171 +2311,272 @@ fn anchored_walk_only_uses_first_frame_as_reference() -> Result<()> {
     Ok(())
 }
 
-#[test]
-fn pixel_velocity_ddim_reuses_zero_snr_grid_across_requests() -> Result<()> {
-    let root = unet::pixel_checkpoint();
-    let path = root.path();
-    let config = "scheduler/scheduler_config.json";
-    let mut cfg: Value = read_json(&path.join(config), Limits::default())?;
-    cfg["prediction_type"] = json!("v_prediction");
-    cfg["timestep_spacing"] = json!("trailing");
-    cfg["rescale_betas_zero_snr"] = json!(true);
-    write(path, config, cfg);
-    let mut options = media_options(NoiseInput::Supplied, 1, 3);
-    options.latent_height = None;
-    options.latent_width = None;
-    let mut engine = package(path, import_diffusers(path, Arc::new(Admission), options)?)?;
-    // Diffusers 0.44.0 UNet2DModel and DDIMScheduler with identical weights and noise.
-    for (steps, expected) in [
-        (
-            1,
-            [
-                0.6236666, 0.6005523, 0.5543236, 0.5476075, 0.5618129, 0.5386986, 0.5749959,
-                0.6196041, 0.5163575, 0.5593709, 0.5879766, 0.6403975,
-            ],
-        ),
-        (
-            3,
-            [
-                0.562058, 0.542318, 0.4925974, 0.4957964, 0.5227787, 0.5030388, 0.5647505,
-                0.6328738, 0.5064384, 0.5751919, 0.6269494, 0.7094092,
-            ],
-        ),
-    ] {
-        let request =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input("steps", Tensor::from_slice_i64(&[steps], &[])?)
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&unet::data(12), &[1, 3, 2, 2])?,
+mod pixel {
+    use super::*;
+    use nxrt_engine::application::{ApplicationModel, Argument, Inputs, TensorEntry};
+    use nxrt_model_io::program;
+    use nxrt_session::Tensor as Native;
+    fn control(mut request: Inputs, key: &str, n: i64) -> Result<Inputs> {
+        request.insert(key.into(), scalar(n)?);
+        Ok(request)
+    }
+    fn scalar(n: i64) -> Result<Argument> {
+        Ok(Argument::Tensor(Native::from_i64(&[], &[n])?))
+    }
+    fn noise(b: usize, h: usize, w: usize) -> Result<Argument> {
+        Ok(Argument::Tensor(Native::from_f32(
+            &[b, 3, h, w],
+            &unet::data(b * 3 * h * w),
+        )?))
+    }
+    fn seed() -> Result<Argument> {
+        Ok(Argument::Tensor(Native::from_raw(
+            nxrt_ir::DataType::Uint64,
+            vec![],
+            &42u64.to_le_bytes(),
+        )?))
+    }
+    fn pixel_product(path: &Path, options: TokenPipelineOptions) -> Result<program::Product> {
+        let DiffusersExport::Program(product) =
+            crate::import_diffusers(path, Arc::new(Admission), options)?
+        else {
+            panic!("expected DDIM programs")
+        };
+        check_components(&product);
+        Ok(*product)
+    }
+    fn open_pixel(
+        path: &Path,
+        options: TokenPipelineOptions,
+        entry: &str,
+    ) -> Result<ApplicationModel> {
+        let product = pixel_product(path, options)?;
+        let out = path.join("package");
+        program::write(&product, &out, ModelFormat::Binary, WeightExport::External)?;
+        let moved = path.join("moved");
+        fs::rename(out, &moved)?;
+        let select = || TensorEntry::Program(entry.into());
+        let mut direct =
+            ApplicationModel::from_product(&product, Default::default(), Some(select()))?;
+        drop(product);
+        let mut projected = ApplicationModel::open_tensors(
+            &moved,
+            Default::default(),
+            TensorEntry::Projection(entry.into()),
+        )?;
+        let mut reopened = ApplicationModel::open_tensors(&moved, Default::default(), select())?;
+        let request = || -> Result<Inputs> {
+            Ok(if entry == "seeded" {
+                [("seed".into(), seed()?)].into()
+            } else {
+                [("noise".into(), noise(1, 2, 2)?)].into()
+            })
+        };
+        assert_eq!(
+            direct.run(request()?)?["image"].to_vec_f32(),
+            reopened.run(request()?)?["image"].to_vec_f32()
+        );
+        assert_eq!(
+            direct.run(request()?)?["image"].to_vec_f32(),
+            projected.run(request()?)?["rgb_nchw_01"].to_vec_f32()
+        );
+        Ok(reopened)
+    }
+    #[test]
+    fn step_defaults_do_not_specialize_graphs() -> Result<()> {
+        let root = unet::pixel_checkpoint();
+        let export = |steps| -> Result<_> {
+            let mut options = media_options(NoiseInput::Supplied, 1, steps);
+            options.latent_height = None;
+            options.latent_width = None;
+            let product = pixel_product(root.path(), options)?;
+            let mut doc = product.metadata().unwrap().declaration().document().clone();
+            for program in doc.programs.values_mut() {
+                assert_eq!(
+                    program.inputs.get_mut("steps").unwrap().default.take(),
+                    Some(nxrt_metadata::program::Scalar::Number(steps.into()))
                 );
-        let outputs = engine.run_pipeline_outputs(request)?;
-        let pixels = outputs.aggregate("image").unwrap().to_vec_f32()?;
-        assert_eq!(pixels.len(), expected.len());
-        for (x, y) in pixels.iter().zip(expected) {
-            assert!((x - y).abs() < 2e-5, "{steps} steps: {x} vs {y}");
+            }
+            let dir = tempdir()?;
+            program::write(
+                &product,
+                dir.path().join("pkg").as_path(),
+                ModelFormat::Binary,
+                WeightExport::ByName,
+            )?;
+            let mut graphs = std::collections::BTreeMap::new();
+            for file in fs::read_dir(dir.path().join("pkg/portable"))? {
+                let file = file?;
+                if file.path().extension().is_some_and(|ext| ext == "onnx") {
+                    graphs.insert(file.file_name(), fs::read(file.path())?);
+                }
+            }
+            assert_eq!(graphs.len(), product.components().count());
+            Ok((doc, graphs))
+        };
+        let (a, x) = export(2)?;
+        let (b, y) = export(7)?;
+        assert_eq!(a, b);
+        assert!(x == y);
+        Ok(())
+    }
+    #[test]
+    fn pixel_velocity_ddim_reuses_zero_snr_grid_across_requests() -> Result<()> {
+        let root = unet::pixel_checkpoint();
+        let path = root.path();
+        let config = "scheduler/scheduler_config.json";
+        let mut cfg: Value = read_json(&path.join(config), Limits::default())?;
+        cfg["prediction_type"] = json!("v_prediction");
+        cfg["timestep_spacing"] = json!("trailing");
+        cfg["rescale_betas_zero_snr"] = json!(true);
+        write(path, config, cfg);
+        let mut options = media_options(NoiseInput::Supplied, 1, 3);
+        options.latent_height = None;
+        options.latent_width = None;
+        let mut engine = open_pixel(path, options, "supplied")?;
+        // Diffusers 0.44.0 UNet2DModel and DDIMScheduler with identical weights and noise.
+        for (steps, expected) in [
+            (
+                1,
+                [
+                    0.6236666, 0.6005523, 0.5543236, 0.5476075, 0.5618129, 0.5386986, 0.5749959,
+                    0.6196041, 0.5163575, 0.5593709, 0.5879766, 0.6403975,
+                ],
+            ),
+            (
+                3,
+                [
+                    0.562058, 0.542318, 0.4925974, 0.4957964, 0.5227787, 0.5030388, 0.5647505,
+                    0.6328738, 0.5064384, 0.5751919, 0.6269494, 0.7094092,
+                ],
+            ),
+        ] {
+            let pixels = engine.run(
+                [
+                    ("steps".into(), scalar(steps)?),
+                    ("noise".into(), noise(1, 2, 2)?),
+                ]
+                .into(),
+            )?["image"]
+                .to_vec_f32();
+            assert_eq!(pixels.len(), expected.len());
+            for (x, y) in pixels.iter().zip(expected) {
+                assert!((x - y).abs() < 2e-5, "{steps} steps: {x} vs {y}");
+            }
         }
+        Ok(())
     }
-    Ok(())
-}
 
-// Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
-// Parameters and initial noise use the same independent unet::data sequence.
-#[test]
-fn pixel_ddim_reuses_rectangular_batches_and_checks_both_noise_paths() -> Result<()> {
-    let root = unet::pixel_checkpoint();
-    let path = root.path();
-    let mut cfg: Value = read_json(&path.join("unet/config.json"), Limits::default())?;
-    cfg["sample_size"] = json!([2, 4]);
-    write(path, "unet/config.json", cfg);
-    let mut o = media_options(NoiseInput::Supplied, 1, 3);
-    o.latent_height = None;
-    o.latent_width = None;
-    o.max_output_pixels = 16;
-    let mut engine = package(path, import_diffusers(path, Arc::new(Admission), o)?)?;
-    let request =
-        || PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])));
-    let scalar = |n| Tensor::from_slice_i64(&[n], &[]);
-    let seeded = || -> Result<_> {
-        Ok(request().with_input(
-            "seed",
-            Tensor::from_raw_bytes(
-                42u64.to_le_bytes().to_vec(),
-                &[],
-                nxrt_model_io::DataType::Uint64,
-            )?,
-        ))
-    };
-    let supplied = |b, h, w| -> Result<_> {
-        Ok(request().with_input(
-            "noise",
-            Tensor::from_slice_f32(&unet::data((b * 3 * h * w) as usize), &[b, 3, h, w])?,
-        ))
-    };
-    let mut render = |req| -> Result<_> {
-        let result = engine.run_pipeline_outputs(req)?;
-        let image = result.aggregate("image").unwrap();
-        Ok((image.shape().to_vec(), image.to_vec_f32()?))
-    };
-    let baseline = render(seeded()?)?;
-    assert_eq!(baseline.0, [1, 3, 2, 4]);
-    let (shape, pixels) = render(supplied(2, 2, 4)?.with_input("steps", scalar(2)?))?;
-    assert_eq!(shape, [2, 3, 2, 4]);
-    // Diffusers 0.35.2 UNet2DModel and DDIMScheduler, eta=0, two steps.
-    let expected = [
-        0.4092446, 0.4155304, 0.4362841, 0.454383, 0.4410944, 0.4380248, 0.4589167, 0.49486,
-        0.516932, 0.5102172, 0.5318112, 0.5633933, 0.6021702, 0.6187212, 0.6345563, 0.6775404,
-        0.6347648, 0.6582924, 0.6791282, 0.3779159, 0.4091767, 0.449347, 0.4633049, 0.4810664,
-        0.4970001, 0.5001478, 0.5165762, 0.5357614, 0.5300341, 0.5213226, 0.5392644, 0.5782671,
-        0.605477, 0.5952343, 0.611571, 0.6441531, 0.6890099, 0.7031003, 0.3776816, 0.4215061,
-        0.3837038, 0.4023435, 0.4223854, 0.461148, 0.4958395, 0.5364664, 0.5537659, 0.5777078,
-    ];
-    for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
-        assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
-    }
-    let resized = seeded()?
-        .with_input("batch", scalar(2)?)
-        .with_input("width", scalar(2)?)
-        .with_input("height", scalar(4)?);
-    assert_eq!(render(resized)?.0, [2, 3, 4, 2]);
-    for invalid in [
-        seeded()?.with_input("width", scalar(3)?),
-        seeded()?.with_input("batch", scalar(3)?),
-        seeded()?.with_input("height", scalar(i64::MAX)?),
-        supplied(1, 2, 3)?,
-        supplied(3, 2, 4)?,
-        supplied(2, 2, 4)?.with_input("batch", scalar(1)?),
-        supplied(1, 2, 4)?.with_input("height", scalar(4)?),
-    ] {
-        assert!(render(invalid).is_err());
-    }
-    assert_eq!(render(seeded()?)?, baseline);
-    Ok(())
-}
-
-#[test]
-fn native_pixel_ddim_matches_three_steps() -> Result<()> {
-    let mut comparisons = References::default();
-    let root = unet::pixel_checkpoint();
-    let build = |max_pixels| {
+    // Diffusers 0.35.2 UNet2DModel + DDIMScheduler with eta zero.
+    // Parameters and initial noise use the same independent unet::data sequence.
+    #[test]
+    fn pixel_ddim_reuses_rectangular_batches_and_checks_both_noise_paths() -> Result<()> {
+        let root = unet::pixel_checkpoint();
+        let path = root.path();
+        let mut cfg: Value = read_json(&path.join("unet/config.json"), Limits::default())?;
+        cfg["sample_size"] = json!([2, 4]);
+        write(path, "unet/config.json", cfg);
         let mut o = media_options(NoiseInput::Supplied, 1, 3);
-        o.max_output_pixels = max_pixels;
         o.latent_height = None;
         o.latent_width = None;
-        import_diffusers(root.path(), Arc::new(Admission), o)
-    };
-    assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
-    let mut engine = package(root.path(), build(16)?)?;
-    let req = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(vec![]),
-        options: Default::default(),
-    })
-    .with_input(
-        "noise",
-        Tensor::from_slice_f32(&unet::data(48), &[1, 3, 4, 4])?,
-    );
-    let pixels = engine
-        .run_pipeline_outputs(req)?
-        .aggregate("image")
-        .unwrap()
-        .to_vec_f32()?;
-    let expected: [f32; 48] = [
-        0.4241205, 0.4326029, 0.4552293, 0.4709548, 0.4481823, 0.434053, 0.4513472, 0.4941622,
-        0.5108666, 0.4877875, 0.5032236, 0.5500063, 0.5882061, 0.5690123, 0.585703, 0.6361669,
-        0.6877962, 0.6765006, 0.6992031, 0.3626865, 0.3905492, 0.3918034, 0.4046992, 0.4691792,
-        0.4605827, 0.4576351, 0.4701819, 0.5418413, 0.5588345, 0.5728776, 0.5907669, 0.6524848,
-        0.5926533, 0.6169192, 0.639303, 0.6874529, 0.693655, 0.728619, 0.3672829, 0.4039911,
-        0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
-    ];
-    assert_eq!(pixels.len(), expected.len());
-    comparisons.compare(&pixels, &expected, 2e-5, format_args!("pixel"));
-    let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
-    cfg["attention_head_dim"] = json!(3);
-    write(root.path(), "unet/config.json", cfg);
-    assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
-    comparisons.finish()
-}
+        o.max_output_pixels = 16;
+        let mut draw = open_pixel(path, o, "seeded")?;
+        let mut supplied_model = ApplicationModel::open_tensors(
+            &path.join("moved"),
+            Default::default(),
+            TensorEntry::Program("supplied".into()),
+        )?;
+        let seeded = || -> Result<Inputs> { Ok([("seed".into(), seed()?)].into()) };
+        let supplied =
+            |b, h, w| -> Result<Inputs> { Ok([("noise".into(), noise(b, h, w)?)].into()) };
+        assert!(draw.run(Inputs::new()).is_err());
+        let mut both = seeded()?;
+        both.insert("noise".into(), noise(1, 2, 4)?);
+        assert!(draw.run(both).is_err());
+        let mut render = |req: Inputs| -> Result<_> {
+            let model = if req.contains_key("seed") {
+                &mut draw
+            } else {
+                &mut supplied_model
+            };
+            let result = model.run(req)?;
+            let image = &result["image"];
+            Ok((image.shape.to_vec(), image.to_vec_f32()))
+        };
+        let baseline = render(seeded()?)?;
+        assert_eq!(baseline.0, [1, 3, 2, 4]);
+        let (shape, pixels) = render(control(supplied(2, 2, 4)?, "steps", 2)?)?;
+        assert_eq!(shape, [2, 3, 2, 4]);
+        // Diffusers 0.35.2 UNet2DModel and DDIMScheduler, eta=0, two steps.
+        let expected = [
+            0.4092446, 0.4155304, 0.4362841, 0.454383, 0.4410944, 0.4380248, 0.4589167, 0.49486,
+            0.516932, 0.5102172, 0.5318112, 0.5633933, 0.6021702, 0.6187212, 0.6345563, 0.6775404,
+            0.6347648, 0.6582924, 0.6791282, 0.3779159, 0.4091767, 0.449347, 0.4633049, 0.4810664,
+            0.4970001, 0.5001478, 0.5165762, 0.5357614, 0.5300341, 0.5213226, 0.5392644, 0.5782671,
+            0.605477, 0.5952343, 0.611571, 0.6441531, 0.6890099, 0.7031003, 0.3776816, 0.4215061,
+            0.3837038, 0.4023435, 0.4223854, 0.461148, 0.4958395, 0.5364664, 0.5537659, 0.5777078,
+        ];
+        for (i, (x, y)) in pixels.into_iter().zip(expected).enumerate() {
+            assert!((x - y).abs() < 2e-5, "pixel {i}: {x} vs {y}");
+        }
+        let mut resized = seeded()?;
+        resized.extend([
+            ("batch".into(), scalar(2)?),
+            ("width".into(), scalar(2)?),
+            ("height".into(), scalar(4)?),
+        ]);
+        assert_eq!(render(resized)?.0, [2, 3, 4, 2]);
+        for invalid in [
+            control(seeded()?, "width", 3)?,
+            control(seeded()?, "batch", 3)?,
+            control(seeded()?, "height", i64::MAX)?,
+            supplied(1, 2, 3)?,
+            supplied(3, 2, 4)?,
+            control(supplied(2, 2, 4)?, "batch", 1)?,
+            control(supplied(1, 2, 4)?, "height", 4)?,
+        ] {
+            assert!(render(invalid).is_err());
+        }
+        assert_eq!(render(seeded()?)?, baseline);
+        Ok(())
+    }
 
+    #[test]
+    fn native_pixel_ddim_matches_three_steps() -> Result<()> {
+        let mut comparisons = References::default();
+        let root = unet::pixel_checkpoint();
+        let build = |max_pixels| {
+            let mut o = media_options(NoiseInput::Supplied, 1, 3);
+            o.max_output_pixels = max_pixels;
+            o.latent_height = None;
+            o.latent_width = None;
+            pixel_product(root.path(), o)
+        };
+        assert!(build(15).err().unwrap().to_string().contains("16 pixels"));
+        let product = build(16)?;
+        let mut engine = ApplicationModel::from_product(
+            &product,
+            Default::default(),
+            Some(TensorEntry::Program("supplied".into())),
+        )?;
+        let pixels = engine.run([("noise".into(), noise(1, 4, 4)?)].into())?["image"].to_vec_f32();
+        let expected: [f32; 48] = [
+            0.4241205, 0.4326029, 0.4552293, 0.4709548, 0.4481823, 0.434053, 0.4513472, 0.4941622,
+            0.5108666, 0.4877875, 0.5032236, 0.5500063, 0.5882061, 0.5690123, 0.585703, 0.6361669,
+            0.6877962, 0.6765006, 0.6992031, 0.3626865, 0.3905492, 0.3918034, 0.4046992, 0.4691792,
+            0.4605827, 0.4576351, 0.4701819, 0.5418413, 0.5588345, 0.5728776, 0.5907669, 0.6524848,
+            0.5926533, 0.6169192, 0.639303, 0.6874529, 0.693655, 0.728619, 0.3672829, 0.4039911,
+            0.4039049, 0.4379884, 0.4487959, 0.489456, 0.5170358, 0.5760858, 0.5997909, 0.6239861,
+        ];
+        assert_eq!(pixels.len(), expected.len());
+        comparisons.compare(&pixels, &expected, 2e-5, format_args!("pixel"));
+        let mut cfg: Value = read_json(&root.path().join("unet/config.json"), Limits::default())?;
+        cfg["attention_head_dim"] = json!(3);
+        write(root.path(), "unet/config.json", cfg);
+        assert!(format!("{:#}", build(16).err().unwrap()).contains("head"));
+        comparisons.finish()
+    }
+}
 // Diffusers 0fe91f0, time and position IDs follow each pipeline convention.
 // Every parameter and each input tensor starts its own flow::weights sequence.
 #[test]

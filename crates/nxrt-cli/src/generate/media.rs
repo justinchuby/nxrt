@@ -99,6 +99,27 @@ pub(crate) struct MediaArgs {
     height: Option<i64>,
 }
 
+fn read_media_tensor(
+    path: &Path,
+    key: &str,
+    flag: &str,
+    contract: &nxrt_metadata::TensorContract,
+) -> Result<Value> {
+    let tensor = nxrt_model_io::read_safetensors_input(
+        std::fs::File::open(path).with_context(|| format!("open {flag} {}", path.display()))?,
+        key,
+        contract,
+        256 * 1024 * 1024,
+    )
+    .with_context(|| format!("load {flag} {}", path.display()))?;
+    let samples = tensor.as_slice_f32()?;
+    ensure!(
+        !samples.is_empty() && samples.iter().all(|x| x.is_finite()),
+        "{flag} requires nonempty finite FP32 values"
+    );
+    Ok(tensor)
+}
+
 fn control<'a>(
     spec: &'a WorkflowSpec,
     role: impl Into<Option<Role>>,
@@ -197,6 +218,73 @@ impl MediaArgs {
         Ok(Some(n as i64))
     }
 
+    fn image_inputs(&self) -> Result<nxrt_engine::application::Inputs> {
+        use nxrt_engine::application::{Argument, Inputs, Tensor};
+        ensure!(
+            self.class_label.is_empty()
+                && self.control_image.is_empty()
+                && self.mask_image.is_empty()
+                && self.source_image.is_empty()
+                && self.source_latent.is_none()
+                && self.strength.is_none()
+                && self.negative_prompt.is_none()
+                && self.guidance_scale.is_none()
+                && self.t5_tokens.is_none()
+                && self.frames.is_none()
+                && self.output_frames.is_none()
+                && self.decode_batch_size.is_none()
+                && self.audio_samples.is_none()
+                && self.audio_seconds.is_none()
+                && self.start_sample.is_none(),
+            "unconditional RGB generation accepts --seed or --noise and optional --steps, --batch, --width and --height"
+        );
+        let mut inputs = Inputs::new();
+        if let Some(path) = &self.noise {
+            let contract = nxrt_metadata::TensorContract::new(
+                "float32",
+                [
+                    Dim::Symbol("batch".into()),
+                    Dim::Fixed(3),
+                    Dim::Symbol("height".into()),
+                    Dim::Symbol("width".into()),
+                ],
+            );
+            let noise = read_media_tensor(path, "noise", "--noise", &contract)?;
+            let shape = noise
+                .shape()
+                .iter()
+                .copied()
+                .map(usize::try_from)
+                .collect::<Result<Vec<_>, _>>()?;
+            let data = noise.as_slice_f32()?;
+            inputs.insert(
+                "noise".into(),
+                Argument::Tensor(Tensor::from_f32(&shape, data)?),
+            );
+        } else {
+            let seed = self.seed.context("provide --seed or --noise")?;
+            inputs.insert(
+                "seed".into(),
+                Argument::Tensor(Tensor::from_raw(
+                    DataType::Uint64,
+                    vec![],
+                    &seed.to_le_bytes(),
+                )?),
+            );
+        }
+        for (key, n) in [
+            ("steps", self.steps),
+            ("width", self.width),
+            ("height", self.height),
+            ("batch", self.batch),
+        ] {
+            if let Some(n) = n {
+                inputs.insert(key.into(), Argument::Tensor(Tensor::from_i64(&[], &[n])?));
+            }
+        }
+        Ok(inputs)
+    }
+
     fn bind(
         &self,
         spec: &WorkflowSpec,
@@ -220,19 +308,7 @@ impl MediaArgs {
                 continue;
             };
             let name = declared.with_context(|| format!("workflow does not accept {flag}"))?;
-            let tensor = nxrt_model_io::read_safetensors_input(
-                std::fs::File::open(path)
-                    .with_context(|| format!("open {flag} {}", path.display()))?,
-                key,
-                &spec.inputs[name].contract,
-                256 * 1024 * 1024,
-            )
-            .with_context(|| format!("load {flag} {}", path.display()))?;
-            let samples = tensor.as_slice_f32()?;
-            ensure!(
-                !samples.is_empty() && samples.iter().all(|x| x.is_finite()),
-                "{flag} requires nonempty finite FP32 values"
-            );
+            let tensor = read_media_tensor(path, key, flag, &spec.inputs[name].contract)?;
             request = request.with_input(name, tensor);
         }
         if let Some(name) = control(spec, None, "class_labels")? {
@@ -385,7 +461,67 @@ pub(super) fn render(
         path.display()
     );
     let start = Instant::now();
-    let mut engine = Engine::from_dir(model, load_config(args)?)?;
+    let config = load_config(args)?;
+    if let Some(inspection) = nxrt_model_io::program::Inspection::discover(
+        model,
+        Default::default(),
+        &config.onnx_load_limits,
+    )? {
+        use nxrt_engine::application::{ApplicationModel, TensorEntry};
+        media_prompt(prompt, false)?;
+        let options = &args.media_generation;
+        playback_rate(path, false, options.fps)?;
+        let entry = args
+            .workflow
+            .as_deref()
+            .unwrap_or(if options.noise.is_some() {
+                "supplied"
+            } else {
+                "seeded"
+            });
+        let view = inspection
+            .declaration()
+            .document()
+            .interfaces
+            .get(entry)
+            .with_context(|| {
+                format!("select an image projection with --workflow, missing {entry}")
+            })?;
+        ensure!(
+            view.outputs
+                .as_ref()
+                .is_some_and(|outputs| outputs.contains_key("rgb_nchw_01")),
+            "projection {entry} must expose rgb_nchw_01 for PNG output"
+        );
+        let mut app = ApplicationModel::prepare_program(
+            inspection,
+            config,
+            Some(TensorEntry::Projection(entry.into())),
+        )?;
+        profile.phase("model load", start.elapsed());
+        let start = Instant::now();
+        let result = app.run(options.image_inputs()?)?;
+        profile.phase("program", start.elapsed());
+        let rgb = result
+            .get("rgb_nchw_01")
+            .context("projection omitted rgb_nchw_01")?;
+        let shape = rgb
+            .shape
+            .iter()
+            .copied()
+            .map(i64::try_from)
+            .collect::<Result<Vec<_>, _>>()?;
+        let values = rgb.try_as_slice_f32().context("expected FP32 RGB output")?;
+        write_rgb(
+            path,
+            shape,
+            values,
+            nxrt_metadata::PixelValueRange::ZeroToOne,
+            false,
+        )?;
+        return profiling.emit(&mut profile);
+    }
+    let mut engine = Engine::from_dir(model, config)?;
     profile.execution_provider = engine.execution_provider_status();
     profile.decode_backend = Some(decode_backend_name(engine.decode_backend()).to_string());
     profile.phase("model load", start.elapsed());
@@ -525,9 +661,22 @@ fn write_images(
     range: nxrt_metadata::PixelValueRange,
     video: bool,
 ) -> Result<()> {
-    let mut shape = image.shape().to_vec();
+    write_rgb(
+        path,
+        image.shape().to_vec(),
+        image.as_slice_f32()?,
+        range,
+        video,
+    )
+}
+fn write_rgb(
+    path: &Path,
+    mut shape: Vec<i64>,
+    values: &[f32],
+    range: nxrt_metadata::PixelValueRange,
+    video: bool,
+) -> Result<()> {
     let count = usize::try_from(*shape.first().context("missing image batch axis")?)?;
-    let values = image.as_slice_f32()?;
     ensure!(
         count > 0 && !values.is_empty() && values.len().is_multiple_of(count),
         "invalid image batch {shape:?}"
@@ -554,6 +703,25 @@ mod tests {
     use super::*;
     use nxrt_metadata::{LiteralValue, ScalarValue, TensorContract, WorkflowBuilder};
 
+    #[test]
+    fn image_projection_binds_only_explicit_controls() -> Result<()> {
+        use nxrt_engine::application::Argument;
+        let mut args = MediaArgs::default();
+        assert!(args.image_inputs().is_err());
+        args.seed = Some(u64::MAX);
+        args.height = Some(6);
+        let inputs = args.image_inputs()?;
+        assert_eq!(inputs.len(), 2);
+        assert!(
+            matches!(&inputs["seed"],Argument::Tensor(t) if t.dtype==DataType::Uint64 && t.shape.is_empty())
+        );
+        assert!(
+            matches!(&inputs["height"],Argument::Tensor(t) if t.dtype==DataType::Int64 && t.shape.is_empty())
+        );
+        args.audio_samples = Some(4);
+        assert!(args.image_inputs().is_err());
+        Ok(())
+    }
     #[test]
     fn explicit_noise_resolves_alias_and_excludes_seed() -> Result<()> {
         use clap::Parser;
