@@ -1182,9 +1182,9 @@ and MLP arms agreed exactly. Each of the six timed arms reproduced its
 checked warmup in all 20 trials. Mixed codecs exercised both whole-graph and
 per-route validation with a successful same-session retry after invalid IDs.
 
-This establishes projection correctness for fixed synthetic inputs. The
-separate skipped-route prefill/decode discrepancy below, fusion ablation
-and application performance still need independent evidence.
+This establishes projection correctness for fixed synthetic inputs. See the
+separate skipped-route prefill/decode check below. Fusion ablation and
+application performance still need independent evidence.
 
 ### Drift routed GGUF calls (#6928 P3 P5)
 
@@ -1212,13 +1212,55 @@ Use the `gguf_tests` array and plugin environment in
 on the same session and returned the expected 24 × SiLU(1). The ordinary
 packed route test still rejects −1. No external weights are required.
 
-The 40-token Q4_K test keeps its original cross-kernel 1e-5 normalized
-tolerance on ordinary routes. For skipped routes each kernel also
-matches its own zero-coefficient control exactly, including a fully
-skipped token. A separate comparison between binned and single-token
-execution on the skipped fixture reached 2.2144e-5 normalized difference
-at token 15, column 12 (−238.79207 versus −238.79738). Cross-kernel
-parity at 1e-5 remains open for this case.
+### Drift Q4_K grouped accumulation (#6928 P5)
+
+The 40-token fixture exposed cancellation at token 15, column 12 when
+only one expert contributed. The scalar FP64 result was −238.79664742.
+Binned prefill produced −238.79207 and single-token decode −238.79738.
+This exceeded the 1e-5 cross-kernel bound even though each path matched
+its own zero-coefficient control exactly.
+
+The grouped SwiGLU shader now accumulates the low and high 32-value
+sub-blocks of each Q4_K pair independently in FP32. This halves the
+dependent matrix accumulation length. Add the two sums once before
+the activation and leave the down projection and decode unchanged.
+The existing Metal CI test
+`metal_v5_q4k_grouped_prefill_matches_single_token_decode` unpacks
+the blocks independently and computes both projections, SiLU, down
+and weighted sum in scalar FP64. It checks all 2,880 values per case
+against the same 1e-5 bound and retains both exact masking controls.
+
+| Routes | Prefill vs decode | Prefill vs FP64 | Decode vs FP64 |
+| --- | ---: | ---: | ---: |
+| Ordinary | 1.525e-6 | 1.476e-6 | 7.422e-7 |
+| Skipped | 5.346e-6 | 2.297e-6 | 3.049e-6 |
+
+Values are upper bounds on maximum normalized error on virtual Apple
+Metal. Reproduce with the Drift backend library set and tracing disabled.
+
+```sh
+tq run cargo test --locked --release -p nxrt-ep-drift --lib -- \
+  --ignored --exact --nocapture \
+  drift::tests::decoder_block::metal_v5_q4k_grouped_prefill_matches_single_token_decode
+```
+
+For the full Qwen4 checkpoint, repeat the 17-token command above with
+`--benchmark 2 10 1` in A B B A order. Use release Drift libraries from
+`35646fdae` (A) and the split accumulator change (B), the same Native
+probe, mapped weights and a shared Metal pipeline cache. The 96 rows
+including warmups all passed the independent 248,320-logit check with
+matching argmax. Each arm repeated its own bytes at both positions.
+All four processes claimed one 5,166-node partition.
+
+| Arm | Prefill medians by process (ms) | Decode medians by process (ms) | Pooled prefill / decode (ms) | Max absolute error prefill / decode |
+| --- | --- | --- | --- | --- |
+| A | 64.14, 65.51 | 8.00, 8.24 | 64.85 / 8.19 | 2.552e-5 / 1.652e-5 |
+| B | 64.52, 64.99 | 8.18, 8.01 | 64.80 / 8.05 | 2.909e-5 / 1.884e-5 |
+
+Each pooled median uses 20 measured rows. The split fixes the synthetic
+cancellation case. Full-model errors rose slightly within tolerance.
+The direction of the timing difference reversed between pairs, so this
+short prompt does not establish a speedup or long-context equivalence.
 
 ### Drift runtime registrations and direct replay (P2, P3, P5, P7)
 
