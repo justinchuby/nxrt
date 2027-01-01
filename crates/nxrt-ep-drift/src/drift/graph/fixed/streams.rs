@@ -245,12 +245,24 @@ impl nxrt_ep_api::registry::KernelSpec for SliceKernel {
             return false;
         }
         let row = |id| {
-            let shape = activation(g, id)?;
-            let (&width, prefix) = shape.split_last()?;
-            (prefix.iter().all(|&d| d == 1) && width > 0).then_some(width)
+            if g.try_value(id)?.dtype() != DataType::Float32 {
+                return None;
+            }
+            let [1, 1, rows, width] = tensor(g, id).ok()?.shape() else {
+                return None;
+            };
+            (rows > 0 && width > 0 && rows.checked_mul(width).is_some()).then_some((rows, width))
         };
-        // Lane zero always reads a complete float4 immediately after the head.
-        matches!((row(p.input),row(p.normalized),row(p.gate)),(Some(src),Some(head),Some(4)) if head.is_multiple_of(4) && head.checked_add(4).is_some_and(|end|end<=src))
+        let (Some((rows, src)), Some((head_rows, width)), Some((gate_rows, 4))) =
+            (row(p.input), row(p.normalized), row(p.gate))
+        else {
+            return false;
+        };
+        // Lane zero reads the gate immediately after the head of its row.
+        rows == head_rows
+            && rows == gate_rows
+            && width % 4 == 0
+            && width.checked_add(4).is_some_and(|end| end <= src)
     }
 }
 
