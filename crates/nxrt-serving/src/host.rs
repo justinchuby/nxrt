@@ -62,6 +62,18 @@ impl Retire for nxrt_memory_governor::pressure::WorkspaceTicket {
 }
 
 impl Residents {
+    fn install<T: Send + 'static>(self: &Arc<Self>, owner: T) -> Result<Lease<T>> {
+        let generation = Arc::new(Generation {
+            owner: Mutex::new(Some(owner)),
+            retiring: AtomicBool::new(false),
+        });
+        self.track(generation.clone())?;
+        Ok(Arc::new(ClientInterest {
+            host: Arc::downgrade(self),
+            generation,
+        }))
+    }
+
     fn track(&self, entry: Arc<dyn Retire>) -> Result<()> {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         ensure!(
@@ -236,10 +248,10 @@ impl Selected {
     ) -> Result<String> {
         self.selection.buffered_audio_interface(format)
     }
-    async fn install<T: Send + 'static>(
+    async fn prepare<T: Send + 'static>(
         self,
-        prepare: impl FnOnce(Selection) -> Result<T> + Send + 'static,
-    ) -> Result<Lease<T>> {
+        prepare: impl FnOnce(Selection, &Arc<Residents>) -> Result<T> + Send + 'static,
+    ) -> Result<T> {
         let host = self
             .host
             .upgrade()
@@ -247,18 +259,37 @@ impl Selected {
         let pending = host.begin()?;
         tokio::task::spawn_blocking(move || {
             let _pending = pending;
-            let generation = Arc::new(Generation {
-                owner: Mutex::new(Some(prepare(self.selection)?)),
-                retiring: AtomicBool::new(false),
-            });
-            host.track(generation.clone())?;
-            Ok(Arc::new(ClientInterest {
-                host: self.host,
-                generation,
-            }))
+            prepare(self.selection, &host)
         })
         .await
         .context("model preparation worker stopped")?
+    }
+
+    async fn install<T: Send + 'static>(
+        self,
+        prepare: impl FnOnce(Selection) -> Result<T> + Send + 'static,
+    ) -> Result<Lease<T>> {
+        self.prepare(move |selection, host| host.install(prepare(selection)?))
+            .await
+    }
+
+    /// Prepare independent text owners from one pinned package. Failure
+    /// retires every owner built by this call before returning.
+    pub async fn text_workers(self, count: std::num::NonZeroUsize) -> Result<Vec<PreparedModel>> {
+        self.prepare(move |selection, host| {
+            let factory = Arc::new(selection.text_worker_factory()?);
+            let mut workers = Vec::new();
+            for _ in 0..count.get() {
+                let factory = factory.clone();
+                let runner = StreamRunner::prepare(
+                    move || Ok(FiniteModel::Text(Box::new(factory.build_worker()?))),
+                    None,
+                )?;
+                workers.push(PreparedModel(host.install(runner)?));
+            }
+            Ok(workers)
+        })
+        .await
     }
 
     pub async fn finite(self) -> Result<PreparedModel> {
@@ -364,10 +395,7 @@ impl PreparedModel {
     /// Assemble text and encode the selected audio interface on the resident owner.
     pub async fn render_audio(
         &self,
-        input: String,
-        instructions: String,
-        interface: String,
-        max_bytes: usize,
+        request: nxrt_engine::application::text::AudioRender,
     ) -> Result<nxrt_engine::EncodedAudio> {
         self.0
             .with(move |worker| {
@@ -375,7 +403,7 @@ impl PreparedModel {
                     let FiniteModel::Text(model) = model else {
                         bail!("select a text assembly contract before rendering audio")
                     };
-                    model.render_audio(&input, &instructions, &interface, max_bytes)
+                    model.render_audio(request)
                 })
             })
             .await

@@ -69,10 +69,9 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
         "prompt_tokens", ir.DataType.INT64, ["batch", "sequence"]
     )
 
-    ramp = constant(
-        "ramp",
-        (np.arange(SAMPLES, dtype=np.float32) / SAMPLES).reshape(1, 1, SAMPLES),
-    )
+    # Register the immutable waveform table for sharing across worker sessions.
+    table = (np.arange(SAMPLES, dtype=np.float32) / SAMPLES).reshape(1, 1, SAMPLES)
+    ramp = ir.Value(name="ramp", const_value=ir.tensor(table, name="ramp"))
     mean_scale = constant("mean_scale", np.array(0.001, dtype=np.float32))
     two_pi = constant("two_pi", np.array(TWO_PI, dtype=np.float32))
     channel_shift = constant("channel_shift", np.array(0.5, dtype=np.float32))
@@ -104,7 +103,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
     )
 
     # Channel 0: 0.5 * sin(2*pi * (ramp + mean)).
-    phase0 = node("Add", [ramp.outputs[0], mean_col.outputs[0]], "phase0")
+    phase0 = node("Add", [ramp, mean_col.outputs[0]], "phase0")
     angle0 = node("Mul", [phase0.outputs[0], two_pi.outputs[0]], "angle0")
     sin0 = node("Sin", [angle0.outputs[0]], "sin0")
     channel0 = node("Mul", [sin0.outputs[0], amplitude0.outputs[0]], "channel0")
@@ -125,7 +124,6 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
     audio.outputs[0].shape = ir.Shape(["batch", CHANNELS, SAMPLES])
 
     nodes = [
-        ramp,
         mean_scale,
         two_pi,
         channel_shift,
@@ -162,6 +160,7 @@ def _build_vocoder(path: Path, *, dual_output: bool) -> None:
         [prompt_tokens],
         outputs,
         nodes=nodes,
+        initializers=[ramp],
         opset_imports={"": 29},
         name="tiny_speech_wav_vocoder",
     )

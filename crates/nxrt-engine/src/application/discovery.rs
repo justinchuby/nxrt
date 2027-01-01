@@ -944,6 +944,16 @@ impl Selection {
     }
 
     pub fn prepare_text(self) -> Result<TextModel> {
+        let (binding, assembly, target) = self.text_parts()?;
+        TextModel::new(binding, assembly, target)
+    }
+
+    pub fn text_worker_factory(self) -> Result<text::TextWorkerFactory> {
+        let (binding, assembly, target) = self.text_parts()?;
+        text::TextWorkerFactory::new(binding, assembly, target)
+    }
+
+    fn text_parts(self) -> Result<(TextInterface, super::ProgramAssembly, super::TensorEntry)> {
         ensure!(
             self.descriptor().contract == text::ID,
             "select a text assembly interface"
@@ -955,7 +965,7 @@ impl Selection {
         else {
             bail!("select an available text assembly interface")
         };
-        binding.bind(assembly, target)
+        Ok((binding, assembly, target))
     }
 
     pub fn prepare_entailment(self) -> Result<EntailmentModel> {

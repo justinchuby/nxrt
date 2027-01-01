@@ -98,12 +98,12 @@ impl StepRegistry {
             let candidate = active(&live, host).and_then(|()| reg.provider.resolve(parameters));
             bindings.choices.insert(
                 key.clone(),
-                Choice {
+                Arc::new(Choice {
                     contract: host.clone(),
                     parameters: parameters.clone(),
                     candidate,
                     live,
-                },
+                }),
             );
         }
         bindings
@@ -126,9 +126,9 @@ struct Choice {
 }
 
 /// Immutable per-declaration snapshot shared by inspection and preparation.
-#[derive(Default)]
+#[derive(Clone, Default)]
 pub struct StepBindings {
-    choices: Names<Choice>,
+    choices: Names<Arc<Choice>>,
     // Only interfaces validated by the inspecting host for this declaration.
     pub(crate) adapters: Vec<Interface>,
     disabled: std::collections::BTreeSet<String>,

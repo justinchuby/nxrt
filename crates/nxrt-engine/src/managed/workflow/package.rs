@@ -152,6 +152,18 @@ impl ManagedLoadOptions {
         governor: &crate::EngineResources,
         capacity: NonZeroUsize,
     ) -> Result<Self> {
+        Self::native_worker(
+            governor,
+            config.onnx_load_limits,
+            Self::effective_capacity(config, capacity),
+        )
+    }
+
+    pub(crate) fn native_worker(
+        governor: &crate::EngineResources,
+        limits: OnnxLoadLimits,
+        capacity: NonZeroUsize,
+    ) -> Result<Self> {
         let cpu = Arc::new(
             nxrt_ep_cpu::CpuExecutionProvider::initialized_with_resources(
                 governor.managed_cpu_memory_resources(Default::default())?,
@@ -167,9 +179,9 @@ impl ManagedLoadOptions {
             resources: ExecutionProviderOrder::new(cpu).into(),
             allocator,
             scope,
-            limits: config.onnx_load_limits,
+            limits,
             mapping_admission: Some(governor.mapping_admission()),
-            capacity: Self::effective_capacity(config, capacity),
+            capacity,
             owners: Default::default(),
         })
     }
