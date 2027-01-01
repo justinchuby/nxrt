@@ -63,7 +63,11 @@ Keep stricter packed storage and immutable ownership requirements local.
 
 Keep all Device rewrite modes and pass order in `closed::Profile`.
 Exercise each private rule through the production list with exact
-disablement and ONNX reload of cooperating calls. Count capability
+disablement and independent ONNX reload of both arms. Preserve public
+port order and check the surviving private calls against the active mode.
+Use the same mask eligibility contract for proposals, graph claims and
+kernel binding. Aggregate recording requires a converted mask.
+Count capability
 proposals separately from successful Device compilation and execution.
 
 Advertise only Device-local controls through the optional strict plugin

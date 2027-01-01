@@ -113,7 +113,6 @@ pub(crate) fn select(
 
 /// Keep registration order and mode precedence identical in the Linux
 /// provider and the host-only proposal / wire tests.
-#[cfg(any(target_os = "linux", feature = "fusion-ablation"))]
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Profile {
     Disabled,
@@ -158,10 +157,10 @@ impl Profile {
                 Box::new(residual_rms::Fuse),
                 Box::new(cache_attention::Fuse),
             ],
-            Self::Masked => vec![Box::new(cache_attention::MaskedFuse)],
+            Self::Masked => vec![Box::new(cache_attention::MaskedFuse(self))],
             Self::Aggregate => vec![
                 Box::new(rotary_phase::Fuse),
-                Box::new(cache_attention::MaskedFuse),
+                Box::new(cache_attention::MaskedFuse(self)),
                 Box::new(residual_rms::Fuse),
                 Box::new(swiglu::Fuse),
                 Box::new(recurrent_region::paired_q8::Fuse),
@@ -174,4 +173,4 @@ impl Profile {
 #[cfg(all(test, feature = "fusion-ablation"))]
 mod controls;
 #[cfg(all(test, feature = "fusion-ablation"))]
-pub(crate) use controls::check_ablation;
+pub(crate) use controls::{check_ablation, check_profile_ablation};

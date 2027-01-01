@@ -2,7 +2,7 @@
 //! applied rewrites, even if their wire forms pass independent admission.
 use super::{DOMAIN, Graph, Profile};
 use crate::{cache_attention, fusion::Rules, recurrent_region, residual_rms, rotary_phase, swiglu};
-use nxrt_ir::graph_rewrite::DeviceClosedReplacement;
+use nxrt_ir::{ValueId, graph_rewrite::DeviceClosedReplacement};
 use nxrt_optimizer::ablation::{Ablation, Fusion};
 use std::collections::BTreeSet;
 
@@ -48,8 +48,17 @@ fn device_profiles_cover_exactly_the_private_catalog() {
 }
 
 pub(crate) fn check_ablation(graph: &Graph, rule: Fusion, expected: usize) {
+    check_profile_ablation(graph, rule, |_| expected);
+}
+
+pub(crate) fn check_profile_ablation(
+    graph: &Graph,
+    rule: Fusion,
+    expected: impl Fn(Profile) -> usize,
+) {
     let mut found = false;
     for profile in PROFILES {
+        let expected = expected(profile);
         let on = Ablation::default().observed().with_registry(Rules::RULES);
         let off = on.staged().without_exact([rule.clone()]);
         let baseline = profile.controlled(&on);
@@ -58,20 +67,21 @@ pub(crate) fn check_ablation(graph: &Graph, rule: Fusion, expected: usize) {
         let mut remaining = disabled.iter();
         // Replay the whole ordered profile. The Q8 FFN contract also
         // needs the residual calls emitted before the paired projection.
-        let mut accepted = Vec::new();
-        let mut claimed = BTreeSet::new();
+        let mut active = Vec::new();
+        let mut control = Vec::new();
         for pass in baseline {
             let proposals = pass.closed_device_replacements(graph).unwrap();
             if pass.name() == rule.key().1 {
                 assert_eq!(proposals.len(), expected, "{profile:?}");
 
-                found = true;
+                found |= expected > 0;
             } else {
                 let other = remaining.next().unwrap();
                 assert_eq!(pass.name(), other.name());
                 let alternate = other.closed_device_replacements(graph).unwrap();
                 assert_eq!(proposals.len(), alternate.len());
-                for (a, b) in proposals.iter().zip(alternate) {
+                for (a, b) in proposals.iter().zip(&alternate) {
+                    assert_eq!(a.packed_members, b.packed_members);
                     assert_eq!(a.region.source_nodes, b.region.source_nodes);
                     assert_eq!(a.region.replacement.op_type, b.region.replacement.op_type);
                     assert_eq!(a.region.replacement.inputs(), b.region.replacement.inputs());
@@ -80,19 +90,13 @@ pub(crate) fn check_ablation(graph: &Graph, rule: Fusion, expected: usize) {
                         b.region.replacement.outputs()
                     );
                 }
+                control.extend(alternate);
             }
-            for proposal in proposals {
-                let members = &proposal.region.source_nodes;
-                if members.iter().any(|id| claimed.contains(id)) {
-                    assert_ne!(pass.name(), rule.key().1, "target was shadowed");
-                    continue;
-                }
-                claimed.extend(members.iter().copied());
-                accepted.push(proposal);
-            }
-        }
-        if present {
-            check_wire(graph.clone(), accepted);
+            active.extend(
+                proposals
+                    .into_iter()
+                    .map(|p| (p, pass.name() == rule.key().1)),
+            );
         }
         assert!(remaining.next().is_none());
         for (policy, enabled) in [(&on, true), (&off, false)] {
@@ -108,18 +112,67 @@ pub(crate) fn check_ablation(graph: &Graph, rule: Fusion, expected: usize) {
                 assert!(!report.contains_key(&rule));
             }
         }
+        if present {
+            // Disabling one rule can expose a later candidate. Resolve
+            // ownership independently, then decode both serialized plans.
+            drop((disabled, on, off));
+            let enabled_plan = check_wire(graph.clone(), profile, active);
+            let disabled_plan = check_wire(
+                graph.clone(),
+                profile,
+                control.into_iter().map(|p| (p, false)),
+            );
+            assert_eq!(
+                enabled_plan != disabled_plan,
+                expected != 0,
+                "{profile:?} {rule:?}"
+            );
+        }
     }
     assert!(found);
 }
 
-fn check_wire(mut g: Graph, proposals: Vec<DeviceClosedReplacement>) {
-    let count = proposals.len();
-    let groups = proposals
-        .into_iter()
-        .map(|p| (p.region.source_nodes, p.region.replacement))
-        .collect();
-    g.ensure_opset_import(DOMAIN, 1);
-    g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct Call {
+    op: String,
+    inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+}
+
+// Compare names rather than arena IDs. Keep repeated and absent slots.
+fn signature(g: &Graph) -> Vec<Call> {
+    let name = |v: &Option<ValueId>| v.map(|id| g.value(id).name.clone().unwrap());
+    let mut calls = g
+        .nodes()
+        .values()
+        .filter(|n| n.domain() == DOMAIN)
+        .map(|n| Call {
+            op: n.op_type.clone(),
+            inputs: n.inputs().iter().map(name).collect(),
+            outputs: n.outputs().iter().map(name).collect(),
+        })
+        .collect::<Vec<_>>();
+    calls.sort_unstable();
+    calls
+}
+
+fn check_wire(
+    mut g: Graph,
+    profile: Profile,
+    proposals: impl IntoIterator<Item = (DeviceClosedReplacement, bool)>,
+) -> Vec<Call> {
+    let mut claimed = BTreeSet::new();
+    let mut groups = Vec::new();
+    for (p, target) in proposals {
+        let members = p.region.source_nodes;
+        if members.iter().any(|id| claimed.contains(id)) {
+            assert!(!target, "target was shadowed");
+            continue;
+        }
+        claimed.extend(members.iter().copied());
+        groups.push((members, p.region.replacement));
+    }
+    // Name the original values before either arm removes intermediates.
     for (i, id) in g
         .values()
         .keys()
@@ -129,18 +182,41 @@ fn check_wire(mut g: Graph, proposals: Vec<DeviceClosedReplacement>) {
     {
         g.value_mut(id).set_name(Some(format!("v{i}")));
     }
+    let ports = |graph: &Graph| {
+        let names = |ids: &[ValueId]| {
+            ids.iter()
+                .map(|&id| graph.value(id).name.clone().unwrap())
+                .collect::<Vec<_>>()
+        };
+        (names(graph.inputs()), names(graph.outputs()))
+    };
+    let public = ports(&g);
+    let count = groups.len();
+    if count != 0 {
+        g.ensure_opset_import(DOMAIN, 1);
+        g.replace_node_groups(groups, &g.outputs().iter().copied().collect());
+    }
     g.validate().unwrap();
+    assert_eq!(ports(&g), public);
+    let expected = signature(&g);
+    assert_eq!(expected.len(), count);
     let bytes = nxrt_loader::encode_model(&nxrt_loader::Model::new(&g)).unwrap();
     drop(g);
     let graph = nxrt_loader::load_model_ir_bytes(&bytes, &Default::default()).unwrap();
-    let mut observed = 0;
+    drop(bytes);
+    graph.validate().unwrap();
+    assert_eq!(ports(&graph), public);
+    let observed = signature(&graph);
+    assert_eq!(observed, expected);
     for node in graph.nodes().values().filter(|n| n.domain() == DOMAIN) {
         assert!(!node.has_runtime_artifact());
         let v = graph.effective_opset(node).unwrap();
         assert_eq!(v, 1);
         if cache_attention::is_mask_conversion(node) {
+            assert!(cache_attention::eligible(profile, node));
             cache_attention::check_conversion(&graph, node, v).unwrap();
         } else if cache_attention::matches(node) {
+            assert!(cache_attention::eligible(profile, node));
             cache_attention::check_node(&graph, node, v).unwrap();
         } else if recurrent_region::paired_q8::matches(node) {
             recurrent_region::paired_q8::check(&graph, node, v).unwrap();
@@ -154,7 +230,6 @@ fn check_wire(mut g: Graph, proposals: Vec<DeviceClosedReplacement>) {
             assert!(swiglu::matches(node));
             swiglu::check_node(&graph, node, v).unwrap();
         }
-        observed += 1;
     }
-    assert_eq!(observed, count);
+    observed
 }
