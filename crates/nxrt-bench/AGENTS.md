@@ -70,7 +70,10 @@ For checkpoint comparisons, identify the requested plugin and report the
 actual compiled partition count separately. Preserve the plan for inspection.
 A nonempty claim alone cannot establish full-device execution. Compare every
 logit on identical histories and record cross-reference failures even when
-the selected tokens agree.
+the selected tokens agree. For repeated two-step plugin checkpoints use
+`compare_checkpoint_logits.py --benchmark-plugin PROVIDER`. Validate
+warmups as well as measured steps. Exclude warmup time and withhold
+timing summaries when any row fails.
 
 For a GGUF FP32 reference, explicitly request both FP32 packed activation
 arithmetic and FP32 KV storage. Record the requested policy separately

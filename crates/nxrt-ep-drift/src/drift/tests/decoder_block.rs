@@ -11777,6 +11777,7 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
         for j in 0..width {
             let a = actual[t * width + j];
             let b = expected[t * width + j];
+            assert!(a.is_finite() && b.is_finite());
             let rel = (a - b).abs() / (1.0 + b.abs());
             if rel > max_rel {
                 max_rel = rel;
@@ -11784,11 +11785,10 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
             }
         }
     }
-    let tensor_ops = metal_device()?.supports_tensor_ops()?;
-    let tol = if tensor_ops { 1.5e-2 } else { 1e-5 };
+    let tol = 1e-5;
     assert!(
         max_rel < tol,
-        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} (tol={tol}, tensor_ops={tensor_ops}) at tok={} col={} got={} exp={} (routes={:?})",
+        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} (tol={tol}) at tok={} col={} got={} exp={} (routes={:?})",
         worst.0,
         worst.1,
         worst.2,

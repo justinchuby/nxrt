@@ -1048,6 +1048,62 @@ preserve the arithmetic of a standalone row. Measured FP32 prefill fell
 29% from B to C but still took 16% longer than A. Decode increased 3.9%
 relative to A. There is no demonstrated speedup on the default path.
 
+### Qwen4 repeated plugin checkpoints (#6928 P5)
+
+The 17-token prompt crosses Drift's 16-token grouped Q4_K threshold.
+On the original path all four trials chose the correct tokens (2, 258),
+yet 43,727 prefill and 22,311 decode values per trial failed the existing
+absolute and relative tolerances (both 0.0002). Changing only the grouped
+tile selection to FP32 eliminated the discrepancies. The removed tensor
+kernels rounded activations and reconstructed weights to half before
+accumulating. Keep expert binning and the FP32 SIMD kernels. The Metal
+test `metal_v5_q4k_grouped_prefill_matches_single_token_decode` now uses
+the same normalized error bound of 1e-5 on every device.
+
+Use the release probe and verified three-shard Qwen4-35B-A3B Q4_K_M
+checkpoint above. Set B to the release directory and MODEL to shard one.
+Use the Metal backend from #7129 via NXRT_ML_DRIFT_BACKEND_LIBRARY.
+Set EP, MODE and LIB to ml_drift, mapped and the Drift plugin, or mlx,
+none and the MLX plugin. Run each pair in a fresh output directory.
+
+```sh
+export RAYON_NUM_THREADS=4 OMP_NUM_THREADS=4 VECLIB_MAXIMUM_THREADS=4
+refs=docs/validation/2026-12-05-qwen4-full-native
+check_prompt() {
+    ref=$1
+    shift
+    out=$(mktemp -d)
+    tq run "$B/examples/native_checkpoint_probe" --benchmark 1 3 1 \
+        --packed-activation-arithmetic float32 --kv-storage float32 \
+        --plugin "$LIB" "$EP" "$MODE" "$MODEL" "$out/run" 51539607552 "$@" \
+        >"$out/stdout" || return 1
+    python3 scripts/compare_checkpoint_logits.py --benchmark-plugin "$EP" \
+        --reference-dir "$refs/$ref" --native-prefix "$out/run" \
+        --native-stdout "$out/stdout" --out "$out/result.json"
+}
+check_prompt reference 16 100 200 300
+check_prompt reference-17-eos 32 100 200 300 400 248044 500 600 700 800 900 \
+    1000 1100 1200 1300 1400 1500 248044
+```
+
+On Apple M5 Ultra (Virtual), each row below passed all 248,320 logits
+at both positions including warmup. The second input repeats the final
+prompt ID. Per-position bytes repeated across all four runs. Wall
+medians exclude load and warmup. Drift compiled one partition with
+5,166 nodes. MLX compiled 324 with 4,629 nodes and left 362 packed
+projection nodes outside. These are different placements.
+
+| Plugin | Tokens | Max absolute error prefill / decode | Median ms prefill / decode |
+| --- | ---: | --- | --- |
+| Drift | 3 | 3.434e-5 / 2.790e-5 | 15.51 / 9.29 |
+| Drift | 17 | 2.552e-5 / 1.652e-5 | 69.43 / 8.70 |
+| MLX | 3 | 3.100e-5 / 2.647e-5 | 501.06 / 447.85 |
+| MLX | 17 | 2.778e-5 / 2.385e-5 | 1271.88 / 465.00 |
+
+Treat the errors as rounded upper bounds. The failed path cannot serve
+as an equal-accuracy performance control. These two-step checks establish
+neither sustained default throughput nor per-rule ablation.
+
 ### Small dense Engine checkpoints
 
 [The dense check](../../scripts/check_dense_checkpoint.py) verifies the

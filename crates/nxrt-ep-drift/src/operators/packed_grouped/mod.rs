@@ -564,7 +564,6 @@ pub(crate) fn emit_graph(
         let width = extent(down_meta.shape()[1])?;
         let down_bytes = expert_bytes(down_meta);
         let routes_val = routes.as_ref().expect("routes prepared");
-        let tensor_ops = graph.supports_tensor_ops()?;
         let tile_m = 32usize;
         let max_tiles = layout.groups + (rows as usize) / tile_m;
         let bin_source =
@@ -587,17 +586,11 @@ pub(crate) fn emit_graph(
         let sorted = &binned[0];
         let tiles = &binned[1];
 
-        let (swiglu_source, swiglu_col_tiles) = if tensor_ops {
-            (
-                shader::q4k_swiglu_grouped_m4_32x64(bytes, layout.n, layout.k),
-                (layout.n as u32).div_ceil(64),
-            )
-        } else {
-            (
-                shader::q4k_swiglu_grouped_32x32(bytes, layout.n, layout.k),
-                (layout.n as u32).div_ceil(32),
-            )
-        };
+        // This operator admits only FP32 arithmetic. Accumulating in FP32
+        // cannot recover bits lost by staging activations or decoded Q4_K
+        // values in half tiles, even on devices with tensor operations.
+        let swiglu_source = shader::q4k_swiglu_grouped_32x32(bytes, layout.n, layout.k);
+        let swiglu_col_tiles = (layout.n as u32).div_ceil(32);
         let hidden = unsafe {
             graph.shader(
                 &swiglu_source,
@@ -614,11 +607,7 @@ pub(crate) fn emit_graph(
             )
         }?;
 
-        let down_source = if tensor_ops {
-            shader::q4k_down_grouped_m4_32x64(down_bytes, width as usize, layout.n)
-        } else {
-            shader::q4k_down_grouped_32x64(down_bytes, width as usize, layout.n)
-        };
+        let down_source = shader::q4k_down_grouped_32x64(down_bytes, width as usize, layout.n);
         let down_rows = unsafe {
             graph.shader(
                 &down_source,

@@ -5,6 +5,7 @@ Follow the repository [`RULES.md`](../../RULES.md) (especially Rule 7: Separatio
 ## Owns
 - Check the exact domain and schema version of Native expert projections. Exercise the private call through the loaded plugin with full claims and numerical checks.
 - Offer synchronous typed convolution and whole-chain compilation to explicit in-process Rust callers. Keep intermediate signals inside the graph and export chronological histories at the requested cut. Reuse the backend and shader from tensor execution. Keep history publication, placement and fallback outside Drift.
+- Preserve packed activation arithmetic through tile staging. For FP32 Q4_K expert projections keep both activations and reconstructed weights in FP32. Check grouped prefill against single-token execution with one tolerance across devices and include a prompt crossing the 16-token threshold.
 - Match GGUF and projection patterns before `region_defaults` supplies literal ONNX attributes for region fusion. Convert privately to opset 29. Keep physical input/output counts because kernel selection can depend on arity.
 - MLDrift-backed graph-compiling dynamic plugin EP (`metal` / `opencl` / `opengl_es` / `webgpu`) lowering claimed ONNX subgraphs to MLDrift executables.
 - Drift-owned ordinary Host backing shared with its control-flow and portable compact-row leaves.

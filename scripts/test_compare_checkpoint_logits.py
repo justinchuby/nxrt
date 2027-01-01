@@ -1,10 +1,10 @@
 import hashlib
 import importlib.util
 import json
-from pathlib import Path
 import struct
 import tempfile
 import unittest
+from pathlib import Path
 
 spec = importlib.util.spec_from_file_location('checkpoint_compare', Path(__file__).with_name('compare_checkpoint_logits.py'))
 compare = importlib.util.module_from_spec(spec)
@@ -59,6 +59,50 @@ class ComparisonAcceptance(unittest.TestCase):
             self.native.update(requested_plugin=name, compiled_plugin_partitions=count)
             with self.assertRaises(ValueError):
                 self.run_comparison()
+
+    def test_benchmark_requires_claims_and_identical_teacher_forced_history(self):
+        policy = {"provider": "native", "placement": "plugin", "requested_plugin": "sample",
+                  "context_ceiling": 16, "gguf_kv_storage": "float32",
+                  "gguf_packed_activation_preference": "float32"}
+        plan = {**policy, "scope": "actual_compiled_native_graph_before_forward",
+                "load_wall_s": 1.0, "benchmark": [1, 1, 1], "planned_prompt_ids": [1, 2], "planned_prompt_len": 2,
+                "planned_teacher_forced_id": 2, "plugin_partitions": [{"nodes": [{"op": "Add"}]}]}
+        load = {**policy, "phase": "load", "compiled_plugin_partitions": 1, "prompt_ids": [1, 2],
+                "prompt_len": 2, "greedy_feedback": False, "warmups": 1, "runs": 1, "decode_steps": 1,
+                "wall_s": 1.0}
+        events = [load]
+        for run in range(2):
+            for step in range(2):
+                path = Path(f"{self.prefix}.run{run}.step{step}.f32")
+                path.write_bytes(self.row(step).read_bytes())
+                events.append({"phase": ("prefill", "decode")[step], "run": run, "step": step,
+                               "warmup": run == 0, "vocab": 3, "input_tokens": 2 - step,
+                               "past": 2 + step, "input_id": 2 if step else None,
+                               "logits": str(path), "greedy": 1 - step,
+                               "wall_s": 3.0 if run == 0 else 0.001})
+
+        def check():
+            self.prefix.with_suffix(".plan.json").write_text(json.dumps(plan))
+            self.stdout.write_text("\n".join(map(json.dumps, events)))
+            return compare.run(self.ref, self.prefix, self.stdout, 0.0002, 0.0002, "sample")
+
+        self.assertEqual(check()["median_ms"], {"prefill": 1.0, "decode": 1.0})
+        for record, key, value in [(load, "compiled_plugin_partitions", 0),
+                                   (plan, "plugin_partitions", [{"nodes": []}]),
+                                   (plan, "gguf_kv_storage", "float16"),
+                                   (events[-1], "input_id", 1), (events[1], "warmup", False),
+                                   (events[-1], "logits", events[2]["logits"])]:
+            with self.subTest(key=key):
+                previous = record[key]
+                record[key] = value
+                with self.assertRaises(ValueError):
+                    check()
+                record[key] = previous
+        # A wrong nonwinning logit in the warmup invalidates the timing.
+        Path(events[1]["logits"]).write_bytes(struct.pack("<3f", 0.1, 1., -2.))
+        result = check()
+        self.assertIsNone(result["median_ms"])
+        self.assertEqual([r["failed_values"] for r in result["rows"]], [1, 0, 0, 0])
 
     def test_discrepancy_counts_actual_failed_value(self):
         self.row(0).write_bytes(struct.pack('<3f', 0.1, 1., -2.))
