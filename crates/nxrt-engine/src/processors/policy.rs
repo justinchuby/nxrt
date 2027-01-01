@@ -357,6 +357,29 @@ impl TokenSelector {
         ))
     }
 
+    /// Only a dense, unprocessed greedy row can be reduced without
+    /// materializing writable scores or notifying a processor.
+    pub(crate) fn borrows_scores(&self) -> bool {
+        self.options.greedy
+            && self.sampler.is_none()
+            && self.chain.is_empty()
+            && self.inventory.contiguous_prefix_len() >= self.width
+    }
+
+    pub(crate) fn select_borrowed(&self, row: &[f32]) -> Result<(TokenId, bool)> {
+        ensure!(self.borrows_scores(), "selection requires writable logits");
+        ensure!(
+            row.len() == self.width && !row.is_empty(),
+            "invalid logits width"
+        );
+        ensure!(
+            row.iter().all(|v| v.is_finite()),
+            "nonfinite score for a defined token"
+        );
+        let token = crate::sampling::sample_greedy(row);
+        Ok((token, self.options.eos_token_ids.contains(&token)))
+    }
+
     /// Process the last valid row in place. Returns the selected ID and
     /// whether it terminates generation, before any model cursor advances.
     pub fn select(
