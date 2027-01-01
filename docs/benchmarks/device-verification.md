@@ -1167,3 +1167,49 @@ In the separate final GPU trace, 96 warm single-token BF16 drafts
 measured 1.344 ms median and 1.378 ms p95. At the observed greedy
 rates, reaching 180 ordinary and 200 MTP tok/s would require saving
 another 1.05 and 0.71 ms per generated token respectively.
+
+### Published recurrent state with one downstream reader
+
+Repeat the [dependent token transition](#dependent-token-transitions)
+test on M5 Ultra. Compare 59cf8ff1f with the updated plugin.
+Use the same [chat profiles and prompts](qwen4-sampling.md) without
+speculation. Set `NXRT_DEVICE_TOKEN_LOOP=2` on both builds. A state
+that is also a graph output can retain its flat layout if its sole
+reader accepts that layout as the past state. Each transition still
+has independent storage for its published state.
+
+For the timing diagnostic set `NXRT_DRIFT_METAL_TIMING=1` and request
+32 greedy tokens. Each of the 24 warm requests uses 15 two-step calls
+and one final single-token call after the prompt. The table covers only
+the 360 paired calls. GPU timing excludes host work. Graph run time
+includes the wait for completion.
+
+| Median per pair | Before | After |
+| --- | ---: | ---: |
+| Metal graph nodes | 1,214 | 1,153 |
+| Output copy dispatches | 61 | 0 |
+| Command submissions | 10 | 10 |
+| GPU ms | 12.238 | 11.712 |
+| Encoding ms | 0.561 | 0.473 |
+| Graph run ms | 12.724 | 12.157 |
+
+Turn off timing and restore 96 tokens. Report 12 warm Function medians
+for each profile, alternating with Inline. Times are in ms.
+
+| Profile | Before → after tok/s | First publication | Total |
+| --- | ---: | ---: | ---: |
+| Greedy | 147.43 → 154.11 | 50.13 → 48.31 | 694.86 → 664.65 |
+| Thinking | 137.31 → 144.49 | 94.92 → 94.89 | 787.32 → 752.44 |
+| Non-thinking | 138.18 → 138.10 | 90.48 → 90.46 | 778.28 → 778.35 |
+
+Each profile matched its original IDs and publication sizes. In separate
+12-token traces, thinking used 120 warm paired calls with no output copy
+dispatches plus 24 single calls. Non-thinking with the presence penalty
+used 264 single calls and no pairs. Its throughput difference was within
+the variation of repeated samples.
+
+With the updated plugin and the loop disabled, greedy measured 151.56
+tok/s, 42.93 ms to first publication and 669.87 ms total. Pairing saved
+5.22 ms overall but delayed first publication by 5.38 ms. The window
+remains opt-in. A separate 32-token connected greedy MTP trace at cap
+three still had five output copy dispatches on the 1,731-node graph.

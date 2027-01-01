@@ -1,5 +1,40 @@
 //! Discover physical tensor layouts and compatible projections.
 use super::*;
+
+// A published state can also feed the next transition. Both endpoints
+// must accept the flat wire. Keep the logical layout for other readers.
+fn published_state(graph: &Graph, id: ValueId, subgroup: bool) -> bool {
+    if !graph.value(id).is_graph_output() {
+        return false;
+    }
+    let uses = graph.uses(id);
+    let [(reader, 3)] = uses.as_slice() else {
+        return uses.is_empty();
+    };
+    let next = graph.node(*reader);
+    if !graph.subgraphs().is_empty() || !next.overload.is_empty() || next.has_runtime_artifact() {
+        return false;
+    }
+    let version = graph.effective_opset(next).unwrap_or(0);
+    if crate::causal_conv::matches(next, version) {
+        return graph.value(id).shape().len() == 3;
+    }
+    if !crate::linear_attention::matches(next, version) {
+        return false;
+    }
+    let Some(query) = next.inputs().first().copied().flatten() else {
+        return false;
+    };
+    let (Ok(spec), Ok(query), Ok(state)) = (
+        crate::linear_attention::Spec::parse(next, version),
+        logical_shape(graph, query),
+        logical_shape(graph, id),
+    ) else {
+        return false;
+    };
+    spec.graph_state_wire(&query, &state, subgroup).is_some()
+}
+
 pub(super) fn recurrent_boundary_layouts(
     graph: &Graph,
     subgroup: bool,
@@ -107,7 +142,7 @@ pub(super) fn recurrent_boundary_layouts(
             let present = valid_gather
                 .map(|(_, gather_out, ..)| gather_out)
                 .or_else(|| node.outputs().get(1).copied().flatten())
-                .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
+                .filter(|&id| published_state(graph, id, subgroup));
             for id in past.into_iter().chain(present) {
                 let shape = logical_shape(graph, id)?;
                 if graph.value(id).dtype() == DataType::Float32
@@ -131,7 +166,7 @@ pub(super) fn recurrent_boundary_layouts(
                 .get(1)
                 .copied()
                 .flatten()
-                .filter(|id| graph.outputs().contains(id) && graph.consumers(*id).is_empty());
+                .filter(|&id| published_state(graph, id, subgroup));
             let trajectory_out = node
                 .outputs()
                 .get(2)

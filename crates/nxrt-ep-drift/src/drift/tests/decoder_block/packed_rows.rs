@@ -705,7 +705,6 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
         } else {
             graph
         };
-        let executable = crate::drift::graph::compile(&device, &graph)?;
         let mut values = vec![
             if with_prefix {
                 vec![1., 1000., -1000.]
@@ -718,24 +717,47 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
             vec![0.; length],
             vec![0.; length],
             vec![0.; 4],
+            vec![0.; 4],
         ];
         let inputs = if has_initial_state {
             &[0, 1, 2, 3][..]
         } else {
             &[0, 1, 2][..]
         };
-        host_run(&executable, &mut values, inputs, &[4, 5, 6])?;
-        let (first, second, history): (&[f32], &[f32], [f32; 4]) = match (length, has_initial_state)
-        {
-            (1, false) => (&[3.], &[9.], [0., 0., 1., 3.]),
-            (1, true) => (&[73.], &[109.], [30., 40., 1., 3.]),
-            (2, false) => (&[3., 6.], &[11., 16.], [1., 2., 3., 4.]),
-            (2, true) => (&[73., 106.], &[41., 56.], [1., 2., 3., 4.]),
-            _ => unreachable!(),
-        };
-        assert_eq!(values[4], first);
-        assert_eq!(values[5], second);
-        assert_eq!(values[6], history);
+        let mut graph = graph;
+        for publish in [false, true] {
+            let ports = if publish {
+                graph.add_output(state);
+                &[4, 5, 6, 7][..]
+            } else {
+                &[4, 5, 6][..]
+            };
+            for v in &mut values[4..] {
+                v.fill(f32::NAN);
+            }
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            host_run(&executable, &mut values, inputs, ports)?;
+            let (first, second, history): (&[f32], &[f32], [f32; 4]) =
+                match (length, has_initial_state) {
+                    (1, false) => (&[3.], &[9.], [0., 0., 1., 3.]),
+                    (1, true) => (&[73.], &[109.], [30., 40., 1., 3.]),
+                    (2, false) => (&[3., 6.], &[11., 16.], [1., 2., 3., 4.]),
+                    (2, true) => (&[73., 106.], &[41., 56.], [1., 2., 3., 4.]),
+                    _ => unreachable!(),
+                };
+            assert_eq!(values[4], first);
+            assert_eq!(values[5], second);
+            assert_eq!(values[6], history);
+            if publish {
+                let mut middle = if has_initial_state {
+                    vec![10., 20., 30., 40.]
+                } else {
+                    vec![0.; 4]
+                };
+                middle.extend_from_slice(&[1., 2.][..length]);
+                assert_eq!(values[7], middle[length..]);
+            }
+        }
     }
     Ok(())
 }
