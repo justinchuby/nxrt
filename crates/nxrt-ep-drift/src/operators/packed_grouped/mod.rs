@@ -430,12 +430,16 @@ pub(crate) fn emit_graph(
         [1, 1, extent(facts[0].shape[0])?, extent(layout.k)?],
     )?;
     let bank = graph.reshape(bank, graph_bank_shape(metadata.packed_bytes())?)?;
+    let local_topk = fused_router.is_none()
+        && index_words == 2
+        && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
+    let skip = !local_topk
+        && fused_router.is_none()
+        && nxrt_ir::quantized_grouped::skips_negative_one(node);
     let (mut routes, failed) = if fused_router.is_some() {
         (None, None)
     } else {
         let indices = graph.reshape(indices, [1, 1, 1, rows * index_words])?;
-        let local_topk =
-            index_words == 2 && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
         if local_topk {
             // Local TopK already bounds every expert index and emits the same
             // paired words; its high word is zero. The projection derives token
@@ -480,6 +484,13 @@ pub(crate) fn emit_graph(
             };
             let groups = layout.groups;
             let selections = layout.selections;
+            // Only the exact signed sentinel may bypass the range check.
+            // Compare both words so 0x00000000ffffffff is not mistaken for -1.
+            let skipped = match (skip, index_words) {
+                (true, 2) => "expert == -1 && packed_word[(word + 1) % 4] == -1",
+                (true, _) => "expert == -1",
+                _ => "false",
+            };
             let route_shader = format!(
                 r#"
     MAIN_FUNCTION($0) {{
@@ -497,6 +508,7 @@ pub(crate) fn emit_graph(
         int expert = packed_word[word % 4];
         bool bad = expert < 0 || expert >= {groups};
         if ({index_words} == 2) bad = bad || packed_word[(word + 1) % 4] != 0;
+        bad = bad && !({skipped});
         routes[slot] = bad ? 0 : expert;
         routes[slot + 1] = row / {selections};
         {status_update}
@@ -526,9 +538,6 @@ pub(crate) fn emit_graph(
             (Some(routes[0].clone()), Some(failed))
         }
     };
-    let local_topk = fused_router.is_none()
-        && index_words == 2
-        && topk_index_limit.is_some_and(|limit| limit <= layout.groups);
     let route_row = if fused_router.is_some() || (local_topk && tokens > 1) {
         shader::RouteRow::Selected(layout.selections)
     } else {
@@ -623,11 +632,15 @@ pub(crate) fn emit_graph(
             )
         }?;
 
-        let reduce_source = shader::weighted_mixture_reduce(layout.selections);
+        let reduce_source = shader::weighted_mixture_reduce(layout.selections, skip);
+        let mut reduce_ports = vec![(c"x", &down_rows[0]), (c"coefficients", coefficients)];
+        if skip {
+            reduce_ports.push((c"routes", routes_val));
+        }
         let mixed = unsafe {
             graph.shader(
                 &reduce_source,
-                &[(c"x", &down_rows[0]), (c"coefficients", coefficients)],
+                &reduce_ports,
                 &[(
                     c"output",
                     Tensor::new([1, 1, extent(tokens)?, width], Scalar::F32)?,
@@ -668,6 +681,7 @@ pub(crate) fn emit_graph(
             layout.k,
             route_row,
             sg_per_wg,
+            skip,
             fused_router
                 .as_ref()
                 .map(|fr| (fr.channels, fr.k, fr.floor)),
@@ -680,6 +694,7 @@ pub(crate) fn emit_graph(
             layout.k,
             route_row,
             subgroup,
+            skip,
         )
     } else {
         shader::projection(
@@ -692,7 +707,7 @@ pub(crate) fn emit_graph(
             None,
             route_row,
             subgroup,
-            false,
+            skip,
         )
     };
     let mut ports = vec![(c"x", &activation), (c"weights", &bank)];
@@ -776,6 +791,7 @@ pub(crate) fn emit_graph(
                             bytes,
                             layout.selections,
                             shared_blocks,
+                            skip,
                         ),
                         total_threads,
                     )
@@ -788,12 +804,13 @@ pub(crate) fn emit_graph(
                             bytes,
                             layout.selections,
                             groups,
+                            skip,
                         ),
                         workgroup,
                     )
                 } else {
                     (
-                        shader::down_mixture(down.format(), width as usize, layout.n, bytes),
+                        shader::down_mixture(down.format(), width as usize, layout.n, bytes, skip),
                         32,
                     )
                 };
@@ -850,7 +867,7 @@ pub(crate) fn emit_graph(
             Some(0),
             shader::RouteRow::Output,
             subgroup,
-            false,
+            skip,
         );
         let slices = (width as u32).div_ceil(4);
         let grid = if subgroup {

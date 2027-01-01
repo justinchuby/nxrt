@@ -10137,17 +10137,10 @@ fn check_gguf_local_mul_mat(
         .model_bytes(encode_gguf_model(&Model::new(&graph))?)
         .execution_provider(provider)
         .build()?;
-    let claimed_call = session
-        .graph()
-        .nodes()
-        .values()
-        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes().values())
-        .any(|node| {
-            node.domain() == gguf_functions::DOMAIN
-                && node.op_type == gguf_functions::PACKED_MUL_MAT
-        });
-    assert_eq!(claimed_call, direct);
+    assert_eq!(
+        claimed_gguf_call(&session, gguf_functions::PACKED_MUL_MAT),
+        direct
+    );
     if !direct {
         assert!(
             session
@@ -10255,17 +10248,10 @@ fn check_gguf_local_expert_mlp(
         .model_bytes(model)
         .execution_provider(provider)
         .build()?;
-    let claimed = session
-        .graph()
-        .nodes()
-        .values()
-        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes().values())
-        .any(|node| {
-            node.domain() == nxrt_ir::gguf_functions::DOMAIN
-                && node.op_type == nxrt_ir::gguf_functions::PACKED_EXPERT_MLP
-        });
-    assert_eq!(claimed, direct);
+    assert_eq!(
+        claimed_gguf_call(&session, nxrt_ir::gguf_functions::PACKED_EXPERT_MLP),
+        direct
+    );
     let mut block = [1; 34];
     block[..2].copy_from_slice(&half::f16::ONE.to_le_bytes());
     let bank = Tensor::from_raw(DataType::Uint8, vec![2176], &block.repeat(64))?;
@@ -10273,6 +10259,25 @@ fn check_gguf_local_expert_mlp(
     let x = Tensor::from_f32(shape, &vec![1. / 32.; shape.iter().product()])?;
     let ids = Tensor::from_i64(&[1, 2], &[0, -1])?;
     let mix = Tensor::from_f32(&[1, 2], &[0.75, 0.25])?;
+    if direct {
+        // A low word of all ones is insufficient for a signed INT64 skip.
+        for bad in [-2, 2, i64::from(u32::MAX), 1_i64 << 32] {
+            let invalid = Tensor::from_i64(&[1, 2], &[0, bad])?;
+            assert!(
+                session
+                    .run(&[
+                        ("x", &x),
+                        ("gate", &bank),
+                        ("ids", &invalid),
+                        ("up", &bank),
+                        ("down", &down),
+                        ("mix", &mix),
+                    ])
+                    .is_err(),
+                "accepted invalid route {bad}"
+            );
+        }
+    }
     let y = session.run(&[
         ("x", &x),
         ("gate", &bank),
@@ -10335,8 +10340,6 @@ fn retained_grouped_projection_graph(tokens: usize, selections: usize) -> anyhow
 
 fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> {
     use nxrt_ir::gguf_functions;
-    use nxrt_session::plugin_interop::is_plugin_fused_node;
-
     let (bytes, model) = encode_checked_gguf(graph)?;
     assert!(
         model
@@ -10348,7 +10351,19 @@ fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> 
         .model_bytes(bytes)
         .execution_provider(strict_metal(Arc::new(CpuExecutionProvider::new()?))?)
         .build()?;
-    assert!(session.graph().nodes().values().all(is_plugin_fused_node));
+    let count = session
+        .heterogeneous_plan()
+        .map_or(1, |p| p.partitions.len());
+    assert!(count > 0);
+    for i in 0..count {
+        assert_eq!(
+            session
+                .execution_region(i)
+                .context("missing prepared region")?
+                .provider,
+            "ml_drift"
+        );
+    }
     assert!(
         claimed_gguf_call(&session, gguf_functions::PACKED_DEQUANTIZE),
         "Drift must claim the retained call, not its expanded body"
@@ -10357,13 +10372,44 @@ fn retained_projection_metal(graph: &Graph) -> anyhow::Result<InferenceSession> 
 }
 
 fn claimed_gguf_call(session: &InferenceSession, op: &str) -> bool {
+    claimed_gguf_ops(session).contains(&op)
+}
+
+fn claimed_gguf_ops(session: &InferenceSession) -> Vec<&str> {
+    let verified = |n: &&Node| nxrt_ir::gguf_functions::parse_verified(n).is_some();
+    // The export graph keeps the original calls in a routed session.
+    // Count only verified declarations assigned to an actual Drift executor.
+    if let Some(plan) = session.heterogeneous_plan() {
+        return plan
+            .partitions
+            .iter()
+            .enumerate()
+            .filter(|(i, _)| {
+                session
+                    .execution_region(*i)
+                    .is_some_and(|r| r.provider == "ml_drift")
+            })
+            .flat_map(|(_, part)| part.nodes.iter())
+            .map(|&id| {
+                session
+                    .graph()
+                    .nodes()
+                    .get(id)
+                    .expect("missing assigned source node")
+            })
+            .filter(verified)
+            .map(|n| n.op_type.as_str())
+            .collect();
+    }
     session
         .graph()
         .nodes()
         .values()
         .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|source| source.nodes().values())
-        .any(|node| node.domain() == nxrt_ir::gguf_functions::DOMAIN && node.op_type == op)
+        .flat_map(|body| body.nodes().values())
+        .filter(verified)
+        .map(|n| n.op_type.as_str())
+        .collect()
 }
 
 #[test]
@@ -10562,15 +10608,13 @@ fn check_gguf_local_grouped_projection(
         .model_bytes(bytes)
         .execution_provider(provider)
         .build()?;
-    let claimed = session
-        .graph()
-        .nodes()
-        .values()
-        .filter_map(nxrt_session::plugin_interop::plugin_shape_graph)
-        .flat_map(|body| body.nodes().values())
-        .filter(|node| node.domain() == "pkg.gguf")
-        .count();
-    assert_eq!(claimed, if direct { 2 } else { 0 });
+    let mut calls = claimed_gguf_ops(&session);
+    calls.sort_unstable();
+    if direct {
+        assert_eq!(calls, [ai_ggml::MUL_MAT_ID, ai_ggml::MUL_MAT_ID_SWIGLU]);
+    } else {
+        assert!(calls.is_empty());
+    }
     let block = |code| [0, 60].into_iter().chain([code; 32]).collect::<Vec<_>>();
     let gate = Tensor::from_raw(DataType::Uint8, vec![68], &[block(1), block(2)].concat())?;
     let up = Tensor::from_raw(DataType::Uint8, vec![68], &[block(2), block(3)].concat())?;

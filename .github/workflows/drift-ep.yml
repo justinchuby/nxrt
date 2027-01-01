@@ -260,6 +260,23 @@ jobs:
           cargo test --locked --release -p nxrt-ep-drift --lib -- --ignored --exact "${metal_tests[@]}" \
             | tee drift-artifacts/matrix-input-metal.log
           grep -F "test result: ok. ${#metal_tests[@]} passed; 0 failed" drift-artifacts/matrix-input-metal.log
+          gguf_tests=(
+            gguf_local_mul_mat_cpu
+            gguf_local_mul_mat_metal
+            gguf_local_mul_mat_declined_metal
+            gguf_local_expert_mlp_cpu
+            gguf_local_expert_mlp_slotwise_cpu
+            gguf_local_expert_mlp_metal
+            gguf_local_grouped_projection_cpu
+            gguf_local_grouped_projection_metal
+            ggml_skipped_expert_metal
+            retained_dequantize_empty_routes_with_live_pad_metal
+            retained_dequantize_with_nonlast_topk_metal
+            retained_dequantize_with_skipped_expert_neighbor_metal
+          )
+          cargo test --locked --release -p nxrt-ep-drift --test ggml_projection -- \
+            --include-ignored --exact --test-threads=1 "${gguf_tests[@]}" | tee drift-artifacts/gguf-metal.log
+          grep -F "test result: ok. ${#gguf_tests[@]} passed; 0 failed" drift-artifacts/gguf-metal.log
           runtime_tests=(
             drift::graph::fixed::tests::metal_private_activation_with_packed_head
             drift::graph::fixed::tests::metal_shared_projection_ports_rebind_by_slot

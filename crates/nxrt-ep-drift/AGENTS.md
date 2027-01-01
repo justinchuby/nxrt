@@ -109,6 +109,13 @@ isolate each distinct value once and give each repeated argument its own
 formal input. Require typed admission and a rebind test before extending
 this to another kernel. Preserve distinct outputs and state alias guards.
 
+For routed GGUF sessions, match verified source calls to the prepared
+provider of each partition. Only direct executors expose plugin wrappers
+on the execution graph. Keep ordinary GroupedMatMul routes nonnegative.
+Honor an explicit skipped route only for the exact signed -1 sentinel,
+including both INT64 words. Check compact and binned execution, mixtures,
+invalid route retry and partial 256-element reduction spans.
+
 For terminal packed heads, share matrix geometry checks with emission.
 Preserve exposed logits alongside sampled tokens and keep multi-bank,
 gated and half-bias opportunities in compound selection. Test a reloaded

@@ -11629,6 +11629,10 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
             "mixture_selections".into(),
             Attribute::Int(selections as i64),
         );
+        mlp.attributes.insert(
+            nxrt_ir::quantized_grouped::SKIP_MINUS_ONE.into(),
+            Attribute::Int(1),
+        );
         g.insert_node(mlp);
         g
     };
@@ -11663,70 +11667,14 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
     let s_pg = [p_gate.len()];
     let s_pu = [p_up.len()];
     let s_pd = [p_down.len()];
-    let mut actual = vec![0.0_f32; tokens * width];
-    kernel_batched.execute(
-        &[
-            TensorView::new(
-                DevicePtr(vx.as_ptr().cast()),
-                DataType::Float32,
-                &[tokens, k],
-                &[k as i64, 1],
-                cpu,
-            ),
-            TensorView::new(
-                DevicePtr(p_gate.as_ptr().cast()),
-                DataType::Uint8,
-                &s_pg,
-                &[1],
-                cpu,
-            ),
-            TensorView::new(
-                DevicePtr(vroutes.as_ptr().cast()),
-                DataType::Int64,
-                &[tokens, selections],
-                &[selections as i64, 1],
-                cpu,
-            ),
-            TensorView::new(
-                DevicePtr(p_up.as_ptr().cast()),
-                DataType::Uint8,
-                &s_pu,
-                &[1],
-                cpu,
-            ),
-            TensorView::new(
-                DevicePtr(p_down.as_ptr().cast()),
-                DataType::Uint8,
-                &s_pd,
-                &[1],
-                cpu,
-            ),
-            TensorView::new(
-                DevicePtr(vcoeffs.as_ptr().cast()),
-                DataType::Float32,
-                &[tokens, selections],
-                &[selections as i64, 1],
-                cpu,
-            ),
-        ],
-        &mut [TensorMut::new(
-            DevicePtrMut(actual.as_mut_ptr().cast()),
-            DataType::Float32,
-            &[tokens, width],
-            &[width as i64, 1],
-            cpu,
-        )],
-    )?;
-
-    // Compare every token against single-token decode path.
-    let mut expected = vec![0.0_f32; tokens * width];
-    for t in 0..tokens {
-        kernel_single.execute(
+    let run = |vroutes: &[i64], vcoeffs: &[f32]| -> anyhow::Result<_> {
+        let mut actual = vec![0.0_f32; tokens * width];
+        kernel_batched.execute(
             &[
                 TensorView::new(
-                    DevicePtr(vx[t * k..].as_ptr().cast()),
+                    DevicePtr(vx.as_ptr().cast()),
                     DataType::Float32,
-                    &[1, k],
+                    &[tokens, k],
                     &[k as i64, 1],
                     cpu,
                 ),
@@ -11738,9 +11686,9 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
                     cpu,
                 ),
                 TensorView::new(
-                    DevicePtr(vroutes[t * selections..].as_ptr().cast()),
+                    DevicePtr(vroutes.as_ptr().cast()),
                     DataType::Int64,
-                    &[1, selections],
+                    &[tokens, selections],
                     &[selections as i64, 1],
                     cpu,
                 ),
@@ -11759,22 +11707,82 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
                     cpu,
                 ),
                 TensorView::new(
-                    DevicePtr(vcoeffs[t * selections..].as_ptr().cast()),
+                    DevicePtr(vcoeffs.as_ptr().cast()),
                     DataType::Float32,
-                    &[1, selections],
+                    &[tokens, selections],
                     &[selections as i64, 1],
                     cpu,
                 ),
             ],
             &mut [TensorMut::new(
-                DevicePtrMut(expected[t * width..].as_mut_ptr().cast()),
+                DevicePtrMut(actual.as_mut_ptr().cast()),
                 DataType::Float32,
-                &[1, width],
+                &[tokens, width],
                 &[width as i64, 1],
                 cpu,
             )],
         )?;
-    }
+
+        // Compare every token against single-token decode path.
+        let mut expected = vec![0.0_f32; tokens * width];
+        for t in 0..tokens {
+            kernel_single.execute(
+                &[
+                    TensorView::new(
+                        DevicePtr(vx[t * k..].as_ptr().cast()),
+                        DataType::Float32,
+                        &[1, k],
+                        &[k as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_gate.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pg,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(vroutes[t * selections..].as_ptr().cast()),
+                        DataType::Int64,
+                        &[1, selections],
+                        &[selections as i64, 1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_up.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pu,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(p_down.as_ptr().cast()),
+                        DataType::Uint8,
+                        &s_pd,
+                        &[1],
+                        cpu,
+                    ),
+                    TensorView::new(
+                        DevicePtr(vcoeffs[t * selections..].as_ptr().cast()),
+                        DataType::Float32,
+                        &[1, selections],
+                        &[selections as i64, 1],
+                        cpu,
+                    ),
+                ],
+                &mut [TensorMut::new(
+                    DevicePtrMut(expected[t * width..].as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &[1, width],
+                    &[width as i64, 1],
+                    cpu,
+                )],
+            )?;
+        }
+        Ok((actual, expected))
+    };
+    let (actual, expected) = run(&vroutes, &vcoeffs)?;
     let mut max_rel = 0.0_f32;
     let mut worst = (0usize, 0usize, 0.0_f32, 0.0_f32);
     for t in 0..tokens {
@@ -11799,6 +11807,21 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
         worst.3,
         &vroutes[worst.0 * selections..(worst.0 + 1) * selections],
     );
+    // Compare each reduction order against itself, with the same expert
+    // contributing zero by coefficient instead of by a skipped route.
+    let mut skipped = vroutes.clone();
+    let mut masked = vcoeffs.clone();
+    for t in (0..tokens).step_by(3) {
+        skipped[t * selections + 1] = -1;
+        masked[t * selections + 1] = 0.;
+    }
+    skipped[0] = -1;
+    masked[0] = 0.;
+    let (prefill, decode) = run(&skipped, &vcoeffs)?;
+    let (masked_prefill, masked_decode) = run(&vroutes, &masked)?;
+    assert!(prefill[..width].iter().all(|&v| v == 0.0));
+    assert_eq!(prefill, masked_prefill);
+    assert_eq!(decode, masked_decode);
     Ok(())
 }
 
