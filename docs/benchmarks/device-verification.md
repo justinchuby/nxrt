@@ -257,3 +257,26 @@ MTP rose from 128.73 to 130.53 tokens/s (51.10 ms first publication,
 836 ms). IDs, publication boundaries and counters matched in each
 mode. The throughput differences are small enough to warrant
 remeasurement on other prompts.
+
+## Share rotary coefficient views
+
+On the same M5 Ultra, preserving shared coefficient views at the fusion
+boundary reduced ordinary dispatches from 746 to 596 and three-row
+verification from 1,976 to 1,854. Separate short traces measured
+5.84 ms ordinary, 1.42 ms single-row draft and 12.11 ms verification.
+Changing the earlier 1,976-node verification to 64, 128 and 512
+dispatches per submission measured 12.35, 12.16 and 12.33 ms. Keep
+adaptive scheduling given the small differences.
+
+These 12-pair results include all the changes above. Each mode matched
+its original baseline IDs, publication sizes and counters. Ordinary
+categorical reached EOS at 34 tokens and the other modes produced 96.
+Differences across modes are prompt and length dependent. In particular,
+MTP still trailed ordinary greedy on this prompt.
+
+| Mode | Original tok/s | Current tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Ordinary greedy | 126.53 | 139.14 | 44.76 | 728 |
+| Ordinary categorical | 123.96 | 144.27 | 45.03 | 274 |
+| MTP greedy | 68.74 | 131.76 | 50.80 | 772 |
+| MTP categorical | 64.61 | 122.47 | 50.95 | 827 |
