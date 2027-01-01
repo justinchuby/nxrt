@@ -668,11 +668,14 @@ pub(crate) fn emit_matrix(
         let (tile_m, row_tiles) = projection_rows(rows);
         let slices = columns.div_ceil(4);
         let has_gate = scalar_sigmoid_gate.is_some();
-        let sg_per_slice = if row_tiles > 1 || slices > 256 || blocks < 32 {
+        // With one row tile, splitting deep dots keeps more subgroups
+        // busy on medium-width outputs. Wider outputs and multiple row
+        // tiles already expose independent work without a shared reduction.
+        let sg_per_slice = if row_tiles > 1 || slices > 512 || blocks < 32 {
             1usize
         } else if slices < 128 && blocks >= 256 && builder.supports_x_workgroup(256)? {
             8
-        } else if slices <= 128 && blocks >= 128 && builder.supports_x_workgroup(128)? {
+        } else if blocks >= 128 && builder.supports_x_workgroup(128)? {
             4
         } else if builder.supports_x_workgroup(64)? {
             2
