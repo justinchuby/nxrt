@@ -5041,6 +5041,49 @@ All children exited cleanly with the rebuilt backend. The 56 compiler
 and 56 plugin controls in the standard suite verify numerical behavior
 and selection only. No latency samples were collected.
 
+#### Drift Metal context retention (#6928 P5, P7–P8)
+
+Repeat the four Drift commands above with `--context-memory` and a
+fresh cache directory per sweep. Build the Metal backend from this
+revision. Keep this flag out of timing runs. The script sets
+`NXRT_DRIFT_METAL_CONTEXT_MEMORY` only on diagnostic children.
+
+At successful compilation the independent inference context reports
+its intermediate and constant sizes. In pinned ML Drift a575efa02,
+`MemoryManager::GetIntermediateTensorsSize` sums the shared buffer and
+texture pools after lifetime reuse. `InferenceContext::GetConstantTensorsSize`
+adds task constant arguments to constant tensor sizes. These are logical
+capacities. They exclude external ports, separate staging pools, pipeline
+caches, driver overhead and allocations outside the context. A zero
+does not establish that the operation needs no memory.
+
+The [driver](../../scripts/check_drift_ablation.py) reads context events
+and benchmark records from one pipe. It snapshots live contexts at the
+first result, then attributes only new contexts at the control result.
+The active set must remain unchanged. Reload requires disjoint contexts
+and identical totals. Every context must retire after its last use.
+The retirement event follows destruction of the inference context and
+does not establish when the driver releases physical pages.
+
+Two queued debug sweeps on macOS arm64 with the same fixtures as the
+ordered replay check agreed for every arm of all 190 comparisons. The
+78 independent reloads matched active context counts and both sizes.
+Each cell gives counts with lower / equal / higher active bytes.
+
+| Exact control | Pairs | Intermediate pool | Constants |
+| --- | ---: | ---: | ---: |
+| Source rewrite | 71 | 38 / 26 / 7 | 10 / 55 / 6 |
+| Compiler | 63 | 32 / 25 / 6 | 4 / 59 / 0 |
+| Plugin | 56 | 32 / 16 / 8 | 4 / 52 / 0 |
+
+For TensorScatterPair-linear, source fusion retained 530,464 intermediate
+bytes across one context versus 536,576 across two. Both physical controls
+kept one context and compared 530,464 against 402,432 bytes. DenseSwiGLU-reverse
+compared 34,304 against 2,164,224 for the rewrite, 2,163,200 for the compiler
+and 17,920 for the plugin. Keep these distinct controls separate when
+deciding which dispatches to retain. These first-call snapshots establish
+neither application lifetime peaks nor latency savings.
+
 #### Drift Metal archive lifetime (#6928 P7–P8)
 
 The default-cache failure in the preceding sweep occurred after the

@@ -284,3 +284,8 @@ an index miss. Keep the index and payload in one atomic file and test
 byte-copy deployment. Run `.github/scripts/check_drift_metal_archive.py`
 and require clean child exits after warm reuse. Rust assertions alone
 miss teardown failures.
+
+Keep Metal context memory diagnostics opt-in and separate from timing.
+Check live context identities at each qualifying result, retire the old
+contexts before replay and compare both intermediate and constant bytes.
+Keep pool capacities separate from external ports, driver memory and RSS.
