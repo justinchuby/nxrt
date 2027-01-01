@@ -66,7 +66,7 @@ fn generate_text(
     mut profile: RunProfile,
     show_stats: bool,
 ) -> anyhow::Result<()> {
-    let options = args.sampling.to_options();
+    let options = args.text_options();
 
     let load_started = std::time::Instant::now();
     let engine_config = load_config(&args)?;

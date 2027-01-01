@@ -414,6 +414,13 @@ struct GenerateArgs {
 }
 
 impl GenerateArgs {
+    fn text_options(&self) -> GenerateOptions {
+        GenerateOptions {
+            seed: self.media_generation.seed,
+            ..self.sampling.to_options()
+        }
+    }
+
     /// The prompt to generate from.
     fn take_prompt(&mut self) -> Result<String, String> {
         match (self.prompt_flag.take(), self.prompt_positional.take()) {
@@ -1230,7 +1237,12 @@ mod tests {
                     .chain(extra.iter().copied()),
             )
         };
-        assert!(parse(&["--seed", "42"]).is_err());
+        let Commands::Generate(text) = parse(&["--seed", "42", "--no-greedy"]).unwrap().command
+        else {
+            unreachable!()
+        };
+        assert_eq!(text.text_options().seed, Some(42));
+        assert!(!text.text_options().greedy);
         assert!(parse(&["--output", "a.png", "--steps", "0"]).is_err());
         assert!(parse(&["--output", "a.png", "--stream"]).is_err());
         assert!(parse(&["--output", "a.png", "--temperature", "0.5"]).is_err());

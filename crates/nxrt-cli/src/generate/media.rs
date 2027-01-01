@@ -55,9 +55,9 @@ pub(crate) struct MediaArgs {
         value_name = "PATH"
     )]
     noise: Option<PathBuf>,
-    /// Request-local unsigned 64-bit seed.
-    #[arg(long, requires = "output")]
-    seed: Option<u64>,
+    /// Request-local unsigned 64-bit seed for text sampling or media generation.
+    #[arg(long)]
+    pub(crate) seed: Option<u64>,
     /// First sample per channel of the requested audio window (zero-based).
     #[arg(long, requires="output",value_parser=clap::value_parser!(i64).range(0..))]
     start_sample: Option<i64>,
