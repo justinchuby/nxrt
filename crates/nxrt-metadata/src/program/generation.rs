@@ -11,6 +11,10 @@ pub struct Chat {
     pub template: String,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub tool_template: Option<String>,
+    /// Exact output dialect for tool-aware generation. Ordinary chat may
+    /// supply definitions to a template without interpreting the reply.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub tool_protocol: Option<crate::ToolProtocolDeclaration>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub bos_token: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]

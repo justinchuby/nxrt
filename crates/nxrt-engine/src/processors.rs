@@ -69,6 +69,44 @@ pub(crate) fn build_processor_chain(
     vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
 ) -> anyhow::Result<ProcessorChain> {
+    build_selection_chain(
+        options,
+        tokenizer,
+        if has_custom_sampler {
+            SelectionOwner::Custom
+        } else {
+            SelectionOwner::Engine
+        },
+        decoder,
+        scope,
+        vocabulary,
+        text_execution,
+    )
+}
+
+enum SelectionOwner {
+    Engine,
+    Custom,
+    Program,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ConstraintMode {
+    Normal,
+    ChannelOnly,
+    // V3 reports the stop ID separately and never renders it as text.
+    OmitStop,
+}
+
+fn build_selection_chain(
+    options: &GenerateOptions,
+    tokenizer: Option<&Tokenizer>,
+    owner: SelectionOwner,
+    decoder: Option<std::sync::Arc<crate::publication_decoder::PreparedPublicationDecoder>>,
+    scope: crate::ProcessorAllocationScope,
+    vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
+    text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
+) -> anyhow::Result<ProcessorChain> {
     let text_execution = request_text_execution(text_execution, decoder.as_ref())?;
     anyhow::ensure!(
         options.minimum_indent == 0 || tokenizer.is_some(),
@@ -108,7 +146,7 @@ pub(crate) fn build_processor_chain(
     chain.bind_text_execution(text_execution.clone())?;
     // A temperature-zero stage still runs at its requested position. Only an
     // explicit greedy policy bypasses stochastic warpers before terminal selection.
-    let samples = !options.greedy || has_custom_sampler;
+    let samples = !options.greedy || matches!(owner, SelectionOwner::Custom);
     if !options.effective_preserved_tokens().is_empty() || options.response_projection.is_some() {
         options.validate_preserved_tokens(tokenizer.context("preserved_tokens requires the model tokenizer; provide a tokenizer before requesting special-token output")?)?;
     }
@@ -153,7 +191,13 @@ pub(crate) fn build_processor_chain(
             chain.allocation_scope(),
             vocabulary,
             text_execution.clone(),
-            options.constraint.is_none(),
+            if options.constraint.is_none() {
+                ConstraintMode::ChannelOnly
+            } else if matches!(owner, SelectionOwner::Program) {
+                ConstraintMode::OmitStop
+            } else {
+                ConstraintMode::Normal
+            },
         )?;
         chain.add(Box::new(ConstraintProcessor::new(
             grammar,
@@ -191,7 +235,7 @@ pub(crate) fn build_processor_chain(
             chain.allocation_scope(),
             vocabulary,
             text_execution.clone(),
-            true,
+            ConstraintMode::ChannelOnly,
         )?;
         chain.add(Box::new(ConstraintProcessor::new(
             constraint,
@@ -278,7 +322,7 @@ pub(crate) fn build_constraint(
         scope,
         vocabulary,
         text_execution,
-        false,
+        ConstraintMode::Normal,
     )
 }
 
@@ -289,7 +333,7 @@ fn compile_constraint(
     scope: &crate::ProcessorAllocationScope,
     vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
     text_execution: Option<std::sync::Arc<crate::text_execution::PreparedTextExecution>>,
-    protocol_only: bool,
+    mode: ConstraintMode,
 ) -> anyhow::Result<CompiledConstraint> {
     let text_execution = request_text_execution(text_execution, decoder.as_ref())?;
     let vocabulary = vocabulary.map_or_else(
@@ -362,6 +406,17 @@ fn compile_constraint(
         } else {
             Vec::new()
         }
+    };
+    let decoded_tokens = || {
+        crate::response_constraint::ConstraintTokens::decoded(
+            endings(),
+            &options.effective_preserved_tokens(),
+            decoder.clone(),
+            options.max_new_tokens,
+        )
+        .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
+        .with_sampling_vocabulary(vocabulary)?
+        .with_stop_visibility(mode != ConstraintMode::OmitStop)
     };
     let grammar: Box<dyn crate::logits::Constraint> = match constraint {
         GenerateConstraint::Gbnf { grammar, .. } | GenerateConstraint::RawLark { grammar } => {
@@ -444,14 +499,7 @@ fn compile_constraint(
                 kind(),
                 &prefix(plain),
                 max_bytes,
-                crate::response_constraint::ConstraintTokens::decoded(
-                    endings(),
-                    &options.effective_preserved_tokens(),
-                    decoder.clone(),
-                    options.max_new_tokens,
-                )
-                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-                .with_sampling_vocabulary(vocabulary)?,
+                decoded_tokens()?,
             )?)
         }
         GenerateConstraint::JsonSchema {
@@ -466,32 +514,20 @@ fn compile_constraint(
                 kind(),
                 &prefix(plain),
                 max_bytes,
-                crate::response_constraint::ConstraintTokens::decoded(
-                    endings(),
-                    &options.effective_preserved_tokens(),
-                    decoder.clone(),
-                    options.max_new_tokens,
-                )
-                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-                .with_sampling_vocabulary(vocabulary)?,
+                decoded_tokens()?,
             )?)
         }
-        GenerateConstraint::Regex { prefix: plain, .. } if protocol_only => Box::new(
-            crate::response_constraint::ContentConstraint::channel_protocol(
-                tokenizer,
-                kind(),
-                &prefix(plain),
-                max_bytes,
-                crate::response_constraint::ConstraintTokens::decoded(
-                    endings(),
-                    &options.effective_preserved_tokens(),
-                    decoder.clone(),
-                    options.max_new_tokens,
-                )
-                .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-                .with_sampling_vocabulary(vocabulary)?,
-            )?,
-        ),
+        GenerateConstraint::Regex { prefix: plain, .. } if mode == ConstraintMode::ChannelOnly => {
+            Box::new(
+                crate::response_constraint::ContentConstraint::channel_protocol(
+                    tokenizer,
+                    kind(),
+                    &prefix(plain),
+                    max_bytes,
+                    decoded_tokens()?,
+                )?,
+            )
+        }
         GenerateConstraint::Regex {
             pattern,
             prefix: plain,
@@ -501,14 +537,7 @@ fn compile_constraint(
             kind(),
             &prefix(plain),
             max_bytes,
-            crate::response_constraint::ConstraintTokens::decoded(
-                endings(),
-                &options.effective_preserved_tokens(),
-                decoder.clone(),
-                options.max_new_tokens,
-            )
-            .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-            .with_sampling_vocabulary(vocabulary)?,
+            decoded_tokens()?,
         )?),
         GenerateConstraint::LarkCatalog {
             prefix: plain,
@@ -525,14 +554,7 @@ fn compile_constraint(
                     kind(),
                     &prefix(plain),
                     max_bytes,
-                    crate::response_constraint::ConstraintTokens::decoded(
-                        endings(),
-                        &options.effective_preserved_tokens(),
-                        decoder.clone(),
-                        options.max_new_tokens,
-                    )
-                    .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-                    .with_sampling_vocabulary(vocabulary)?,
+                    decoded_tokens()?,
                 )?,
             )
         }
@@ -545,14 +567,7 @@ fn compile_constraint(
             kind(),
             &prefix(plain),
             max_bytes,
-            crate::response_constraint::ConstraintTokens::decoded(
-                endings(),
-                &options.effective_preserved_tokens(),
-                decoder.clone(),
-                options.max_new_tokens,
-            )
-            .with_search_workspace(options.admission.max_decoder_workspace_bytes)?
-            .with_sampling_vocabulary(vocabulary)?,
+            decoded_tokens()?,
         ) {
             Ok(constraint) => Box::new(constraint),
             Err(error)

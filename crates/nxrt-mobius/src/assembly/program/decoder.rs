@@ -109,6 +109,16 @@ pub fn decoder_product<W: InitializerResolver>(
         }
         feedback::validate_successors(p, inputs.iter().map(|k| (k, k))).map_err(invalid)?;
         let chat = if let Some(chat) = assets.chat {
+            let tool_protocol = nxrt_metadata::ToolProtocol::from_chat_template_source(
+                chat.tool_template.as_deref().unwrap_or(&chat.template),
+            )
+            .map(|protocol| {
+                let (identity, version) = protocol.declaration();
+                nxrt_metadata::ToolProtocolDeclaration {
+                    identity: identity.into(),
+                    version: version.into(),
+                }
+            });
             let template = "chat/default.jinja";
             assembly = assembly.asset(template, chat.template.into_bytes().into())?;
             let tool_template = if let Some(tool) = chat.tool_template {
@@ -121,6 +131,7 @@ pub fn decoder_product<W: InitializerResolver>(
             Some(generation::Chat {
                 template: template.into(),
                 tool_template,
+                tool_protocol,
                 bos_token: chat.bos_token,
                 eos_token: chat.eos_token,
                 add_special: false,

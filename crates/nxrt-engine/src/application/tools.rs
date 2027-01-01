@@ -52,6 +52,22 @@ pub struct ToolReply {
     pub calls: Vec<ToolCall>,
 }
 
+impl ToolReply {
+    pub(super) fn commit(
+        wire: String,
+        mut observer: crate::pipeline::ToolCallStagedOutputObserver,
+        control: GenerationControl,
+    ) -> Result<Self> {
+        observer.observe_text(&wire)?;
+        observer.finish("complete tool reply", None)?;
+        let calls = observer.committed_calls();
+        control.check(GenerationBoundary::BeforeOutputPublication)?;
+        control.require_commit()?;
+        control.finish_commit();
+        Ok(ToolReply { wire, calls })
+    }
+}
+
 impl ToolModel {
     pub(super) fn bind(
         binding: ToolBinding,
@@ -89,17 +105,7 @@ impl ToolModel {
             matches!(policy.requirement(), ToolCallPolicy::Auto),
             "a complete token reply cannot enforce forced tool grammar, select auto with permitted schemas or use a constrained logits program"
         );
-        let schemas = policy
-            .parameter_schemas()
-            .context("provide the allowed tool names and parameter schemas")?;
-        ensure!(
-            !schemas.is_empty()
-                && schemas.len() <= nxrt_metadata::MAX_TOOL_CALLS
-                && schemas
-                    .keys()
-                    .all(|s| !s.trim().is_empty() && s.len() <= nxrt_metadata::MAX_TOOL_NAME_BYTES),
-            "provide a bounded nonempty set of named tools"
-        );
+        tool_schemas(&policy)?;
         let Backend::Program(owner) = &self.model.0.backend else {
             anyhow::bail!("select a tool program")
         };
@@ -111,7 +117,7 @@ impl ToolModel {
             &owner.scope,
         )?;
         execution.prepare_tool_catalog(&options, &policy)?;
-        let mut observer = crate::pipeline::ToolCallStagedOutputObserver::new(
+        let observer = crate::pipeline::ToolCallStagedOutputObserver::new(
             self.protocol,
             policy,
             self.preserved.clone(),
@@ -167,21 +173,18 @@ impl ToolModel {
                 .collect(),
             _ => anyhow::bail!("bind an integer tool reply"),
         };
-        let tokens=ids.into_iter().map(|id|{
-            let token=u32::try_from(id).context("return nonnegative u32 tool token IDs")?;
-            ensure!(self.tokenizer.token_id_inventory().contains(token),"reply token {token} is absent from the bound tool tokenizer, check the program vocabulary");
+        let tokens = ids.into_iter().map(|id| {
+            let token = u32::try_from(id).context("return nonnegative u32 tool token IDs")?;
+            ensure!(
+                self.tokenizer.token_id_inventory().contains(token),
+                "reply token {token} is absent from the bound tool tokenizer, check the program vocabulary"
+            );
             Ok(token)
         }).collect::<Result<Vec<_>>>()?;
         let wire = self
             .tokenizer
             .decode_with_preserved_tokens(&tokens, &self.preserved)?;
-        observer.observe_text(&wire)?;
-        observer.finish("complete tool program reply", None)?;
-        let calls = observer.committed_calls();
-        control.check(GenerationBoundary::BeforeOutputPublication)?;
-        control.require_commit()?;
-        control.finish_commit();
-        Ok(ToolReply { wire, calls })
+        ToolReply::commit(wire, observer, control)
     }
 
     pub(super) fn run(
@@ -213,11 +216,80 @@ impl ToolModel {
             ToolCallPolicy::Auto.with_parameter_schemas(schemas),
             GenerationControl::new(),
         )?;
-        outputs.iter().map(|name|{
-            let bytes=if *name=="wire"{result.wire.as_bytes().to_vec()}else{
-                serde_json::to_vec(&result.calls.iter().map(|c|serde_json::json!({"id":c.id,"name":c.name,"arguments":c.arguments})).collect::<Vec<_>>())?
-            };
-            Ok(Tensor::from_raw(DataType::Uint8,vec![bytes.len()],&bytes)?)
-        }).collect()
+        outputs
+            .iter()
+            .map(|name| {
+                let bytes = if *name == "wire" {
+                    result.wire.as_bytes().to_vec()
+                } else {
+                    let calls=result.calls.iter().map(|c|{
+                    serde_json::json!({"id":c.id,"name":c.name,"arguments":c.arguments})
+                }).collect::<Vec<_>>();
+                    serde_json::to_vec(&calls)?
+                };
+                Ok(Tensor::from_raw(
+                    DataType::Uint8,
+                    vec![bytes.len()],
+                    &bytes,
+                )?)
+            })
+            .collect()
     }
+}
+
+fn tool_schemas(policy: &crate::ToolCallPolicy) -> Result<&BTreeMap<String, serde_json::Value>> {
+    let schemas = policy
+        .parameter_schemas()
+        .context("provide the allowed tool names and parameter schemas")?;
+    ensure!(
+        !schemas.is_empty()
+            && schemas.len() <= nxrt_metadata::MAX_TOOL_CALLS
+            && schemas
+                .keys()
+                .all(|s| !s.trim().is_empty() && s.len() <= nxrt_metadata::MAX_TOOL_NAME_BYTES),
+        "provide a bounded nonempty set of named tools"
+    );
+
+    Ok(schemas)
+}
+
+/// Derive grammar and argument root ordinals from the same ordered schema map.
+pub(super) fn constraint(
+    protocol: ToolProtocol,
+    policy: &ToolCallPolicy,
+) -> Result<Option<crate::GenerateConstraint>> {
+    use nxrt_metadata::tool_protocol::{
+        function_key_tool_grammar_source, tagged_tool_grammar_source,
+    };
+    let parameters = tool_schemas(policy)?;
+    let selected: BTreeSet<String> = match policy.requirement() {
+        ToolCallPolicy::Auto => return Ok(None),
+        ToolCallPolicy::Required => parameters.keys().cloned().collect(),
+        ToolCallPolicy::Specific { function } => [function.clone()].into(),
+        _ => anyhow::bail!("provide automatic, required or named tool choice"),
+    };
+    let names = selected.iter().map(String::as_str);
+    let grammar = match protocol {
+        ToolProtocol::TaggedJsonV1 | ToolProtocol::AtemXmlV1 => {
+            tagged_tool_grammar_source(parameters, names)?
+        }
+        ToolProtocol::FunctionKeyJsonV1 => {
+            function_key_tool_grammar_source(parameters, names, policy.maximum_calls())?
+        }
+        _ => anyhow::bail!(
+            "forced tool grammar unavailable for {protocol:?}, use automatic selection or a supported protocol"
+        ),
+    };
+    let spelling = if protocol == ToolProtocol::AtemXmlV1 {
+        crate::GrammarSpelling::CanonicalXml
+    } else {
+        crate::GrammarSpelling::Literal
+    };
+    Ok(Some(crate::GenerateConstraint::LarkCatalog {
+        grammar,
+        parameters: parameters.clone(),
+        selected: Some(selected),
+        prefix: String::new(),
+        spelling,
+    }))
 }

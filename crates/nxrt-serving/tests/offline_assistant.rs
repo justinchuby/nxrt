@@ -585,3 +585,165 @@ graph {
     );
     Ok(())
 }
+
+#[tokio::test]
+async fn constrained_logits_choose_the_requested_function_before_top_k() -> anyhow::Result<()> {
+    for special in [false, true] {
+        exercise_tool_logits(special).await?;
+    }
+    Ok(())
+}
+async fn exercise_tool_logits(special: bool) -> anyhow::Result<()> {
+    use nxrt_engine::{
+        GenerationControl, ToolCallPolicy,
+        application::{InspectedModel, TensorRegistry},
+    };
+    use nxrt_serving::host::ToolTurn;
+    use std::fs;
+    let root = tempfile::tempdir()?;
+    let path = root.path();
+    fs::write(
+        path.join("inference_metadata.yaml"),
+        r#"
+schema_version: v3
+default: step
+components:
+  decoder: {graph: decoder.onnx.textproto}
+programs:
+  step:
+    inputs:
+      ids: {dtype: int64, shape: [1, n]}
+    outputs:
+      logits: {dtype: float32, shape: [1, n, 5]}
+    body:
+      - invoke: {component: decoder, inputs: {x: ids}, outputs: {y: row}}
+      - emit: {output: logits, value: row}
+interfaces:
+  generate:
+    program: step
+    contract: pkg.nxrt.text.generate@1
+    parameters:
+      tokenizer: text.json
+      add_special: false
+      parse_special: false
+      ids: ids
+      logits: logits
+      feedback: matching_zero
+      vocab_size: 5
+      max_rows: 8
+      stop_ids: [3]
+      sampling: {select: categorical, seed: 42, stages: [{top_k: 1}]}
+      chat:
+        template: prompt.jinja
+        tool_protocol: {identity: tagged-json, version: v1}
+        add_special: false
+        parse_special: false
+"#,
+    )?;
+    fs::write(
+        path.join("decoder.onnx.textproto"),
+        r#"
+ir_version:11
+opset_import {version:29}
+graph {
+ name:"tool_logits"
+ input {name:"x" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_param:"n"}}}}}
+ initializer {name:"table" data_type:1 dims:5 dims:5
+ float_data:0 float_data:7 float_data:2 float_data:1 float_data:0
+ float_data:0 float_data:0 float_data:0 float_data:0 float_data:8
+ float_data:0 float_data:0 float_data:0 float_data:0 float_data:8
+ float_data:0 float_data:0 float_data:0 float_data:8 float_data:0
+ float_data:0 float_data:0 float_data:0 float_data:8 float_data:0}
+ node {op_type:"Gather" input:"table" input:"x" output:"y"}
+ output {name:"y" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_param:"n"} dim {dim_value:5}}}}}
+}"#,
+    )?;
+    fs::write(
+        path.join("prompt.jinja"),
+        "{% if tools|length == 2 %}start{% endif %}",
+    )?;
+    let prefix = |name: &str| format!("<tool_call>\n{{\"name\":\"{name}\",\"arguments\":");
+    let suffix = "{}}\n</tool_call>";
+    let tokenizer = serde_json::json!({
+        "version":"1.0",
+        "added_tokens":[{"id":3,"content":"end","single_word":false,"lstrip":false,"rstrip":false,"normalized":false,"special":special}],
+        "model":{"type":"WordLevel","unk_token":"start","vocab":{
+            "start":0,(prefix("write")):1,(prefix("read")):2,"end":3,(suffix):4
+        }}
+    });
+    fs::write(path.join("text.json"), serde_json::to_vec(&tokenizer)?)?;
+    let archive = tempfile::tempdir()?;
+    let moved = archive.path().join("decoder.nxrtpackage");
+    {
+        use nxrt_model_io::{ModelFormat, WeightExport, program};
+        let product = program::open(path, "decoder", Default::default(), &Default::default())?;
+        program::write(
+            &product,
+            &moved,
+            ModelFormat::Binary,
+            WeightExport::External,
+        )?;
+    }
+    root.close()?;
+    let mut model = InspectedModel::inspect(&moved, Default::default())?.prepare_tensors(None)?;
+    let budget = model.generation_budget()?;
+    let mut generator = model.generator("generate")?;
+    let schemas = || {
+        ["read", "write"]
+            .into_iter()
+            .map(|name| (name.to_owned(), serde_json::json!({"type":"object"})))
+            .collect()
+    };
+    let named = |name: &str| {
+        ToolCallPolicy::Specific {
+            function: name.into(),
+        }
+        .with_parameter_schemas(schemas())
+    };
+    let mut run = |policy, limit, control| {
+        generator.generate_tools(&[0], limit, Default::default(), policy, budget, control)
+    };
+    assert!(run(named("unknown"), 2, GenerationControl::new()).is_err());
+    assert!(run(named("read"), 0, GenerationControl::new()).is_err());
+    assert!(run(named("read"), 1, GenerationControl::new()).is_err());
+    let cancelled = GenerationControl::new();
+    cancelled.cancel();
+    assert!(run(named("read"), 2, cancelled).is_err());
+    let (auto, reply) = run(
+        ToolCallPolicy::Auto.with_parameter_schemas(schemas()),
+        3,
+        GenerationControl::new(),
+    )?;
+    assert_eq!(auto.selected, [1, 4, 3]);
+    assert_eq!(reply.calls[0].name, "write");
+    let (forced, reply) = run(named("read"), 3, GenerationControl::new())?;
+    assert_eq!(forced.selected, [2, 4, 3]);
+    assert_eq!(forced.consumed, 3);
+    assert_eq!(reply.wire, format!("{} {suffix}", prefix("read")));
+    assert_eq!(reply.calls[0].name, "read");
+    let host = nxrt_serving::Runtime::builder()
+        .memory_limit(600 << 20)
+        .build()
+        .await?;
+    let resident = host
+        .inspect_package(&moved, &TensorRegistry::default())?
+        .resolve(None, ("nxrt.tensor", 1))?
+        .finite()
+        .await?;
+    let turn: ToolTurn = serde_json::from_value(serde_json::json!({
+        "messages":[{"role":"user","content":"choose"}],
+        "tools":(["write","read"].map(|name|serde_json::json!({"type":"function","function":{"name":name,"parameters":{"type":"object"}}}))),
+        "tool_choice":{"type":"function","function":{"name":"read"}}
+    }))?;
+    let limits = nxrt_model_io::TemplateLimits {
+        max_output_bytes: 128.try_into()?,
+        max_operations: 4096.try_into()?,
+    };
+    let (selected, resident_reply) = resident
+        .generate_tools("generate".into(), turn, 3, Default::default(), limits)
+        .await?;
+    assert_eq!(selected, forced);
+    assert_eq!(resident_reply.calls, reply.calls);
+    resident.unload().await?;
+    host.shutdown().await
+}

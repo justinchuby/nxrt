@@ -506,6 +506,7 @@ pub(crate) enum ConstraintTokens {
         search_workspace: Option<usize>,
         vocabulary: Option<crate::pipeline::token_policy::SelectionVocabulary>,
         endings: Vec<TokenId>,
+        render_stop: bool,
         preserved: std::collections::BTreeSet<u32>,
     },
 }
@@ -522,8 +523,16 @@ impl ConstraintTokens {
             search_workspace: None,
             vocabulary: None,
             endings,
+            render_stop: true,
             preserved: preserved.clone(),
         }
+    }
+    pub(crate) fn with_stop_visibility(mut self, visible: bool) -> anyhow::Result<Self> {
+        let Self::Decoded { render_stop, .. } = &mut self else {
+            anyhow::bail!("raw token grammars define their own terminal events")
+        };
+        *render_stop = visible;
+        Ok(self)
     }
     pub(crate) fn with_sampling_vocabulary(
         mut self,
@@ -563,6 +572,7 @@ pub(crate) struct ContentConstraint {
     max_tokens: Option<usize>,
     frontier_limits: FrontierLimits,
     endings: HashSet<TokenId>,
+    render_stop: bool,
     vocabulary: HashSet<TokenId>,
     codec: Codec,
     plain_vocabulary: Option<GrammarTokenVocabulary>,
@@ -686,6 +696,13 @@ impl ContentConstraint {
         max_bytes: usize,
         tokens: ConstraintTokens,
     ) -> anyhow::Result<Self> {
+        let render_stop = !matches!(
+            &tokens,
+            ConstraintTokens::Decoded {
+                render_stop: false,
+                ..
+            }
+        );
         let (raw, decoded, max_tokens, search_workspace, authority, endings, preserved) =
             match tokens {
                 ConstraintTokens::Raw(contract) => {
@@ -714,6 +731,7 @@ impl ContentConstraint {
                     vocabulary,
                     endings,
                     preserved,
+                    ..
                 } => (
                     None,
                     preparation,
@@ -793,6 +811,7 @@ impl ContentConstraint {
             max_bytes,
             max_tokens,
             frontier_limits: FrontierLimits::new(max_bytes, search_workspace)?,
+            render_stop,
             endings: endings
                 .into_iter()
                 .filter(|id| (*id as usize) < output_width)
@@ -978,6 +997,9 @@ impl ContentConstraint {
         if !self.vocabulary.contains(&id) || state.ended {
             return Ok(false);
         }
+        if !self.render_stop && self.endings.contains(&id) {
+            return self.finish_state(state, scope);
+        }
         if let Codec::Contextual(prepared) = &self.codec {
             return self.contextual_can_continue(
                 state,
@@ -1160,12 +1182,14 @@ impl ContentConstraint {
                 limits.require(FrontierResource::ByteWork, byte_work, "literal Replace")?;
                 let mut next = decoder.clone();
                 let mut emitted = output.clone();
-                emitted.extend_from_slice(&next.step_with_work(
-                    piece,
-                    contract.kinds[id as usize],
-                    self.max_bytes.saturating_sub(emitted.len()),
-                    &mut transform_work,
-                )?);
+                if self.render_stop || !self.endings.contains(&id) {
+                    emitted.extend_from_slice(&next.step_with_work(
+                        piece,
+                        contract.kinds[id as usize],
+                        self.max_bytes.saturating_sub(emitted.len()),
+                        &mut transform_work,
+                    )?);
+                }
                 let terminal = self.endings.contains(&id);
                 if terminal {
                     emitted.extend(next.finish_with_work(
@@ -1434,6 +1458,14 @@ impl ContentConstraint {
             .context("contextual retained mutable payload size overflows")
     }
 
+    fn visible_history<'a>(&self, ids: &'a [TokenId]) -> &'a [TokenId] {
+        if !self.render_stop && ids.last().is_some_and(|id| self.endings.contains(id)) {
+            &ids[..ids.len() - 1]
+        } else {
+            ids
+        }
+    }
+
     fn contextual_product(
         &self,
         state: &mut State,
@@ -1484,7 +1516,7 @@ impl ContentConstraint {
         }
         let mut terminal_accept = |ids: &[TokenId]| -> anyhow::Result<bool> {
             Self::admit_preview(
-                plan.decode(ids, budget)
+                plan.decode(self.visible_history(ids), budget)
                     .and_then(|text| self.contextual_inspect_text(state, text.as_bytes(), true)),
             )
         };
@@ -1592,26 +1624,31 @@ impl ContentConstraint {
                 let Some(piece) = contract.pieces.get(id as usize) else {
                     continue;
                 };
-                match next.step_with_work(
-                    piece,
-                    contract.kinds[id as usize],
-                    self.max_bytes.saturating_sub(emitted.len()),
-                    &mut work,
-                ) {
-                    Ok(bytes) => emitted.extend_from_slice(&bytes),
-                    Err(error) => {
-                        if !Self::admit_preview(Err(error))? {
-                            continue;
+                if self.render_stop || !self.endings.contains(&id) {
+                    match next.step_with_work(
+                        piece,
+                        contract.kinds[id as usize],
+                        self.max_bytes.saturating_sub(emitted.len()),
+                        &mut work,
+                    ) {
+                        Ok(bytes) => emitted.extend_from_slice(&bytes),
+                        Err(error) => {
+                            if !Self::admit_preview(Err(error))? {
+                                continue;
+                            }
+                            unreachable!()
                         }
-                        unreachable!()
                     }
                 }
                 if terminal {
                     if Self::admit_preview(
-                        plan.decode(&history.as_slice()[..active + 1], budget)
-                            .and_then(|text| {
-                                self.contextual_inspect_text(state, text.as_bytes(), true)
-                            }),
+                        plan.decode(
+                            self.visible_history(&history.as_slice()[..active + 1]),
+                            budget,
+                        )
+                        .and_then(|text| {
+                            self.contextual_inspect_text(state, text.as_bytes(), true)
+                        }),
                     )? {
                         state
                             .contextual_witness
@@ -1705,6 +1742,10 @@ impl ContentConstraint {
             let id = candidate.token_id;
             if !self.vocabulary.contains(&id) || state.history.len() >= maximum {
                 *target = false;
+                continue;
+            }
+            if !self.render_stop && self.endings.contains(&id) {
+                *target = self.finish_state(state, scope)?;
                 continue;
             }
             let Some(piece) = contract.pieces.get(id as usize) else {
@@ -1836,7 +1877,7 @@ impl ContentConstraint {
         let mut evaluate = |history: &[TokenId], terminal: bool| -> anyhow::Result<bool> {
             budget.charge_work(history.len() as u64)?;
             let text = if terminal {
-                plan.decode(history, budget)?
+                plan.decode(self.visible_history(history), budget)?
             } else if let Some(contract) = prepared.contract() {
                 // A structural byte/fusion proof yields only immutable output.
                 // Rejection of that prefix rules out every continuation; an
@@ -2023,20 +2064,27 @@ impl ContentConstraint {
     ) -> anyhow::Result<bool> {
         self.allowed_next_tokens(context, TokenCandidateSource::empty(), &mut [], prepared)?;
         let mut state = self.state.lock().map_err(|_| anyhow::anyhow!("response content constraint state is poisoned; restart generation with a fresh constraint"))?;
+        self.finish_state(&mut state, prepared.allocation_scope())
+    }
+
+    fn finish_state(
+        &self,
+        state: &mut State,
+        scope: &crate::ProcessorAllocationScope,
+    ) -> anyhow::Result<bool> {
         if state.ended {
             return Ok(true);
         }
-        let mut decoder = state.decoder.try_clone(prepared.allocation_scope())?;
+        let mut decoder = state.decoder.try_clone(scope)?;
         Self::admit_preview((|| {
             let pending = match (&self.codec, &mut decoder) {
                 (Codec::Bytes(_), DecoderState::Bytes(state)) => state.finish(self.max_bytes)?,
                 (Codec::Contextual(_), DecoderState::Contextual(state)) => {
                     state.finish()?.into_bytes()
                 }
-                (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => state
-                    .bind(prepared.allocation_scope())?
-                    .finish(tokenizer)?
-                    .into_bytes(),
+                (Codec::Canonical(tokenizer), DecoderState::Canonical(state)) => {
+                    state.bind(scope)?.finish(tokenizer)?.into_bytes()
+                }
                 _ => anyhow::bail!(
                     "logical completion decoder does not match its tokenizer contract; restart generation with a fresh constraint"
                 ),
@@ -2047,7 +2095,7 @@ impl ContentConstraint {
                 raw,
                 normalized,
                 ..
-            } = &mut *state;
+            } = state;
             projection.with_preview(&pending, true, |view| {
                 Self::inspect_grammar(
                     view,
@@ -2315,6 +2363,7 @@ impl Constraint for ContentConstraint {
             }
             for (target, candidate) in allowed.iter_mut().zip(candidates.iter()) {
                 if self.plain_vocabulary.is_some()
+                    && (self.render_stop || !self.endings.contains(&candidate.token_id))
                     && state.normalized.has_pending_escape()
                     && state.decoder.is_identity()
                     && let Codec::Bytes(contract) = &self.codec
