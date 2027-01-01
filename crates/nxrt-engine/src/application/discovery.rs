@@ -20,6 +20,12 @@ use serde::Serialize;
 #[serde(untagged)]
 pub enum Interface {
     Application(ApplicationIo),
+    Revisions {
+        #[serde(flatten)]
+        ports: ApplicationIo,
+        publication: nxrt_metadata::program::Publication,
+        streams: std::collections::BTreeMap<String, nxrt_metadata::program::Output>,
+    },
     Registered(serde_json::Value),
     Feedback {
         #[serde(flatten)]
@@ -282,12 +288,29 @@ impl InspectedModel {
             );
         let mut descriptors = Vec::new();
         for target in entries {
-            let io = super::finite::declared_io(&target, doc);
+            let revision = match &target {
+                super::TensorEntry::Program(key) if super::finite::revising(&doc.programs[key]) => {
+                    Some(key)
+                }
+                _ => None,
+            };
+            let io = match revision {
+                Some(key) => super::finite::revision_io(key, &doc.programs),
+                None => super::finite::declared_io(&target, doc),
+            };
+            let revising = revision.is_some();
             let execution = super::Execution::program(io.as_ref().ok(), &config, request);
             let (issue, entry, contract, field) = match target {
-                super::TensorEntry::Program(name) => {
-                    (failures.get(&name), name, "nxrt.tensor", "programs")
-                }
+                super::TensorEntry::Program(name) => (
+                    failures.get(&name),
+                    name,
+                    if revising {
+                        "nxrt.revisions"
+                    } else {
+                        "nxrt.tensor"
+                    },
+                    "programs",
+                ),
                 super::TensorEntry::Projection(name) => (
                     unavailable(&doc.interfaces[&name]),
                     name,
@@ -302,6 +325,16 @@ impl InspectedModel {
                 Ok(io)
             });
             let availability = match io {
+                Ok(ports) if revising => {
+                    let program = &doc.programs[&entry];
+                    Availability::NeedsPreparation {
+                        io: Interface::Revisions {
+                            ports,
+                            publication: program.publication,
+                            streams: program.outputs.clone(),
+                        },
+                    }
+                }
                 Ok(io) => Availability::NeedsPreparation {
                     io: Interface::Application(io),
                 },
@@ -364,6 +397,11 @@ impl InspectedModel {
                 .program
                 .as_ref()
                 .map(|entry| {
+                    if id == text::CONTRACT
+                        && doc.programs.get(entry).is_some_and(super::finite::revising)
+                    {
+                        return super::finite::revision_io(entry, &doc.programs);
+                    }
                     super::finite::declared_io(&super::TensorEntry::Program(entry.clone()), doc)
                 })
                 .transpose();
@@ -655,7 +693,10 @@ impl InspectedModel {
             .copied()
             .filter(|(_, d)| match &self.package {
                 Source::Workflow(_) => d.entry.is_none(),
-                Source::Program(_) => d.contract == "nxrt.tensor" && d.entry.as_deref() == default,
+                Source::Program(_) => {
+                    matches!(d.contract, "nxrt.tensor" | "nxrt.revisions")
+                        && d.entry.as_deref() == default
+                }
             })
             .collect::<Vec<_>>();
         let index = match (compatible.as_slice(), defaults.as_slice()) {
@@ -791,7 +832,18 @@ impl Selection {
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
-            text::ID => self.prepare_text().map(Box::new).map(FiniteModel::Text),
+            text::ID => {
+                if let Availability::NeedsPreparation {
+                    io: Interface::Text(binding),
+                } = &self.descriptor().availability
+                {
+                    ensure!(
+                        binding.publication == nxrt_metadata::program::Publication::CommitOnly,
+                        "select prepare_text and call_revising with a transactional sink"
+                    );
+                }
+                self.prepare_text().map(Box::new).map(FiniteModel::Text)
+            }
             synthesis::ID => self.prepare_synthesis().map(FiniteModel::Synthesis),
             id => bail!("contract {id} needs a different driver, select a finite tensor contract"),
         }
@@ -923,6 +975,15 @@ impl Selection {
 
     /// Missing formats may be omitted from a serving profile. Ambiguity is an error.
     pub fn find_buffered_audio(&self, format: crate::AudioOutputFormat) -> Result<Option<String>> {
+        self.find_audio(format, nxrt_metadata::MediaDelivery::Buffered)
+    }
+
+    /// Select delivery and encoding independently on the same program.
+    pub fn find_audio(
+        &self,
+        format: crate::AudioOutputFormat,
+        delivery: nxrt_metadata::MediaDelivery,
+    ) -> Result<Option<String>> {
         use nxrt_metadata::program::audio::CONTRACT;
         let descriptor = self.descriptor();
         ensure!(
@@ -963,9 +1024,7 @@ impl Selection {
                 continue;
             }
             let audio = crate::pipeline::ProgramAudio::bind(checked, name)?;
-            if audio.format().delivery == nxrt_metadata::MediaDelivery::Buffered
-                && audio.output_format() == format
-            {
+            if audio.format().delivery == delivery && audio.output_format() == format {
                 candidates.push(name);
             }
         }
@@ -973,7 +1032,7 @@ impl Selection {
             [name] => Ok(Some((*name).clone())),
             [] => Ok(None),
             _ => bail!(
-                "programs.{program}: select one buffered {format:?} interface by name from {candidates:?}"
+                "programs.{program}: select one {delivery:?} {format:?} interface by name from {candidates:?}"
             ),
         }
     }
@@ -1235,10 +1294,10 @@ impl Selection {
             matches!(
                 self.descriptor().availability,
                 Availability::NeedsPreparation {
-                    io: Interface::Application(_)
+                    io: Interface::Application(_) | Interface::Revisions { .. }
                 }
             ),
-            "select a finite application or use prepare_speech for paired audio"
+            "select an application or revision program, or use prepare_speech for paired audio"
         );
         self.bind_application()
     }
@@ -1283,7 +1342,7 @@ impl Selection {
             Source::Program(inspection) => {
                 let key = entry.context("select a named v3 entry")?;
                 let target = match contract {
-                    "nxrt.tensor" => super::TensorEntry::Program(key),
+                    "nxrt.tensor" | "nxrt.revisions" => super::TensorEntry::Program(key),
                     "nxrt.projection" => super::TensorEntry::Projection(key),
                     _ => bail!("select a tensor program or direct projection"),
                 };

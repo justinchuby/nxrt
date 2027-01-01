@@ -490,3 +490,194 @@ fn text_workers_share_pinned_assets_and_release_independent_sessions() -> anyhow
     assert_eq!(factory.weight_stats().active_sessions, 0);
     Ok(())
 }
+
+#[test]
+fn revision_delivery_aborts_atomically_and_matches_direct_calls() -> anyhow::Result<()> {
+    use nxrt_engine::{
+        AudioOutputFormat,
+        application::{
+            InspectedModel,
+            text::{self, Prompt},
+        },
+        pipeline::program::{Budget, RevisionId, RevisionSink, Update},
+    };
+    use nxrt_metadata::{MediaDelivery, program::Mode};
+    use serde_json::json;
+    use std::{cell::Cell, fs};
+    struct Sink<'a> {
+        pending: Vec<f32>,
+        committed: Vec<f32>,
+        terminals: Vec<(u64, bool)>,
+        cancel: &'a Cell<bool>,
+    }
+    impl RevisionSink for Sink<'_> {
+        fn begin(&mut self, id: RevisionId) -> anyhow::Result<()> {
+            assert_eq!(id.lineage, 42);
+            assert!(self.pending.is_empty());
+            Ok(())
+        }
+        fn stage(&mut self, u: Update<'_>) -> anyhow::Result<()> {
+            assert_eq!(u.stream, "samples");
+            match u.mode {
+                Mode::Replace => assert_eq!(u.value.unwrap().shape, [1, 2, 0]),
+                Mode::Append => {
+                    assert_eq!(u.axis, Some(2));
+                    self.pending.extend(u.value.unwrap().to_vec_f32());
+                }
+                Mode::Finalize => {
+                    assert_eq!(u.sequence, if u.id.transaction == 6 { 1 } else { 3 });
+                    if u.id.transaction == 2 {
+                        self.cancel.set(true);
+                    }
+                    if u.id.transaction == 3 {
+                        anyhow::bail!("sink refused final chunk")
+                    }
+                }
+                _ => panic!("unexpected mode"),
+            }
+            Ok(())
+        }
+        fn abort(&mut self, id: RevisionId) {
+            self.pending.clear();
+            self.terminals.push((id.transaction, false));
+        }
+        fn commit(&mut self, id: RevisionId) {
+            self.committed = std::mem::take(&mut self.pending);
+            self.terminals.push((id.transaction, true));
+        }
+    }
+    let root = tempfile::tempdir()?;
+    let src =
+        PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../../tests/fixtures/programs/speech_wav");
+    for file in ["words.json", "prompt.json", "render.onnx.textproto"] {
+        fs::copy(src.join(file), root.path().join(file))?;
+    }
+    let mut doc: serde_json::Value =
+        serde_json::from_slice(&fs::read(src.join("inference_metadata.json"))?)?;
+    let program = &mut doc["programs"]["render"];
+    program["publication"] = json!("provisional_revisions");
+    program["constants"] = json!({"initial":{"dtype":"float32","shape":[1,2,0],"fill":0.0}});
+    program["outputs"]["samples"] = json!({"dtype":"float32","shape":[1,2,"frames"],"family":"revisions","protocol":"org.example.chunks@1"});
+    let append =
+        json!({"emit":{"output":"samples","value":"result.samples","mode":"append","axis":2}});
+    program["body"] = json!([{"emit":{"output":"samples","value":"initial"}},program["body"][0],append,append,{"emit":{"output":"samples","mode":"finalize"}}]);
+    doc["interfaces"] =
+        json!({"speak":doc["interfaces"]["speak"],"listen":doc["interfaces"]["speaker"]});
+    doc["interfaces"]["listen"]["parameters"]["delivery"] = json!("streaming");
+    doc["interfaces"]["listen"]["parameters"]["sample_rate_hz"] = json!(48000);
+    let path = root.path().join("inference_metadata.json");
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let inspect = || InspectedModel::inspect(root.path(), EngineConfig::default());
+    let select = || inspect()?.resolve(Some("speak"), Some((text::ID, 1)));
+    assert!(select()?.prepare_finite().is_err());
+    let selection = select()?;
+    let format = AudioOutputFormat::PcmS16Le;
+    assert!(selection.find_buffered_audio(format)?.is_none());
+    assert_eq!(
+        selection
+            .find_audio(format, MediaDelivery::Streaming)?
+            .as_deref(),
+        Some("listen")
+    );
+    let factory = selection.text_worker_factory()?;
+    let mut model = factory.build_worker()?;
+    let binding = model.audio("listen")?;
+    let cancel = Cell::new(false);
+    let mut sink = Sink {
+        pending: vec![],
+        committed: vec![],
+        terminals: vec![],
+        cancel: &cancel,
+    };
+    let budget = Budget {
+        instructions: 32,
+        events: 4,
+        bytes: 1024 * 1024,
+    };
+    let id = |transaction| RevisionId {
+        transaction,
+        lineage: 42,
+    };
+    let prompt = Prompt::Fields {
+        input: "hello world",
+        instructions: "",
+    };
+    let result = model.call_revising(prompt.clone(), budget, &|| cancel.get(), id(1), &mut sink)?;
+    let baseline = sink.committed.clone();
+    assert_eq!(baseline.len(), 256);
+    assert_eq!(result.values["samples"].shape, [1, 2, 128]);
+    let mut pcm = Vec::new();
+    for window in baseline.chunks_exact(128) {
+        pcm.extend(binding.encode(2, window, 256)?);
+    }
+    assert_eq!(pcm.len(), 512);
+    assert_eq!(
+        pcm,
+        binding.encode(2, &result.values["samples"].to_vec_f32(), 512)?
+    );
+    for tx in 2..=4 {
+        cancel.set(false);
+        let limit = if tx == 4 {
+            Budget {
+                events: 3,
+                ..budget
+            }
+        } else {
+            budget
+        };
+        assert!(
+            model
+                .call_revising(prompt.clone(), limit, &|| cancel.get(), id(tx), &mut sink)
+                .is_err()
+        );
+        assert_eq!(sink.committed, baseline);
+        assert!(sink.pending.is_empty());
+    }
+    let mut config = EngineConfig::default();
+    config.disabled_workflow_drivers.extend([
+        text::CONTRACT.into(),
+        nxrt_metadata::program::audio::CONTRACT.into(),
+    ]);
+    let mut direct = InspectedModel::inspect(root.path(), config)?
+        .resolve(None, Some(("nxrt.revisions", 1)))?
+        .prepare_application()?;
+    let out = direct.call_revising(
+        std::collections::BTreeMap::from([("prompt".into(), model.encode("hello world", "")?)]),
+        budget,
+        &|| false,
+        id(5),
+        &mut sink,
+    )?;
+    assert_eq!(
+        out.values["samples"].to_vec_f32(),
+        result.values["samples"].to_vec_f32()
+    );
+    assert_eq!(sink.committed, baseline);
+    assert_eq!(
+        sink.terminals,
+        [(1, true), (2, false), (3, false), (4, false), (5, true)]
+    );
+    let body = doc["programs"]["render"]["body"].as_array_mut().unwrap();
+    body.drain(2..4);
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let empty =
+        select()?
+            .prepare_text()?
+            .call_revising(prompt, budget, &|| false, id(6), &mut sink)?;
+    assert_eq!(empty.values["samples"].shape, [1, 2, 0]);
+    assert!(sink.committed.is_empty());
+    assert_eq!(sink.terminals.last(), Some(&(6, true)));
+
+    doc["programs"]["render"]["outputs"]["samples"]["protocol"] = json!("org.example.unknown@1");
+    fs::write(&path, serde_json::to_vec(&doc)?)?;
+    let error = inspect()?
+        .resolve(None, Some(("nxrt.revisions", 1)))
+        .err()
+        .expect("reject missing protocol")
+        .to_string();
+    assert!(
+        error.contains("org.example.unknown@1") && error.contains("samples"),
+        "{error}"
+    );
+    Ok(())
+}

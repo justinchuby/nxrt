@@ -288,6 +288,9 @@ pub struct TextInterface {
     pub processor: String,
     pub add_special_tokens: bool,
     pub max_utf8_bytes: usize,
+    /// Execution requirement derived from the selected program, never a prompt parameter.
+    #[serde(skip_deserializing)]
+    pub publication: nxrt_metadata::program::Publication,
     #[serde(skip)]
     fixed_rows: Option<usize>,
 }
@@ -541,6 +544,33 @@ impl TextModel {
         let tokens = self.encode(input, instructions)?;
         self.model
             .run(&[(&self.frontend.binding.tokens, &tokens)], outputs)
+    }
+
+    /// Stage a text program's revisions with a transactional consumer.
+    /// An irreversible consumer must defer playback until the sink commits.
+    pub fn call_revising<S: AsRef<str>>(
+        &mut self,
+        prompt: Prompt<S>,
+        budget: crate::pipeline::program::Budget,
+        cancelled: &dyn Fn() -> bool,
+        id: crate::pipeline::program::RevisionId,
+        sink: &mut dyn crate::pipeline::program::RevisionSink,
+    ) -> Result<crate::pipeline::program::Committed> {
+        ensure!(
+            self.frontend.binding.publication
+                == nxrt_metadata::program::Publication::ProvisionalRevisions,
+            "select a text program with provisional_revisions"
+        );
+        let tokens = self
+            .encode_prompt(&prompt)
+            .map_err(crate::ProcessorConfigurationError::classify)?;
+        self.model.0.call_revising(
+            std::collections::BTreeMap::from([(self.frontend.binding.tokens.clone(), tokens)]),
+            budget,
+            cancelled,
+            id,
+            sink,
+        )
     }
 
     /// Select an audio delivery contract only for this program.

@@ -488,6 +488,32 @@ impl ApplicationModel {
             TensorEntry::Projection(key) => owner.runtime.project(key, inputs, budget, cancelled),
         }
     }
+    /// Execute the selected program with ordered, rollback-capable delivery.
+    /// The caller supplies a unique transaction and lineage. After a successful
+    /// begin, cancellation or sink refusal aborts every stream in this call.
+    pub fn call_revising(
+        &mut self,
+        inputs: BTreeMap<String, Tensor>,
+        budget: crate::pipeline::program::Budget,
+        cancelled: &dyn Fn() -> bool,
+        id: crate::pipeline::program::RevisionId,
+        sink: &mut dyn crate::pipeline::program::RevisionSink,
+    ) -> Result<crate::pipeline::program::Committed> {
+        let Backend::Program(owner) = &mut self.backend else {
+            bail!("select a v3 revision program")
+        };
+        let PublicPlan::Tensor {
+            entry: TensorEntry::Program(key),
+            ..
+        } = &owner.plan
+        else {
+            bail!("select a public revision program directly")
+        };
+        owner
+            .runtime
+            .run_revising(key, inputs, budget, cancelled, id, sink)
+    }
+
     pub fn run(&mut self, args: Inputs) -> Result<Fields> {
         let (engine, io, program) = match &mut self.backend {
             Backend::Workflow {
