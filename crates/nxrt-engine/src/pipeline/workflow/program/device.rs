@@ -30,6 +30,11 @@ pub trait DeviceCompiler: Send + Sync {
 /// completion. No fallback or replay is permitted once execution starts.
 pub trait DeviceExecutable: Send + Sync {
     fn device(&self) -> DeviceId;
+    /// A provider may expose the complete program's materialized boundary
+    /// on Host while retaining all intermediate registers on the device.
+    fn output_device(&self) -> DeviceId {
+        self.device()
+    }
     /// Check actual ownership, layout and all dynamic input constraints.
     /// An incompatible request can still use normal instruction dispatch.
     fn accepts(&self, registers: &[Option<Arc<Tensor>>]) -> bool;
@@ -43,7 +48,7 @@ pub trait DeviceExecutable: Send + Sync {
 }
 
 pub struct DeviceResult {
-    /// Materialized outputs in plan order, on the nominated device.
+    /// Materialized outputs in plan order, on the declared output device.
     pub outputs: Vec<Arc<Tensor>>,
     pub calls: BTreeMap<ComponentIndex, usize>,
     /// Logical costs of the executed path, including loop ticks and indices.
@@ -66,6 +71,17 @@ impl ProgramRuntime {
                 .any(|o| o.family != Family::Materialized || o.optional)
         {
             return Ok(false);
+        }
+        if plan.components.iter().all(|id| {
+            matches!(
+                &self.bindings[id.0],
+                Some(Bound {
+                    target: Target::Tensor(_),
+                    ..
+                })
+            )
+        }) {
+            return Ok(self.device_programs.contains_key(key));
         }
         let mut compiler = None;
         let mut operations = BTreeMap::new();

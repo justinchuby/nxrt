@@ -251,7 +251,7 @@ impl<'a> Frame<'a> {
         }
         for (slot, value) in self.outputs.iter_mut().zip(result.outputs) {
             ensure!(
-                value.device() == device.device(),
+                value.device() == device.output_device(),
                 "device program returned an output with incompatible residency"
             );
             value.validated_byte_len()?;

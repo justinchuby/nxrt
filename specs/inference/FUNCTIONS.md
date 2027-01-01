@@ -172,7 +172,7 @@ An interface name alone tells the runtime nothing about the loop body.
 
 ### Device execution
 
-Call `ProgramRuntime::prepare_device(entry)` to offer a checked tensor program
+For registered steps, call `ProgramRuntime::prepare_device(entry)` to offer a checked tensor program
 to a trusted compiler. This is a grant to inspect the entire program and its
 inputs. Every reachable prepared step must offer a `DeviceOperation` owned
 by the same compiler instance. Operation numbers are private to that owner.
@@ -191,11 +191,34 @@ output residency, types and shapes, cancellation and registration liveness
 before publication. Cache storage retains executables and empty register
 capacity across requests. It releases candidate tensors on failure.
 
-This initial capability covers pure registered steps with required
-materialized outputs and commit-only publication. Ordinary graph sessions,
-opaque state, native token commits and event or revision streams keep their
-existing execution boundaries. No production Drift decoder is captured
-through this API. The software conformance queue checks opaque device
+For tensor graph components, Host placement can also offer a single exclusive
+accelerator plugin for the entry. During preparation, the Engine composes the
+selected graphs in register order and calls `DeviceCompiler::compile`. It uses
+the same placement specification, session resources and immutable weights.
+No package annotation selects this optimization. For graph entries,
+`prepare_device` reports whether preparation produced a resident executable.
+
+The graph compiler requires at least two calls, fixed tensor shapes, a
+supported set of deterministic operators, literal branch and loop decisions,
+and required materialized outputs published at commit. It expands loops at
+preparation time, shares initializer references, and wires all next values
+before updating the carry. Expansion stops at 1,024 instructions, 1,024 graph
+nodes or 8,192 values. A partial claim or incompatible external weight store
+keeps component dispatch. The accepted session has one plugin partition.
+The plugin can schedule multiple kernels or command buffers internally.
+Only entry inputs and final outputs cross the Host ABI. A materializing
+provider declares the boundary with `DeviceExecutable::output_device`.
+Budget accounting still charges every logical component output and loop tick.
+
+Use `Strategy::Reference` for the component baseline on the same placement.
+To compare warmed execution on Drift Metal, run the ignored engine test
+`drift_v3_whole_program` with `NXRT_DRIFT_PLUGIN_PATH` pointing at the
+Drift plugin and `NXRT_ML_DRIFT_BACKEND_LIBRARY` at its Metal backend.
+Set `NXRT_DRIFT_METAL_TIMING=1` in a separate run for submission counts.
+
+Data-dependent graph loops, opaque state, native token commits and event
+or revision streams keep their existing execution boundaries. This includes
+the stateful GGUF decoder. The software conformance queue checks opaque device
 leases and compares submission counts. Its optional Metal probe transfers
 the seed and final result at the harness boundary and runs a branch and
 bounded loop in one compute dispatch. It measures correctness only.

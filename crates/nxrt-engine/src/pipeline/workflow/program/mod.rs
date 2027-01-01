@@ -11,6 +11,7 @@ pub use device::{DeviceCompiler, DeviceExecutable, DeviceOperation, DeviceResult
 mod execute;
 pub use decoder::DecoderDispatch;
 
+mod plugin_graph;
 mod projection;
 pub use projection::RetainedProjection;
 mod steps;
@@ -303,6 +304,7 @@ impl StepBindings {
                 .validate_components(&product.components().map(|(id, _)| id).collect::<Vec<_>>())?;
         }
         let mut placements = Names::new();
+        let mut device_sources = Names::new();
         let mut sessions = Names::new();
         let mut stateful = Names::new();
         ensure!(
@@ -333,6 +335,12 @@ impl StepBindings {
                     scope,
                 )
                 .with_context(|| format!("attach Host placement for components.{key}"))?;
+                if slots.is_empty()
+                    && run.program_plugin().is_some()
+                    && plugin_graph::candidate(&ir)
+                {
+                    device_sources.insert(key.to_owned(), (ir.clone(), entry.weights().clone()));
+                }
                 placements.insert(key.to_owned(), run);
                 placed = resources
                     .clone()
@@ -390,6 +398,15 @@ impl StepBindings {
                 })?;
             }
             runtime.placements = placements;
+            if !device_sources.is_empty() {
+                for entry in entries {
+                    if let Err(err) =
+                        runtime.compile_plugin_program(entry, &device_sources, resources)
+                    {
+                        tracing::debug!(error=%err,program=*entry,"device preparation declined before execution");
+                    }
+                }
+            }
         }
         Ok(runtime)
     }
