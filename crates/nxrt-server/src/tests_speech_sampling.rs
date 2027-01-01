@@ -1198,3 +1198,78 @@ async fn speech_graph_pcm_delivers_each_terminal_loop_append_and_matches_buffere
         first.repeat(3)
     );
 }
+
+#[tokio::test]
+async fn speech_program_delivers_committed_pcm_windows_and_releases_dropped_bodies() {
+    use futures_util::StreamExt;
+    let root = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+        .join("../../tests/fixtures/programs/speech_pcm_stream");
+    let router = app(AppState::load_with_config(
+        &root,
+        Some("voice".into()),
+        ServerConfig {
+            parallel: ParallelWorkerCount::ONE,
+            ..Default::default()
+        },
+    )
+    .unwrap());
+    let request = |path: &'static str, format: &str, stream: bool| {
+        sampled_json(
+            router.clone(),
+            path,
+            json!({"model":"voice","input":"hello world","response_format":format,"stream":stream}),
+        )
+    };
+    assert_eq!(
+        request("/tts", "wav", true).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    assert_eq!(
+        request("/v1/audio/speech", "pcm", false).await.status(),
+        StatusCode::BAD_REQUEST
+    );
+    let mut first_pcm = None;
+    for (path, format, width) in [
+        ("/v1/audio/speech", "pcm", 2),
+        ("/tts", "pcm16", 2),
+        ("/tts", "pcm", 4),
+    ] {
+        let response = request(path, format, true).await;
+        assert_eq!(response.status(), StatusCode::OK);
+        let mime = response.headers()[header::CONTENT_TYPE].to_str().unwrap();
+        assert!(
+            mime.contains("48000")
+                && mime.contains("channels=2")
+                && mime.contains(&format!("bits={}", 8 * width)),
+            "{mime}"
+        );
+        let mut body = response.into_body().into_data_stream();
+        let first = body.next().await.unwrap().unwrap();
+        assert_eq!(first.len(), 2 * 64 * width);
+        for _ in 1..3 {
+            assert_eq!(body.next().await.unwrap().unwrap(), first);
+        }
+        assert!(body.next().await.is_none());
+        if width == 2 {
+            assert_eq!(first_pcm.get_or_insert(first.clone()), &first);
+        } else {
+            assert!(
+                first
+                    .chunks_exact(4)
+                    .map(|b| f32::from_le_bytes(b.try_into().unwrap()))
+                    .all(f32::is_finite)
+            );
+        }
+        let mut abandoned = request(path, format, true)
+            .await
+            .into_body()
+            .into_data_stream();
+        assert_eq!(abandoned.next().await.unwrap().unwrap(), first);
+        drop(abandoned);
+        let retry = request(path, format, true).await;
+        assert_eq!(
+            to_bytes(retry.into_body(), 4096).await.unwrap().as_ref(),
+            first.repeat(3)
+        );
+    }
+}

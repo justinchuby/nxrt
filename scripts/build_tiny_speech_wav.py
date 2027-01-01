@@ -2,7 +2,7 @@
 """Build the tiny self-contained text-to-speech WAV workflow fixture.
 
 Emit independent v3 tensor programs with a named prompt processor, tokenizer
-and buffered audio interfaces. The base program exposes WAV, PCM16 and
+and buffered or transactional audio interfaces. The base program exposes WAV, PCM16 and
 float32 delivery of one waveform. The other packages exercise selection
 among multiple waveforms and processors.
 
@@ -258,13 +258,14 @@ def audio_view(
     source: int,
     container: str = "wav",
     encoding: str = "pcm_s16_le",
+    delivery: str = "buffered",
 ) -> dict:
     return {
         "program": "render",
         "contract": "pkg.nxrt.audio@1",
         "parameters": {
             "output": output,
-            "delivery": "buffered",
+            "delivery": delivery,
             "channels": channels,
             "sample_rate_hz": rate,
             "source_sample_rate_hz": source,
@@ -331,17 +332,62 @@ def document(*, dual_output: bool, stereo_wav: bool, second_processor: bool) -> 
     }
 
 
+def streaming_document() -> dict:
+    """Drive one independent vocoder call per committed-response window."""
+    result = document(dual_output=False, stereo_wav=True, second_processor=False)
+    program = result["programs"]["render"]
+    program["publication"] = "provisional_revisions"
+    program["constants"] = {
+        "count": {"dtype": "int64", "shape": [1], "fill": 3},
+        "active": {"dtype": "bool", "shape": [], "fill": True},
+        "empty": {"dtype": "float32", "shape": [1, CHANNELS, 0], "fill": 0.0},
+    }
+    program["outputs"]["samples"] = {
+        "dtype": "float32",
+        "shape": [1, CHANNELS, "frames"],
+        "family": "revisions",
+        "protocol": "org.example.chunks@1",
+    }
+    invoke, append = program["body"]
+    append["emit"].update(mode="append", axis=2)
+    program["body"] = [
+        {"emit": {"output": "samples", "value": "empty"}},
+        {"loop": {"limit": "count", "while": "active", "body": [invoke, append]}},
+        {"emit": {"output": "samples", "mode": "finalize"}},
+    ]
+    views = result["interfaces"]
+    del views["download"]
+    for key, encoding in [("speaker", "pcm_s16_le"), ("edit", "pcm_f32_le")]:
+        views[key] = audio_view(
+            "samples",
+            CHANNELS,
+            SOURCE_SAMPLE_RATE,
+            SOURCE_SAMPLE_RATE,
+            "raw",
+            encoding,
+            "streaming",
+        )
+    return result
+
+
 def write_package(
     output: Path,
     *,
     dual_output: bool = False,
     stereo_wav: bool = True,
     second_processor: bool = False,
+    streaming: bool = False,
 ) -> None:
-    metadata = document(
-        dual_output=dual_output,
-        stereo_wav=stereo_wav,
-        second_processor=second_processor,
+    if streaming and (dual_output or second_processor or not stereo_wav):
+        raise ValueError("select a standalone streaming fixture")
+    metadata = (
+        streaming_document()
+        if streaming
+        else document(
+            dual_output=dual_output,
+            stereo_wav=stereo_wav,
+            second_processor=second_processor,
+        )
     )
     output.mkdir(parents=True, exist_ok=True)
     if (output / "inference_metadata.yaml").exists():
@@ -364,10 +410,11 @@ def main() -> None:
         "--output",
         type=Path,
         default=Path("tests/fixtures/programs/speech_wav"),
-        help="base package directory, with three variants written alongside it",
+        help="base package directory, with four variants written alongside it",
     )
     base = parser.parse_args().output
     write_package(base)
+    write_package(base.with_name("speech_pcm_stream"), streaming=True)
     write_package(
         base.with_name("speech_wav_mixed_audio"), dual_output=True, stereo_wav=False
     )

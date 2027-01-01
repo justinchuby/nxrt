@@ -42,6 +42,17 @@ pub(super) async fn synthesize(
         .map_err(super::map_resolution_error)?;
     let audio = match crate::speech::synthesize(&handle, request, format, sampling).await? {
         crate::speech::Speech::Buffered(audio) => audio,
+        crate::speech::Speech::Windows(format, windows) => {
+            let body = futures_util::stream::iter(windows.into_iter().map(|window| {
+                Ok::<_, std::convert::Infallible>(axum::body::Bytes::from_owner(window))
+            }));
+            return Ok((
+                StatusCode::OK,
+                [(header::CONTENT_TYPE, format.content_type().to_owned())],
+                axum::body::Body::from_stream(body),
+            )
+                .into_response());
+        }
         crate::speech::Speech::Stream(mut stream) => {
             let admitted = stream.admitted().await.map_err(map_generate_submit_error)?;
             // Admission alone does not send headers: observe the first committed

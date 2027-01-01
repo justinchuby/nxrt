@@ -89,7 +89,7 @@ pub use adapters::{
 pub use arg_reduce::{ArgReduceRewrites, WideArgReduceLowering, lower_degenerate_arg_reductions};
 pub use audio::{
     AudioOutputFormat, AudioStreamFormat, CommittedPcmBatch, EncodedAudio, PcmBatchPermit,
-    PcmBatchSink, ProgramAudio, StreamingResampler, encode_pcm16_wav, resample_planar,
+    PcmBatchSink, PcmWindow, ProgramAudio, StreamingResampler, encode_pcm16_wav, resample_planar,
     streaming_pcm_output_names,
 };
 pub use batching::{

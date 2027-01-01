@@ -59,6 +59,9 @@ impl fmt::Display for WorkerId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ModelInstanceId(std::num::NonZeroU64);
 impl ModelInstanceId {
+    pub(crate) fn lineage(self) -> u64 {
+        self.0.get()
+    }
     pub fn allocate() -> anyhow::Result<Self> {
         static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let id=NEXT.try_update(std::sync::atomic::Ordering::Relaxed,std::sync::atomic::Ordering::Relaxed,|next|next.checked_add(1))

@@ -7,7 +7,9 @@ use nxrt_metadata::{
 use super::{PipelineOutputs, WorkflowRuntime};
 
 mod program;
+mod windows;
 pub use program::ProgramAudio;
+pub use windows::PcmWindow;
 
 const RESAMPLE_RADIUS: isize = 16;
 

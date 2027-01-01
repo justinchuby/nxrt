@@ -147,14 +147,29 @@ curl -N --data-binary 'tok1 tok2' http://127.0.0.1:8080/chat
 | `nxrt-serving` | Model discovery, loading, eviction, workers, admission, sessions and slot storage, cancellation, prompt preparation, tools and reasoning, media operations, adapter and speculative controls, telemetry |
 | `nxrt-engine` | Individual turns, token publication, continuous batch steps and backend execution |
 
-### Route buffered speech
+### Route speech
 
 Use `registry.resolve_or_load_resident(id).await?` for a route accepting
 either a generation engine or a v3 program. Pass the result to
 `nxrt_serving::speech::synthesize`. The built-in server does this for
 `/tts` and `/v1/audio/speech`. A v3 speech package needs an unambiguous
-text assembly interface and a buffered audio interface for the requested
-format. A raw streaming request fails before execution on this path.
+text assembly interface and an audio interface for the requested format
+and delivery. Select raw PCM with `stream=true` for a provisional program.
+Only a successful terminal commit releases windows to the transport.
+There is no early playback of uncommitted samples. Buffered-only packages
+reject streaming and streaming-only packages reject buffered delivery.
+
+The [generated PCM example](../../tests/fixtures/programs/speech_pcm_stream/)
+produces three separate stereo windows at 48 kHz. Use `pcm` for signed
+16-bit samples on `/v1/audio/speech`. On `/tts`, use `pcm16` for signed
+16-bit samples or `pcm` for float32 samples. Both use little-endian order.
+
+In an embedded host, select the text interface, use `find_audio` with the
+desired encoding and delivery, then prepare `text_workers`. Pass an
+`AudioRender` and a fresh `RevisionId` to `PreparedModel::render_pcm`.
+The byte budget covers all encoded windows together. Dropping the future
+requests cancellation. Each returned window holds its own Host allocation
+until dropped, even if the model has already unloaded.
 
 The registry shares admission and eviction policy across both kinds of
 resident. Each speech worker has its own session. Unloading a program

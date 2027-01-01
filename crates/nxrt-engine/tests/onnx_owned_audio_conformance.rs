@@ -615,6 +615,26 @@ fn revision_delivery_aborts_atomically_and_matches_direct_calls() -> anyhow::Res
         pcm,
         binding.encode(2, &result.values["samples"].to_vec_f32(), 512)?
     );
+    let render = |max_bytes| AudioRender::new("hello world", "", "listen", max_bytes);
+    let error = model
+        .render_pcm(render(511), budget, &|| false, id(7))
+        .err()
+        .expect("aggregate byte refusal");
+    assert!(
+        format!("{error:#}").contains("response budget"),
+        "{error:#}"
+    );
+    let (format, mut windows) = model.render_pcm(render(512), budget, &|| false, id(8))?;
+    assert_eq!((format.sample_rate_hz(), format.channels()), (48000, 2));
+    assert_eq!(windows.len(), 2);
+    assert_eq!(windows[0].as_ref(), &pcm[..256]);
+    assert_eq!(windows[1].as_ref(), &pcm[256..]);
+    let headroom = || factory.resources().snapshot().host_ram.headroom;
+    let held = headroom();
+    drop(windows.pop());
+    assert_eq!(headroom(), held + 256);
+    drop(windows);
+    assert_eq!(headroom(), held + 512);
     for tx in 2..=4 {
         cancel.set(false);
         let limit = if tx == 4 {

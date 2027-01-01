@@ -533,6 +533,7 @@ pub(super) fn deferred_permit_holder_count(deferred: &VecDeque<DriverCommand>) -
                     | DriverCommand::GenerateImage { .. }
                     | DriverCommand::RunWorldWorkflow { .. }
                     | DriverCommand::GenerateFim { .. }
+                    | DriverCommand::RenderAudio { .. }
                     | DriverCommand::SynthesizeSpeech { .. }
                     | DriverCommand::Embed { .. }
                     | DriverCommand::ScorePair { .. }
@@ -858,6 +859,7 @@ pub(super) fn handle_driver_command(
         | DriverCommand::Embed { permit, .. }
         | DriverCommand::GenerateImage { permit, .. }
         | DriverCommand::RunWorldWorkflow { permit, .. }
+        | DriverCommand::RenderAudio { permit, .. }
         | DriverCommand::SynthesizeSpeech { permit, .. } => permit.start(),
         _ => {}
     }
@@ -872,6 +874,7 @@ pub(super) fn handle_driver_command(
         DriverCommand::Transcribe { .. }
         | DriverCommand::GenerateImage { .. }
         | DriverCommand::RunWorldWorkflow { .. }
+        | DriverCommand::RenderAudio { .. }
         | DriverCommand::SynthesizeSpeech { .. } => {
             nxrt_engine::execution_metrics::ExecutionClass::Multimodal
         }
@@ -1275,26 +1278,21 @@ pub(super) fn handle_driver_command(
                 }
             }
         }
+        DriverCommand::RenderAudio { reply, .. } => {
+            let _ = reply.send(Err(anyhow::anyhow!(
+                "select a program worker to render declared audio"
+            )));
+        }
         DriverCommand::SynthesizeSpeech {
-            input,
+            request,
+            audio_output,
+            format,
             reply,
-            permit,
+            permit: _permit,
         } => {
-            let _permit = permit;
-            let result = match input {
-                super::SpeechInput::Generation {
-                    request,
-                    audio_output,
-                    format,
-                } => engine
-                    .run_generation_outputs(PipelineGenerateRequest::new(*request))
-                    .and_then(|outputs| {
-                        engine.encode_audio_output(&outputs, &audio_output, format)
-                    }),
-                super::SpeechInput::Program(_) => Err(anyhow::anyhow!(
-                    "select a text program for buffered rendering"
-                )),
-            };
+            let result = engine
+                .run_generation_outputs(PipelineGenerateRequest::new(*request))
+                .and_then(|outputs| engine.encode_audio_output(&outputs, &audio_output, format));
             complete_driver_reply(engine, completion, reply, result, _permit);
         }
         DriverCommand::GenerateImage {
