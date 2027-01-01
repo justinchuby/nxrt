@@ -160,3 +160,38 @@ On this workload, dispatch syntax alone offers little reason to add
 a dedicated implementation. Keep the connected paths opt-in. Avoided
 waits and fewer explicit downloads did not translate into faster delivery.
 These measurements cover a short context, one model and one machine.
+
+## Widen only selected expert rows
+
+The BF16 draft contained three private casts of 268,435,456 elements
+each. Every invocation wrote 3 GiB of FP32 weights before routing.
+Drift now reads packed weights at the checked group offsets. A 32-lane
+subgroup shares activation loads across four adjacent output columns
+for aligned transposed BF16 banks. Both paths accumulate in FP32.
+The subgroup changes summation order, so exact token agreement below
+is an observation for this workload.
+
+Reproduce with the M5 Ultra setup above, optimized Drift Metal plugin,
+device windows unset and Function dispatch. Use the same CLI executable
+and change only the plugin. Each entry is the median of 12 warm runs.
+The intermediate build used scalar dot products with on-demand widening.
+
+| MTP mode | Baseline tok/s | Scalar tok/s | Subgroup tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 68.74 | 99.68 | 104.41 | 97.58 → 51.52 | 1480 → 962 |
+| Categorical | 64.61 | 87.41 | 91.99 | 97.87 → 51.71 | 1568 → 1084 |
+
+Both builds reproduced all 96 IDs, publication boundaries and acceptance
+counts for each mode. In separate six-token greedy traces, the median
+single-row draft GPU time across 104 calls went from 8.15 to 2.44 to
+1.53 ms. The three-row target still took 13.52 ms (13.46 ms baseline).
+These GPU times exclude Host overhead.
+
+For a second greedy proposer, replace the MTP options with
+`--spec-type dflash2 --dflash-model <path> --spec-draft-max 4`.
+Use `dflash2-Qwen4-35B-A3B-Q8_0.gguf` from
+`foobarbif/Qwen4-35B-A3B-DFlash2-GGUF` revision
+`72c677e09a6ef2359ddab22ba2aa8c0cafcbfd66`. It reproduced the ordinary
+greedy sequence with 44 of 109 proposals accepted over 47 verifications,
+40.96 tok/s, 48.63 ms to first publication and 2368 ms total. This
+short-context prompt favors ordinary greedy decoding (126.53 tok/s).

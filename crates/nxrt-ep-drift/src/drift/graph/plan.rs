@@ -73,6 +73,7 @@ pub(super) struct Layout<'g> {
     pub(super) tail_layouts: crate::drift::tail_state::TailLayouts,
     pub(super) packed_cache_casts: HashMap<ValueId, ValueId>,
     pub(super) packed_update_casts: HashMap<ValueId, ValueId>,
+    pub(super) grouped_banks: HashMap<ValueId, ValueId>,
     pub(super) half_conv_casts: HashMap<ValueId, ValueId>,
     pub(super) in_place_scatter_outputs: HashSet<ValueId>,
     pub(super) gate_views: HashMap<ValueId, (ValueId, [i32; 2])>,
@@ -133,6 +134,7 @@ impl<'g> Layout<'g> {
             tail_layouts: Default::default(),
             packed_cache_casts: Default::default(),
             packed_update_casts: Default::default(),
+            grouped_banks: grouped_bank_casts(graph),
             half_conv_casts: Default::default(),
             in_place_scatter_outputs: Default::default(),
             gate_views: Default::default(),
@@ -921,7 +923,7 @@ impl<'g> Discovery<'g> {
         if fixed::select(graph, node).is_some() {
             return Operation::Fixed(id);
         }
-        if matches!(node.outputs(), [Some(output)] if self.layout.packed_cache_casts.contains_key(output) || self.layout.packed_update_casts.contains_key(output) || self.layout.half_conv_casts.contains_key(output))
+        if matches!(node.outputs(), [Some(output)] if self.layout.packed_cache_casts.contains_key(output) || self.layout.packed_update_casts.contains_key(output) || self.layout.half_conv_casts.contains_key(output) || self.layout.grouped_banks.contains_key(output))
         {
             return Operation::Reserved;
         }
@@ -960,6 +962,30 @@ impl Schedule<'_> {
             Operation::Fixed(id)
         });
     }
+}
+
+// Only remove private widening casts when every use can decode the bank
+// directly. A shared graph output or a second kind of consumer needs FP32.
+pub(super) fn grouped_bank_casts(graph: &Graph) -> HashMap<ValueId, ValueId> {
+    let mut banks = HashMap::new();
+    for node in graph.nodes().values() {
+        if node.op_type == "Cast"
+            && let [Some(bank)] = node.outputs()
+            && !graph.uses(*bank).is_empty()
+            && let Some((raw, _)) = half_cast_input(graph, *bank)
+            && graph.uses(*bank).iter().all(|&(id, slot)| {
+                let user = graph.node(id);
+                slot == 1
+                    && crate::grouped_matmul::matches(user)
+                    && crate::grouped_matmul::supports_graph(graph, user)
+                    && user.overload.is_empty()
+                    && !user.has_runtime_artifact()
+            })
+        {
+            banks.insert(*bank, raw);
+        }
+    }
+    banks
 }
 
 #[cfg(test)]

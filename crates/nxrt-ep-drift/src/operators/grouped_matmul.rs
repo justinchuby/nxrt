@@ -302,7 +302,7 @@ fn compile(
             builder.flat_float_input(count(&[groups, reduction, width])?, format)?,
         ));
     }
-    let code = projection_shader(grid, width, selections, reduction, transposed != 0, 1);
+    let code = projection_shader(grid, width, selections, reduction, transposed != 0, 1, None);
     let mut output = builder.named_shader_grid(&inputs, shape, Some(grid), &code)?;
     if bias != 0 {
         let bias = builder.flat_float_input(count(&[groups, width])?, format)?;
@@ -333,6 +333,7 @@ fn projection_shader(
     reduction: i32,
     transposed: bool,
     route_stride: i32,
+    packed: Option<DataType>,
 ) -> String {
     let mut code = flat_program(grid, &[START]);
     if reduction != 0 {
@@ -342,6 +343,21 @@ fn projection_shader(
         } else {
             "      int w_index = weight_base + k * args.width + column;\n"
         });
+        if let Some(dtype) = packed {
+            use crate::region::word_cast_shader::{UNPACK_BF16, UNPACK_F16, half_bits};
+            code.push_str(&format!(
+                "      uint bits = {};\n",
+                half_bits("weights", "w_index")
+            ));
+            code.push_str(if dtype == DataType::BFloat16 {
+                UNPACK_BF16
+            } else {
+                UNPACK_F16
+            });
+            code.push_str("      float w = ucl::Reinterpret<uint, float>(widened);\n");
+        } else {
+            code.push_str("      float w = args.weights.Read(0, 0, w_index / 4)[w_index % 4];\n");
+        }
         code.push_str(DOT_END);
     }
     code.push_str("  args.output.Write(value, 0, 0, slice);\n}\n");
@@ -372,7 +388,6 @@ const DOT_START: &str = r#"
 
 const DOT_END: &str = r#"
       float x = args.x.Read(0, 0, x_index / 4)[x_index % 4];
-      float w = args.weights.Read(0, 0, w_index / 4)[w_index % 4];
       sum += x * w;
     }
     value[lane] = sum;
@@ -419,8 +434,42 @@ pub(crate) fn supports_graph(graph: &nxrt_ir::Graph, node: &Node) -> bool {
         && graph.value(*ids).shape().len() == 2
 }
 
+// Each subgroup owns four adjacent output columns of one checked route.
+// A lane widens eight consecutive BF16 values per column, reusing both
+// activation vectors. No partial sums or decoded bank leave the subgroup.
+const ROUTED_BF16: &str = r#"
+MAIN_FUNCTION($0) {
+  int lane = ucl::GetGlobalId<0>();
+  int slice = ucl::GetGlobalId<1>();
+  if (slice >= args.output.Slices()) return;
+  int route = slice * 4 / args.width;
+  int column = slice * 4 % args.width;
+  int group = args.indices.Read(0, 0, route / 2)[(route % 2) * 2];
+  int row = (group * args.width + column) * (args.reduction / 8);
+  int token = (route / args.selections) * (args.reduction / 4);
+  float4 sums = ucl::Init<float4>(0.0f);
+  for (int i = lane; i < args.reduction / 8; i += 32) {
+    float4 a = args.x.Read(0, 0, token + 2*i);
+    float4 b = args.x.Read(0, 0, token + 2*i + 1);
+    for (int c = 0; c < 4; ++c) {
+      int4 words = args.weights.Read(0, 0, row + c * (args.reduction / 8) + i);
+      for (int j = 0; j < 4; ++j) {
+        uint bits = ucl::Reinterpret<int, uint>(words[j]);
+        sums[c] += (j < 2 ? a : b)[(j % 2)*2] * ucl::Reinterpret<uint, float>(bits << 16u);
+        sums[c] += (j < 2 ? a : b)[(j % 2)*2+1] * ucl::Reinterpret<uint, float>(bits & 0xffff0000u);
+      }
+    }
+  }
+  for (int c = 0; c < 4; ++c) sums[c] = ucl::SubGroupReduceAdd(sums[c]);
+  if (lane == 0) args.output.Write(sums, 0, 0, slice);
+}
+"#;
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     builder: &mut crate::drift::builder::Builder,
+    subgroup: bool,
+    packed: Option<DataType>,
     node: &Node,
     version: u64,
     inputs: &[crate::drift::builder::Value],
@@ -452,20 +501,57 @@ pub(crate) fn emit_graph(
         }
     };
     let x = builder.reshape(x, [1, 1, 1, extent(facts[0].shape.iter().product())?])?;
-    let bank = builder.reshape(bank, [1, 1, 1, extent(facts[1].shape.iter().product())?])?;
+    let elements = extent(facts[1].shape.iter().product())?;
+    let words = if packed.is_some() {
+        elements / 2
+    } else {
+        elements
+    };
+    let bank = builder.reshape(bank, [1, 1, 1, words])?;
     let indices = builder.reshape(indices, [1, 1, 1, extent(layout.routes.saturating_mul(2))?])?;
     let (routes, check) =
         super::packed_grouped::checked_routes(builder, &indices, layout, 2, false)?;
     let lanes = extent(layout.lanes)?;
-    let grid = word_grid(lanes as usize);
-    let code = projection_shader(
-        grid,
-        extent(layout.n)?,
-        extent(layout.selections)?,
-        extent(layout.k)?,
-        layout.transposed,
-        2,
-    );
+    let width = extent(layout.n)?;
+    let k = extent(layout.k)?;
+    let selections = extent(layout.selections)?;
+    enum Projection {
+        Bf16Subgroup,
+        General,
+    }
+    let choice = nxrt_ep_api::registry::select_kernel(
+        &[Projection::Bf16Subgroup, Projection::General],
+        |kernel| match kernel {
+            Projection::Bf16Subgroup => {
+                subgroup
+                    && packed == Some(DataType::BFloat16)
+                    && layout.transposed
+                    && width % 4 == 0
+                    && k % 8 == 0
+                    && k >= 256
+                    && lanes / 4 <= 65535
+            }
+            Projection::General => true,
+        },
+    )
+    .expect("general projection is unconditional");
+    let (code, grid, local) = match choice.implementation {
+        Projection::Bf16Subgroup => {
+            let code = ROUTED_BF16
+                .replace("args.width", &width.to_string())
+                .replace("args.reduction", &k.to_string())
+                .replace("args.selections", &selections.to_string());
+            (code, [32, lanes as u32 / 4, 1], Some([32, 1, 1]))
+        }
+        Projection::General => {
+            let grid = word_grid(lanes as usize);
+            (
+                projection_shader(grid, width, selections, k, layout.transposed, 2, packed),
+                grid.map(|n| n as u32),
+                None,
+            )
+        }
+    };
     // SAFETY: checked routes clamp invalid IDs before reading the bank. The
     // validated layout bounds all flat offsets and each slice has one writer.
     let out = unsafe {
@@ -473,8 +559,8 @@ pub(crate) fn emit_graph(
             &code,
             &[(c"indices", &routes), (c"x", &x), (c"weights", &bank)],
             &[(c"output", Tensor::new([1, 1, 1, lanes], Scalar::F32)?)],
-            Some(grid.map(|n| n as u32)),
-            None,
+            Some(grid),
+            local,
         )
     }?;
     Ok((builder.reshape(&out[0], expected.shape())?, check))
