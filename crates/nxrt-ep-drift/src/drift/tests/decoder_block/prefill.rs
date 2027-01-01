@@ -548,22 +548,24 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<()> {
     let _ = metal_device()?;
-    check_grouped_prefill(true)
+    check_grouped_prefill(true, 256)?;
+    // The down projection needs a second iteration with only half the
+    // subgroup reading codes. All lanes must still enter the reduction.
+    check_grouped_prefill(true, 768)
 }
 
 #[test]
 fn grouped_prefill_checks_device_limits_before_binning() -> anyhow::Result<()> {
-    check_grouped_prefill(false)
+    check_grouped_prefill(false, 256)
 }
 
-fn check_grouped_prefill(run_metal: bool) -> anyhow::Result<()> {
+fn check_grouped_prefill(run_metal: bool, inter: usize) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, dequantize_packed::Format,
         quantized_grouped::PACKED_EXPERT_MLP_OP, static_shape,
     };
 
-    let (tokens, groups, selections, k, inter, width) =
-        (40usize, 8usize, 2usize, 256usize, 256usize, 72usize);
+    let (tokens, groups, selections, k, width) = (40usize, 8usize, 2usize, 256usize, 72usize);
 
     let make_q4k_bank = |n_experts: usize, rows: usize, cols: usize, seed: usize| {
         let blocks_per_row = cols / 256;

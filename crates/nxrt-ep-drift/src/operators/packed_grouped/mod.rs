@@ -806,6 +806,7 @@ pub(crate) fn emit_graph(
                     layout.n,
                     bytes,
                     layout.selections,
+                    threads as usize / 32 - usize::from(shared_blocks.is_some()),
                     shared_blocks,
                     skip,
                 ),

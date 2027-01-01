@@ -882,11 +882,13 @@ pub(super) fn fast_q4k_down_mixture(
     k: usize,
     bytes: usize,
     selections: usize,
+    groups: usize,
     shared_q8_blocks: Option<usize>,
     skip: bool,
 ) -> String {
-    // Four independent teams share subgroup shuffles. Keep skipped lanes
-    // active with zero accumulators and never form an invalid bank pointer.
+    // Each subgroup reduces one selection. Four adjacent lanes share a
+    // pair of sub-blocks, reading two code words apiece. Skipped routes
+    // contribute zero without forming an invalid bank pointer.
     let (offset, limit) = if skip {
         ("max(expert, 0)", "expert >= 0 && ")
     } else {
@@ -895,7 +897,6 @@ pub(super) fn fast_q4k_down_mixture(
     let blocks = k / 256;
     let total_pairs = blocks * 4;
     let last_col = n - 1;
-    let groups = selections.div_ceil(4).max(1);
     let expert_threads = groups * 32;
     let (shared_decl, shared_branch, shared_close, shared_add) = match shared_q8_blocks {
         Some(sh_blocks) => (
@@ -952,8 +953,8 @@ MAIN_FUNCTION($0) {{
   threadgroup float4 expert_output[{selections}];
   {shared_decl}
   int local_id = ucl::GetLocalId<0>();
-  int lane8 = local_id % 8;
-  int team = local_id / 8;
+  int lane = local_id % 32;
+  int team = local_id / 32;
   int token_id = ucl::GetGlobalId<1>();
   int slice = ucl::GetGlobalId<2>();
   if (token_id >= args.output.Width() || slice >= args.output.Slices()) return;
@@ -965,13 +966,13 @@ MAIN_FUNCTION($0) {{
   {shared_branch}
   device const uchar* base_weights =
       reinterpret_cast<device const uchar*>(args.weights.GetHandle());
-  for (int selection = team; selection < {selections}; selection += {groups} * 4) {{
+  for (int selection = team; selection < {selections}; selection += {groups}) {{
     int token = token_id * {selections} + selection;
     int4 route = args.routes.Read(0, 0, token / 2);
     int expert = route[2 * (token % 2)];
     device const uchar* w_exp = base_weights + {offset} * {bytes};
     float a0 = 0.0f, a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
-    for (int idx = lane8; {limit}idx < {total_pairs}; idx += 8) {{
+    for (int idx = lane / 4; {limit}idx < {total_pairs}; idx += 8) {{
       int block = idx / 4;
       int pair = idx % 4;
       int s_off = (pair & 1) * 2;
@@ -990,7 +991,7 @@ MAIN_FUNCTION($0) {{
       float4 sh = float4(0.0f);
       float dl0 = 0.0f, dl1 = 0.0f, dl2 = 0.0f, dl3 = 0.0f;
       float dh0 = 0.0f, dh1 = 0.0f, dh2 = 0.0f, dh3 = 0.0f;
-      for (int w = 0; w < 8; ++w) {{
+      for (int w = (lane & 3) * 2; w < (lane & 3) * 2 + 2; ++w) {{
         float4 xl = args.x.Read(token, 0, x_base + w);
         float4 xh = args.x.Read(token, 0, x_base + 8 + w);
         sl += xl;
@@ -1019,11 +1020,11 @@ MAIN_FUNCTION($0) {{
       }}
       a0 += res[0]; a1 += res[1]; a2 += res[2]; a3 += res[3];
     }}
-    a0 += ucl::SubGroupShuffleDown(a0, 4u); a0 += ucl::SubGroupShuffleDown(a0, 2u); a0 += ucl::SubGroupShuffleDown(a0, 1u);
-    a1 += ucl::SubGroupShuffleDown(a1, 4u); a1 += ucl::SubGroupShuffleDown(a1, 2u); a1 += ucl::SubGroupShuffleDown(a1, 1u);
-    a2 += ucl::SubGroupShuffleDown(a2, 4u); a2 += ucl::SubGroupShuffleDown(a2, 2u); a2 += ucl::SubGroupShuffleDown(a2, 1u);
-    a3 += ucl::SubGroupShuffleDown(a3, 4u); a3 += ucl::SubGroupShuffleDown(a3, 2u); a3 += ucl::SubGroupShuffleDown(a3, 1u);
-    if (lane8 == 0) {{
+    a0 = ucl::SubGroupReduceAdd(a0);
+    a1 = ucl::SubGroupReduceAdd(a1);
+    a2 = ucl::SubGroupReduceAdd(a2);
+    a3 = ucl::SubGroupReduceAdd(a3);
+    if (lane == 0) {{
       expert_output[selection] = float4(
           a0,
           base_col + 1 < {n} ? a1 : 0.0f,
