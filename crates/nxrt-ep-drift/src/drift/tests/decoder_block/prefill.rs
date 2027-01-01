@@ -561,7 +561,9 @@ fn check_grouped_prefill(run_metal: bool) -> anyhow::Result<()> {
             blk[0..2].copy_from_slice(&half::f16::from_f32(d).to_bits().to_le_bytes());
             blk[2..4].copy_from_slice(&half::f16::from_f32(dm).to_bits().to_le_bytes());
             for (j, slot) in blk[4..16].iter_mut().enumerate() {
-                *slot = ((i * 7 + (j + 3) * 5 + seed) % 41) as u8;
+                // Upper bits supply the high two bits of scales and minima
+                // for the second half of a block.
+                *slot = ((i * 7 + (j + 3) * 5 + seed) % 256) as u8;
             }
             for (j, slot) in blk[16..144].iter_mut().enumerate() {
                 *slot = (((i * 11 + (j + 13) * 9 + seed) % 251) & 0xff) as u8;

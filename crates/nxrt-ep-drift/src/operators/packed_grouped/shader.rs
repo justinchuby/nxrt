@@ -642,6 +642,20 @@ MAIN_FUNCTION($0) {{
     )
 }
 
+// Decode both adjacent 6-bit fields together. The high pair uses the
+// upper two bits of each low field and a nibble from the final header word.
+const Q4K_SCALE_PAIR: &str = r#"
+      uint scales = hdr.y >> shift;
+      uint mins = hdr.z >> shift;
+      uint high = hdr.w >> shift;
+      uint sc = hi_pair != 0 ? ((high & 0x0f0fu) | ((scales >> 2u) & 0x3030u))
+                             : (scales & 0x3f3fu);
+      uint mn = hi_pair != 0 ? (((high >> 4u) & 0x0f0fu) | ((mins >> 2u) & 0x3030u))
+                             : (mins & 0x3f3fu);
+      uint sc0 = sc & 255u, sc1 = sc >> 8u;
+      uint m0 = mn & 255u, m1 = mn >> 8u;
+"#;
+
 pub(super) fn fast_q4k_swiglu(
     bytes: usize,
     n: usize,
@@ -829,22 +843,7 @@ MAIN_FUNCTION($0) {{
       half2 dm = as_type<half2>(hdr.x);
       float d = float(dm.x);
       float dmin = float(dm.y);
-      uint sl0 = (hdr.y >> shift) & 255u;
-      uint sl1 = (hdr.y >> (shift + 8u)) & 255u;
-      uint ml0 = (hdr.z >> shift) & 255u;
-      uint ml1 = (hdr.z >> (shift + 8u)) & 255u;
-      uint sc0 = sl0 & 63u;
-      uint sc1 = sl1 & 63u;
-      uint m0 = ml0 & 63u;
-      uint m1 = ml1 & 63u;
-      if (hi_pair != 0) {{
-        uint h0 = (hdr.w >> shift) & 255u;
-        uint h1 = (hdr.w >> (shift + 8u)) & 255u;
-        sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
-        m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
-        sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
-        m1 = (h1 >> 4u) | ((ml1 >> 6u) << 4u);
-      }}
+      {Q4K_SCALE_PAIR}
       res[k] = fma(d * float(sc0), dls[k], -dmin * float(m0) * sum_lo)
              + fma(d * float(sc1), dhs[k], -dmin * float(m1) * sum_hi);
     }}
@@ -1008,22 +1007,7 @@ MAIN_FUNCTION($0) {{
         half2 dm = as_type<half2>(hdr.x);
         float d = float(dm.x);
         float dmin = float(dm.y);
-        uint sl0 = (hdr.y >> shift) & 255u;
-        uint sl1 = (hdr.y >> (shift + 8u)) & 255u;
-        uint ml0 = (hdr.z >> shift) & 255u;
-        uint ml1 = (hdr.z >> (shift + 8u)) & 255u;
-        uint sc0 = sl0 & 63u;
-        uint sc1 = sl1 & 63u;
-        uint m0 = ml0 & 63u;
-        uint m1 = ml1 & 63u;
-        if (hi_pair != 0) {{
-          uint h0 = (hdr.w >> shift) & 255u;
-          uint h1 = (hdr.w >> (shift + 8u)) & 255u;
-          sc0 = (h0 & 15u) | ((sl0 >> 6u) << 4u);
-          m0 = (h0 >> 4u) | ((ml0 >> 6u) << 4u);
-          sc1 = (h1 & 15u) | ((sl1 >> 6u) << 4u);
-          m1 = (h1 >> 4u) | ((ml1 >> 6u) << 4u);
-        }}
+        {Q4K_SCALE_PAIR}
         res[ci] = fma(d * float(sc0), dls[ci], -dmin * float(m0) * sum_lo)
                 + fma(d * float(sc1), dhs[ci], -dmin * float(m1) * sum_hi);
       }}
