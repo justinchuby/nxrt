@@ -195,27 +195,39 @@ pub struct Round {
     pub stop: Option<i64>,
 }
 
-fn row(t: &Tensor, index: usize) -> Result<Vec<f32>> {
-    let width = t.shape[2];
-    let bytes = t.try_as_host_bytes()?;
-    let stride = bytes.len() / t.shape[1];
-    let data = &bytes[index * stride..][..stride];
-    let scores: Vec<f32> = match t.dtype {
-        DataType::Float32 => data
-            .chunks_exact(4)
-            .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
-            .collect(),
-        DataType::Float16 => data
-            .chunks_exact(2)
-            .map(|v| half::f16::from_le_bytes([v[0], v[1]]).to_f32())
-            .collect(),
-        _ => bail!("verify: expected float32 or float16 logits"),
+/// Borrow one logical score row. Only the committed continuation needs a
+/// materialized score vector, intermediate verification and draft rows use
+/// their winning token directly.
+fn score_row(t: &Tensor, index: usize) -> Result<impl ExactSizeIterator<Item = f32> + '_> {
+    let [1, rows, width] = t.shape[..] else {
+        bail!("logits: supply [1, rows, vocabulary] for speculative decoding")
     };
     ensure!(
-        width > 0 && scores.len() == width && scores.iter().all(|v| v.is_finite()),
-        "verify: require nonempty finite scores"
+        width > 0 && index < rows,
+        "logits: row {index} requires a nonempty vocabulary and fewer than {rows} preceding rows"
     );
-    Ok(scores)
+    let stride = match t.dtype {
+        DataType::Float32 => 4,
+        DataType::Float16 => 2,
+        _ => bail!("logits: expected float32 or float16 scores"),
+    };
+    let bytes = t.try_as_host_bytes()?;
+    let size = bytes.len() / rows;
+    let data = &bytes[index * size..][..size];
+    Ok(data.chunks_exact(stride).map(|v| match v {
+        [a, b] => half::f16::from_le_bytes([*a, *b]).to_f32(),
+        [a, b, c, d] => f32::from_le_bytes([*a, *b, *c, *d]),
+        _ => unreachable!("fixed-width score"),
+    }))
+}
+
+fn winner(t: &Tensor, index: usize) -> Result<usize> {
+    let scores = score_row(t, index)?;
+    let mut finite = true;
+    let best = crate::speculative::argmax_values(scores.inspect(|x| finite &= x.is_finite()))
+        .context("logits: supply a nonempty vocabulary")?;
+    ensure!(finite, "logits: require finite scores in row {index}");
+    Ok(best)
 }
 impl SpeculativeDecoder {
     fn call(
@@ -254,7 +266,11 @@ impl SpeculativeDecoder {
             matches!(&logits.shape[..],[1,n,v] if *n==ids.len() && *v>0),
             "verify: expected one score row per input"
         );
-        let scores = row(&logits, ids.len() - 1)?;
+        let scores: Vec<_> = score_row(&logits, ids.len() - 1)?.collect();
+        ensure!(
+            scores.iter().all(|v| v.is_finite()),
+            "verify: require nonempty finite scores"
+        );
         let seed = self
             .roles
             .policy
@@ -479,8 +495,7 @@ impl SpeculativeRun<'_> {
             }
             result.consumed.push(id);
             if index + 1 < ids.len() {
-                choice = crate::speculative::argmax(&row(&logits, index)?)
-                    .context("empty verifier row")? as i64;
+                choice = i64::try_from(winner(&logits, index)?)?;
             }
         }
         drop(logits);
