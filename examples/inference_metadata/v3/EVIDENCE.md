@@ -47,6 +47,15 @@ the encoder result to the decoder and feeds back 16 tensors after the prompt.
 These synthetic inputs check tensor programs. PCM drain, segmentation, token
 policy and transcription quality require separate evidence.
 
+For the paired speech package, point `NXRT_COHERE` at a local snapshot
+with the original paths from [the six pins](../../../mobile/catalog/cohere.json).
+Run the same catalogue test with `-k paired`. It checks both tokenizers and
+the two graphs with their external data before loading the two named entries.
+The caller starts with empty decoder feedback for each clip. Feature lengths
+80, 96 and 80 exercise a change of acoustic memory and replay of the first
+input. Each prompt and continuation uses independent reference and program
+histories. This checks explicit epoch boundaries at the program API.
+
 The [Starling package](../../../mobile/catalog/README.md#starling-with-streaming-encoder-cache)
 uses the same three programs with explicit roles. Set `NXRT_TRANSDUCER`
 to the staged directory and run the catalogue test with `-k transducer`.
@@ -55,7 +64,9 @@ package accepts PCM. The prediction and join calls check all output values.
 On the iOS and Android simulators, two packet sizes (1,600 and 4,093)
 produced identical deltas per platform on the pinned Chinese, English
 and Japanese recordings. Each run emitted 100 windows before finish
-and three during drain. This checks the hop and padding policy.
+and three during drain. On the host, the Rust `transducer_packet_parity`
+test also produced the same text at both packet sizes before and after
+the v3 migration. This checks the hop and padding policy.
 
 The [NeMo test](../../../crates/nxrt-engine/tests/state_kv_pages/invoke/slots/workflow/package.rs)
 runs `pcm_ctc_sample` with the [offline clip](../../../mobile/catalog/README.md#english-speech).
@@ -118,8 +129,8 @@ one scalar per position. These results establish tensor behavior only.
 | [mobilenet](mobile/mobilenet.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |
 | [nanoDecoder](mobile/nanoDecoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Prompt, next logits and 16 successors |
 | [nanoEncoder](mobile/nanoEncoder.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Hidden states and both timing heads |
-| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | — | — | — |
-| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | — | — | — |
+| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `decode` | Pass | `decoder_model_merged_q4.onnx` | Pass | Pass | Three epochs, prompt and next logits and 16 successors |
+| [nanoFeatures-paired](mobile/nanoFeatures-paired.yaml) | `encode` | Pass | `encoder_model_q4.onnx` | Pass | Pass | Acoustic memory and both timing heads over 80, 96 and 80 frames |
 | [nanoFeatures](mobile/nanoFeatures.yaml) | `main` | Pass | `model.onnx.textproto` | Pass | Pass | Two PCM lengths |
 | [nemo-ctc](mobile/nemo-ctc.yaml) | `recognize` | Pass | `features.onnx.textproto` | Pass | Pass | Transcript, silence and direct score replay |
 | [nemo](mobile/nemo.yaml) | `main` | Pass | `model.onnx` | Pass | Pass | Bare graph on zero and seeded inputs |

@@ -128,6 +128,9 @@ interfaces:
     programs: {encode: encode, decode: decode}
     contract: pkg.nxrt.speech.encoder_decoder@1
     parameters:
+      tokenizer: tokenizer.json
+      vocab_size: 16384
+      eos: 3
       alignment:
         component: nanoEncoder
         tokenizer: alignment_tokenizer.json

@@ -45,6 +45,9 @@ as final or reuse another stream's history.
 
 [Cohere Nano](../../examples/inference_metadata/v3/mobile/nanoFeatures-paired.yaml)
 uses `pkg.nxrt.speech.encoder_decoder@1`. Bind encode and decode roles.
+Declare the text tokenizer asset in `tokenizer`, the output vocabulary width
+in `vocab_size` and the stop ID in `eos`. An optional alignment head binds
+its own `alignment.tokenizer` independently of text decoding.
 Validate the frontend clock and feature geometry, tokenizer IDs, language
 and mode maps, prompt, context capacity and each epoch feedback axis.
 Validate optional alignment against the actual timing heads and token
