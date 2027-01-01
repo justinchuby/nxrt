@@ -871,8 +871,17 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
         }
     }
     let device = metal_device()?;
-    for (rows, depth) in [(1, 64), (3, 64), (3, 512), (17, 64)] {
-        let columns = 6;
+    for (rows, depth, columns) in [
+        (1, 64, 6),
+        (3, 64, 6),
+        (3, 512, 6),
+        (17, 64, 6),
+        // Split K over eight subgroups. Cover complete and partial K
+        // iterations, then a padded output slice with a linked bias.
+        (1, 8192, 260),
+        (1, 8224, 12),
+        (1, 8224, 14),
+    ] {
         let mut packed = vec![0_u8; columns * (depth / 32) * 34];
         for (i, block) in packed.chunks_exact_mut(34).enumerate() {
             block[..2].copy_from_slice(&half::f16::from_f32(0.125).to_bits().to_le_bytes());
@@ -1046,7 +1055,7 @@ fn metal_v5_whole_graph_q8_short_and_multirow_projection() -> anyhow::Result<()>
                 .collect();
             assert!(
                 max_abs_difference(result.host_bytes()?, &expected) < 1e-5,
-                "gemm={gemm}, biased={biased}, rows={rows}, depth={depth}"
+                "gemm={gemm}, biased={biased}, rows={rows}, depth={depth}, columns={columns}"
             );
         }
     }

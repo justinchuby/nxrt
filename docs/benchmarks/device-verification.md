@@ -945,3 +945,27 @@ gain was 0.35 tok/s, smaller than the difference between baseline
 processes (148.41 and 149.12). Keep the existing single-token kernel
 and adaptive scheduler. These experiments give no evidence about
 changing the existing multi-row kernels.
+
+### Output projection and split-K checks
+
+On the same ordinary greedy setup, a separate six-token run isolated the
+last 55 dispatches by submitting each individually. Across 130 calls
+the final 2,048 by 248,320 Q8_0 projection took a median 0.469 ms. The
+13 dispatches after it summed to 0.071 ms of individual medians.
+Submission overhead and the different run length preclude subtracting
+these numbers directly from the 32-token trace.
+
+A narrow 8,192 by 260 projection took about 8 microseconds. Assigning
+one scalar output to each 256-thread workgroup reduced this to about
+7 microseconds. The prototype wrote through the raw output pointer.
+It matched the model's 96 token IDs, boundaries and counts on greedy
+and both recommended chat profiles but failed the biased MatMul
+reference. Preserve the shader output write used by linked operations.
+
+Two pairs of columns in a 512-thread workgroup with a vector write
+passed the reference and measured 149.20 tok/s (148.78–149.29) on
+ordinary greedy. The interval overlaps the earlier 149.12 tok/s
+baseline. Keep the original kernel. To check future changes, run the
+ignored Metal test `metal_v5_whole_graph_q8_short_and_multirow_projection`.
+It compares against unpacked dots with and without bias, including
+a partial split-K iteration and a padded final column slice.
