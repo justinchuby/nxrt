@@ -585,9 +585,14 @@ impl TextGenerator<'_> {
         if limit == 0 {
             return Ok(result);
         }
-        let mut scores = self
-            .scope
-            .allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?;
+        let mut scores = if selector.borrows_scores() {
+            None
+        } else {
+            Some(
+                self.scope
+                    .allocate::<f32>(b.vocab_size, crate::ProcessorAllocationRole::Scratch)?,
+            )
+        };
         let allocator = self.runtime.allocator();
         let mut carry = Names::new();
         for (k, x) in &self.binding.history {
@@ -647,22 +652,27 @@ impl TextGenerator<'_> {
             let data = logits
                 .try_as_slice_f32()
                 .context("provide host-readable float32 logits")?;
-            scores
-                .as_mut_slice()
-                .copy_from_slice(&data[data.len() - b.vocab_size..]);
-            drop(values); // Release logits before waiting on the reader.
-            let text = if selector.needs_text() {
-                selector.decode(&self.tokenizer, &result.selected)?
+            let row = &data[data.len() - b.vocab_size..];
+            let (token, stop) = if let Some(scores) = &mut scores {
+                scores.as_mut_slice().copy_from_slice(row);
+                drop(values);
+                let text = if selector.needs_text() {
+                    selector.decode(&self.tokenizer, &result.selected)?
+                } else {
+                    String::new()
+                };
+                let context = crate::ProcessorContext {
+                    prompt_tokens: prompt,
+                    generated_tokens: &result.selected,
+                    generated_text: &text,
+                    step,
+                };
+                selector.select(scores.as_mut_slice(), &context)?
             } else {
-                String::new()
+                let selected = selector.select_borrowed(row)?;
+                drop(values);
+                selected
             };
-            let context = crate::ProcessorContext {
-                prompt_tokens: prompt,
-                generated_tokens: &result.selected,
-                generated_text: &text,
-                step,
-            };
-            let (token, stop) = selector.select(scores.as_mut_slice(), &context)?;
             ensure!(!cancelled(), "generation cancelled");
             result.consumed = rows;
             result.selected.push(token);

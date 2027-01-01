@@ -2,9 +2,16 @@ use super::*;
 use serde_json::json;
 
 fn bind(sampling: Value, request: SelectionRequest) -> Result<TokenSelector> {
+    bind_vocab(sampling, request, json!({"a":0,"b":1,"end":3}))
+}
+fn bind_vocab(sampling: Value, request: SelectionRequest, vocab: Value) -> Result<TokenSelector> {
     let dir = tempfile::tempdir()?;
     let path = dir.path().join("tokenizer.json");
-    std::fs::write(&path, json!({"version":"1.0","model":{"type":"WordLevel","vocab":{"a":0,"b":1,"end":3},"unk_token":"a"}}).to_string())?;
+    std::fs::write(
+        &path,
+        json!({"version":"1.0","model":{"type":"WordLevel","vocab":vocab,"unk_token":"a"}})
+            .to_string(),
+    )?;
     let tokenizer = Tokenizer::from_file(path)?;
     let view = serde_json::from_value(
         json!({"program":"logits","contract":"pkg.nxrt.text.generate@1","parameters":{"vocab_size":4,"stop_ids":[3],"sampling":sampling}}),
@@ -24,6 +31,7 @@ fn selector(policy: Value) -> Result<TokenSelector> {
 #[test]
 fn sparse_ties_stops_and_mandatory_bans() -> Result<()> {
     let mut greedy = selector(json!({"select":"greedy"}))?;
+    assert!(!greedy.borrows_scores());
     let context = ProcessorContext::default();
     assert_eq!(greedy.select(&mut [1., 1., 99., 1.], &context)?, (0, false));
     assert_eq!(
@@ -252,5 +260,32 @@ fn program_stop_is_a_boundary_even_when_its_spelling_is_visible() -> Result<()> 
             assert!(result.is_err());
         }
     }
+    Ok(())
+}
+
+#[test]
+fn borrowed_greedy_matches_processed_dense_rows() -> Result<()> {
+    let dense = |policy, request| bind_vocab(policy, request, json!({"a":0,"b":1,"c":2,"end":3}));
+    let mut greedy = dense(json!({"select":"greedy"}), SelectionRequest::default())?;
+    assert!(greedy.borrows_scores());
+    for mut row in [[0., 1., 1., 0.], [-2., -3., -1., 0.], [-0., 0., 0., 0.]] {
+        assert_eq!(
+            greedy.select_borrowed(&row)?,
+            greedy.select(&mut row, &ProcessorContext::default())?
+        );
+    }
+    assert!(greedy.select_borrowed(&[0., 1., 2., f32::NAN]).is_err());
+    assert!(greedy.select_borrowed(&[0.; 3]).is_err());
+    assert!(!dense(json!({"select":"categorical"}), SelectionRequest::default())?.borrows_scores());
+    assert!(
+        !dense(
+            json!({"select":"greedy"}),
+            SelectionRequest {
+                logit_bias: [(0, crate::logits::LogitBias::Ban)].into(),
+                ..Default::default()
+            }
+        )?
+        .borrows_scores()
+    );
     Ok(())
 }
