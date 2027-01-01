@@ -121,9 +121,17 @@ fn fixed_kv_undo_omits_only_proven_zero_rows_and_preserves_other_heads() -> anyh
         let entry =
             FixedKvUndo::capture("cache".into(), append, &mut tensor, dirty, seed_zero).unwrap();
         assert_eq!(entry.saved.as_ref().map(Vec::len), saved.then_some(16));
-        let bytes = tensor.unique_host_bytes_mut()?;
-        bytes[8..16].fill(0xab);
-        bytes[28..36].fill(0xcd);
+        let address = tensor.as_bytes().as_ptr();
+        let source = Tensor::from_f32(
+            &[1, 2, 5, 1],
+            &[99., 99., 6., 7., 99., 99., 99., 8., 9., 99.],
+        )?;
+        entry.import_rows(&mut tensor, &source)?;
+        assert_eq!(
+            tensor.to_vec_f32(),
+            [1., 2., 6., 7., 0., 3., 4., 8., 9., 0.]
+        );
+        assert_eq!(tensor.as_bytes().as_ptr(), address);
         entry.restore(&mut tensor);
         assert_eq!(tensor.to_vec_f32(), initial);
     }

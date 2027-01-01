@@ -1946,3 +1946,4 @@ impl NativeDecodeSession {
         ))
     }
 }
+pub(crate) use cpu::connected;

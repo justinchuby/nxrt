@@ -146,12 +146,12 @@ impl NativeDecodeSession {
     }
 
     #[allow(clippy::too_many_arguments)]
-    pub(super) fn run_with_shared_state(
+    pub(super) fn run_with_shared_state<'state>(
         session: &mut InferenceSession,
         bindings: &[(&str, &Tensor)],
         allocator: &Arc<nxrt_ep_api::abi::shared_tensor::PluginSharedTensorAllocator>,
         scope: &crate::ProcessorAllocationScope,
-        present_to_past: &HashMap<String, String>,
+        resolve_state: impl Fn(&str) -> Option<&'state state_bindings::NativeStateBinding>,
         state_bindings: &state_bindings::NativeStateBindings,
         logits_name: &str,
         fixed_hidden: Option<&str>,
@@ -175,9 +175,8 @@ impl NativeDecodeSession {
             {
                 continue;
             }
-            let (dtype, shape, fixed, lifetime, role) = if let Some(state) = present_to_past
-                .get(&output.name)
-                .and_then(|past| state_bindings.get(past))
+            let (dtype, shape, fixed, lifetime, role) = if let Some(state) =
+                resolve_state(&output.name)
             {
                 let Some((dtype, shape)) = state.shared_output_shape(total_len, allocator) else {
                     continue;

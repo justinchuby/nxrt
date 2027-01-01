@@ -78,3 +78,39 @@ All token IDs and publication boundaries matched. The two-step trace
 showed 61 output copy dispatches versus zero in a single-row call. Keep
 this mechanism opt-in while the cost of producing two independent state
 versions outweighs the avoided synchronization.
+
+## Connected proposal and verification
+
+Use the same MTP setup with `NXRT_DEVICE_TOKEN_LOOP=2`. The deterministic
+proposer consumes pending exact hidden rows with the anchor. The graph
+sends the final hidden row and selected ID to a second invocation when the
+negotiated draft width is two. It feeds the target both the input sequence
+and a sentinel-terminated proposal vector. Only the first proposal state
+through the anchor and the target candidate cross the graph boundary.
+Prefix commit, publication, stop processing and preparation of the next
+exact hidden rows still run on the Host. Wider drafts, incompatible state
+geometry and declined graphs retain separate invocations.
+
+In the short greedy trace, the prompt and sidecar prefill were separate.
+Each subsequent verification used one provider call instead of three.
+For two proposals without pending refresh, Host input fell from 65,704
+bytes (two 32,792-byte calls and 120 bytes for verification) to 32,880
+bytes. The stochastic case went from 65,728 to 32,904. Refresh adds one
+activation row and a token and position per pending token. The greedy
+window returned 3,326,000 bytes to Host and wrote 257,785,856 bytes into
+shared outputs. These bytes include the target state trajectories used
+to restore a partially accepted prefix. The model never publishes the
+second proposal's tentative state as exact history.
+
+The adaptive Metal scheduler used a median 125 command buffers for a
+greedy window without refresh. Setting
+`NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=128` reduced this to 19. The
+corresponding GPU execution times were 30.09 and 30.24 ms. A command
+buffer split does not imply a separate synchronous provider call.
+
+With 12 warm Function measurements, connected versus separate proposal
+calls changed greedy throughput from 66.72 to 63.28 tokens/s and categorical
+throughput from 64.01 to 60.98 tokens/s. Both matched all 96 token IDs and
+publication sizes. Greedy accepted 56/73 proposals over 39 verifications.
+Categorical accepted 52/71 over 41. This comparison uses the joined target
+verifier in both variants. The connected path stays opt-in.

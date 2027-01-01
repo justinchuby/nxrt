@@ -415,6 +415,27 @@ impl WeightStore {
         Ok(())
     }
 
+    /// Collect already-admitted initializer owners for a graph composed of
+    /// multiple components. Never look up an external weight by path alone.
+    /// A conflicting path in another component must decline composition.
+    pub fn retain_profile_weight(
+        &mut self,
+        source: &Self,
+        weight: &WeightRef,
+    ) -> Result<(), LoaderError> {
+        if let WeightRef::External { path, .. } = weight {
+            let key = source.mapping_aliases.get(path).unwrap_or(path);
+            let owner = source.mmaps.get(key).ok_or_else(|| {
+                LoaderError::GraphBuild("missing original mapping for profile initializer".into())
+            })?;
+            if !self.mapping_aliases.contains_key(path) {
+                self.mmaps
+                    .entry(path.clone())
+                    .or_insert_with(|| Arc::clone(owner));
+            }
+        }
+        source.validate_shared_backing(weight, self, weight)
+    }
     /// Retain immutable initializer bytes and their exact original backing owner.
     /// External windows share the already admitted map; this never opens a file
     /// or retroactively funds inline storage. Missing/out-of-range/unresolved
@@ -1576,6 +1597,15 @@ mod tests {
                 .validate_shared_backing(&original, &reopened, &original)
                 .is_err(),
             "same path/span/equal bytes from another mmap must not count as same owner"
+        );
+        let mut profile = super::WeightStore::new();
+        profile
+            .retain_profile_weight(&original_store, &original)
+            .unwrap();
+        assert!(profile.retain_profile_weight(&reopened, &original).is_err());
+        assert_eq!(
+            profile.external_mapping_key(&original),
+            original_store.external_mapping_key(&original)
         );
         let shifted = WeightRef::External {
             path,

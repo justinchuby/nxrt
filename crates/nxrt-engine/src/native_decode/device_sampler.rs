@@ -7,7 +7,7 @@
 //! logits buffer instead of scanning the full vocabulary on CPU.
 
 pub(super) mod transition;
-mod verify;
+pub(super) mod verify;
 use std::sync::Arc;
 
 use anyhow::{Context, bail};
@@ -26,6 +26,7 @@ pub(super) struct DeviceLogitsSampler {
     state: std::sync::Mutex<DeviceLogitsSamplerState>,
     verifier: verify::Cache,
     transition: Box<std::sync::Mutex<transition::Cache>>,
+    pub(super) identity: Arc<()>,
     pub(super) window: Box<std::sync::Mutex<super::cpu::window::Cache>>,
     pub(super) source: Option<Box<nxrt_session::ProfileSource>>,
 }
@@ -42,6 +43,7 @@ impl DeviceLogitsSampler {
             ep,
             verifier: Default::default(),
             transition: Default::default(),
+            identity: Arc::new(()),
             window: Default::default(),
             source: None,
             state: std::sync::Mutex::new(DeviceLogitsSamplerState {

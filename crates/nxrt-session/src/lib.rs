@@ -562,6 +562,31 @@ impl ProfileSource {
     pub fn graph(&self) -> &nxrt_ir::Graph {
         self.model.graph()
     }
+    /// Compile a connected graph whose weight IDs are local to the result.
+    /// Each source proves ownership of its mapped slices before compilation.
+    pub fn connected_builder(&self, graph: nxrt_ir::Graph, peer: &Self) -> Result<SessionBuilder> {
+        let mut weights = nxrt_loader::WeightStore::new();
+        for source in [self, peer] {
+            for weight in source.model.graph.initializers().values() {
+                weights.retain_profile_weight(&source.model.weights, weight)?;
+            }
+        }
+        for (&id, weight) in graph.initializers() {
+            if matches!(weight, nxrt_ir::WeightRef::External { .. }) {
+                weights.validate_shared_backing(weight, &weights, weight)?;
+            }
+            weights.weights.insert(id, weight.clone());
+        }
+        let mut builder = self.context.context_builder(self.providers.clone());
+        builder.decode_precision = self.context.decode_precision;
+        Ok(builder.prepared_model(PreparedSessionModel {
+            graph,
+            weights: std::sync::Arc::new(weights),
+            model_dir: self.model.model_dir.clone(),
+            model_path: self.model.model_path.clone(),
+            metadata: self.model.metadata.clone(),
+        }))
+    }
     pub fn builder(&self, graph: nxrt_ir::Graph) -> SessionBuilder {
         let mut builder = self.context.context_builder(self.providers.clone());
         builder.decode_precision = self.context.decode_precision;
