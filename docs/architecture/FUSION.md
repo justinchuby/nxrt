@@ -3630,9 +3630,20 @@ sides of the existing reduction threshold.
 Run `cargo test --locked -p nxrt-ep-cuda --lib --features fusion-ablation`
 on a host without a GPU. The [source matrix](../../crates/nxrt-ep-cuda/src/optimizer/tests/source_ablation.rs)
 compares the registered standalone pass list before and after each exact
-disable request. It runs the selected pass alone on fresh graphs to keep
-other rules from replacing the disabled work. It checks the serialized
-operator inventory and public names, shapes and dtypes after reload.
+disable request. Each of 26 source fixtures runs both arms in isolation
+and again in provider order with no device capability override. These
+104 host replays check the serialized operator inventory, ordered private
+inputs and outputs, and public names, shapes and dtypes. Anonymous values
+receive test names after rewriting so slot comparisons survive renumbering.
+
+The matrix checks final selections separately from pass change counts.
+The decomposed SiLU fixture ends in SiluMul in the full pipeline. Each
+dense epilogue control keeps the other rule's two calls. Storage attention
+must switch back to Attention when disabled. QKV concatenation must
+switch from one projection and Split to three projections while retaining
+GroupQueryAttention. Neither shared rewrite needs a CUDA-private result.
+Required rules keep the same operator inventory in both arms.
+
 Every registered CUDA arithmetic name must occur in the reloaded matrix.
 Each call must pass typed selection and exact v1 lookup, then fail lookup
 at revision 2 and with its required first operand missing. A host probe

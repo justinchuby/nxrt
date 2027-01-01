@@ -1,4 +1,4 @@
-//! Exercise each CUDA graph pass in isolation. This proves changes to
+//! Exercise each CUDA graph pass in isolation and in provider order. This proves changes to
 //! serialized graphs and kernel admission, never GPU execution or latency.
 use super::*;
 use crate::fusion::Rules;
@@ -73,96 +73,209 @@ fn check(
     source: Graph,
     native: usize,
 ) -> BTreeSet<String> {
-    let mut replayed = BTreeSet::new();
-    let name = rule.key().1;
-    let before = ops(&source);
-    for requested_off in [false, true] {
-        let enabled = !requested_off || !rule.optional();
-        let mut graph = source.clone();
-        let mut policy = Ablation::default().observed().with_registry(Rules::RULES);
-        if requested_off {
-            policy = policy.without_exact([rule.clone()]);
-        }
-        let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
-        let mut expected_passes: Vec<_> = passes.iter().map(|p| p.name().to_owned()).collect();
+    let pair = |scope| {
+        let [on, off] = [false, true].map(|off| run(registry, &rule, &source, scope, off));
         assert_eq!(
-            expected_passes
-                .iter()
-                .filter(|p| p.as_str() == name)
-                .count(),
-            1,
-            "{name} registration"
+            on.operators != off.operators,
+            rule.optional(),
+            "{rule:?} {scope:?}"
         );
-        if !enabled {
-            expected_passes.retain(|p| p != name);
-        }
-        policy.register(&mut passes);
-        assert_eq!(
-            passes.iter().map(|p| p.name()).collect::<Vec<_>>(),
-            expected_passes,
-            "{name} changed another registration"
-        );
-        passes.retain(|p| p.name() == name);
-        for pass in passes {
-            pass.run(&mut graph, &PassContext::new())
-                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
-        }
-        let stats = policy.snapshot();
-        let c = &stats[&rule];
-        assert_eq!(
-            (c.changed, c.skipped),
-            (usize::from(enabled), usize::from(!enabled)),
-            "{name}"
-        );
-        assert_eq!(graph.outputs(), source.outputs(), "{name} output order");
-        assert_eq!(graph.inputs(), source.inputs(), "{name} input order");
-        let expected = ops(&graph);
-        assert_eq!(expected != before, enabled, "{name} structural change");
-        let fresh = reload(graph);
-        assert_eq!(ops(&fresh), expected, "{name} serialized operators");
-        fresh
-            .validate()
-            .unwrap_or_else(|e| panic!("{name} invalid replay: {e:?}"));
-        for (original, replayed) in [
-            (source.inputs(), fresh.inputs()),
-            (source.outputs(), fresh.outputs()),
-        ] {
-            assert_eq!(original.len(), replayed.len(), "{name} arity");
-            for (&a, &b) in original.iter().zip(replayed) {
-                let (a, b) = (source.value(a), fresh.value(b));
-                if let Some(port) = a.name.as_deref().filter(|s| !s.is_empty()) {
-                    assert_eq!(b.name.as_deref(), Some(port), "{name} name");
-                }
-                assert_eq!(a.dtype(), b.dtype(), "{name} dtype");
-                assert_eq!(a.shape(), b.shape(), "{name} shape");
+        // These two fusions terminate in shared operators. An empty
+        // CUDA-private inventory alone says nothing about their selection.
+        let count =
+            |plan: &Replay, op: &str| plan.operators.iter().filter(|(_, name)| name == op).count();
+        if rule == Rules::CudaStorageAttentionFusion {
+            for (plan, fused, plain) in [(&on, 1, 0), (&off, 0, 1)] {
+                assert_eq!(count(plan, "StorageAttention"), fused);
+                assert_eq!(count(plan, "Attention"), plain);
+            }
+        } else if rule == Rules::CudaQkvProjectionFusion {
+            for (plan, splits, projections) in [(&on, 1, 1), (&off, 0, 3)] {
+                assert_eq!(count(plan, "Split"), splits);
+                assert_eq!(count(plan, "MatMulNBits"), projections);
+                assert_eq!(count(plan, "GroupQueryAttention"), 1);
             }
         }
-        let mut selected = 0;
-        for node in fresh.nodes().values().filter(|n| n.domain() == CUDA_DOMAIN) {
-            assert!(
-                StandaloneCudaRewrite::selected(&fresh, node),
-                "{name} failed typed selection for {}",
-                node.op_type
-            );
-            assert!(
-                registry.lookup_node(node, 1).is_some(),
-                "{name} missing registry entry for {}",
-                node.op_type
-            );
-            assert!(registry.lookup_node(node, 2).is_none());
-            let mut wrong = node.clone();
-            wrong.set_input(0, None);
-            assert!(registry.lookup_node(&wrong, 1).is_none());
-            replayed.insert(node.op_type.clone());
-            selected += 1;
-        }
-        assert_eq!(
-            selected,
-            if enabled { native } else { 0 },
-            "{name} native selections"
-        );
+        [on.private, off.private]
+    };
+    let [isolated, control] = pair(Scope::Isolated);
+    assert_eq!(isolated.len(), native);
+    if rule.optional() {
+        assert!(control.is_empty());
+    } else {
+        assert_eq!(control, isolated);
     }
-    replayed
+
+    // Pin the surviving calls, including siblings still allowed to run.
+    // A changed pass can feed another pass and disappear before dispatch.
+    let mut expected = isolated.clone();
+    let mut siblings = if rule == Rules::CudaFusedGemmFusion {
+        vec!["BiasGelu".to_owned(), "FastGelu".to_owned()]
+    } else if rule == Rules::CudaBiasGeluFusion {
+        vec!["FusedGemm".to_owned(), "FusedMatMulBias".to_owned()]
+    } else {
+        Vec::new()
+    };
+    if rule == Rules::CudaSiluFusion {
+        assert_eq!(isolated, [DECOMPOSED_SILU_OP]);
+        expected = vec![SILU_MUL_OP.to_owned()];
+    }
+    expected.extend(siblings.iter().cloned());
+    expected.sort();
+    if !rule.optional() {
+        siblings.clone_from(&expected);
+    }
+    let [active, disabled] = pair(Scope::Pipeline);
+    assert_eq!(active, expected, "{rule:?} pipeline");
+    assert_eq!(disabled, siblings, "{rule:?} pipeline control");
+    isolated.into_iter().collect()
+}
+
+#[derive(Debug, Eq, Ord, PartialEq, PartialOrd)]
+struct Call {
+    op: String,
+    inputs: Vec<Option<String>>,
+    outputs: Vec<Option<String>>,
+}
+
+fn calls(g: &Graph) -> Vec<Call> {
+    let name = |v: &Option<ValueId>| v.map(|id| g.value(id).name.clone().unwrap());
+    let mut calls: Vec<_> = g
+        .nodes()
+        .values()
+        .filter(|n| n.domain() == CUDA_DOMAIN)
+        .map(|n| Call {
+            op: n.op_type.clone(),
+            inputs: n.inputs().iter().map(name).collect(),
+            outputs: n.outputs().iter().map(name).collect(),
+        })
+        .collect();
+    calls.sort();
+    calls
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Scope {
+    Isolated,
+    Pipeline,
+}
+
+struct Replay {
+    operators: Vec<(String, String)>,
+    private: Vec<String>,
+}
+
+fn run(
+    registry: &nxrt_ep_api::OpRegistry,
+    rule: &Fusion,
+    source: &Graph,
+    scope: Scope,
+    requested_off: bool,
+) -> Replay {
+    let name = rule.key().1;
+    let enabled = !requested_off || !rule.optional();
+    let mut graph = source.clone();
+    let mut policy = Ablation::default().observed().with_registry(Rules::RULES);
+    if requested_off {
+        policy = policy.without_exact([rule.clone()]);
+    }
+    let mut passes = cuda_optimization_passes(None, CudaRewriteTarget::Standalone);
+    let mut expected_passes: Vec<_> = passes.iter().map(|p| p.name().to_owned()).collect();
+    assert_eq!(
+        expected_passes
+            .iter()
+            .filter(|p| p.as_str() == name)
+            .count(),
+        1,
+        "{name} registration"
+    );
+    if !enabled {
+        expected_passes.retain(|p| p != name);
+    }
+    policy.register(&mut passes);
+    assert_eq!(
+        passes.iter().map(|p| p.name()).collect::<Vec<_>>(),
+        expected_passes,
+        "{name} changed another registration"
+    );
+    if scope == Scope::Isolated {
+        passes.retain(|p| p.name() == name);
+    }
+    for pass in passes {
+        pass.run(&mut graph, &PassContext::new())
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+    }
+    let stats = policy.snapshot();
+    let c = &stats[rule];
+    assert_eq!(
+        (c.changed, c.skipped),
+        (usize::from(enabled), usize::from(!enabled)),
+        "{name}"
+    );
+    assert_eq!(graph.outputs(), source.outputs(), "{name} output order");
+    assert_eq!(graph.inputs(), source.inputs(), "{name} input order");
+    let expected = ops(&graph);
+    if scope == Scope::Isolated || enabled {
+        assert_eq!(expected != ops(source), enabled, "{name} structural change");
+    }
+    // Assign names to anonymous intermediates only after rewriting.
+    for (i, id) in graph
+        .values()
+        .keys()
+        .collect::<Vec<_>>()
+        .into_iter()
+        .enumerate()
+    {
+        if graph.value(id).name.as_deref().is_none_or(str::is_empty) {
+            graph.value_mut(id).set_name(Some(format!("cuda_wire_{i}")));
+        }
+    }
+    let signature = calls(&graph);
+    let fresh = reload(graph);
+    assert_eq!(ops(&fresh), expected, "{name} serialized operators");
+    fresh
+        .validate()
+        .unwrap_or_else(|e| panic!("{name} invalid replay: {e:?}"));
+    for (original, replayed) in [
+        (source.inputs(), fresh.inputs()),
+        (source.outputs(), fresh.outputs()),
+    ] {
+        assert_eq!(original.len(), replayed.len(), "{name} arity");
+        for (&a, &b) in original.iter().zip(replayed) {
+            let (a, b) = (source.value(a), fresh.value(b));
+            if let Some(port) = a.name.as_deref().filter(|s| !s.is_empty()) {
+                assert_eq!(b.name.as_deref(), Some(port), "{name} name");
+            }
+            assert_eq!(a.dtype(), b.dtype(), "{name} dtype");
+            assert_eq!(a.shape(), b.shape(), "{name} shape");
+        }
+    }
+    assert_eq!(calls(&fresh), signature, "{name} private ports");
+    let mut replayed = Vec::new();
+    for node in fresh.nodes().values().filter(|n| n.domain() == CUDA_DOMAIN) {
+        assert!(!node.has_runtime_artifact());
+        assert_eq!(fresh.effective_opset(node), Some(1));
+        assert!(
+            StandaloneCudaRewrite::selected(&fresh, node),
+            "{name} failed typed selection for {}",
+            node.op_type
+        );
+        assert!(
+            registry.lookup_node(node, 1).is_some(),
+            "{name} missing registry entry for {}",
+            node.op_type
+        );
+        assert!(registry.lookup_node(node, 2).is_none());
+        let mut wrong = node.clone();
+        wrong.set_input(0, None);
+        assert!(registry.lookup_node(&wrong, 1).is_none());
+        replayed.push(node.op_type.clone());
+    }
+    replayed.sort();
+    Replay {
+        operators: expected,
+        private: replayed,
+    }
 }
 
 #[test]
