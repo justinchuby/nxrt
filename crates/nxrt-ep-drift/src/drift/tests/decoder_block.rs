@@ -11783,30 +11783,6 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
         Ok((actual, expected))
     };
     let (actual, expected) = run(&vroutes, &vcoeffs)?;
-    let mut max_rel = 0.0_f32;
-    let mut worst = (0usize, 0usize, 0.0_f32, 0.0_f32);
-    for t in 0..tokens {
-        for j in 0..width {
-            let a = actual[t * width + j];
-            let b = expected[t * width + j];
-            assert!(a.is_finite() && b.is_finite());
-            let rel = (a - b).abs() / (1.0 + b.abs());
-            if rel > max_rel {
-                max_rel = rel;
-                worst = (t, j, a, b);
-            }
-        }
-    }
-    let tol = 1e-5;
-    assert!(
-        max_rel < tol,
-        "Grouped Q4_K MoE prefill mismatch vs single-token decode: max_rel={max_rel} (tol={tol}) at tok={} col={} got={} exp={} (routes={:?})",
-        worst.0,
-        worst.1,
-        worst.2,
-        worst.3,
-        &vroutes[worst.0 * selections..(worst.0 + 1) * selections],
-    );
     // Compare each reduction order against itself, with the same expert
     // contributing zero by coefficient instead of by a skipped route.
     let mut skipped = vroutes.clone();
@@ -11822,6 +11798,95 @@ fn metal_v5_q4k_grouped_prefill_matches_single_token_decode() -> anyhow::Result<
     assert!(prefill[..width].iter().all(|&v| v == 0.0));
     assert_eq!(prefill, masked_prefill);
     assert_eq!(decode, masked_decode);
+    // Independent scalar Q4_K reference. Unpack each 256-value block in
+    // logical column order before doing any products or reductions.
+    let unpack = |bank: &[u8]| {
+        bank.chunks_exact(144)
+            .flat_map(|block| {
+                let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f64();
+                let min = half::f16::from_le_bytes([block[2], block[3]]).to_f64();
+                let s = &block[4..16];
+                (0..256).map(move |i| {
+                    let j = i / 32;
+                    let (a, b) = if j < 4 {
+                        (s[j] & 63, s[j + 4] & 63)
+                    } else {
+                        (
+                            (s[j + 4] & 15) | ((s[j - 4] >> 6) << 4),
+                            (s[j + 4] >> 4) | ((s[j] >> 6) << 4),
+                        )
+                    };
+                    let code = (block[16 + i / 64 * 32 + i % 32] >> (4 * (j % 2))) & 15;
+                    scale * f64::from(a) * f64::from(code) - min * f64::from(b)
+                })
+            })
+            .collect::<Vec<_>>()
+    };
+    let gate = unpack(&p_gate);
+    let up = unpack(&p_up);
+    let down = unpack(&p_down);
+    let dot = |a: &[f64], b: &[f64]| a.iter().zip(b).map(|(x, y)| x * y).sum::<f64>();
+    for (case, ids, batched, single) in [
+        ("ordinary", &vroutes, actual, expected),
+        ("skipped", &skipped, prefill, decode),
+    ] {
+        let mut reference = vec![0.; tokens * width];
+        for (slot, &expert) in ids.iter().enumerate() {
+            if expert == -1 {
+                continue;
+            }
+            let t = slot / selections;
+            let x = vx[t * k..(t + 1) * k]
+                .iter()
+                .copied()
+                .map(f64::from)
+                .collect::<Vec<_>>();
+            let hidden = (0..inter)
+                .map(|j| {
+                    let start = (expert as usize * inter + j) * k;
+                    let g = dot(&gate[start..start + k], &x);
+                    let u = dot(&up[start..start + k], &x);
+                    g / (1. + (-g).exp()) * u
+                })
+                .collect::<Vec<_>>();
+            for j in 0..width {
+                let start = (expert as usize * width + j) * inter;
+                reference[t * width + j] +=
+                    f64::from(vcoeffs[slot]) * dot(&down[start..start + inter], &hidden);
+            }
+        }
+        let check = |name: &str, values: &[f32], target: &[f64]| {
+            assert_eq!(values.len(), tokens * width);
+            assert_eq!(values.len(), target.len());
+            let mut worst = (0., 0, 0., 0.);
+            for (i, (&a, &b)) in values.iter().zip(target).enumerate() {
+                assert!(
+                    a.is_finite() && b.is_finite(),
+                    "{case} {name} nonfinite at {i}: {a} vs {b}"
+                );
+                let rel = (f64::from(a) - b).abs() / (1. + b.abs());
+                if rel > worst.0 {
+                    worst = (rel, i, a, b);
+                }
+            }
+            let (error, i, a, b) = worst;
+            let t = i / width;
+            eprintln!("Q4_K {case} {name} max normalized error {error}");
+            assert!(
+                error < 1e-5,
+                "Q4_K {case} {name} error {error} at token {t}, column {}: {a} vs {b}, routes {:?}",
+                i % width,
+                &ids[t * selections..(t + 1) * selections]
+            );
+        };
+        check(
+            "prefill vs decode",
+            &batched,
+            &single.iter().copied().map(f64::from).collect::<Vec<_>>(),
+        );
+        check("prefill vs FP64", &batched, &reference);
+        check("decode vs FP64", &single, &reference);
+    }
     Ok(())
 }
 

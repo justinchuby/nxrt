@@ -231,6 +231,10 @@ MAIN_FUNCTION($0) {{
   ucl::SyncThreads<WorkGroup, Local>();
   int r_tok = tg_tok[a_row];
   bool r_valid = a_row < m_count;
+  // Accumulate the low and high Q4_K sub-blocks independently to halve
+  // the FP32 dependency chain before cancellation in the final sum.
+  simdgroup_float8x8 hi_cg00(0.0f), hi_cg01(0.0f), hi_cg10(0.0f), hi_cg11(0.0f);
+  simdgroup_float8x8 hi_cu00(0.0f), hi_cu01(0.0f), hi_cu10(0.0f), hi_cu11(0.0f);
   simdgroup_float8x8 cg00(0.0f), cg01(0.0f), cg10(0.0f), cg11(0.0f);
   simdgroup_float8x8 cu00(0.0f), cu01(0.0f), cu10(0.0f), cu11(0.0f);
   for (int block = 0; block < {blocks}; ++block) {{
@@ -361,18 +365,29 @@ MAIN_FUNCTION($0) {{
           simdgroup_load(bg1, &Bg[kk][sg_n * 16 + 8], 36);
           simdgroup_load(bu0, &Bu[kk][sg_n * 16 + 0], 36);
           simdgroup_load(bu1, &Bu[kk][sg_n * 16 + 8], 36);
-          simdgroup_multiply_accumulate(cg00, a0, bg0, cg00);
-          simdgroup_multiply_accumulate(cg01, a0, bg1, cg01);
-          simdgroup_multiply_accumulate(cg10, a1, bg0, cg10);
-          simdgroup_multiply_accumulate(cg11, a1, bg1, cg11);
-          simdgroup_multiply_accumulate(cu00, a0, bu0, cu00);
-          simdgroup_multiply_accumulate(cu01, a0, bu1, cu01);
-          simdgroup_multiply_accumulate(cu10, a1, bu0, cu10);
-          simdgroup_multiply_accumulate(cu11, a1, bu1, cu11);
+          simdgroup_multiply_accumulate(hi_cg00, a0, bg0, hi_cg00);
+          simdgroup_multiply_accumulate(hi_cg01, a0, bg1, hi_cg01);
+          simdgroup_multiply_accumulate(hi_cg10, a1, bg0, hi_cg10);
+          simdgroup_multiply_accumulate(hi_cg11, a1, bg1, hi_cg11);
+          simdgroup_multiply_accumulate(hi_cu00, a0, bu0, hi_cu00);
+          simdgroup_multiply_accumulate(hi_cu01, a0, bu1, hi_cu01);
+          simdgroup_multiply_accumulate(hi_cu10, a1, bu0, hi_cu10);
+          simdgroup_multiply_accumulate(hi_cu11, a1, bu1, hi_cu11);
         }}
       }}
       ucl::SyncThreads<WorkGroup, Local>();
     }}
+  }}
+  #pragma unroll
+  for (int i = 0; i < 2; ++i) {{
+    cg00.thread_elements()[i] += hi_cg00.thread_elements()[i];
+    cg01.thread_elements()[i] += hi_cg01.thread_elements()[i];
+    cg10.thread_elements()[i] += hi_cg10.thread_elements()[i];
+    cg11.thread_elements()[i] += hi_cg11.thread_elements()[i];
+    cu00.thread_elements()[i] += hi_cu00.thread_elements()[i];
+    cu01.thread_elements()[i] += hi_cu01.thread_elements()[i];
+    cu10.thread_elements()[i] += hi_cu10.thread_elements()[i];
+    cu11.thread_elements()[i] += hi_cu11.thread_elements()[i];
   }}
   simdgroup_store(cg00, &As[sg_m * 16 + 0][sg_n * 16 + 0], 36);
   simdgroup_store(cg01, &As[sg_m * 16 + 0][sg_n * 16 + 8], 36);
