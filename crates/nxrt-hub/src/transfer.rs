@@ -48,6 +48,16 @@ impl Transfer {
         let path = artifact
             .path(cache)
             .with_added_extension(format!("{}.part", artifact.bytes()));
+        // Check the directory entry itself, even for a cache URL ending in '/'.
+        let directory = path
+            .parent()
+            .context("provide a private Hub transfer directory")?;
+        ensure!(
+            fs::symlink_metadata(directory)
+                .context("inspect Hub transfer cache; check directory permissions")?
+                .is_dir(),
+            "expected a private Hub transfer directory, not a link; discard the stale download"
+        );
         if let Ok(meta) = fs::symlink_metadata(&path) {
             ensure!(
                 meta.is_file(),
@@ -62,6 +72,17 @@ impl Transfer {
             .open(&path)
             .context("open Hub partial file; check cache permissions and free space")?;
         file.try_lock().context("cannot lock Hub partial file; finish the other transfer or choose a private local cache")?;
+        // Only immutable published blobs may share an inode. Resuming, restarting
+        // or cleaning up a partial mutates the open file in place.
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            let meta = file.metadata().context("inspect locked Hub partial file")?;
+            ensure!(
+                meta.is_file() && meta.nlink() == 1,
+                "expected an unshared Hub partial file; discard the stale download and retry"
+            );
+        }
         let mut offset = file.seek(SeekFrom::End(0))?;
         if offset > artifact.bytes() {
             file.set_len(0)?;
@@ -151,6 +172,55 @@ mod tests {
             "bytes":data.len(),"sha256":hex::encode(Sha256::digest(data))
         });
         Artifact::from_json(descriptor.to_string().as_bytes(), 32).unwrap()
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn linked_partials_cannot_mutate_a_working_install() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let dir = tempfile::tempdir()?;
+        let cache = dir.path().join(".transfers");
+        fs::create_dir(&cache)?;
+        let old = pin(b"working");
+        let installed = old.install(dir.path(), &b"working"[..])?;
+        let next = pin(b"new");
+        let partial = next.path(&cache).with_added_extension("3.part");
+
+        // An oversized prefix is truncated by begin, before HTTP validation.
+        match fs::hard_link(&installed, &partial) {
+            Ok(()) => {
+                let attempt = Transfer::begin(pin(b"new"), &cache);
+                assert_eq!(fs::read(&installed)?, b"working");
+                assert!(attempt.is_err());
+                fs::remove_file(&partial)?;
+            }
+            // Some Android sandboxes prohibit creating hard links altogether.
+            #[cfg(target_os = "android")]
+            Err(error) if error.kind() == std::io::ErrorKind::PermissionDenied => {
+                assert!(!partial.try_exists()?);
+                assert_eq!(fs::read(&installed)?, b"working");
+            }
+            Err(error) => return Err(error).context("create a hard-linked partial"),
+        }
+        symlink(&installed, &partial).context("create a symlinked partial")?;
+        assert!(Transfer::begin(pin(b"new"), &cache).is_err());
+        fs::remove_file(&partial)?;
+        fs::remove_dir(&cache)?;
+
+        let other = tempfile::tempdir()?;
+        symlink(other.path(), &cache).context("create a symlinked cache")?;
+        assert!(Transfer::begin(pin(b"new"), &cache).is_err());
+        assert!(Transfer::begin(pin(b"new"), &cache.join("")).is_err());
+        assert!(fs::read_dir(other.path())?.next().is_none());
+        fs::remove_file(&cache)?;
+
+        let mut retry = Transfer::begin(next, &cache)?;
+        retry.accept(200, None)?;
+        retry.append(b"new")?;
+        assert_eq!(fs::read(retry.finish(dir.path())?)?, b"new");
+        assert_eq!(fs::read(old.open(dir.path())?)?, b"working");
+        Ok(())
     }
 
     #[test]

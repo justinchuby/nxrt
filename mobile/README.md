@@ -1580,6 +1580,11 @@ Progress counts received bytes. Wait for the offline entry before using the mode
 
 The SDK defaults to a private `.transfers` directory under the installation
 root. Pass a stable private cache when the install directory is temporary.
+Keep the cache and its parent directories under app control. Both mobile
+platforms reject a symbolic link at the cache directory or partial file and
+require the locked partial to have just one hard link. A restart can truncate
+this file. If validation fails, stop all writers, discard the stale staging
+entry without following links, then retry. Keep the active installation.
 Use the same descriptor and cache on retry. The cache key includes the
 SHA-256, length and extension. One writer can hold a file at a time. A second
 writer fails with a retryable lock diagnostic. Pause takes effect between
