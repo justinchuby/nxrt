@@ -226,6 +226,12 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     };
 
     let device = metal_device()?;
+    if std::env::var_os("NXRT_DRIFT_METAL_DISABLE_TENSOR").is_some() {
+        assert!(
+            !device.supports_tensor_ops()?,
+            "tensor override was ignored"
+        );
+    }
     for dtype in [DataType::BFloat16, DataType::Float16] {
         // Short rows exercise unsplit and 2/4/8-way reduction with a tail slice.
         for (rows, cols, depth) in [

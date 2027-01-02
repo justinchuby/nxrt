@@ -192,6 +192,21 @@ shapes whose known dimensions exceed that limit for every nonempty feed.
 A nonfinite GPU result does not establish that the exact inverse overflows.
 Any failure leaves the entire output unchanged.
 
+### Verify Metal tensor operation fallback
+
+On supported OS versions the backend builds a small cooperative matrix
+pipeline once per device and caches the result in the process. If compilation
+or pipeline creation fails, Drift keeps the earlier Metal language version
+and uses kernels that do not require Metal 4 tensor operations.
+
+Set `NXRT_DRIFT_METAL_DISABLE_TENSOR=1` before launching a fresh process to
+exercise that fallback. Unset the variable for normal selection. The
+`projection_tests` in the [Metal workflow](../../.github/workflows/drift-ep.yml)
+run in both modes. The half prefill test checks the advertised capability
+before comparing FP16 and BF16 results with the reference. This checks
+kernel selection on the current GPU. Record the chip, OS and memory tier
+when comparing throughput across Apple silicon generations.
+
 ### Cached attention and mapped inputs on Metal
 
 For ONNX Attention with matching FP16 or BF16 ports, Drift can read a
