@@ -30,8 +30,10 @@ programs. Capture, permissions, playback and rendering belong to the apps.
 - **Continuous ASL to English.** Both Playgrounds can run a
   [live video caption package](README.md#caption-live-video). The synthetic
   fixtures verify transport and subtitle display state. The
-  [How2Sign visual test](native/tests/how2sign/README.md) exercises trained
-  spatial and temporal weights. English decoding still needs validation. Preserve the face, hands and upper body in
+  [How2Sign tests](native/tests/how2sign/README.md) also compare trained
+  visual features and greedy mBART IDs with PyTorch. This model generated
+  text for a synthetic pattern without signing. Keep it out of live examples
+  pending no-sign and quality evaluation. Preserve the face, hands and upper body in
   timestamped frames. Bound capture queues, separate draft subtitles from
   final translations and measure subtitle lag on signer-disjoint clips.
   Test pauses, mirrored input, dropped frames and no-sign intervals.

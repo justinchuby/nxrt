@@ -536,6 +536,21 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun how2SignDecode() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("how2sign") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "how2sign-decode")
+        val rgb = Tensor(2, longArrayOf(8, 128, 128, 3), File(root, "frames.rgb").readBytes())
+        val shape = longArrayOf(1, 17)
+        val expected = Tensor(7, shape, File(root, "tokens.i64").readBytes()).toLongArray()
+        ai.nxrt.Model.withInspected(File(root, "workflow").absolutePath, maxLoadBytes = 550_000_000) { owner ->
+            val model = owner.prepareTensors(entry = "translate")
+            val result = model.run(mapOf("rgb" to rgb), listOf("tokens")).getValue("tokens")
+            assertArrayEquals(shape, result.shape)
+            assertArrayEquals(expected, result.toLongArray())
+        }
+    }
+
     @Test fun how2SignFrontend() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("how2sign") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

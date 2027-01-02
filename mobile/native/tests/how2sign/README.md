@@ -1,9 +1,8 @@
 # Verify the How2Sign visual frontend on mobile
 
-This opt-in test answers whether the Native workflow path preserves the
+The first opt-in test answers whether the Native workflow path preserves the
 spatiotemporal features of a trained sign translation checkpoint. It ends at
-the projected visual embeddings. No vocabulary, subtitle or language claim
-follows from matching those numbers.
+the projected visual embeddings. The optional decoder test below continues from pixels to generated token IDs. Neither test measures translation quality.
 
 The [pinned checkpoint](https://huggingface.co/leakybucket/SLT-ASL/tree/d828680ce16d684d43e1a66ba97e91b331ddfc9d/out/ASL-Gloss-Free)
 uses a [ResNet-18, temporal convolutions and a learned projection](https://huggingface.co/leakybucket/SLT-ASL/blob/d828680ce16d684d43e1a66ba97e91b331ddfc9d/models.py).
@@ -57,12 +56,65 @@ scheme on the same iOS simulator. Verify one test executed on each platform.
 The fixture uses a local tensor program and is intentionally absent from
 the user-facing live translation catalogue.
 
-## Remaining translation work
+## Verify greedy clip decoding
 
-The [training configuration](https://huggingface.co/leakybucket/SLT-ASL/blob/d828680ce16d684d43e1a66ba97e91b331ddfc9d/configs/config_gloss_free.yaml)
-references local MBart_trimmed files. The published decoder has 3,859
-vocabulary rows. Require a verified ID-to-token mapping and decoder config
-before interpreting output IDs. A different mBART vocabulary can silently
-produce unrelated text. An end-to-end test also needs a continuous stream
-policy, matched preprocessing, signer-disjoint recordings, no-sign intervals,
-reference English sentences and capture-to-commit lag measurements.
+The published configuration names a local tokenizer. The
+[training recipe](https://huggingface.co/leakybucket/SLT-ASL/blob/d828680ce16d684d43e1a66ba97e91b331ddfc9d/tools/trim_model.py)
+and [hf-trim ordering](https://github.com/IamAdiSri/hf-trim/blob/3e2392ed5dd42f4bc7d4f19f6b4904d28da29b3a/hftrim/TokenizerTrimmer.py)
+allow an independent reconstruction. The 1,602 training sentences retain
+3,829 pieces. Four special tokens, the 25 mBART languages and the mask
+bring the total to 3,859. The test requires every trained shared input
+embedding to match its expected original row more closely than any other
+retained row by cosine similarity. The observed minimum cosine was 0.860295.
+The learned output projection has separate weights. Never tie it to the
+input embeddings.
+
+The reconstruction uses the upstream
+[LD configuration](https://github.com/zhoubenjia/GFSLT-VLP/blob/91ba953cf26492cd085fc12d20dc952f2a727ee1/pretrain_models/mytran/config.json)
+with vocabulary size taken from the checkpoint. The checkpoint supplies
+the parameters, but does not independently prove every configuration
+choice such as attention head count. This is parity with the reconstructed
+Transformers model, not a reproduction of the authors' evaluation.
+
+Run the frontend instructions first. The additional base weights take
+about 2.4 GB and are used only for verifying the token mapping. The
+following commands build a separate local V3 program named `translate`.
+
+```sh
+hf download leakybucket/SLT-ASL --revision "$revision" --local-dir "$work" \
+  data/How2Sign/labels.train
+hf download facebook/mbart-large-cc25 --revision f417e5563320b2cc8aabe4329d986b238809067f \
+  --local-dir "$work/base" sentencepiece.bpe.model pytorch_model.bin
+PYTHONPATH=scripts uv run --no-project --python 3.12 --with torch==2.8.0 \
+  --with torchvision==0.23.0 --with onnx==1.24.0 --with onnx-ir==1.2.0 --with numpy \
+  --with sentencepiece==0.2.3 --with transformers==4.57.3 \
+  python mobile/native/tests/how2sign/decoder.py \
+  "$work/out/ASL-Gloss-Free/best_checkpoint.pth" "$work/data/How2Sign/labels.train" \
+  "$work/base" "$work" --allow-fp32 "Preserve How2Sign FP32 weights"
+cache="$(xcrun simctl get_app_container "$sim" ai.nxrt.playground data)/Library/Caches/how2sign-decode"
+mkdir -p "$cache/workflow"
+adb -s "$serial" shell run-as ai.nxrt.playground mkdir -p cache/how2sign-decode/workflow
+for f in frames.rgb tokens.i64 translation/inference_metadata.json translation/frontend.onnx translation/encoder.onnx translation/step.onnx; do
+  dest="$f"
+  case "$f" in translation/*) dest="workflow/${f#translation/}" ;; esac
+  cp "$work/$f" "$cache/$dest"
+  adb -s "$serial" shell -T "run-as ai.nxrt.playground sh -c 'cat > cache/how2sign-decode/$dest'" < "$work/$f"
+done
+adb -s "$serial" shell am instrument -w -e how2sign true \
+  -e class ai.nxrt.playground.PlaygroundTest#how2SignDecode \
+  ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+Run `DriftTests/DownloadTests/testHow2SignDecode` on iOS Simulator. Both
+tests require the full output buffer to equal the reference, including
+the English start token, generated IDs, EOS and unused tail. The V3 loop
+keeps the encoder output across decoder calls and stops on EOS or after
+16 predictions. The fixed prefix buffer makes this a small correctness
+test. The graph recomputes the prefix on each step.
+
+**No-sign failure.** The reference generated a sentence for the synthetic
+motion pattern. There is no signer in these frames. Keep this diagnostic
+fixture out of the Playground model list. Continuous translation requires
+matched video preprocessing, signing activity and boundary detection,
+signer-disjoint English references, no-sign false-positive measurements
+and capture-to-commit latency.
