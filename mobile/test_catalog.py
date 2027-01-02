@@ -7,6 +7,17 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
+    def test_caption_files(self):
+        for folder, snapshot in [("starlingEncoder", "starling"), ("nanoFeatures", "cohere")]:
+            manifest = json.loads((CATALOG / "workflows" / folder / "hub.json").read_text())
+            pins = json.loads((CATALOG / f"{snapshot}.json").read_text())
+            paths = list(manifest["files"].values()) + manifest["samples"]
+            self.assertCountEqual(paths, [json.loads(pin)["filename"] for pin in pins])
+            self.assertEqual(len(set(paths)), len(paths))
+            for leaf in manifest["files"]:
+                self.assertEqual(Path(leaf).name, leaf)
+                self.assertNotIn(leaf, {"", ".", "..", "inference_metadata.json"})
+
     def test_transducer_programs(self):
         root = CATALOG / "workflows"
         doc = json.loads((root / "starlingEncoder/transducer.json").read_text())
@@ -16,14 +27,17 @@ class Catalog(unittest.TestCase):
         self.assertEqual(set(roles), {"encode", "predict", "join"})
         profile = view["parameters"]
         programs = doc["programs"]
-        pins = [json.loads(p) for p in json.loads((CATALOG / "starling.json").read_text())]
-        for index, (role, name) in enumerate(zip(
-            ("encode", "predict", "join"), ("starlingEncoder", "starlingDecoder", "starlingJoiner")
-        )):
+        manifest = json.loads((root / "starlingEncoder/hub.json").read_text())
+        files = manifest["files"]
+        self.assertEqual(files[profile["tokens"]], "tokens.txt")
+        self.assertEqual(manifest["samples"], ["test_wavs/zh.wav", "test_wavs/en.wav", "test_wavs/ja.wav"])
+        for role, name in zip(
+            ("encode", "predict", "join"), ("starlingEncoder", "starlingDecoder", "starlingJoiner"), strict=True
+        ):
             stage = json.loads((root / name / "inference_metadata.json").read_text())
             expected = stage["programs"][stage["default"]]
             artifact = doc["components"][name]["graph"]
-            self.assertEqual(artifact.split(".")[0], Path(pins[index]["filename"]).name.split("-")[0].split(".")[0])
+            self.assertEqual(artifact.split(".")[0], Path(files[artifact]).name.split("-")[0].split(".")[0])
             program = programs[roles[role]]
             if role != "encode":
                 self.assertEqual(program, expected)
@@ -56,7 +70,7 @@ class Catalog(unittest.TestCase):
     def test_paired_programs_match_pinned_graphs(self):
         root = CATALOG / "workflows"
         doc = json.loads((root / "nanoFeatures/paired.json").read_text())
-        pins = [json.loads(p) for p in json.loads((CATALOG / "cohere.json").read_text())]
+        files = json.loads((root / "nanoFeatures/hub.json").read_text())["files"]
         self.assertEqual(doc["schema_version"], "v3")
         view = doc["interfaces"]["encoder_decoder"]
         self.assertEqual(view["contract"], "pkg.nxrt.speech.encoder_decoder@1")
@@ -71,13 +85,15 @@ class Catalog(unittest.TestCase):
         self.assertLessEqual(segments["maximum_samples"],
                              frontend["sampling_rate"] * frontend["max_audio_clip_s"])
         self.assertEqual(set(doc["components"]), {"nanoEncoder", "nanoDecoder"})
-        for name, role, index in [("nanoEncoder", "encode", 0), ("nanoDecoder", "decode", 2)]:
-            self.assertEqual(doc["components"][name], {"graph": Path(pins[index]["filename"]).name})
+        for name, role in [("nanoEncoder", "encode"), ("nanoDecoder", "decode")]:
+            graph = doc["components"][name]["graph"]
+            self.assertEqual(files[graph], f"onnx/{graph}")
+            self.assertEqual(files[graph + "_data"], f"onnx/{graph}_data")
             stage = json.loads((root / name / "inference_metadata.json").read_text())
             self.assertEqual(stage["programs"][stage["default"]], doc["programs"][view["programs"][role]])
         decoder = doc["programs"][view["programs"]["decode"]]
-        self.assertEqual(profile["tokenizer"], "tokenizer.json")
-        self.assertEqual(profile["alignment"]["tokenizer"], "alignment_tokenizer.json")
+        self.assertEqual(files[profile["tokenizer"]], "tokenizer.json")
+        self.assertEqual(files[profile["alignment"]["tokenizer"]], "alignment_tokenizer/tokenizer.json")
         feedback = stage["interfaces"]["feedback"]["parameters"]["bindings"]
         for name, axis in profile["epoch"]["feedback"].items():
             self.assertEqual(feedback[name]["initial"], "zeros")
@@ -87,7 +103,6 @@ class Catalog(unittest.TestCase):
         self.assertEqual(profile["vocab_size"], decoder["outputs"]["logits"]["shape"][-1])
 
     def test_all_graphs_have_workflows(self):
-        # Multi-file downloads are ordered by their signed descriptors.
         groups = {
             "cohere": ["nanoEncoder", "nanoDecoder"],
             "starling": ["starlingEncoder", "starlingDecoder", "starlingJoiner"],

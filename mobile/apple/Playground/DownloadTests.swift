@@ -11,6 +11,28 @@ import XCTest
 final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
   @MainActor
+  func testCaptionBindings() throws {
+    func pins(_ name: String) throws -> [HubArtifact] {
+      try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: HubInstaller.ceiling).files
+    }
+    func reversed(_ files: [HubArtifact]) throws -> HubSelection {
+      try HubSelection(XCTUnwrap(files.last), companions: Array(files.dropLast().reversed()), maxBytes: HubInstaller.ceiling)
+    }
+    let nano = try pins("cohere.json")
+    let aliases = try CatalogFiles("nanoFeatures", reversed(nano)).aliases
+    func path(_ pin: HubArtifact?) throws -> String {
+      try JSONDecoder().decode(HubFileLink.self, from: XCTUnwrap(pin).descriptor).filename
+    }
+    XCTAssertEqual(try path(aliases["tokenizer.json"]), "tokenizer.json")
+    XCTAssertEqual(try path(aliases["alignment_tokenizer.json"]), "alignment_tokenizer/tokenizer.json")
+    let live = try pins("starling.json")
+    let catalog = try CatalogFiles("starlingEncoder", reversed(live))
+    XCTAssertTrue(try path(catalog.aliases["encoder.onnx"]).hasPrefix("encoder-"))
+    XCTAssertEqual(catalog.samples.map { $0.url.lastPathComponent }, ["zh.wav", "en.wav", "ja.wav"])
+    XCTAssertThrowsError(try CatalogFiles("nanoFeatures", reversed(Array(nano.dropLast()))))
+  }
+
+  @MainActor
   func testCatalogCaptions() async throws {
     func snapshot(_ event: String) -> UInt64? {
       var heap = malloc_statistics_t()
@@ -35,7 +57,7 @@ final class DownloadTests: XCTestCase {
       try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: HubInstaller.ceiling)
     }
     let samples = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
-    for pin in try pins("starling.json").files.dropFirst(4) { _ = try pin.open(in: samples) }
+    for pin in try CatalogFiles("starlingEncoder", pins("starling.json")).samples { _ = try pin.open(in: samples) }
     var lines = ""
     var text = ""
     func rssBytes() -> String { ProcessMemory.read().residentBytes.map(String.init) ?? "unknown" }
@@ -119,7 +141,7 @@ final class DownloadTests: XCTestCase {
   func testTransducer() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("transducer")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned transducer and WAVs on the simulator.")
-    let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { root.appendingPathComponent($0) }
+    let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { (root.appendingPathComponent($0), $0) }
     let folder = try Starling.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
     let invalid = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
