@@ -2815,3 +2815,70 @@ runs per profile, decode moved from 123.96 to 126.13 tok/s (high)
 and from 106.23 to 106.86 (off). Both matched the previous tokens,
 publication sizes and proposal statistics. The off difference is
 small and its time to last token rose from 3,053 to 3,062 ms.
+
+### Pairing repeated Q4_K expert routes
+
+On the same 64-core M5 Ultra use CLI 122d8d510 and plugin 99fd8cbf3
+as control. Use the original Q4_K_M target, BF16 MTP file, raw
+`The capital of France is`, capacity 128, seven greedy output tokens
+and two proposals. Set `NXRT_SPEC_DYNAMIC_K=0`,
+`NXRT_DEVICE_TOKEN_LOOP=0` and `NXRT_DRIFT_METAL_TIMING=1`.
+Alternate Function and Inline. Exclude one warmup pair and measure
+six further pairs.
+
+For locally generated TopK routes, pair adjacent tokens. Each selected
+expert searches for its ID among its neighbor's selections. On a match
+the even token's workgroup reads each packed gate and up word once
+and accumulates two independent FP32 results. The odd token's matching
+workgroup exits. Unmatched experts keep their own workgroup.
+
+| GPU phase | Calls per build | Control median ms | Paired median ms |
+| --- | ---: | ---: | ---: |
+| Three-row verification | 24 | 9.084 | 9.115 |
+| Single-row draft | 36 | 1.306 | 1.297 |
+| Draft with refresh | 12 | 1.426 | 1.431 |
+
+All tokens, publication sizes and proposal statistics matched.
+The prototype adds a route search and extra accumulators. This test
+does not establish that pairing pays for them. Keep independent
+expert workgroups.
+
+### Share split-K softmax across sparse and contiguous attention
+
+Repeat the preceding TopK section's 4,096-token Python experiment
+with 99fd8cbf3 as control. In the eight-token single-step diagnostic,
+dispatch 1006 consumes a compact index list, counts and packed caches.
+Over 28 calls the median isolated time was 69 µs with serial score
+loops, 61 µs after reusing the contiguous kernel's SIMD softmax and
+60 µs after broadcasting compact indices within each subgroup. The
+last change removes the shared index array and one barrier per tile.
+All three runs produced the same tokens.
+
+With tracing disabled the separate-process greedy measurements gave
+113.81 → 106.77 tok/s for ordinary decode and 133.45 → 133.46 tok/s
+for adaptive MTP. The ordinary result prompted a paired check. Load
+both plugins into the same process using `NXRT_DECODER_BENCH_CANDIDATE`
+with the new plugin path, use Function for both, exclude one warmup
+pair and reverse execution order every round. Use seeds 42–45 and
+128 outputs as above. Each pair must match all IDs, publication
+boundaries and speculation counters.
+
+In ordinary decode the paired control reached 115.50 tok/s and the
+candidate reached 116.64. The candidate won four of four pairs with
+a median paired gain of 1.05%. Individual changes were +1.16%,
++1.15%, +0.95% and +0.03%. The gain is small compared with the
+variation across independent processes. Do not infer a general
+speedup from the isolated kernel ratio.
+
+A paired MTP run with both model instances resident was stopped during
+warmup. The process was waiting for Metal completion and the system
+was using over 11 GB of swap. No timing from this attempt is included.
+Repeat adaptive MTP with one model at a time, control first and then
+candidate. Four warm requests per plugin gave 130.32 and 134.98 tok/s.
+Both runs retained hash 6511de0364, publication boundaries and 74/133
+accepted proposals across 53 verifications. The difference between
+repeats makes the magnitude of the MTP gain uncertain.
+
+The two raw-prompt sampling checks (seed 42, two requests per profile)
+also retained tokens, publication sizes and acceptance counters. High
+went from 126.13 to 128.41 tok/s and off from 106.86 to 106.64.

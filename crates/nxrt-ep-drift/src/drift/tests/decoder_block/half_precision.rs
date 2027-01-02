@@ -3,15 +3,25 @@ use super::*;
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> anyhow::Result<()> {
+    // Keep the entire subgroup active for score and key shuffles even
+    // when only a few lanes own value channels. Cover one and four groups.
+    for depth in [12, 100, 260] {
+        check_sparse_indices(depth, 1024, 513, &[1, 3, 4])?;
+    }
     // Uneven bitmap ranges, a partially populated final word, and a
     // sparse domain exceeding the word-scan budget.
-    check_sparse_indices(4224, 2051, &[1, 2, 3, 4, 6])?;
-    check_sparse_indices(16_384, 2052, &[1, 2, 3, 4, 6])?;
-    check_sparse_indices(16_383, 2052, &[1, 4])?;
-    check_sparse_indices(16_384, 127, &[1, 4])
+    check_sparse_indices(256, 4224, 2051, &[1, 2, 3, 4, 6])?;
+    check_sparse_indices(256, 16_384, 2052, &[1, 2, 3, 4, 6])?;
+    check_sparse_indices(256, 16_383, 2052, &[1, 4])?;
+    check_sparse_indices(256, 16_384, 127, &[1, 4])
 }
 
-fn check_sparse_indices(keys: usize, count: usize, windows: &[usize]) -> anyhow::Result<()> {
+fn check_sparse_indices(
+    depth: usize,
+    keys: usize,
+    count: usize,
+    windows: &[usize],
+) -> anyhow::Result<()> {
     use nxrt_ep_api::float8_cast::{CastAttributes, Float8};
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{
@@ -25,7 +35,7 @@ fn check_sparse_indices(keys: usize, count: usize, windows: &[usize]) -> anyhow:
         CastAttributes::defaults(19).resolve("Cast", DataType::Float32, DataType::Float8E4M3FN)?;
     let cpu = DeviceId::cpu();
 
-    let (heads, kv_heads, depth) = (16usize, 2usize, 256usize);
+    let (heads, kv_heads) = (16usize, 2usize);
     let scale = 1.0f32 / (depth as f32).sqrt();
 
     let vk: Vec<u8> = (0..kv_heads * keys * depth)

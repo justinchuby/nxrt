@@ -352,6 +352,52 @@ MAIN_FUNCTION($0) {{
     Ok(outputs[0].clone())
 }
 
+/// Both split-K layouts reduce the same 16 scores. Only the physical
+/// key address differs between a contiguous range and a compact list.
+pub(super) fn split_tile_update(
+    v_groups: usize,
+    v_slices: usize,
+    token: &str,
+    read_value: &str,
+) -> String {
+    let negative_infinity = literal(f32::NEG_INFINITY);
+    format!(
+        r#"    // Each SIMD group sees the same tile. Load and exponentiate one
+    // score per participating lane, then broadcast in original token order.
+    float sc = lane < tile_len ? tile_scores[lane] : {negative_infinity};
+    uint bits = ucl::Reinterpret<float, uint>(sc);
+    int first_nan = simd_min((bits & 0x7fffffffu) > 0x7f800000u ? lane : 32);
+    if (first_nan < 32) {{
+      has_nan = 1;
+      nan_val = simd_shuffle(sc, ushort(first_nan));
+      break;
+    }}
+    float m_tile = simd_max(sc);
+    if (ucl::Reinterpret<float, uint>(m_tile) != 0xff800000u) {{
+      float m_new = any_cur != 0 ? max(m_cur, m_tile) : m_tile;
+      bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
+      float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
+      acc *= scale_old;
+      float weight = bits == 0xff800000u ? 0.0f : (m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new));
+      float tile_sum = 0.0f;
+      for (int ti = 0; ti < tile_len; ++ti) {{
+        tile_sum += simd_shuffle(weight, ushort(ti));
+      }}
+      for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
+        float w = simd_shuffle(weight, ushort(ti));
+        int token = {token};
+        if (vl < {v_slices} && w != 0.0f) {{
+          acc = fma(float4(w), {read_value}, acc);
+        }}
+      }}
+      l_cur = l_cur * scale_old + tile_sum;
+      m_cur = m_new;
+      any_cur = 1;
+    }}
+"#
+    )
+}
+
 /// 2-dispatch Split-K FlashDecoding with online softmax for long-context
 /// decode (`keys > 256`). Each query row has independent partials for
 /// every head and split. Threadgroup storage stays constant as K grows.
@@ -499,6 +545,7 @@ pub(crate) fn score_softmax_value_decode_split_k(
             )
         }
     };
+    let update = split_tile_update(v_groups, v_slices, "t0 + ti", &read_value);
     let split_source = format!(
         r#"
 MAIN_FUNCTION($0) {{
@@ -559,39 +606,7 @@ MAIN_FUNCTION($0) {{
     }}
     ucl::SyncThreads<WorkGroup, Local>();
 
-    // Each SIMD group sees the same tile. Load and exponentiate one
-    // score per participating lane, then broadcast in original token order.
-    float sc = lane < tile_len ? tile_scores[lane] : {negative_infinity};
-    uint bits = ucl::Reinterpret<float, uint>(sc);
-    int first_nan = simd_min((bits & 0x7fffffffu) > 0x7f800000u ? lane : 32);
-    if (first_nan < 32) {{
-      has_nan = 1;
-      nan_val = simd_shuffle(sc, ushort(first_nan));
-      break;
-    }}
-    float m_tile = simd_max(sc);
-    if (ucl::Reinterpret<float, uint>(m_tile) != 0xff800000u) {{
-      float m_new = any_cur != 0 ? max(m_cur, m_tile) : m_tile;
-      bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
-      float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
-      acc *= scale_old;
-      float weight = bits == 0xff800000u ? 0.0f : (m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new));
-      float tile_sum = 0.0f;
-      for (int ti = 0; ti < tile_len; ++ti) {{
-        tile_sum += simd_shuffle(weight, ushort(ti));
-      }}
-      for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
-        float w = simd_shuffle(weight, ushort(ti));
-        if (vl < {v_slices} && w != 0.0f) {{
-          int token = t0 + ti;
-          acc = fma(float4(w), {read_value}, acc);
-        }}
-      }}
-      l_cur = l_cur * scale_old + tile_sum;
-      m_cur = m_new;
-      any_cur = 1;
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
+{update}    ucl::SyncThreads<WorkGroup, Local>();
   }}
 {v_merge_code}
   if (slice == 0) {{
