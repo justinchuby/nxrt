@@ -3298,3 +3298,57 @@ Q8 reference at head widths 12 and 132. They exercise pairs crossing
 head boundaries, serialized three-row RMS replay and offset rejection.
 The implementation uses existing Metal operations and has no chip
 model check. Other Apple GPU generations remain unmeasured.
+
+### Workgroup order in expert projections and sparse verification
+
+Start from `324d82e5e` and repeat the previous seven-token fixed-depth
+test with the same M5 Ultra, Q4_K_M target and BF16 draft. Swap the
+two outer grid axes of one Q4_K shader at a time. Keep the threadgroup
+size, routing, reductions and weight format unchanged. In the gate
+and up shader, move column groups ahead of routes and update the
+router publication guard to use the column axis. In the down shader,
+move output slices ahead of tokens. Restore the control between edits.
+
+| Grid change | Three-row target median ms | p95 ms | Draft median ms |
+| --- | ---: | ---: | ---: |
+| Gate and up | 8.693 | 8.913 | 1.294 |
+| Down | 8.587 | 8.778 | 1.314 |
+| Unchanged control | 8.583 | 8.683 | 1.310 |
+
+All three produced identical token IDs, publication sizes and proposal
+counts. Neither change reduced median verification time. Keep both
+original layouts.
+
+For a longer context use the 4,096-token Python input, capacity 4,224
+and seeds 42 and 43. Keep the two-proposal fixed schedule. Use the
+diagnostic Metal backend with one dispatch per range for the final
+96 dispatches. Each of six requests including warmup verified twice
+and accepted all four proposals. The target graph grew from 979 to
+1,457 dispatches. Over 12 calls the last sparse split and merge
+(ranges starting at 1,410 and 1,411) took 75 and 9 µs at median.
+The following expert gate and up took 36.5 µs and down took 20 µs.
+These are instrumented durations. They include scheduling overhead.
+
+In a third prototype keep the Q4_K control layout. Swap the sparse
+split kernel's workgroup axes to place adjacent queries and heads
+on the same key split. Leave merge order and partial layouts intact.
+The split and merge medians moved to 74 and 8 µs. Repeat with the
+regular backend and adaptive range sizing, keeping fixed proposal
+depth and `NXRT_DRIFT_METAL_TIMING=1`. Run the prototype first, then
+control. Exclude one warmup pair and use seeds 42–45 for four more
+pairs per build, giving 16 warm three-row calls.
+
+| Run | Three-row median ms | Single draft median ms |
+| --- | ---: | ---: |
+| Queries adjacent | 10.250 | 1.535 |
+| Original order | 10.616 | 1.592 |
+| Original order, repeat | 10.316 | 1.533 |
+| Queries adjacent, repeat | 10.282 | 1.534 |
+
+For the reverse run use seeds 42 and 43 after warmup, giving eight
+target and twelve single draft calls per plugin. Token IDs, publication
+sizes and counters matched in both orders. The apparent 3.4% reduction
+shrank to 0.3% on repeat. The draft graph also uses the sparse shader
+and showed essentially unchanged time on repeat. Keep the original
+order. At 4K the target still exceeds 10 ms even though the short
+prompt meets that budget.
