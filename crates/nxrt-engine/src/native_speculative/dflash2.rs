@@ -6,7 +6,7 @@
 //! 1. `inject_session`: projects committed trunk `hidden_tap_features`
 //!    (`[1, M, n_taps * hidden]`) into per-layer `(K, V)` and writes them into
 //!    5 pre-allocated fixed-capacity SWA ring KV buffers (`[1, 2, swa, 128]`,
-//!    ~10 MiB total in F16, UMA shared-allocated when the plugin supports it).
+//!    ~10 MiB total in F16, allocated on the host).
 //! 2. `draft_session`: fixed static shape `(B = block_size, C = swa)` running
 //!    the 5-layer dense DFlash2 Transformer + dynamic local causal conv +
 //!    cache-aware non-causal GQA attention + shared LM head + native `TopK(16)` +
@@ -304,7 +304,7 @@ pub(crate) struct DFlash2Runner {
     inject_session: InferenceSession,
     draft_session: InferenceSession,
     /// Pre-allocated SWA ring KV buffers `[1, num_kv_heads, sliding_window, head_dim]`
-    /// per layer, shared-allocated in Metal UMA when available for zero-copy reads.
+    /// per layer, updated on the host after each committed block.
     ctx_k: Vec<Tensor>,
     ctx_v: Vec<Tensor>,
     /// Number of committed context tokens injected so far (`0 ..= 1M`).
@@ -796,23 +796,7 @@ impl DFlash2Runner {
         let mut mask = vec![MASK_NEG_INF; b * kv_len];
         for i in 0..b {
             let row = &mut mask[i * kv_len..(i + 1) * kv_len];
-            let q_pos = base_pos + i;
-            if base_pos < swa {
-                // Linear prefix [0 .. base_pos) lives in slots 0..base_pos <= active_ctx.
-                let min_valid = q_pos.saturating_sub(swa.saturating_sub(1));
-                if min_valid < base_pos {
-                    row[min_valid..base_pos].fill(0.0);
-                }
-            } else {
-                // Full ring buffer (`active_ctx == swa`).
-                for (slot, dst) in row[..swa].iter_mut().enumerate() {
-                    let dist_from_last = (base_pos - 1 + swa - slot) % swa;
-                    let p = (base_pos - 1) - dist_from_last;
-                    if q_pos - p < swa {
-                        *dst = 0.0;
-                    }
-                }
-            }
+            unmask_history(&mut row[..active_ctx], base_pos, swa, i);
             // Within the B-token noise block, apply both the SWA distance
             // bound (`|i - j| < swa`) and `dflash.attention.causal`.
             for j in 0..b {
@@ -945,6 +929,17 @@ impl DFlash2Runner {
     }
 }
 
+/// The newest committed slot immediately precedes the next write cursor.
+/// Before the ring fills, the visible suffix fits entirely before the cursor.
+fn unmask_history(row: &mut [f32], base: usize, window: usize, query: usize) {
+    let cursor = base % window;
+    let visible = base.min(window.saturating_sub(query + 1));
+    let before = visible.min(cursor);
+    row[cursor - before..cursor].fill(0.0);
+    let tail = row.len() - (visible - before);
+    row[tail..].fill(0.0);
+}
+
 fn bind_tap_slots(required: &[usize], exported: &[usize]) -> anyhow::Result<Vec<usize>> {
     required.iter().map(|layer| {
         exported.iter().position(|candidate| candidate == layer).with_context(|| {
@@ -956,6 +951,26 @@ fn bind_tap_slots(required: &[usize], exported: &[usize]) -> anyhow::Result<Vec<
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn history_mask_matches_absolute_distances_across_wraps() {
+        for window in 1usize..=19 {
+            for base in 0..=3 * window {
+                let active = base.max(1).next_power_of_two().min(window);
+                for query in 0..=window + 2 {
+                    let mut row = vec![MASK_NEG_INF; active];
+                    unmask_history(&mut row, base, window, query);
+                    let mut expected = vec![MASK_NEG_INF; active];
+                    for pos in 0..base {
+                        if base + query - pos < window {
+                            expected[pos % window] = 0.0;
+                        }
+                    }
+                    assert_eq!(row, expected, "window={window} base={base} query={query}");
+                }
+            }
+        }
+    }
 
     #[test]
     fn bind_taps_in_draft_order_and_reject_missing_layers() -> anyhow::Result<()> {

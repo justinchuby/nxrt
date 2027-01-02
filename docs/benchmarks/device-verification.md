@@ -3786,3 +3786,45 @@ unchanged. The flat measurements bracket the paired result, so these
 trials cannot isolate the cost of matching. Neither alternative showed
 an improvement over fused routing on this device. Retain the fused
 path and avoid extrapolating this ordering to other GPU generations.
+
+### DFlash2 at 4K and sliding-window mask construction
+
+Repeat the fixed-depth 128-token protocol above with the Q8_0 DFlash2
+sidecar, disabling adaptive depth. Set the device loop limit to the
+proposal limit. With the pre-change CLI harness used for the depth
+sweep and the same Drift plugin the four warm medians were
+
+| Limit | Verify calls | Accepted / proposed | Decode tok/s | First ms | Last ms |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 4 | 69 | 58 / 270 | 78.73 | 1,812 | 3,426 |
+| 2 | 79 | 48 / 157 | 74.39 | 1,938 | 3,674 |
+
+Both runs matched the ordinary greedy output digest `6511de0364`.
+For a separate trace with limit four, use 12 tokens, seed 42, device
+loop disabled and Metal timing enabled. After a warmup pair, the 14
+draft calls (456 nodes) had a median GPU span of 6.032 ms. The ten
+five-row verifications (1,778 nodes) took 13.992 ms. Exclude the
+shorter verification calls near the output limit from that median.
+The backend reported about 10 MiB of Host input per draft even though
+the graph executor reported no Host uploads. The counters measure
+different boundaries. The full window uses ten FP16 history tensors
+of shape [1, 2, 2048, 128] backed by Host storage.
+
+For query offset i, the visible history contains the most recent
+min(base, max(0, window − 1 − i)) committed positions. Fill the
+suffix ending at the next write cursor, wrapping once when needed.
+Benchmark only the allocation and construction of the additive mask
+with `rustc -O`, window 2,048, eight queries, noncausal noise block
+and 10,000 consecutive base positions starting at 4,096. Pass both
+dimensions and the resulting vector through `std::hint::black_box`.
+Two ABBA rounds gave median times of 9.74 and 1.21 microseconds per
+mask. This saves less than 0.01 ms per block. The draft GPU time and
+low acceptance rate remain much larger constraints.
+
+Rebuild the CLI harness with this mask change. Greedy at limits two
+and four and the short adaptive chat at limit four (high and off,
+seeds 42, 43 and 44) retained all IDs, publication sizes and proposal
+counters. The repeat measured 84.31 and 80.19 tok/s for greedy and
+116.49 and 110.78 for high and off, compared with 118.76 and 113.52
+for the earlier chat runs. Run-to-run variation exceeds the isolated
+mask savings. Use the rebuilt harness for further comparisons.
