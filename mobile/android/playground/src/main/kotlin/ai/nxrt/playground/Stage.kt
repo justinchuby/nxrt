@@ -4,6 +4,7 @@ import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubArtifact
 import ai.nxrt.HubSelection
 import ai.nxrt.Model
+import android.content.Context
 import org.json.JSONObject
 import java.io.File
 import java.io.IOException
@@ -44,6 +45,18 @@ internal class CatalogFiles(private val folder: String, selection: HubSelection)
     }
 
     fun open(root: File) = aliases.map { (name, pin) -> pin.open(root) to name }
+}
+
+/** Only app-owned workflow documents opt in to bundled resources. */
+internal suspend fun <T> Context.withBundled(document: String, files: List<Pair<File, String>>,
+                                            limit: Long, host: ConcurrencyLimiter,
+                                            body: suspend (Model) -> T): T = withContext(Dispatchers.IO) {
+    val data = checkNotNull(Stage::class.java.getResourceAsStream("/$document.assets.json"))
+    val resources = data.bufferedReader().use { JSONObject(it.readText()) }
+    val bundled = resources.keys().asSequence().associateWith { alias ->
+        { assets.open(resources.getString(alias)) }
+    }
+    Stage.withDocument("$document.json", files, limit, host, bundled, body)
 }
 
 /** The SDK owns the worker and model. Keep staged files until native teardown has completed. */

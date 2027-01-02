@@ -186,8 +186,7 @@ extension CaptionPlan {
   }
 
   static func stage(_ files: [(URL, String)]) throws -> URL {
-    return try Stage.assemble(Speech.resource("workflows").appendingPathComponent("starlingEncoder/transducer.json"),
-                              files: files + [(Speech.resource("starling_features.onnx.textproto"), "features.onnx.textproto")])
+    return try Stage.assembleBundled("starlingEncoder/transducer", files: files)
   }
 }
 

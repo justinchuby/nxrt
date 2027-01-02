@@ -1,0 +1,4 @@
+{
+  "input.onnx.textproto": "mobilenet_input.onnx.textproto",
+  "synset.txt": "synset.txt"
+}

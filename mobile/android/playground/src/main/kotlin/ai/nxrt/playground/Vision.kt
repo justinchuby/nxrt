@@ -153,11 +153,7 @@ internal suspend fun <T> Context.withClassifier(source: VisionSource, host: ai.n
 
 internal suspend fun <T> Context.withClassifier(graph: File, host: ai.nxrt.ConcurrencyLimiter,
                                                 run: suspend (ClassificationModel) -> T): T =
-    Stage.withDocument("mobilenet/rgb.json", listOf(graph to "model.onnx"), 16_000_000, host,
-        mapOf(
-            "input.onnx.textproto" to { assets.open("mobilenet_input.onnx.textproto") },
-            "synset.txt" to { assets.open("synset.txt") },
-        )) {
+    withBundled("mobilenet/rgb", listOf(graph to "model.onnx"), 16_000_000, host) {
         run(it.prepareClassifier())
     }
 
