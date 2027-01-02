@@ -17,9 +17,10 @@ programs. Capture, permissions, playback and rendering belong to the apps.
   with explicit turn commits, interruption and replay. Test image grounding
   independently with a follow-up turn and a changed image.
   Both Playgrounds support [single-photo chat](README.md#chat-with-a-photo)
-  on V3 generation packages declaring an RGB input. The current synthetic
-  test checks the image tensor, history and reset. A trained vision-language
-  model still needs a package and a grounded evaluation.
+  on V3 generation packages declaring an RGB input. The synthetic UI test
+  checks attachment, follow-up and reset. The [trained SmolVLM check](native/tests/smolvlm/README.md)
+  changes the pixels while holding both prompts fixed, then asks about a real
+  photo. This uses a local package built from pinned weights.
 - **Semantic segmentation.** Render [class IDs](../specs/contracts/CATALOGUE.md#semantic-segmentation)
   over an oriented photo. The [SegFormer-B0 check](native/tests/segformer/README.md)
   compares class overlap and overlay alignment with an independent PyTorch

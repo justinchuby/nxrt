@@ -6,6 +6,41 @@ import NXRTWorkflow
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testGroundedPhotoChat() async throws {
+    let file = URL.cachesDirectory.appendingPathComponent("grounded.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: file.path), "Stage the local photo chat package")
+    try await Model.withInspected(file, maxLoadBytes: 600_000_000) { owner in
+      let choice = try XCTUnwrap(owner.generationChoices.first { $0.rgb != nil })
+      let program = try await owner.prepareGeneration(choice)
+      func check(_ rgb: Tensor, expected: String, prompts: [String]) async throws {
+        let options = ChatOptions(maxRenderedBytes: 8192, maxOperations: 16384,
+                                  image: .init(messageIndex: 0, rgb: rgb))
+        var history: [ChatMessage] = []
+        for prompt in prompts {
+          history.append(.init(.user, prompt))
+          let answer = try await program.withGeneration(.chat(history, options: options), maxNewTokens: 6) { events in
+            var text = ""
+            for try await event in events {
+              if let snapshot = event.text { text = snapshot }
+            }
+            return text
+          }
+          XCTAssertEqual(answer.lowercased().split { !$0.isLetter }.map(String.init), [expected])
+          history.append(.init(.assistant, answer))
+        }
+      }
+      for (color, channel) in [("red", 0), ("blue", 2)] {
+        let pixels = Data((0..<(32 * 32 * 3)).map { $0 % 3 == channel ? UInt8.max : 0 })
+        let rgb = Tensor(dataType: 2, shape: [1,32,32,3], bytes: pixels)
+        try await check(rgb, expected: color, prompts: [
+          "What color is the image? Answer in one word.", "What was the color again? One word."
+        ])
+      }
+      let sample = try await Photo.source(nil)
+      try await check(sample.rgb, expected: "cat", prompts: ["What animal is shown? Answer in one word."])
+    }
+  }
+
   func testPhotoChat() async throws {
     let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "photoChat", withExtension: "nxrtpackage"))
     try await Model.withInspected(file, maxLoadBytes: 1000000) { owner in
