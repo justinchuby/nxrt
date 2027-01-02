@@ -123,6 +123,87 @@ final class DownloadTests: XCTestCase {
     XCTAssertEqual(timing.cacheSummary, "Logical feedback · 35 rows · 143360 B")
   }
 
+  func testCancelStoryAndRetry() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("story")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the story model and tokenizer.")
+    let stories = try XCTUnwrap(Examples(for: .story).story)
+    let host = try ConcurrencyLimiter(limit: 1)
+    try await Stage.withModel("tiny", stories.model.open(in: root), maxLoadBytes: 16_000_000, admission: host,
+                              sidecar: (stories.tokenizer.open(in: root), "text.json")) { model in
+      let choice = try XCTUnwrap(model.generationChoices.first { $0.name == "generate" })
+      let decoder = try await model.prepareTensors(entry: choice.program)
+      func run(cancelAfter count: Int? = nil) async throws -> [TokenEvent] {
+        let (metrics, trace) = AsyncStream<StreamMetrics>.makeStream(bufferingPolicy: .bufferingOldest(2))
+        let (events, output) = AsyncStream<TokenEvent>.makeStream(bufferingPolicy: .bufferingOldest(33))
+        let reader = Task {
+          defer { output.finish(); trace.finish() }
+          try await decoder.withTokens("Once upon a time", interface: choice.name, maxPromptTokens: 64,
+                                       maxNewTokens: 32, queueItems: 1, outputBytes: 4096,
+                                       rendering: .withPrompt, onMetrics: { trace.yield($0) }) { stream in
+            var delivered = 0
+            for try await event in stream {
+              delivered += 1
+              output.yield(event)
+              if delivered == count {
+                try await Task.sleep(for: .seconds(30))
+                XCTFail("Reader was never cancelled")
+              }
+            }
+          }
+        }
+        defer { reader.cancel() }
+        var result: [TokenEvent] = []
+        for await event in events {
+          result.append(event)
+          if result.count == count {
+            // Allow the producer to exhaust its credit. Check the actual stall below.
+            try await Task.sleep(for: .milliseconds(500))
+            reader.cancel()
+          }
+        }
+        do {
+          try await reader.value
+          XCTAssertNil(count)
+        } catch is CancellationError {
+          XCTAssertNotNil(count)
+        }
+        XCTAssertEqual(try host.snapshot().active, 0)
+        var snapshots = metrics.makeAsyncIterator()
+        let first = await snapshots.next()
+        let settled = try XCTUnwrap(first)
+        let extra = await snapshots.next()
+        XCTAssertNil(extra)
+        XCTAssertEqual(settled.output.peakItems, 1)
+        XCTAssertTrue((1...4096).contains(settled.output.peakBytes))
+        XCTAssertNotNil(settled.firstPublicationNs)
+        XCTAssertEqual(settled.cancellationToOutcomeNs != nil, count != nil)
+        XCTAssertEqual(result.count, count ?? 32)
+        if let count {
+          XCTAssertGreaterThan(settled.output.blockedAttempts, 0)
+          XCTAssertEqual(settled.output.accepted, UInt64(count + 1))
+        } else {
+          XCTAssertEqual(settled.output.accepted, 32)
+        }
+        return result
+      }
+      let reference = try await run()
+      for count in [1, 7] {
+        let prefix = try await run(cancelAfter: count)
+        let retry = try await run()
+        for actual in [prefix, retry] {
+          for (event, expected) in zip(actual, reference) {
+            XCTAssertEqual(event.token, expected.token)
+            XCTAssertEqual(event.text, expected.text)
+            XCTAssertEqual(event.consumed, expected.consumed)
+            XCTAssertEqual(event.feedbackBytes, expected.feedbackBytes)
+            XCTAssertEqual(event.stopped, expected.stopped)
+            XCTAssertEqual(event.changed, expected.changed)
+          }
+        }
+      }
+    }
+  }
+
   @MainActor
   func testEntailment() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("decision")

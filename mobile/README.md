@@ -600,6 +600,12 @@ cancellation latency. Both tensor and speech streams share the generated
 `NxrtStreamRun` and `NxrtStreamWait` handles. Tensor results transfer to
 the caller at dequeue. Account separately for results retained by the app.
 
+A worker can commit its outcome while it still owns an admission slot.
+The runner releases that slot before reporting the terminal outcome, including
+on cancellation. Await the Swift scope or join the Kotlin collection before
+starting another call. Other callers may take the slot and the host can still
+reduce its limit. A late cancellation cannot change a committed outcome.
+
 ## Transcribe a clip or preview an utterance
 
 For `pkg.nxrt.speech.ctc@1`, read `descriptor.ctc` to get the required sample
@@ -1804,6 +1810,20 @@ same engine. Run `cargo test -p nxrt-engine --lib application::decoder` to exerc
 checkpoints. The standalone mobile consumers separately exercise early exit
 and model reuse at delivery boundaries. A managed workflow may commit before
 delivery, so event counts alone cannot locate an in-flight forward.
+
+For a real decoder, put the pinned TinyStories graph and tokenizer under
+`Library/Caches/story` on iOS or `cache/story` on Android. Name each file
+with the SHA-256 from `mobile/catalog/tiny.json` or `tiny_tokenizer.json`
+and its original extension (`.onnx` or `.json`). Run
+`DriftTests/DownloadTests/testCancelStoryAndRetry` or
+`PlaygroundTest#cancelStoryAndRetry` with `-e catalog true` on Android.
+The reader pauses after one and seven deliveries on separate runs. Each
+run must report a blocked producer, a single queued event, at most 4096
+queued bytes and one final metrics snapshot. After cancellation the test
+checks the dedicated limiter and reuses the same prepared program. Each
+retry must match all 32 reference events, excluding elapsed time.
+The Rust test `terminal_delivery_releases_admission_before_retry` holds
+cleanup open to check the ordering independently of device speed.
 
 ## Validation
 

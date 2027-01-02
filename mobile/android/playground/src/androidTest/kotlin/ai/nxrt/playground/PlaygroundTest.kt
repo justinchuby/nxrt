@@ -6,7 +6,14 @@ import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import ai.nxrt.withUtterances
 import java.io.File
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
 import androidx.compose.ui.geometry.Offset
@@ -147,6 +154,69 @@ class PlaygroundTest {
             }
         } finally {
             root.deleteRecursively()
+        }
+    }
+
+    @Test fun cancelStoryAndRetry() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "story")
+        val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
+            runBlocking {
+                withTimeout(90_000) {
+                    Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
+                        val choice = owner.generationChoices.single { it.name == "generate" }
+                        val decoder = owner.prepareTensors(entry = choice.program)
+                        val traces = mutableListOf<ai.nxrt.StreamMetrics>()
+                        fun tokens() = decoder.tokens("Once upon a time", choice.name, 64, 32,
+                            queueItems = 1, outputBytes = 4096, rendering = ai.nxrt.TokenRendering.WITH_PROMPT,
+                            onMetrics = { traces.add(it) })
+                        fun settled(cancelled: Boolean): ai.nxrt.StreamMetrics {
+                            assertEquals(0, host.snapshot().active)
+                            val trace = traces.single()
+                            traces.clear()
+                            assertEquals(1L, trace.output.peakItems)
+                            assertTrue(trace.output.peakBytes in 1L..4096L)
+                            assertNotNull(trace.firstPublicationNs)
+                            assertEquals(cancelled, trace.cancellationToOutcomeNs != null)
+                            return trace
+                        }
+                        suspend fun complete(): List<ai.nxrt.TokenEvent> {
+                            val events = tokens().toList()
+                            assertEquals(32, events.size)
+                            assertEquals(32L, settled(false).output.accepted)
+                            return events.map { it.copy(elapsedNs = 0) }
+                        }
+                        val reference = complete()
+                        for (count in listOf(1, 7)) {
+                            val prefix = mutableListOf<ai.nxrt.TokenEvent>()
+                            coroutineScope {
+                                val paused = CompletableDeferred<Unit>()
+                                val reader = launch {
+                                    tokens().collect {
+                                        prefix.add(it.copy(elapsedNs = 0))
+                                        if (prefix.size == count) {
+                                            paused.complete(Unit)
+                                            awaitCancellation()
+                                        }
+                                    }
+                                    error("Reader finished before cancellation")
+                                }
+                                paused.await()
+                                // Keep the consumer suspended until the single queue slot fills.
+                                delay(500)
+                                reader.cancelAndJoin()
+                            }
+                            val trace = settled(true)
+                            assertTrue(trace.toString(), trace.output.blockedAttempts > 0)
+                            assertEquals(count + 1L, trace.output.accepted)
+                            assertEquals(reference.take(count), prefix)
+                            assertEquals(reference, complete())
+                        }
+                    }
+                }
+            }
         }
     }
 
