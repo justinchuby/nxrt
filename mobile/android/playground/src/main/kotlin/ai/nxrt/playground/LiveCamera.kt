@@ -30,11 +30,33 @@ private fun ImageProxy.orientedFrame(): Bitmap {
 /** Keep one prepared classification workflow alive for the capture. */
 internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: VisionSource, host: ConcurrencyLimiter,
                                         show: (Bitmap, Prediction) -> Unit) {
-    val provider = withContext(Dispatchers.IO) {
-        ProcessCameraProvider.getInstance(this@liveCamera).get(10, TimeUnit.SECONDS)
+    withCameraFrames(owner, front = false) { next ->
+        withClassifier(model, host) { classifier ->
+            while (true) {
+                val bitmap = next().bitmap
+                val (preview, prediction) = try {
+                    currentCoroutineContext().ensureActive()
+                    classifier.predict(bitmap)
+                } finally {
+                    bitmap.recycle()
+                }
+                withContext(Dispatchers.Main.immediate) { show(preview, prediction) }
+                delay(250)
+            }
+        }
     }
-    val selector = CameraSelector.DEFAULT_BACK_CAMERA
-    check(provider.hasCamera(selector)) { "No rear camera. Choose a photo instead." }
+}
+
+internal data class TimedFrame(val bitmap: Bitmap, val captureUs: Long)
+
+/** Bind on Main. Convert a frame only when the worker asks for one. */
+internal suspend fun Context.withCameraFrames(owner: LifecycleOwner, front: Boolean,
+                                             consume: suspend (suspend () -> TimedFrame) -> Unit) {
+    val provider = withContext(Dispatchers.IO) {
+        ProcessCameraProvider.getInstance(this@withCameraFrames).get(10, TimeUnit.SECONDS)
+    }
+    val selector = if (front) CameraSelector.DEFAULT_FRONT_CAMERA else CameraSelector.DEFAULT_BACK_CAMERA
+    check(provider.hasCamera(selector)) { "Selected camera unavailable. Try another camera." }
     val resolution = ResolutionStrategy(Size(640, 480), ResolutionStrategy.FALLBACK_RULE_CLOSEST_LOWER_THEN_HIGHER)
     val analysis = ImageAnalysis.Builder()
         .setResolutionSelector(ResolutionSelector.Builder().setResolutionStrategy(resolution).build())
@@ -52,21 +74,15 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: VisionSour
     try {
         camera = provider.bindToLifecycle(owner, selector, analysis)
         camera.cameraInfo.cameraState.observe(owner, errors)
-        withClassifier(model, host) { classifier ->
-            while (true) {
-                val bitmap = withTimeoutOrNull(10000) {
-                    val frame = frames.receive()
-                    try { frame.orientedFrame() } finally { frame.close() }
-                } ?: error("Camera timed out. Try again or choose a photo.")
-                val (preview, prediction) = try {
-                    currentCoroutineContext().ensureActive()
-                    classifier.predict(bitmap)
+        consume {
+            withTimeoutOrNull(10000) {
+                val frame = frames.receive()
+                try {
+                    TimedFrame(frame.orientedFrame(), frame.imageInfo.timestamp / 1000)
                 } finally {
-                    bitmap.recycle()
+                    frame.close()
                 }
-                withContext(Dispatchers.Main.immediate) { show(preview, prediction) }
-                delay(250)
-            }
+            } ?: error("Camera timed out. Restart capture.")
         }
     } finally {
         frames.cancel()

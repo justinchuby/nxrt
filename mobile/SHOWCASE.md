@@ -27,7 +27,10 @@ programs. Capture, permissions, playback and rendering belong to the apps.
   cancellation, a changed photo and eviction under pressure. Keep concept
   prompts and [SAM 3.1 multi-object video tracking](https://github.com/facebookresearch/sam3/blob/main/RELEASE_SAM3p1.md)
   as separate capability checks. Respect gated access and model terms.
-- **Continuous ASL to English.** Preserve the face, hands and upper body in
+- **Continuous ASL to English.** Both Playgrounds can run a
+  [live video caption package](README.md#caption-live-video). The synthetic
+  fixtures verify transport and subtitle display state. A trained translator
+  still needs validation. Preserve the face, hands and upper body in
   timestamped frames. Bound capture queues, separate draft subtitles from
   final translations and measure subtitle lag on signer-disjoint clips.
   Test pauses, mirrored input, dropped frames and no-sign intervals.

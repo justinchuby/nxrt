@@ -27,7 +27,7 @@ import kotlin.math.abs
 import kotlin.math.sin
 
 internal enum class Scene(val title: String, val subtitle: String, val tint: Color) {
-    Captions("Live captions", "Transcribe speech in 14 languages", Color(0xFF4344CB)),
+    Captions("Live captions", "Transcribe speech in 14 languages or load a video caption package", Color(0xFF4344CB)),
     Art("Generate art", "Kolam patterns", Color(0xFFC25122)),
     Voice("Text to speech", "Read English aloud", Color(0xFF5043BA)),
     Segment("Segment a photo", "Highlight subjects or label regions", Color(0xFF047771)),
@@ -46,7 +46,7 @@ internal fun Scene.presents(item: Model.Descriptor) = when (this) {
     Scene.Decision -> item.entailment != null
     Scene.Art -> item.seededNormal != null
     Scene.Transcribe -> item.ctc != null || item.speech != null
-    Scene.Captions -> item.transducer != null || item.utterances != null || item.speech != null
+    Scene.Captions -> item.videoCaption != null || item.transducer != null || item.utterances != null || item.speech != null
     Scene.Story, Scene.Digits -> false
 }
 

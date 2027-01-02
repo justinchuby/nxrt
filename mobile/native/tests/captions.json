@@ -1,0 +1,79 @@
+{
+  "schema_version": "v3",
+  "interfaces": {
+    "live": {
+      "contract": "pkg.nxrt.video_caption@1",
+      "program": "frame",
+      "parameters": {
+        "source": "ase",
+        "target": "en"
+      }
+    }
+  },
+  "components": {
+    "step": {
+      "graph": "captions.onnx.textproto"
+    }
+  },
+  "programs": {
+    "frame": {
+      "inputs": {
+        "rgb": {
+          "dtype": "uint8",
+          "shape": [
+            1,
+            1,
+            2,
+            3
+          ]
+        },
+        "clock": {
+          "dtype": "int64",
+          "shape": [
+            2
+          ]
+        }
+      },
+      "outputs": {
+        "event": {
+          "dtype": "int64",
+          "shape": [
+            4
+          ]
+        },
+        "text": {
+          "dtype": "uint8",
+          "shape": [
+            2
+          ]
+        }
+      },
+      "body": [
+        {
+          "invoke": {
+            "component": "step",
+            "inputs": {
+              "frame": "rgb"
+            },
+            "outputs": {
+              "header": "h",
+              "payload": "p"
+            }
+          }
+        },
+        {
+          "emit": {
+            "output": "event",
+            "value": "h"
+          }
+        },
+        {
+          "emit": {
+            "output": "text",
+            "value": "p"
+          }
+        }
+      ]
+    }
+  }
+}
