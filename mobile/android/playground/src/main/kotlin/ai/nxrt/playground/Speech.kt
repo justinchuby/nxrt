@@ -260,15 +260,13 @@ internal suspend fun recognizePackage(
     language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>, entry: String? = null,
     update: (suspend (String) -> Unit)? = null
 ): String = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
-    val capability = if (entry == null) model.speech else
-        model.descriptors.singleOrNull { it.entry == entry && it.speech != null }?.speech
+    val capability = model.speechCapability(entry)
     require(capability != null && capability.supportedWindow()) {
         "Missing speech entry or unsupported rate or window. Inspect the package again."
     }
     val speech = model.prepareSpeech(entry)
     var transcript = ""
-    val options = ai.nxrt.SpeechOptions(16000, capability.windowSamples,
-        language = language, mode = mode, timing = timing, resample = capability.sampleRate != 16000)
+    val options = capability.options(inputSampleRate = 16000).copy(language = language, mode = mode, timing = timing)
     speech.captions(packets, options).collect { window ->
         val lines = mutableListOf<String>()
         val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""

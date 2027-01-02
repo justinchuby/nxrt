@@ -248,7 +248,7 @@ public final class Model: Sendable {
 
   public let descriptors: [Descriptor]
   /// Declaration only. Successful preparation still depends on weights and memory.
-  public let speech: SpeechCapability?
+  public var speech: SpeechCapability? { speechCapability(entry: nil) }
   /// Complete Rust projection, including logical keys, constraints and defaults.
   public let descriptorData: Data
   let worker: Worker
@@ -259,8 +259,6 @@ public final class Model: Sendable {
     self.worker = worker
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
-    let profiles = descriptors.compactMap(\.speech)
-    speech = profiles.count == 1 ? profiles.first : nil
   }
 
   /// Validate the default text generation entry without creating sessions.

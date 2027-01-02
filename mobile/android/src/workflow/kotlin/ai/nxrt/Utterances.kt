@@ -14,7 +14,7 @@ class UtteranceCapability internal constructor(val recognizer: String, segments:
     private val policy = segments.toString().toByteArray()
     /** Minimum budget for both windows, or null without a matching recognizer in this inspection. */
     fun requiredSamples(descriptors: List<Model.Descriptor>): Int? {
-        val profile = descriptors.singleOrNull { it.entry == recognizer && it.speech != null }?.speech ?: return null
+        val profile = descriptors.resolveSpeech(recognizer) ?: return null
         return if (profile.sampleRate == sampleRate) maxOf(maximumSamples, profile.windowSamples) else null
     }
 

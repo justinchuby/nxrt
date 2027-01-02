@@ -20,8 +20,8 @@ public struct UtteranceCapability: Decodable, Sendable {
   /// Minimum sample budget for both the segmenter and its paired recognizer.
   /// Pass descriptors from the same inspection. A missing recognizer disables this binding.
   public func requiredSamples(in descriptors: [Model.Descriptor]) -> Int? {
-    let matches = descriptors.filter { $0.entry == recognizer && $0.speech != nil }
-    guard matches.count == 1, let profile = matches.first?.speech, profile.sampleRate == sampleRate else { return nil }
+    guard let profile = SpeechCapability.resolve(descriptors, entry: recognizer),
+          profile.sampleRate == sampleRate else { return nil }
     return max(maximumSamples, profile.windowSamples)
   }
 

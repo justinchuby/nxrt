@@ -480,7 +480,8 @@ To reproduce the package UI tests, run
 a local `voice.nxrtpackage` with a named `narrate` entry and a 24-byte limit.
 In a clean simulator installation, stage it as `ModelLab-<UUID>/local.nxrtpackage`
 under Application Support (iOS) or no_backup (Android), with sibling file
-`title` containing `00 Voice fixture`. Run `testPackageSynthesis` on iOS or
+`title` containing `00 Voice fixture`. Use a lowercase UUID on Android
+(`uuidgen | tr '[:upper:]' '[:lower:]'` on macOS) so ModelStore lists it. Run `testPackageSynthesis` on iOS or
 `PlaygroundTest#packageSynthesis` with `-e voiceUI true` on Android. The tests
 stop before playback.
 
@@ -658,17 +659,23 @@ key to `model.prepareSpeech(entry: descriptor.entry)` in Swift,
 `model.prepareSpeech(descriptor.entry)` in Kotlin or
 `nxrt_prepare_speech_entry(model, entry)` in C. An unknown name fails.
 Inspect again to switch interfaces or retry after a failed preparation.
-The examples below assume one speech profile.
-Feed contiguous normalized mono float samples at that rate. Set the window
-limit to at least the advertised window size. Split packets to fit the input
-byte budget and bound the capture source separately. To convert continuous
-mono PCM, set `sampleRate` to the source rate and enable `resample`. Both
+The examples use the same entry for inspection and preparation. Pass
+`nil` or `null` to the capability lookup only when there is one available
+speech profile. A missing or ambiguous match returns no profile.
+
+Check the model window against your memory budget before preparation.
+The profile's `options` helper uses that window as the limit and enables
+resampling when the input rate differs. Feed contiguous normalized mono
+float samples at the input rate. Split packets to fit the input byte
+budget and bound the capture source separately. Both
 rates must be 8–192 kHz with at most 16:1 downsampling. Window limits count
 frontend samples. Output offsets and aligned units stay in source samples.
 
 ```swift
-let speech = try await model.prepareSpeech()
-var options = SpeechModel.Options(sampleRate: rate, maxWindowSamples: windowSamples)
+guard let profile = model.speechCapability(entry: entry),
+      profile.windowSamples <= maxSamples else { return }
+let speech = try await model.prepareSpeech(entry: entry)
+var options = profile.options(inputSampleRate: rate)
 options.timing = true
 try await speech.withCaptions(packets, options: options) { captions in
   for try await window in captions { print(window.coverage, window.transcript) }
@@ -676,8 +683,10 @@ try await speech.withCaptions(packets, options: options) { captions in
 ```
 
 ```kotlin
-val speech = model.prepareSpeech()
-val options = SpeechOptions(rate, windowSamples, timing = true)
+val profile = requireNotNull(model.speechCapability(entry))
+require(profile.windowSamples <= maxSamples)
+val speech = model.prepareSpeech(entry)
+val options = profile.options(inputSampleRate = rate).copy(timing = true)
 speech.captions(packets, options).collect { window ->
     println("${window.coverageStart}..${window.endExclusive} ${window.transcript}")
 }

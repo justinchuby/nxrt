@@ -21,7 +21,15 @@ data class SpeechCapability(
     val languages: List<String>,
     val modes: List<String>,
     val defaultMode: String
-)
+) {
+    /** Use the declared window after checking it against the application budget.
+     * Rust resamples only when the source and model rates differ. */
+    fun options(inputSampleRate: Int) =
+        SpeechOptions(inputSampleRate, windowSamples, resample = inputSampleRate != sampleRate)
+}
+
+internal fun List<Model.Descriptor>.resolveSpeech(entry: String?): SpeechCapability? =
+    singleOrNull { (entry == null || it.entry == entry) && it.speech != null }?.speech
 
 data class SpeechOptions(
     val sampleRate: Int,
