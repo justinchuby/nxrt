@@ -636,6 +636,7 @@ extension PlaygroundUITests {
 
   @MainActor
   func testStories() throws {
+    continueAfterFailure = false
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
@@ -643,11 +644,14 @@ extension PlaygroundUITests {
     if !download.waitForExistence(timeout: 4) {
       try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installs.")
     }
-    if !download.isHittable { app.swipeUp() }
+    for _ in 0..<6 where !download.exists || !download.isHittable { app.swipeUp() }
     download.tap()
     let sample = app.buttons["Generate story"]
     XCTAssertTrue(sample.waitForExistence(timeout: 90), app.debugDescription)
-    app.buttons["Inspect model"].tap()
+    let inspect = app.buttons["Inspect model"]
+    for _ in 0..<4 where !inspect.exists || !inspect.isHittable { app.swipeUp() }
+    inspect.tap()
+    if !sample.isHittable { app.swipeDown() }
     let capacity = app.staticTexts["storyCapacity"]
     XCTAssertTrue(capacity.waitForExistence(timeout: 10))
     XCTAssertTrue(capacity.label.contains("Story limit · 95 rows"), capacity.label)
@@ -663,10 +667,11 @@ extension PlaygroundUITests {
     if !stats.exists { app.swipeUp() }
     XCTAssertTrue(stats.waitForExistence(timeout: 5))
     XCTAssertTrue(stats.label.contains("Prefill run"))
-    XCTAssertTrue(stats.label.contains("Retained KV · 35 rows · 143360 B"), stats.label)
+    XCTAssertTrue(stats.label.contains("Logical feedback · 35 rows · 143360 B"), stats.label)
     XCTAssertTrue(stats.label.contains("Token gap median"))
-    if !app.buttons["Delete from Models"].isHittable { app.swipeUp() }
-    app.buttons["Delete from Models"].tap()
+    let remove = app.buttons["Delete from Models"]
+    for _ in 0..<6 where !remove.exists || !remove.isHittable { app.swipeUp() }
+    remove.tap()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
   }
 }
@@ -778,6 +783,7 @@ extension PlaygroundUITests {
 extension PlaygroundUITests {
   @MainActor
   func testPackagedGeneration() throws {
+    continueAfterFailure = false
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
@@ -786,7 +792,7 @@ extension PlaygroundUITests {
       return XCTFail(app.debugDescription)
     }
     let add = app.buttons["Add text generation example"]
-    for _ in 0..<6 where !add.isHittable { app.swipeUp() }
+    for _ in 0..<6 where !add.exists || !add.isHittable { app.swipeUp() }
     add.tap()
     let inspect = app.buttons["Inspect model"]
     XCTAssertTrue(inspect.waitForExistence(timeout: 5))
@@ -799,11 +805,12 @@ extension PlaygroundUITests {
     XCTAssertEqual(chat.value as? String, "1")
     for run in 0..<2 {
       if run == 1 {
-        if !chat.isHittable { app.swipeDown() }
+        for _ in 0..<5 where !chat.exists || !chat.isHittable || chat.frame.minY < 100 { app.swipeDown() }
         chat.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertEqual(chat.value as? String, "0")
       }
       let input = app.textFields["generationInput"]
+      if !input.isHittable { app.swipeUp() }
       input.tap()
       input.typeText(run == 0 ? "hello" : "user hello assistant")
       if !generate.isHittable { app.swipeUp() }
@@ -820,11 +827,13 @@ extension PlaygroundUITests {
       if !stats.waitForExistence(timeout: 2) { app.swipeUp() }
       XCTAssertTrue(stats.waitForExistence(timeout: 5))
       XCTAssertTrue(stats.label.contains("2 token events"))
-      XCTAssertFalse(stats.label.contains("Prefill run"))
+      XCTAssertTrue(stats.label.contains("Prefill run"), stats.label)
+      XCTAssertTrue(stats.label.contains("Logical feedback · 4 rows · 16 B"), stats.label)
       if !generate.isHittable { app.swipeDown() }
     }
-    app.swipeDown()
-    app.buttons["Delete from Models"].tap()
+    let remove = app.buttons["Delete from Models"]
+    for _ in 0..<6 where !remove.exists || !remove.isHittable { app.swipeUp() }
+    remove.tap()
     XCTAssertTrue(app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5))
   }
 

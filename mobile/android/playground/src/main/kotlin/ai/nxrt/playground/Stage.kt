@@ -48,10 +48,15 @@ internal class Stage private constructor(
 
         inline fun <T> withModel(name: String, graph: File, maxLoadBytes: Long? = null,
                                  admission: ConcurrencyLimiter? = null, sidecar: Pair<File, String>? = null,
-                                 body: (Model) -> T): T {
+                                 body: (Model) -> T): T =
+            withFolder(name, graph, sidecar) { folder ->
+                Model.inspect(folder.absolutePath, maxLoadBytes, admission).use(body)
+            }
+
+        inline fun <T> withFolder(name: String, graph: File, sidecar: Pair<File, String>?, body: (File) -> T): T {
             val folder = assemble("$name/inference_metadata.json", listOfNotNull(graph to "model.onnx", sidecar))
             try {
-                return Model.inspect(folder.absolutePath, maxLoadBytes, admission).use(body)
+                return body(folder)
             } finally {
                 folder.deleteRecursively()
             }

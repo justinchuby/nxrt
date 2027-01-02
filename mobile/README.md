@@ -2351,9 +2351,13 @@ After-first throughput is (event count − 1) / (last arrival − first arrival)
 It includes EOS when emitted, excludes the finish notification and is
 unavailable without a positive interval. Token gaps use the median and,
 from 20 intervals, nearest-rank p95. These are app observations including
-decoding and scheduling. TinyStories also divides prompt token count by the
-duration of its first `Session.run`, including bridge overhead. The package
-stream has no separate prefill boundary, so it omits this metric.
+decoding and scheduling. For named workflow generation interfaces, TinyStories,
+raw prompts and chat use the same SDK token events. **Prefill run** divides
+the first event’s consumed rows by the time Rust spent running that tensor
+program. **Logical feedback** shows the final consumed rows and the sum of
+the logical sizes of the feedback tensors. It excludes logits, workspace
+and allocation overhead. An explicit decoder stream without these fields
+only reports arrival metrics.
 
 Timing retains at most 32 or 128 timestamps respectively, with no text or
 IDs. Editing the prompt or backgrounding clears the summary. The tensor
@@ -2626,7 +2630,7 @@ weight precision or the physical layout of opaque state.
 
 Playground shows the [TinyStories](catalog/tiny.json) limit of 95 cached
 rows from the prompt and generation budgets. After generation, Rust reports
-the actual retained feedback payload. This excludes logits, workspace and
+the logical feedback payload. This excludes logits, workspace and
 overlapping old and new buffers.
 
 ## Choose execution placement

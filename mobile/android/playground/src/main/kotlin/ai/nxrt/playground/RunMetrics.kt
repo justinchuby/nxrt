@@ -1,5 +1,12 @@
 package ai.nxrt.playground
 
+import ai.nxrt.TokenEvent
+import android.os.SystemClock.elapsedRealtimeNanos
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.withContext
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.PlacementPolicy
@@ -101,7 +108,23 @@ internal class StreamTiming {
     var firstText: Double? = null
         private set
     var prefillRate: Double? = null
+        private set
     var cacheSummary: String? = null
+        private set
+
+    suspend fun consume(events: Flow<TokenEvent>, started: Long, host: ConcurrencyLimiter, update: (String) -> Unit): Boolean {
+        var stopped = false
+        events.collect { event ->
+            currentCoroutineContext().ensureActive()
+            check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
+            if (arrivals.isEmpty() && event.elapsedNs > 0) prefillRate = event.consumed / (event.elapsedNs / 1e9)
+            cacheSummary = "Logical feedback · ${event.consumed} rows · ${event.feedbackBytes} B"
+            record((elapsedRealtimeNanos() - started) / 1e9, event.changed)
+            stopped = event.stopped
+            if (event.changed) event.text?.let { text -> withContext(Dispatchers.Main.immediate) { update(text) } }
+        }
+        return stopped
+    }
 
     fun record(seconds: Double, hasText: Boolean) {
         arrivals.add(seconds)
