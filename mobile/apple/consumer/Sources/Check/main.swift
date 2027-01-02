@@ -850,6 +850,46 @@ if let path = ProcessInfo.processInfo.environment["NXRT_TINY_STORIES"] {
   print("NXRT TinyStories passed")
 }
 
+// Cancelling a child waiting for one output must wake the native reader
+// even while its enclosing scope and the packet source are still open.
+func checkReaderCancellation(_ stream: TensorStreamModel) async throws {
+  let (packets, source) = AsyncStream<Tensor>.makeStream()
+  let (traces, metrics) = AsyncStream<StreamMetrics>.makeStream()
+  try await stream.withOutputs(
+    packets, input: "pixels", output: "scores", inputBytes: 16, outputBytes: 16,
+    queueItems: 1, onMetrics: { metrics.yield($0) }
+  ) { events in
+    let (started, signal) = AsyncStream<Void>.makeStream()
+    let reader = Task {
+      var iterator = events.makeAsyncIterator()
+      signal.finish()
+      return try await iterator.next()
+    }
+    for await _ in started {}
+    let watchdog = Task {
+      try await Task.sleep(for: .seconds(3))
+      source.finish()
+    }
+    defer { watchdog.cancel() }
+    // Give the child a chance to enter the native wait. The metrics check
+    // distinguishes a cancelled run from normal EOF via the watchdog.
+    try await Task.sleep(for: .milliseconds(100))
+    reader.cancel()
+    do {
+      _ = try await reader.value
+      preconditionFailure("The cancelled child delivered an event or normal end")
+    } catch is CancellationError {}
+  }
+  metrics.finish()
+  var snapshots = 0
+  for await trace in traces {
+    snapshots += 1
+    precondition(trace.cancellationToOutcomeNs != nil && trace.firstPublicationNs == nil)
+  }
+  precondition(snapshots == 1)
+  print("NXRT child reader cancellation passed")
+}
+
 func checkClassifier(_ native: URL) async throws {
   let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
   let fm = FileManager.default
@@ -862,6 +902,7 @@ func checkClassifier(_ native: URL) async throws {
   let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
   let inspected = try await Model.inspect(root)
   let stream = try await Model.inspect(root).prepareTensorStream()
+  try await checkReaderCancellation(stream)
   let expected: [Float] = [0, 2, 0, 3]
   for count in [1, 3] {
     let packets = AsyncStream<Tensor> { sink in

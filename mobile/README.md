@@ -575,8 +575,12 @@ stream.map(packets, "pixels", "scores", inputBytes = 16, outputBytes = 16,
 ```
 
 Collect Kotlin flows on the model owner. Ending collection early or returning
-from the Swift closure cancels outstanding work. Each new collection or
-closure starts a fresh run. Use `onMetrics` to inspect queue peaks and
+from the Swift closure cancels outstanding work. Swift also cancels the
+current native run when a task awaiting `StreamEvents.AsyncIterator.next()` is cancelled.
+This includes a child reader with its own timeout while the enclosing task
+remains active. Use one reader and return from the closure after cancellation
+so the SDK can drain the producer. Each new collection or closure starts a
+fresh run. Use `onMetrics` to inspect queue peaks and
 cancellation latency. Both tensor and speech streams share the generated
 `NxrtStreamRun` and `NxrtStreamWait` handles. Tensor results transfer to
 the caller at dequeue. Account separately for results retained by the app.

@@ -197,7 +197,7 @@ private extension StreamRun {
           }
           group.addTask {
             defer { run.cancel() }
-            return .some(try await body(StreamEvents(read: read)))
+            return .some(try await body(StreamEvents(run: run, read: read)))
           }
           defer { group.cancelAll() }
           while let completed = try await group.next() {
@@ -216,16 +216,24 @@ private extension StreamRun {
   }
 }
 
+/// Single-consumer events. Cancelling a pending next() cancels the current
+/// native run even when the reader is a child of a still-active scope.
 public struct StreamEvents<Element: Sendable>: AsyncSequence, Sendable {
+  fileprivate let run: StreamRun
   fileprivate let read: @Sendable () throws -> Element?
   public struct AsyncIterator: AsyncIteratorProtocol {
-    fileprivate let read: @Sendable () throws -> Element?
+    fileprivate let events: StreamEvents
     public mutating func next() async throws -> Element? {
-      try Task.checkCancellation()
-      return try await blocking(read)
+      let events = self.events
+      return try await withTaskCancellationHandler {
+        try Task.checkCancellation()
+        let value = try await blocking(events.read)
+        try Task.checkCancellation()
+        return value
+      } onCancel: { events.run.cancel() }
     }
   }
-  public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(read: read) }
+  public func makeAsyncIterator() -> AsyncIterator { AsyncIterator(events: self) }
 }
 
 // Never park Swift's cooperative executor in a native readiness wait.
