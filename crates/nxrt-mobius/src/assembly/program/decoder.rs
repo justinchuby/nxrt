@@ -129,6 +129,7 @@ pub fn decoder_product<W: InitializerResolver>(
                 None
             };
             Some(generation::Chat {
+                rgb: None,
                 template: template.into(),
                 tool_template,
                 tool_protocol,

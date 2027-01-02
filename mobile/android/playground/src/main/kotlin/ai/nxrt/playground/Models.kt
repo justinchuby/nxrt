@@ -34,6 +34,7 @@ import ai.nxrt.PreparationReport
 import android.content.Context
 import android.content.Intent
 import android.net.Uri
+import androidx.compose.ui.graphics.asImageBitmap
 import android.os.Build
 import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.lifecycle.Lifecycle
@@ -1433,12 +1434,15 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
     val host = LocalAdmission.current
     var chat by remember { mutableStateOf(choice.chat) }
     var history by remember { mutableStateOf(emptyList<ChatMessage>()) }
+    var photo by remember { mutableStateOf<Pair<android.graphics.Bitmap, Tensor>?>(null) }
+    val context = LocalContext.current.applicationContext
     var prompt by remember { mutableStateOf("") }
     var response by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
     var timing by remember { mutableStateOf<StreamTiming?>(null) }
     fun clearConversation() {
+        photo = null
         history = emptyList()
         prompt = ""
         response = ""
@@ -1454,8 +1458,34 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
     }
-    Text("Text generation · ${choice.name}", style = MaterialTheme.typography.titleMedium)
-    if (choice.chat) Row(
+    val title = if (choice.rgb != null) "Photo chat" else "Text generation"
+    Text("$title · ${choice.name}", style = MaterialTheme.typography.titleMedium)
+    if (choice.rgb != null) {
+        fun attach(uri: Uri?) = start {
+            val selected = withContext(Dispatchers.IO) {
+                val bitmap = context.photo(uri, null)
+                bitmap to bitmap.input()
+            }
+            currentCoroutineContext().ensureActive()
+            withContext(Dispatchers.Main.immediate) {
+                if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) {
+                    val question = prompt
+                    clearConversation()
+                    prompt = question
+                    photo = selected
+                }
+            }
+        }
+        val picker = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri ->
+            if (uri != null) attach(uri)
+        }
+        photo?.let { androidx.compose.foundation.Image(it.first.asImageBitmap(), "Attached photo", Modifier.heightIn(max = 200.dp)) }
+        OutlinedButton({ picker.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) }, enabled = idle) {
+            Text(if (photo == null) "Attach photo" else "Replace photo")
+        }
+        TextButton({ attach(null) }, enabled = idle) { Text("Use sample photo") }
+        Text("Follow-up questions use this photo. Changing it starts a new conversation.")
+    } else if (choice.chat) Row(
         Modifier.toggleable(value = chat, enabled = idle, role = Role.Checkbox) { value ->
             chat = value
             clearConversation()
@@ -1467,7 +1497,7 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
     }
     Text(if (chat) "Each turn sends the full conversation. Switching modes, backgrounding or restarting clears this chat. The model stays installed."
         else "Enter a formatted prompt for this decoder.")
-    if (history.isNotEmpty()) {
+    if (history.isNotEmpty() || photo != null) {
         TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
         history.forEachIndexed { index, message ->
             Text(if (message.role == ChatMessage.Role.USER) "You" else "Assistant",
@@ -1516,7 +1546,7 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
                     val input = if (chat) GenerationModel.Input.Chat(
-                        history + ChatMessage(ChatMessage.Role.USER, prompt), ChatOptions(65536, 1000000)
+                        history + ChatMessage(ChatMessage.Role.USER, prompt), ChatOptions(65536, 1000000, image = photo?.let { ChatOptions.Image(0, it.second) })
                     ) else GenerationModel.Input.Text(prompt)
                     val stopped = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { owner ->
                         val program = owner.prepareGeneration(choice)
@@ -1542,7 +1572,7 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
                     running = false
                 }
             }
-        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to $outputLimit tokens") }
+        }, enabled = idle && prompt.isNotBlank() && (choice.rgb == null || photo != null)) { Text("Generate up to $outputLimit tokens") }
     }
     if (response.isNotEmpty()) {
         Text(response, Modifier.testTag("generation-output"))

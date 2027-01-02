@@ -955,7 +955,7 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTransducer(
 
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTokens(
     JNIEnv *env, jobject, jlong model, jbyteArray key, jbyteArray prompt, jbyteArray sampling,
-    jint renderedBytes, jlong operations, jbyteArray tools, jint rendering, jint maxPrompt, jint maxNew, jint items, jint output) {
+    jint renderedBytes, jlong operations, jbyteArray tools, jobjectArray images, jint rendering, jint maxPrompt, jint maxNew, jint items, jint output) {
     return guarded<jlong>(env, [&] {
         if (maxPrompt <= 0 || maxNew < 0 || items <= 0 || output <= 0)
             throw std::invalid_argument("Use nonnegative maxNewTokens and positive prompt and queue limits");
@@ -968,8 +968,10 @@ extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_StreamNative_startTokens(
             throw std::invalid_argument("Use positive chat byte and operation limits");
         const NxrtChatOptions options{static_cast<size_t>(renderedBytes), static_cast<uint64_t>(operations),
                                       tools ? declarations.c_str() : nullptr};
-        check(env, nxrt_start_tokens(reinterpret_cast<NxrtModel *>(model), utf8(env, key).c_str(),
-            chat ? &options : nullptr, reinterpret_cast<const uint8_t *>(text.data()), text.size(),
+        auto pixels = images ? readTensors(env, 1, images) : std::vector<TensorHandle>{};
+        check(env, nxrt_start_tokens_with_image(reinterpret_cast<NxrtModel *>(model), utf8(env, key).c_str(),
+            chat ? &options : nullptr, images ? pixels.front().get() : nullptr,
+            reinterpret_cast<const uint8_t *>(text.data()), text.size(),
             reinterpret_cast<const uint8_t *>(policy.data()), policy.size(), rendering, maxPrompt, maxNew, items, output, &holder->run));
         check(env, nxrt_stream_waiter(holder->run, &holder->input));
         check(env, nxrt_stream_waiter(holder->run, &holder->output));

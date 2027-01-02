@@ -188,6 +188,55 @@ and `content`. Set `tools_json` to null or a JSON declaration for the
 template. Tool execution belongs to the caller. Use the same operation 3
 events and cancellation handle as for a raw prompt.
 
+### Chat with a photo
+
+Open **Models → Inspect model → Photo chat** on a package with a
+[chat RGB input](../specs/contracts/GENERATION.md#chat-prompts). Attach a
+photo once and send your question. Follow-ups reuse the same oriented
+pixels and prior turns. Replacing the photo starts a fresh conversation.
+Clearing the conversation or backgrounding the app drops the attachment
+and transcript. Playground submits full history on each turn and makes
+no promise of persistent KV or image-feature caching.
+
+Choose a `generationChoices` entry with a non-null `rgb`. Supply uint8
+`[1,H,W,3]` in RGB order and the zero-based user message index. One image
+is supported per conversation. Use that same index and tensor again when
+you append the assistant reply and next user question to `messages`.
+
+```swift
+let decoder = try await model.prepareGeneration(choice)
+let options = ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000,
+                          image: .init(messageIndex: 0, rgb: pixels))
+try await decoder.withGeneration(.chat(messages, options: options), maxNewTokens: 64) { events in
+  for try await event in events {
+    if let text = event.text { print(text) }
+  }
+}
+```
+
+```kotlin
+val decoder = model.prepareGeneration(choice)
+val options = ChatOptions(65536, 1000000, image = ChatOptions.Image(0, pixels))
+decoder.generate(GenerationModel.Input.Chat(messages, options), 64).collect { event ->
+    event.text?.let { println(it) }
+}
+```
+
+The C entry point `nxrt_start_tokens_with_image` borrows an `NxrtValue`
+through startup. Send a structural image part in the selected message.
+Only the slot and text enter the template. Pixels travel separately.
+The SDK emits replacement snapshots as in ordinary chat.
+
+Regenerate [the synthetic fixture](native/tests/photoChat.nxrtpackage)
+with `python3 mobile/native/chat_fixture.py`. It uses actual RGB means to
+choose a token, then emits EOS. It tests attachment handling and token
+delivery without measuring a trained model's understanding. Run
+`RunMetricsTests/testPhotoChat` and `PlaygroundTest#photoChat` for two
+colors, longer history and missing-image rejection. For UI tests, stage
+the package like the [voice fixture](#synthesize-a-sentence) with title
+`00 Photo chat fixture`. Run `PlaygroundUITests/testPhotoChat` and
+`PlaygroundTest#photoChatUi` with `-e photoChatUI true` on Android.
+
 ### Placement
 
 Pass a placement policy to `Model.inspect` to check feasibility before
@@ -752,7 +801,7 @@ recordings from files are rejected. Live capture ends at the limit.
 The SDK converts audio to the selected CTC interface's 8–192 kHz rate
 before counting samples or making drafts. A 24 kHz test interface accepts
 exactly 48,960 samples for the bundled 2.04-second recording. Both
-\`testPackageSampleRate\` and \`packageSampleRate\` verify that the synthetic
+`testPackageSampleRate` and `packageSampleRate` verify that the synthetic
 graph sees the complete recording via file input and paced replay.
 The prepared model processes each complete prefix again. Each draft
 replaces the preceding text and may change earlier words. A slow device

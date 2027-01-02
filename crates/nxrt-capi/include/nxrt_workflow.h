@@ -828,6 +828,28 @@ struct NxrtStatus *nxrt_start_tokens(struct NxrtModel *model,
                                      struct NxrtStreamRun **out);
 
 /*
+ Like nxrt_start_tokens, with optional oriented RGB pixels. A non-null
+ image requires chat options and exactly one user image part in the history.
+ The stream owns a copy until the turn ends.
+ # Safety
+ Same requirements as nxrt_start_tokens. Borrow the optional value through return.
+ */
+struct NxrtStatus *nxrt_start_tokens_with_image(struct NxrtModel *model,
+                                                const char *interface_name,
+                                                const struct NxrtChatOptions *chat,
+                                                const struct NxrtValue *image,
+                                                const uint8_t *prompt,
+                                                size_t length,
+                                                const uint8_t *sampling,
+                                                size_t sampling_len,
+                                                int32_t render_text,
+                                                size_t max_prompt,
+                                                size_t max_new,
+                                                size_t items,
+                                                size_t bytes,
+                                                struct NxrtStreamRun **out);
+
+/*
  Status 0 pending, 1 step, 2 completed, 3 cancelled, 4 end.
  UTF-8 is valid until nxrt_release_text_step returns its queue credit.
  # Safety

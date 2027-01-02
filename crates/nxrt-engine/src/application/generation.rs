@@ -43,6 +43,8 @@ pub enum GenerationView {
     NeedsPreparation {
         chat: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
+        rgb: Option<String>,
+        #[serde(skip_serializing_if = "Option::is_none")]
         tool_protocol: Option<nxrt_metadata::ToolProtocolDeclaration>,
         max_rows: usize,
         /// Logical feedback payload per consumed row, excluding workspace and copies.
@@ -78,6 +80,7 @@ pub(super) fn inspect(
                     let p = binding.ports;
                     GenerationView::NeedsPreparation {
                         chat: p.chat.is_some(),
+                        rgb: p.chat.as_ref().and_then(|chat| chat.rgb.clone()),
                         tool_protocol: p.chat.as_ref().and_then(|chat| chat.tool_protocol.clone()),
                         max_rows: p.max_rows,
                         feedback_bytes_per_row: feedback_bytes_per_row(&binding.history),
@@ -213,6 +216,18 @@ impl Binding {
                 ensure!(x.shape[1] == ids[1], "{k}: align positions with IDs");
             }
         }
+        if let Some(key) = b.chat.as_ref().and_then(|chat| chat.rgb.as_ref()) {
+            let image = p.inputs.get(key).context("missing chat RGB input")?;
+            ensure!(
+                direct.insert(key)
+                    && !p.outputs.contains_key(key)
+                    && image.default.is_none()
+                    && image.dtype == Dtype::Uint8
+                    && matches!(image.shape.as_slice(),[Dim::Fixed(1),h,w,Dim::Fixed(3)]
+                        if *h != Dim::Fixed(0) && *w != Dim::Fixed(0)),
+                "{key}: bind a distinct required uint8 [1,H,W,3] RGB input"
+            );
+        }
         let out = p.outputs.get(&b.logits).context("missing logits output")?;
         ensure!(
             out.dtype == Dtype::Float32
@@ -289,6 +304,7 @@ impl Binding {
 
 /// One prepared generation interface. Every request starts from empty history.
 pub struct TextGenerator<'a> {
+    image: Option<Arc<nxrt_session::Tensor>>,
     binding: Binding,
     runtime: &'a mut ProgramRuntime,
     scope: crate::ProcessorAllocationScope,
@@ -370,6 +386,7 @@ impl super::ApplicationModel {
         let binding = Binding::resolve(resolved, entry, key)?;
         let tokenizer = owner.generation.tokenizer(&binding.ports)?;
         Ok(TextGenerator {
+            image: None,
             sources: &owner.generation.sources,
             scope: owner.scope.clone(),
             runtime,
@@ -381,6 +398,25 @@ impl super::ApplicationModel {
 }
 
 impl TextGenerator<'_> {
+    /// Bind pixels to this generator only. The program owns resizing and projection.
+    pub fn with_image(mut self, image: Arc<nxrt_session::Tensor>) -> Result<Self> {
+        ensure!(
+            self.rgb().is_some(),
+            "select a chat interface declaring rgb"
+        );
+        ensure!(
+            image.dtype == DataType::Uint8
+                && matches!(image.shape.as_slice(), [1,h,w,3] if *h > 0 && *w > 0),
+            "supply oriented uint8 RGB pixels [1,H,W,3]"
+        );
+        self.image = Some(image);
+        Ok(self)
+    }
+
+    fn rgb(&self) -> Option<&str> {
+        self.binding.ports.chat.as_ref()?.rgb.as_deref()
+    }
+
     pub fn encode(&self, text: &str) -> Result<Vec<u32>> {
         let p = &self.binding.ports;
         Ok(self.tokenizer.encode_with_options(
@@ -406,21 +442,23 @@ impl TextGenerator<'_> {
             )
         })?;
         ensure!(!messages.is_empty(), "supply at least one chat message");
+        let mut images = 0;
         for (i, message) in messages.iter().enumerate() {
-            use nxrt_model_io::{TemplateContent, TemplateContentPart};
+            use nxrt_model_io::{ChatRole, TemplateContent, TemplateContentPart as Part};
             if let TemplateContent::Parts(parts) = &message.content {
-                ensure!(
-                    !parts.iter().any(|part| matches!(
-                        part,
-                        TemplateContentPart::Image
-                            | TemplateContentPart::Audio {}
-                            | TemplateContentPart::Video {}
-                            | TemplateContentPart::MediaMarker { .. }
-                    )),
-                    "messages[{i}]: select a media-capable program for structural media inputs"
-                );
+                for part in parts {
+                    match part {
+                        Part::Image if message.role == ChatRole::User => images += 1,
+                        Part::ToolReference { .. } | Part::Text { .. } => {}
+                        _ => bail!("messages[{i}]: unsupported media kind or role"),
+                    }
+                }
             }
         }
+        ensure!(
+            images == usize::from(chat.rgb.is_some()) && chat.rgb.is_some() == self.image.is_some(),
+            "match one user image slot and one RGB tensor to a chat interface declaring rgb, or omit both for text"
+        );
         let template = nxrt_model_io::program::generation_template(chat, self.sources)?;
         let rendered = template
             .render_with_limited_kwargs(
@@ -500,6 +538,10 @@ impl TextGenerator<'_> {
         limit: usize,
         request: SelectionRequest,
     ) -> Result<TokenSelector> {
+        ensure!(
+            self.rgb().is_some() == self.image.is_some(),
+            "supply the required chat image"
+        );
         self.validate_prompt(prompt, limit)?;
         let view = &self.runtime.package().declaration().document().interfaces[&self.key];
         TokenSelector::bind(
@@ -628,6 +670,13 @@ impl TextGenerator<'_> {
             let n = rows - start;
             let mut feeds = std::mem::take(&mut carry);
             let mut admission = budget;
+            if let (Some(name), Some(image)) = (self.rgb(), &self.image) {
+                admission.charge(
+                    nxrt_ir::checked_expected_bytes(image.dtype, &image.shape)
+                        .context("image byte overflow")?,
+                )?;
+                feeds.insert(name.into(), Arc::clone(image));
+            }
             let mut input =
                 |key: &str, len: usize, values: &mut dyn Iterator<Item = i64>| -> Result<()> {
                     admission.charge(len.checked_mul(8).context("sequence byte overflow")?)?;
@@ -762,6 +811,7 @@ pub enum TokenPrompt {
     Ids(Vec<u32>),
     /// Render the entire request once before admission to the selector loop.
     Chat {
+        image: Option<Arc<nxrt_session::Tensor>>,
         messages: Vec<nxrt_model_io::ChatMessage>,
         tools_json: Option<String>,
         limits: nxrt_model_io::TemplateLimits,
@@ -785,6 +835,7 @@ impl TokenPrompt {
         let messages: Vec<nxrt_model_io::ChatMessage> = serde_json::from_str(messages)
             .context("supply a JSON array of chat messages with role and content")?;
         Ok(Self::Chat {
+            image: None,
             messages,
             tools_json: tools_json.map(str::to_owned),
             limits,
@@ -839,11 +890,15 @@ impl StreamRequest for TokenStream {
         let prompt: std::borrow::Cow<'_, [u32]> = match &self.prompt {
             TokenPrompt::Ids(ids) => std::borrow::Cow::Borrowed(ids),
             TokenPrompt::Chat {
+                image,
                 messages,
                 tools_json,
                 limits,
                 max_tokens,
             } => {
+                if let Some(rgb) = image {
+                    generator = generator.with_image(Arc::clone(rgb))?;
+                }
                 let ids = generator.encode_chat(messages, tools_json.as_deref(), *limits)?;
                 ensure!(
                     ids.len() <= max_tokens.get(),

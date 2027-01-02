@@ -16,6 +16,10 @@ programs. Capture, permissions, playback and rendering belong to the apps.
   as a reference. First exercise the [native audio path](../docs/genai/BARE_GGUF_IMPORT.md#realtime-audio-companion)
   with explicit turn commits, interruption and replay. Test image grounding
   independently with a follow-up turn and a changed image.
+  Both Playgrounds support [single-photo chat](README.md#chat-with-a-photo)
+  on V3 generation packages declaring an RGB input. The current synthetic
+  test checks the image tensor, history and reset. A trained vision-language
+  model still needs a package and a grounded evaluation.
 - **Semantic segmentation.** Render [class IDs](../specs/contracts/CATALOGUE.md#semantic-segmentation)
   over an oriented photo. The [SegFormer-B0 check](native/tests/segformer/README.md)
   compares class overlap and overlay alignment with an independent PyTorch

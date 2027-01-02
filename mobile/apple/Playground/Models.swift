@@ -1549,6 +1549,8 @@ private struct PackageGeneration: View {
   @State private var chatOverride: Bool?
   private var chat: Bool { chatOverride ?? choice.chat }
   @State private var history: [ChatMessage] = []
+  @State private var photo: Photo?
+  @State private var picker: PhotosPickerItem?
   @State private var prompt = ""
   @State private var response = ""
   @State private var status = ""
@@ -1556,8 +1558,18 @@ private struct PackageGeneration: View {
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
-    Section("Text generation · " + choice.name) {
-      if choice.chat {
+    Section((choice.rgb == nil ? "Text generation · " : "Photo chat · ") + choice.name) {
+      if choice.rgb != nil {
+        if let photo {
+          Image(decorative: photo.preview, scale: 1).resizable().scaledToFit().frame(maxHeight: 200)
+        }
+        PhotosPicker(photo == nil ? "Attach photo" : "Replace photo", selection: $picker, matching: .images)
+          .onChange(of: picker) { item in
+            if let item { loadPhoto(item) }
+          }
+        Button("Use sample photo") { loadPhoto(nil) }
+        Text("Follow-up questions use this photo. Changing it starts a new conversation.").font(.footnote)
+      } else if choice.chat {
         Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
           chatOverride = value
           clearConversation()
@@ -1565,7 +1577,7 @@ private struct PackageGeneration: View {
       }
       Text(chat ? "Each turn sends the full conversation. Switching modes, backgrounding or restarting clears this chat. The model stays installed."
         : "Enter a formatted prompt for this decoder.").font(.footnote)
-      if !history.isEmpty {
+      if !history.isEmpty || photo != nil {
         Button("Clear conversation") { clearConversation() }
         ForEach(Array(history.enumerated()), id: \.offset) { index, message in
           VStack(alignment: .leading) {
@@ -1593,7 +1605,7 @@ private struct PackageGeneration: View {
         Text("Feedback tensors at full context · \(bytes) bytes").font(.caption)
       }
       Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
-        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || (choice.rgb != nil && photo == nil))
       if !response.isEmpty {
         Text(response).textSelection(.enabled)
         KeepText(text: response)
@@ -1605,7 +1617,21 @@ private struct PackageGeneration: View {
     }
   }
 
+  private func loadPhoto(_ item: PhotosPickerItem?) {
+    start {
+      let selected = try await Photo.source(item)
+      try Task.checkCancellation()
+      guard phase == .active else { return }
+      let question = prompt
+      clearConversation()
+      prompt = question
+      photo = selected
+    }
+  }
+
   private func clearConversation() {
+    photo = nil
+    picker = nil
     history = []
     prompt = ""
     response = ""
@@ -1627,7 +1653,8 @@ private struct PackageGeneration: View {
       try checkAdmission()
       status = "Generating…"
       let input: GenerationModel.Input = chat
-        ? .chat(history + [.init(.user, prompt)], options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000))
+        ? .chat(history + [.init(.user, prompt)], options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000,
+            image: photo.map { .init(messageIndex: 0, rgb: $0.rgb) }))
         : .text(prompt)
       return try await program.withGeneration(input, maxNewTokens: outputLimit,
                                               maxPromptTokens: 8192, outputBytes: 1 << 20) { events in
@@ -1653,7 +1680,7 @@ private struct PackageGeneration: View {
       try checkAdmission()
       let measured = try await run(choice, url: url, started: started)
       try Task.checkCancellation()
-      if chat {
+      if chat && phase == .active {
         history.append(contentsOf: [.init(.user, prompt), .init(.assistant, response)])
         prompt = ""
         response = ""

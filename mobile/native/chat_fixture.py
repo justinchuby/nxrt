@@ -61,7 +61,41 @@ graph {
 """
 
 
-def build(max_rows: int, *, multiple: bool = False, completion_only: bool = False) -> bytes:
+# Respond with the dominant channel, then EOS. Read the last consumed
+# embedding so previous replies in the template do not terminate a new turn.
+PHOTO_GRAPH = b"""ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "image_chat"
+  input { name:"pixels" type { tensor_type { elem_type:2 shape { dim {dim_value:1} dim {dim_param:"h"} dim {dim_param:"w"} dim {dim_value:3} } } } }
+  input { name:"tokens" type { tensor_type { elem_type:7 shape { dim {dim_value:1} dim {dim_param:"seq"} } } } }
+  input { name:"past" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_param:"prior"} dim {dim_value:1} } } } }
+  initializer { name:"embeddings" data_type:1 dims:6 dims:1 float_data:[1,1,1,0,1,1] }
+  initializer { name:"last" data_type:7 dims:1 int64_data:-1 }
+  initializer { name:"spatial" data_type:7 dims:2 int64_data:1 int64_data:2 }
+  initializer { name:"head" data_type:1 dims:6 float_data:[0,0,0,0,0,512] }
+  initializer { name:"project" data_type:1 dims:3 dims:6 float_data:[0,1,0,0,0,0, 0,0,1,0,0,0, 0,0,0,0,1,0] }
+  node { op_type:"Gather" input:"embeddings" input:"tokens" output:"current" }
+  node { op_type:"Concat" input:"past" input:"current" output:"present" attribute { name:"axis" type:INT i:1 } }
+  node { op_type:"Gather" input:"present" input:"last" output:"state" attribute { name:"axis" type:INT i:1 } }
+  node { op_type:"Mul" input:"state" input:"head" output:"stop" }
+  node { op_type:"Cast" input:"pixels" output:"rgb" attribute { name:"to" type:INT i:1 } }
+  node { op_type:"ReduceMean" input:"rgb" input:"spatial" output:"channels" attribute { name:"keepdims" type:INT i:0 } }
+  node { op_type:"MatMul" input:"channels" input:"project" output:"color" }
+  node { op_type:"Add" input:"stop" input:"color" output:"scores" }
+  output { name:"present" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_param:"total"} dim {dim_value:1} } } } }
+  output { name:"scores" type { tensor_type { elem_type:1 shape { dim {dim_value:1} dim {dim_value:1} dim {dim_value:6} } } } }
+}
+"""
+
+
+def build(
+    max_rows: int,
+    *,
+    multiple: bool = False,
+    completion_only: bool = False,
+    photo: bool = False,
+) -> bytes:
     step = {
         "inputs": {
             "ids": {"dtype": "int64", "shape": [1, "seq"]},
@@ -123,11 +157,36 @@ def build(max_rows: int, *, multiple: bool = False, completion_only: bool = Fals
             **metadata["interfaces"]["reply"],
             "parameters": raw,
         }
+    template, graph, tokenizer = TEMPLATE, GRAPH, TOKENIZER
+    if photo:
+        parameters["chat"]["rgb"] = "photo"
+        step["inputs"]["photo"] = {"dtype": "uint8", "shape": [1, "h", "w", 3]}
+        step["body"][0]["invoke"]["inputs"]["pixels"] = "photo"
+        graph = PHOTO_GRAPH
+        template = (
+            "{% for m in messages %}{% if m.content is string %}{{ m.content }} "
+            "{% else %}{% for p in m.content %}{% if p.type == 'image' %}image "
+            "{% else %}{{ p.text }} {% endif %}{% endfor %}{% endif %}{% endfor %}assistant"
+        )
+        tokenizer = {
+            **TOKENIZER,
+            "model": {
+                **TOKENIZER["model"],
+                "vocab": {
+                    "[UNK]": 0,
+                    "red": 1,
+                    "green": 2,
+                    "assistant": 3,
+                    "blue": 4,
+                    "[EOS]": 5,
+                },
+            },
+        }
     entries = {
-        "chat.jinja": TEMPLATE.encode(),
-        "step.onnx.textproto": GRAPH,
+        "chat.jinja": template.encode(),
+        "step.onnx.textproto": graph,
         "inference_metadata.json": json.dumps(metadata, separators=(",", ":")).encode(),
-        "tokenizer.json": json.dumps(TOKENIZER, separators=(",", ":")).encode(),
+        "tokenizer.json": json.dumps(tokenizer, separators=(",", ":")).encode(),
     }
     if completion_only:
         del entries["chat.jinja"]
@@ -144,6 +203,7 @@ def build(max_rows: int, *, multiple: bool = False, completion_only: bool = Fals
 
 if __name__ == "__main__":
     root = Path(__file__).parent
+    (root / "tests/photoChat.nxrtpackage").write_bytes(build(4096, photo=True))
     for name, data in (
         ("generation", build(6)),
         ("dual", build(4096, multiple=True)),

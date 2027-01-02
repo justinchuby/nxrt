@@ -52,6 +52,10 @@ interfaces:
 "#;
 
 fn product(requirement: Requirement) -> Result<program::Product> {
+    make_product(requirement, false)
+}
+
+fn make_product(requirement: Requirement, image: bool) -> Result<program::Product> {
     let mut g = Graph::new();
     g.set_opset_import(String::new(), 17);
     let n = Symbolic(g.intern_symbol("n"));
@@ -84,23 +88,68 @@ fn product(requirement: Requirement) -> Result<program::Product> {
             weights.into_iter().flat_map(f32::to_le_bytes).collect(),
         ))),
     );
-    for (index, (op, a, b, y)) in [
+    // A one-pixel visual prompt selects a minimum table row. The later
+    // logits still depend on the generated IDs and growing history.
+    let indices = if image {
+        let pixels = g.create_named_value("pixels", DataType::Uint8, static_shape([1, 1, 1, 3]));
+        g.add_input(pixels);
+        let flat = g.create_named_value("flat", DataType::Uint8, static_shape([1, 3]));
+        let floats = g.create_named_value("channels", DataType::Float32, static_shape([1, 3]));
+        let channel = g.create_named_value("channel", DataType::Int64, static_shape([1, 1]));
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Flatten",
+            vec![Some(pixels)],
+            vec![flat],
+        ));
+        let mut cast = Node::new(NodeId(1), "Cast", vec![Some(flat)], vec![floats]);
+        cast.attributes.insert("to".into(), Attribute::Int(1));
+        g.insert_node(cast);
+        let mut arg = Node::new(NodeId(2), "ArgMax", vec![Some(floats)], vec![channel]);
+        arg.attributes.insert("axis".into(), Attribute::Int(1));
+        g.insert_node(arg);
+        Some(channel)
+    } else {
+        None
+    };
+    let rows = if image {
+        g.create_named_value("rows", DataType::Int64, vec![Static(1), n])
+    } else {
+        current
+    };
+    let mut ops = vec![
         ("Concat", prior, x, next),
         ("Mul", next, mask, masked),
         ("GatherElements", masked, pos, current),
-        ("Gather", table, current, scores),
-    ]
-    .into_iter()
-    .enumerate()
-    {
-        let mut node = Node::new(NodeId(index as _), op, vec![Some(a), Some(b)], vec![y]);
+    ];
+    if let Some(channel) = indices {
+        ops.push(("Max", current, channel, rows));
+    }
+    ops.push(("Gather", table, rows, scores));
+    for (index, (op, a, b, y)) in ops.into_iter().enumerate() {
+        let mut node = Node::new(
+            NodeId((index + if image { 3 } else { 0 }) as _),
+            op,
+            vec![Some(a), Some(b)],
+            vec![y],
+        );
         if matches!(op, "Concat" | "GatherElements") {
             node.attributes.insert("axis".into(), Attribute::Int(1));
         }
         g.insert_node(node);
     }
     let tokenizer = json!({"version":"1.0","pre_tokenizer":{"type":"Whitespace"},"model":{"type":"WordLevel","vocab":{"a":0,"b":1,"c":2,"end":3},"unk_token":"a"}});
-    let mut doc = parse(DECL, Limits::default())?.document().clone();
+    let source = if image {
+        DECL.replace(
+            "      ids: {dtype:",
+            "      photo: {dtype: uint8, shape: [1, 1, 1, 3]}\n      ids: {dtype:",
+        )
+        .replace("inputs: {x: ids", "inputs: {pixels: photo, x: ids")
+        .replace("inputs: {prompt: ids", "inputs: {photo: photo, prompt: ids")
+    } else {
+        DECL.into()
+    };
+    let mut doc = parse(&source, Limits::default())?.document().clone();
     doc.interfaces.get_mut("generate").unwrap().requirement = requirement;
     let mut sample = doc.interfaces["generate"].clone();
     sample.parameters.as_mut().unwrap().insert(
@@ -112,6 +161,20 @@ fn product(requirement: Requirement) -> Result<program::Product> {
         "chat".into(),
         json!({"template":"prompts/dialog.jinja","tool_template":"prompts/tool.jinja","bos_token":"b","add_special":false,"parse_special":false}),
     );
+    let template = if image {
+        doc.interfaces.remove("sample");
+        doc.interfaces
+            .get_mut("generate")
+            .unwrap()
+            .parameters
+            .as_mut()
+            .unwrap()
+            .get_mut("chat")
+            .unwrap()["rgb"] = json!("photo");
+        "{% for m in messages %}{% if m.content is string %}{{ m.content }} {% else %}{% for p in m.content %}{% if p.type == 'image' %}b {% else %}{{ p.text }} {% endif %}{% endfor %}{% endif %}{% endfor %}"
+    } else {
+        "{{ bos_token }} {% if add_generation_prompt %}{{ messages[0].content }}{% endif %}"
+    };
     ModelAssembly::new(
         "decoder",
         ComponentArtifact::from_graph(g),
@@ -119,14 +182,53 @@ fn product(requirement: Requirement) -> Result<program::Product> {
     )
     .asset("prompts/tool.jinja", b"{{ tools[0].name }}".to_vec().into())?
     .asset("text.json", tokenizer.to_string().into_bytes().into())?
-    .asset(
-        "prompts/dialog.jinja",
-        b"{{ bos_token }} {% if add_generation_prompt %}{{ messages[0].content }}{% endif %}"
-            .to_vec()
-            .into(),
-    )?
+    .asset("prompts/dialog.jinja", template.as_bytes().to_vec().into())?
     .finish_program_in(doc.check(Limits::default())?, &NativeDrivers)
     .map_err(Into::into)
+}
+
+#[test]
+fn chat_pixels_are_scoped_to_the_turn_and_match_one_user_slot() -> Result<()> {
+    use nxrt_model_io::{ChatMessage, TemplateContentPart as Part};
+    let product = make_product(Requirement::Required, true)?;
+    let mut model = ApplicationModel::from_product(&product, Default::default(), None)?;
+    let question = ChatMessage::user("")
+        .with_content_parts(vec![Part::Image, Part::Text { text: "a".into() }]);
+    let mut messages = vec![question.clone()];
+    let rgb =
+        |bytes: &[u8]| Tensor::from_raw(DataType::Uint8, vec![1, 1, 1, 3], bytes).map(Arc::new);
+    let red = rgb(&[255, 0, 0])?;
+    let green = rgb(&[0, 255, 0])?;
+    let mut ask = |pixels, history: &[ChatMessage]| -> Result<Vec<u32>> {
+        let mut generator = model.generator("generate")?.with_image(pixels)?;
+        let ids = generator.encode_chat(history, None, chat_limits())?;
+        assert_eq!(ids.len(), history.len() + 1);
+        Ok(generator
+            .generate(&ids, 3, Default::default(), BUDGET, &|| false)?
+            .selected)
+    };
+    assert_eq!(ask(red.clone(), &messages)?, [1, 2, 3]);
+    assert_eq!(ask(green.clone(), &messages)?, [2, 3]);
+    messages.push(ChatMessage::assistant("b"));
+    messages.push(ChatMessage::user("a"));
+    assert_eq!(ask(red.clone(), &messages)?, [1, 2, 3]);
+    assert_eq!(ask(green.clone(), &messages)?, [2, 3]);
+    messages.push(question);
+    assert!(ask(red.clone(), &messages).is_err());
+    assert!(ask(red.clone(), &[ChatMessage::user("a")]).is_err());
+    assert_eq!(Arc::strong_count(&red), 1);
+    let mut fresh = model.generator("generate")?;
+    assert!(
+        fresh
+            .encode_chat(&messages[..1], None, chat_limits())
+            .is_err()
+    );
+    assert!(
+        fresh
+            .generate(&[1], 1, Default::default(), BUDGET, &|| false)
+            .is_err()
+    );
+    Ok(())
 }
 
 #[test]
@@ -356,6 +458,7 @@ fn chat_assets_are_confined_and_checked_before_publication() -> Result<()> {
     let error = parse(&doc, Limits::default()).err().unwrap();
     assert!(format!("{error:#}").contains("chat.template"));
     let binding = nxrt_metadata::program::generation::Chat {
+        rgb: None,
         template: "dialog.jinja".into(),
         tool_template: None,
         tool_protocol: None,
@@ -579,6 +682,7 @@ fn token_stream_holds_credit_cancels_and_replays_on_one_prepared_model() -> Resu
     invalid.selection.sampling = Some(json!({"select":"unknown"}));
     assert!(runner.start(invalid).is_err());
     let chat = |max_tokens: usize| crate::application::TokenPrompt::Chat {
+        image: None,
         messages: vec![nxrt_model_io::ChatMessage::user("a")],
         tools_json: None,
         limits: chat_limits(),

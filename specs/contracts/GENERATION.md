@@ -69,7 +69,30 @@ Use `TextGenerator::encode_chat` or `TokenPrompt::Chat` with messages, optional
 JSON tool definitions and caller-provided `TemplateLimits` for output bytes and
 VM operations. The stream also checks the encoded prompt token ceiling.
 The driver sets `add_generation_prompt` and renders once before generation.
-Structural media inputs require a media-capable program. Missing templates
+An optional `parameters.chat.rgb` names a distinct, required uint8
+`[1,H,W,3]` input on the logits program. The generation descriptor exposes
+the same name in `rgb`. The caller supplies one oriented RGB image and
+exactly one user message part of type `image`. Other messages can contain
+plain text. For example, one follow-up request can supply this history.
+
+```json
+[
+  {"role":"user","content":[{"type":"image"},{"type":"text","text":"What is on the table?"}]},
+  {"role":"assistant","content":"A bowl."},
+  {"role":"user","content":"What color is it?"}
+]
+```
+
+Use `TextGenerator::with_image` before encoding or set the image on
+`TokenPrompt::Chat`. Only the structural slot enters Jinja. The driver
+shares the immutable tensor across steps and counts its bytes against
+each call's budget. The program owns image transforms, projection and
+fusion. It can use history to avoid repeating visual work. This contract
+makes no guarantee of cross-turn caching. Supply the original attachment
+and complete history for each follow-up. Reset by dropping both. Audio,
+video, multiple images and image prompts for text-only entries fail.
+
+Missing templates
 fail explicitly. A raw text or ID prompt does not request template rendering.
 Definitions in ordinary chat affect prompt formatting only. To interpret
 output, select the explicit `chat.tool_protocol` declaration and supply a

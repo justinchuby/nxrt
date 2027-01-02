@@ -6,6 +6,45 @@ import NXRTWorkflow
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
+  func testPhotoChat() async throws {
+    let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "photoChat", withExtension: "nxrtpackage"))
+    try await Model.withInspected(file, maxLoadBytes: 1000000) { owner in
+      let choice = try XCTUnwrap(owner.generationChoices.first)
+      XCTAssertEqual(choice.rgb, "photo")
+      let program = try await owner.prepareGeneration(choice)
+      let question = ChatMessage(.user, "color")
+      func ask(_ rgb: Tensor?, _ history: [ChatMessage]) async throws -> (String?, Int?) {
+        let options = ChatOptions(maxRenderedBytes: 1024, maxOperations: 10000,
+                                  image: rgb.map { .init(messageIndex: 0, rgb: $0) })
+        return try await program.withGeneration(.chat(history, options: options), maxNewTokens: 4) { events in
+          var rows: Int?
+          var answer: String?
+          var stopped = false
+          for try await event in events {
+            if rows == nil { rows = event.consumed }
+            if let text = event.text { answer = text }
+            stopped = event.stopped
+          }
+          XCTAssertTrue(stopped)
+          return (answer, rows)
+        }
+      }
+      for (bytes, label) in [([UInt8(255),0,0],"red"), ([0,255,0],"green")] as [([UInt8], String)] {
+        let rgb = Tensor(dataType: 2, shape: [1,1,1,3], bytes: Data(bytes))
+        let first = try await ask(rgb, [question])
+        XCTAssertEqual(first.0, label)
+        XCTAssertEqual(first.1, 3)
+        let next = try await ask(rgb, [question, .init(.assistant,label), .init(.user,"again")])
+        XCTAssertEqual(next.0, label)
+        XCTAssertEqual(next.1, 5)
+      }
+      do {
+        _ = try await ask(nil, [question])
+        XCTFail("A new turn must not inherit a previous attachment")
+      } catch { XCTAssertTrue(error.localizedDescription.contains("RGB"), error.localizedDescription) }
+    }
+  }
+
   func testNanoSegments() throws {
     let policy = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
     let segment = try Utterances(policy: Data(contentsOf: policy), sampleRate: 16000, maxSamples: 240000)

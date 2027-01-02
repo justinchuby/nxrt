@@ -800,6 +800,42 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testPhotoChat() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Photo chat fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the photo chat fixture first.")
+    app.buttons["Inspect model"].tap()
+    let attach = app.buttons["Use sample photo"]
+    if !attach.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(attach.waitForExistence(timeout: 5))
+    attach.tap()
+    let reset = app.buttons["Clear conversation"]
+    if !reset.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(reset.waitForExistence(timeout: 5))
+    for turn in 0...1 {
+      let input = app.textFields["generationInput"]
+      if !input.isHittable { app.swipeUp() }
+      input.tap()
+      input.typeText(turn == 0 ? "color" : "again")
+      let generate = app.buttons["Generate up to 128 tokens"]
+      if !generate.isHittable { app.swipeUp() }
+      generate.tap()
+      let answer = app.staticTexts[turn == 0 ? "turn-1" : "turn-3"]
+      if !answer.waitForExistence(timeout: 2) { app.swipeDown() }
+      XCTAssertTrue(answer.waitForExistence(timeout: 5))
+      XCTAssertEqual(answer.label, "red")
+    }
+    for _ in 0..<5 where !reset.isHittable { app.swipeDown() }
+    reset.tap()
+    XCTAssertFalse(app.staticTexts["turn-1"].exists)
+    XCTAssertTrue(app.buttons["Attach photo"].waitForExistence(timeout: 5))
+    XCTAssertFalse(reset.exists)
+  }
+
+  @MainActor
   func testPackagedGeneration() throws {
     continueAfterFailure = false
     let app = XCUIApplication()
