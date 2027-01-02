@@ -1,14 +1,5 @@
-//! Artifact layout of the package a converted workflow runs against.
-//!
-//! The importer never creates ONNX graphs. It names the components a canonical
-//! diffusion workflow invokes and the artifact each one loads, which is exactly
-//! the layout Mobius's diffusion exporter already writes and the checked
-//! `tests/fixtures/onnx_genai_workflows/diffusion*` packages already use.
-//!
-//! Every path is overridable so a package with a different on-disk layout can
-//! still be imported without the importer guessing. What is *not* overridable
-//! is the component ABI: port names and contracts are fixed, because they are
-//! what makes the emitted workflow executable by the generic runtime.
+//! Resolve graph stems and policy paths without opening the package.
+//! The chosen schedule, prediction and solver identify the policy subdirectory.
 
 /// Where each canonical component's ONNX artifact lives inside the package.
 #[derive(Debug, Clone, PartialEq, Eq)]

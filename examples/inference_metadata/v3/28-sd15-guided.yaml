@@ -2,8 +2,8 @@
 schema_version: v3
 default: main
 components:
-  diffusion_schedule: {graph: policies/diffusion_schedule.onnx.textproto}
-  diffusion_timesteps: {graph: policies/diffusion_timesteps.onnx.textproto}
+  diffusion_schedule: {graph: policies/euler-karras-epsilon-4/diffusion_schedule.onnx.textproto}
+  diffusion_timesteps: {graph: policies/euler-karras-epsilon-4/diffusion_timesteps.onnx.textproto}
   latent_row_shape: {graph: policies/latent_row_shape.onnx.textproto}
   latent_noise: {graph: policies/latent_noise.onnx.textproto}
   text_encoder: {graph: text_encoder/model.onnx.textproto}
@@ -12,7 +12,7 @@ components:
   model_input: {graph: policies/model_input.onnx.textproto}
   denoiser: {graph: denoiser/model.onnx.textproto}
   guidance_combine: {graph: policies/guidance_combine.onnx.textproto}
-  solver_step: {graph: policies/solver_step.onnx.textproto}
+  solver_step: {graph: policies/euler-karras-epsilon-4/solver_step.onnx.textproto}
   vae_decoder: {graph: vae_decoder/model.onnx.textproto}
 programs:
   main:

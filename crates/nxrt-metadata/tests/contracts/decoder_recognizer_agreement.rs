@@ -499,7 +499,7 @@ const MATRIX: &[Row] = &[
     ),
     // ── in-repo package fixtures ─────────────────────────────────────────────
     row(
-        "tests/fixtures/comfyui_workflows/txt2img_sd15/inference_metadata.yaml",
+        "tests/fixtures/comfyui_workflows/image_request_roles.yaml",
         12,
         Composite,
         None,

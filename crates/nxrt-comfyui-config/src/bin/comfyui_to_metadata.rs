@@ -19,7 +19,7 @@ use nxrt_comfyui_config::{ComponentLayout, ConvertOptions, convert_file, to_yaml
 
 const USAGE: &str = "usage: comfyui_to_metadata [--out <path>] [--adapters <path>] [--textproto] \
                      <workflow.json> [...]\n\n\
-                     Lowers a ComfyUI API-format workflow into canonical pipeline.workflow \
+                     Lowers a ComfyUI API-format workflow into V3 program \
                      inference metadata.\n\n\
                      --out <path>       write the YAML document here (default: stdout)\n\
                      --adapters <path>  the package's own `adapters` contract, required when \

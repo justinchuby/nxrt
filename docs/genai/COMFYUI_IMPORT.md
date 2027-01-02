@@ -9,35 +9,19 @@ flat JSON map:
 
 where a value of the form `[src_id, slot]` links to another node's output.
 
-`nxrt-comfyui-config` reads that document and lowers it into the canonical
-`pipeline.workflow` inference metadata this runtime executes. This page is the
-whole design: what the importer produces, what it refuses, and why the direction
-only goes one way.
-
-## ComfyUI is an offline import source
-
-The runtime has one source of execution truth: `pipeline.workflow`. A ComfyUI
-document is *input to a conversion*, never an input to execution.
-
-* Conversion happens once, ahead of time or at package-build time.
-* The emitted `inference_metadata.yaml` is an ordinary workflow package. Nothing
-  distinguishes it from one Mobius exported natively.
-* No runtime code path reads the ComfyUI document, dispatches on a `class_type`,
-  or asks "was this imported?". There is no ComfyUI execution shim.
-* There is **no export direction**. A reverse synthesizer would have to
-  approximate facts the canonical contract states precisely — port contracts,
-  batch layouts, solver bindings — and the approximation would be indis­tinguish­able
-  from truth once written.
-
-This ComfyUI conversion is separate from model loading. nxrt does not support
-loading or converting `genai_config.json`; those packages must be exported with
-native inference metadata.
+`nxrt-comfyui-config` translates the reachable graph once into a V3
+declaration. Conversion returns a checked document and a source report.
+No ONNX files are opened during conversion. The graph paths, actual ports,
+dimensions and weight bindings still require assembly. For a complete
+directory, `run_comfyui` selects the tensor program through
+`ApplicationModel::open_tensors` and executes it on Native.
 
 ## What the importer emits
 
-The canonical IR, with the same components and contracts the checked Mobius
-diffusion packages carry (`tests/fixtures/onnx_genai_workflows/diffusion`,
-`.../diffusion_guided`):
+`programs.main` owns typed inputs, constants, loop carries and two outputs.
+`components` names the graphs. The optional `display` interface identifies
+the decoded image and its range. Both image and latent remain accessible
+through the raw program. A guided request follows this sequence.
 
 ```
 loop
@@ -45,7 +29,7 @@ loop
 │   ├── diffusion_schedule   ()                        -> schedule            [sigmas, steps+1]
 │   ├── diffusion_timesteps  ()                        -> schedule            [timesteps, steps]
 │   ├── latent_row_shape     ()                        -> shape
-│   ├── latent_noise         (seed, offset, row_shape) -> noise, next_offset  onnx-genai.counter-rng@1
+│   ├── latent_noise         (seed, offset, row_shape) -> noise, next_offset
 │   ├── text_encoder         (input_ids)               -> encoder_hidden_states
 │   ├── text_encoder         (negative_input_ids)      -> encoder_hidden_states     (guided only)
 │   └── continue_predicate   (done)                    -> continue
@@ -54,14 +38,14 @@ loop
 │   ├── schedule_lookup      (schedule, step)          -> timestep
 │   ├── model_input          (sample, step, schedule)  -> model_input
 │   ├── controlnet           (sample, timestep, encoder_hidden_states, hint, conditioning_scale)
-│   │                                                  -> control                   onnx-genai.controlnet-residual@1
+│   │                                                  -> control
 │   ├── denoiser             (sample, timestep, encoder_hidden_states[, text_embeds, time_ids][, control])
 │   │                                                  -> noise_pred                (twice when guided)
-│   ├── guidance_combine     (unconditional, conditional, scale) -> estimate        onnx-genai.guidance-combine@1
+│   ├── guidance_combine     (unconditional, conditional, scale) -> estimate
 │   ├── solver_step          (sample, estimate, step, schedule[, history][, noise])
-│   │                                                  -> next_state[, next_history] onnx-genai.solver-step@1
+│   │                                                  -> next_state[, next_history]
 │   ├── masked_blend         (current, reference, noise, mask, step, schedule)
-│   │                                                  -> blended                    onnx-genai.masked-blend@1
+│   │                                                  -> blended
 │   └── continue_predicate   (done)                    -> continue
 ├── vae_decoder              (latent)                  -> image
 └── emit image, emit latent
@@ -71,22 +55,21 @@ Every one of those is a generic workflow component. There is no diffusion-shaped
 step kind, no ComfyUI-shaped contract, and no new schema type: the importer added
 nothing to `schema/inference_metadata.schema.json`.
 
-### The run parameters become typed inputs, not constants
+### Request controls and graph selection
 
 | ComfyUI | canonical |
 | --- | --- |
-| `KSampler.seed` | `request.seed` (runtime `seed` role), default from the graph |
-| `KSampler.steps` | `request.max_iterations` (runtime role), default from the graph |
+| `KSampler.seed` | `request.seed`, default from the graph |
+| `KSampler.steps` | `request.max_iterations`, default from the graph |
 | `KSampler.cfg` | `request.guidance_scale`, default from the graph |
-| `KSampler.sampler_name` | `solver_step.contract.parameters.solver` |
-| `KSampler.scheduler` | `solver_step.contract.parameters.spacing` |
+| `KSampler.sampler_name` | solver graph path |
+| `KSampler.scheduler` | schedule and solver graph paths |
 | `KSampler.denoise` | `package.start_step` plus the reduced `max_iterations` |
 | `ControlNetApply.strength` | `request.control_strength` |
 | `LoraLoader.lora_name` | `adapters.artifacts` selection through `request.adapter_*` |
 
-A value the graph fixed becomes a *default*, not a folded constant, so a caller
-can still override it. That is the difference between importing the workflow and
-freezing it.
+The request may override scalar defaults. Select a matching policy graph
+when changing the sampler or the trained schedule.
 
 ### Denoise strength
 
@@ -100,7 +83,7 @@ induction value into the schedule index, so step 0 of the loop is step
 ### Inpainting
 
 The mask is a typed latent-space input, and it gates the solver's output on
-*every* step through `onnx-genai.masked-blend@1`, which renoises the encoded
+*every* step through the `masked_blend` graph, which renoises the encoded
 original to the step's sigma before blending. A mask applied once at the end
 would be a different computation, so the importer does not emit one.
 
@@ -136,7 +119,7 @@ of the trajectory, so it is refused rather than approximated
 | --- | --- |
 | txt2img SD 1.x / SD 2.x | supported |
 | txt2img SDXL (`CLIPTextEncodeSDXL`) | supported: two encoders, `text_embeds`, `time_ids` |
-| CFG | supported: two encoder passes plus `onnx-genai.guidance-combine@1` |
+| CFG | supported: two encoder passes plus the guidance graph |
 | Euler, Euler ancestral, DDIM, DPM++ 2M | supported |
 | `normal`/`simple`, `ddim_uniform`, `karras`, `exponential`, `beta` | supported |
 | img2img (`VAEEncode` + `denoise`) | supported |
@@ -157,21 +140,23 @@ that runs and is wrong, which is the failure mode this importer exists to avoid.
 
 #### Why LoRA needs the package's adapter contract
 
-A ComfyUI graph names a *file*. Canonical adapter metadata needs the artifact
-identity, its base-model fingerprint, and the exact ONNX initializer each factor
-binds to. None of that is in the workflow document. So the importer routes the
-workflow's *selection* — which adapters, in what order, at what strengths —
-through the `adapters` contract the package already declares, and refuses when
-one is not supplied:
+An adapter manifest maps selection IDs to graph targets. The importer
+looks up every selected artifact and routes the three tensor inputs
+`adapter_segments`, `adapter_counts` and `adapter_scales` to every invocation
+of its target graphs. The author must supply graphs that implement selection
+and bind those tensors at invocation. The source report retains the requested
+order and strengths. This tensor ABI does not patch arbitrary ONNX files or
+provide the separate host overlay operation. The demo only supplies prompt
+IDs and optional scalar controls.
 
 ```bash
-comfyui_to_metadata --adapters package/inference_metadata.yaml workflow.json
+comfyui_to_metadata --adapters adapters.json workflow.json
 ```
 
 #### Why Qwen-Image-Edit is refused rather than approximated
 
 Flow matching itself is representable: `ModelSamplingSD3`/`Flux`/`AuraFlow` set
-`prediction: flow_velocity` on the solver contract, and `EmptySD3LatentImage`
+the `flow_velocity` prediction in the policy path, and `EmptySD3LatentImage`
 selects the 16-channel latent. What is *not* representable is Qwen-Image editing,
 which conditions the transformer on a vision-language encoder and a reference
 image at once — a multi-encoder package shape, not the single text-conditioning
@@ -181,7 +166,7 @@ ABI the importer emits. That gets a named diagnostic rather than a generic
 ## The package the emitted metadata expects
 
 The importer names components and artifacts; it never creates ONNX graphs. The
-default layout is the one Mobius's diffusion exporter writes:
+following example uses Euler with four Karras steps and epsilon prediction.
 
 ```
 package/
@@ -193,11 +178,12 @@ package/
 ├── vae_decoder/model.onnx
 ├── controlnet/model.onnx       (ControlNet)
 └── policies/
-    ├── diffusion_schedule.onnx
-    ├── diffusion_timesteps.onnx
+    ├── euler-karras-epsilon-4/  (solver-spacing-prediction-steps)
+    │   ├── diffusion_schedule.onnx
+    │   ├── diffusion_timesteps.onnx
+    │   └── solver_step.onnx
     ├── schedule_lookup.onnx
     ├── model_input.onnx
-    ├── solver_step.onnx
     ├── continue_predicate.onnx
     ├── latent_row_shape.onnx
     ├── latent_noise.onnx
@@ -208,7 +194,7 @@ package/
     └── masked_blend.onnx       (inpainting)
 ```
 
-`ComponentLayout` overrides any of those paths, and `--textproto` selects
+`ComponentLayout` selects the graph stems and policy root, and `--textproto` selects
 `*.onnx.textproto` artifacts. Checked-in fixtures use TextFormat so a package
 under review is readable in a diff; the runtime accepts either encoding.
 
@@ -224,7 +210,7 @@ cargo run -p nxrt --bin run_comfyui -- \
     --package package --output image.ppm workflow.json
 ```
 
-`run_comfyui` is a thin wrapper: convert, write, `Engine::from_pipeline_dir`,
+`run_comfyui` is a thin wrapper: convert, write, `ApplicationModel::open_tensors`,
 run, save. It contains no diffusion logic, because every step of the loop is
 executed by the generic workflow runtime from the emitted metadata.
 
@@ -241,7 +227,7 @@ Two properties are worth calling out:
 
 * **Normalized semantic identity.** Renumbering every node and reordering the
   document changes nothing about what the workflow computes, and the converted
-  metadata's `semantic_identity` is unchanged. Changing a run parameter changes
+  V3 document is unchanged. Changing a run parameter changes
   it. Node ids are an import detail and never reach the canonical identity.
 * **Deterministic regeneration.** The golden `inference_metadata.yaml` is
   regenerated by the converter and compared byte for byte, so it is a regression

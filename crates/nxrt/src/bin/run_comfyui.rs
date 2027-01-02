@@ -7,7 +7,7 @@
 //! This is a thin wrapper and nothing more. It converts the workflow with
 //! [`nxrt_comfyui_config`], writes the canonical
 //! `inference_metadata.yaml` into the package, and then hands the package to
-//! [`Engine::from_pipeline_dir`] like any other workflow package. Every step of
+//! [`ApplicationModel::open_tensors`] like any other workflow package. Every step of
 //! the diffusion loop — schedule, guidance, solver, decode — is executed by the
 //! generic workflow runtime from the emitted metadata. There is no diffusion
 //! logic here, and no code path that reads the ComfyUI document at run time.
@@ -15,11 +15,10 @@
 use std::path::{Path, PathBuf};
 use std::time::Instant;
 
-use nxrt::advanced::engine::PipelineGenerateRequest;
-use nxrt::advanced::engine::pipeline::{PipelineOutputs, WorkflowOutputRole};
-use nxrt::{Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest};
+use nxrt::advanced::engine::application::{
+    ApplicationModel, Argument, Inputs, Tensor, TensorEntry,
+};
 use nxrt_comfyui_config::{ComponentLayout, ConvertOptions, convert_file, to_yaml};
-use nxrt_model_io::Value;
 
 const USAGE: &str = "usage: run_comfyui --package <dir> [options] <workflow.json>\n\n\
      Converts a ComfyUI API-format workflow into canonical inference metadata and executes it \
@@ -75,11 +74,16 @@ fn run() -> anyhow::Result<()> {
         },
     };
 
-    let (_, document, report) = convert_file(&args.workflow, &options)?;
+    let (checked, document, report) = convert_file(&args.workflow, &options)?;
     let metadata_path = args
         .metadata
         .clone()
         .unwrap_or_else(|| args.package.join("inference_metadata.yaml"));
+    if !args.convert_only && metadata_path != args.package.join("inference_metadata.yaml") {
+        anyhow::bail!(
+            "execution reads inference_metadata.yaml in --package. Use --convert-only for a custom --metadata destination"
+        );
+    }
     if metadata_path.exists() && !args.overwrite {
         anyhow::bail!(
             "{} already exists. Why: the converted document becomes the package's source of \
@@ -110,89 +114,73 @@ fn run() -> anyhow::Result<()> {
     }
 
     let iterations = args.steps.unwrap_or(report.plan.iterations() as usize);
-    let mut engine = Engine::from_dir(&args.package, EngineConfig::default())?;
-
-    let options = GenerateOptions {
-        max_new_tokens: iterations,
-        seed: Some(report.plan.seed.unsigned_abs()),
-        ..GenerateOptions::default()
-    };
-    let width = i64::try_from(args.prompt_tokens.len())?;
+    let mut engine = ApplicationModel::open_tensors(
+        &args.package,
+        Default::default(),
+        TensorEntry::Program("main".into()),
+    )?;
     let negative = args
         .negative_tokens
         .clone()
         .unwrap_or_else(|| vec![0; args.prompt_tokens.len()]);
-    let mut request = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(Vec::new()),
-        options,
-    })
-    .with_input(
-        "request.input_ids",
-        Value::from_slice_i64(&args.prompt_tokens, &[1, width])?,
-    )
-    .with_input(
-        "request.seed",
-        Value::from_slice_i64(&[report.plan.seed], &[1])?,
-    );
+    let mut request: Inputs = [
+        (
+            "request.input_ids".into(),
+            Argument::Tensor(Tensor::from_i64(
+                &[1, args.prompt_tokens.len()],
+                &args.prompt_tokens,
+            )?),
+        ),
+        (
+            "request.max_iterations".into(),
+            Argument::Tensor(Tensor::from_i64(&[1], &[i64::try_from(iterations)?])?),
+        ),
+    ]
+    .into();
     if report.plan.uses_guidance() {
-        let scale = report.plan.guidance.as_ref().map_or(1.0, |g| g.scale) as f32;
-        request = request
-            .with_input(
-                "request.negative_input_ids",
-                Value::from_slice_i64(&negative, &[1, i64::try_from(negative.len())?])?,
-            )
-            .with_input(
-                "request.guidance_scale",
-                Value::from_slice_f32(&[scale], &[1])?,
-            );
+        request.insert(
+            "request.negative_input_ids".into(),
+            Argument::Tensor(Tensor::from_i64(&[1, negative.len()], &negative)?),
+        );
     }
-
     let started = Instant::now();
-    let outputs = engine.run_pipeline_outputs(request)?;
+    let outputs = engine.run(request)?;
     let elapsed = started.elapsed();
-
-    let image = image_output(&engine, &outputs)?;
-    let shape = image.shape().to_vec();
+    let image_key = checked
+        .document()
+        .interfaces
+        .get("display")
+        .and_then(|view| view.parameters.as_ref())
+        .and_then(|params| params.get("image"))
+        .and_then(|image| image["output"].as_str())
+        .ok_or_else(|| {
+            anyhow::anyhow!("missing display image binding, regenerate the V3 declaration")
+        })?;
+    let image = outputs.get(image_key).ok_or_else(|| {
+        anyhow::anyhow!("missing output {image_key}, check the display binding against the program")
+    })?;
+    let shape = &image.shape;
     eprintln!(
         "executed {iterations} steps in {:.3}s ({:.2} steps/s); image shape {shape:?}",
         elapsed.as_secs_f64(),
         iterations as f64 / elapsed.as_secs_f64().max(f64::MIN_POSITIVE),
     );
     if let Some(path) = &args.output {
-        write_ppm(path, &image.to_vec_f32()?, &shape)?;
+        write_ppm(path, &image.to_vec_f32(), shape)?;
         eprintln!("wrote {}", path.display());
     }
     Ok(())
 }
 
-/// The workflow's image-role output, which is the only thing this tool reads.
-///
-/// The role is read from the emitted metadata rather than from an output name,
-/// so nothing here depends on how the converter spelled it.
-fn image_output<'a>(
-    engine: &nxrt::Engine,
-    outputs: &'a PipelineOutputs,
-) -> anyhow::Result<&'a Value> {
-    engine
-        .structured_output_for_role(outputs, WorkflowOutputRole::Image)
-        .ok_or_else(|| {
-            anyhow::anyhow!(
-                "the converted workflow produced no image-role output. Why: a converted ComfyUI \
-                 workflow always emits one, so this means the package's metadata was replaced \
-                 after conversion"
-            )
-        })
-}
-
 /// Write a `[batch, 3, height, width]` float tensor's first row as binary PPM.
-fn write_ppm(path: &Path, pixels: &[f32], shape: &[i64]) -> anyhow::Result<()> {
+fn write_ppm(path: &Path, pixels: &[f32], shape: &[usize]) -> anyhow::Result<()> {
     let [_, channels, height, width] = shape else {
         anyhow::bail!("expected a rank-4 image output, got shape {shape:?}");
     };
     if *channels != 3 {
         anyhow::bail!("expected a 3-channel image output, got {channels} channels");
     }
-    let (height, width) = (*height as usize, *width as usize);
+    let (height, width) = (*height, *width);
     let plane = height * width;
     let mut out = format!("P6\n{width} {height}\n255\n").into_bytes();
     for index in 0..plane {

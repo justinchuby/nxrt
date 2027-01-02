@@ -1,30 +1,7 @@
-//! One-way importer that lowers a **ComfyUI API-format workflow JSON** into the
-//! canonical nxrt `pipeline.workflow` inference metadata.
-//!
-//! # What this is
-//!
-//! ComfyUI is a node-graph UI for diffusion. Its *"Save (API Format)"* export is
-//! a flat map `{node_id: {"class_type": str, "inputs": {port: value | link}}}`
-//! where a value of the form `[src_id, slot]` links to another node's output.
-//!
-//! This crate reads a ComfyUI workflow and produces native
-//! [`InferenceMetadata`]. Import is
-//! **one-way**. There is no export direction and no runtime that consults the
-//! ComfyUI document again: once conversion succeeds, the emitted
-//! `pipeline.workflow` is the sole source of execution truth, exactly as it is
-//! for a package Mobius exported natively. A ComfyUI class name never reaches
-//! the runtime, and no execution path branches on one.
-//!
-//! # What it emits
-//!
-//! The same canonical IR the checked Mobius diffusion packages carry
-//! (`tests/fixtures/onnx_genai_workflows/diffusion`,
-//! `.../diffusion_guided`): typed SSA inputs, components with explicit ports and
-//! versioned contracts, invocation state cells, and a `loop`/`invoke`/`emit`
-//! step tree. Guidance is two text-encoder invocations plus an
-//! `onnx-genai.guidance-combine` component; the solver is
-//! `onnx-genai.solver-step`; the seeded latent draw is `onnx-genai.counter-rng`.
-//! Nothing about the emitted document is ComfyUI-shaped.
+//! Convert an API-format ComfyUI graph into a checked V3 declaration.
+//! Each graph reference still needs a real artifact and final port validation.
+//! The program carries solver state and RNG offsets explicitly. Its raw tensor
+//! outputs remain usable without the optional visual interface.
 //!
 //! # Fail-closed conversion
 //!
@@ -58,7 +35,7 @@ mod tests;
 
 use std::path::Path;
 
-use nxrt_metadata::{AdapterSelectionContract, AdapterWorkflowSelectionPorts, InferenceMetadata};
+use nxrt_metadata::program::{CheckedDocument, Document, Limits};
 use serde_json::Value;
 
 pub use graph::{ComfyGraph, Link, Node};
@@ -83,12 +60,6 @@ pub enum ComfyUiConfigError {
     /// The file was not valid JSON.
     #[error("failed to parse ComfyUI workflow JSON: {0}")]
     Parse(#[from] serde_json::Error),
-
-    /// The canonical adapter selection could not be encoded.
-    #[error(
-        "failed to serialize canonical adapter workflow selection: {0}; report this ComfyUI importer bug with the adapter contract"
-    )]
-    AdapterSelectionSerialization(#[source] serde_json::Error),
 
     /// The document is not a ComfyUI API-format workflow at all.
     #[error(
@@ -199,7 +170,7 @@ pub struct ConvertOptions {
     /// LoRAs.
     ///
     /// Adapter identity, target bindings, and base-model fingerprints live in
-    /// the ONNX package, not in a ComfyUI graph. The importer routes the
+    /// the author-supplied manifest. The importer routes the
     /// workflow's LoRA *selection* through the canonical adapter inputs and
     /// checks it against this contract; it never fabricates a target manifest.
     pub adapters: Option<Value>,
@@ -218,30 +189,28 @@ pub struct ConversionReport {
 
 /// Convert a parsed ComfyUI workflow document into canonical metadata.
 ///
-/// Returns the typed [`InferenceMetadata`], the JSON document it was parsed from
-/// (metadata itself is deserialize-only), and a [`ConversionReport`].
+/// Returns a structurally checked declaration, its wire value and the
+/// source plan. Bind the package graphs separately before running it.
 pub fn convert(
     workflow: &Value,
     options: &ConvertOptions,
-) -> Result<(InferenceMetadata, Value, ConversionReport), ComfyUiConfigError> {
+) -> Result<(CheckedDocument, Value, ConversionReport), ComfyUiConfigError> {
     let graph = ComfyGraph::from_value(workflow)?;
     let plan = recognize(&graph)?;
     lower::supported_prediction(plan.prediction, plan.solver)?;
 
-    let adapters = resolve_adapters(&plan, options)?;
     let mut lowering = lower::Lowering::new(&plan, &options.layout);
-    if let Some((_, max_adapters)) = adapters.as_ref() {
-        lowering.declare_adapter_selection(*max_adapters);
+    let mut targets = Vec::new();
+    if let Some((components, width)) = resolve_adapters(&plan, options)? {
+        lowering.declare_adapter_selection(width);
+        targets = components;
     }
-    let document = lowering.build(adapters.as_ref().map(|(value, _)| value))?;
-
-    // Through the shared entry point, not `serde` directly: a lowering that
-    // built its own document is exactly as capable of stamping a version it does
-    // not mean as a file on disk is.
-    let metadata: InferenceMetadata = nxrt_metadata::parse_metadata_json(&document)
-        .map_err(|error| ComfyUiConfigError::InvalidMetadata(error.to_string()))?;
-    nxrt_metadata::validate_metadata(&metadata)
-        .map_err(|errors| ComfyUiConfigError::InvalidMetadata(errors.join("; ")))?;
+    let document = lowering.build(&targets)?;
+    let typed: Document = serde_json::from_value(document.clone())
+        .map_err(|e| ComfyUiConfigError::InvalidMetadata(e.to_string()))?;
+    let metadata = typed
+        .check(Limits::default())
+        .map_err(|e| ComfyUiConfigError::InvalidMetadata(e.to_string()))?;
 
     let report = ConversionReport {
         ignored_nodes: plan.ignored_nodes.clone(),
@@ -255,7 +224,7 @@ pub fn convert(
 pub fn convert_str(
     json: &str,
     options: &ConvertOptions,
-) -> Result<(InferenceMetadata, Value, ConversionReport), ComfyUiConfigError> {
+) -> Result<(CheckedDocument, Value, ConversionReport), ComfyUiConfigError> {
     let workflow: Value = serde_json::from_str(json)?;
     convert(&workflow, options)
 }
@@ -264,7 +233,7 @@ pub fn convert_str(
 pub fn convert_file(
     path: impl AsRef<Path>,
     options: &ConvertOptions,
-) -> Result<(InferenceMetadata, Value, ConversionReport), ComfyUiConfigError> {
+) -> Result<(CheckedDocument, Value, ConversionReport), ComfyUiConfigError> {
     let text = std::fs::read_to_string(path)?;
     convert_str(&text, options)
 }
@@ -281,12 +250,12 @@ pub fn to_yaml(document: &Value) -> Result<String, ComfyUiConfigError> {
 
 /// Resolve the workflow's LoRA selection against the package adapter contract.
 ///
-/// Returns the adapter block to embed and the fixed selection width, or `None`
+/// Returns the graph targets to bind and the fixed selection width, or `None`
 /// when the workflow selects no LoRA at all.
 fn resolve_adapters(
     plan: &WorkflowPlan,
     options: &ConvertOptions,
-) -> Result<Option<(Value, usize)>, ComfyUiConfigError> {
+) -> Result<Option<(Vec<String>, usize)>, ComfyUiConfigError> {
     if plan.loras.is_empty() {
         return Ok(None);
     }
@@ -346,36 +315,53 @@ fn resolve_adapters(
         });
     }
 
-    let max_adapters = adapters
-        .get("selection")
-        .and_then(|selection| selection.get("max_adapters"))
-        .and_then(Value::as_u64)
-        .map(|value| value as usize)
-        .unwrap_or(plan.loras.len())
-        .max(plan.loras.len());
+    let max_adapters = match adapters.pointer("/selection/max_adapters") {
+        None => plan.loras.len(),
+        Some(value) => value.as_u64().and_then(|n| usize::try_from(n).ok())
+            .filter(|&n| n >= plan.loras.len() && i64::try_from(n).is_ok())
+            .ok_or_else(|| ComfyUiConfigError::InvalidMetadata(format!(
+                "adapters.selection.max_adapters {value} cannot bind {} selections. Supply a positive graph width covering every selected adapter",plan.loras.len()
+            )))?,
+    };
 
-    // The selection inputs are the canonical request-scoped adapter ABI, so the
-    // emitted contract must name the SSA values this importer declares.
-    let mut adapters = adapters.clone();
-    if let Some(object) = adapters.as_object_mut() {
-        object.insert(
-            "selection".to_owned(),
-            serde_json::to_value(AdapterSelectionContract::WorkflowPorts(
-                AdapterWorkflowSelectionPorts {
-                    segments: "request.adapter_segments".to_owned(),
-                    adapter_counts: "request.adapter_counts".to_owned(),
-                    scales: "request.adapter_scales".to_owned(),
-                    active: None,
-                    max_adapters,
-                },
-            ))
-            .map_err(ComfyUiConfigError::AdapterSelectionSerialization)?,
-        );
-        object
-            .entry("application_capability")
-            .or_insert_with(|| Value::String("onnx-genai.adapters@1".to_owned()));
+    let invalid = || {
+        ComfyUiConfigError::InvalidMetadata(
+        "LoRA selection requires explicit targets.manifest.targets with component names and matching artifact bindings. Supply the exported graph manifest".into())
+    };
+    let manifest = adapters
+        .pointer("/targets/manifest/targets")
+        .and_then(Value::as_array)
+        .ok_or_else(invalid)?;
+    let mut components = std::collections::BTreeSet::new();
+    for lora in &plan.loras {
+        let mut matches = declared
+            .iter()
+            .filter(|key| adapter_matches(key, &lora.name));
+        let name = matches.next().ok_or_else(invalid)?;
+        if matches.next().is_some() {
+            return Err(ComfyUiConfigError::InvalidMetadata(format!(
+                "ambiguous LoRA name {:?}, supply unique artifact names",
+                lora.name
+            )));
+        }
+        let bindings = adapters["artifacts"][name]["bindings"]
+            .as_array()
+            .filter(|a| !a.is_empty())
+            .ok_or_else(invalid)?;
+        for binding in bindings {
+            let target = binding["target"].as_str().ok_or_else(invalid)?;
+            let mut found = manifest.iter().filter(|item| item["id"] == target);
+            let component = found
+                .next()
+                .and_then(|item| item["component"].as_str())
+                .ok_or_else(invalid)?;
+            if found.next().is_some() {
+                return Err(invalid());
+            }
+            components.insert(component.to_owned());
+        }
     }
-    Ok(Some((adapters, max_adapters)))
+    Ok(Some((components.into_iter().collect(), max_adapters)))
 }
 
 /// Whether a declared artifact key names the LoRA the workflow selected.

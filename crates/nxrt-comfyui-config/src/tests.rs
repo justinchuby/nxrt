@@ -34,34 +34,46 @@ fn convert_ok(workflow: &Value) -> (Value, crate::ConversionReport) {
 }
 
 fn workflow_of(document: &Value) -> &Value {
-    &document["pipeline"]["workflow"]
+    &document["programs"]["main"]
+}
+
+fn invocation<'a>(doc: &'a Value, name: &str) -> &'a Value {
+    workflow_of(doc)["body"][0]["loop"]["body"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find_map(|step| {
+            let call = &step["invoke"];
+            (call["component"] == name).then_some(call)
+        })
+        .expect("body invocation")
 }
 
 fn step_kinds(document: &Value) -> Vec<String> {
-    workflow_of(document)["steps"]
+    workflow_of(document)["body"]
         .as_array()
         .expect("steps")
         .iter()
-        .map(|step| step["kind"].as_str().unwrap_or_default().to_owned())
+        .map(|step| step.as_object().unwrap().keys().next().unwrap().clone())
         .collect()
 }
 
 /// Every component a loop body invokes, in order.
 fn body_components(document: &Value) -> Vec<String> {
-    workflow_of(document)["steps"][0]["steps"]
+    workflow_of(document)["body"][0]["loop"]["body"]
         .as_array()
         .expect("loop body")
         .iter()
-        .filter_map(|step| step["component"].as_str().map(str::to_owned))
+        .filter_map(|step| step["invoke"]["component"].as_str().map(str::to_owned))
         .collect()
 }
 
 fn setup_components(document: &Value) -> Vec<String> {
-    workflow_of(document)["steps"][0]["setup"]
+    workflow_of(document)["body"][0]["loop"]["setup"]
         .as_array()
         .expect("loop setup")
         .iter()
-        .filter_map(|step| step["component"].as_str().map(str::to_owned))
+        .filter_map(|step| step["invoke"]["component"].as_str().map(str::to_owned))
         .collect()
 }
 
@@ -89,19 +101,22 @@ fn converts_core_txt2img_into_canonical_workflow() {
     // the emits. Nothing about it is ComfyUI-shaped.
     assert_eq!(step_kinds(&document), ["loop", "invoke", "emit", "emit"]);
     let workflow = workflow_of(&document);
-    assert!(workflow["manifest"].get("ir_version").is_none());
-    assert!(workflow["manifest"].get("onnx_opsets").is_none());
+    assert_eq!(document["schema_version"], "v3");
+    assert!(document.get("pipeline").is_none());
     assert_eq!(
-        workflow["steps"][0]["max_iterations"],
+        workflow["body"][0]["loop"]["limit"],
         json!("request.max_iterations")
     );
     assert_eq!(
         workflow["inputs"]["request.max_iterations"]["default"],
         json!(20)
     );
-    assert_eq!(workflow["outputs"]["image"]["role"], json!("image"));
     assert_eq!(
-        workflow["outputs"]["image"]["value_range"],
+        document["interfaces"]["display"]["parameters"]["image"]["output"],
+        json!("image")
+    );
+    assert_eq!(
+        document["interfaces"]["display"]["parameters"]["image"]["range"],
         json!("negative_one_to_one")
     );
 }
@@ -137,20 +152,16 @@ fn guidance_becomes_two_encoder_passes_and_a_combine() {
 
     let workflow = workflow_of(&document);
     assert_eq!(
-        workflow["components"]["guidance_combine"]["contract"]["id"],
-        json!("onnx-genai.guidance-combine")
+        invocation(&document, "guidance_combine")["inputs"]["scale"],
+        "request.guidance_scale"
     );
     assert_eq!(
         workflow["inputs"]["request.guidance_scale"]["default"],
         json!(7.5)
     );
     assert_eq!(
-        workflow["inputs"]["request.guidance_scale"]["role"]["role"],
-        json!("guidance_scale")
-    );
-    assert_eq!(
-        workflow["inputs"]["request.negative_input_ids"]["role"]["role"],
-        json!("negative_prompt_tokens")
+        workflow["inputs"]["request.negative_input_ids"]["dtype"],
+        "int64"
     );
 }
 
@@ -188,10 +199,15 @@ fn scheduler_choice_reaches_the_solver_contract() {
         workflow["3"]["inputs"]["scheduler"] = json!(spacing);
         let (document, report) = convert_ok(&workflow);
         assert_eq!(report.plan.solver, solver, "{sampler}");
-        let contract = &workflow_of(&document)["components"]["solver_step"]["contract"];
-        assert_eq!(contract["id"], json!("onnx-genai.solver-step"));
-        assert_eq!(contract["parameters"]["solver"], json!(solver.as_str()));
-        assert_eq!(contract["parameters"]["spacing"], json!(expected_spacing));
+        for name in ["solver_step", "diffusion_schedule", "diffusion_timesteps"] {
+            assert_eq!(
+                document["components"][name]["graph"],
+                format!(
+                    "policies/{}-{expected_spacing}-epsilon-20/{name}.onnx",
+                    solver.as_str()
+                )
+            );
+        }
     }
 }
 
@@ -201,18 +217,13 @@ fn multistep_solver_carries_a_history_cell() {
     workflow["3"]["inputs"]["sampler_name"] = json!("dpmpp_2m");
     let (document, _) = convert_ok(&workflow);
     let workflow_ir = workflow_of(&document);
-    assert!(workflow_ir["state"]["history"].is_object());
     assert_eq!(
-        workflow_ir["components"]["solver_step"]["contract"]["bindings"]["history"],
-        json!("history")
+        workflow_ir["body"][0]["loop"]["carry"]["history"],
+        json!({"initial":"diffusion.initial_history","next":"history.body"})
     );
-    let carried = workflow_ir["steps"][0]["carried"]
-        .as_array()
-        .expect("carried");
-    assert!(
-        carried
-            .iter()
-            .any(|entry| entry["cell"] == json!("history"))
+    assert_eq!(
+        invocation(&document, "solver_step")["inputs"]["history"],
+        "history"
     );
     assert!(setup_components(&document).contains(&"history_initializer".to_owned()));
 }
@@ -225,10 +236,13 @@ fn ancestral_solver_draws_fresh_noise_each_step() {
     let body = body_components(&document);
     assert!(body.contains(&"latent_noise".to_owned()));
     let workflow_ir = workflow_of(&document);
-    assert!(workflow_ir["state"]["rng_offset"].is_object());
     assert_eq!(
-        workflow_ir["components"]["solver_step"]["contract"]["bindings"]["noise"],
-        json!("noise")
+        workflow_ir["body"][0]["loop"]["carry"]["rng_offset"],
+        json!({"initial":"diffusion.rng_offset","next":"diffusion.next_rng_offset"})
+    );
+    assert_eq!(
+        invocation(&document, "solver_step")["inputs"]["noise"],
+        "diffusion.step_noise"
     );
 }
 
@@ -311,12 +325,12 @@ fn img2img_encodes_the_source_and_renoises_at_the_start_step() {
         json!(15)
     );
     assert_eq!(
-        workflow["inputs"]["package.start_step"]["default"],
+        workflow["constants"]["package.start_step"]["fill"],
         json!(5)
     );
     assert!(body_components(&document).contains(&"step_offset".to_owned()));
     assert_eq!(
-        workflow["state"]["latent_state"]["initializer"],
+        workflow["body"][0]["loop"]["carry"]["latent_state"]["initial"],
         json!("diffusion.initial_latent")
     );
 }
@@ -327,7 +341,7 @@ fn full_strength_img2img_runs_every_step_without_an_offset() {
     assert_eq!(report.plan.start_step, 0);
     assert!(!body_components(&document).contains(&"step_offset".to_owned()));
     assert!(
-        workflow_of(&document)["inputs"]
+        workflow_of(&document)["constants"]
             .get("package.start_step")
             .is_none()
     );
@@ -367,8 +381,8 @@ fn inpainting_keeps_the_mask_as_a_per_step_blend() {
     // The mask is a typed workflow input, not a run parameter the converter
     // folded away, and it gates the latent every step rather than once at the end.
     assert_eq!(
-        workflow["inputs"]["request.mask"]["contract"]["shape"],
-        json!(["batch", 1, "latent_height", "latent_width"])
+        workflow["inputs"]["request.mask"]["shape"],
+        json!([1, 1, "latent_height", "latent_width"])
     );
     let body = body_components(&document);
     let blend = body
@@ -383,15 +397,7 @@ fn inpainting_keeps_the_mask_as_a_per_step_blend() {
         solver < blend,
         "the mask must be applied to the solver's output"
     );
-    assert_eq!(
-        workflow["components"]["masked_blend"]["contract"]["id"],
-        json!("onnx-genai.masked-blend")
-    );
-    let carried = workflow["steps"][0]["carried"].as_array().expect("carried");
-    let latent = carried
-        .iter()
-        .find(|entry| entry["cell"] == json!("latent_state"))
-        .expect("latent carry");
+    let latent = &workflow["body"][0]["loop"]["carry"]["latent_state"];
     assert_eq!(latent["next"], json!("latent.blended"));
 }
 
@@ -432,14 +438,14 @@ fn sdxl_emits_dual_encoders_and_routes_time_ids() {
     let (document, report) = convert_ok(&sdxl());
     assert_eq!(report.plan.conditioning, Conditioning::SdxlDual);
     let workflow = workflow_of(&document);
-    assert!(workflow["components"]["text_encoder_2"].is_object());
+    assert!(document["components"]["text_encoder_2"].is_object());
     assert_eq!(
-        workflow["inputs"]["request.time_ids"]["contract"]["shape"],
-        json!(["batch", 6])
+        workflow["inputs"]["request.time_ids"]["shape"],
+        json!([1, 6])
     );
-    let denoiser_inputs = &workflow["components"]["denoiser"]["ports"]["inputs"];
-    assert!(denoiser_inputs["text_embeds"].is_object());
-    assert!(denoiser_inputs["time_ids"].is_object());
+    let denoiser_inputs = &invocation(&document, "denoiser")["inputs"];
+    assert!(denoiser_inputs["text_embeds"].is_string());
+    assert!(denoiser_inputs["time_ids"].is_string());
     let setup = setup_components(&document);
     assert_eq!(
         setup
@@ -497,15 +503,15 @@ fn single_controlnet_becomes_a_component_invocation_with_runtime_strength() {
 
     let workflow = workflow_of(&document);
     assert_eq!(
-        workflow["components"]["controlnet"]["contract"]["id"],
-        json!("onnx-genai.controlnet-residual")
+        invocation(&document, "controlnet")["inputs"]["conditioning_scale"],
+        "request.control_strength"
     );
     // The strength stays a typed runtime input; it is never folded into a constant.
     assert_eq!(
         workflow["inputs"]["request.control_strength"]["default"],
         json!(0.7)
     );
-    assert!(workflow["components"]["denoiser"]["ports"]["inputs"]["control"].is_object());
+    assert!(invocation(&document, "denoiser")["inputs"]["control"].is_string());
     // A basic apply patches one branch, so one ControlNet invocation per step.
     assert_eq!(
         body_components(&document)
@@ -648,20 +654,15 @@ fn lora_routes_through_canonical_adapter_selection() {
     ] {
         assert!(workflow["inputs"][name].is_object(), "missing {name}");
     }
-    assert_eq!(workflow["manifest"], json!({}));
+    for key in ["adapter_counts", "adapter_segments", "adapter_scales"] {
+        assert_eq!(
+            invocation(&document, "denoiser")["inputs"][key],
+            format!("request.{key}")
+        );
+    }
     assert_eq!(
-        document["adapters"]["application_capability"],
-        json!("onnx-genai.adapters@1")
-    );
-    assert_eq!(
-        document["adapters"]["selection"],
-        json!({
-            "kind": "workflow_ports",
-            "segments": "request.adapter_segments",
-            "adapter_counts": "request.adapter_counts",
-            "scales": "request.adapter_scales",
-            "max_adapters": 2,
-        })
+        workflow["inputs"]["request.adapter_segments"]["shape"],
+        json!([1, 2])
     );
 }
 
@@ -675,10 +676,9 @@ fn native_adapter_request_contract_becomes_typed_workflow_ports() {
     };
     let (_, document, _) = convert(&lora_workflow(), &options).unwrap();
     assert_eq!(
-        document["adapters"]["selection"]["kind"],
-        json!("workflow_ports")
+        workflow_of(&document)["inputs"]["request.adapter_scales"]["shape"],
+        json!([1, 3])
     );
-    assert_eq!(document["adapters"]["selection"]["max_adapters"], json!(3));
     for name in [
         "request.adapter_segments",
         "request.adapter_counts",
@@ -836,9 +836,11 @@ fn flow_matching_reaches_the_solver_contract() {
     let (document, report) = convert_ok(&workflow);
     assert_eq!(report.plan.prediction, Prediction::FlowVelocity);
     assert_eq!(report.plan.latent_channels, 16);
-    assert_eq!(
-        workflow_of(&document)["components"]["solver_step"]["contract"]["parameters"]["prediction"],
-        json!("flow_velocity")
+    assert!(
+        document["components"]["solver_step"]["graph"]
+            .as_str()
+            .unwrap()
+            .contains("flow_velocity")
     );
 }
 
@@ -903,8 +905,7 @@ fn semantically_identical_workflows_convert_to_one_identity() {
     let (baseline, _) = convert_ok(&txt2img());
     let (permuted, _) = convert_ok(&renumbered);
     assert_eq!(
-        nxrt_metadata::semantic_identity(&baseline),
-        nxrt_metadata::semantic_identity(&permuted),
+        baseline, permuted,
         "node ids are an import detail and must not reach the canonical identity"
     );
 }
@@ -915,10 +916,7 @@ fn a_changed_run_parameter_changes_the_identity() {
     let mut other = txt2img();
     other["3"]["inputs"]["steps"] = json!(30);
     let (changed, _) = convert_ok(&other);
-    assert_ne!(
-        nxrt_metadata::semantic_identity(&baseline),
-        nxrt_metadata::semantic_identity(&changed)
-    );
+    assert_ne!(baseline, changed);
 }
 
 #[test]
@@ -936,14 +934,14 @@ fn the_artifact_layout_is_overridable() {
         ..ConvertOptions::default()
     };
     let (_, document, _) = convert(&txt2img(), &options).expect("conversion");
-    let components = &workflow_of(&document)["components"];
+    let components = &document["components"];
     assert_eq!(
-        components["denoiser"]["implementation"]["artifact"],
+        components["denoiser"]["graph"],
         json!("denoiser/model.onnx.textproto")
     );
     assert_eq!(
-        components["solver_step"]["implementation"]["artifact"],
-        json!("policies/solver_step.onnx.textproto")
+        components["solver_step"]["graph"],
+        json!("policies/euler-karras-epsilon-20/solver_step.onnx.textproto")
     );
 }
 
@@ -956,7 +954,52 @@ fn the_emitted_document_is_valid_inference_metadata() {
     let yaml = crate::to_yaml(&document).expect("yaml");
     let reparsed: Value = serde_yaml::from_str(&yaml).expect("reparse");
     assert_eq!(reparsed, document);
-    let metadata: nxrt_metadata::InferenceMetadata =
-        serde_json::from_value(reparsed).expect("typed metadata");
-    nxrt_metadata::validate_metadata(&metadata).expect("valid metadata");
+    nxrt_metadata::program::parse(&yaml, Default::default()).expect("valid V3 declaration");
+}
+
+#[test]
+fn selection_checks_target_identity_and_width_before_publication() {
+    for (field, value, message) in [
+        ("/selection/max_adapters", json!(0), "max_adapters"),
+        (
+            "/targets/manifest/targets/0/component",
+            json!("not_declared"),
+            "not_declared",
+        ),
+        (
+            "/artifacts/detail/bindings/0/target",
+            json!("missing"),
+            "manifest",
+        ),
+    ] {
+        let mut adapters = adapter_contract();
+        *adapters.pointer_mut(field).unwrap() = value;
+        let err = convert(
+            &lora_workflow(),
+            &ConvertOptions {
+                adapters: Some(adapters),
+                ..options()
+            },
+        )
+        .unwrap_err();
+        assert!(err.to_string().contains(message), "{err}");
+    }
+}
+
+#[test]
+fn batch_width_does_not_widen_loop_control() {
+    let mut source = txt2img();
+    source["5"]["inputs"]["batch_size"] = json!(3);
+    let (doc, _) = convert_ok(&source);
+    let program = workflow_of(&doc);
+    assert_eq!(program["inputs"]["request.seed"]["shape"], json!([3]));
+    assert_eq!(program["outputs"]["latent"]["shape"][0], 3);
+    assert_eq!(
+        program["inputs"]["request.max_iterations"]["shape"],
+        json!([1])
+    );
+    assert_eq!(
+        program["constants"]["package.loop_0_active"]["shape"],
+        json!([1])
+    );
 }

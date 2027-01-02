@@ -13,12 +13,15 @@
 
 use std::path::PathBuf;
 
-use nxrt_engine::{
-    Engine, EngineConfig, GenerateOptions, GeneratePrompt, GenerateRequest,
-    PipelineGenerateRequest,
-    pipeline::{PipelineOutputs, WorkflowOutputRole},
-};
-use nxrt_model_io::Value;
+use nxrt_engine::application::{ApplicationModel, Argument, Inputs, Tensor, TensorEntry};
+
+fn model() -> anyhow::Result<ApplicationModel> {
+    ApplicationModel::open_tensors(
+        &package(),
+        Default::default(),
+        TensorEntry::Program("main".into()),
+    )
+}
 
 fn package() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
@@ -55,34 +58,30 @@ fn request(
     seed: i64,
     guidance: f32,
     steps: usize,
-) -> anyhow::Result<PipelineGenerateRequest> {
-    let options = GenerateOptions {
-        max_new_tokens: steps,
-        ..GenerateOptions::default()
-    };
-    Ok(PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(Vec::new()),
-        options,
-    })
-    .with_input(
-        "request.input_ids",
-        Value::from_slice_i64(prompt, &[1, i64::try_from(prompt.len())?])?,
-    )
-    .with_input(
-        "request.negative_input_ids",
-        Value::from_slice_i64(negative, &[1, i64::try_from(negative.len())?])?,
-    )
-    .with_input("request.seed", Value::from_slice_i64(&[seed], &[1])?)
-    .with_input(
-        "request.guidance_scale",
-        Value::from_slice_f32(&[guidance], &[1])?,
-    ))
-}
-
-fn image(outputs: &PipelineOutputs) -> &Value {
-    outputs
-        .aggregate("image")
-        .expect("the converted workflow declares an image output")
+) -> anyhow::Result<Inputs> {
+    Ok([
+        (
+            "request.input_ids".into(),
+            Argument::Tensor(Tensor::from_i64(&[1, prompt.len()], prompt)?),
+        ),
+        (
+            "request.negative_input_ids".into(),
+            Argument::Tensor(Tensor::from_i64(&[1, negative.len()], negative)?),
+        ),
+        (
+            "request.max_iterations".into(),
+            Argument::Tensor(Tensor::from_i64(&[1], &[i64::try_from(steps)?])?),
+        ),
+        (
+            "request.seed".into(),
+            Argument::Tensor(Tensor::from_i64(&[1], &[seed])?),
+        ),
+        (
+            "request.guidance_scale".into(),
+            Argument::Tensor(Tensor::from_f32(&[1], &[guidance])?),
+        ),
+    ]
+    .into())
 }
 
 /// The imported workflow runs to an image, and the image is the one the
@@ -101,12 +100,11 @@ fn imported_comfyui_workflow_produces_the_referenced_image() -> anyhow::Result<(
     // applied after the solver — moves these values by order 0.1, not 1e-3.
     let tolerance = reference["tolerance"].as_f64().expect("tolerance") as f32;
 
-    let mut engine = Engine::from_dir(&package(), EngineConfig::default())?;
-    let outputs =
-        engine.run_pipeline_outputs(request(&prompt, &negative, seed, guidance, steps)?)?;
+    let mut engine = model()?;
+    let outputs = engine.run(request(&prompt, &negative, seed, guidance, steps)?)?;
 
-    assert_eq!(image(&outputs).shape(), [1, 3, 4, 4]);
-    let produced = image(&outputs).to_vec_f32()?;
+    assert_eq!(outputs["image"].shape.as_slice(), [1, 3, 4, 4]);
+    let produced = outputs["image"].to_vec_f32();
     let expected = floats(&reference, "image");
     assert_eq!(produced.len(), expected.len());
     for (index, (actual, expected)) in produced.iter().zip(&expected).enumerate() {
@@ -116,10 +114,7 @@ fn imported_comfyui_workflow_produces_the_referenced_image() -> anyhow::Result<(
         );
     }
 
-    let latent = outputs
-        .aggregate("latent")
-        .expect("latent output")
-        .to_vec_f32()?;
+    let latent = outputs["latent"].to_vec_f32();
     for (index, (actual, expected)) in latent.iter().zip(&floats(&reference, "latent")).enumerate()
     {
         assert!(
@@ -138,18 +133,10 @@ fn guidance_scale_reaches_the_converted_loop() -> anyhow::Result<()> {
     let prompt = tokens(&reference, "prompt_tokens");
     let negative = tokens(&reference, "negative_tokens");
     let steps = reference["steps"].as_u64().expect("steps") as usize;
-    let mut engine = Engine::from_dir(&package(), EngineConfig::default())?;
+    let mut engine = model()?;
 
-    let guided = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 7, 7.5, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
-    let unguided = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 7, 0.0, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
+    let guided = engine.run(request(&prompt, &negative, 7, 7.5, steps)?)?["image"].to_vec_f32();
+    let unguided = engine.run(request(&prompt, &negative, 7, 0.0, steps)?)?["image"].to_vec_f32();
     assert!(
         guided
             .iter()
@@ -160,11 +147,8 @@ fn guidance_scale_reaches_the_converted_loop() -> anyhow::Result<()> {
 
     // Guidance of exactly zero keeps only the unconditional branch, so it must
     // equal conditioning the single pass on the negative prompt instead.
-    let negative_only = engine
-        .run_pipeline_outputs(request(&negative, &negative, 7, 0.0, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
+    let negative_only =
+        engine.run(request(&negative, &negative, 7, 0.0, steps)?)?["image"].to_vec_f32();
     for (index, (left, right)) in unguided.iter().zip(&negative_only).enumerate() {
         assert!(
             (left - right).abs() <= 1e-5,
@@ -181,25 +165,13 @@ fn the_converted_workflow_is_seed_deterministic() -> anyhow::Result<()> {
     let prompt = tokens(&reference, "prompt_tokens");
     let negative = tokens(&reference, "negative_tokens");
     let steps = reference["steps"].as_u64().expect("steps") as usize;
-    let mut engine = Engine::from_dir(&package(), EngineConfig::default())?;
+    let mut engine = model()?;
 
-    let first = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 11, 7.5, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
-    let again = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 11, 7.5, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
+    let first = engine.run(request(&prompt, &negative, 11, 7.5, steps)?)?["image"].to_vec_f32();
+    let again = engine.run(request(&prompt, &negative, 11, 7.5, steps)?)?["image"].to_vec_f32();
     assert_eq!(first, again, "the same seed must reproduce the same image");
 
-    let other = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 12, 7.5, steps)?)?
-        .aggregate("image")
-        .expect("image")
-        .to_vec_f32()?;
+    let other = engine.run(request(&prompt, &negative, 12, 7.5, steps)?)?["image"].to_vec_f32();
     assert!(
         first
             .iter()
@@ -216,18 +188,10 @@ fn the_converted_loop_honours_the_requested_step_count() -> anyhow::Result<()> {
     let reference = reference();
     let prompt = tokens(&reference, "prompt_tokens");
     let negative = tokens(&reference, "negative_tokens");
-    let mut engine = Engine::from_dir(&package(), EngineConfig::default())?;
+    let mut engine = model()?;
 
-    let full = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 5, 7.5, 4)?)?
-        .aggregate("latent")
-        .expect("latent")
-        .to_vec_f32()?;
-    let partial = engine
-        .run_pipeline_outputs(request(&prompt, &negative, 5, 7.5, 2)?)?
-        .aggregate("latent")
-        .expect("latent")
-        .to_vec_f32()?;
+    let full = engine.run(request(&prompt, &negative, 5, 7.5, 4)?)?["latent"].to_vec_f32();
+    let partial = engine.run(request(&prompt, &negative, 5, 7.5, 2)?)?["latent"].to_vec_f32();
     assert!(
         full.iter()
             .zip(&partial)
@@ -237,18 +201,27 @@ fn the_converted_loop_honours_the_requested_step_count() -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The image role is what a consumer reads, not the output's spelling.
 #[test]
-fn the_image_output_is_reachable_by_role() -> anyhow::Result<()> {
-    let reference = reference();
-    let prompt = tokens(&reference, "prompt_tokens");
-    let negative = tokens(&reference, "negative_tokens");
-    let engine = Engine::from_dir(&package(), EngineConfig::default())?;
-    let mut engine = engine;
-    let outputs = engine.run_pipeline_outputs(request(&prompt, &negative, 3, 7.5, 4)?)?;
-    let by_role = engine
-        .structured_output_for_role(&outputs, WorkflowOutputRole::Image)
-        .expect("an imported diffusion workflow declares an image-role output");
-    assert_eq!(by_role.shape(), [1, 3, 4, 4]);
+fn declared_defaults_match_explicit_controls() -> anyhow::Result<()> {
+    let r = reference();
+    let prompt = tokens(&r, "prompt_tokens");
+    let negative = tokens(&r, "negative_tokens");
+    let mut model = model()?;
+    let mut args = request(&prompt, &negative, 20260821, 7.5, 4)?;
+    args.retain(|name, _| name.ends_with("input_ids"));
+    let outputs = model.run(args)?;
+    let explicit = model.run(request(&prompt, &negative, 20260821, 7.5, 4)?)?;
+    let doc = nxrt_metadata::program::parse(
+        &std::fs::read_to_string(package().join("inference_metadata.yaml"))?,
+        Default::default(),
+    )?;
+    let display = &doc.document().interfaces["display"];
+    assert_eq!(display.contract.as_deref(), Some("pkg.nxrt.visual@1"));
+    let image = display.parameters.as_ref().unwrap()["image"]["output"]
+        .as_str()
+        .unwrap();
+    for name in [image, "latent"] {
+        assert_eq!(outputs[name].to_vec_f32(), explicit[name].to_vec_f32());
+    }
     Ok(())
 }
