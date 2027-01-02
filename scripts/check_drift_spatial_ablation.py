@@ -67,6 +67,7 @@ def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
     model = root / f"{rule}-{nodes[-1].op_type}{suffix}.onnx"
     # export-precision: synthetic convolution probes pin the selected spatial dtype
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
+    # export-precision: Synthetic operator checks preserve the explicitly selected test dtype.
     save(proto, model)
     arrays = {}
     for name, shape in feeds.items():
@@ -133,6 +134,7 @@ def check_channels(args, root, rule, width, prefix, parts):
         return h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
 
     path = root / f"{rule}-{width}-{int(prefix)}-{int(parts)}.onnx"
+    # export-precision: Synthetic operator checks preserve the explicitly selected test dtype.
     save(model(nodes), path)
     # Evaluate the recurrence independently with ordinary ONNX operations.
     init.extend(h.make_tensor(k, T.INT64, [1], [v]) for k, v in

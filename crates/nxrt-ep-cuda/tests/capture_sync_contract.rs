@@ -491,7 +491,11 @@ fn production_async_pagein_reaches_cuda_stream_wait() {
 
     let provider = read_production("provider/execution_provider.rs");
     let weight_paging = read_production("weight_paging/page.rs");
-    let runtime = read_production("runtime.rs");
+    let runtime = format!(
+        "{}\n{}",
+        read_production("runtime.rs"),
+        read_production("runtime/fence.rs")
+    );
 
     let provider_copy =
         single_named_function(&provider, "copy_async", "provider/execution_provider.rs");

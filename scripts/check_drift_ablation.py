@@ -126,6 +126,7 @@ class Case:
             imports.append(h.make_opsetid("pkg.nxrt._private.drift", 1))
         # export-precision: Synthetic ablations require the exact typed ports of each kernel.
         model = h.make_model(graph, opset_imports=imports, ir_version=12)
+        # export-precision: Synthetic ablations preserve the exact typed kernel ports.
         save(model, path)
         return model
 
