@@ -299,6 +299,36 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<TokenId> {
+        self.greedy_step(
+            token_ids,
+            past_len,
+            step_inputs,
+            cpu::NativeCpuForwardPurpose::Generation,
+        )
+    }
+
+    pub(crate) fn prefill_mtp_chunk(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        step_inputs: &[(String, Tensor)],
+    ) -> anyhow::Result<()> {
+        self.greedy_step(
+            token_ids,
+            past_len,
+            step_inputs,
+            cpu::NativeCpuForwardPurpose::MtpPrefill,
+        )?;
+        Ok(())
+    }
+
+    fn greedy_step(
+        &mut self,
+        token_ids: &[TokenId],
+        past_len: usize,
+        step_inputs: &[(String, Tensor)],
+        purpose: cpu::NativeCpuForwardPurpose<'_>,
+    ) -> anyhow::Result<TokenId> {
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
@@ -321,13 +351,7 @@ impl NativeDecodeSession {
                 .context("decode_greedy_with_step_inputs produced no logits row")?;
             return Ok(sample_greedy(&last));
         }
-        match self.decode_cpu(
-            token_ids,
-            past_len,
-            true,
-            step_inputs,
-            cpu::NativeCpuForwardPurpose::Generation,
-        )? {
+        match self.decode_cpu(token_ids, past_len, true, step_inputs, purpose)? {
             cpu::NativeCpuDecodeResult::Verified(..) => unreachable!("greedy selection requested"),
             cpu::NativeCpuDecodeResult::Token(tok) => Ok(tok),
             cpu::NativeCpuDecodeResult::Logits(mut rows) => {

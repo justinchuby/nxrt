@@ -2626,3 +2626,48 @@ boundaries and 74 accepted drafts out of 133 across 53 verifications.
 | --- | ---: | ---: | --- | --- |
 | Separate first | 116.07 | 121.40 | 2162 → 2166 | 3257 → 3212 |
 | Connected first | 112.13 | 118.67 | 2226 → 2199 | 3364 → 3269 |
+
+### MTP prompt cache without draft hidden downloads
+
+The [oMLX prompt priming implementation](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/prompt_priming.py)
+consumes hidden rows as the backbone advances. NXRT still collects the
+target rows first. During draft cache construction the runner pairs
+each prompt token with the previous target row, starting with zero.
+It borrows across chunk boundaries and retains the last target row for
+the first proposal. This removes the extra full-prompt shifted vector
+(128 MiB at 4,096 × 8,192 FP32 elements). Only draft cache construction
+can discard the draft activations. Verification needs all target rows
+and subsequent draft steps need their own feedback.
+
+Repeat the connected 16-token diagnostic above on the same M5 Ultra
+with Metal timing enabled. Compare the engine at 1540e6db6 with this
+change, keeping Drift and the BF16 sidecar fixed. Count just the 16
+draft prefill calls per request (201 nodes, 36 inputs in this build).
+Across four requests including warmup, every call changed as follows.
+
+| Bytes per 256-row draft prefill | Before | After |
+| --- | ---: | ---: |
+| Host inputs | 8,392,712 | 8,392,712 |
+| Host downloads | 8,388,608 | 0 |
+| Direct outputs | 10,188,800 | 18,577,408 |
+
+The graph still computes these activations and writes them into shared
+output storage. The counters measure explicit transfers, not physical
+DRAM traffic or peak memory. This leaves the target-to-draft input
+copy and the draft head computation as separate costs.
+
+For the untraced 4K Python prompt and 128 greedy output tokens,
+compare four warm requests per build to the separate-first run above.
+Run the candidate connected first. Both paths retained the token hash,
+publication boundaries and acceptance statistics.
+
+| Path | First ms, before → after | Decode tok/s, before → after |
+| --- | ---: | ---: |
+| Connected | 2166 → 2163 | 121.40 → 121.22 |
+| Separate | 2162 → 2166 | 116.07 → 115.46 |
+
+These small differences do not establish a latency or throughput win.
+Repeat the connected CPU-cache chat test above with seeds 42–44.
+All six seed and policy combinations matched the previous token IDs,
+publication boundaries and acceptance statistics. Median warm decode
+rates were 147.29 → 143.96 tok/s for high and 126.70 → 125.86 for off.
