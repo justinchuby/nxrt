@@ -38,9 +38,10 @@ use onnx_transformers_importer::{
     import_sam3_tracker_mask_feedback_checkpoint,
 };
 use onnx_transformers_importer::{
-    import_sam3_tracker_image_masks_checkpoint, import_sam3_tracker_mask_decoder_checkpoint,
-    import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
-    import_sam3_tracker_two_way_checkpoint, import_sam3_tracker_video_initial_masks_checkpoint,
+    import_sam3_tracker_image_features_checkpoint, import_sam3_tracker_image_masks_checkpoint,
+    import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_selected_masks_checkpoint,
+    import_sam3_tracker_sparse_mask_checkpoint, import_sam3_tracker_two_way_checkpoint,
+    import_sam3_tracker_video_initial_masks_checkpoint,
     import_sam3_tracker_video_mask_feedback_checkpoint, import_sam3_tracker_video_masks_checkpoint,
 };
 use onnx_transformers_importer::{
@@ -3247,8 +3248,33 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
     video["prompt_encoder_config"]["model_type"] = json!("sam3_tracker_video_prompt_encoder");
     write_checkpoint(&video_path, &video, &tensors, true);
     check_sam3_video_mask_feedback(&path, &video_path, [&image, &fine, &mid]);
+    // Make a missing or double-applied no-memory bias observable. The prompt
+    // coordinate side differs from the normalized input side but has the same grid.
+    let reuse = root.path().join("reuse");
+    fs::create_dir(&reuse).unwrap();
+    let mut interactive = cfg.clone();
+    interactive["prompt_encoder_config"]["image_size"] = json!(6);
+    interactive["prompt_encoder_config"]["patch_size"] = json!(3);
+    tensors
+        .iter_mut()
+        .find(|t| t.name == "no_memory_embedding")
+        .unwrap()
+        .bytes = 0.125_f32.to_le_bytes().repeat(8);
+    write_checkpoint(&reuse, &interactive, &tensors, true);
+    check_reusable_image_features(&reuse, &pixels);
     cfg["vision_config"]["backbone_feature_sizes"][2] = json!([3, 3]);
     fs::write(path.join("config.json"), cfg.to_string()).unwrap();
+    let error = import_sam3_tracker_image_features_checkpoint(
+        &path,
+        Arc::new(Admission::default()),
+        ImportOptions::default(),
+    )
+    .err()
+    .expect("the standalone encoder must reject inconsistent grids");
+    assert!(
+        error.to_string().contains("tracker declares feature sizes"),
+        "{error:#}"
+    );
     let error = import_sam3_tracker_image_masks_checkpoint(
         &path,
         Arc::new(Admission::default()),
@@ -3261,6 +3287,138 @@ fn sam3_tracker_decoder_restores_axes_and_preserves_token_identity_on_fallback()
     assert!(
         error.to_string().contains("tracker declares feature sizes"),
         "{error:#}"
+    );
+}
+
+fn check_reusable_image_features(path: &Path, pixels: &Tensor) {
+    let admission = Arc::new(Admission::default());
+    let opts = ImportOptions::default();
+    let encoder = import_sam3_tracker_image_features_checkpoint(path, admission.clone(), opts)
+        .unwrap_or_else(|e| panic!("{e:#}"));
+    assert_eq!(encoder.image_shape, [1, 4, 4]);
+    assert_eq!(encoder.prompt_image_side, 6);
+    assert!(
+        encoder
+            .weights
+            .named_initializer("no_memory_embedding")
+            .is_some()
+    );
+    assert!(
+        encoder
+            .weights
+            .named_initializer("mask_decoder.mask_tokens.weight")
+            .is_none()
+    );
+    assert!(
+        encoder
+            .weights
+            .named_initializer("prompt_encoder.point_embed.weight")
+            .is_none()
+    );
+    let outputs = encoder
+        .graph
+        .outputs()
+        .iter()
+        .map(|&id| {
+            encoder
+                .graph
+                .value(id)
+                .name
+                .clone()
+                .expect("named tracker output")
+        })
+        .collect::<Vec<_>>();
+    assert_eq!(
+        outputs
+            .iter()
+            .map(|name| name.as_ref())
+            .collect::<Vec<&str>>(),
+        [
+            "image_embeddings",
+            "high_res_features.0",
+            "high_res_features.1"
+        ]
+    );
+    // Drop the image session before any prompt edits.
+    let maps = session(encoder.graph, encoder.weights, "none")
+        .run(&[("pixel_values", pixels)])
+        .unwrap();
+    assert_eq!(maps.len(), 3);
+    for (map, side, value) in [
+        (&maps[0], 2, 0.125),
+        (&maps[1], 8, 0.025),
+        (&maps[2], 4, 0.),
+    ] {
+        assert_eq!(map.shape, [2, 8, side, side]);
+        near(
+            &map.to_vec_f32(),
+            &vec![value; 16 * side * side],
+            "prepared tracker features",
+        );
+    }
+    let shared: Vec<(&str, &Tensor)> = outputs
+        .iter()
+        .map(|name| name.as_ref())
+        .zip(&maps)
+        .collect();
+    let points = Tensor::from_f32(&[2, 1, 2, 2], &[1., 1., 4., 4., 2., 2., 3., 4.]).unwrap();
+    let labels = Tensor::from_i64(&[2, 1, 2], &[1, 0, 0, 1]).unwrap();
+    let boxes = Tensor::from_f32(&[2, 1, 4], &[0., 0., 5., 5., 1., 2., 4., 5.]).unwrap();
+    let mode = Sam3TrackerSparsePrompts::PointsAndBoxes;
+    let compare = |split: onnx_transformers_importer::ImportedSam3TrackerMaskDecoder,
+                   fused: onnx_transformers_importer::ImportedSam3TrackerImageMasks,
+                   previous: Option<&Tensor>| {
+        let mut edits = vec![
+            ("input_points", &points),
+            ("input_labels", &labels),
+            ("input_boxes", &boxes),
+        ];
+        if let Some(mask) = previous {
+            edits.push(("input_masks", mask));
+        }
+        let mut cached = shared.clone();
+        cached.extend_from_slice(&edits);
+        edits.push(("pixel_values", pixels));
+        let actual = session(split.graph, split.weights, "none")
+            .run(&cached)
+            .unwrap();
+        let expected = session(fused.graph, fused.weights, "none")
+            .run(&edits)
+            .unwrap();
+        assert_eq!(actual.len(), expected.len());
+        for (a, b) in actual.iter().zip(expected) {
+            assert_eq!(a.shape, b.shape);
+            near(&a.to_vec_f32(), &b.to_vec_f32(), "reused tracker features");
+        }
+        assert_eq!(actual[0].shape, [2, 1, 1, 8, 8]);
+        // One prompt set and one candidate per image. Feed unthresholded logits.
+        Tensor::from_f32(&[2, 1, 8, 8], &actual[0].to_vec_f32()).unwrap()
+    };
+    let first = compare(
+        import_sam3_tracker_sparse_mask_checkpoint(path, admission.clone(), mode, false, opts)
+            .unwrap(),
+        import_sam3_tracker_image_masks_checkpoint(path, admission.clone(), mode, false, opts)
+            .unwrap(),
+        None,
+    );
+    compare(
+        import_sam3_tracker_mask_feedback_checkpoint(
+            path,
+            admission.clone(),
+            Some(mode),
+            false,
+            opts,
+        )
+        .unwrap(),
+        import_sam3_tracker_image_mask_feedback_checkpoint(
+            path,
+            admission,
+            Some(mode),
+            false,
+            opts,
+        )
+        .unwrap(),
+        Some(&first),
     );
 }
 

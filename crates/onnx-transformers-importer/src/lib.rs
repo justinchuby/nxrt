@@ -354,8 +354,10 @@ pub use vision::sam3::{
     import_sam3_tracker_frame_reader_checkpoint, import_sam3_tracker_frame_selector,
 };
 pub use vision::sam3::{
-    ImportedSam3TrackerImageMasks, ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
+    ImportedSam3TrackerImageFeatures, ImportedSam3TrackerImageMasks,
+    ImportedSam3TrackerMaskDecoder, ImportedSam3TrackerTwoWay,
     import_sam3_tracker_guided_masks_checkpoint, import_sam3_tracker_guided_two_way_checkpoint,
+    import_sam3_tracker_image_features_checkpoint,
     import_sam3_tracker_image_mask_feedback_checkpoint, import_sam3_tracker_image_masks_checkpoint,
     import_sam3_tracker_mask_decoder_checkpoint, import_sam3_tracker_mask_feedback_checkpoint,
     import_sam3_tracker_selected_masks_checkpoint, import_sam3_tracker_sparse_mask_checkpoint,
