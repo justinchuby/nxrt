@@ -281,17 +281,13 @@ pub(crate) fn emit_matrix(
                 // load across all `rows` tokens, with K-split for narrow matrices.
                 let slices = columns.div_ceil(4);
                 let vec8 = depth / 8;
-                let sg_per_slice = if slices >= 256 || vec8 < 32 {
-                    1usize
-                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                    8
-                } else if slices <= 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                    4
-                } else if builder.supports_x_workgroup(64)? {
-                    2
-                } else {
-                    1
-                };
+                let sg_per_slice = half_row_groups(
+                    rows,
+                    slices,
+                    vec8,
+                    builder.max_workgroup_bytes()?,
+                    |threads| builder.supports_x_workgroup(threads),
+                )?;
                 let (launch, group, source) = if sg_per_slice == 1 {
                     let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
                         4usize

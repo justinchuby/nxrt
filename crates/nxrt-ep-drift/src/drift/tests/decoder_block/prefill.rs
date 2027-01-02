@@ -226,17 +226,18 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     };
 
     let device = metal_device()?;
-    let depth = 128usize;
-
     for dtype in [DataType::BFloat16, DataType::Float16] {
-        // Exercise simdgroup_64x32 (rows=70, cols=40),
-        // narrow prefill and mixed tensor ops with partial and complete tiles.
-        for (rows, cols) in [
-            (70usize, 40usize),
-            (11usize, 1usize),
-            (11usize, 5usize),
-            (137, 131),
-            (256, 256),
+        // Short rows exercise unsplit and 2/4/8-way reduction with a tail slice.
+        for (rows, cols, depth) in [
+            (3usize, 17usize, 128usize),
+            (3, 17, 256),
+            (3, 17, 1024),
+            (3, 17, 2048),
+            (70, 40, 128),
+            (11, 1, 128),
+            (11, 5, 128),
+            (137, 131, 128),
+            (256, 256, 128),
         ] {
             let mut weights_bytes = Vec::with_capacity(cols * depth * 2);
             let mut weights_f32 = vec![0.0f32; cols * depth];
