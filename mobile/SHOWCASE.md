@@ -29,8 +29,9 @@ programs. Capture, permissions, playback and rendering belong to the apps.
   as separate capability checks. Respect gated access and model terms.
 - **Continuous ASL to English.** Both Playgrounds can run a
   [live video caption package](README.md#caption-live-video). The synthetic
-  fixtures verify transport and subtitle display state. A trained translator
-  still needs validation. Preserve the face, hands and upper body in
+  fixtures verify transport and subtitle display state. The
+  [How2Sign visual test](native/tests/how2sign/README.md) exercises trained
+  spatial and temporal weights. English decoding still needs validation. Preserve the face, hands and upper body in
   timestamped frames. Bound capture queues, separate draft subtitles from
   final translations and measure subtitle lag on signer-disjoint clips.
   Test pauses, mirrored input, dropped frames and no-sign intervals.

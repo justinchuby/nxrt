@@ -578,6 +578,29 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testHow2SignFrontend() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("how2sign-fixtures")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+    let rgb = Tensor(dataType: 2, shape: [8, 128, 128, 3],
+                     bytes: try Data(contentsOf: root.appendingPathComponent("frames.rgb")))
+    let expected = try Tensor(dataType: 1, shape: [1, 3, 1024],
+                              bytes: Data(contentsOf: root.appendingPathComponent("expected.f32"))).floats()
+    try await Model.withInspected(root.appendingPathComponent("workflow"), maxLoadBytes: 100_000_000) { owner in
+      let model = try await owner.prepareTensors(entry: "encode")
+      let outputs = try await model.run(["rgb": rgb], outputs: ["embeddings"])
+      let result = try XCTUnwrap(outputs["embeddings"])
+      XCTAssertEqual(result.shape, [1, 3, 1024])
+      let actual = try result.floats()
+      XCTAssertEqual(actual.count, expected.count)
+      let errors = zip(actual, expected).map { abs($0 - $1) }
+      XCTAssertTrue(errors.allSatisfy(\.isFinite))
+      let maximum = try XCTUnwrap(errors.max())
+      print("How2Sign maximum absolute error \(maximum)")
+      XCTAssertLessThan(maximum, 0.001)
+    }
+  }
+
+  @MainActor
   func testSemanticPackage() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("semantic-fixtures")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
