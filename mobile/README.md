@@ -1812,7 +1812,7 @@ Choose the command matching your distribution. Only maintainers staging new
 artifacts should use `--write`. The check reads the archives without installing
 the SDK. It compares SHA-256 and size for the selected release files. On Apple
 it compares every XCFramework payload in the two ZIPs and checks the declared
-arm64 slices and header sets. On Android it checks the five coordinates,
+arm64 slices and header sets. On Android it checks all six coordinates,
 Gradle file references, Maven checksums, minimum API level, packaged JNI
 library paths and native binding classes. Other versions in the repository
 are outside this check. The Maven inventory also pins the demo ZIP and
@@ -1830,6 +1830,17 @@ prints the build ID and symbol path for each coordinate. Match the ID from
 the crash report before symbolication. An unstripped library may lack source
 line information for code compiled without debug info. The NDK and symbol
 files are optional when checking the Maven download alone.
+
+For a single-version symbol snapshot, add `--snapshot-checksums` to the
+verification command. CI rejects missing, extra or symlinked files and
+writes `SHA256SUMS` from the verified pairs. Run `sha256sum -c SHA256SUMS`
+inside the symbol directory to check the files independently.
+
+The standalone Android build checks the resolved release dependency graph
+for each SDK variant and verifies that its minified test app requests no
+Internet permission. The host app opts into networking. The Maven snapshot
+includes `sdk-dependencies.txt` with the exact selected versions for each
+test app. A host application can resolve different versions.
 
 A matching inventory establishes consistency with the supplied reference.
 Anyone able to replace both the inventory and the artifacts could regenerate

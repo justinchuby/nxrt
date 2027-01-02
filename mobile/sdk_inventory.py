@@ -220,6 +220,27 @@ def verify_pairs(expected, actual):
         print(f"{coordinate} Build ID {saved['buildId']} {pair['path']}")
 
 
+def snapshot_checksums(symbols, pairs):
+    """Publish only the exact symbol tree verified against this Maven snapshot."""
+    expected = {pair["path"]: pair["sha256"] for pair in pairs.values()}
+    require(
+        expected and len(expected) == len(pairs),
+        "Each SDK coordinate needs a distinct symbol file",
+    )
+    actual = set()
+    for path in symbols.rglob("*"):
+        require(not path.is_symlink(), f"Unexpected symbol symlink {path}")
+        if not path.is_dir() and path != symbols / "SHA256SUMS":
+            actual.add(path.relative_to(symbols).as_posix())
+    require(
+        actual == expected.keys(),
+        f"Unexpected or missing symbol files: {sorted(actual ^ expected.keys())}",
+    )
+    (symbols / "SHA256SUMS").write_text(
+        "".join(f"{expected[path]}  {path}\n" for path in sorted(expected))
+    )
+
+
 def apple(root, version, suffix):
     workflow = suffix == "-workflow"
     names = [f"{name}{suffix}-{version}.zip" for name in ("CNXRT", "nxrt-swift")]
@@ -351,7 +372,14 @@ def main():
     parser.add_argument(
         "--ndk-bin", type=Path, help="NDK LLVM bin directory for Android staging only"
     )
+    parser.add_argument(
+        "--snapshot-checksums",
+        action="store_true",
+        help="Write SHA256SUMS for an exact, verified Android symbol snapshot",
+    )
     args = parser.parse_args()
+    if args.snapshot_checksums and (args.write or not args.symbols):
+        parser.error("Use --snapshot-checksums with --symbols when verifying a snapshot.")
     if args.kind == "android" and args.write:
         if not args.symbols or not args.ndk_bin:
             parser.error(
@@ -389,6 +417,8 @@ def main():
         if args.symbols:
             pairs = symbol_pairs(data["packages"], version, args.symbols)
             verify_pairs(json.loads(index.read_bytes()), pairs)
+            if args.snapshot_checksums:
+                snapshot_checksums(args.symbols, pairs)
     print(f"{args.kind} {version}: {len(data['files'])} files in {output}")
 
 

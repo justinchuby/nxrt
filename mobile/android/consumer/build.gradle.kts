@@ -84,3 +84,48 @@ dependencies {
     add("hubImplementation", "ai.nxrt:nxrt-hub:$version")
     add("hubImplementation", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
 }
+
+// Check the standalone app's complete resolved graph, including transitive
+// modules that never appear in the SDK's POM. Record exact selected versions.
+tasks.register("verifySdkDependencies") {
+    val version = providers.gradleProperty("sdkVersion").get()
+    val variants = android.productFlavors.names - setOf("empty", "missingJni")
+    val report = layout.buildDirectory.file("sdk-dependencies.txt")
+    doLast {
+        val lines = mutableListOf<String>()
+        for (variant in variants.sorted()) {
+            val artifact = variant.replace("hubText", "hub-text").replace("Workflow", "-workflow")
+            val expected = mutableSetOf(
+                "ai.nxrt:nxrt-$artifact:$version",
+                "org.jetbrains.kotlin:kotlin-stdlib",
+                "org.jetbrains:annotations",
+            )
+            if ("hub" in artifact || "workflow" in artifact) {
+                for (module in listOf("core", "core-jvm", "bom")) {
+                    expected.add("org.jetbrains.kotlinx:kotlinx-coroutines-$module")
+                }
+            }
+            val runtime = configurations.getByName("${variant}ReleaseRuntimeClasspath")
+            val graph = runtime.incoming.resolutionResult
+            val modules = graph.allComponents.filter { it.id != graph.root.id }.map {
+                val id = it.id
+                check(id is org.gradle.api.artifacts.component.ModuleComponentIdentifier) {
+                    "$variant contains an unexpected project dependency $id"
+                }
+                id
+            }
+            val actual = modules.map {
+                if (it.group == "ai.nxrt") it.displayName else "${it.group}:${it.module}"
+            }.toSet()
+            check(actual == expected) {
+                "$variant runtime dependencies changed. Added ${actual - expected}, missing ${expected - actual}"
+            }
+            lines.addAll(modules.map { "$variant ${it.displayName}" }.sorted())
+        }
+        report.get().asFile.apply {
+            parentFile.mkdirs()
+            writeText(lines.joinToString("\n", postfix = "\n"))
+        }
+        lines.forEach { logger.lifecycle(it) }
+    }
+}

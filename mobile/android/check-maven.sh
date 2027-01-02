@@ -46,7 +46,8 @@ cp -R ../native/tests/generation "$work/src/workflowChecks/assets/"
 cp ../native/tests/{classifier.json,publications.json,revisions.json,projection.yaml} "$work/src/workflowChecks/assets/"
 cp ../catalog/workflows/normalize/inference_metadata.json "$work/src/workflowChecks/assets/"
 cp src/check/kotlin/ai/nxrt/Smoke.kt "$work/src/sdkChecks/kotlin/"
-gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" assembleRelease "$@"
+gradle -p "$work" "-PsdkRepo=$repo" "-PsdkVersion=$version" verifySdkDependencies assembleRelease "$@"
+cp "$work/build/sdk-dependencies.txt" build/consumer/
 # This app must compile outside the development project using just the Hub + Text + Workflow AAR.
 demo="$work/demo"
 mkdir -p "$demo/ai/nxrt"
@@ -124,6 +125,10 @@ for variant in core hub text hubText workflow hubTextWorkflow; do
     "${ANDROID_HOME:?}/build-tools/35.0.0/zipalign" -c -P 16 4 "$apk"
     # CI also verifies runner registration when no emulator is attached.
     manifest=$("$ANDROID_HOME/build-tools/35.0.0/aapt2" dump xmltree "$apk" --file AndroidManifest.xml)
+    if grep -Fq 'android.permission.INTERNET' <<<"$manifest"; then
+        echo "Unexpected INTERNET permission in $variant. Network access must be requested by the host app." >&2
+        exit 1
+    fi
     grep -Fq '.Check"' <<<"$manifest" || { echo "Missing Check runner in $variant" >&2; exit 1; }
     if [[ "$variant" == workflow ]]; then
         grep -Fq '.SpeechCheck"' <<<"$manifest" || { echo "Missing SpeechCheck runner" >&2; exit 1; }
