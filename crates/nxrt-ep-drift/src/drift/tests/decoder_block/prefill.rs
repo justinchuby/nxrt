@@ -492,6 +492,20 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
             .collect();
         check_topk(&device, &scores, channels, k, true)?;
     }
+    // Exercise the zero-, one- and 32-key shortcuts in the first split.
+    // A later hit still needs merging. A NaN worse than the mask must
+    // leave the first K ranks even when it occurs in the first subgroup.
+    for largest in [true, false] {
+        let sign = if largest { 1.0 } else { -1.0 };
+        let channels = 8225;
+        let mut scores = vec![-sign * f32::INFINITY; channels * 5];
+        scores[channels] = sign;
+        scores[2 * channels + 31] = sign;
+        scores[2 * channels + 512] = 2.0 * sign;
+        scores[3 * channels + 32] = sign;
+        scores[4 * channels + 1] = if largest { -f32::NAN } else { f32::NAN };
+        check_topk(&device, &scores, channels, 512, largest)?;
+    }
     // Only the last vector of the second 1024-rank block in split zero
     // beats the threshold. Its hit must reach every subgroup, including
     // when a wide workgroup has more subgroups than active loaders.
