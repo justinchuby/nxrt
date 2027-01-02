@@ -233,6 +233,11 @@ impl NativeDecodeSession {
         self.last_mtp_hidden.as_deref()
     }
 
+    /// Transfer the verifier output before rollback can replace it with replayed rows.
+    pub(crate) fn take_mtp_hidden_rows(&mut self) -> Option<(usize, Vec<f32>)> {
+        self.last_mtp_hidden_rows.take()
+    }
+
     pub(crate) fn last_mtp_hidden_rows(&self) -> Option<(usize, &[f32])> {
         self.last_mtp_hidden_rows
             .as_ref()

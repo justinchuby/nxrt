@@ -2273,7 +2273,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                         prepared_target = Some(candidate);
                         tokens
                     } else {
-                        runner.draft(anchor, base, max_draft)?.0
+                        runner.draft(anchor, base, max_draft)?
                     }
                 }
                 NativeProposer::DFlash2(runner) => runner
@@ -2283,7 +2283,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 NativeProposer::Dmtp { mtp, dflash2 } => {
                     // Step 1: Qwen4 Native MTP produces high-accuracy token #1
                     // in ONE fused forward (no speculative MTP rollback).
-                    let (mtp_toks, _) = mtp
+                    let mtp_toks = mtp
                         .lock()
                         .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?
                         .draft(anchor, base, 1)?;
@@ -2588,17 +2588,13 @@ impl<'a> NativeSpeculativeDriver<'a> {
             self.execution.proposer,
             NativeProposer::GgufMtp(_) | NativeProposer::Dmtp { .. }
         ) {
-            let (h_rows, h_data) = self
-                .session
-                .last_mtp_hidden_rows()
-                .context("GGUF MTP/DMTP verify missing trunk mtp_hidden_state rows")?;
-            anyhow::ensure!(
-                h_rows == verify_batch.len(),
-                "GGUF MTP/DMTP verify hidden rows ({h_rows}) != verify_batch ({})",
-                verify_batch.len()
-            );
-            let width = h_data.len() / h_rows;
-            Some(h_data[..(1 + accepted) * width].to_vec())
+            Some(gguf_mtp::accepted_hidden(
+                self.session
+                    .take_mtp_hidden_rows()
+                    .context("GGUF MTP/DMTP verify missing trunk mtp_hidden_state rows")?,
+                verify_batch.len(),
+                accepted,
+            )?)
         } else {
             None
         };
@@ -2638,7 +2634,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
         }
         match &self.execution.proposer {
             NativeProposer::GgufMtp(runner) => {
-                if let Some(h_data) = verify_mtp_hidden.as_deref() {
+                if let Some(h_data) = verify_mtp_hidden {
                     runner
                         .lock()
                         .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?
@@ -2654,7 +2650,7 @@ impl<'a> NativeSpeculativeDriver<'a> {
                 }
             }
             NativeProposer::Dmtp { mtp, dflash2 } => {
-                if let Some(h_data) = verify_mtp_hidden.as_deref() {
+                if let Some(h_data) = verify_mtp_hidden {
                     mtp.lock()
                         .map_err(|_| anyhow::anyhow!("GGUF MTP runner lock poisoned"))?
                         .accept(base, &draft_tokens[..accepted], h_data)?;
