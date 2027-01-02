@@ -551,44 +551,6 @@ MAIN_FUNCTION($0) {{
     )
 }
 
-/// Each split subgroup stores one float4 per row before reduction.
-/// The single-subgroup variant needs no shared memory.
-pub(super) fn half_row_groups(
-    rows: usize,
-    slices: usize,
-    vec8: usize,
-    bytes: u32,
-    supports: impl Fn(u32) -> Result<bool>,
-) -> Result<usize> {
-    if slices >= 256 || vec8 < 32 {
-        return Ok(1);
-    }
-    let capacity = bytes as usize / (16 * rows);
-    for (groups, eligible) in [
-        (8, slices < 128 && vec8 >= 256),
-        (4, slices <= 128 && vec8 >= 128),
-        (2, true),
-    ] {
-        if eligible && groups <= capacity && supports(groups as u32 * 32)? {
-            return Ok(groups);
-        }
-    }
-    Ok(1)
-}
-
-#[test]
-fn half_row_groups_fit_partial_storage_and_threads() -> Result<()> {
-    let pick = |bytes, limit| half_row_groups(3, 16, 256, bytes, |n| Ok(n <= limit));
-    for groups in [2, 4, 8] {
-        let bytes = 3 * 16 * groups;
-        assert_eq!(pick(bytes, 256)?, groups as usize);
-        assert_eq!(pick(bytes - 1, 256)?, groups as usize / 2);
-        assert_eq!(pick(bytes, groups * 32 - 1)?, groups as usize / 2);
-    }
-    assert_eq!(pick(0, 256)?, 1);
-    Ok(())
-}
-
 pub(super) fn metal_half_gemm_small_m(
     dtype: DataType,
     rows: usize,
