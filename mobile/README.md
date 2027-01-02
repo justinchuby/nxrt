@@ -2643,10 +2643,16 @@ A decrease gives a negative delta. If either total is unknown, the delta
 is unavailable. The SDK makes no assumptions about axis order, layer count,
 weight precision or the physical layout of opaque state.
 
-Playground shows the [TinyStories](catalog/tiny.json) limit of 95 cached
-rows from the prompt and generation budgets. After generation, Rust reports
-the logical feedback payload. This excludes logits, workspace and
-overlapping old and new buffers.
+Both Playgrounds look up the [TinyStories generation interface](catalog/workflows/tiny/inference_metadata.json)
+through `model.generationChoices`. The demo selects `generate` for greedy
+completion. The same program also declares an optional `sample` interface.
+The SDK reports 95 context rows for `generate`. Reserving up to 32 new
+tokens leaves 64 prompt tokens because the decoder never consumes the last
+sampled token. The app checks the declaration again when opening the model
+for generation and prepares the program that owns the selected interface.
+
+After generation, Rust reports the logical feedback payload. This excludes
+logits, workspace and overlapping old and new buffers.
 
 ## Choose execution placement
 

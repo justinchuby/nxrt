@@ -1081,9 +1081,8 @@ struct Models: View {
         .id(entry.id)
     }
     if let stories = Stories.pins, entry.matches(.story) {
-      Text("Story limit · \(Stories.maxRows) rows")
-        .font(.footnote).accessibilityIdentifier("storyCapacity")
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
+        .id(entry.id)
     }
     if scenario == nil {
       Section("On this device") {

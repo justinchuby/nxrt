@@ -15,6 +15,16 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class CatalogTest {
+    @Test fun storyBudgetUsesDeclaredContext() {
+        for ((rows, prompt, output) in listOf(Triple(1, 1, 1), Triple(6, 1, 6),
+                Triple(32, 1, 32), Triple(33, 2, 32), Triple(95, 64, 32), Triple(4096, 4065, 32))) {
+            val plan = Stories.Plan(ai.nxrt.Model.GenerationChoice("step", "generate", false, rows.toLong()))
+            assertEquals(prompt, plan.prompt)
+            assertEquals(output, plan.output)
+            assertEquals(rows, plan.prompt + plan.output - 1)
+        }
+    }
+
     @Test fun cancelAndReopenStagedWorkflow() = runBlocking {
         val root = System.getenv("NXRT_CATALOG_ROOT")
         assumeTrue(root != null)
