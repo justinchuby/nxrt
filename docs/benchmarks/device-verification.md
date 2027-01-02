@@ -3972,3 +3972,105 @@ ordered samples at index 0.95 × (count − 1).
 All 24 control verifications exceeded 10 ms, compared with five in the
 paired build. This meets 10 ms at the median only. Treat the smaller
 draft difference as noise since the one-row path did not change.
+
+### How much can a cheaper draft projection buy at 4K?
+
+Repeat the preceding 4,096-token Python protocol with the paired
+attention build merged in `5900ff11a`. Use the 64-core M5 Ultra, Q4_K_M
+target, 4,224 capacity, greedy, 128 generated tokens, seeds 42–44,
+one warmup pair and six measured Inline and Function requests per
+process. Disable dynamic depth and use the depth as the device loop
+limit (two for plain decode). Run depths one, two, three, plain and
+then two with the [Q8_0 draft output matrix](qwen4-sampling.md#quantize-only-the-draft-output-projection).
+Leave all other sidecar tensors unchanged. Report medians and exclude the
+first token from decode throughput.
+
+| Draft output | Depth | Verify calls | Accepted / proposed | tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| BF16 | 1 | 71 | 56 / 71 | 146.99 | 1868.48 | 2731.39 |
+| BF16 | 2 | 55 | 72 / 109 | 156.08 | 1861.29 | 2676.97 |
+| BF16 | 3 | 48 | 79 / 140 | 148.27 | 1828.82 | 2685.76 |
+| Plain | 0 | 0 | 0 / 0 | 126.78 | 1751.41 | 2753.24 |
+| Q8_0 | 2 | 55 | 72 / 109 | 168.28 | 1827.77 | 2583.39 |
+
+Every run produced the same IDs (`6511de0364`). At depth two the
+publication groups and acceptance counts also matched across artifacts.
+The Q8_0 draft output improved throughput by 7.8%. Going from BF16
+depth two to three saved seven target calls at the expense of 31
+additional proposals. At 127 timed tokens the BF16 depth-two run
+needs to save about 179 ms to reach 200 tok/s. The 128-token
+trace has 66 calls to the 133-node graph and 43 to a 159-node graph.
+The uninstrumented kernels in the preceding 16-token timing run took
+1.507 and 1.824 ms respectively at the median (32 and 16 samples).
+Their weighted sum is about 178 ms. Only a fraction is spent reading
+the output matrix. Plan for verification and cycle overhead improvements
+as well. This estimate combines different runs and assumes serial costs.
+
+The [oMLX 4K result](https://omlx.ai/benchmarks/performance/jx8jy9ft)
+uses oQ8e and Lightning MTP. Its 155.5 tok/s provides context across
+artifacts. The [current oMLX chain](https://github.com/jundot/omlx/blob/edc6dcfe4972eb9442d543394d9ce4eb504f3865/omlx/patches/mlx_lm_mtp/batch_generator.py#L5590-L5611)
+computes greedy acceptance on device and schedules the next draft
+asynchronously. Measure host waits per committed block separately
+from the draft and verifier GPU spans. In the [baseRT converter](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/base-convert/crates/base-convert/src/main.rs#L1328-L1342),
+eligible K-quants can retain inline scales and packed GGUF bytes.
+Treat the [format's cached backend repacking](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/base-convert/FORMAT.md#L76-L90)
+as a design option. The public converter alone cannot tell us which
+layout their proprietary Metal runtime picked.
+
+Repeat the preceding short CPU-cache chat (96 outputs, adaptive cap
+three, seeds 42–44) with that Q8_0 artifact. Use top-k 20 for both.
+With high effort (temperature 1, top-p 0.95, presence penalty 0)
+the six samples had median 169.62 tok/s and range 100.21–178.10.
+With thinking off (0.7, 0.80, 1.5) the median was 147.24 and range
+104.39–181.57. The preceding BF16 runs measured 155.85 and 132.32.
+All three seeds matched their respective BF16 IDs, publication groups
+and counts here. Other seeds can diverge when draft weights change.
+
+### One-bit candidate recall on the BF16 draft trace
+
+The [oMLX scan](https://github.com/jundot/omlx/blob/edc6dcfe4972eb9442d543394d9ce4eb504f3865/omlx/patches/mlx_lm_mtp/draft_scan.py#L95-L122)
+uses one bit per weight and two BF16 numbers per 128 weights.
+Its [candidate projection](https://github.com/jundot/omlx/blob/edc6dcfe4972eb9442d543394d9ce4eb504f3865/omlx/patches/mlx_lm_mtp/batch_generator.py#L2136-L2189)
+rescores selected rows. The linked
+benchmark record does not establish whether that path ran.
+
+For a local diagnostic repeat BF16 depth two with seed 42, device loop
+disabled and Metal timing enabled. In separate diagnostic builds, split
+the encoder immediately before the BF16 output projection in the
+133-node and 159-node graphs. Blit its 2,048 FP32 input values to shared
+memory before the allocation is reused. Read after completion. Both
+graphs feed one row to the projection. The four requests including
+warmup repeated the same vectors byte for byte. Count one request only.
+Discard timings from these builds.
+
+For each row of the 248,320 × 2,048 draft matrix, group weights by
+128 and mark those strictly above the group mean. Store the lower
+partition mean and the difference of the two means rounded separately
+to BF16. For each 32 activations scale by maximum absolute value
+divided by 127 (one for all zeros), round to nearest even and rescale.
+Score each group as the lower mean times the original activation sum
+plus the difference times the rescaled sum over marked positions.
+Use NumPy FP32 matrix products for the coarse scores and the reference
+BF16 weights expanded to FP32. Count scores strictly above the reference
+winner to get its zero-based rank. This emulates the arithmetic without
+reproducing the Metal reduction order.
+
+| Candidates rescored | 1 | 16 | 64 | 128 | 256 | 512 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Reference winners retained out of 109 | 62 | 100 | 105 | 106 | 107 | 109 |
+
+Interleave the two traces by graph order, splitting cycles at each
+1,397-node verification. Skip the first published token and compare
+the first group-size-minus-one predictions of each cycle with the
+corresponding emitted IDs. All 72 accepted predictions matched. At
+128 candidates the three missed winners ranked 187, 259 and 283
+(one-based), all outside accepted prefixes. This assesses a fixed
+trace. Changing a proposal can change later states and acceptance.
+
+The packed scan would read 79,462,400 bytes plus 524,288 bytes for
+128 BF16 rows versus 1,017,118,720 bytes for the complete projection,
+excluding activations, selection and temporary buffers. Test a
+device-resident scan and exact rescore on greedy drafts first. Keep
+target verification exact. Sampled speculation needs the actual draft
+distribution for the acceptance and correction rules. Candidate
+recall alone cannot validate that distribution or predict GPU speed.
