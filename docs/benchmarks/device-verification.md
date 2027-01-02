@@ -5053,3 +5053,48 @@ For a sampled correctness check, run the CPU-cache chat at capacity
 16,384 with adaptive MTP cap three, loop limit three, seed 42 and 96
 outputs. Load one engine at a time. Both recommended sampling profiles
 matched IDs, publication groups and proposal counters across builds.
+
+### Rolling TopK with a constant tail
+
+Between 2,049 and 4,095 scores, the 512-rank rolling kernel can
+encounter a long constant suffix. Find the last different payload
+with two subgroup maxima and one workgroup barrier. This removes
+seven barriers for the 128-thread group. Round the first sort up
+to a power of two covering the prefix, with at least 32 lanes and
+at most one full chunk. The unused slots already contain padding.
+When more chunks follow, the first chunk still sorts in full.
+
+Repeat the isolated paired protocol above against 06471ff77. Build
+one FP32 row of 2,048 entries followed by a Pad of 512 negative
+infinities. Fill the first N entries with a repeating pattern of
+2, negative infinity, 2, -1, -1 and the remainder with negative
+infinity. Include Pad in both graphs. N counts pattern entries,
+so N=32 ends with an infinity and the sort sees 31 live positions.
+The table reports host microseconds per execution.
+
+| N | Before | After | Wins in 30 pairs |
+| ---: | ---: | ---: | ---: |
+| 31 | 33.88 | 27.63 | 30 |
+| 32 | 33.36 | 27.17 | 30 |
+| 33 | 31.07 | 24.80 | 29 |
+| 257 | 31.84 | 27.36 | 29 |
+| 513 | 45.08 | 44.52 | 15 |
+| 2,048 | 51.57 | 51.93 | 16 |
+
+A separate attempt to remove a barrier for widths up to 2,048 won
+12 of 30 pairs at 1,056 inputs plus 512 padding entries and N=32.
+Leave that path unchanged.
+
+On the 64-core M5 Ultra use the same short France input, Q4_K_M
+model and 96 ordinary greedy outputs with loop limit two. Reserve
+8,192 tokens and alternate plugins in one process for seeds 42–49.
+All eight pairs matched output and favored the new plugin. Median
+decode throughput rose from 133.89 to 135.60 tok/s. The 4,224-token
+reservation uses the smaller sort and receives no benefit here.
+
+For the CPU-cache chat with the same reservation, run adaptive MTP
+with cap three, loop limit three, seed 42 and 96 outputs. Both
+recommended profiles preserved IDs, publication groups and proposal
+counters. Separate two-sample medians were 186.46 to 185.17 tok/s at
+high effort and 189.04 to 190.14 with thinking off. This checks
+sampled correctness without establishing a throughput gain.

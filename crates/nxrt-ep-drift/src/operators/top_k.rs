@@ -1265,7 +1265,7 @@ fn workgroup_rolling_selection_source(
     let (prefix_setup, find_tail, read_index) = if let Some(tail) = constant_tail_start {
         let setup = format!(
             r#"
-  threadgroup int ends[{threads}];
+  threadgroup int ends[{threads} / 32];
   uint tail_payload = ucl::Reinterpret<float, uint>(args.src.Read(x, y, {tail} / 4)[{tail} % 4]);
   int prefix_end = 0;
   for (int slice = local; slice < args.src.Slices(); slice += {threads}) {{
@@ -1277,13 +1277,11 @@ fn workgroup_rolling_selection_source(
       }}
     }}
   }}
-  ends[local] = prefix_end;
+  int lane_max = simd_max(prefix_end);
+  if ((local & 31) == 0) ends[local / 32] = lane_max;
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int stride = {threads} / 2; stride > 0; stride /= 2) {{
-    if (local < stride) ends[local] = max(ends[local], ends[local + stride]);
-    ucl::SyncThreads<WorkGroup, Local>();
-  }}
-  int limit = ends[0];
+  int sub = local & 31;
+  int limit = simd_max(sub < {threads} / 32 ? ends[sub] : 0);
 "#
         );
         let find = format!(
@@ -1346,8 +1344,12 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   if (limit > 1) {{
+    // The rest of a short first chunk already contains padding. If
+    // another chunk follows, the merge needs all slot_k ranks sorted.
+    int active = 32;
+    while (active < min(limit, {slot_k})) active *= 2;
 "#,
-        sort_block!("", "==", "32"),
+        sort_block!("", "==", "32", "active"),
         r#"
   }}
   // Stream each remaining slot_k chunk: sort ascending into [slot_k..2*slot_k],
