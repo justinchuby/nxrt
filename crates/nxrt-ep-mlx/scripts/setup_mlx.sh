@@ -6,11 +6,17 @@ MLX_COMMIT="${MLX_COMMIT:-e3bfb83227c593f289824ee011d1e13e1f44ceb7}"
 MLXC_COMMIT="${MLXC_COMMIT:-3a6834635226a4c3d72135ade8a5cbc8fd2cfd76}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SCOPED_PATCH="$SCRIPT_DIR/../patches/mlx-scoped-allocator.patch"
+MLXC_PATCH="$SCRIPT_DIR/../patches/mlxc-0.33-compat.patch"
 if [[ ! -f "$SCOPED_PATCH" ]]; then
   echo "Missing scoped allocator patch: $SCOPED_PATCH; use a complete checkout or published crate." >&2
   exit 1
 fi
+if [[ ! -f "$MLXC_PATCH" ]]; then
+  echo "Missing mlx-c compatibility patch: $MLXC_PATCH; use a complete checkout or published crate." >&2
+  exit 1
+fi
 SCOPED_PATCH_SHA256="$(shasum -a 256 "$SCOPED_PATCH" | cut -d ' ' -f 1)"
+MLXC_PATCH_SHA256="$(shasum -a 256 "$MLXC_PATCH" | cut -d ' ' -f 1)"
 PREFIX="${1:-$PWD/.deps/mlx-scoped}"
 # Commit overrides require the matching archive digest. Never reuse a source
 # tree or CMake cache from an earlier invocation.
@@ -40,6 +46,7 @@ verify_install() {
     grep -Fxq "MLX_SHA256=$MLX_SHA256" "$STAMP" &&
     grep -Fxq "MLXC_SHA256=$MLXC_SHA256" "$STAMP" &&
     grep -qx "SCOPED_PATCH_SHA256=${SCOPED_PATCH_SHA256}" "$STAMP" &&
+    grep -qx "MLXC_PATCH_SHA256=${MLXC_PATCH_SHA256}" "$STAMP" &&
     grep -q "class MLX_API ScopedAllocator" "$PREFIX/include/mlx/allocator.h" &&
     [[ -f "$PREFIX/lib/libmlx.dylib" ]] &&
     [[ -f "$PREFIX/lib/libmlxc.dylib" ]] &&
@@ -87,6 +94,8 @@ fetch_github_archive "ml-explore/mlx" "$MLX_COMMIT" "$MLX_SOURCE" "$MLX_SHA256"
 export GIT_CEILING_DIRECTORIES="$(cd "$BUILD_ROOT" && pwd -P)"
 git -C "$MLX_SOURCE" apply --check "$SCOPED_PATCH"
 git -C "$MLX_SOURCE" apply "$SCOPED_PATCH"
+git -C "$SOURCE" apply --check "$MLXC_PATCH"
+git -C "$SOURCE" apply "$MLXC_PATCH"
 grep -q "class MLX_API ScopedAllocator" "$MLX_SOURCE/mlx/allocator.h"
 fetch_github_archive "fmtlib/fmt" "407c905e45ad75fc29bf0f9bb7c5c2fd3475976f" "$FMT_SOURCE" "2bc1fe4a5b6d5d6a614239b4ca1d520e66e152a02d3d262684d26dfd6ab3438a"
 fetch_github_archive "nlohmann/json" "9cca280a4d0ccf0c08f47a99aa71d1b0e52f8d03" "$JSON_SOURCE" "0dbc5e40a01ff142e7e68c03e85247a4dcede2f592d12d3677dee3664d17975a"
@@ -121,5 +130,6 @@ cmake --install "$BUILD"
   echo "MLX_SHA256=$MLX_SHA256"
   echo "MLXC_SHA256=$MLXC_SHA256"
   echo "SCOPED_PATCH_SHA256=${SCOPED_PATCH_SHA256}"
+  echo "MLXC_PATCH_SHA256=${MLXC_PATCH_SHA256}"
 } > "$STAMP"
 verify_install
