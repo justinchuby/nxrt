@@ -52,14 +52,14 @@ pub(super) fn parse_hybrid_past_state(name: &str) -> Option<(usize, &str)> {
     Some((idx_str.parse::<usize>().ok()?, suffix))
 }
 
-/// Slice step `step_idx` (`0..S`) from a `[1, S, H, K, V]` F32 trajectory
-/// directly into an existing `[1, H, K, V]` F32 destination buffer in place
+/// Borrow step `step_idx` (`0..S`) from a `[1, S, H, K, V]` F32 trajectory
+/// and the corresponding exclusive `[1, H, K, V]` F32 destination buffer in place
 /// (zero Metal UMA reallocation / zero page-fault churn).
-pub(super) fn copy_gdn_trajectory_step_into(
-    traj: &Tensor,
+pub(super) fn gdn_trajectory_plane<'a>(
+    traj: &'a Tensor,
     step_idx: usize,
-    dst: &mut Tensor,
-) -> anyhow::Result<()> {
+    dst: &'a mut Tensor,
+) -> anyhow::Result<(&'a [u8], &'a mut [u8])> {
     let &[1, s, h, k, v] = traj.shape.as_slice() else {
         bail!(
             "verify_gdn_trajectory expected [1, S, H, K, V], got {:?}",
@@ -110,8 +110,23 @@ pub(super) fn copy_gdn_trajectory_step_into(
             dst_bytes.len()
         );
     }
-    dst_bytes.copy_from_slice(&bytes[start..end]);
-    Ok(())
+    Ok((&bytes[start..end], dst_bytes))
+}
+
+/// Copy the prevalidated planes into disjoint destinations. The task
+/// runtime joins all workers before the caller can publish or recycle state.
+pub(super) fn copy_gdn_planes(planes: &mut [(&[u8], &mut [u8])]) {
+    // Amortize worker wakeup over several MiB. Use the smallest plane to
+    // avoid splitting batches of small, unevenly sized layers too finely.
+    let Some(bytes) = planes.iter().map(|(src, _)| src.len()).min() else {
+        return;
+    };
+    let grain = (4usize << 20).div_ceil(bytes.max(1));
+    nxrt_ep_cpu::task_runtime::chunk_runs_mut(planes, 1, grain, |_, run| {
+        for (src, dst) in run {
+            dst.copy_from_slice(src);
+        }
+    });
 }
 
 /// Zero uncommitted completed groups `[floor((base+accepted)/G) .. ceil((base+rows)/G)]`
@@ -143,54 +158,6 @@ pub(super) fn zero_qsa_pooled_tail_in_place(
         bytes[start..end].fill(0);
     }
     Ok(())
-}
-
-/// Slice step `step_idx` (`0..S`) from a `[1, S, H, K, V]` F32 trajectory into
-/// a contiguous `[1, H, K, V]` F32 state tensor.
-#[cfg(test)]
-pub(super) fn slice_gdn_trajectory_step(traj: &Tensor, step_idx: usize) -> anyhow::Result<Tensor> {
-    let &[1, s, h, k, v] = traj.shape.as_slice() else {
-        bail!(
-            "verify_gdn_trajectory expected [1, S, H, K, V], got {:?}",
-            traj.shape
-        );
-    };
-    if traj.dtype != DataType::Float32 {
-        bail!(
-            "verify_gdn_trajectory expected Float32, got {:?}",
-            traj.dtype
-        );
-    }
-    if step_idx >= s {
-        bail!("verify_gdn_trajectory step {step_idx} out of bounds for S={s}");
-    }
-    let bytes = traj
-        .try_as_host_bytes()
-        .context("read verify_gdn_trajectory host bytes")?;
-    let step_elems = h
-        .checked_mul(k)
-        .and_then(|n| n.checked_mul(v))
-        .context("verify_gdn_trajectory step elements overflow")?;
-    let step_bytes = step_elems
-        .checked_mul(4)
-        .context("verify_gdn_trajectory step byte size overflow")?;
-    let start = step_idx
-        .checked_mul(step_bytes)
-        .context("verify_gdn_trajectory offset overflow")?;
-    let end = start
-        .checked_add(step_bytes)
-        .context("verify_gdn_trajectory end offset overflow")?;
-    if end > bytes.len() {
-        bail!(
-            "verify_gdn_trajectory host buffer too short ({} < {end})",
-            bytes.len()
-        );
-    }
-    Ok(Tensor::from_raw(
-        DataType::Float32,
-        vec![1, h, k, v],
-        &bytes[start..end],
-    )?)
 }
 
 /// Reconstruct the causal conv rolling history `[1, C, hist]` after committing
@@ -529,8 +496,38 @@ mod tests {
         // [1, S=3, H=2, K=1, V=2] -> step_elems = 4
         let vals: Vec<f32> = (0..12).map(|i| i as f32).collect();
         let traj = f32_tensor(vec![1, 3, 2, 1, 2], &vals);
-        let step1 = slice_gdn_trajectory_step(&traj, 1).unwrap();
-        assert_eq!(step1.shape, vec![1, 2, 1, 2]);
-        assert_eq!(read_f32(&step1), vec![4.0, 5.0, 6.0, 7.0]);
+        let mut dst = f32_tensor(vec![1, 2, 1, 2], &[-1.; 4]);
+        let mut bad = f32_tensor(vec![1, 1, 1, 4], &[-1.; 4]);
+        assert!(gdn_trajectory_plane(&traj, 3, &mut dst).is_err());
+        assert!(gdn_trajectory_plane(&traj, 1, &mut bad).is_err());
+        let prepared = [&mut dst, &mut bad]
+            .into_iter()
+            .map(|out| gdn_trajectory_plane(&traj, 1, out))
+            .collect::<anyhow::Result<Vec<_>>>();
+        assert!(prepared.is_err());
+        assert_eq!(read_f32(&dst), [-1.; 4]);
+        let mut second = f32_tensor(vec![1, 2, 1, 2], &[-1.; 4]);
+        copy_gdn_planes(&mut [
+            gdn_trajectory_plane(&traj, 1, &mut dst).unwrap(),
+            gdn_trajectory_plane(&traj, 2, &mut second).unwrap(),
+        ]);
+        assert_eq!(read_f32(&dst), [4., 5., 6., 7.]);
+        assert_eq!(read_f32(&second), [8., 9., 10., 11.]);
+    }
+
+    #[test]
+    fn gdn_plane_batch_covers_uneven_worker_ranges() {
+        copy_gdn_planes(&mut []);
+        let inputs: Vec<_> = (0..9u8)
+            .map(|n| vec![n; (1 << 20) + usize::from(n)])
+            .collect();
+        let mut outputs: Vec<_> = inputs.iter().map(|src| vec![0xff; src.len()]).collect();
+        let mut planes: Vec<_> = inputs
+            .iter()
+            .zip(&mut outputs)
+            .map(|(src, dst)| (src.as_slice(), dst.as_mut_slice()))
+            .collect();
+        copy_gdn_planes(&mut planes);
+        assert_eq!(inputs, outputs);
     }
 }
