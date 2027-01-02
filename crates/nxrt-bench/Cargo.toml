@@ -112,7 +112,6 @@ nxrt-apple-placement = { path = "../nxrt-apple-placement", optional = true }
 nxrt-ep-ane = { path = "../nxrt-ep-ane", optional = true }
 nxrt-memory-governor = { workspace = true, optional = true }
 nxrt-scheduler = { workspace = true, optional = true }
-serde = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
 
 [target.'cfg(unix)'.dependencies]
@@ -122,6 +121,7 @@ libc = { version = "0.2", optional = true }
 nxrt-ep-amdgpu = { workspace = true, optional = true }
 
 [dependencies]
+serde = { workspace = true, optional = true }
 hex = { workspace = true, optional = true }
 sha2 = { workspace = true, optional = true }
 libloading = { workspace = true, optional = true }
