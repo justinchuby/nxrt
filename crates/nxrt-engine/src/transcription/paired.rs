@@ -10,6 +10,7 @@ pub use pump::{PcmPacket, SpeechEndpoints, SpeechOutcome, SpeechStatus};
 mod window;
 use crate::managed::{ManagedEntrypoint, ManagedLoadOptions, ManagedWorkflow, ProgramState};
 use anyhow::{Context, Result, ensure};
+pub use nxrt_metadata::transcription::paired::ID;
 use nxrt_metadata::transcription::paired::{self, Alignment, Epoch, Profile};
 use nxrt_model_io::{DataType, Tokenizer, Value};
 use nxrt_session::Tensor;

@@ -266,6 +266,7 @@ struct PackageSpeech: View {
       && (1...min(960000, 60 * Int(capability.sampleRate))).contains(capability.windowSamples)
   }
 
+  let name: String?
   let capability: SpeechCapability
   @State private var language: String?
   @State private var mode: String?
@@ -280,7 +281,7 @@ struct PackageSpeech: View {
   @State private var picker = false
 
   var body: some View {
-    Section("Package transcription") {
+    DisclosureGroup("Package transcription · " + (name ?? "Default")) {
       Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
       Text("Model · \(capability.sampleRate) Hz · \(capability.windowSamples) samples per window").font(.caption)
       if !capability.languages.isEmpty {
@@ -317,7 +318,7 @@ struct PackageSpeech: View {
       control = .preparing
       defer { control = nil }
       let path = try await open()
-      try await Self.stream(path, admission: admission, limit: limit, language: language, mode: mode,
+      try await Self.stream(path, entry: name, admission: admission, limit: limit, language: language, mode: mode,
                             timing: timing, sample: nil) { finish in
         guard !Task.isCancelled && phase == .active else { finish(); return }
         control = .active("Finish captions", finish, captions: "Listening…")
@@ -335,18 +336,18 @@ struct PackageSpeech: View {
     start {
       captions = nil
       let audio = try file?.get() ?? Speech.resource("brother.wav")
-      let result = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit,
+      let result = try await Self.transcribe(open(), entry: name, audio: audio, admission: admission, limit: limit,
                                              language: language, mode: mode, timing: timing)
       try Task.checkCancellation()
       if phase != .background { captions = result }
     }
   }
 
-  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int,
+  static func transcribe(_ path: URL, entry: String? = nil, audio: URL, admission: ConcurrencyLimiter, limit: Int,
                          language: String? = nil, mode: String? = nil, timing: Bool = false) async throws -> String {
     let pcm = try Speech.waveform(audio).floats()
     let packets = SpeechStream.Blocks { sink in sink.yield(pcm); sink.finish() }
-    return try await withRecognizer(path, admission: admission, limit: limit) { speech, capability in
+    return try await withRecognizer(path, entry: entry, admission: admission, limit: limit) { speech, capability in
       let text = try await recognize(speech, capability, packets, rate: 16000, language: language,
                                      mode: mode, timing: timing, update: nil)
       return text.isEmpty ? "No speech detected" : text
@@ -355,10 +356,10 @@ struct PackageSpeech: View {
 
   typealias Publish = @MainActor @Sendable (String) -> Void
 
-  nonisolated static func stream(_ path: URL, admission: ConcurrencyLimiter, limit: Int, language: String?,
+  nonisolated static func stream(_ path: URL, entry: String? = nil, admission: ConcurrencyLimiter, limit: Int, language: String?,
                                  mode: String?, timing: Bool, sample: [Float]?, ready: SpeechStream.Ready,
                                  update: @escaping Publish) async throws {
-    try await withRecognizer(path, admission: admission, limit: limit) { speech, capability in
+    try await withRecognizer(path, entry: entry, admission: admission, limit: limit) { speech, capability in
       try await SpeechStream.input(sample, ready: ready) { packets, rate in
         let text = try await recognize(speech, capability, packets, rate: UInt32(rate), language: language,
                                        mode: mode, timing: timing, update: update)
@@ -368,15 +369,16 @@ struct PackageSpeech: View {
   }
 
   nonisolated private static func withRecognizer<T: Sendable>(
-    _ path: URL, admission: ConcurrencyLimiter, limit: Int,
+    _ path: URL, entry: String?, admission: ConcurrencyLimiter, limit: Int,
     run: @Sendable (SpeechModel, SpeechCapability) async throws -> T
   ) async throws -> T {
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
-      guard let capability = model.speech, supports(capability) else {
-        throw LabError("Unsupported speech rate or window. Inspect the package again.")
+      let profile = entry == nil ? model.speech : model.descriptors.first { $0.entry == entry && $0.speech != nil }?.speech
+      guard let capability = profile, supports(capability) else {
+        throw LabError("Missing speech entry or unsupported rate or window. Inspect the package again.")
       }
-      let result = try await run(model.prepareSpeech(), capability)
+      let result = try await run(model.prepareSpeech(entry: entry), capability)
       await model.close()
       return result
     } catch {

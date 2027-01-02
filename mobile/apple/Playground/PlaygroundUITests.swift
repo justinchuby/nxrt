@@ -1285,6 +1285,34 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
+  func testPairedEntry() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Paired fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the paired UI fixture first.")
+    app.buttons["modelLimit"].tap()
+    app.buttons["1024 MiB"].tap()
+    app.buttons["Inspect model"].tap()
+    let first = app.buttons["Package transcription · first"]
+    let panel = app.buttons["Package transcription · listen"]
+    if !first.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(first.waitForExistence(timeout: 10), app.debugDescription)
+    if !panel.isHittable { app.swipeUp() }
+    panel.tap()
+    let toggle = app.switches["Request timestamps"]
+    if !toggle.isHittable { app.swipeUp() }
+    toggle.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
+    XCTAssertEqual(toggle.value as? String, "1")
+    let run = app.buttons["Transcribe bundled WAV"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let result = app.staticTexts.matching(NSPredicate(format: "label CONTAINS[c] %@ AND label CONTAINS %@", "brother", " s]")).firstMatch
+    if !result.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+  }
+
+  @MainActor
   func testPackageTransducer() throws {
     let app = XCUIApplication()
     app.launch()

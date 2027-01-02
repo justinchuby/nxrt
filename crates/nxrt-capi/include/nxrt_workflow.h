@@ -524,6 +524,14 @@ void nxrt_release_journal(struct NxrtJournal *journal);
 struct NxrtStatus *nxrt_prepare_speech(struct NxrtModel *model);
 
 /*
+ Prepare paired speech by public interface key. Null requests automatic resolution.
+ # Safety
+ Exclusively borrow an inspected model on the owner thread and borrow
+ a null or NUL-terminated UTF-8 entry through return.
+ */
+struct NxrtStatus *nxrt_prepare_speech_entry(struct NxrtModel *model, const char *entry);
+
+/*
  Start one exclusive windowed run before opening capture. Null language
  selects automatic detection and null mode selects the package default.
  # Safety

@@ -189,7 +189,7 @@ internal object StreamNative {
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun startDecoder(model: Long, prompt: ByteArray, chat: Boolean, limit: Int, items: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?
-    external fun prepare(model: Long)
+    external fun prepareSpeechEntry(model: Long, key: ByteArray?)
     external fun start(model: Long, origin: Long, rate: Int, language: ByteArray?, mode: ByteArray?,
         timing: Boolean, resample: Boolean, samples: Int, items: Int, inputBytes: Int, outputBytes: Int): Long
     external fun send(run: Long, position: Long, samples: FloatArray): Boolean

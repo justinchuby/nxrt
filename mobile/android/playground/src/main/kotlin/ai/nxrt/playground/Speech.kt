@@ -254,47 +254,44 @@ internal fun ai.nxrt.SpeechCapability.supportedWindow() =
 
 internal suspend fun Context.transcribePackage(
     file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
-    language: String? = null, mode: String? = null, timing: Boolean = false
+    language: String? = null, mode: String? = null, timing: Boolean = false, entry: String? = null
 ): String = recognizePackage(file, host, limit, language, mode, timing,
-    flow { emit(waveform(uri).toFloatArray()) })
+    flow { emit(waveform(uri).toFloatArray()) }, entry)
 
 internal suspend fun recognizePackage(
     file: File, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
-    language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>,
+    language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>, entry: String? = null,
     update: (suspend (String) -> Unit)? = null
-): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
-    withContext(worker) {
-        ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
-            val capability = model.speech
-            require(capability != null && capability.supportedWindow()) {
-                "Unsupported speech rate or window. Inspect the package again."
+): String = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
+    val capability = if (entry == null) model.speech else
+        model.descriptors.singleOrNull { it.entry == entry && it.speech != null }?.speech
+    require(capability != null && capability.supportedWindow()) {
+        "Missing speech entry or unsupported rate or window. Inspect the package again."
+    }
+    val speech = model.prepareSpeech(entry)
+    var transcript = ""
+    val options = ai.nxrt.SpeechOptions(16000, capability.windowSamples,
+        language = language, mode = mode, timing = timing, resample = capability.sampleRate != 16000)
+    speech.captions(packets, options).collect { window ->
+        val lines = mutableListOf<String>()
+        val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
+        lines.add(window.transcript + suffix)
+        if (timing) for (unit in window.units.orEmpty()) {
+            val rate = window.sampleRate.toDouble()
+            lines.add(String.format(java.util.Locale.ROOT, "[%.3f–%.3f s] %s",
+                unit.start / rate, unit.endExclusive / rate, unit.text))
+        }
+        val line = lines.filter { it.isNotEmpty() }.joinToString("\n")
+        if (line.isNotEmpty()) {
+            if (transcript.isNotEmpty()) transcript += "\n"
+            transcript += line
+            if (update != null) {
+                transcript = transcript.takeLast(4096).dropWhile { it.isLowSurrogate() }
+                update(transcript)
             }
-            val speech = model.prepareSpeech()
-            var transcript = ""
-            val options = ai.nxrt.SpeechOptions(16000, capability.windowSamples,
-                language = language, mode = mode, timing = timing, resample = capability.sampleRate != 16000)
-            speech.captions(packets, options).collect { window ->
-                val lines = mutableListOf<String>()
-                val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
-                lines.add(window.transcript + suffix)
-                if (timing) for (unit in window.units.orEmpty()) {
-                    val rate = window.sampleRate.toDouble()
-                    lines.add(String.format(java.util.Locale.ROOT, "[%.3f–%.3f s] %s",
-                        unit.start / rate, unit.endExclusive / rate, unit.text))
-                }
-                val line = lines.filter { it.isNotEmpty() }.joinToString("\n")
-                if (line.isNotEmpty()) {
-                    if (transcript.isNotEmpty()) transcript += "\n"
-                    transcript += line
-                    if (update != null) {
-                        transcript = transcript.takeLast(4096).dropWhile { it.isLowSurrogate() }
-                        update(transcript)
-                    }
-                }
-            }
-            transcript.ifEmpty { "No speech detected" }
         }
     }
+    transcript.ifEmpty { "No speech detected" }
 }
 
 @Composable
@@ -314,7 +311,7 @@ private fun SpeechChoice(label: String, choices: List<String>, selected: String?
 }
 
 @Composable
-internal fun PackageSpeech(capability: ai.nxrt.SpeechCapability, lifecycle: Lifecycle,
+internal fun PackageSpeech(entry: String?, capability: ai.nxrt.SpeechCapability, lifecycle: Lifecycle,
                            open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
@@ -342,7 +339,7 @@ internal fun PackageSpeech(capability: ai.nxrt.SpeechCapability, lifecycle: Life
                 val file = withContext(Dispatchers.IO) { open() }
                 val stop = CompletableDeferred<Unit>()
                 val packets = context.microphone(stop, { finish = stop }, ::captureBlocks).captionQueue()
-                captions = recognizePackage(file, host, limit, language, mode, timing, packets) { text ->
+                captions = recognizePackage(file, host, limit, language, mode, timing, packets, entry) { text ->
                     withContext(Dispatchers.Main.immediate) { captions = text }
                 }
             } finally {
@@ -354,12 +351,11 @@ internal fun PackageSpeech(capability: ai.nxrt.SpeechCapability, lifecycle: Life
     fun run(uri: Uri?) = start {
         captions = null
         val file = withContext(Dispatchers.IO) { open() }
-        captions = context.transcribePackage(file, uri, host, limit, language, mode, timing)
+        captions = context.transcribePackage(file, uri, host, limit, language, mode, timing, entry)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(uri)
     }
-    Text("Package transcription", style = MaterialTheme.typography.titleMedium)
     Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
     Text("Model · ${capability.sampleRate} Hz · ${capability.windowSamples} samples per window")
     SpeechChoice("Language", capability.languages, language, "Package default", idle) { language = it }
