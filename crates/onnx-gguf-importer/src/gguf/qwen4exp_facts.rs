@@ -347,6 +347,7 @@ pub struct Qwen4ExpDefinition {
     geometry: Geometry,
     embedding: TensorView,
     output: TensorView,
+    pub(super) draft_scorer: Option<(TensorView, usize)>,
     head: ResidualRoles,
     layers: Vec<LayerDefinition>,
     mtp: Vec<MtpRoles>,
@@ -862,6 +863,24 @@ impl Qwen4ExpDefinition {
         } else {
             embedding.clone()
         };
+        let draft_scorer = if let Some(count) = f.take("nextn.draft_bucket_count") {
+            let field = "nextn.draft_bucket_count";
+            let buckets = usize::try_from(integer(count, field)?)
+                .ok()
+                .filter(|n| (1..=vocab).contains(n) && next > 0)
+                .ok_or_else(|| {
+                    invalid(
+                        field,
+                        format!("declare an MTP layer and 1..={vocab} strided draft buckets"),
+                    )
+                })?;
+            Some((
+                r.tensor("nextn.draft_scorer.weight", &[vocab, hidden])?,
+                buckets,
+            ))
+        } else {
+            None
+        };
         if mtp_sidecar_only && next == 0 {
             return Err(invalid(
                 "nextn_predict_layers",
@@ -1169,6 +1188,7 @@ impl Qwen4ExpDefinition {
             geometry: g,
             embedding,
             output,
+            draft_scorer,
             head,
             layers,
             mtp,

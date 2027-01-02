@@ -4191,3 +4191,79 @@ Drift selects the direct projection for eligible Q1_0 matrices on
 each of four output columns. Sixteen lanes cover a block. Inactive
 lanes contribute zero to the reduction for the last unpaired block.
 The ordinary BF16 graph and draft policy remain unchanged.
+
+### Explicit strided draft projection
+
+Use a separate draft artifact to enable candidate scoring. The original
+BF16 sidecar continues to request a full projection. For a trusted
+standalone little-endian GGUF v3 with BF16 `output.weight`, set `MTP`
+to the original path and choose an unused output path on a filesystem
+supporting hard links. Allow space for the original payload plus the
+Q1_0 scorer. The helper writes a new file and does not edit the input.
+
+```sh
+export MTP_BUCKETS="$PWD/mtp-strided.gguf"
+uv run --python 3.12 scripts/benchmark_gguf_draft_buckets.py "$MTP" "$MTP_BUCKETS" --buckets 2048
+uv run --python 3.12 scripts/test_benchmark_gguf_draft_buckets.py
+```
+
+Pass `--mtp-model "$MTP_BUCKETS"` in place of the BF16 draft in the
+4K and chat commands. The helper adds the [GGUF draft fields](../../crates/onnx-gguf-importer/README.md)
+and 71,516,160 bytes of Q1_0 data for this model. During development
+the local run used a filesystem clone with the same scorer bytes and
+unchanged tensor offsets, omitting two descriptive fields to make room
+in its header. The helper preserves the descriptive fields and relocates
+the payload as a whole.
+
+Mobius emits standard ONNX operations for the proposal. Reshape the
+padded vocabulary into groups of B columns. ArgMax over groups takes
+the first maximum per column. Multiply by B and add the column offsets
+to recover the original IDs. Gather the corresponding full rows before
+casting them to FP32. Compute their dot products and scatter the results
+into a vocabulary row initialized to the lowest finite FP32 value.
+The internal pad uses negative infinity. Returning negative infinity
+for excluded logits would trigger the connected loop's nonfinite check.
+Only the proposal graph consumes the scorer. The connected sampler
+verifies deterministic proposals against the original target policy.
+
+For the end-to-end comparison use the M5 Ultra with 64 GPU cores,
+the Q4_K_M target, Drift Metal, context capacity 4,224 and the same
+release build for both sidecars. Disable timing instrumentation for
+throughput. Measure one warmup pair then six requests alternating
+Function and Inline over seeds 42–44. Use the raw 4K Python prompt,
+128 greedy outputs, fixed depth two and device loop limit two. In a
+separate seven-output timing run the initial and continuing connected
+graphs used 1,734 and 1,767 Metal dispatches respectively.
+
+| Draft | Median tok/s | Range | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: |
+| Strided | 169.73 | 90.48–170.41 | 1833.49 | 2589.28 |
+| BF16 | 154.51 | 149.81–157.34 | 1835.63 | 2658.85 |
+
+The strided run retained one slow sample. All 128 IDs, publication
+groups and acceptance counters matched (72/109 accepted, 55 verifier
+calls). The median gain was 9.9%. To reach 200 tok/s still requires
+saving about 113 ms across the 127 timed tokens. This portable graph
+uses Q1_0 scoring and separate selection and rescore operators. The
+earlier local kernel prototype used different arithmetic.
+
+Repeat the short CPU-cache chat with adaptive depth up to three, loop
+limit three, 96 outputs, top-k 20 and seeds 42–44. Use temperature 1,
+top-p 0.95 and presence penalty 0 for high effort. With thinking off
+use 0.7, 0.80 and 1.5 respectively. Other builds ran on the host during
+parts of the controls. Retain the ranges and treat rates for differing
+continuations as workload observations.
+
+| Mode | BF16 median tok/s (range) | Strided median tok/s (range) |
+| --- | ---: | ---: |
+| High | 154.35 (92.06–161.70) | 173.56 (102.16–185.12) |
+| Off | 124.84 (85.65–165.45) | 148.56 (105.65–189.17) |
+
+All high-effort seeds and off seed 42 matched across artifacts,
+including publication groups. Off seed 43 retained the same IDs with
+51/101 accepted instead of 50/102. Off seed 44 first differed at
+output 62 (one-based), with 48/108 accepted versus 52/107. A change
+in deterministic proposals can change how a fixed draw maps to a
+verified token. These three seeds cannot establish distributional
+equivalence. The CPU and Metal sampler tests independently compare
+deterministic proposal verification with a scalar reference.

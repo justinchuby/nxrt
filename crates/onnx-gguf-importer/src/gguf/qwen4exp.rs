@@ -412,7 +412,7 @@ pub fn mtp_block(facts: &Qwen4ExpDefinition) -> Result<crate::models::hybrid_mtp
         ScaleConvention::Effective,
     )?;
     let stream_norm = grouped_norm(&mtp_roles.effective_stream_norm, g)?;
-    crate::models::hybrid_mtp::HybridMtpBlock::new(
+    let block = crate::models::hybrid_mtp::HybridMtpBlock::new(
         direct(facts.embedding())?,
         embedding_norm,
         stream_norm,
@@ -420,5 +420,9 @@ pub fn mtp_block(facts: &Qwen4ExpDefinition) -> Result<crate::models::hybrid_mtp
         layer,
         mixer(&mtp_roles.head, g)?,
         linear(facts.output())?,
-    )
+    )?;
+    match &facts.draft_scorer {
+        Some((scorer, buckets)) => block.with_strided_draft_buckets(direct(scorer)?, *buckets),
+        None => Ok(block),
+    }
 }

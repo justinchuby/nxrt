@@ -9,6 +9,10 @@ mod fixture {
     // Keep the recurrent first layer and turn the last indexed layer into
     // the draft block of an inline MTP checkpoint.
     pub fn with_draft() -> Vec<u8> {
+        draft(None, false)
+    }
+
+    pub fn draft(buckets: Option<u32>, scorer: bool) -> Vec<u8> {
         let mut f = SyntheticQwen4Fixture::new().with_indexer_budget(4096, 2);
         let next = integer("nextn_predict_layers", 1);
         let field = f.facts.iter_mut().find(|fact| fact.0 == next.0).unwrap();
@@ -19,6 +23,21 @@ mod fixture {
             tensor("blk.1.nextn.hnorm.weight", &[2, 4]),
         ]);
         residual(&mut f.tensors, "blk.1.nextn.hc_head", 4, false);
+        if let Some(count) = buckets {
+            f.facts.push(integer("nextn.draft_bucket_count", count));
+        }
+        if scorer {
+            // Use the same values under a distinct key for a directly
+            // observable winner in every strided bucket.
+            let mut w = f
+                .tensors
+                .iter()
+                .find(|t| t.0 == "token_embd.weight")
+                .unwrap()
+                .clone();
+            w.0 = "nextn.draft_scorer.weight".into();
+            f.tensors.push(w);
+        }
         f.single_file()
     }
 }
@@ -1204,4 +1223,62 @@ fn qwen4_indexer_fuses_rank_lookup_before_shape_folding() {
         .attributes_mut()
         .insert("end".into(), nxrt_ir::Attribute::Int(2));
     assert!(!fuses(graph));
+}
+
+#[test]
+fn draft_buckets_preserve_selected_logits_and_chained_hidden_state() {
+    let dir = tempfile::tempdir().unwrap();
+    let build = |count: Option<u32>, scorer| {
+        let path = dir.path().join(format!("draft-{count:?}-{scorer}.gguf"));
+        std::fs::write(&path, fixture::draft(count, scorer)).unwrap();
+        let source = admitted_source::open(&path);
+        let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+            std::slice::from_ref(&source),
+            1,
+            source.bytes().len(),
+            || Ok(()),
+        )
+        .unwrap();
+        gguf::build_qwen4_mtp_sidecar(&group, options(), None, true, false).map(|model| {
+            quality::assert_clean(&model.graph);
+            run_draft(model, KeyedWeightFile::gguf_source(source.clone()))
+        })
+    };
+    let full = build(None, false).unwrap();
+    for count in [1, 3, 7] {
+        let actual = build(Some(count), true).unwrap();
+        let mut start = 0;
+        for rows in [3, 1] {
+            let end = start + rows * 7;
+            for (scores, masked) in full[start..end]
+                .chunks_exact(7)
+                .zip(actual[start..end].chunks_exact(7))
+            {
+                for bucket in 0..count as usize {
+                    let members = (bucket..7).step_by(count as usize);
+                    let best = members
+                        .clone()
+                        .reduce(|a, b| if scores[b] > scores[a] { b } else { a })
+                        .unwrap();
+                    for i in members {
+                        if i == best {
+                            assert!((scores[i] - masked[i]).abs() < 1e-5);
+                        } else {
+                            assert_eq!(masked[i], f32::MIN);
+                        }
+                    }
+                }
+            }
+            start = end + rows * 8;
+            assert_eq!(&actual[end..start], &full[end..start]);
+        }
+    }
+    for (count, scorer) in [
+        (Some(0), true),
+        (Some(8), true),
+        (Some(3), false),
+        (None, true),
+    ] {
+        assert!(build(count, scorer).is_err());
+    }
 }

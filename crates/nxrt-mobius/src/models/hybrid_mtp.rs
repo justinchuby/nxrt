@@ -17,7 +17,7 @@ use crate::{
         hybrid::HybridLayer,
         hybrid_causal::{HybridTaskGeometry, IndexedBinding, IndexedCacheProfile},
     },
-    nn::{GroupedRmsNorm, Linear, StreamMixer, read_parameter_rows},
+    nn::{DraftProjection, GroupedRmsNorm, Linear, StreamMixer, read_parameter_rows},
 };
 use nxrt_ir::{Attribute, DataType, TensorData};
 use nxrt_metadata::{
@@ -36,7 +36,7 @@ pub struct HybridMtpBlock {
     eh_proj: Linear,
     layer: HybridLayer,
     head: StreamMixer,
-    output: Linear,
+    output: DraftProjection,
 }
 
 impl HybridMtpBlock {
@@ -79,8 +79,13 @@ impl HybridMtpBlock {
             eh_proj,
             layer,
             head,
-            output,
+            output: DraftProjection::full(output),
         })
+    }
+
+    pub fn with_strided_draft_buckets(mut self, scorer: Parameter, buckets: usize) -> Result<Self> {
+        self.output = self.output.with_strided_buckets(scorer, buckets)?;
+        Ok(self)
     }
 
     pub fn fixed_qsa_eligible(&self, ceiling: usize) -> bool {
