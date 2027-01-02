@@ -439,6 +439,16 @@ include the baseline IDs, publication sizes, proposal counts and all
 per-request measurements. The printed columns are the configuration,
 Function tok/s, first publication ms and total ms.
 
+For a paired plugin comparison, also set `NXRT_DECODER_BENCH_CANDIDATE`
+to a second trusted plugin build with a different path. Both builds
+must implement the same provider contract and fit in memory together.
+The test loads two engines and holds dispatch at Function. Each engine
+warms once, then they alternate which runs first. The test checks token
+IDs, publication sizes and speculative counters on each pair. This mode
+measures warm throughput. Use separate processes for cold loading and
+peak memory. Repeat with the paths swapped to check for load-order
+effects. Unset the variable to compare Inline and Function again.
+
 ```sh
 bazelisk build -c opt //:_nxrt-cli-test //:nxrt-ep-drift-shared
 export PLUGIN="$PWD/bazel-bin/libnxrt_ep_drift.dylib"
@@ -490,12 +500,27 @@ for mode in ("greedy", "high", "off"):
                             "execution::compare_decoder_dispatch", "--nocapture",
                             "--test-threads=1"], env=env, stdout=stream,
                            stderr=subprocess.STDOUT, check=True)
-        samples = []
+        paired = "NXRT_DECODER_BENCH_CANDIDATE" in env
+        labels = ("Control", "Candidate") if paired else ("Function",)
+        samples = {label: {} for label in labels}
         for line in log.read_text().splitlines():
-            if line.startswith("SAMPLE,") and ",Function," in line:
-                n, first, start, end, total = map(int, line.split(",")[3:])
-                assert n == 96 and end > start
-                samples.append(((n-first)*1e9/(end-start), start/1e6, total/1e6))
-        assert len(samples) == 12
-        print(key, *(round(median(col), 2) for col in zip(*samples)), flush=True)
+            if not line.startswith("SAMPLE,"):
+                continue
+            _, run, label, *fields = line.split(",")
+            if label not in samples:
+                continue
+            n, first, start, end, total = map(int, fields)
+            assert n == 96 and end > start and run not in samples[label]
+            samples[label][run] = ((n-first)*1e9/(end-start), start/1e6, total/1e6)
+        for label, rows in samples.items():
+            seeds = json.loads(env.get("NXRT_DECODER_BENCH_SEEDS", "null"))
+            count = len(seeds) if seeds is not None else 12
+            assert set(rows) == {str(i) for i in range(1, count + 1)}
+            print(key, label, *(round(median(c), 2) for c in zip(*rows.values())), flush=True)
+        if paired:
+            a, b = samples.values()
+            assert a.keys() == b.keys()
+            gains = [100 * (b[i][0] / a[i][0] - 1) for i in a]
+            print(key, "paired median %", round(median(gains), 2),
+                  "faster requests", sum(g > 0 for g in gains), flush=True)
 ```

@@ -2184,3 +2184,41 @@ threadgroup storage on a real GPU. They compare the cached and
 uncached paths with an exposed gate and reload the same graph with
 zero available scratch. This tests resource selection independently
 of chip generation.
+
+### Paired routing workgroup experiment
+
+On M5 Ultra at `eeff6b3cf` use the
+[paired plugin comparison](qwen4-sampling.md#reproduce-the-comparison)
+for ordinary decoding with a device loop limit of two, Q4_K_M and 96
+output tokens. Use 12 greedy rounds and seeds 42–53 for each chat
+profile. Keep both engines loaded. The first run used an experimental
+test option that replaced the Metal path before building the engine
+configuration. The reverse run used the general candidate option to
+replace the native plugin path in that configuration.
+
+For the candidate, group eight independent output slices per fused
+Q4_K router workgroup where 256 threads fit and the bank has at least
+eight slices. Each subgroup still owns four columns. The first subgroup
+selects the expert once for the workgroup. For a 512-column bank this
+reduces selections per routed expert from 32 to 16. Keep the original
+four subgroups for standalone projections.
+
+The table reports the median of 12 per-request throughput changes,
+always eight relative to four, and the number of faster requests.
+Reverse the ratio when the eight-subgroup plugin loads first.
+
+| Profile | Four loaded first | Eight loaded first |
+| --- | ---: | ---: |
+| Greedy | −0.52% (5/12) | +0.30% (7/12) |
+| Thinking | +0.54% (9/12) | +0.08% (10/12) |
+| Non-thinking | +0.68% (9/12) | −0.01% (6/12) |
+
+All 72 pairs agreed on IDs, publication sizes and counters. Background
+compilation varied during the experiments. Treat sub-percent
+differences cautiously. In a separate diagnostic using the
+[isolated dispatch window](#two-subgroups-per-single-row-mixed-projection),
+the 504 warm gate and up dispatches measured 21 µs median in both
+builds, with p95 of 21 and 22 µs respectively. Keep the original
+workgroup size. A separate four-subgroup down projection prototype
+measured 160.41 tok/s against 160.82 for the control in independent
+greedy processes. The two runs had identical outputs.
