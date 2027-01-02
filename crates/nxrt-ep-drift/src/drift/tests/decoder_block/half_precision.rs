@@ -8,6 +8,9 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
     for depth in [12, 100, 260] {
         check_sparse_indices(depth, 1024, 513, &[1, 3, 4])?;
     }
+    // Exercise the 32-split merge with a partial last SIMD group.
+    // Row three has no valid keys and row zero must match single decode.
+    check_sparse_indices(132, 2048, 1024, &[1, 4])?;
     // Uneven bitmap ranges, a partially populated final word, and a
     // sparse domain exceeding the word-scan budget.
     check_sparse_indices(256, 4224, 2051, &[1, 2, 3, 4, 6])?;
