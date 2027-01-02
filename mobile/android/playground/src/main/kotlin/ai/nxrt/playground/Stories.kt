@@ -16,12 +16,6 @@ import java.io.File
 import kotlinx.coroutines.*
 
 internal class Stories(private val model: HubArtifact, val tokenizer: HubArtifact) {
-    // The final sampled token never needs to be fed back into the decoder.
-    class Plan(val choice: Model.GenerationChoice) {
-        val output = minOf(32L, choice.maxRows).toInt()
-        val prompt = (choice.maxRows - output + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
-    }
-
     private suspend fun <T> withChoices(root: File, host: ai.nxrt.ConcurrencyLimiter,
                                      body: suspend (Model, List<Model.GenerationChoice>) -> T): T = withContext(Dispatchers.IO) {
         Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
@@ -42,8 +36,8 @@ internal class Stories(private val model: HubArtifact, val tokenizer: HubArtifac
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
         withChoices(root, host) { owner, choices ->
             check(choice in choices) { "Generation interface changed. Reopen the model." }
-            val plan = Plan(choice)
-            val stream = owner.prepareTensors(entry = plan.choice.program).tokens(prompt, plan.choice.name,
+            val plan = choice.budget(32)
+            val stream = owner.prepareTensors(entry = choice.program).tokens(prompt, choice.name,
                 plan.prompt, plan.output, outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
             timing.consume(stream, start, host, update)
         }
@@ -84,7 +78,7 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
     }
     val first = choices.firstOrNull() ?: run { Text(error ?: "Checking generation…"); return }
     var selected by remember(root, choices) { mutableStateOf(first) }
-    val limits = Stories.Plan(selected)
+    val limits = selected.budget(32)
     if (choices.size > 1) {
         Text("Generation interface")
         for (choice in choices) {
@@ -97,16 +91,17 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
             }
         }
     }
-    Text("Story limit · ${limits.choice.maxRows} rows")
+    Text("Story limit · ${selected.maxRows} rows")
     Text("TinyStories · up to ${limits.output} new tokens")
     OutlinedTextField(prompt, { updatePrompt(it); story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
     InsertText("story prompt", prompt, idle) { updatePrompt(it); story = ""; timing = null }
     Button({
         val input = prompt
+        val choice = selected
         start {
             story = ""
             timing = null
-            timing = stories.generate(root, host, input, limits.choice) { story = it }
+            timing = stories.generate(root, host, input, choice) { story = it }
         }
     }, enabled = idle) { Text("Generate story") }
     if (story.isNotEmpty()) {

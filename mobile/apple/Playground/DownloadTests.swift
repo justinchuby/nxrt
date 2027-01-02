@@ -131,6 +131,10 @@ final class DownloadTests: XCTestCase {
     try await Stage.withModel("tiny", stories.model.open(in: root), maxLoadBytes: 16_000_000, admission: host,
                               sidecar: (stories.tokenizer.open(in: root), "text.json")) { model in
       let choice = try XCTUnwrap(model.generationChoices.first { $0.name == "generate" })
+      XCTAssertEqual(choice.feedbackBytesPerRow, 4096)
+      XCTAssertEqual(choice.feedbackBytes(consumedRows: 0), 0)
+      XCTAssertNil(choice.feedbackBytes(consumedRows: choice.maxRows + 1))
+      XCTAssertEqual(choice.budget(requestedOutput: 32).prompt, 64)
       let decoder = try await model.prepareTensors(entry: choice.program)
       func run(cancelAfter count: Int? = nil) async throws -> [TokenEvent] {
         let (metrics, trace) = AsyncStream<StreamMetrics>.makeStream(bufferingPolicy: .bufferingOldest(2))
@@ -154,6 +158,7 @@ final class DownloadTests: XCTestCase {
         defer { reader.cancel() }
         var result: [TokenEvent] = []
         for await event in events {
+          XCTAssertEqual(choice.feedbackBytes(consumedRows: event.consumed), event.feedbackBytes)
           result.append(event)
           if result.count == count {
             // Allow the producer to exhaust its credit. Check the actual stall below.

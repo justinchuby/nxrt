@@ -1480,7 +1480,8 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
         timing = null
     }
     var requested by remember { mutableStateOf(128) }
-    val outputLimit = minOf(requested.toLong(), choice.maxRows).toInt()
+    val budget = choice.budget(requested)
+    val outputLimit = budget.output
     var choosing by remember { mutableStateOf(false) }
     Box {
         TextButton({ choosing = true }, enabled = idle) { Text("Output limit · $outputLimit tokens") }
@@ -1492,6 +1493,9 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
     }
     Text("Prompt and output share ${choice.maxRows} rows. Reduce the limit for longer prompts.",
         style = MaterialTheme.typography.bodySmall)
+    choice.feedbackBytes(choice.maxRows)?.takeIf { it > 0 }?.let {
+        Text("Feedback tensors at full context · $it bytes", style = MaterialTheme.typography.bodySmall)
+    }
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -1512,8 +1516,8 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
                         val program = owner.prepareTensors(entry = choice.program)
                         withContext(Dispatchers.Main.immediate) { status = "Generating…" }
                         val stream = if (messages != null) program.chat(messages, choice.name,
-                            ChatOptions(65536, 1000000), 8192, outputLimit, outputBytes = 1 shl 20)
-                        else program.tokens(input, choice.name, 8192, outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
+                            ChatOptions(65536, 1000000), minOf(8192, budget.prompt), outputLimit, outputBytes = 1 shl 20)
+                        else program.tokens(input, choice.name, minOf(8192, budget.prompt), outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
                         measured.consume(stream, started, host) { response = it }
                     }
                     status = if (stopped) "Finished · EOS" else "Finished · token limit"

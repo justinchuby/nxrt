@@ -725,6 +725,7 @@ fn inspected_finite_owner_interleaves_views_and_token_streams() -> Result<()> {
         &selected.descriptor().generation["generate"],
         GenerationView::NeedsPreparation {
             max_rows: 8,
+            feedback_bytes_per_row: Some(8),
             vocab_size: 4,
             ..
         }
@@ -801,6 +802,14 @@ fn tiny_stories_mobile_program() -> Result<()> {
         tmp.path().join("inference_metadata.json"),
     )?;
     let selected = InspectedModel::inspect(tmp.path(), Default::default())?.resolve(None, None)?;
+    let GenerationView::NeedsPreparation {
+        feedback_bytes_per_row: Some(stride),
+        ..
+    } = selected.descriptor().generation["generate"]
+    else {
+        bail!("missing feedback estimate")
+    };
+    assert_eq!(stride, 4096);
     let mut worker = StreamRunner::prepare(move || selected.prepare_finite(), None)?;
     let mut run = worker.start_tokens(TokenStream {
         interface: "generate".into(),
@@ -825,7 +834,7 @@ fn tiny_stories_mobile_program() -> Result<()> {
             Delivery::Pending => run.control.wait(epoch),
             Delivery::Publication(event) => {
                 assert_eq!(event.consumed, 4 + count);
-                assert_eq!(event.feedback_bytes, event.consumed * 16 * 16 * 4 * 4);
+                assert_eq!(event.feedback_bytes, event.consumed * stride);
                 story = event
                     .text
                     .as_deref()

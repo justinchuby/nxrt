@@ -1536,7 +1536,8 @@ private struct PackageGeneration: View {
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var requested = 128
-  private var outputLimit: Int { min(requested, choice.maxRows) }
+  private var budget: (prompt: Int, output: Int) { choice.budget(requestedOutput: requested) }
+  private var outputLimit: Int { budget.output }
   @State private var chatOverride: Bool?
   private var chat: Bool { chatOverride ?? choice.chat }
   @State private var history: [ChatMessage] = []
@@ -1580,6 +1581,9 @@ private struct PackageGeneration: View {
         }
       }
       Text("Prompt and output share \(choice.maxRows) rows. Reduce the limit for longer prompts.").font(.caption)
+      if let bytes = choice.feedbackBytes(consumedRows: choice.maxRows), bytes > 0 {
+        Text("Feedback tensors at full context · \(bytes) bytes").font(.caption)
+      }
       Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
         .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
       if !response.isEmpty {
@@ -1618,11 +1622,11 @@ private struct PackageGeneration: View {
       if chat {
         let options = ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000)
         result = try await program.withChat(history + [.init(.user, prompt)], interface: choice.name,
-          options: options, maxPromptTokens: 8192, maxNewTokens: outputLimit, outputBytes: 1 << 20) { events in
+          options: options, maxPromptTokens: min(8192, budget.prompt), maxNewTokens: outputLimit, outputBytes: 1 << 20) { events in
           try await consume(events, started: started)
         }
       } else {
-        result = try await program.withTokens(prompt, interface: choice.name, maxPromptTokens: 8192,
+        result = try await program.withTokens(prompt, interface: choice.name, maxPromptTokens: min(8192, budget.prompt),
           maxNewTokens: outputLimit, outputBytes: 1 << 20, rendering: .generated) { events in
           try await consume(events, started: started)
         }
