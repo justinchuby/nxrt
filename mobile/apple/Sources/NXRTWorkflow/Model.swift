@@ -43,6 +43,17 @@ public final class Model: Sendable {
       public static let validSeeds: ClosedRange<Int64> = 1...2_147_483_646
     }
 
+    /// One complete PCM clip per call. The model does not retain a streaming prefix.
+    public let ctc: CTCCapability?
+
+    public struct CTCCapability: Decodable, Sendable {
+      public let sampleRate, maxSamples: UInt64
+
+      private enum CodingKeys: String, CodingKey {
+        case sampleRate = "sample_rate", maxSamples = "max_samples"
+      }
+    }
+
     public let entailment: EntailmentCapability?
 
     public struct EntailmentCapability: Decodable, Sendable {
@@ -168,6 +179,12 @@ public final class Model: Sendable {
           .decode(SeededNormalCapability.self, forKey: .io)
       } else {
         seededNormal = nil
+      }
+      if contract == "pkg.nxrt.speech.ctc", version == 1, availability.status == "needs_preparation" {
+        ctc = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(CTCCapability.self, forKey: .io)
+      } else {
+        ctc = nil
       }
       if contract == "pkg.nxrt.text.entailment", version == 1, availability.status == "needs_preparation" {
         entailment = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -317,8 +334,8 @@ public final class Model: Sendable {
     EntailmentModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.text.entailment"))
   }
 
-  public func prepareCTC() async throws -> CTCModel {
-    CTCModel(tensors: try await prepareTensors(contract: "pkg.nxrt.speech.ctc"))
+  public func prepareCTC(entry: String? = nil) async throws -> CTCModel {
+    CTCModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.speech.ctc"))
   }
 
   public func prepareSynthesis(entry: String? = nil) async throws -> Synthesizer {

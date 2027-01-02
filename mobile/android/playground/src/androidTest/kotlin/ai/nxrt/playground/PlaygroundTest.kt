@@ -174,11 +174,11 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun acousticWorkflow() {
+    @Test fun acousticWorkflow() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val graph = File(context.cacheDir, "catalog/nemo.onnx")
-        val samples = runBlocking { context.waveform(null) }
+        val samples = context.waveform(null)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withCTC(graph, host) { recognizer ->
                 val prefix = Tensor.floats(longArrayOf(1, 16000), samples.toFloatArray().copyOf(16000))
@@ -628,6 +628,21 @@ class PlaygroundTest {
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
         if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
         removeExample(download)
+    }
+
+    @Test fun packageCTC() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("ctcUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 CTC fixture", substring = true)
+        tap("Inspect model")
+        tap("CTC transcription · listen")
+        waitForText("32640 samples", substring = true)
+        tap("Transcribe sample")
+        waitForText("where is my brother now", 30000)
+        tap("Stream sample")
+        waitForText("Final · 2040 ms", 30000)
+        ui.onNodeWithText("where is my brother now").assertExists()
+        ui.onNodeWithText("Draft ·", substring = true).assertDoesNotExist()
     }
 
     @Test fun packageSampling() {

@@ -91,8 +91,8 @@ class SpeechStreamTest {
         }
     }
 
-    private fun collect(length: Int) = runBlocking {
-        speechWindows { samples, offset, requested ->
+    private fun collect(length: Int, cap: Int = 160000) = runBlocking {
+        speechWindows(cap) { samples, offset, requested ->
             val count = minOf(317, requested, length - offset)
             repeat(count) { samples[offset + it] = (offset + it).toFloat() }
             count
@@ -106,6 +106,16 @@ class SpeechStreamTest {
         for (window in windows) {
             assertTrue(window.samples.indices.all { window.samples[it] == it.toFloat() })
         }
+    }
+
+    @Test fun packageCtcLimit() {
+        val windows = collect(40000, 17137)
+        assertEquals(listOf(16000, 17137), windows.map { it.samples.size })
+        assertTrue(windows.last().final)
+        assertEquals(17136f, windows.last().samples.last(), 0f)
+        val source = CTCSource.Package({ error("unexpected open") }, "listen", 1000, 17137)
+        source.checkClip(17137)
+        assertThrows(IllegalArgumentException::class.java) { source.checkClip(17138) }
     }
 
     @Test fun boundedUtterance() {

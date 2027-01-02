@@ -1250,3 +1250,35 @@ extension PlaygroundUITests {
     XCTAssertEqual(preview.label, first)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageCTC() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 CTC fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the CTC fixture first.")
+    app.buttons["Inspect model"].tap()
+    let panel = app.buttons["CTC transcription · listen"]
+    XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+    panel.tap()
+    let transcribe = app.buttons["Transcribe sample"]
+    if !transcribe.isHittable { app.swipeUp() }
+    transcribe.tap()
+    let transcript = app.staticTexts["transcript"]
+    if !transcript.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(transcript.waitForExistence(timeout: 10), app.debugDescription)
+    XCTAssertEqual(transcript.label, "where is my brother now")
+    let run = app.buttons["Stream sample"]
+    if !run.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(run.waitForExistence(timeout: 5), app.debugDescription)
+    run.tap()
+    let final = app.staticTexts["speechFinal"]
+    if !final.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(final.waitForExistence(timeout: 15), app.debugDescription)
+    XCTAssertTrue(final.label.contains("2040 ms"))
+    XCTAssertEqual(app.staticTexts["transcript"].label, "where is my brother now")
+    XCTAssertFalse(app.staticTexts["speechDraft"].exists)
+  }
+}

@@ -143,6 +143,25 @@ final class RunMetricsTests: XCTestCase {
     }
   }
 
+  func testCTCClipLimit() async throws {
+    let clip = CTCSource.package({ throw LabError("Unexpected open") }, "listen", 1000, 17137)
+    XCTAssertNoThrow(try clip.check(17137))
+    XCTAssertThrowsError(try clip.check(17138))
+    for rate in [16000, 44100, 48000] {
+      let (blocks, source) = SpeechStream.Blocks.makeStream()
+      let (windows, output) = SpeechStream.Windows.makeStream()
+      source.yield(Array(repeating: 0, count: rate * 2))
+      source.finish()
+      try await SpeechStream.collect(blocks, rate: rate, maxSamples: 17_137, into: output)
+      var frames: Int64?
+      for try await window in windows {
+        XCTAssertTrue(window.final)
+        frames = try window.waveform().shape[1]
+      }
+      XCTAssertTrue((17136...17137).contains(try XCTUnwrap(frames)))
+    }
+  }
+
   func testSpeechWindows() async throws {
     let (blocks, source) = SpeechStream.Blocks.makeStream()
     let (windows, output) = SpeechStream.Windows.makeStream()

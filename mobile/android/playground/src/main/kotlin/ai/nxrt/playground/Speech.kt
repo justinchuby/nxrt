@@ -1,6 +1,8 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.Model
+import ai.nxrt.CTCModel
 import ai.nxrt.Tensor
 import android.content.Context
 import android.media.AudioFormat
@@ -88,13 +90,36 @@ internal class SpeechTiming(
 
 private class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
 
-private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, host: ai.nxrt.ConcurrencyLimiter): Transcript {
+internal sealed class CTCSource(val maxSamples: Int) {
+    class Catalog(val pin: HubArtifact, val root: File) : CTCSource(160000)
+    class Package(val resolve: () -> File, val entry: String?, val limit: Long, cap: Int) : CTCSource(cap)
+
+    fun open() = when (this) {
+        is Catalog -> pin.open(root)
+        is Package -> resolve()
+    }
+
+    fun checkClip(samples: Long) {
+        require(samples <= maxSamples) { "This entry accepts up to $maxSamples samples. Choose a shorter recording." }
+    }
+}
+
+internal suspend fun <T> Context.withRecognizer(source: CTCSource, file: File, host: ai.nxrt.ConcurrencyLimiter,
+                                                block: suspend (CTCModel) -> T): T = when (source) {
+    is CTCSource.Package -> Model.withInspected(file.absolutePath, source.limit, host) {
+        block(it.prepareCTC(source.entry))
+    }
+    is CTCSource.Catalog -> withCTC(file, host, block)
+}
+
+private suspend fun Context.transcribe(uri: Uri?, source: CTCSource, host: ai.nxrt.ConcurrencyLimiter): Transcript {
     val start = elapsedRealtimeNanos()
     val signal = waveform(uri)
-    val model = pin.open(root)
+    source.checkClip(signal.shape[1])
+    val model = source.open()
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
-    val (text, prepared, recognized) = withCTC(model, host) { recognizer ->
+    val (text, prepared, recognized) = withRecognizer(source, model, host) { recognizer ->
         val prepared = elapsedRealtimeNanos()
         currentCoroutineContext().ensureActive()
         val text = recognizer.transcribe(signal, 16000)
@@ -105,21 +130,22 @@ private suspend fun Context.transcribe(uri: Uri?, pin: HubArtifact, root: File, 
         recognized - prepared, elapsedRealtimeNanos() - recognized))
 }
 
-internal inline fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter, block: (ai.nxrt.CTCModel) -> T): T {
+internal suspend fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter,
+                                         block: suspend (CTCModel) -> T): T = withContext(Dispatchers.IO) {
     val folder = Stage.assemble("nemo/ctc.json", listOf(graph to "model.onnx"))
     try {
         for ((asset, name) in listOf("nemo_features.onnx.textproto" to "features.onnx.textproto",
                                      "nemo_tokens.txt" to "tokens.txt")) {
             assets.open(asset).use { java.nio.file.Files.copy(it, folder.resolve(name).toPath()) }
         }
-        return ai.nxrt.Model.inspect(folder.absolutePath, 30_000_000, host).use { block(it.prepareCTC()) }
+        Model.withInspected(folder.absolutePath, 30_000_000, host) { block(it.prepareCTC()) }
     } finally {
         folder.deleteRecursively()
     }
 }
 
 @Composable
-internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun SpeechLab(source: CTCSource, lifecycle: Lifecycle, idle: Boolean,
                       openStory: ((String) -> Unit)?, openTicket: ((String) -> Unit)?,
                       start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
@@ -149,7 +175,7 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
             recording = currentCoroutineContext().job
             try {
                 lifecycle.withResumed { Unit }
-                context.streamSpeech(pin, root, host, sample, stop, ready = {
+                context.streamSpeech(source, host, sample, stop, ready = {
                     finish = stop
                     draft = if (sample) "Streaming sample…" else "Listening…"
                 }) { text, samples, final ->
@@ -170,17 +196,17 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     fun predict(uri: Uri?) {
         start {
             transcript = null
-            transcript = withContext(Dispatchers.IO) { context.transcribe(uri, pin, root, host) }
+            transcript = withContext(Dispatchers.IO) { context.transcribe(uri, source, host) }
         }
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) predict(uri)
     }
-    Text("English transcription · CPU", style = MaterialTheme.typography.titleMedium)
-    Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Recordings stay on this device.")
+    Text(if (source is CTCSource.Catalog) "English transcription · CPU" else "Speech recognition", style = MaterialTheme.typography.titleMedium)
+    Text("Mono 16 kHz PCM16 WAV · 1600–${source.maxSamples} samples. Recordings stay on this device.")
     Button({ predict(null) }, enabled = idle) { Text("Transcribe sample") }
     OutlinedButton({ picker.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Choose WAV") }
-    Text("Live English · up to 10 seconds. Each draft can change. Audio stays in memory.")
+    Text("Each draft reprocesses the whole utterance. Recording stops at ${source.maxSamples / 16000.0} seconds.")
     if (recording == null) {
         OutlinedButton({ stream(true) }, enabled = idle) { Text("Stream sample") }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {

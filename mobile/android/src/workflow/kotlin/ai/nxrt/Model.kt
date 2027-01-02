@@ -88,12 +88,16 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         companion object { val validSeeds = 1L..2_147_483_646L }
     }
 
+    /** One complete PCM clip per call. The model does not retain a streaming prefix. */
+    data class CTCCapability(val sampleRate: Long, val maxSamples: Long)
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
                           val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
                           val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null,
                           val entailment: EntailmentCapability? = null,
-                          val seededNormal: SeededNormalCapability? = null)
+                          val seededNormal: SeededNormalCapability? = null,
+                          val ctc: CTCCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -148,6 +152,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 SeededNormalCapability(port(io.getJSONObject("noise"), "noise"), port(io.getJSONObject("sample"), "sample"))
             } else null
+            val ctc = if (contract == "pkg.nxrt.speech.ctc" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                CTCCapability(io.getLong("sample_rate"), io.getLong("max_samples"))
+            } else null
             val entailment = if (contract == "pkg.nxrt.text.entailment" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -163,7 +172,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -291,7 +300,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareEntailment(entry: String? = null) = EntailmentModel(prepareTensors(entry = entry, contract = "pkg.nxrt.text.entailment"))
 
-    fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
+    fun prepareCTC(entry: String? = null) = CTCModel(prepareTensors(entry = entry, contract = "pkg.nxrt.speech.ctc"))
 
     fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
 

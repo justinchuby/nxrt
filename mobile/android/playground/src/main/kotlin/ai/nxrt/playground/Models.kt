@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -920,14 +920,14 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     storyPrompt = text
                 }
             }
-            if (slot.source == speech.url.toString()) {
-                val openTicket: ((String) -> Unit)? = items.find { requested == null && it.source == decision.model.url.toString() }?.let { destination ->
-                    { text ->
-                        select(destination)
-                        ticket = text
-                    }
+            val openTicket: ((String) -> Unit)? = items.find { requested == null && it.source == decision.model.url.toString() }?.let { destination ->
+                { text ->
+                    select(destination)
+                    ticket = text
                 }
-                key(slot.root) { SpeechLab(speech, slot.root, lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
+            }
+            if (slot.source == speech.url.toString()) {
+                key(slot.root) { SpeechLab(CTCSource.Catalog(speech, slot.root), lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
             }
             if (slot.source == kolam.url.toString()) {
                 key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
@@ -965,7 +965,20 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         val synthesis = item.synthesis
                         val entailment = item.entailment
                         val sampler = item.seededNormal
-                        if (sampler != null) {
+                        val ctc = item.ctc
+                        if (ctc != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("CTC transcription · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) {
+                                if (ctc.sampleRate == 16000L && ctc.maxSamples >= 1600) {
+                                    val source = CTCSource.Package(slot::open, item.entry, modelLimit,
+                                        minOf(ctc.maxSamples, 160000L).toInt())
+                                    SpeechLab(source, lifecycle, idle, openStory, openTicket) { useModel(slot, it) }
+                                } else Text("This entry declares ${ctc.sampleRate} Hz and ${ctc.maxSamples} samples. Playground needs 16 kHz and at least 1600 samples.")
+                            }
+                        } else if (sampler != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Seeded sampling · ${item.entry ?: "Default"}")
