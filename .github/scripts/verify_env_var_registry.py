@@ -323,24 +323,31 @@ def repository_sources(repo: Path) -> dict[Path, str]:
     return sources
 
 
-def manifest_keys(data: dict) -> tuple[set[Read], set[Read]]:
-    def key(name: str, owner: str, scope: str) -> Read:
-        if not re.fullmatch(NAME, name) or not re.fullmatch(r"[a-z0-9-]+", owner):
-            raise ValueError(f"{name!r} in {owner!r}: use a prefixed env name and owning package")
-        if scope not in {"runtime", "experiment"}:
-            raise ValueError(f"{name} in {owner}: scope must be 'runtime' or 'experiment'")
-        return name, owner, scope
+def registration_key(name: str, owner: str, scope: str) -> Read:
+    if not re.fullmatch(NAME, name) or not re.fullmatch(r"[a-z0-9-]+", owner):
+        raise ValueError(f"{name!r} in {owner!r}: use a prefixed env name and owning package")
+    if scope not in {"runtime", "experiment"}:
+        raise ValueError(f"{name} in {owner}: scope must be 'runtime' or 'experiment'")
+    return name, owner, scope
 
+
+def legacy_keys(data: dict) -> set[Read]:
+    """The base revision contributes only its historical inventory."""
     legacy: set[Read] = set()
-    registered: set[Read] = set()
     for owner, names in data["legacy"].items():
         for name in names:
-            entry = key(name, owner, "runtime")
+            entry = registration_key(name, owner, "runtime")
             if entry in legacy:
                 raise ValueError(f"{name} in {owner}: duplicate legacy entry")
             legacy.add(entry)
+    return legacy
+
+
+def manifest_keys(data: dict) -> tuple[set[Read], set[Read]]:
+    legacy = legacy_keys(data)
+    registered: set[Read] = set()
     for row in data["registered"]:
-        entry = key(row["name"], row["owner"], row["scope"])
+        entry = registration_key(row["name"], row["owner"], row["scope"])
         if entry in legacy or entry in registered:
             raise ValueError(f"{entry[0]} in {entry[1]}: duplicate registration; keep only one entry")
         fields = ["purpose", "default"]
@@ -388,7 +395,7 @@ def verify_registry(repo: Path, base: str | None) -> int:
         legacy, registered = manifest_keys(json.loads((repo / REGISTRY).read_text(encoding="utf-8")))
         base_legacy = None
         if base and git(repo, "ls-tree", "--name-only", base, "--", REGISTRY):
-            base_legacy, _ = manifest_keys(json.loads(git(repo, "show", f"{base}:{REGISTRY}")))
+            base_legacy = legacy_keys(json.loads(git(repo, "show", f"{base}:{REGISTRY}")))
         reads = collect_reads(repository_sources(repo))
         errors = registry_errors(reads, legacy, registered, base_legacy)
     except (OSError, ValueError, KeyError, TypeError, SyntaxError, subprocess.CalledProcessError) as error:
