@@ -345,6 +345,46 @@ For [oriented RGB images](catalog/workflows/mobilenet/rgb.json), call
 rank order. Dynamic callers can also request `canvas` and `labels` when
 declared. See the [label and geometry rules](catalog/README.md#two-stage-image-inference).
 
+## Use a packaged photo workflow
+
+Under **Models**, install a local or Hub `.nxrtpackage`, choose **Inspect model**
+and expand **Photo workflow** for the desired entry. Try the sample or choose
+a photo. Classification also supports the camera. The package defines canvas
+geometry and preprocessing. Playground displays RGB canvases up to 4096 pixels
+per side. The foreground view switches between overlay, mask and aligned image.
+
+Both SDKs expose `descriptor.imageTask` after inspection. A classifier must
+declare both canvas geometry and label data. A foreground interface needs
+canvas geometry. A classifier that takes an already prepared tensor stays
+available through `classify`. A matching declaration still requires successful
+preparation. Pass the selected entry explicitly when a package has multiple
+interfaces of the same type.
+
+```swift
+let classifier = try await model.prepareClassifier(entry: descriptor.entry)
+let prediction = try await classifier.classifyImage(rgb)
+```
+
+```kotlin
+val classifier = model.prepareClassifier(entry = descriptor.entry)
+val prediction = classifier.classifyImage(rgb)
+```
+
+For foreground segmentation, select the entry with `prepareForeground` and
+call `segmentAligned(rgb)`. Each preparation uses a fresh inspection.
+
+To exercise these paths offline, place the pinned MobileNet and U²-NetP
+graphs in a temporary directory as `mobilenet.onnx` and `u2netp.onnx`.
+Run `python3 mobile/native/vision_fixture.py "$work"` with that directory.
+Copy both generated packages into `vision-fixtures` in the Playground cache.
+Run `DownloadTests/testPackageVision` on iOS Simulator or
+`PlaygroundTest#packageVision` with `-e vision true` on Android.
+For the optional photo UI test, use a clean simulator and stage the generated
+MobileNet package as `local.nxrtpackage` in a new `ModelLab-<uuid>` folder
+under Application Support or Android no_backup. Set its `title` file to
+`00 Vision fixture`. Run `PlaygroundUITests/testPackagePhoto` or
+`PlaygroundTest#packagePhoto` with `-e visionUI true` on Android.
+
 ## Segment a foreground
 
 The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)

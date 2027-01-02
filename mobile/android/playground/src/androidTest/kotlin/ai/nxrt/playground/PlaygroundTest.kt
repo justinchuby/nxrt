@@ -263,6 +263,56 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun packagePhoto() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("visionUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Vision fixture", substring = true)
+        tap("Inspect model")
+        tap("Photo workflow · photo · pkg.nxrt.classification")
+        ui.onNodeWithText("Photo workflow · tensor_only · pkg.nxrt.classification").assertDoesNotExist()
+        tap("Try sample photo")
+        ui.waitUntil(10000) {
+            val cat = hasText("cat", substring = true) or hasText("tabby", substring = true)
+            ui.onAllNodes(hasTestTag("photoLabels") and cat).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test fun packageVision() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "vision-fixtures")
+        val photo = runBlocking { context.photo(null, lab = false) }
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
+            for (name in listOf("mobilenet", "u2netp")) {
+                val path = File(root, "$name.nxrtpackage")
+                val item = ai.nxrt.Model.inspect(path.absolutePath, 20000000L, host).use { model ->
+                    if (name == "mobilenet") {
+                        val raw = model.descriptors.single { it.entry == "tensor_only" }
+                        assertEquals("needs_preparation", raw.status)
+                        assertNull(raw.imageTask)
+                    }
+                    model.descriptors.single { it.imageTask != null }
+                }
+                assertEquals("photo", item.entry)
+                val source = VisionSource.Package({ path }, item.entry, 20000000L)
+                when (checkNotNull(item.imageTask)) {
+                    ai.nxrt.Model.ImageTask.CLASSIFICATION -> context.withClassifier(source, host) {
+                        assertEquals("mobilenet", name)
+                        val (preview, prediction) = it.predict(photo)
+                        assertEquals(224, preview.width)
+                        check("cat" in prediction.subject || prediction.subject == "tabby") { prediction.labels }
+                    }
+                    ai.nxrt.Model.ImageTask.FOREGROUND -> {
+                        assertEquals("u2netp", name)
+                        val result = runBlocking { segment(photo, source, host) }
+                        assertEquals(320, result.mask.width)
+                        assertTrue(result.percent in 1..99)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun packageSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

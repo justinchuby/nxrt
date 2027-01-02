@@ -18,6 +18,7 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalView
+import androidx.compose.ui.platform.testTag
 import androidx.compose.ui.unit.dp
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.findViewTreeLifecycleOwner
@@ -122,6 +123,10 @@ internal suspend fun Context.normalized(bitmap: Bitmap, host: ai.nxrt.Concurrenc
 }
 
 private fun Tensor.bitmap(): Bitmap {
+    require(dtype == 2 && shape.size == 4 && shape[0] == 1L && shape[3] == 3L &&
+        shape[1] in 1L..4096L && shape[2] in 1L..4096L && shape[1] * shape[2] * 3 == data.size.toLong()) {
+        "Expected an RGB canvas up to 4096 pixels per side."
+    }
     val width = shape[2].toInt()
     val height = shape[1].toInt()
     fun channel(index: Int) = data[index].toInt() and 255
@@ -129,6 +134,19 @@ private fun Tensor.bitmap(): Bitmap {
         Color.rgb(channel(3 * i), channel(3 * i + 1), channel(3 * i + 2))
     }
     return Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888)
+}
+
+internal sealed interface VisionSource {
+    class Catalog(val pin: HubArtifact, val root: File) : VisionSource
+    class Package(val open: () -> File, val entry: String?, val limit: Long) : VisionSource
+}
+
+internal inline fun <T> Context.withClassifier(source: VisionSource, host: ai.nxrt.ConcurrencyLimiter,
+                                                run: (ClassificationModel) -> T): T = when (source) {
+    is VisionSource.Catalog -> withClassifier(source.pin.open(source.root), host, run)
+    is VisionSource.Package -> Model.inspect(source.open().absolutePath, source.limit, host).use {
+        run(it.prepareClassifier(source.entry))
+    }
 }
 
 internal inline fun <T> Context.withClassifier(graph: File, host: ai.nxrt.ConcurrencyLimiter, run: (ClassificationModel) -> T): T {
@@ -152,7 +170,7 @@ internal fun ClassificationModel.predict(bitmap: Bitmap): Pair<Bitmap, Predictio
 }
 
 @Composable
-internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun PhotoLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
                       openStory: ((String) -> Unit)?, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     var result by remember { mutableStateOf<Pair<Bitmap, Prediction>?>(null) }
@@ -163,7 +181,7 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
             result = withContext(Dispatchers.IO) {
                 val bitmap = context.photo(uri, lab = false)
                 ensureActive()
-                context.withClassifier(pin.open(root), host) { it.predict(bitmap) }
+                context.withClassifier(source, host) { it.predict(bitmap) }
             }
         }
     }
@@ -180,8 +198,7 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
             try {
                 // Permission results can arrive before the activity resumes.
                 lifecycle.withResumed { Unit }
-                val model = withContext(Dispatchers.IO) { pin.open(root) }
-                context.liveCamera(owner, model, host) { frame, prediction ->
+                context.liveCamera(owner, source, host) { frame, prediction ->
                     result = frame to prediction
                     count++
                 }
@@ -204,7 +221,7 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
     }
     val picker = rememberLauncherForActivityResult(PickVisualMedia()) { uri -> if (uri != null) predict(uri) }
     Text("Classify a photo · CPU", style = MaterialTheme.typography.titleMedium)
-    Text("Only the center square is classified. Photos stay on this device.")
+    Text("The workflow sets the image crop and scale. Photos stay on this device.")
     Button({ predict(null) }, enabled = idle) { Text("Try sample photo") }
     OutlinedButton({ picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }, enabled = idle) {
         Text("Choose photo")
@@ -219,7 +236,7 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
     }
     if (denied) Text("Camera permission denied. Allow camera access in Settings or choose a photo.")
     result?.let { (preview, prediction) ->
-        Text(prediction.labels)
+        Text(prediction.labels, Modifier.testTag("photoLabels"))
         if (cameraJob != null) {
             Text("Frames stay on this device and are discarded when you stop.")
         } else if (openStory != null) {
@@ -233,17 +250,24 @@ internal fun PhotoLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: 
     }
 }
 
-private data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
+internal data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
 
-private suspend fun segment(source: Bitmap, model: File, host: ai.nxrt.ConcurrencyLimiter): Segmentation {
+internal suspend fun segment(source: Bitmap, model: VisionSource, host: ai.nxrt.ConcurrencyLimiter): Segmentation {
     currentCoroutineContext().ensureActive()
-    val output = Stage.withModel("u2netp", model, maxLoadBytes = 5_000_000, admission = host) {
-        it.prepareForeground().segmentAligned(source.input())
+    val output = when (model) {
+        is VisionSource.Catalog -> Stage.withModel("u2netp", model.pin.open(model.root),
+            maxLoadBytes = 5_000_000, admission = host) { it.prepareForeground().segmentAligned(source.input()) }
+        is VisionSource.Package -> Model.inspect(model.open().absolutePath, model.limit, host).use {
+            it.prepareForeground(model.entry).segmentAligned(source.input())
+        }
     }
     currentCoroutineContext().ensureActive()
     val photo = output.canvas.bitmap()
     val scores = output.mask.toFloatArray()
     val count = scores.size
+    require(count == photo.width * photo.height && scores.all { it in 0f..1f }) {
+        "Expected one foreground probability per pixel."
+    }
     val pixels = IntArray(count)
     photo.getPixels(pixels, 0, photo.width, 0, 0, photo.width, photo.height)
     val mask = IntArray(count)
@@ -262,7 +286,7 @@ private suspend fun segment(source: Bitmap, model: File, host: ai.nxrt.Concurren
 }
 
 @Composable
-internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
                         start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
@@ -272,7 +296,7 @@ internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle
         result = null
         mode = 0
         val prediction = withContext(Dispatchers.IO) {
-            segment(context.photo(uri, lab = false), pin.open(root), host)
+            segment(context.photo(uri, lab = false), source, host)
         }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) result = prediction
     }
@@ -289,7 +313,7 @@ internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle
         Text("Choose photo to segment")
     }
     result?.let {
-        Text("Foreground · ${it.percent}% of padded frame")
+        Text("Foreground · ${it.percent}% of model canvas")
         val labels = listOf("Overlay", "Mask", "Original")
         Image(listOf(it.overlay, it.mask, it.photo)[mode].asImageBitmap(), labels[mode], Modifier.size(280.dp))
         TextButton({ mode = (mode + 1) % 3 }) { Text("Show ${labels[(mode + 1) % 3].lowercase(Locale.ROOT)}") }

@@ -15,7 +15,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
-import java.io.File
 import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
@@ -30,7 +29,7 @@ private fun ImageProxy.orientedFrame(): Bitmap {
 }
 
 /** Keep one prepared classification workflow alive for the capture. */
-internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: File, host: ConcurrencyLimiter,
+internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: VisionSource, host: ConcurrencyLimiter,
                                         show: (Bitmap, Prediction) -> Unit) {
     val provider = withContext(Dispatchers.IO) {
         ProcessCameraProvider.getInstance(this@liveCamera).get(10, TimeUnit.SECONDS)
