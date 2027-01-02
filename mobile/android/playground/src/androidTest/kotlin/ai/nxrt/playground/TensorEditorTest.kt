@@ -159,6 +159,11 @@ class TensorEditorTest {
                 val model = owner.prepareTensors(entry = descriptor.entry)
                 val outputs = model.run(feeds, form.ports.outputs.keys.sorted())
                 check(outputs.size == 13)
+                val subset = model.run(feeds, listOf("out_u64", "out_half"))
+                check(subset.keys == setOf("out_half", "out_u64"))
+                for (name in listOf("half", "u64")) {
+                    check(subset.getValue("out_$name").data.contentEquals(feeds.getValue(name).data))
+                }
                 for ((name, input) in feeds) {
                     val output = outputs.getValue("out_$name")
                     check(output.dtype == input.dtype && output.data.contentEquals(input.data))

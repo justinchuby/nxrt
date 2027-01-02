@@ -1186,7 +1186,18 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
     XCTAssertTrue(result.label.contains("history [1, 2, 1]"))
     XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
-    guard result.label.contains("logits [1, 1, 6]") else { return }
+    let history = app.switches["workflowOutput.history"].firstMatch
+    let logits = app.switches["workflowOutput.logits"].firstMatch
+    let control = CGVector(dx: 0.92, dy: 0.5)
+    history.coordinate(withNormalizedOffset: control).tap()
+    XCTAssertTrue(result.waitForNonExistence(timeout: 3))
+    logits.coordinate(withNormalizedOffset: control).tap()
+    XCTAssertFalse(app.buttons["Run tensor workflow"].isEnabled)
+    logits.coordinate(withNormalizedOffset: control).tap()
+    try tap("Run tensor workflow")
+    XCTAssertTrue(result.waitForExistence(timeout: 8))
+    XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
+    XCTAssertFalse(result.label.contains("history ["))
     app.swipeDown()
     try tap("Delete from Models", up: false)
     XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 8))

@@ -1144,7 +1144,10 @@ To test the lower-level tensor editor, return to the bundled text example.
 Expand **Tensor workflow · step · nxrt.tensor** and choose **Run tensor workflow**.
 With the default sizes, the result includes `history [1, 2, 1]` and
 `logits [1, 1, 6]`. These names come from the package's public program ports.
-The graph editor separately exposes the default graph's own ports.
+Turn off **Return history** and run again to request only `logits` from the SDK.
+Selecting fewer outputs limits the tensors returned to the app. The program
+may still compute intermediate values or update state. Select at least one
+output to run. The graph editor separately exposes the default graph's own ports.
 
 For other installed packages, inspection lists the tensor entries exposed by
 the SDK. Named dimensions share a size across inputs. Unnamed dimensions

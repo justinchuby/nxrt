@@ -1666,6 +1666,11 @@ private struct WorkflowEditor: View {
   @Environment(\.scenePhase) private var phase
   @State private var media: [String: Tensor] = [:]
   @State private var sizes: [WorkflowForm.Axis: String] = [:]
+  @State private var excluded: Set<String> = []
+
+  private var requested: [String] {
+    form.ports.outputs.keys.filter { !excluded.contains($0) }.sorted()
+  }
   @State private var edits: [String: String] = [:]
   @State private var result = ""
 
@@ -1702,10 +1707,22 @@ private struct WorkflowEditor: View {
         }
       }
       ForEach(form.ports.outputs.keys.sorted(), id: \.self) { name in
-        Text("Output · " + form.label(name, form.ports.outputs[name]!)).font(.caption)
+        let label = form.label(name, form.ports.outputs[name]!)
+        if form.ports.outputs.count > 1 {
+          Toggle("Return " + label, isOn: Binding(
+            get: { !excluded.contains(name) },
+            set: { selected in
+              if selected { excluded.remove(name) } else { excluded.insert(name) }
+              result = ""
+            }))
+            .accessibilityIdentifier("workflowOutput." + name)
+        } else {
+          Text("Output · " + label).font(.caption)
+        }
       }
+      if requested.isEmpty { Text("Select at least one output.").font(.footnote) }
       Button("Run tensor workflow") { start { try await run() } }
-        .disabled(form.ports.outputs.isEmpty)
+        .disabled(requested.isEmpty)
       if !result.isEmpty {
         Text(result).font(.system(.footnote, design: .monospaced))
           .textSelection(.enabled).accessibilityIdentifier("workflowResult")
@@ -1719,7 +1736,7 @@ private struct WorkflowEditor: View {
   @MainActor private func run() async throws {
     result = ""
     let inputs = try form.feeds(edits, sizes, media: media)
-    let names = form.ports.outputs.keys.sorted()
+    let names = requested
     try await Model.withInspected(entry.open(), maxLoadBytes: limit, admission: admission) { owner in
       let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,
                                                  version: descriptor.version)
