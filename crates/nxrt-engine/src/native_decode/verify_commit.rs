@@ -299,12 +299,21 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
     ) -> anyhow::Result<TokenId> {
-        self.greedy_step(
+        match self.greedy_step(
             token_ids,
             past_len,
             step_inputs,
             cpu::NativeCpuForwardPurpose::Generation,
-        )
+        )? {
+            cpu::NativeCpuDecodeResult::Verified(..) => unreachable!("greedy selection requested"),
+            cpu::NativeCpuDecodeResult::Token(tok) => Ok(tok),
+            cpu::NativeCpuDecodeResult::Logits(mut rows) => {
+                let last = rows
+                    .pop()
+                    .context("decode_greedy_with_step_inputs produced no logits row")?;
+                Ok(sample_greedy(&last))
+            }
+        }
     }
 
     pub(crate) fn prefill_mtp_chunk(
@@ -328,7 +337,7 @@ impl NativeDecodeSession {
         past_len: usize,
         step_inputs: &[(String, Tensor)],
         purpose: cpu::NativeCpuForwardPurpose<'_>,
-    ) -> anyhow::Result<TokenId> {
+    ) -> anyhow::Result<cpu::NativeCpuDecodeResult> {
         if let Some(cuda) = &self.cuda {
             cuda.ensure_state_restore_healthy()?;
         }
@@ -345,22 +354,10 @@ impl NativeDecodeSession {
             )?;
         }
         if self.cuda.is_some() || self.cpu_kv.is_some() {
-            let mut rows = self.decode_with_step_inputs(token_ids, past_len, step_inputs)?;
-            let last = rows
-                .pop()
-                .context("decode_greedy_with_step_inputs produced no logits row")?;
-            return Ok(sample_greedy(&last));
+            let rows = self.decode_with_step_inputs(token_ids, past_len, step_inputs)?;
+            return Ok(cpu::NativeCpuDecodeResult::Logits(rows));
         }
-        match self.decode_cpu(token_ids, past_len, true, step_inputs, purpose)? {
-            cpu::NativeCpuDecodeResult::Verified(..) => unreachable!("greedy selection requested"),
-            cpu::NativeCpuDecodeResult::Token(tok) => Ok(tok),
-            cpu::NativeCpuDecodeResult::Logits(mut rows) => {
-                let last = rows
-                    .pop()
-                    .context("decode_greedy_with_step_inputs produced no logits row")?;
-                Ok(sample_greedy(&last))
-            }
-        }
+        self.decode_cpu(token_ids, past_len, true, step_inputs, purpose)
     }
 
     pub(crate) fn has_mtp_hidden_output(&self) -> bool {

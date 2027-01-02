@@ -14,6 +14,7 @@ pub(in super::super) const TOKEN: &str = "__nxrt_selection_id";
 
 #[derive(Default)]
 pub(super) struct Cache {
+    priming: Option<Option<(InferenceSession, Vec<usize>)>>,
     profiles: Vec<(super::verify::Plan, Option<InferenceSession>)>,
 }
 
@@ -206,6 +207,66 @@ pub(in super::super) fn append(g: &mut Graph, port: &str, tail: &Graph) -> anyho
     outputs.extend(tail.outputs().iter().skip(1).map(|v| map[v]));
     g.set_outputs(outputs);
     Ok(())
+}
+
+impl DeviceLogitsSampler {
+    /// Specialize the existing model for cache updates only. The normal
+    /// optimizer removes branches that cannot reach a state output.
+    pub(in super::super) fn priming_profile(
+        &mut self,
+        session: &InferenceSession,
+        is_state: impl Fn(&str) -> bool,
+    ) -> Option<&mut (InferenceSession, Vec<usize>)> {
+        let source = self.source.as_ref()?;
+        let cache = self.transition.get_mut().ok()?;
+        cache
+            .priming
+            .get_or_insert_with(|| {
+                let slots: Vec<_> = session
+                    .outputs()
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, o)| is_state(&o.name).then_some(i))
+                    .collect();
+                if slots.is_empty() || slots.len() == session.outputs().len() {
+                    return None;
+                }
+                let mut graph = source.graph().clone();
+                let outputs = graph
+                    .outputs()
+                    .iter()
+                    .copied()
+                    .filter(|&id| graph.value(id).name.as_deref().is_some_and(&is_state))
+                    .collect();
+                graph.set_outputs(outputs);
+                let s = source
+                    .builder(graph)
+                    .build()
+                    .map_err(|err| {
+                        tracing::debug!(%err, "provider declined cache priming graph");
+                    })
+                    .ok()?;
+                if s.execution_provider_fallback_report().is_some()
+                    || !s.whole_native_graph().is_some_and(|g| {
+                        g.num_nodes() == 1
+                            && g.nodes()
+                                .values()
+                                .all(nxrt_session::plugin_interop::is_plugin_fused_node)
+                    })
+                    || s.outputs().len() != slots.len()
+                    || !s.outputs().iter().zip(&slots).all(|(o, &i)| {
+                        let expected = &session.outputs()[i];
+                        o.name == expected.name
+                            && o.dtype == expected.dtype
+                            && o.shape == expected.shape
+                    })
+                {
+                    return None;
+                }
+                Some((s, slots))
+            })
+            .as_mut()
+    }
 }
 
 fn compile(
@@ -804,6 +865,41 @@ mod tests {
             );
             Ok(session)
         };
+        // Non-contiguous state outputs share a producer with discarded scores.
+        let mut b = GraphBuilder::new(Limits {
+            max_nodes: 16,
+            max_inline_bytes: 1024,
+        });
+        let x = b.input("x", DataType::Float32, static_shape([1, 4]))?;
+        let first = b.ops().unary("Neg", &x)?;
+        let scores = b.ops().unary("Exp", &first)?;
+        let second = b.ops().unary("Abs", &first)?;
+        b.output("first", &first)?;
+        b.output("scores", &scores)?;
+        b.output("second", &second)?;
+        let (builder, source) = options
+            .resources
+            .clone()
+            .with_providers(nxrt_session::ExecutionProviderOrder::new(ep.clone()))
+            .builder()
+            .model_graph(b.finish()?, Arc::default())
+            .with_profile_source()?;
+        let mut session = builder.build()?;
+        let mut sampler = DeviceLogitsSampler::new(ep.clone());
+        sampler.source = Some(source);
+        let (priming, slots) = sampler
+            .priming_profile(&session, |n| n != "scores")
+            .context("expected a state-only plugin graph")?;
+        assert_eq!(slots.as_slice(), &[0, 2]);
+        for sign in [1., -1.] {
+            let x = Tensor::from_f32(&[1, 4], &[sign, -sign, 0., 3.])?;
+            let full = session.run(&[("x", &x)])?;
+            let compact = priming.run(&[("x", &x)])?;
+            assert_eq!(compact.len(), 2);
+            for (actual, &i) in compact.iter().zip(slots.iter()) {
+                assert_eq!(actual.to_vec_f32(), full[i].to_vec_f32());
+            }
+        }
         check(prepare)
     }
 }

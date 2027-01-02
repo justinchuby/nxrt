@@ -349,6 +349,7 @@ impl NativeDecodeSession {
                     && pipeline.accepts_state_counts(bound.len(), self.kv_inputs.len()),
             )
         });
+        let mut state_only = false;
         let mut selection = selection;
         let run_result: anyhow::Result<_> = if let Some(mut outputs) = prepared {
             // Preserve checkpoint owners. A staged forward used disjoint
@@ -416,38 +417,66 @@ impl NativeDecodeSession {
                             let mut profile = &mut self.session;
                             let extra;
                             let mut feeds = bindings.as_slice();
-                            if logits_rows == sequence_rows
-                                && self.fixed_pipeline.is_none()
-                                && let Some(sampler) = self.device_sampler.as_mut()
-                                && let Some((joined, result, args)) = sampler.transition(
-                                    profile,
-                                    &self.logits,
-                                    selection,
+                            let output_count = profile.outputs().len();
+                            let mut projection = None;
+                            let projected_slots;
+                            let mut bound = bound_slots.as_slice();
+                            let admits = |sibling: &nxrt_session::InferenceSession| {
+                                self.state_bindings.admits_sibling(
+                                    sibling,
+                                    self.step_inputs
+                                        .iter()
+                                        .find(|b| b.source == NativeStepInputSource::PositionIds)
+                                        .map(|b| b.name.as_str()),
                                     sequence_rows,
-                                    |sibling| {
-                                        self.state_bindings.admits_sibling(
-                                            sibling,
-                                            self.step_inputs
-                                                .iter()
-                                                .find(|b| {
-                                                    b.source == NativeStepInputSource::PositionIds
-                                                })
-                                                .map(|b| b.name.as_str()),
-                                            sequence_rows,
-                                        )
-                                    },
-                                )?
+                                )
+                            };
+                            if self.fixed_pipeline.is_none()
+                                && let Some(sampler) = self.device_sampler.as_mut()
                             {
-                                profile = joined;
-                                selection = result;
-                                extra = args;
-                                if !extra.is_empty() {
-                                    profile_inputs = bindings.clone();
-                                    profile_inputs.extend(extra.iter().map(|(name, t)| (*name, t)));
-                                    feeds = &profile_inputs;
+                                if matches!(purpose, NativeCpuForwardPurpose::MtpPrefill) {
+                                    if let Some((priming, slots)) = sampler
+                                        .priming_profile(profile, |name| {
+                                            self.present_to_past.contains_key(name)
+                                        })
+                                        && admits(priming)
+                                    {
+                                        projected_slots = slots
+                                            .iter()
+                                            .map(|&i| {
+                                                bound_slots.get(i).copied().unwrap_or(usize::MAX)
+                                            })
+                                            .collect::<Vec<_>>();
+                                        bound = &projected_slots;
+                                        profile_inputs = bindings.clone();
+                                        profile_inputs.retain(|(name, _)| {
+                                            priming.inputs().iter().any(|m| m.name == *name)
+                                        });
+                                        feeds = &profile_inputs;
+                                        profile = priming;
+                                        projection = Some(slots);
+                                    }
+                                } else if logits_rows == sequence_rows
+                                    && let Some((joined, result, args)) = sampler.transition(
+                                        profile,
+                                        &self.logits,
+                                        selection,
+                                        sequence_rows,
+                                        admits,
+                                    )?
+                                {
+                                    profile = joined;
+                                    selection = result;
+                                    extra = args;
+                                    if !extra.is_empty() {
+                                        profile_inputs = bindings.clone();
+                                        profile_inputs
+                                            .extend(extra.iter().map(|(name, t)| (*name, t)));
+                                        feeds = &profile_inputs;
+                                    }
                                 }
                             }
-                            return Self::run_with_shared_state(
+                            let outputs = Self::run_with_shared_state(
                                 profile,
                                 feeds,
                                 allocator,
@@ -471,11 +500,26 @@ impl NativeDecodeSession {
                                 total_len,
                                 shared_pool,
                                 &mut states,
-                                &bound_slots,
+                                bound,
                                 self.fixed_pipeline
                                     .as_deref_mut()
                                     .filter(|_| invocation.as_ref().is_some_and(|call| call.split)),
+                            )?;
+                            let Some(slots) = projection else {
+                                return Ok(outputs);
+                            };
+                            anyhow::ensure!(
+                                outputs.len() == slots.len(),
+                                "priming output count mismatch"
                             );
+                            // Restore source output indices, including omitted slots for aliased writes.
+                            let mut full: nxrt_session::DeviceBindingOutputs =
+                                (0..output_count).map(|_| None).collect();
+                            for (&slot, tensor) in slots.iter().zip(outputs) {
+                                full[slot] = tensor;
+                            }
+                            state_only = true;
+                            return Ok(full);
                         }
                         if !states.is_empty() {
                             let mut external: Vec<_> = states
@@ -539,6 +583,9 @@ impl NativeDecodeSession {
         let mut tap_features_tensor: Option<Tensor> = None;
         let compressed_state_enabled = !self.compressed_state.is_empty();
         for (slot, (metadata, tensor)) in self.session.outputs().iter().zip(outputs).enumerate() {
+            if state_only && !self.present_to_past.contains_key(&metadata.name) {
+                continue;
+            }
             let Some(tensor) = tensor else {
                 let (past, _, owner) = bound_slots
                     .get(slot)
@@ -780,13 +827,17 @@ impl NativeDecodeSession {
             }
         }
         let conditioning_row = padded_tokens.is_some().then_some(valid_rows - 1);
-        let (result, conditioning) = self.prepare_cpu_logits_and_hidden_with_selection_at_row(
-            logits,
-            hidden,
-            selection,
-            purpose,
-            conditioning_row,
-        )?;
+        let (result, conditioning) = if state_only {
+            (NativeCpuDecodeResult::Logits(LogitsBatch::empty()), None)
+        } else {
+            self.prepare_cpu_logits_and_hidden_with_selection_at_row(
+                logits,
+                hidden,
+                selection,
+                purpose,
+                conditioning_row,
+            )?
+        };
         drop(fetch_span);
 
         let _kv_span = nxrt_tracer::prof_span!("native.kv_update");
