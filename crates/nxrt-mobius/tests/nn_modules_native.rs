@@ -1705,3 +1705,73 @@ fn packed_linear_keeps_bias_through_native_cpu_streaming() {
         [33., 30.]
     );
 }
+
+#[test]
+fn packed_draft_scorer_selects_strided_bf16_rows_before_rescoring() {
+    use nxrt_mobius::nn::DraftProjection;
+    let full = Linear::new(
+        Parameter::new(TensorBinding {
+            name: "full".into(),
+            storage_dtype: DataType::BFloat16,
+            storage_shape: vec![5, 128],
+            logical_shape: vec![5, 128],
+            packed_format: None,
+        }),
+        None,
+        DataType::Float32,
+    )
+    .unwrap();
+    let scorer = Parameter::new(TensorBinding {
+        name: "coarse".into(),
+        storage_dtype: DataType::Uint8,
+        storage_shape: vec![90],
+        logical_shape: vec![5, 128],
+        packed_format: Some("gguf:q1_0".into()),
+    });
+    let head = DraftProjection::full(full)
+        .with_strided_buckets(scorer, 2)
+        .unwrap();
+    let mut builder = GraphBuilder::new(Limits {
+        max_nodes: 64,
+        max_inline_bytes: 1024,
+    });
+    let x = builder
+        .input("x", DataType::Float32, static_shape([1, 2, 128]))
+        .unwrap();
+    let y = head.forward(&mut builder.ops(), x).unwrap();
+    builder.output("y", &y).unwrap();
+    let mut graph = builder.finish_component().unwrap().into_parts().0;
+    let mut packed = vec![];
+    for scale in [1., 2., 3., 2., 1.] {
+        packed.extend(half::f16::from_f32(scale).to_le_bytes());
+        packed.extend([255u8; 16]);
+    }
+    let mut dense = vec![];
+    for weight in [5., 4., 3., 2., 1.] {
+        dense.extend(half::bf16::from_f32(weight).to_le_bytes().repeat(128));
+    }
+    for id in graph.initializers().keys().copied().collect::<Vec<_>>() {
+        let tensor = match graph.value(id).name.as_deref() {
+            Some("full") => {
+                nxrt_ir::TensorData::from_raw(DataType::BFloat16, vec![5, 128], dense.clone())
+            }
+            Some("coarse") => {
+                nxrt_ir::TensorData::from_raw(DataType::Uint8, vec![90], packed.clone())
+            }
+            _ => continue,
+        };
+        graph.set_initializer(id, WeightRef::Inline(Arc::new(tensor)));
+    }
+    let mut session = InferenceSession::from_graph(quality::checked(graph)).unwrap();
+    let mut input = vec![0.; 256];
+    input[0] = 1.;
+    input[128] = -1.;
+    let input = Tensor::from_f32(&[1, 2, 128], &input).unwrap();
+    let logits = session.run(&[("x", &input)]).unwrap()[0].to_vec_f32();
+    let mask = f32::MIN;
+    // Positive row chooses 2 and 1. Negative row ties break to 0 and 1.
+    assert_eq!(
+        logits,
+        [mask, 4., 3., mask, mask, -5., -4., mask, mask, mask]
+    );
+}

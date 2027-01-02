@@ -320,6 +320,16 @@ chunks, including all eight state tensors. See
 [the reproducible reference](tests/fixtures/qwen4/PROVENANCE.md). The Task test
 also checks the committed independent arrays on ordinary Cargo runs.
 
+An MTP source can opt into strided draft scoring by supplying both the
+integer metadata field `qwen4exp.nextn.draft_bucket_count` and the tensor
+`nextn.draft_scorer.weight` with logical shape [vocabulary, hidden].
+These are NXRT extensions. The count must be between one and the vocabulary
+size. A plain unpacked output matrix supplies the original rows for rescoring.
+The scorer may use a packed format such as Q1_0. The importer retains both
+original tensors and delegates the proposal graph to Mobius. The trunk
+continues to use its full projection. See the
+[artifact preparation and measurements](../../docs/benchmarks/device-verification.md#explicit-strided-draft-projection).
+
 Canonical state carries actual I64/nonzero seeds and bounded whole replacement;
 Native Engine tests cover cached execution, original-mapping ownership and
 cancellation after a real forward with healthy retry. Hub tests cover a missing
