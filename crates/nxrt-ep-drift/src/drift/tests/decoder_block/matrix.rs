@@ -916,3 +916,104 @@ fn metal_channel_scatter_reads_shared_indices_and_distinct_updates() -> anyhow::
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_channel_scatter_scans_sparse_tiles_in_index_order() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId};
+    let device = metal_device()?;
+    let len = 67;
+    // The narrower row uses the regular scan. The wider one spans the
+    // grid boundary and ends with a partially occupied grid row.
+    for width in [512, 2176] {
+        for reduction in ["none", "add", "mul", "min", "max"] {
+            for rows in [1, 2] {
+                let mut builder = device.builder()?;
+                let data = Tensor::new([1, 1, 2, width as i32], Scalar::F32)?;
+                let inputs = [
+                    builder.input(data)?,
+                    builder.input(Tensor::new(
+                        [1, 1, 1, (2 * rows * len) as i32],
+                        Scalar::I32,
+                    )?)?,
+                    builder.input(Tensor::new([1, 1, 2, len as i32], Scalar::F32)?)?,
+                ];
+                let mut node = Node::new(NodeId(0), "ScatterElements", Vec::new(), Vec::new());
+                node.attributes.insert("axis".into(), Attribute::Int(-1));
+                node.attributes.insert(
+                    "reduction".into(),
+                    Attribute::String(reduction.as_bytes().to_vec()),
+                );
+                let (out, status) = crate::scatter::emit_checked(
+                    &mut builder,
+                    &node,
+                    18,
+                    &inputs,
+                    &[vec![2, width], vec![rows, len], vec![2, len]],
+                    DataType::Float32,
+                    data,
+                    true,
+                    false,
+                )?;
+                let exec = builder.compile(&[out, status.unwrap()])?;
+                let mut ids = (0..rows * len)
+                    .map(|i| {
+                        // Exercise a full 32-bit mask before moving to other tiles.
+                        if i < 32 {
+                            i as i64
+                        } else {
+                            (i * 7) as i64 % width as i64
+                        }
+                    })
+                    .collect::<Vec<_>>();
+                let mut updates = (0..2 * len).map(|i| (i % 3 + 1) as f32).collect::<Vec<_>>();
+                // Lane 31, a second chunk and a partial final chunk all hit
+                // the final channel. Reordering the additions loses the unit.
+                if reduction != "none" {
+                    for (i, x) in [(31, 1e20), (32, -1e20), (66, 1.)] {
+                        ids[i] = -1;
+                        if reduction == "add" {
+                            updates[i] = x;
+                        }
+                    }
+                }
+                for invalid in [false, true] {
+                    if invalid {
+                        ids[63] = 1i64 << 32;
+                    }
+                    let mut values = vec![
+                        vec![2.; width * 2],
+                        ids.iter()
+                            .flat_map(|&id| {
+                                [f32::from_bits(id as u32), f32::from_bits((id >> 32) as u32)]
+                            })
+                            .collect(),
+                        updates.clone(),
+                        vec![0.; width * 2],
+                        vec![0.],
+                    ];
+                    host_run(&exec, &mut values, &[0, 1, 2], &[3, 4])?;
+                    let mut expected = values[0].clone();
+                    for (i, &x) in updates.iter().enumerate() {
+                        let id = ids[i % ids.len()];
+                        if id >= width as i64 {
+                            continue;
+                        }
+                        let dst =
+                            &mut expected[i / len * width + id.rem_euclid(width as i64) as usize];
+                        *dst = match reduction {
+                            "add" => *dst + x,
+                            "mul" => *dst * x,
+                            "min" => dst.min(x),
+                            "max" => dst.max(x),
+                            _ => x,
+                        };
+                    }
+                    assert_eq!(values[3], expected);
+                    assert_eq!(values[4], [if invalid { 1. } else { 0. }]);
+                }
+            }
+        }
+    }
+    Ok(())
+}

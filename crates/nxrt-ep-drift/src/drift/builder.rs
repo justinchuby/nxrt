@@ -203,6 +203,14 @@ impl Builder {
         Ok(supports_x(&info, threads))
     }
 
+    pub(crate) fn supports_subgroup_32(&self) -> Result<bool> {
+        let info = self.device.info()?;
+        Ok(
+            info.capabilities & u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32) != 0
+                && supports_x(&info, 32),
+        )
+    }
+
     pub(crate) fn supports_tensor_ops(&self) -> Result<bool> {
         self.device.supports_tensor_ops()
     }
