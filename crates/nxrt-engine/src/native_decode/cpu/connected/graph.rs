@@ -218,7 +218,10 @@ pub(crate) fn check(
         let bins = b.input("bins", DataType::Float32, static_shape([1, 1, 32]))?;
         let offset = b.input("offset", DataType::Float32, static_shape([1, rows, 1]))?;
         let past = if feedback {
-            Some(b.input("past", DataType::Float32, static_shape([1, 1, 1]))?)
+            Some((
+                b.input("past", DataType::Float32, static_shape([1, 1, 1]))?,
+                b.input("tail", DataType::Float32, static_shape([1, 1, 1]))?,
+            ))
         } else {
             None
         };
@@ -226,8 +229,9 @@ pub(crate) fn check(
         let f = op.cast(&token, DataType::Float32)?;
         let x = op.reshape_to(&f, &[1, rows as i64, 1])?;
         let next = op.add(&x, &offset)?;
-        let next = if let Some(past) = &past {
-            op.add(&next, past)?
+        let next = if let Some((past, tail)) = &past {
+            let sum = op.add(past, tail)?;
+            op.add(&next, &sum)?
         } else {
             next
         };
@@ -236,12 +240,16 @@ pub(crate) fn check(
         let scores = op.unary("Neg", &mag)?;
         let state = op.onnx("Add", &[(&offset).into(), Input::F32(1.)], &[])?;
         b.output("scores", &scores)?;
-        if let Some(past) = past {
+        if let Some((past, tail)) = past {
             b.output("hidden", &state)?;
             let present = b
                 .ops()
-                .onnx("Add", &[(&past).into(), Input::F32(1.)], &[])?;
+                .onnx("Add", &[(&past).into(), Input::F32(2.)], &[])?;
             b.output("present", &present)?;
+            let updated = b
+                .ops()
+                .onnx("Sub", &[(&tail).into(), Input::F32(1.)], &[])?;
+            b.output("next_tail", &updated)?;
         }
         Ok(b.finish()?)
     };
@@ -251,7 +259,10 @@ pub(crate) fn check(
         scores: "scores",
         states: &states,
     };
-    let links = HashMap::from([("present".to_owned(), "past".to_owned())]);
+    let links = HashMap::from([
+        ("present".to_owned(), "past".to_owned()),
+        ("next_tail".to_owned(), "tail".to_owned()),
+    ]);
     let peer = Ports {
         states: &links,
         ..ports
@@ -275,7 +286,8 @@ pub(crate) fn check(
         let bins = Tensor::from_f32(&[1, 1, 32], &std::array::from_fn::<_, 32, _>(|i| i as f32))?;
         let seed = Tensor::from_i64(&[1, 1], &[1])?;
         let offset = Tensor::from_f32(&[1, 1, 1], &[1.])?;
-        let past = Tensor::from_f32(&[1, 1, 1], &[0.])?;
+        let past = Tensor::from_f32(&[1, 1, 1], &[-2.])?;
+        let tail = Tensor::from_f32(&[1, 1, 1], &[2.])?;
         for rejected in 0..rows {
             // Each step advances both hidden feedback and the fixed state.
             let expected = [2_i64, 5, 10, 17, 26];
@@ -291,6 +303,7 @@ pub(crate) fn check(
                 ("__nxrt_peer_a_ids", &seed),
                 ("__nxrt_peer_a_offset", &offset),
                 ("__nxrt_peer_a_past", &past),
+                ("__nxrt_peer_a_tail", &tail),
             ];
             let names: Vec<_> = (1..rows - 1)
                 .map(|i| format!("{}bins", step_prefix(i)))
@@ -305,10 +318,12 @@ pub(crate) fn check(
                 ]
             );
             assert_eq!(result[1].to_vec_i64(), [2]);
-            assert_eq!(result.len(), rows + 2);
-            assert_eq!(result[3].to_vec_f32(), [1.]);
+            // Only anchor replacements escape, even on full acceptance.
+            assert_eq!(result.len(), rows + 3);
+            assert_eq!(result[3].to_vec_f32(), [0.]);
+            assert_eq!(result[4].to_vec_f32(), [1.]);
             for step in 1..rows - 1 {
-                assert_eq!(result[3 + step].to_vec_i64(), [expected[step]]);
+                assert_eq!(result[4 + step].to_vec_i64(), [expected[step]]);
             }
         }
     }

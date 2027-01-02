@@ -2572,3 +2572,57 @@ With the same fixed configuration it moved from 71.37 to 116.76 tok/s
 and from 75 to 71 verification calls. Output changed from 84dbc5d14a
 to 6511de0364. Time to last token fell from 3,943 to 3,290 ms, still
 longer than ordinary two-step including prefill.
+
+### Connected verification with replacement state
+
+Repeat the preceding 4,096-token Python run on M5 Ultra with the
+77053b281 Drift plugin and the same BF16 sidecar. Toggle
+`NXRT_DEVICE_TOKEN_LOOP` between 0 and 3, leaving adaptive depth
+enabled with a cap of three. Exclude one warmup pair per process.
+Each run includes four requests alternating Function and Inline.
+
+The separate proposer runs through the tentative suffix. It snapshots
+destructive replacements after the anchor and restores them before
+refreshing accepted rows. In the connected graph only the first
+proposal step returns its state. Each later step takes the preceding
+step's fixed-shape outputs as inputs and exports a token. This lets
+the proposer retain the exact anchor without a recurrent snapshot.
+Compressed state with its own codecs stays on the separate path.
+
+For the diagnostic run only, request 16 tokens and set
+`NXRT_DRIFT_METAL_TIMING=1`. Count graph calls from the end of sidecar
+prefill through the last publication. The target processes the prompt
+in two chunks and the sidecar in 16 chunks of 256 tokens. Report the
+Metal input and graph download counters separately. Direct output
+bytes describe shared tensor extents and do not measure bus traffic.
+
+| Path | Graph calls | Host input bytes | Host download bytes | Direct output bytes |
+| --- | ---: | ---: | ---: | ---: |
+| Separate | 19 | 2,868,376 | 2,429,476 | 2,221,950,976 |
+| Connected | 6 | 426,808 | 2,167,356 | 2,145,406,976 |
+
+All four traced requests per path had the same byte counts, including
+warmup. On the last two requests, summed GPU intervals were 99.10 and
+98.86 ms separate versus 99.94 and 100.41 ms connected. Each connected
+request used five speculative calls and one plain tail call. The
+sidecar prefill alone returned 16 × 8 MiB in both modes. Its cost is
+outside the decode interval and included in time to first token.
+
+For the 96-token CPU-cache chat prompt, use the same capacity of 4,224
+and the recommended high and off parameter sets with seeds 42–44.
+Run connected first and then separate. All six seed pairs matched
+token IDs, publication sizes and acceptance statistics. Median rates
+across six warm requests per mode were 139.83 → 147.29 tok/s high and
+124.62 → 126.70 off. The high control included an unusually slow
+request. These short prompts fit the presence history limit. A long
+prompt with nonzero presence penalty can still fall back to separate
+execution. The device loop stays opt-in.
+
+For the untraced 128-token greedy Python prompt, run once in each
+order. All four processes returned 6511de0364, matching publication
+boundaries and 74 accepted drafts out of 133 across 53 verifications.
+
+| Order | Separate tok/s | Connected tok/s | First ms, separate → connected | Last ms, separate → connected |
+| --- | ---: | ---: | --- | --- |
+| Separate first | 116.07 | 121.40 | 2162 → 2166 | 3257 → 3212 |
+| Connected first | 112.13 | 118.67 | 2226 → 2199 | 3364 → 3269 |

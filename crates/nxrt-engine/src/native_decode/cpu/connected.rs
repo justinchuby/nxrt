@@ -101,7 +101,8 @@ impl Cache {
             "connected proposal expects one activation and a bounded proposal chain"
         );
         let rows = k + 1;
-        if !eligible(target, rows)
+        if !peer.compressed_state.is_empty()
+            || !eligible(target, rows)
             || !eligible(peer, tokens.len() + k - 1)
             || chain.has_dynamic_passthrough()
         {
