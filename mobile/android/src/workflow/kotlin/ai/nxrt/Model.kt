@@ -3,6 +3,7 @@ package ai.nxrt
 import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
@@ -82,6 +83,19 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
                           val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null)
 
+    /** A declared interface and its owning program. Preparation still validates the assets. */
+    data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
+
+    val generationChoices: List<GenerationChoice> get() = descriptors.flatMap { descriptor ->
+        if (descriptor.contract != "nxrt.tensor" || descriptor.tensors == null) emptyList()
+        else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
+            val rows = view.maxRows ?: return@mapNotNull null
+            if (view.status == "needs_preparation" && rows > 0)
+                GenerationChoice(descriptor.entry, name, view.chat == true, rows)
+            else null
+        }
+    }
+
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
     val speech: SpeechCapability?
@@ -150,6 +164,22 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
             nativeBinding(ModelNative).checkTextGeneration(file.absolutePath.utf8("Model path"))
         }
+
+        /**
+         * Inspect, prepare, collect streams and close on a dedicated worker, including cancellation.
+         * Keep model calls in this block on its dispatcher. Only pass detached values to the UI.
+         */
+        suspend fun <T> withInspected(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
+                                      placement: PlacementPolicy = PlacementPolicy.Automatic,
+                                      disabledDrivers: Set<String> = emptySet(), block: suspend (Model) -> T): T =
+            workflowExecutor().asCoroutineDispatcher().use { worker ->
+                withContext(worker) {
+                    inspect(path, maxLoadBytes, admission, placement, disabledDrivers).use { model ->
+                        ensureActive()
+                        block(model)
+                    }
+                }
+            }
 
         fun inspect(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
                     placement: PlacementPolicy = PlacementPolicy.Automatic,

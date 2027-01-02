@@ -750,6 +750,9 @@ extension PlaygroundUITests {
         chat.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertEqual(chat.value as? String, "0")
       }
+      let input = app.textFields["generationInput"]
+      input.tap()
+      input.typeText(run == 0 ? "hello" : "user hello assistant")
       if !generate.isHittable { app.swipeUp() }
       generate.tap()
       let output = app.staticTexts[run == 0 ? "turn-1" : "reply"]
@@ -1136,5 +1139,36 @@ extension PlaygroundUITests {
     XCTAssertTrue(status.waitForExistence(timeout: 45), app.debugDescription)
     XCTAssertTrue(status.label.contains("16 kHz mono"))
     XCTAssertTrue(app.buttons["Play speech"].exists)
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testMultipleGenerationViews() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Multiple views")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the multiple generation views fixture first.")
+    app.buttons["Inspect model"].tap()
+    let limit = app.buttons["Output limit · 6 tokens"]
+    if !limit.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(limit.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertFalse(app.buttons["Generate up to 6 tokens"].isEnabled)
+    limit.tap()
+    app.buttons["2"].tap()
+    let input = app.textFields.matching(identifier: "generationInput").firstMatch
+    input.tap()
+    input.typeText("user hello assistant")
+    let run = app.buttons["Generate up to 2 tokens"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let output = app.staticTexts["reply"]
+    if !output.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(output.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(app.staticTexts["Finished · EOS"].exists)
+    let chat = app.switches["Use chat template"]
+    if !chat.exists { app.swipeUp() }
+    XCTAssertEqual(chat.value as? String, "1")
   }
 }
