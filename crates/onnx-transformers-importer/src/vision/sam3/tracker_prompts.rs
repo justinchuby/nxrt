@@ -83,7 +83,7 @@ pub fn import_sam3_tracker_prompts_checkpoint(
 impl PromptConfig {
     pub(super) fn bind_sparse(&self, source: &AdmittedSafeTensors) -> Result<FourierSparsePrompts> {
         let (image_side, _, grid_side) = self.geometry()?;
-        let width = self.hidden_size.unwrap_or(256);
+        let width = self.width();
         let labels = self.num_point_embeddings.unwrap_or(4);
         ensure!(
             width > 0
@@ -189,6 +189,10 @@ pub(super) fn bind_image_fourier(source: &AdmittedSafeTensors, width: usize) -> 
 }
 
 impl PromptConfig {
+    pub(super) fn width(&self) -> usize {
+        self.hidden_size.unwrap_or(256)
+    }
+
     pub(super) fn geometry(&self) -> Result<(usize, usize, usize)> {
         let image_side = square(self.image_size.as_ref(), 1008, "image_size")?;
         let patch = square(self.patch_size.as_ref(), 14, "patch_size")?;
@@ -249,7 +253,7 @@ pub fn import_sam3_tracker_mask_prompt_checkpoint(
         weights,
         mask_side: component.mask_side,
         grid_side: component.grid_side,
-        width: prompt.hidden_size.unwrap_or(256),
+        width: prompt.width(),
     })
 }
 
@@ -261,7 +265,7 @@ impl PromptConfig {
             .map(|side| side / patch)
             .filter(|&side| i64::try_from(side).is_ok())
             .context("SAM3 tracker mask input side must fit ONNX Int64")?;
-        let width = self.hidden_size.unwrap_or(256);
+        let width = self.width();
         let channels = self.mask_input_channels.unwrap_or(16);
         ensure!(
             width > 0

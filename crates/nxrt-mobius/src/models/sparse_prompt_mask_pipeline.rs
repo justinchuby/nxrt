@@ -187,10 +187,54 @@ pub fn build_from_pixels(
         MaskPrompts::Sparse(..) => "first_frame_sparse_mask_pipeline",
         MaskPrompts::Feedback(..) => "first_frame_mask_feedback_pipeline",
     });
-    let pixels = tower.input(&mut graph)?;
+    let [image, fine, middle] = encode_image(
+        &mut graph,
+        tower,
+        levels,
+        no_memory,
+        prompts.width,
+        prompts.grid_side,
+    )?;
+    let [sparse, dense, positions] = mode.embed(&mut graph, prompts, &image)?;
+    decoder.finish(
+        graph,
+        selection,
+        [image, dense, positions, sparse, fine, middle],
+    )
+}
+
+/// Publish the same three maps consumed by the sparse and feedback decoders.
+/// The coarse map already contains the first-frame no-memory embedding.
+pub fn build_image_features(
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel; 3],
+    no_memory: &Parameter,
+    width: usize,
+    grid_side: usize,
+    limits: Limits,
+) -> Result<Graph> {
+    let mut graph = GraphBuilder::new(limits);
+    graph.set_name("first_frame_image_features");
+    let [image, fine, middle] =
+        encode_image(&mut graph, tower, levels, no_memory, width, grid_side)?;
+    graph.output("image_embeddings", &image)?;
+    graph.output("high_res_features.0", &fine)?;
+    graph.output("high_res_features.1", &middle)?;
+    graph.finish()
+}
+
+fn encode_image(
+    graph: &mut GraphBuilder,
+    tower: &TiledPatchTransformer,
+    levels: &[PyramidLevel; 3],
+    no_memory: &Parameter,
+    width: usize,
+    grid_side: usize,
+) -> Result<[Value; 3]> {
+    let pixels = tower.input(graph)?;
     let mut op = graph.ops();
     let (_, features) = op.with_scope("vision", |op| {
-        forward_features(op, tower, levels, prompts.width, &pixels)
+        forward_features(op, tower, levels, width, &pixels)
     })?;
     let Ok([(fine, fine_side), (middle, middle_side), (image, side)]) =
         <[_; 3]>::try_from(features)
@@ -199,22 +243,16 @@ pub fn build_from_pixels(
             "tracker vision must produce three feature maps".into(),
         ));
     };
-    if side != prompts.grid_side
+    if side != grid_side
         || side.checked_mul(2) != Some(middle_side)
         || side.checked_mul(4) != Some(fine_side)
     {
         return Err(MobiusError::InvalidArgument(format!(
-            "tracker vision sides {fine_side}, {middle_side}, {side} must match 4x, 2x, and 1x the prompt grid side {}",
-            prompts.grid_side
+            "tracker vision sides {fine_side}, {middle_side}, {side} must match 4x, 2x, and 1x the prompt grid side {grid_side}"
         )));
     }
-    let image = add_no_memory(&mut op, &image, no_memory, prompts.width)?;
-    let [sparse, dense, positions] = mode.embed(&mut graph, prompts, &image)?;
-    decoder.finish(
-        graph,
-        selection,
-        [image, dense, positions, sparse, fine, middle],
-    )
+    let image = add_no_memory(&mut op, &image, no_memory, width)?;
+    Ok([image, fine, middle])
 }
 
 fn add_no_memory(

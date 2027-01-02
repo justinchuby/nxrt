@@ -141,6 +141,13 @@ pub(super) struct VisionPyramid {
     pub width: usize,
 }
 
+impl VisionPyramid {
+    pub(super) fn tracker_levels(&self) -> Result<&[PyramidLevel; 3]> {
+        self.levels.as_slice().try_into()
+            .context("tracker pixel decoding requires exactly three pyramid levels ordered 4x, 2x, then 1x relative to the prompt grid")
+    }
+}
+
 pub(super) struct PyramidConfig {
     profile: Profile,
     stem: Config,

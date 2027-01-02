@@ -712,6 +712,25 @@ the checkpoint's stability threshold when enabled, substituting the
 highest-IoU alternative for an unstable mask while retaining the primary
 mask token, as in Transformers.
 
+`import_sam3_tracker_image_features_checkpoint` encodes normalized NCHW
+`pixel_values` once per image. It returns exactly the three Float32 maps
+accepted by the sparse and mask-feedback graphs. Pass them by name.
+
+| Output | Spatial scale relative to prompt grid | Contents |
+| --- | --- | --- |
+| `image_embeddings` | 1× | Coarse features with the learned first-frame no-memory embedding already added |
+| `high_res_features.0` | 4× | Fine features before skip projection |
+| `high_res_features.1` | 2× | Middle features before skip projection |
+
+Keep the maps together while editing a single oriented image. Map points
+and box corners to `prompt_image_side`, which can differ from the pixel
+input side. To refine a mask, pass one selected set and candidate of raw
+`pred_masks` logits per image as `input_masks` with shape `[batch, 1, H, W]`.
+Threshold only the displayed result. Release the maps and prior logits
+together on reset, source or preprocessing change, or memory pressure.
+Re-encode before accepting edits after eviction. These maps represent
+independent images and contain no temporal tracking history.
+
 `import_sam3_tracker_sparse_mask_checkpoint` composes those selected outputs
 with point and/or box embedding, the no-mask embedding, and the learned
 image positions. Supply sparse prompts and the three prepared image feature
