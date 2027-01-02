@@ -1,0 +1,86 @@
+{
+  "schema_version": "v3",
+  "components": {"identity": {"graph": "typed.onnx.textproto"}},
+  "programs": {
+    "echo": {
+      "inputs": {
+        "ids": {"dtype": "int64", "shape": [1, 2]},
+        "mask": {"dtype": "bool", "shape": [1, 2]},
+        "lengths": {"dtype": "int32", "shape": [1]},
+        "image": {"dtype": "uint8", "shape": [3, 2]},
+        "delta": {"dtype": "int8", "shape": []},
+        "gain": {"dtype": "float32", "shape": []},
+        "half": {"dtype": "float16", "shape": [2]},
+        "bf": {"dtype": "bfloat16", "shape": [2]},
+        "double": {"dtype": "float64", "shape": []},
+        "i16": {"dtype": "int16", "shape": []},
+        "u16": {"dtype": "uint16", "shape": []},
+        "u32": {"dtype": "uint32", "shape": []},
+        "u64": {"dtype": "uint64", "shape": []}
+      },
+      "outputs": {
+        "out_ids": {"dtype": "int64", "shape": [1, 2]},
+        "out_mask": {"dtype": "bool", "shape": [1, 2]},
+        "out_lengths": {"dtype": "int32", "shape": [1]},
+        "out_image": {"dtype": "uint8", "shape": [3, 2]},
+        "out_delta": {"dtype": "int8", "shape": []},
+        "out_gain": {"dtype": "float32", "shape": []},
+        "out_half": {"dtype": "float16", "shape": [2]},
+        "out_bf": {"dtype": "bfloat16", "shape": [2]},
+        "out_double": {"dtype": "float64", "shape": []},
+        "out_i16": {"dtype": "int16", "shape": []},
+        "out_u16": {"dtype": "uint16", "shape": []},
+        "out_u32": {"dtype": "uint32", "shape": []},
+        "out_u64": {"dtype": "uint64", "shape": []}
+      },
+      "body": [
+        {"invoke": {
+          "component": "identity",
+          "inputs": {
+            "ids": "ids",
+            "mask": "mask",
+            "lengths": "lengths",
+            "image": "image",
+            "delta": "delta",
+            "gain": "gain",
+            "half": "half",
+            "bf": "bf",
+            "double": "double",
+            "i16": "i16",
+            "u16": "u16",
+            "u32": "u32",
+            "u64": "u64"
+          },
+          "outputs": {
+            "out_ids": "r.ids",
+            "out_mask": "r.mask",
+            "out_lengths": "r.lengths",
+            "out_image": "r.image",
+            "out_delta": "r.delta",
+            "out_gain": "r.gain",
+            "out_half": "r.half",
+            "out_bf": "r.bf",
+            "out_double": "r.double",
+            "out_i16": "r.i16",
+            "out_u16": "r.u16",
+            "out_u32": "r.u32",
+            "out_u64": "r.u64"
+          }
+        }},
+        {"emit": {"output": "out_ids", "value": "r.ids"}},
+        {"emit": {"output": "out_mask", "value": "r.mask"}},
+        {"emit": {"output": "out_lengths", "value": "r.lengths"}},
+        {"emit": {"output": "out_image", "value": "r.image"}},
+        {"emit": {"output": "out_delta", "value": "r.delta"}},
+        {"emit": {"output": "out_gain", "value": "r.gain"}},
+        {"emit": {"output": "out_half", "value": "r.half"}},
+        {"emit": {"output": "out_bf", "value": "r.bf"}},
+        {"emit": {"output": "out_double", "value": "r.double"}},
+        {"emit": {"output": "out_i16", "value": "r.i16"}},
+        {"emit": {"output": "out_u16", "value": "r.u16"}},
+        {"emit": {"output": "out_u32", "value": "r.u32"}},
+        {"emit": {"output": "out_u64", "value": "r.u64"}}
+      ]
+    }
+  }
+}

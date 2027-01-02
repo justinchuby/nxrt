@@ -1004,9 +1004,18 @@ For other installed packages, inspection lists the tensor entries exposed by
 the SDK. Named dimensions share a size across inputs. Unnamed dimensions
 can be set independently. Sizes start at one. Enter comma-separated values
 or leave a required input blank for zeros. Blank optional inputs are omitted.
-The editor accepts float32, uint8, int8, int32, int64 and bool inputs with a
-combined limit of one million elements. Output previews show a sample or a
-byte count. Inspection alone does not guarantee that the device can run a program.
+The editor accepts Float16, BFloat16, Float32, Float64, Bool and signed or
+unsigned integers of 8, 16, 32 or 64 bits. Inputs share a limit of one million
+elements. Integer parsing preserves the full UInt64 range. Half-precision
+inputs pass through Float32 before narrowing. Values that would produce
+infinity or NaN are rejected. Output previews show up to eight values or a
+byte count for an unfamiliar type.
+
+The [typed V3 workflow](native/tests/typed.json) and its
+[Identity graph](native/tests/typed.onnx.textproto) exercise all 13 types.
+To run the example locally, save the JSON as `inference_metadata.json` beside
+the graph and open the directory with `Model.withInspected`. Select the
+`echo` program. Kernel support depends on the model and execution provider.
 
 For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
 The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
@@ -1164,8 +1173,9 @@ model and size first, then choose whether to install it.
    graphs return normalized pixels or audio features and a length.
    They reuse the assets from the classification and transcription demos.
 
-   Enter comma-separated values for Float32 (finite), Int32, Int64, UInt8,
-   Int8 or Bool (`true`, `false`, `1`, `0`). Leave a field blank for zeros.
+   Enter comma-separated finite Float16, BFloat16, Float32, Float64,
+   signed or unsigned 8-, 16-, 32- or 64-bit integers, or Bool values
+   (`true`, `false`, `1`, `0`). Leave a field blank for zeros.
    Initializers keep their defaults. Unknown ranks and other types require
    the SDK. **Run locally** checks prepared shapes, returns output shapes
    and byte counts, and previews up to eight values of each supported type.

@@ -1,6 +1,7 @@
 package ai.nxrt.playground
 
 import ai.nxrt.Model
+import android.util.Half
 import ai.nxrt.ModelSignature
 import ai.nxrt.TensorPayload
 import ai.nxrt.tensorPayload
@@ -12,7 +13,8 @@ import java.nio.ByteOrder
 private const val editorLimit = 1_000_000L
 
 internal enum class EditorType(val dtype: Int, private val width: Int) {
-    Float32(1, 4), UInt8(2, 1), Int8(3, 1), Int32(6, 4), Int64(7, 8), Bool(9, 1);
+    Float32(1, 4), UInt8(2, 1), Int8(3, 1), UInt16(4, 2), Int16(5, 2), Int32(6, 4), Int64(7, 8),
+    Bool(9, 1), Float16(10, 2), Float64(11, 8), UInt32(12, 4), UInt64(13, 8), BFloat16(16, 2);
 
     companion object {
         fun from(dtype: Int) = entries.firstOrNull { it.dtype == dtype }
@@ -27,6 +29,23 @@ internal enum class EditorType(val dtype: Int, private val width: Int) {
             val value = part.trim()
             when (this) {
                 Float32 -> bytes.putFloat(value.toFloatOrNull()?.takeIf { it.isFinite() } ?: invalid())
+                Float16 -> {
+                    val half = Half.toHalf(value.toFloatOrNull() ?: invalid())
+                    if (!Half.toFloat(half).isFinite()) invalid()
+                    bytes.putShort(half)
+                }
+                BFloat16 -> {
+                    val bits = value.toFloatOrNull()?.takeIf { it.isFinite() }?.toRawBits() ?: invalid()
+                    // Keep the upper half of binary32, rounding ties to even.
+                    val upper = (bits + 0x7fff + ((bits ushr 16) and 1)) ushr 16
+                    if (upper and 0x7f80 == 0x7f80) invalid()
+                    bytes.putShort(upper.toShort())
+                }
+                Float64 -> bytes.putDouble(value.toDoubleOrNull()?.takeIf { it.isFinite() } ?: invalid())
+                UInt16 -> bytes.putShort(value.toUShortOrNull()?.toShort() ?: invalid())
+                Int16 -> bytes.putShort(value.toShortOrNull() ?: invalid())
+                UInt32 -> bytes.putInt(value.toUIntOrNull()?.toInt() ?: invalid())
+                UInt64 -> bytes.putLong(value.toULongOrNull()?.toLong() ?: invalid())
                 UInt8 -> bytes.put(value.toUByteOrNull()?.toByte() ?: invalid())
                 Int8 -> bytes.put(value.toByteOrNull() ?: invalid())
                 Int32 -> bytes.putInt(value.toIntOrNull() ?: invalid())
@@ -47,6 +66,13 @@ internal enum class EditorType(val dtype: Int, private val width: Int) {
         return List(minOf(data.size / width, 8)) {
             when (this) {
                 Float32 -> bytes.float.toString()
+                Float16 -> Half.toFloat(bytes.short).toString()
+                BFloat16 -> Float.fromBits(bytes.short.toInt() shl 16).toString()
+                Float64 -> bytes.double.toString()
+                UInt16 -> bytes.short.toUShort().toString()
+                Int16 -> bytes.short.toString()
+                UInt32 -> bytes.int.toUInt().toString()
+                UInt64 -> bytes.long.toULong().toString()
                 UInt8 -> bytes.get().toUByte().toString()
                 Int8 -> bytes.get().toString()
                 Int32 -> bytes.int.toString()

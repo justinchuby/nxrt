@@ -24,6 +24,33 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertEqual(image.picture?.1, 1)
   }
 
+  func testTypedWorkflow() async throws {
+    let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "typed", withExtension: "json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("inference_metadata.json"))
+    let graph = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "typed", withExtension: "onnx.textproto"))
+    try FileManager.default.copyItem(at: graph, to: root.appendingPathComponent(graph.lastPathComponent))
+    try await Model.withInspected(root) { owner in
+      let descriptor = try XCTUnwrap(owner.descriptors.first { $0.tensors != nil })
+      let form = WorkflowForm(ports: try XCTUnwrap(descriptor.tensors))
+      let feeds = try form.feeds(["half": "1.5, -2", "bf": "1.00390625, 1.01171875",
+                                  "i16": "-32768", "u16": "65535", "u32": "4294967295",
+                                  "u64": "18446744073709551615"], [:])
+      XCTAssertEqual(feeds["half"]?.bytes, Data([0, 0x3e, 0, 0xc0]))
+      XCTAssertEqual(feeds["bf"]?.bytes, Data([0x80, 0x3f, 0x82, 0x3f]))
+      let model = try await owner.prepareTensors(entry: descriptor.entry)
+      let outputs = try await model.run(feeds, outputs: form.ports.outputs.keys.sorted())
+      XCTAssertEqual(outputs.count, 13)
+      for (name, input) in feeds {
+        let output = try XCTUnwrap(outputs["out_" + name])
+        XCTAssertEqual(output.dataType, input.dataType)
+        XCTAssertEqual(output.bytes, input.bytes)
+      }
+    }
+  }
+
   func testWorkflowInputs() throws {
     let source = #"""
     {"inputs":{
@@ -86,7 +113,9 @@ final class TensorEditorTests: XCTestCase {
     let plan = try await session.signature()
     let sizes: [Int64: String] = [-1: "1", -2: "2", -3: "3"]
     let edits = ["ids": "9007199254740993, -2", "mask": "true, 0", "lengths": "2",
-                 "image": "255, 1, 2, 3, 4, 5", "delta": "-128", "gain": "1.25"]
+                 "image": "255, 1, 2, 3, 4, 5", "delta": "-128", "gain": "1.25",
+                 "half": "-1.5, 2.0", "bf": "1.25, 0.5", "double": "1.0000000000000002",
+                 "i16": "-32768", "u16": "65535", "u32": "4294967295", "u64": "18446744073709551615"]
     let estimate = try source.tensorPayload(sizes: [-1: 1, -2: 2, -3: 3])
     XCTAssertNil(try source.tensorPayload().inputBytes)
     XCTAssertNil(try source.tensorPayload(sizes: [-1: Int64.max, -2: 2]).inputBytes)
@@ -95,7 +124,7 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertFalse(EditorPayload(source, sizes).blocked)
     XCTAssertTrue(EditorPayload(source, [-1: "1000000"]).blocked)
     XCTAssertTrue(EditorPayload(source, [-1: ""]).blocked)
-    XCTAssertEqual(try source.tensorPayload(sizes: [-1: 1, -2: 0, -3: 3]).inputBytes, 15)
+    XCTAssertEqual(try source.tensorPayload(sizes: [-1: 1, -2: 0, -3: 3]).inputBytes, 47)
     let inputs = try feeds(source, plan, edits, sizes)
     XCTAssertEqual(estimate.inputBytes, Int64(inputs.values.reduce(0) { $0 + $1.bytes.count }))
     XCTAssertEqual(inputs["ids"]?.shape, [1, 2])
@@ -122,7 +151,9 @@ final class TensorEditorTests: XCTestCase {
       XCTAssertEqual(type.preview(output.bytes), name == "mask" ? "true, false" : try XCTUnwrap(edits[name]))
     }
     for (name, bad) in ["ids": "1", "mask": "1, 2", "lengths": "2147483648",
-                        "image": "-1, 0, 1, 2, 3, 4", "delta": "128", "gain": "nan"] {
+                        "image": "-1, 0, 1, 2, 3, 4", "delta": "128", "gain": "nan",
+                        "half": "65536, 1", "bf": "3.4028235e38, 1", "double": "Infinity",
+                        "i16": "32768", "u16": "-1", "u32": "4294967296", "u64": "18446744073709551616"] {
       XCTAssertThrowsError(try feeds(source, plan, [name: bad], sizes))
     }
     XCTAssertThrowsError(try feeds(source, plan, [:], [-1: "1000000"]))
