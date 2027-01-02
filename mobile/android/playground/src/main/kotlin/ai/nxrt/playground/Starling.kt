@@ -76,10 +76,7 @@ internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
 
 internal suspend fun <T> Context.withTransducer(files: List<Pair<File, String>>, host: ConcurrencyLimiter,
                                                  body: suspend (Model) -> T): T {
-    return Stage.withDocument("starlingEncoder/transducer.json", files, 300_000_000, host,
-        mapOf(
-            "features.onnx.textproto" to { assets.open("starling_features.onnx.textproto") },
-        ), body)
+    return withBundled("starlingEncoder/transducer", files, 300_000_000, host, body)
 }
 
 internal class CaptionPlan(

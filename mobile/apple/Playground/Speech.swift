@@ -112,10 +112,7 @@ enum Speech {
 
   static func withCTC<T: Sendable>(_ path: URL, admission: ConcurrencyLimiter,
                                    _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
-    let folder = try Stage.assemble(resource("workflows").appendingPathComponent("nemo/ctc.json"), files: [
-      (path, "model.onnx"), (resource("nemo_features.onnx.textproto"), "features.onnx.textproto"),
-      (resource("nemo_tokens.txt"), "tokens.txt")
-    ])
+    let folder = try Stage.assembleBundled("nemo/ctc", files: [(path, "model.onnx")])
     defer { try? FileManager.default.removeItem(at: folder) }
     return try await withPreparedCTC(folder, entry: nil, limit: 30_000_000, admission: admission, body)
   }

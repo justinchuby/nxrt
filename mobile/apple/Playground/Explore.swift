@@ -224,6 +224,17 @@ struct Examples: Sendable {
   }
 }
 
+extension Stage {
+  /// Resolve only app-owned resources. A downloaded document cannot request bundle files.
+  static func assembleBundled(_ document: String, files: [(URL, String)]) throws -> URL {
+    let base = try Speech.resource("workflows").appendingPathComponent(document)
+    let data = try Data(contentsOf: base.appendingPathExtension("assets.json"))
+    let assets = try JSONDecoder().decode([String: String].self, from: data)
+    let bundled = try assets.map { (try Speech.resource($0.value), $0.key) }
+    return try assemble(base.appendingPathExtension("json"), files: files + bundled)
+  }
+}
+
 /// Bind bundled workflow aliases to exact Hub paths. Only pins open local files.
 struct CatalogFiles: Sendable {
   private let metadata: URL

@@ -53,6 +53,29 @@ class Catalog(unittest.TestCase):
                         view["parameters"][role]: extra["filename"],
                     })
 
+    def test_bundled_assets(self):
+        workflows = CATALOG / "workflows"
+        for document in ["mobilenet/rgb", "nemo/ctc", "starlingEncoder/transducer"]:
+            with self.subTest(document=document):
+                doc = json.loads((workflows / f"{document}.json").read_text())
+                assets = json.loads((workflows / f"{document}.assets.json").read_text())
+                required = {item["graph"] for item in doc["components"].values()}
+                for view in doc["interfaces"].values():
+                    params = view["parameters"]
+                    if "tokens" in params:
+                        required.add(params["tokens"])
+                    if "labels" in params:
+                        required.add(params["labels"]["path"])
+                hub = (workflows / document).parent / "hub.json"
+                downloaded = set(json.loads(hub.read_text())["files"]) if hub.exists() else {"model.onnx"}
+                self.assertTrue(downloaded.isdisjoint(assets))
+                self.assertEqual(required, downloaded.union(assets))
+                for alias, resource in assets.items():
+                    for name in (alias, resource):
+                        self.assertEqual(Path(name).name, name)
+                        self.assertNotIn(name, {"", ".", "..", "inference_metadata.json"})
+                    self.assertTrue((CATALOG / resource).is_file(), resource)
+
     def test_caption_files(self):
         for folder, snapshot in [("starlingEncoder", "starling"), ("nanoFeatures", "cohere")]:
             manifest = json.loads((CATALOG / "workflows" / folder / "hub.json").read_text())

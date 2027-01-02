@@ -140,11 +140,7 @@ private suspend fun Context.transcribe(uri: Uri?, source: CTCSource, host: ai.nx
 
 internal suspend fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter,
                                          block: suspend (CTCModel) -> T): T {
-    return Stage.withDocument("nemo/ctc.json", listOf(graph to "model.onnx"), 30_000_000, host,
-        mapOf(
-            "features.onnx.textproto" to { assets.open("nemo_features.onnx.textproto") },
-            "tokens.txt" to { assets.open("nemo_tokens.txt") },
-        )) {
+    return withBundled("nemo/ctc", listOf(graph to "model.onnx"), 30_000_000, host) {
         block(it.prepareCTC())
     }
 }

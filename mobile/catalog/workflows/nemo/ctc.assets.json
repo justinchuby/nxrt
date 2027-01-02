@@ -1,0 +1,4 @@
+{
+  "features.onnx.textproto": "nemo_features.onnx.textproto",
+  "tokens.txt": "nemo_tokens.txt"
+}

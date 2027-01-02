@@ -135,6 +135,15 @@ Reuse sessions on their owner threads for repeated frames if memory permits.
 
 ## Workflow file bindings
 
+Some loose graphs need additional files shipped with Playground. A sibling
+`<document>.assets.json` maps the workflow's local filenames to app resources.
+For example, [NeMo](workflows/nemo/ctc.assets.json) uses the bundled feature
+graph and token list alongside the downloaded acoustic graph. [MobileNet](workflows/mobilenet/rgb.assets.json)
+and [Starling](workflows/starlingEncoder/transducer.assets.json) use the same
+staging path. Only built-in examples can request these resources. The SDK
+reads the assembled inference metadata and executes the program.
+
+
 [TinyStories](workflows/tiny/hub.json), [MobileBERT](workflows/mnli/hub.json)
 and [MMS](workflows/mms/hub.json) declare their repository and file bindings in
 `hub.json`. TinyStories and MobileBERT use identical Hub paths for their graphs

@@ -109,9 +109,7 @@ struct Photo: Transferable {
 
   static func withImageModel(_ graph: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
-    let directory = try Stage.assemble(Speech.resource("workflows").appendingPathComponent("mobilenet/rgb.json"),
-      files: [(graph, "model.onnx"), (Speech.resource("synset.txt"), "synset.txt"),
-              (Speech.resource("mobilenet_input.onnx.textproto"), "input.onnx.textproto")])
+    let directory = try Stage.assembleBundled("mobilenet/rgb", files: [(graph, "model.onnx")])
     defer { try? FileManager.default.removeItem(at: directory) }
     try await Model.withInspected(directory, maxLoadBytes: 16_000_000, admission: admission) { owner in
       try await run(Classifier(model: owner.prepareClassifier()))
