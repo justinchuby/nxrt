@@ -376,12 +376,12 @@ def case(kind, root, projection_pairs=2, *, width=256, rows=1):
         value_info=[tensor(k, v) for k, v in facts.items() if k not in outputs],
     )
     model = root / f"{kind}.onnx"
-    # export-precision: synthetic operator probes require the original operand dtypes
     proto = h.make_model(
         graph,
         opset_imports=[h.make_opsetid("", 29), h.make_opsetid(DOMAIN, 1)],
         ir_version=10,
     )
+    # export-precision: synthetic operator probes require the original operand dtypes
     save(proto, model)
     args = ["--model", str(model)]
     arrays = {}
@@ -599,6 +599,7 @@ def check_feedback(bench, root):
         [numpy_helper.from_array(np.eye(4, dtype="<f4"), "w")], value_info=[port("mm")],
     )
     model = root / "feedback.onnx"
+    # export-precision: the feedback probe compares exact FP32 state and bias updates across frames.
     save(h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=12), model)
     manifest = root / "feedback.json"
     frames = []
