@@ -1241,3 +1241,47 @@ predicate cleanup. Thinking, which already used the paired graph,
 measured 144.46 tok/s compared with 144.49 in the previous section.
 Both chat profiles reproduced their original 96 IDs, one-token
 publication sizes and counters. These checks cover a single seed.
+
+### Direct convolution history commit after partial acceptance
+
+Repeat the [seed sweep](qwen4-sampling.md#sensitivity-to-the-sampling-seed)
+with the f76cec046 release CLI and the updated build. Both use the
+c38dcc6f4 Drift plugin. Run caps two then three for the baseline,
+then three and two for the update. Use the two recommended chat
+profiles, 96 generated tokens and the same 12 seeds. Disable tracing.
+
+On partial acceptance the convolution history contains the retained
+suffix of the checkpoint followed by the accepted input rows. Borrow
+both sources and write directly to the exclusive state buffer. This
+removes the temporary history vector, intermediate tensor and staged
+copy for each convolution. The host still handles this commit.
+
+| Profile | MTP cap | Function tok/s | First publication ms | Total ms | Median paired saving ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 2 | 135.15 → 142.45 | 108.37 → 108.35 | 811.24 → 775.15 | 34.63 |
+| Thinking | 3 | 136.27 → 144.68 | 108.29 → 108.36 | 805.72 → 764.62 | 41.36 |
+| Non-thinking | 2 | 130.95 → 138.61 | 109.80 → 109.78 | 835.09 → 795.56 | 41.02 |
+| Non-thinking | 3 | 120.44 → 129.26 | 109.55 → 109.62 | 898.05 → 844.64 | 54.49 |
+
+Function throughput increased for all [48 matched cases](conv-history-commit.csv).
+The CSV records Function timings in ns and the first dispatch of each pair.
+Each pair agreed on IDs, publication sizes and all speculation counts.
+The final column takes the median of per-seed differences. To reduce
+the effect of compiling new shapes, also compare only the second
+dispatch for each seed, alternating Inline and Function. Median savings
+in table order were 36.05, 41.03, 39.98 and 54.04 ms. These measurements
+cover one question and do not establish a general advantage over
+ordinary sampling.
+
+Repeat the raw greedy completion at cap three with the seed sweep
+disabled. The 12 warm Function samples measured 173.96 → 183.61 tok/s,
+49.19 → 49.23 ms to first publication and 595.21 → 566.66 ms total.
+Both builds accepted 64 of 86 proposals over 30 verifications and
+matched all IDs, publication sizes and counters.
+
+In a separate Thinking cap-three trace at seed 42, local wall timers
+around the original single-forward phases measured 59.62 ms in commit
+and 0.86 ms preparing shared outputs across the verification calls.
+An experimental ONNX Gather and Where selected the accepted recurrent
+plane in the connected graph. Even with flat trajectory outputs, the
+extra GPU work largely offset host savings. This experiment was dropped.

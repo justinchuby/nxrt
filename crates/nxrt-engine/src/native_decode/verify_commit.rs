@@ -74,9 +74,11 @@ impl NativeDecodeSession {
             }
         }
 
-        // Compute small non-trajectory replacements (`gdn_conv`, `ple_tokens`,
-        // `ple_conv`, `tail`) before touching `self.past`.
+        // All fallback checks passed. Hold the trace leases until the writes
+        // finish and prepare the convolution sources before mutating state.
+        let traces = self.last_verify_traces.take().expect("checked");
         let mut small_bytes: Vec<(String, Vec<u8>)> = Vec::new();
+        let mut histories = Vec::new();
         let mut gdn_layers: Vec<(String, usize)> = Vec::new();
         let mut pooled_layers: Vec<(String, usize)> = Vec::new();
         for (name, base_owner) in host {
@@ -91,24 +93,21 @@ impl NativeDecodeSession {
                     let group_size = host[&tail_name].shape[1];
                     pooled_layers.push((name.clone(), group_size));
                 }
-                "gdn_conv" => {
-                    let t = verify_traces::slice_conv_history(
+                "gdn_conv" | "ple_conv" => {
+                    let inputs = if suffix == "gdn_conv" {
+                        &traces.gdn_conv_ins
+                    } else {
+                        &traces.ple_conv_ins
+                    };
+                    let write = verify_traces::conv_history_writer(
                         base_owner,
-                        &traces.gdn_conv_ins[&layer_idx],
+                        &inputs[&layer_idx],
                         accepted,
                     )?;
-                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
+                    histories.push((name, write));
                 }
                 "ple_tokens" => {
                     let t = verify_traces::shift_ple_token_history(base_owner, accepted_tokens)?;
-                    small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
-                }
-                "ple_conv" => {
-                    let t = verify_traces::slice_conv_history(
-                        base_owner,
-                        &traces.ple_conv_ins[&layer_idx],
-                        accepted,
-                    )?;
                     small_bytes.push((name.clone(), t.try_as_host_bytes()?.to_vec()));
                 }
                 "tail" => {
@@ -143,7 +142,7 @@ impl NativeDecodeSession {
 
         let verify_rows = traces.rows;
         let dirty_rows = self.kv_dirty_rows;
-        let traces_owned = self.last_verify_traces.take().expect("checked");
+
         let entries = self
             .past
             .exclusive_entries()
@@ -163,7 +162,7 @@ impl NativeDecodeSession {
                 .and_then(past_state::NativePastTensor::ready_mut)
                 .expect("pre-validated exclusive");
             verify_traces::copy_gdn_trajectory_step_into(
-                &traces_owned.gdn_trajectories[&layer_idx],
+                &traces.gdn_trajectories[&layer_idx],
                 accepted - 1,
                 dst,
             )?;
@@ -181,7 +180,14 @@ impl NativeDecodeSession {
                 group_size,
             )?;
         }
-        // Overwrite small conv/ple/tail UMA buffers directly in place.
+        for (name, write) in histories {
+            let dst = Arc::get_mut(entries.get_mut(name).expect("pre-validated"))
+                .and_then(past_state::NativePastTensor::ready_mut)
+                .expect("pre-validated exclusive");
+            write(dst.unique_host_bytes_mut()?)
+                .with_context(|| format!("commit convolution history for '{name}'"))?;
+        }
+        // Overwrite small ple/tail UMA buffers directly in place.
         for (name, bytes) in small_bytes {
             let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
                 .and_then(past_state::NativePastTensor::ready_mut)
