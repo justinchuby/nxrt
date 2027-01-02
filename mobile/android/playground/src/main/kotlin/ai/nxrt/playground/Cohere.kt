@@ -3,10 +3,9 @@ package ai.nxrt.playground
 import ai.nxrt.HubInstaller
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
-import ai.nxrt.Utterances
 import ai.nxrt.CaptionWindow
 import ai.nxrt.Model
-import ai.nxrt.SpeechModel
+import kotlinx.coroutines.flow.flow
 import android.content.Context
 import java.io.File
 import ai.nxrt.withUtterances
@@ -16,8 +15,7 @@ import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 
-private suspend fun SpeechModel.recognize(event: Utterances.Event): Pair<String, List<String>> {
-    val caption = caption(event)
+private fun formatCaption(caption: CaptionWindow): Pair<String, List<String>> {
     check(caption.stop != CaptionWindow.Stop.LENGTH) { "Speech recognition reached its token limit. Try shorter phrases." }
     if (caption.stop == CaptionWindow.Stop.NO_SPEECH) return "" to emptyList()
     fun stamp(sample: Long): String {
@@ -70,36 +68,31 @@ internal suspend fun Context.utteranceCaptions(path: File, entry: String, limit:
             var stamps = emptyList<String>()
             var committed = ""
             var compute = Duration.ZERO
-            suspend fun emit(event: Utterances.Event?) {
-                if (event == null) return
-                currentCoroutineContext().ensureActive()
-                val start = TimeSource.Monotonic.markNow()
-                val (phrase, lines) = model.recognize(event)
+            val source = if (audio == null) {
+                microphone(stop, ready, ::captureBlocks).captionQueue(80)
+            } else flow {
+                withContext(Dispatchers.Main.immediate) { ready() }
+                val clock = TimeSource.Monotonic.markNow()
+                for (i in audio.indices step 1600) {
+                    if (stop.isCompleted) break
+                    val end = minOf(i + 1600, audio.size)
+                    delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
+                    emit(audio.copyOfRange(i, end))
+                }
+            }
+            segment.transcribe(source, model) { event ->
+                val (phrase, lines) = formatCaption(event.window)
                 if (lines.isNotEmpty()) {
                     stamps = (stamps + lines).takeLast(128)
                     withContext(Dispatchers.Main.immediate) { timeline(stamps.joinToString("\n")) }
                 }
-                compute += start.elapsedNow()
+                compute += event.elapsed
                 val value = listOf(committed, phrase).filter { it.isNotEmpty() }.joinToString("\n").takeLast(1600)
                 if (event.final) committed = value
-                val ratio = "%.3f".format(compute / (event.endExclusive.toDouble() / event.sampleRate).seconds)
+                val ratio = "%.3f".format(compute / (event.endExclusive.toDouble() / event.window.sampleRate).seconds)
                 val summary = (if (event.final) "Final" else "Draft") + " · Compute RTF " + ratio
                 withContext(Dispatchers.Main.immediate) { update(value, summary) }
             }
-            if (audio == null) {
-                microphone(stop, ready, ::captureBlocks).captionQueue(80).collect { segment.consume(it, ::emit) }
-            } else {
-                withContext(Dispatchers.Main.immediate) { ready() }
-                val clock = TimeSource.Monotonic.markNow()
-                val pcm = audio
-                for (i in pcm.indices step 1600) {
-                    if (stop.isCompleted) break
-                    val end = minOf(i + 1600, pcm.size)
-                    delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
-                    segment.consume(pcm.copyOfRange(i, end), ::emit)
-                }
-            }
-            emit(segment.finish())
         }
     }
 }

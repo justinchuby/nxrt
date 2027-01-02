@@ -1,6 +1,9 @@
 package ai.nxrt
 
 import java.io.Closeable
+import kotlin.time.Duration
+import kotlin.time.TimeSource
+import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
@@ -61,6 +64,32 @@ class Utterances(policy: ByteArray, val sampleRate: Int, private val maxSamples:
             val packet = if (samples.size <= packetLimit) samples else samples.copyOfRange(i, end)
             push(packet)?.let { emit(it) }
         }
+    }
+
+    /** The source span includes trimmed silence. A final replaces drafts at the same start. */
+    class Caption internal constructor(
+        val start: Long, val endExclusive: Long, val final: Boolean,
+        val window: CaptionWindow, val elapsed: Duration
+    )
+
+    /** Await each callback in order. Only normal EOF flushes the last utterance. */
+    suspend fun transcribe(source: Flow<FloatArray>, speech: SpeechModel,
+                           language: String? = null, mode: String? = null,
+                           emit: suspend (Caption) -> Unit) {
+        suspend fun decode(event: Event) {
+            currentCoroutineContext().ensureActive()
+            val start = TimeSource.Monotonic.markNow()
+            val window = speech.caption(event, language, mode)
+            currentCoroutineContext().ensureActive()
+            emit(Caption(event.start, event.endExclusive, event.final, window, start.elapsedNow()))
+        }
+        currentCoroutineContext().ensureActive()
+        source.collect {
+            currentCoroutineContext().ensureActive()
+            consume(it, ::decode)
+        }
+        currentCoroutineContext().ensureActive()
+        finish()?.let { decode(it) }
     }
 
     fun finish(): Event? = read(null)

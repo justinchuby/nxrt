@@ -381,6 +381,36 @@ final class DownloadTests: XCTestCase {
     let text = try await PackageSpeech.transcribe(path, entry: "listen", audio: audio, admission: host,
                                                   limit: limit, language: "en", timing: true)
     XCTAssertTrue(text.localizedCaseInsensitiveContains("brother") && text.contains(" s]"), text)
+    let inspected = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    let (speech, segment) = try await inspected.prepareUtterances(entry: "live", sampleRate: 16000, maxSamples: 960000)
+    let samples = try Speech.waveform(audio).floats()
+    let blocks = AsyncStream<[Float]> { stream in
+      for i in stride(from: 0, to: samples.count, by: 417) {
+        stream.yield(Array(samples[i..<min(i + 417, samples.count)]))
+      }
+      stream.finish()
+    }
+    var updates: [Utterances.Caption] = []
+    try await segment.transcribe(blocks, with: speech, language: "en") { updates.append($0) }
+    let first = try XCTUnwrap(updates.first)
+    let last = try XCTUnwrap(updates.last)
+    XCTAssertFalse(first.final)
+    XCTAssertTrue(first.window.units?.isEmpty ?? true)
+    XCTAssertEqual(first.start, last.start)
+    XCTAssertTrue(last.final)
+    XCTAssertEqual(updates.filter(\.final).count, 1)
+    XCTAssertFalse(last.window.units?.isEmpty ?? true)
+    XCTAssertTrue(last.window.transcript.localizedCaseInsensitiveContains("brother"))
+    let interrupted = try policy.open(sampleRate: 16000, maxSamples: 960000)
+    let failed = AsyncThrowingStream<[Float], Error> { stream in
+      stream.yield([Float](repeating: 0.2, count: 12000))
+      stream.finish(throwing: CancellationError())
+    }
+    do {
+      try await interrupted.transcribe(failed, with: speech) { _ in XCTFail("Flushed interrupted input") }
+      XCTFail("Lost capture failure")
+    } catch is CancellationError {}
+    await inspected.close()
     var recent = ""
     try await PackageSpeech.stream(path, entry: "listen", admission: host, limit: limit, language: "en",
                                    mode: nil, timing: true, sample: Speech.waveform(audio).floats(),
