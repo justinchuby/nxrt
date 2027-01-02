@@ -269,16 +269,51 @@ class PlaygroundTest {
         val file = File(context.cacheDir, "speech.nxrtpackage")
         val limit = 1024L * 1024 * 1024
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
-            val mode = ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val capability = ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
                 check(model.speech?.sampleRate == 16000)
-                checkNotNull(model.speech).defaultMode
+                checkNotNull(model.speech)
             }
             val plain = runBlocking { context.transcribePackage(file, null, host, limit) }
             check(plain.contains("brother", ignoreCase = true) && " s]" !in plain) { plain }
             val text = runBlocking {
-                context.transcribePackage(file, null, host, limit, language = "en", mode = mode, timing = true)
+                context.transcribePackage(file, null, host, limit, language = "en", mode = capability.defaultMode, timing = true)
             }
             check(" s]" in text) { text }
+            runBlocking {
+                val samples = context.waveform(null).toFloatArray()
+                var cursor = 0
+                val packets = captureBlocks { buffer, offset, size ->
+                    val n = minOf(size, 417, samples.size - cursor)
+                    samples.copyInto(buffer, offset, cursor, cursor + n)
+                    cursor += n
+                    n
+                }.captionQueue(128)
+                var recent = ""
+                val result = recognizePackage(file, host, limit, "en", null, true, packets) { recent = it }
+                assertEquals(text, recent)
+                assertEquals(text, result)
+
+                // Hold the source open until a complete window has reached the UI.
+                val published = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val live = kotlinx.coroutines.flow.flow {
+                    emit(samples)
+                    var remaining = capability.windowSamples - samples.size
+                    while (remaining > 0) {
+                        val n = minOf(1600, remaining)
+                        emit(FloatArray(n))
+                        remaining -= n
+                    }
+                    kotlinx.coroutines.withTimeout(60000) { published.await() }
+                    emit(samples)
+                }
+                var windows = 0
+                recognizePackage(file, host, limit, "en", null, false, live) {
+                    assertTrue(it.contains("brother", ignoreCase = true))
+                    windows++
+                    published.complete(Unit)
+                }
+                assertEquals(2, windows)
+            }
             check(text.contains("brother", ignoreCase = true)) { text }
         }
     }

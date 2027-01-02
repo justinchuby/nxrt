@@ -1107,7 +1107,7 @@ struct Models: View {
       if let speech = check.speech {
         if PackageSpeech.supports(speech) {
           PackageSpeech(capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
-                        start: { useModel(entry, $0) }).id(entry.id)
+                        start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
         } else {
           Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
         }

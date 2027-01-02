@@ -954,7 +954,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
                 if (speech != null) {
                     if (speech.supportedWindow()) {
-                        key(slot.root) { PackageSpeech(speech, slot::open, modelLimit, idle) { useModel(slot, it) } }
+                        key(slot.root) { PackageSpeech(speech, lifecycle, slot::open, modelLimit, idle) { useModel(slot, it) } }
                     } else {
                         Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
                     }
