@@ -1,9 +1,10 @@
 import Foundation
 import NXRT
+import NXRTWorkflow
 
 private let editorLimit: Int64 = 1_000_000
 
-enum EditorType: Int32 {
+enum EditorType: Int32, CaseIterable {
   case float32 = 1, uint8 = 2, int8 = 3, int32 = 6, int64 = 7, bool = 9
 
   var name: String {
@@ -206,5 +207,76 @@ struct EditorPayload {
     }
     summary = estimate + (blocked ? "\nReduce input sizes to at most one million elements total or use the SDK."
       : "\nDense data only. Peak memory unknown.")
+  }
+}
+
+// Keep public workflow names intact. Anonymous extents never share an editor
+// with a named symbol, even when the names happen to look like axis labels.
+struct WorkflowForm {
+  enum Axis: Hashable {
+    case symbol(String)
+    case independent(String, Int)
+
+    var label: String {
+      switch self {
+      case .symbol(let name): return name
+      case .independent(let port, let i): return "\(port)[\(i)]"
+      }
+    }
+  }
+
+  let ports: Model.Descriptor.TensorPorts
+
+  private func axis(_ dim: Model.Descriptor.Dimension, _ name: String, _ i: Int) -> Axis? {
+    switch dim {
+    case .fixed: return nil
+    case .symbol(let key): return .symbol(key)
+    case .any: return .independent(name, i)
+    }
+  }
+
+  var axes: [Axis] {
+    var seen = Set<Axis>()
+    return ports.inputs.keys.sorted().flatMap { name in
+      ports.inputs[name]!.shape.enumerated().compactMap { i, dim in
+        axis(dim, name, i)
+      }
+    }.filter { seen.insert($0).inserted }
+  }
+
+  func label(_ name: String, _ port: Model.Descriptor.Port) -> String {
+    let shape = port.shape.enumerated().map { i, dim in
+      if case .fixed(let n) = dim { return String(n) }
+      return axis(dim, name, i)!.label
+    }
+    return "\(name) · \(port.dtype) [\(shape.joined(separator: ", "))]" + (port.required == false ? " · optional" : "")
+  }
+
+  func feeds(_ edits: [String: String], _ sizes: [Axis: String]) throws -> [String: Tensor] {
+    var remaining = editorLimit
+    var result: [String: Tensor] = [:]
+    for (name, port) in ports.inputs.sorted(by: { $0.key < $1.key }) {
+      let text = edits[name] ?? ""
+      if port.required == false && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+      guard let type = EditorType.allCases.first(where: { $0.name.lowercased() == port.dtype }) else {
+        throw LabError("The editor cannot supply \(name) as \(port.dtype). Choose another workflow or use the SDK.")
+      }
+      var count: Int64 = 1
+      let shape = try port.shape.enumerated().map { i, dim -> Int64 in
+        let size: Int64?
+        if case .fixed(let n) = dim { size = n }
+        else { size = Int64(sizes[axis(dim, name, i)!] ?? "1") }
+        guard let n = size, (0...editorLimit).contains(n), n == 0 || count <= editorLimit / n else {
+          throw LabError("Check \(name) axis \(i). Use nonnegative sizes up to one million elements.")
+        }
+        count *= n
+        return n
+      }
+      guard count <= remaining else { throw LabError("Reduce workflow inputs to one million elements in total.") }
+      remaining -= count
+      result[name] = Tensor(dataType: type.rawValue, shape: shape,
+                            bytes: try type.parse(text, count: Int(count), port: name))
+    }
+    return result
   }
 }

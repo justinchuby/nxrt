@@ -427,7 +427,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (canGenerate: Bool, speech: SpeechCapability?, details: String)?
+  @State private var packageCheck: (canGenerate: Bool, speech: SpeechCapability?, details: String, workflows: [Model.Descriptor])?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -1096,6 +1096,14 @@ struct Models: View {
       DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
+      ForEach(check.workflows.indices, id: \.self) { i in
+        let item = check.workflows[i]
+        if let ports = item.tensors {
+          WorkflowEditor(entry: entry, descriptor: item, form: WorkflowForm(ports: ports),
+                         admission: admission, limit: Int(modelLimit), start: { useModel(entry, $0) })
+            .id(entry.id.appendingPathComponent(String(i)))
+        }
+      }
       if let speech = check.speech {
         if speech.sampleRate == 16000 && speech.windowSamples <= PackageSpeech.windowLimit {
           PackageSpeech(open: entry.open, admission: admission, limit: Int(modelLimit),
@@ -1240,9 +1248,11 @@ struct Models: View {
         }
         try Task.checkCancellation()
         var speech: SpeechCapability?
+        var workflows: [Model.Descriptor] = []
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
+          workflows = inspected.descriptors.filter { $0.tensors != nil }
           for item in inspected.descriptors {
             let status = item.availability.reason ?? "Ready to prepare"
             details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
@@ -1252,7 +1262,7 @@ struct Models: View {
           details.append("Workflow inspection failed. " + error.localizedDescription)
         }
         try Task.checkCancellation()
-        packageCheck = (available, speech, details.joined(separator: "\n"))
+        packageCheck = (available, speech, details.joined(separator: "\n"), workflows)
       }
       media = nil
       declaration = graph
@@ -1523,5 +1533,68 @@ private struct PackageGeneration: View {
     } catch {
       status = Task.isCancelled ? "Stopped" : error.localizedDescription
     }
+  }
+}
+
+private struct WorkflowEditor: View {
+  let entry: Entry
+  let descriptor: Model.Descriptor
+  let form: WorkflowForm
+  let admission: ConcurrencyLimiter
+  let limit: Int
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var sizes: [WorkflowForm.Axis: String] = [:]
+  @State private var edits: [String: String] = [:]
+  @State private var result = ""
+
+  var body: some View {
+    DisclosureGroup("Tensor workflow · \(descriptor.entry ?? "Default") · \(descriptor.contract)") {
+      Text("Enter comma-separated values. Blank required inputs use zeros. Blank optional inputs use package defaults.")
+        .font(.footnote)
+      ForEach(form.axes, id: \.self) { axis in
+        HStack {
+          Text("Size \(axis.label)")
+          TextField("Size \(axis.label)", text: Binding(
+            get: { sizes[axis] ?? "1" }, set: { sizes[axis] = $0; result = "" }))
+            .keyboardType(.numberPad)
+        }
+      }
+      ForEach(form.ports.inputs.keys.sorted(), id: \.self) { name in
+        Text(form.label(name, form.ports.inputs[name]!))
+        TextField("Values for \(name)", text: Binding(
+          get: { edits[name] ?? "" }, set: { edits[name] = $0; result = "" }))
+      }
+      ForEach(form.ports.outputs.keys.sorted(), id: \.self) { name in
+        Text("Output · " + form.label(name, form.ports.outputs[name]!)).font(.caption)
+      }
+      Button("Run tensor workflow") { start { try await run() } }
+        .disabled(form.ports.outputs.isEmpty)
+      if !result.isEmpty {
+        Text(result).font(.system(.footnote, design: .monospaced))
+          .textSelection(.enabled).accessibilityIdentifier("workflowResult")
+      }
+    }
+  }
+
+  @MainActor private func run() async throws {
+    result = ""
+    let inputs = try form.feeds(edits, sizes)
+    let names = form.ports.outputs.keys.sorted()
+    let owner = try await Model.inspect(entry.open(), maxLoadBytes: limit, admission: admission)
+    do {
+      let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,
+                                                 version: descriptor.version)
+      let outputs = try await model.run(inputs, outputs: names)
+      try Task.checkCancellation()
+      result = try names.map { name in
+        guard let value = outputs[name] else { throw LabError("Missing workflow output \(name). Inspect the package again.") }
+        let preview = EditorType(rawValue: value.dataType)?.preview(value.bytes) ?? "\(value.bytes.count) bytes"
+        return "\(name) \(value.shape) · \(preview)"
+      }.joined(separator: "\n")
+    } catch {
+      await owner.close()
+      throw error
+    }
+    await owner.close()
   }
 }
