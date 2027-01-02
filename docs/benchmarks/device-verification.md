@@ -1352,3 +1352,21 @@ publication sizes and speculation counts matched in both experiments.
 Cap four still trailed the cap-three medians above. The extra spare
 targets three distinct sizes and offers no expected gain when the
 same two sizes alternate.
+
+### Single-row router fusion ablation
+
+Use 0a5c98c58 and the ordinary greedy workload above with
+`NXRT_DEVICE_TOKEN_LOOP=2`. For the first release plugin build, skip
+the single-token `matched_rg` discovery loop in `routed_experts.rs`
+to keep the normalized TopK router separate from Q4_K SwiGLU. Reuse
+the same CLI and native Metal backend for the standard plugin.
+
+| Router | Function tok/s | Interquartile range | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Separate | 148.03 | 147.89–148.06 | 49.86 | 691.58 |
+| Fused | 153.90 | 153.74–154.01 | 49.81 | 667.24 |
+
+The two 12-request runs matched IDs, publication sizes and counters.
+Despite repeating route selection across workgroups, the fused path
+was 4.0% faster in this run. Keep it for eligible single-row projections.
+This experiment does not cover multi-row verification.

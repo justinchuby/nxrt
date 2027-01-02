@@ -174,6 +174,55 @@ accepted 618 tokens in aggregate. The intermediate width required
 cannot predict the cost of switching between verification shapes.
 The runtime keeps the original ladder.
 
+## Draft width after transient buffer reuse
+
+Repeat the [seed sweep](#sensitivity-to-the-sampling-seed) at 0a5c98c58
+on M5 Ultra with the pressure-reclaimable pool covering three sizes.
+Use the two chat modes in the script below. Run plain with
+`NXRT_DEVICE_TOKEN_LOOP=2` and MTP with caps one through four, setting
+the loop limit to the cap. For the intermediate experiment only, rebuild
+the CLI with the cap-three candidates in `DynamicDraftWidth::rungs` set
+to `[1, 2, 3]` for both warmup and execution. The standard cap-three
+controller moves directly between one and three.
+
+The [144 Function measurements](qwen4-sampling-ladder.csv) include the
+12 seeds per configuration. Compare rates and total request times by
+median and count throughput wins against plain for the same seed.
+Verification calls and accepted and proposed tokens are totals.
+Different proposal schedules consume random draws differently, so
+these comparisons include changes in generated content.
+
+| Effort | Draft cap | Calls | Accepted/proposed | tok/s | Total ms | Wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| high | plain | 0 | — | 144.78 | 752.58 | — |
+| high | 1 | 635 | 487/635 | 141.74 | 778.62 | 4/12 |
+| high | 2 | 523 | 585/900 | 143.39 | 771.15 | 5/12 |
+| high | 3 | 461 | 656/1133 | 144.86 | 764.64 | 7/12 |
+| high | 3 intermediate | 480 | 633/1144 | 137.37 | 799.76 | 3/12 |
+| high | 4 | 446 | 664/1321 | 128.92 | 845.26 | 2/12 |
+| off | plain | 0 | — | 143.15 | 759.23 | — |
+| off | 1 | 640 | 461/640 | 134.91 | 814.34 | 0/12 |
+| off | 2 | 541 | 575/929 | 139.37 | 791.79 | 3/12 |
+| off | 3 | 505 | 618/1223 | 129.75 | 842.14 | 1/12 |
+| off | 3 intermediate | 493 | 618/1184 | 131.93 | 830.06 | 1/12 |
+| off | 4 | 473 | 638/1409 | 120.50 | 898.57 | 0/12 |
+
+The intermediate policy won three of 12 Thinking comparisons and
+nine of 12 Non-thinking comparisons against standard cap three.
+None of these 24 pairs emitted identical ID lists. Keep the standard
+policy. Plain had the lowest median request time for both modes.
+Thinking at cap three was within 0.1 tok/s of plain throughput.
+
+At cap two, divide the sum of first-to-last publication intervals by
+the sum of verification calls. This allocates all decode work, including
+drafts and any unverified tail, across calls. The observed costs were
+15.24 ms for Thinking and 15.29 ms for Non-thinking. At 200 tok/s,
+12 requests with 95 timed tokens each allow 5,700 ms in aggregate.
+With unchanged call counts this gives 10.90 and 10.54 ms per call,
+respectively. Reaching 250 tok/s cuts those budgets to 8.72 and
+8.43 ms. The separate GPU verification target of 10 ms alone cannot
+ensure end-to-end throughput. Actual batches include multiple widths.
+
 ## Separate GPU timing check
 
 Repeat greedy MTP cap two with six generated tokens,
