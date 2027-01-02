@@ -67,9 +67,8 @@ extension HubSelection {
     return try read(descriptor, maxBytes: maxBytes)
   }
 
-  func samePins(as other: HubSelection) -> Bool {
-    files.elementsEqual(other.files) { $0.samePin(as: $1) }
-  }
+  /// The entrypoint followed by every companion, in declaration order.
+  public var identities: [HubArtifact.Identity] { files.map(\.identity) }
 
   /// Match saved pins without reading weights. Revalidate under a lease before use.
   /// Pin order matters. The content-addressed filename includes the verified digest.
@@ -78,7 +77,7 @@ extension HubSelection {
     for root in try await ModelStore.shared.roots(in: directory) {
       try Task.checkCancellation()
       guard let saved = try? Self.installed(in: root, maxBytes: bytes) else { continue }
-      if samePins(as: saved) { return root }
+      if identities == saved.identities { return root }
     }
     return nil
   }

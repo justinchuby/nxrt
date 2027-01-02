@@ -1240,6 +1240,13 @@ model and size first, then choose whether to install it.
    Tap **Generate story** to continue an English prompt offline. Use **Cancel**
    to stop between steps. See the [generation recipe](catalog/README.md#story-completion).
 
+   A standalone graph installed by Hub link stays available for tensor
+   inspection. **Write a story** requires the same graph and the pinned
+   tokenizer together. Both selections can coexist. The library labels
+   multi-file entries with the file count and total declared size. Each
+   installation counts separately against storage and can be deleted
+   independently.
+
    **Use a photo or recording as a starting point.** Install TinyStories
    with its tokenizer first. Choose **Add model** to install MobileNetV2
    or NeMo, or open either one from **Library**. After classification,
@@ -1925,6 +1932,17 @@ Check for `OK (1 test)` in both runs. Reopen checks the exact installation,
 the Models entry, prediction 1 from the sample stroke and an empty library
 after confirmed deletion.
 
+### Check companion selection across Models and Explore
+
+On a fresh installation, run iOS `testStoryCompanions` or Android
+`PlaygroundTest#storyCompanions` with `-e liveHub true`. The tests install
+the pinned TinyStories graph alone from a public link. They check that
+the standalone entry has no story controls, then download the complete
+selection from Explore, generate a story and choose the two-file entry
+from Library. Removing it must leave the graph alone. The tests then remove
+that graph too. Use `testStoryInputs` or `PlaygroundTest#storyInputs` to
+exercise photo and transcript handoff to the complete selection.
+
 ### Streaming speech checks
 
 For Cohere Transcribe 2 Nano, select `PlaygroundUITests/PlaygroundUITests/testCohereCaptions`
@@ -2380,6 +2398,13 @@ immutable URL, byte count and digest. JSON formatting can differ. Discovery
 reads declarations only and skips unrelated or unreadable records. Verify
 the payload under a lease before inference. Use a separate private directory
 for each account.
+
+For a library index, compare `selection.identities` with the expected
+ordered list of `HubArtifact.identity` values. They carry no access token
+or HTTP client. Comparing just the first URL could route a graph without its
+tokenizer to a text interface. Identity equality tells you which files were
+selected. It does not detect changed or missing bytes after installation.
+Use `withInstalled` for verification and execution.
 
 Here `runModel` is application code that opens the entrypoint and finishes all
 inference before returning. The lease covers verification of every file and

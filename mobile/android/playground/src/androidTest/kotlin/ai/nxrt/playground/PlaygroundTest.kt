@@ -944,6 +944,40 @@ class PlaygroundTest {
         removeExample("Download U²-Net")
     }
 
+    @Test fun storyCompanions() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        assumeTrue(ai.nxrt.ModelStore.roots(context.noBackupFilesDir).isEmpty())
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Check Hub file")
+        ui.onNode(hasSetTextAction()).performTextReplacement(
+            "https://huggingface.co/onnx-community/TinyStories-1M-ONNX/blob/b873615e9ceb8f2cdb6c14a90641c99052fa4a7f/onnx/model_quantized.onnx")
+        tap("Check Hub file")
+        tap("Install model")
+        waitForText("Library (1)", 60000)
+        ui.onNodeWithText("Story limit", substring = true).assertDoesNotExist()
+        ui.onNodeWithText("Explore").performClick()
+        tap("Write a story")
+        tap("Download TinyStories")
+        tap("Generate story")
+        waitForText("Once upon a time, there was a little girl", 45000, substring = true)
+        ui.onNodeWithText("Models").performClick()
+        waitForText("Library (2)")
+        val selections = ai.nxrt.ModelStore.roots(context.noBackupFilesDir).map {
+            checkNotNull(ai.nxrt.HubSelection.installed(it, 64L * 1024 * 1024)).identities
+        }
+        check(selections.map { it.size }.sorted() == listOf(1, 2))
+        check(selections.first().first() == selections.last().first())
+        ui.onNodeWithText("Library (2)").performClick()
+        ui.onAllNodesWithText("2 files · 16002498 bytes", substring = true).onLast().performClick()
+        waitForText("Story limit", substring = true)
+        tap("Delete from Models")
+        waitForText("Library (1)")
+        ui.onNodeWithText("Story limit", substring = true).assertDoesNotExist()
+        tap("Delete from Models")
+        waitForText("Check Hub file")
+    }
+
     @Test fun stories() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

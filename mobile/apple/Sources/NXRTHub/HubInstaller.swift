@@ -34,7 +34,7 @@ public struct HubInstaller: Sendable {
 
   private typealias Updates = AsyncThrowingStream<Update, Error>
   private struct Install {
-    let selection: HubSelection
+    let identities: [HubArtifact.Identity]
     let worker: Task<Void, Never>
     var subscribers: [UUID: Updates.Continuation] = [:]
     var completed: Int64 = 0
@@ -112,7 +112,7 @@ public struct HubInstaller: Sendable {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let key = root.path
     if let job = Self.jobs[key] {
-      guard job.selection.samePins(as: selection), !job.subscribers.isEmpty else {
+      guard job.identities == selection.identities, !job.subscribers.isEmpty else {
         throw HubError("Another download plan is active or stopping. Wait for it to finish or resume the saved plan.")
       }
     } else {
@@ -137,7 +137,7 @@ public struct HubInstaller: Sendable {
           finish(key, result: .failure(error))
         }
       }
-      Self.jobs[key] = Install(selection: selection, worker: worker)
+      Self.jobs[key] = Install(identities: selection.identities, worker: worker)
     }
     let id = UUID()
     let (stream, continuation) = Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -183,7 +183,7 @@ public struct HubInstaller: Sendable {
     if fm.fileExists(atPath: root.path) {
       let flags = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
       guard flags.isDirectory == true, flags.isSymbolicLink != true,
-            let saved = try? read(root), saved.samePins(as: selection) else {
+            let saved = try? read(root), saved.identities == selection.identities else {
         throw HubError("Different or unreadable download plan. Resume or discard the saved download first.")
       }
     } else {

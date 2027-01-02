@@ -42,7 +42,9 @@ def android(repo, version):
         app = sample / "android/playground"
         shutil.copy2(MOBILE / "android/standalone/settings.gradle.kts", app)
         (app / "gradle.properties").write_text(
-            f"android.useAndroidX=true\nnxrtVersion={version}\n"
+            "android.useAndroidX=true\n"
+            "org.gradle.jvmargs=-Xmx2g -Dfile.encoding=UTF-8\n"
+            f"nxrtVersion={version}\n"
         )
         with zipfile.ZipFile(
             repo / f"nxrt-playground-{version}.zip", "w", zipfile.ZIP_DEFLATED

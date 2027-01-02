@@ -38,15 +38,15 @@ class HubSelection(entrypoint: HubArtifact, companions: List<HubArtifact> = empt
     /** Recheck every digest offline before exposing any of the selected paths. */
     fun open(directory: File): List<File> = files.map { it.open(directory) }
 
-    internal fun samePins(other: HubSelection) = files.size == other.files.size &&
-        files.indices.all { files[it].samePin(other.files[it]) }
+    /** The entrypoint followed by every companion, in declaration order. */
+    val identities = java.util.Collections.unmodifiableList(files.map { it.identity })
 
     /** On an I/O worker, match ordered pins without reading weights. Revalidate under a lease. */
     fun findInstallation(directory: File): File? {
         if (!directory.exists()) return null
         for (root in ModelStore.roots(directory)) {
             val saved = try { installed(root, bytes) } catch (_: Exception) { continue } ?: continue
-            if (samePins(saved)) return root
+            if (identities == saved.identities) return root
         }
         return null
     }
