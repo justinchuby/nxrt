@@ -11,3 +11,15 @@ index 16d63b1..ec689d0 100644
              mlx_stream_get_(s)));
    } catch (std::exception& e) {
      mlx_error(e.what());
+diff --git a/mlx/c/ops.cpp b/mlx/c/ops.cpp
+index 50ba9b8..ad80b68 100644
+--- a/mlx/c/ops.cpp
++++ b/mlx/c/ops.cpp
+@@ -2991,6 +2991,7 @@ extern "C" int mlx_quantized_matmul(
+             (bits.has_value ? std::make_optional<int>(bits.value)
+                             : std::nullopt),
+             std::string(mode),
++            std::nullopt,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());
