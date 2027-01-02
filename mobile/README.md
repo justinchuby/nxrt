@@ -190,6 +190,11 @@ events and cancellation handle as for a raw prompt.
 
 ### Chat with a photo
 
+[Build the SmolVLM-256M-Instruct example](native/tests/smolvlm/README.md)
+from its three pinned ONNX exports. Keep the resulting package outside the
+app bundle and import it locally. The SDK reads the same generation interface
+for trained and synthetic packages.
+
 Open **Models → Inspect model → Photo chat** on a package with a
 [chat RGB input](../specs/contracts/GENERATION.md#chat-prompts). Attach a
 photo once and send your question. Follow-ups reuse the same oriented

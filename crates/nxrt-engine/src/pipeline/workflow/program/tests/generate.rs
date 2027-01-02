@@ -1049,3 +1049,54 @@ fn greedy_reduction_routes_only_single_rows_to_the_decoder_owner() -> Result<()>
     assert_eq!(rt.greedy_token("step", &row)?, None);
     Ok(())
 }
+#[test]
+#[ignore = "requires a local trained RGB chat package"]
+fn grounded_photo_chat() -> Result<()> {
+    use nxrt_model_io::{ChatMessage, TemplateContentPart as Part};
+    let path = std::env::var("NXRT_PHOTO_CHAT")?;
+    let mut config = crate::EngineConfig::default();
+    config.limits.host_ram_limit = crate::ResourceLimit::Bytes(1450 << 20);
+    let mut model = ApplicationModel::open(std::path::Path::new(&path), config)?;
+    let question = ChatMessage::user("").with_content_parts(vec![
+        Part::Image,
+        Part::Text {
+            text: "What color is the image? Answer in one word.".into(),
+        },
+    ]);
+    for (color, bytes) in [("red", [255u8, 0, 0]), ("blue", [0, 0, 255])] {
+        let pixels = Arc::new(Tensor::from_raw(
+            DataType::Uint8,
+            vec![1, 32, 32, 3],
+            &bytes.repeat(1024),
+        )?);
+        let mut messages = vec![question.clone()];
+        for turn in 0..2 {
+            let mut generator = model.generator("reply")?.with_image(pixels.clone())?;
+            let ids = generator.encode_chat(
+                &messages,
+                None,
+                nxrt_model_io::TemplateLimits {
+                    max_output_bytes: 8192.try_into()?,
+                    max_operations: 16384.try_into()?,
+                },
+            )?;
+            eprintln!("turn {turn} {color} rows {}", ids.len());
+            let answer = generator.generate_text(
+                &ids,
+                6,
+                None,
+                Budget {
+                    instructions: 1024,
+                    events: 128,
+                    bytes: 256 << 20,
+                },
+            )?;
+            let text = answer.as_str().to_owned();
+            eprintln!("{text:?}");
+            assert!(text.to_lowercase().contains(color));
+            messages.push(ChatMessage::assistant(text));
+            messages.push(ChatMessage::user("What was the color again? One word."));
+        }
+    }
+    Ok(())
+}

@@ -35,6 +35,34 @@ import org.junit.Test
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
+    @Test fun groundedPhotoChat() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("grounded") == "true")
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val file = File(cache, "grounded.nxrtpackage")
+        ai.nxrt.Model.withInspected(file.absolutePath, 600_000_000) { owner ->
+            val choice = owner.generationChoices.single { it.rgb != null }
+            val program = owner.prepareGeneration(choice)
+            suspend fun check(rgb: Tensor, expected: String, vararg prompts: String) {
+                val options = ChatOptions(8192, 16384, image = ChatOptions.Image(0, rgb))
+                val history = mutableListOf<ChatMessage>()
+                for (prompt in prompts) {
+                    history.add(ChatMessage(ChatMessage.Role.USER, prompt))
+                    val events = program.generate(GenerationModel.Input.Chat(history.toList(), options), 6).toList()
+                    val answer = events.mapNotNull { it.text }.last()
+                    assertEquals(expected, answer.lowercase().trim { !it.isLetter() })
+                    history.add(ChatMessage(ChatMessage.Role.ASSISTANT, answer))
+                }
+            }
+            for ((color, channel) in listOf("red" to 0, "blue" to 2)) {
+                val pixels = ByteArray(32 * 32 * 3) { if (it % 3 == channel) -1 else 0 }
+                check(Tensor(2, longArrayOf(1,32,32,3), pixels), color,
+                    "What color is the image? Answer in one word.", "What was the color again? One word.")
+            }
+            val context = InstrumentationRegistry.getInstrumentation().targetContext
+            check(context.photo(null, null).input(), "cat", "What animal is shown? Answer in one word.")
+        }
+    }
+
     @Test fun photoChat() = runBlocking {
         val runner = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("chat", ".nxrtpackage", runner.targetContext.cacheDir)
