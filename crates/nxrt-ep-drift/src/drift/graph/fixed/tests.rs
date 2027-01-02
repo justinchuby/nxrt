@@ -541,11 +541,12 @@ fn metal_reloaded_permuted_gate_checks_both_views() -> anyhow::Result<()> {
 #[ignore = "requires the Drift Metal backend"]
 fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<()> {
     use crate::drift::tests::decoder_block::{permuted_rms_graph, plain_rms_gate_graph};
-    for (plain, flat, sliced) in [
-        (true, false, false),
-        (false, false, false),
-        (false, true, true),
-        (false, false, true),
+    for (plain, flat, sliced, rows) in [
+        (true, false, false, 1),
+        (false, false, false, 1),
+        (false, true, true, 1),
+        (false, false, true, 1),
+        (false, false, false, 3),
     ] {
         let (heads, width, prefix, eps) = if plain {
             (2, 128, 0, 1e-5f32)
@@ -555,7 +556,7 @@ fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<(
         let source = if plain {
             plain_rms_gate_graph().0
         } else {
-            permuted_rms_graph(flat, sliced, prefix, eps)
+            permuted_rms_graph(rows, flat, sliced, prefix, eps)
         };
         check_provider(
             &source,
@@ -571,7 +572,7 @@ fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<(
             crate::fusion::Rules::DriftGatedRms,
             "GatedRMS",
             |exe| {
-                let n = heads * width;
+                let n = rows * heads * width;
                 let mut v = vec![
                     (0..n).map(|i| ((i * 7 % 23) as f32 - 11.) * 0.12).collect(),
                     (0..width).map(|i| 0.25 + (i % 11) as f32 * 0.1).collect(),
@@ -593,7 +594,8 @@ fn metal_reloaded_gated_rms_preserves_head_order_and_range() -> anyhow::Result<(
                     let src = if plain {
                         head
                     } else {
-                        (head % 2) * 3 + head / 2
+                        let local = head % heads;
+                        head - local + (local % 2) * 3 + local / 2
                     };
                     for (c, &x) in row.iter().enumerate() {
                         let gate = v[2][prefix + src * width + c];

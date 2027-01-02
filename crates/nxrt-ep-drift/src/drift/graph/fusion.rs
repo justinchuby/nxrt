@@ -1315,6 +1315,30 @@ pub(super) fn packed_head_view(graph: &Graph, input: ValueId) -> Option<(ValueId
     head_view(graph, input, HeadView::Flat, 1)
 }
 
+/// A grouped gate keeps each token's head permutation independent.
+pub(super) fn grouped_gate_view(
+    graph: &Graph,
+    gate: ValueId,
+) -> Option<(ValueId, [i32; 3], [NodeId; 2])> {
+    let [1, rows, _, _] = *logical_shape(graph, gate).ok()?.as_slice() else {
+        return None;
+    };
+    if rows <= 1 {
+        return None;
+    }
+    let (source, geometry) = head_view(graph, gate, HeadView::Grouped, rows)?;
+    let reshape = graph.value(gate).producer()?;
+    let transposed = graph.node(reshape).inputs()[0]?;
+    let transpose = graph.value(transposed).producer()?;
+    if [gate, transposed]
+        .iter()
+        .any(|id| graph.outputs().contains(id) || graph.uses(*id).len() != 1)
+    {
+        return None;
+    }
+    Some((source, geometry, [transpose, reshape]))
+}
+
 pub(super) fn row_head_view(
     graph: &Graph,
     input: ValueId,

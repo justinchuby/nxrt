@@ -55,7 +55,7 @@ impl GatedNorm {
         }
         let groups = i32::try_from(self.groups).ok()?;
         let offset = i32::try_from(self.offset).ok()?;
-        let [1, 1, heads, w] = tensor(g, self.input).ok()?.shape() else {
+        let [1, rows, heads, w] = tensor(g, self.input).ok()?.shape() else {
             return None;
         };
         if groups < 2 || heads % groups != 0 || heads / groups < 2 || offset < 0 || offset % 4 != 0
@@ -64,22 +64,17 @@ impl GatedNorm {
         }
         let channels = heads / groups;
         let end = offset.checked_add(heads.checked_mul(w)?)?;
-        let grouped = gate == [1, 1, groups as usize, channels as usize, width];
-        let [1, 1, 1, words] = tensor(g, self.gate).ok()?.shape() else {
-            return (offset == 0 && grouped).then_some(GateLayout::Permuted {
-                groups,
-                channels,
-                width: w,
-                offset: 0,
-            });
-        };
-        (gate.len() >= 2 && gate[..gate.len() - 1].iter().all(|&d| d == 1) && end <= words)
-            .then_some(GateLayout::Permuted {
-                groups,
-                channels,
-                width: w,
-                offset,
-            })
+        let grouped = gate == [1, rows as usize, groups as usize, channels as usize, width];
+        let flat = rows == 1
+            && gate.len() >= 2
+            && gate[..gate.len() - 1].iter().all(|&d| d == 1)
+            && gate.last().is_some_and(|&words| end as usize <= words);
+        (flat || (offset == 0 && grouped)).then_some(GateLayout::Permuted {
+            groups,
+            channels,
+            width: w,
+            offset,
+        })
     }
 }
 

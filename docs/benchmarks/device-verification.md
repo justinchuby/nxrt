@@ -3236,3 +3236,65 @@ those serial GPU intervals, roughly 16%. This is a lower bound for
 this schedule. The gaps between the wall and GPU measurements include
 instrumentation and synchronization and cannot be assigned to host
 compute alone.
+
+### Read grouped heads in gated RMS and Q8 verification projections
+
+Repeat the seven-token fixed-depth test on M5 Ultra (64 GPU cores)
+with the Q4_K_M target, BF16 MTP, the short capital prompt, capacity
+128, `NXRT_DEVICE_TOKEN_LOOP=0`, `NXRT_SPEC_DYNAMIC_K=0`, draft cap
+two and `NXRT_DRIFT_METAL_TIMING=1`. Keep the native backend fixed
+and vary the Drift plugin starting from `0b77c2e8b`. Use seeds 42–47
+as repeat indices, alternate Function and Inline, exclude the first
+warmup pair and report 24 three-row target calls and 36 single-row
+draft calls per plugin. Each row uses a separate process.
+
+| Plugin | Target dispatches | Target median ms | Target p95 ms | Draft median ms |
+| --- | ---: | ---: | ---: | ---: |
+| Control | 1,039 | 8.790 | 8.960 | 1.331 |
+| Read permuted gate during RMS | 1,009 | 8.743 | 8.920 | 1.341 |
+| Also read permuted activation during Q8 projection | 979 | 8.608 | 8.790 | 1.311 |
+| Control repeat | 1,039 | 8.812 | 8.957 | 1.299 |
+
+Each of 30 recurrent layers previously materialized a permutation
+on either side of the normalization. Both shaders now map a logical
+head to a physical head within the same token. Q8 still shares
+weights across the rows of one tile. It maps the two activation
+vectors independently because a pair can straddle a head boundary.
+Keep the explicit permutation for larger projection batches. The
+two changes together removed 60 dispatches and reduced median target
+time by about 2% against both controls.
+
+For end-to-end results disable tracing and restore adaptive depth.
+Repeat the preceding proposal width benchmark with the unmodified
+controller at caps two and three. Compare the final plugin against
+the last two adaptive control rows above. Use the same three seeds
+and both dispatch orders for the short prompt and chat profiles,
+with cap three and loop limit three. The chat controls use the
+original controller. For ordinary greedy use the same-process
+4K Python protocol with four alternating pairs and loop limit two.
+
+| Prompt | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| 4K Python MTP cap two | 145.60 → 146.96 | 1851 → 1839 | 2723 → 2703 |
+| 4K Python MTP cap three | 138.24 → 139.64 | 1853 → 1832 | 2768 → 2742 |
+| Short greedy | 194.09 → 192.82 | 46 → 46 | 536 → 539 |
+| 4K Python ordinary | 118.41 → 117.63 | 1779 → 1774 | 2852 → 2853 |
+| 4K Python ordinary, reverse load order | 111.26 → 114.94 | 1783 → 1782 | 2940 → 2882 |
+| Chat high | 151.13 → 134.84 | 99 → 101 | 728 → 812 |
+| Chat off | 131.82 → 131.07 | 101 → 100 | 821 → 825 |
+| Chat high repeat | 149.22 → 153.47 | 99 → 99 | 736 → 718 |
+
+Ordinary decode won one of four pairs, then two of four with
+reversed load order. After the large initial chat high slowdown,
+run control first and repeat seeds 42, 43, 44 twice per plugin
+with both dispatches after warmup. The reversal leaves the chat
+effect unresolved. Token IDs, publication sizes and proposal
+counters matched between plugins for the sampled runs. These
+measurements support a reduction in three-row GPU work. Overall
+throughput varies by prompt and run order.
+
+The Metal tests compare two through five rows with an independent
+Q8 reference at head widths 12 and 132. They exercise pairs crossing
+head boundaries, serialized three-row RMS replay and offset rejection.
+The implementation uses existing Metal operations and has no chip
+model check. Other Apple GPU generations remain unmeasured.

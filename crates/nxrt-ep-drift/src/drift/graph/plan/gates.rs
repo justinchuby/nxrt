@@ -279,6 +279,12 @@ fn gated_candidate(
         }
     } else if skipped.contains(&fusion.sigmoid) {
         return None;
+    } else if let Some((source, geometry, views)) = grouped_gate_view(graph, fusion.gate)
+        && views.iter().all(|id| !skipped.contains(id))
+    {
+        fusion.gate = source;
+        fusion.permuted = Some(geometry);
+        slices.extend(views);
     }
     let op = fixed::GatedNorm::from_match(graph, &fusion)?;
     Some((fusion, op, slices))

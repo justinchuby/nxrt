@@ -127,3 +127,100 @@ fn metal_q8_partition() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_q8_permuted_head_rows() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    // Eight heads with odd slice counts put adjacent float4s on different
+    // heads. Exercise both unsplit and split K, then the multi-tile fallback.
+    for (rows, width) in [(2usize, 12usize), (3, 132), (4, 132), (5, 12)] {
+        let (groups, channels, columns) = (2usize, 4usize, 6usize);
+        let heads = groups * channels;
+        let depth = heads * width;
+        let mut weights = vec![0u8; columns * (depth / 32) * 34];
+        for (i, block) in weights.chunks_exact_mut(34).enumerate() {
+            block[..2].copy_from_slice(&half::f16::from_f32(0.125).to_bits().to_le_bytes());
+            for (j, q) in block[2..].iter_mut().enumerate() {
+                *q = ((i * 5 + j * 7) % 23) as u8;
+            }
+        }
+        let mut g = ir();
+        g.set_opset_import(String::new(), 29);
+        g.set_opset_import(RUNTIME_DOMAIN, 1);
+        let x = g.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
+        let w = g.create_value(DataType::Uint8, static_shape([weights.len()]));
+        g.add_input(x);
+        g.add_input(w);
+        let grouped = g.create_value(
+            DataType::Float32,
+            static_shape([1, rows, groups, channels, width]),
+        );
+        let swapped = g.create_value(
+            DataType::Float32,
+            static_shape([1, rows, channels, groups, width]),
+        );
+        let flat = g.create_value(DataType::Float32, static_shape([1, rows, depth]));
+        let y = g.create_value(DataType::Float32, static_shape([1, rows, columns]));
+        let shape = super::rotary::add_i64(
+            &mut g,
+            &[1, rows as i64, groups as i64, channels as i64, width as i64],
+        );
+        let target = super::rotary::add_i64(&mut g, &[1, rows as i64, depth as i64]);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Reshape",
+            vec![Some(x), Some(shape)],
+            vec![grouped],
+        ));
+        let mut tr = Node::new(NodeId(1), "Transpose", vec![Some(grouped)], vec![swapped]);
+        tr.attributes
+            .insert("perm".into(), Attribute::Ints(vec![0, 1, 3, 2, 4]));
+        g.insert_node(tr);
+        g.insert_node(Node::new(
+            NodeId(2),
+            "Reshape",
+            vec![Some(swapped), Some(target)],
+            vec![flat],
+        ));
+        let mut mm = Node::new(
+            NodeId(3),
+            nxrt_ir::packed_matmul::OP,
+            vec![Some(flat), Some(w)],
+            vec![y],
+        );
+        mm.set_domain(RUNTIME_DOMAIN);
+        mm.version = Some(1);
+        mm.attributes
+            .insert("format".into(), Attribute::String("gguf:q8_0".into()));
+        mm.attributes.insert(
+            "shape".into(),
+            Attribute::Ints(vec![columns as i64, depth as i64]),
+        );
+        g.insert_node(mm);
+        g.add_output(y);
+        let x: Vec<_> = (0..rows * depth)
+            .map(|i| ((i * 3 % 37) as f32 - 18.) / 32.)
+            .collect();
+        let mut expected = Vec::new();
+        for row in x.chunks_exact(depth) {
+            let mut values = Vec::new();
+            for channel in 0..channels {
+                for group in 0..groups {
+                    let first = (group * channels + channel) * width;
+                    values.extend_from_slice(&row[first..first + width]);
+                }
+            }
+            expected.extend(q8_reference(&weights, &values));
+        }
+        let words = weights
+            .chunks_exact(4)
+            .map(|w| f32::from_ne_bytes(w.try_into().unwrap()))
+            .collect();
+        let mut buffers = vec![x, words, vec![0.; rows * columns]];
+        let executable = crate::drift::graph::compile(&device, &g)?;
+        host_run(&executable, &mut buffers, &[0, 1], &[2])?;
+        assert_eq!(buffers[2], expected);
+    }
+    Ok(())
+}
