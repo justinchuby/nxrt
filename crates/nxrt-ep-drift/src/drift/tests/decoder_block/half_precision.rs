@@ -44,13 +44,13 @@ fn metal_sparse_packed_value_pairs_match_dense_rows() -> anyhow::Result<()> {
     use half::f16;
 
     let device = metal_device()?;
-    for keys in [512, 1056] {
+    for (keys, rows) in [(512, 1), (512, 4), (1056, 1), (1056, 4)] {
         let mut b = device.builder()?;
-        let q = b.input(Tensor::new([1, 16, 4, 256], Scalar::F32)?)?;
+        let q = b.input(Tensor::new([1, 16, rows, 256], Scalar::F32)?)?;
         let shape = [1, 2, keys, 256];
         let k = b.input(Tensor::new(shape, Scalar::F32)?)?;
-        let indices = b.input(Tensor::new([1, 1, 4, keys], Scalar::I32)?)?;
-        let counts = b.input(Tensor::new([1, 1, 4, 4], Scalar::I32)?)?;
+        let indices = b.input(Tensor::new([1, 1, rows, keys], Scalar::I32)?)?;
+        let counts = b.input(Tensor::new([1, 1, rows, 4], Scalar::I32)?)?;
         let dense = b.input(Tensor::new(shape, Scalar::F32)?)?;
         let packed = b.input(Tensor::new([1, 1, 1, 2 * keys * 128], Scalar::I32)?)?;
         let packed_k = b.input(Tensor::new([1, 1, 1, 2 * keys * 128], Scalar::I32)?)?;
@@ -80,7 +80,8 @@ fn metal_sparse_packed_value_pairs_match_dense_rows() -> anyhow::Result<()> {
                 .map(|i| ((i * step % 127) as f32 - 63.) / 64.)
                 .collect::<Vec<_>>()
         };
-        let q_len = 16 * 4 * 256;
+        let rows = rows as usize;
+        let q_len = 16 * rows * 256;
         let kv_len = 2 * keys * 256;
         // Distinguish both halves of every vector, the two KV heads and
         // empty splits. The longest row crosses an online softmax tile.
@@ -98,11 +99,12 @@ fn metal_sparse_packed_value_pairs_match_dense_rows() -> anyhow::Result<()> {
         let key_data = pattern(kv_len, 11);
         let packed = pack(&values);
         let packed_keys = pack(&key_data);
-        let indices = (0..4 * keys)
+        let indices = (0..rows * keys)
             .map(|i| f32::from_bits((i % keys) as u32))
             .collect();
-        let counts = [0, 1, 33, keys - 1]
+        let counts = [keys - 1, 0, 1, 33]
             .into_iter()
+            .take(rows)
             .flat_map(|n| [f32::from_bits(n as u32), 0., 0., 0.])
             .collect();
         let mut data = vec![
@@ -124,7 +126,7 @@ fn metal_sparse_packed_value_pairs_match_dense_rows() -> anyhow::Result<()> {
                 assert_eq!(
                     a.to_bits(),
                     b.to_bits(),
-                    "keys={keys}, variant={variant}, index={i}"
+                    "keys={keys}, rows={rows}, variant={variant}, index={i}"
                 );
             }
         }

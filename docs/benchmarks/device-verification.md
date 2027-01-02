@@ -5244,3 +5244,72 @@ seeds 42–44, separate six-sample runs measured 178.86 and 180.10
 tok/s. Median first publication took 1,832 and 1,828 ms. IDs,
 publication sizes and acceptance counters matched. Treat the
 difference between separate runs as descriptive.
+
+### Experiment with direct FP16 slices for unpaired sparse attention
+
+The packed buffer also holds consecutive half4 slices when a lane
+accumulates just one value slice. The trial used the same address calculation
+as paired verification. Check channel alignment and signed address
+range separately for keys and values. Preserve the split count and
+the FP32 reduction order.
+
+Repeat the [paired value experiment](#pair-fp16-value-slices-in-sparse-verification)
+with 24 measured rounds and one warmup on the 64-core M5 Ultra.
+Rotate four variants. Keep the capacity at 4,224. Vary the number
+of visible even indices in the first query, subtracting 17 for each
+subsequent query. Each sample averages 24 synchronous batch entries.
+Every output byte matched. Times below are median microseconds.
+
+| Queries | Visible | Previous | Direct | Query in registers | Both |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 32 | 47.263 | 46.986 | 47.233 | 47.425 |
+| 1 | 128 | 47.918 | 47.700 | 48.067 | 48.239 |
+| 1 | 512 | 55.707 | 55.153 | 55.795 | 56.102 |
+| 1 | 2,051 | 92.678 | 91.096 | 93.234 | 91.949 |
+| 3 | 2,051 | 118.774 | 119.290 | 122.645 | 122.712 |
+
+The direct variant won 20 of 24 single-query pairs at 2,051 keys.
+The three-query shader already used direct addressing and serves
+as a noise check. Keep query staging in threadgroup memory.
+
+Use Drift at 5929efa25 as the control. Hold Function dispatch,
+capacity 4,224 and loop limit two fixed. Alternate the plugins for
+seeds 42–49. The 4K Python prefix with 128 greedy outputs measured
+129.82 to 129.15 tok/s. The direct variant won five of eight pairs.
+The short France prompt with 96 outputs measured 137.24 to 134.99
+and won two pairs. Token IDs matched.
+
+Separate processes with fixed two-proposal MTP on the 4K input
+and seeds 42–44 measured 180.10 to 179.51 tok/s. For the CPU-cache
+chat at seed 42, adaptive cap and loop limit three, the recommended
+profiles measured 192.71 to 192.64 at high effort and 196.97 to
+197.63 with thinking off. IDs, publication sizes and acceptance
+counters matched. These runs provide no evidence of an MTP speedup.
+
+Reverse the plugin load order for the short prompt and use seeds
+42–53. The original measured 139.00 tok/s and direct addressing
+138.93, with five wins for direct addressing. Keep the original
+single-query implementation. Retain the one-query dense reference
+in `metal_sparse_packed_value_pairs_match_dense_rows` for future
+changes to this path.
+
+### Experiment with contiguous writes during bitmap compaction
+
+An independent trial on the same device replaced four iterations
+of the set-bit loop with four scalar stores or a single int4 write.
+Only take this branch when four consecutive bits are set and the
+destination starts on a vector boundary. Adjacent logical keys across
+a vector boundary can occupy nonconsecutive physical locations in a
+multi-row buffer. An unchecked scalar block failed at three rows.
+
+Use 512 groups of four. For row r, assign group j to
+`(71j + 11r) mod (width / 4)`, mask groups past the live count with
+negative infinity and add tail keys 3, 12, 21 and width minus one.
+Compare counts and every live key with a CPU sorted set. Rotate the
+three variants for 25 rounds after warmup, timing batches of 64
+executions. Both aligned variants matched at 1, 3 and 128 rows.
+For one row at width 4,224 with 512 live groups, median time was
+24.55 µs originally, 24.64 with scalar blocks and 24.98 with vector
+stores. Three rows took 22.97, 22.67 and 23.03 µs. Increasing width
+to 32,768 gave 23.50, 23.93 and 24.37 µs at three rows. Keep the
+existing per-key loop.
