@@ -114,6 +114,35 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         }
     }
 
+    /** Declaration-time evidence. This snapshot outlives the inspected model. */
+    class WorkflowReport internal constructor(val descriptors: List<Descriptor>) {
+        /** Entries with SDK input descriptions. Preparation can still fail. */
+        val inputInterfaces: List<Descriptor> get() = descriptors.filter {
+            it.tensors != null || it.imageTask != null || it.synthesis != null ||
+                it.entailment != null || it.seededNormal != null || it.ctc != null ||
+                it.transducer != null || it.speech != null || it.utterances != null
+        }
+
+        val summary: String get() = descriptors.joinToString("\n\n") { item ->
+            val execution = item.execution
+            val lines = mutableListOf("${item.entry ?: "Default"} · ${item.contract} v${item.version}")
+            if (item.status == "needs_preparation" && execution.exclusion == null) {
+                lines += "Planned · ${execution.provider} · ${execution.device} · execution untested"
+                execution.fallback?.let { lines += "Fallback · $it" }
+            } else {
+                val reason = item.reason ?: execution.exclusion ?: item.status
+                lines += "Unavailable · " + listOfNotNull(item.field, reason).joinToString(" · ")
+            }
+            val size = execution.workflowIOBytes?.let { "$it B" } ?: "unknown"
+            lines += "Declared I/O · $size · excludes weights, state and scratch"
+            for ((name, view) in item.generation.toSortedMap()) {
+                view.reason?.let { lines += "$name · $it" }
+            }
+            lines.joinToString("\n")
+        }
+    }
+
+    val workflowReport: WorkflowReport get() = WorkflowReport(descriptors)
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
     val speech: SpeechCapability? get() = speechCapability(null)

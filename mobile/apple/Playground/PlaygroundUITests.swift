@@ -1145,6 +1145,12 @@ extension PlaygroundUITests {
     try tap("Add text generation example")
     XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 5))
     app.buttons["Inspect model"].tap()
+    let details = "Text workflow declared · execution untested"
+    try tap(details)
+    let report = app.staticTexts.matching(NSPredicate(format: "label CONTAINS %@ AND label CONTAINS %@",
+      "Planned · cpu_ep · cpu:0 · execution untested", "Declared I/O ·")).firstMatch
+    XCTAssertTrue(report.waitForExistence(timeout: 5))
+    try tap(details, up: false)
     let label = "Tensor workflow · step · nxrt.tensor"
     XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 6), app.debugDescription)
     try tap(label)

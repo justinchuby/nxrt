@@ -683,14 +683,9 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 val capabilities = try {
                     ai.nxrt.Model.withInspected(path.absolutePath, modelLimit, host) { inspected ->
                         choices += inspected.generationChoices
-                        for (item in inspected.descriptors) {
-                            for ((name, view) in item.generation) {
-                                view.reason?.let { details += "$name · $it" }
-                            }
-                            val status = item.reason ?: "Ready to prepare"
-                            details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
-                        }
-                        inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null || it.utterances != null }
+                        val report = inspected.workflowReport
+                        details += report.summary
+                        report.inputInterfaces
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error

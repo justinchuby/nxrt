@@ -214,6 +214,9 @@ private fun checkGeneration(context: Context) {
         Model.inspect(root.path, disabledDrivers = setOf(driver, "example.other@2")).use { model ->
             val disabled = model.descriptors.single { it.contract == "nxrt.tensor" }.generation.getValue("reply")
             check(disabled.status == "unavailable" && disabled.reason.orEmpty().contains(driver))
+            val report = model.workflowReport
+            check(report.inputInterfaces.any { it.tensors != null })
+            check(driver in report.summary && "reply · " in report.summary)
             val direct = model.prepareTensors()
             val input = Tensor.longs(longArrayOf(1, 1), longArrayOf(0))
             val raw = direct.run(mapOf("ids" to input), listOf("logits")).getValue("logits").toFloatArray()
@@ -261,10 +264,15 @@ internal fun checkInspectedTensors(context: Context) {
             context.assets.open(asset).use { input -> root.resolve(name).outputStream().use { input.copyTo(it) } }
         }
         Model.inspect(root.path, placement = PlacementPolicy.Require(ExecutionDevice.WEBGPU)).use {
-            check(it.descriptors.single().field == "execution.device")
+            val report = it.workflowReport
+            check(report.inputInterfaces.isEmpty())
+            check("Unavailable · execution.device" in report.summary && "Planned ·" !in report.summary)
         }
         Model.inspect(root.path, placement = PlacementPolicy.Prefer(ExecutionDevice.WEBGPU)).use { model ->
-            val execution = model.descriptors.single().execution
+            val report = model.workflowReport
+            check("Planned · cpu_ep · cpu:0 · execution untested" in report.summary)
+            check("Declared I/O · 752640 B" in report.summary && "Fallback · " in report.summary)
+            val execution = report.inputInterfaces.single().execution
             check(execution.device == "cpu:0" && execution.fallback != null)
             check(execution.workflowIOBytes == 224L * 224 * 3 * 5)
             check(model.speech == null && model.descriptors.single().contract == "nxrt.tensor")
