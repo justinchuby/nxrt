@@ -630,6 +630,31 @@ class PlaygroundTest {
         removeExample(download)
     }
 
+    @Test fun packageEntailment() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("claimUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Claim fixture", substring = true)
+        tap("Inspect model")
+        tap("Text entailment · verify")
+        waitForText("64 UTF-8 bytes per text · 48 tokens", substring = true)
+        val input = ui.onNodeWithTag("claimPremise")
+        val claims = ui.onNodeWithTag("claimCandidates")
+        val check = ui.onNodeWithText("Check claim")
+        check.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("语".repeat(22))
+        claims.performScrollTo().performTextReplacement("The dog is sleeping.")
+        check.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("The dog is asleep.")
+        tap("Check claim")
+        waitForText("Contradicts", 30000, substring = true)
+        claims.performScrollTo().performTextReplacement("The dog is sleeping.\nThe dog is awake.")
+        ui.onNodeWithTag("claimResult").assertDoesNotExist()
+        tap("Rank claims")
+        ui.waitUntil(30000) { ui.onAllNodesWithTag("claimResult").fetchSemanticsNodes().isNotEmpty() }
+        val result = ui.onNodeWithTag("claimResult").fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        assertTrue(result, result.lines().first().contains("sleeping") && result.lines().last().contains("awake"))
+    }
+
     @Test fun packageSynthesis() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("voiceUI") == "true")
         ui.onNodeWithText("Models").performClick()

@@ -35,6 +35,16 @@ public final class Model: Sendable {
     /// Interfaces accepting source RGB with package-defined geometry.
     public enum ImageTask: Sendable { case classification, foreground }
     public let imageTask: ImageTask?
+    public let entailment: EntailmentCapability?
+
+    public struct EntailmentCapability: Decodable, Sendable {
+      public let maxUTF8Bytes, maxTokens: UInt64
+
+      private enum CodingKeys: String, CodingKey {
+        case maxUTF8Bytes = "max_utf8_bytes", maxTokens = "max_tokens"
+      }
+    }
+
     public let synthesis: SynthesisCapability?
 
     /// Character rules are descriptive. The runtime validates and encodes text.
@@ -144,6 +154,12 @@ public final class Model: Sendable {
           .decode(TensorPorts.self, forKey: .io)
       } else {
         tensors = nil
+      }
+      if contract == "pkg.nxrt.text.entailment", version == 1, availability.status == "needs_preparation" {
+        entailment = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(EntailmentCapability.self, forKey: .io)
+      } else {
+        entailment = nil
       }
       if contract == "pkg.nxrt.synthesis.characters", version == 1, availability.status == "needs_preparation" {
         synthesis = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -283,8 +299,8 @@ public final class Model: Sendable {
     return PublicationModel(model: self)
   }
 
-  public func prepareEntailment() async throws -> EntailmentModel {
-    EntailmentModel(tensors: try await prepareTensors(contract: "pkg.nxrt.text.entailment"))
+  public func prepareEntailment(entry: String? = nil) async throws -> EntailmentModel {
+    EntailmentModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.text.entailment"))
   }
 
   public func prepareCTC() async throws -> CTCModel {

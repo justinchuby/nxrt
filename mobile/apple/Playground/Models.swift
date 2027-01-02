@@ -1101,6 +1101,12 @@ struct Models: View {
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let capability = item.entailment {
+          DisclosureGroup("Text entailment · " + (item.entry ?? "Default")) {
+            ClaimLab(capability: capability, open: entry.open, entry: item.entry, limit: Int(modelLimit),
+                     admission: admission, start: { useModel(entry, $0) })
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let voice = item.synthesis {
           DisclosureGroup("Speech synthesis · " + (item.entry ?? "Default")) {
             if (8000...192000).contains(voice.sampleRate) {
@@ -1278,7 +1284,7 @@ struct Models: View {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")

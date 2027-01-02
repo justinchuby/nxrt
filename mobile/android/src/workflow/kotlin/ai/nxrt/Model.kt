@@ -78,10 +78,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class SynthesisCapability(val alphabet: String, val separators: String, val lowercaseAscii: Boolean,
                                    val maxUtf8Bytes: Long, val sampleRate: Long)
 
+    data class EntailmentCapability(val maxUtf8Bytes: Long, val maxTokens: Long)
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
                           val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
-                          val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null)
+                          val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null,
+                          val entailment: EntailmentCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -131,6 +134,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     else -> null
                 }
             } else null
+            val entailment = if (contract == "pkg.nxrt.text.entailment" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                EntailmentCapability(io.getLong("max_utf8_bytes"), io.getLong("max_tokens"))
+            } else null
             val synthesis = if (contract == "pkg.nxrt.synthesis.characters" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -141,7 +149,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -267,7 +275,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return PublicationModel(::live)
     }
 
-    fun prepareEntailment() = EntailmentModel(prepareTensors(contract = "pkg.nxrt.text.entailment"))
+    fun prepareEntailment(entry: String? = null) = EntailmentModel(prepareTensors(entry = entry, contract = "pkg.nxrt.text.entailment"))
 
     fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
 
