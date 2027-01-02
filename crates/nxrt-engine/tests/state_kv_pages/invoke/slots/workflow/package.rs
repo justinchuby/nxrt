@@ -3893,3 +3893,118 @@ fn greedy_text_restarts_after_early_close() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[test]
+fn video_caption_tracks_drafts_time_and_terminal_turns() -> anyhow::Result<()> {
+    use nxrt_engine::application::{
+        InspectedModel,
+        video_caption::{ID, Update},
+    };
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    // The first four channels encode an event, the remaining two its payload.
+    fs::write(
+        root.join("video.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import {version:29}
+graph {
+ name: "video"
+ input {name:"frame" type {tensor_type {elem_type:2 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:2} dim {dim_value:3}}}}}
+ initializer {name:"shape" data_type:7 dims:1 int64_data:6}
+ initializer {name:"sizes" data_type:7 dims:2 int64_data:4 int64_data:2}
+ node {input:"frame" input:"shape" output:"all" op_type:"Reshape"}
+ node {input:"all" input:"sizes" output:"fields" output:"payload" op_type:"Split"}
+ node {input:"fields" output:"header" op_type:"Cast" attribute {name:"to" type:INT i:7}}
+ output {name:"header" type {tensor_type {elem_type:7 shape {dim {dim_value:4}}}}}
+ output {name:"payload" type {tensor_type {elem_type:2 shape {dim {dim_value:2}}}}}
+}"#,
+    )?;
+    let mut doc = json!({
+        "schema_version":"v3",
+        "interfaces":{"live":{"contract":"pkg.nxrt.video_caption@1","program":"frame",
+            "parameters":{"source":"ase","target":"en"}}},
+        "components":{"step":{"graph":"video.onnx.textproto"}},
+        "programs":{"frame":{
+            "inputs":{"rgb":{"dtype":"uint8","shape":[1,1,2,3]},"clock":{"dtype":"int64","shape":[2]}},
+            "outputs":{"event":{"dtype":"int64","shape":[4]},"text":{"dtype":"uint8","shape":[2]}},
+            "body":[{"invoke":{"component":"step","inputs":{"frame":"rgb"},"outputs":{"header":"h","payload":"p"}}},
+                {"emit":{"output":"event","value":"h"}},{"emit":{"output":"text","value":"p"}}]
+        }}
+    });
+    save(root, &doc)?;
+    let select =
+        || InspectedModel::inspect(root, Default::default())?.resolve(Some("live"), Some((ID, 1)));
+    let mut driver = select()?.prepare_video_caption()?;
+    assert_eq!(driver.interface().languages.source, "ase");
+    let rgb = |data: [u8; 6]| Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![1, 1, 2, 3], &data);
+    let idle = rgb([0; 6])?;
+    assert!(driver.push(&idle, -1, false).is_err());
+    assert_eq!(driver.push(&idle, 0, false)?, Update::Idle);
+    assert!(driver.push(&idle, 0, false).is_err());
+    for (t, c) in [(2, b'a'), (7, b'b')] {
+        assert_eq!(
+            driver.push(&rgb([1, 1, t, 1, c, 0])?, i64::from(t), false)?,
+            Update::Draft {
+                start_us: 1,
+                end_us: i64::from(t),
+                text: char::from(c).to_string()
+            }
+        );
+    }
+    assert_eq!(driver.push(&idle, 8, false)?, Update::Idle);
+    assert_eq!(
+        driver.push(&rgb([3, 0, 0, 0, 0, 0])?, 9, false)?,
+        Update::Retract
+    );
+    let commit = rgb([2, 10, 20, 2, b'h', b'i'])?;
+    assert_eq!(
+        driver.push(&commit, 21, false)?,
+        Update::Commit {
+            start_us: 10,
+            end_us: 20,
+            text: "hi".into()
+        }
+    );
+    assert!(driver.push(&commit, 22, false).is_err());
+    assert!(driver.push(&idle, 23, false).is_err());
+    for (invalid, last, reason) in [
+        ([1, 0, 0, 1, 255, 0], false, "UTF-8"),
+        ([1, 0, 0, 3, 65, 66], false, "capacity"),
+        ([2, 1, 2, 1, 65, 0], false, "observed"),
+        ([3, 0, 0, 0, 0, 0], false, "retract"),
+        ([1, 0, 0, 1, 65, 0], true, "draft"),
+    ] {
+        let mut fresh = select()?.prepare_video_caption()?;
+        let error = fresh.push(&rgb(invalid)?, 0, last).unwrap_err();
+        assert!(error.to_string().contains(reason), "{error:#}");
+        assert!(fresh.push(&idle, 1, false).is_err());
+    }
+    let mut end = select()?.prepare_video_caption()?;
+    end.push(&rgb([1, 0, 0, 1, 65, 0])?, 0, false)?;
+    assert!(end.push(&idle, 1, true).is_err());
+    let mut restarted = select()?.prepare_video_caption()?;
+    restarted.push(&idle, 0, false)?;
+    assert!(matches!(
+        restarted.push(&commit, 20, true)?,
+        Update::Commit { .. }
+    ));
+    assert!(restarted.push(&idle, 21, false).is_err());
+    let mut finite = select()?.prepare_finite()?;
+    let clock = Tensor::from_i64(&[2], &[0, 1])?;
+    let feeds = [("clock", &clock), ("rgb", &idle)];
+    let out = finite.run(&feeds, &["event", "text"])?;
+    assert_eq!(out[1].try_as_host_bytes()?, [0, 0]);
+    assert!(
+        finite
+            .run(
+                &[("clock", &Tensor::from_i64(&[2], &[1, 0])?), ("rgb", &idle)],
+                &["event", "text"]
+            )
+            .is_err()
+    );
+    doc["programs"]["frame"]["inputs"]["clock"]["shape"] = json!([1]);
+    save(root, &doc)?;
+    assert!(select().and_then(|s| s.prepare_video_caption()).is_err());
+    Ok(())
+}

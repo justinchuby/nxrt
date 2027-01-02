@@ -19,6 +19,59 @@ They do not advertise installed support.
 | `pkg.nxrt.synthesis.characters@1` | Check UTF-8 limit, alphabet, separators, ASCII case policy, vocabulary and blank, then bind IDs and mask. Return waveform at the declared rate. Reject unsupported characters and invalid sample rates. |
 | `pkg.nxrt.speech.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
 
+### Live video captions
+
+`pkg.nxrt.video_caption@1` gives one ordered sequence its own prepared
+handle. The program decides when a sentence starts, changes or ends. A
+pause can mean the signer is still thinking. A dropped frame can also
+create a gap. Neither lets the camera or UI commit a subtitle.
+
+An ASL to English interface in a V3 package looks like this.
+
+```json
+{
+  "live": {
+    "contract": "pkg.nxrt.video_caption@1",
+    "program": "frame",
+    "parameters": { "source": "ase", "target": "en" }
+  }
+}
+```
+
+The source and target are language tags. Use `und` for an undetermined
+source. Advertise these from inspection. A language tag alone gives no
+evidence of translation quality.
+
+| Required port | Meaning |
+| --- | --- |
+| Input `rgb` | Upright, unmirrored uint8 [1,H,W,3]. Keep dimensions constant for the sequence. A mirrored preview must not reverse the input. |
+| Input `clock` | int64 [2] containing nonnegative capture microseconds on a monotonic clock and a final-frame flag (0 or 1). Preserve gaps and reject duplicate or decreasing times. |
+| Output `event` | int64 [4] containing kind, start microseconds, end microseconds and byte count. |
+| Output `text` | uint8 [capacity] with fixed positive capacity. Read only the indicated UTF-8 prefix. |
+
+Each turn commits one materialized result. **Idle** (0) leaves the screen
+unchanged. **Draft** (1) replaces the one pending caption. **Commit** (2)
+publishes the supplied sentence once and clears the draft. **Retract** (3)
+removes an existing draft. Idle and retract require zero timing and length
+fields. Drafts and commits require nonblank text and
+`first_capture <= start <= end <= current_capture`. Once a caption commits,
+later captions must start at or after its end.
+
+The host should bound capture queues and serialize calls. Keep one frame
+of lookahead to flag the last real frame on graceful stop. The package
+owns any temporal state, visual features, decoding and language processing.
+The driver retains only sequence bookkeeping between turns. On the final
+frame resolve any pending draft. On cancellation drop the handle, discard
+the draft and leave committed subtitles intact. Restart with a fresh handle
+after an execution or output error because program state may have advanced.
+Keep video and generated text out of diagnostics.
+
+In Rust select the named interface and call `prepare_video_caption()`,
+then `push(&rgb, capture_us, final_frame)`. Tensor bindings use
+`prepare_finite()` on the same selection and request `["event", "text"]`
+for every frame. The program's committed results can describe a draft
+because UI revisions span multiple successful program calls.
+
 ### Promptable image segmentation
 
 `pkg.nxrt.promptable_segmentation@1` binds an image encoder and one or more
