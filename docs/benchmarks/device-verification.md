@@ -4419,3 +4419,50 @@ all six combinations. A different deterministic proposal changes how
 the verifier maps draws to IDs. These are different continuations.
 Three seeds give no proof of distributional equality. The high-effort
 results show that improved acceptance is workload-dependent.
+
+### Selected BF16 row dot products
+
+For the strided draft above the 2,048 selected BF16 rows each contain
+2,048 elements. Gathering them writes 8 MiB before the cast, FP32
+multiplication and reduction. Drift can read the selected weights into
+registers, widen each pair of BF16 values and accumulate against the
+shared FP32 activation. It returns four scores and a bounds flag per
+group. Both halves of each signed INT64 index participate in validation.
+A shared intermediate or unsupported layout retains the ONNX chain.
+The fast path needs a 32-lane subgroup and five buffer arguments.
+The reduction order can affect low bits of the scores.
+
+Use the explicit strided artifact, 64-core M5 Ultra, 4K Python prompt,
+fixed MTP depth two, 4,224 capacity, device loop limit two, seeds 42–44
+and the same release CLI and native Metal backend for both plugins.
+For GPU spans use 48 greedy outputs with `NXRT_DRIFT_METAL_TIMING=1`.
+Exclude the warmup pair and group the six measured requests by dispatch
+count. These spans include the connected draft and verification work.
+
+| Control dispatches | Fused dispatches | Samples per plugin | Median GPU ms before / after | p95 ms before / after |
+| ---: | ---: | ---: | ---: | ---: |
+| 1739 | 1729 | 18 | 11.715 / 11.517 | 11.839 / 11.654 |
+| 1772 | 1762 | 60 | 11.866 / 11.430 | 11.951 / 11.527 |
+| 1773 | 1763 | 36 | 11.884 / 11.430 | 11.955 / 11.560 |
+
+For throughput disable timing and generate 128 greedy tokens. Each cell
+has six requests after one warmup pair. Reverse plugin order on the
+second pass. Other activity on this shared host can affect timings.
+
+| Order | Control tok/s (range) | Fused tok/s (range) | First ms before / after | Last ms before / after |
+| --- | ---: | ---: | ---: | ---: |
+| Fused first | 158.74 (143.29–167.84) | 170.07 (169.15–170.77) | 1882.09 / 1836.60 | 2682.33 / 2584.07 |
+| Control first | 167.87 (161.97–169.21) | 174.10 (173.52–176.03) | 1839.99 / 1837.01 | 2598.69 / 2566.47 |
+
+The second pair improved median throughput by 3.7%. The first control
+had a wider spread and slower prefill, so its larger difference may
+include unrelated variation. Both pairs preserved the complete greedy
+sequence, publication groups and 72/109 accepted across 55 calls.
+
+Repeat the strided CPU-cache chat with adaptive MTP up to three,
+loop limit three and 96 outputs. Across both modes and all three
+seeds the two plugins matched on IDs, publication groups and counts.
+High effort rose from 165.61 to 178.13 tok/s. Thinking off fell from
+147.81 to 143.14 tok/s. The six fused off samples ranged from 103.47
+to 180.52 tok/s across seeds and dispatches. This run does not
+establish a consistent speedup in sampled chat.

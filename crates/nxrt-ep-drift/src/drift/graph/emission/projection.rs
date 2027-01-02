@@ -1,5 +1,25 @@
 use super::*;
 impl Emitter<'_, '_> {
+    pub(super) fn selected_dot(
+        &mut self,
+        op: selected_dot::SelectedRowDot,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let parallel = selected_dot::supports(self.device_info, self.plan.subgroup)
+            && (selected || dispatch!(DriftSelectedRowDot, api));
+        let status = selected_dot::emit(
+            self.revision.graph(),
+            op,
+            &mut self.builder,
+            &mut self.inputs.values,
+            parallel,
+        )?;
+        self.scratch.failed.push(status);
+        Ok(())
+    }
+
     pub(super) fn embedding(&mut self, id: NodeId, plan: fixed::banks::Table) -> Result<()> {
         let graph = self.revision.graph();
         let node = graph.node(id);

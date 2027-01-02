@@ -58,6 +58,7 @@ nxrt_optimizer::fusion_rules! {
     DriftValidWherePair, "DriftValidWherePair", "compiler";
     DriftConvValidGather, "DriftConvValidGather", "compiler";
     DriftArgMaxWithNonFinite, "DriftArgMaxWithNonFinite", "compiler";
+    DriftSelectedRowDot, "DriftSelectedRowDot", "compiler";
     DriftAnyNonFinite, "DriftAnyNonFinite", "compiler";
     DriftSnake, "DriftSnake", "compiler";
     DriftChannelsLastFilter, "DriftChannelsLastFilter", "compiler";
