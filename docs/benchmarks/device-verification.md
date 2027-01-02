@@ -2104,3 +2104,48 @@ With the original BF16 draft on the final build, greedy measured
 535.14 ms total. That prompt produced the same tokens, publication
 sizes and acceptance counts as the Q8_0 head. This comparison does
 not establish equivalence for other prompts.
+
+### Where the BF16 draft spends GPU time
+
+On M5 Ultra with Drift Metal at `ed4f8edbf`, repeat the
+[separate GPU timing check](qwen4-sampling.md#separate-gpu-timing-check)
+with the original BF16 sidecar and Q4_K_M target. For attribution only,
+set `NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=1` and take the median
+of each zero-based dispatch in the 77-node graph across all 104 calls,
+including warmup. The diagnostic backend also logged kernel input
+extents. Individual command buffers change scheduling and introduce
+overhead. Use the adaptive run below for whole-call timing.
+
+| Dispatch | Operation | Isolated median µs |
+| --- | --- | ---: |
+| 69 | Vocabulary projection | 888 |
+| 23 | Projection with 8,388,608 packed words | 35 |
+| 49, 51, 58 | Routed expert projections | 20, 19, 19 |
+
+The vocabulary matrix spans 248,320 × 2,048 × 2 bytes, or 254,279,680
+32-bit words. This matches BF16 storage. Reading the matrix once per
+call implies 1.15 TB/s of logical weight traffic at the measured time.
+This calculation does not measure DRAM traffic. The
+[Q8_0 head experiment](qwen4-sampling.md#quantize-only-the-draft-output-projection)
+changes the draft weights and can change acceptance.
+
+Unset the range override. Each row changes one part of the control.
+Use 96 warm single-token draft calls per build.
+
+| Build | Dispatches | Median ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Control | 77 | 1.313 | 1.349 |
+| Reuse local TopK bounds across reshapes for dense experts | 73 | 1.320 | 1.376 |
+| Two independent subgroups per routed BF16 workgroup | 77 | 1.312 | 1.340 |
+| Two instead of four subgroups per wide unsplit half GEMV | 77 | 1.311 | 1.345 |
+
+The bounds experiment let dense projections read the low INT64 word
+directly when a local TopK proved every ID in range. Dispatches 48,
+50 and 55 in the control all read the same routes. With timing off,
+repeat the preceding 96-token greedy MTP protocol in control, prototype,
+control order. Median rates were 194.04, 179.15 and 192.04 tok/s with
+BF16 and 211.89, 214.43 and 214.56 tok/s with the Q8_0 head. Within
+each triple, tokens, publication sizes and counters matched. The BF16
+slowdown in one process needs replication before attributing it to the
+change. None of the three experiments established a consistent gain.
+Keep the existing kernels and route validation.
