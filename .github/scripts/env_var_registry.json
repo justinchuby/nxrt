@@ -524,13 +524,6 @@
       "purpose": "Compare prefetched and plain zero-point split-K loads.",
       "default": "Prefetch on for eligible kernels.",
       "retirement": "Remove after paired kernel tests select both entries directly and device sweeps validate the default."
-    },
-    {
-      "name": "NXRT_DRIFT_METAL_CONTEXT_MEMORY",
-      "owner": "nxrt-ep-drift",
-      "scope": "runtime",
-      "purpose": "Opt-in diagnostic reporting of live Metal context buffer capacities.",
-      "default": "Disabled; set to 1 for diagnostics."
     }
   ]
 }

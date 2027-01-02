@@ -2,7 +2,7 @@ import unittest
 from pathlib import Path
 
 from verify_documented_env_vars import historical_setting
-from verify_env_var_registry import collect_reads, manifest_keys, registry_errors
+from verify_env_var_registry import collect_reads, legacy_keys, manifest_keys, registry_errors
 
 
 class ReaderTests(unittest.TestCase):
@@ -122,6 +122,16 @@ if "NXRT_MEMBER" in os.environ:
 
 
 class RegistryTests(unittest.TestCase):
+    def test_repair_duplicate_registration_in_base(self):
+        row = {"name": "NXRT_LOG", "owner": "nxrt", "scope": "runtime",
+               "purpose": "Log allocations", "default": "Off"}
+        base = {"legacy": {"nxrt": ["NXRT_OLD"]}, "registered": [row, row]}
+        with self.assertRaisesRegex(ValueError, "duplicate registration"):
+            manifest_keys(base)
+        self.assertEqual(legacy_keys(base), {("NXRT_OLD", "nxrt", "runtime")})
+        with self.assertRaisesRegex(ValueError, "duplicate legacy"):
+            legacy_keys({"legacy": {"nxrt": ["NXRT_OLD", "NXRT_OLD"]}})
+
     def test_reports_preserve_measurements_without_enabling_stale_guides(self):
         report = Path("benchmarks/2026-08-01-decode.md")
         current = Path("benchmarks/README.md")
