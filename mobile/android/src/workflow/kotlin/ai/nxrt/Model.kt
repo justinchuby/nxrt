@@ -70,9 +70,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (view.isNull("chat")) null else view.getBoolean("chat"))
         }
 
+    /** Interfaces accepting source RGB with package-defined geometry. */
+    enum class ImageTask { CLASSIFICATION, FOREGROUND }
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
-                          val tensors: TensorPorts?, val generation: Map<String, GenerationView>)
+                          val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
+                          val imageTask: ImageTask? = null)
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -99,11 +103,21 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 TensorPorts(ports(io.getJSONObject("inputs")), ports(io.getJSONObject("outputs")))
             } else null
+            val imageTask = if (version == 1 && status == "needs_preparation") {
+                val io = availability.optJSONObject("io")
+                when {
+                    contract == "pkg.nxrt.classification" && io != null &&
+                        !io.isNull("canvas") && !io.isNull("labels") -> ImageTask.CLASSIFICATION
+                    contract == "pkg.nxrt.foreground" && io != null &&
+                        !io.isNull("geometry") -> ImageTask.FOREGROUND
+                    else -> null
+                }
+            } else null
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty())
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -219,11 +233,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
 
-    fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
+    fun prepareForeground(entry: String? = null) = ForegroundModel(prepareTensors(entry = entry, contract = "pkg.nxrt.foreground"))
 
     fun prepareSeededNormal() = SeededNormalModel(prepareTensors(contract = "pkg.nxrt.seeded_normal"))
 
-    fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
+    fun prepareClassifier(entry: String? = null) = ClassificationModel(prepareTensors(entry = entry, contract = "pkg.nxrt.classification"))
 
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
         require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }

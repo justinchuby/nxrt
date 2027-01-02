@@ -282,6 +282,43 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testPackageVision() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("vision-fixtures")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+    let photo = try await Photo.source(nil)
+    let host = try ConcurrencyLimiter(limit: 1)
+    for name in ["mobilenet", "u2netp"] {
+      let path = root.appendingPathComponent(name + ".nxrtpackage")
+      let owner = try await Model.inspect(path, maxLoadBytes: 20000000, admission: host)
+      let images = owner.descriptors.filter { $0.imageTask != nil }
+      await owner.close()
+      if name == "mobilenet" {
+        let raw = try XCTUnwrap(owner.descriptors.first { $0.entry == "tensor_only" })
+        XCTAssertEqual(raw.availability.status, "needs_preparation")
+        XCTAssertNil(raw.imageTask)
+      }
+      XCTAssertEqual(images.count, 1)
+      let item = try XCTUnwrap(images.first)
+      XCTAssertEqual(item.entry, "photo")
+      let source = VisionSource.package({ path }, entry: item.entry, limit: 20000000)
+      switch try XCTUnwrap(item.imageTask) {
+      case .classification:
+        XCTAssertEqual(name, "mobilenet")
+        try await source.withClassifier(admission: host) { classifier in
+          let result = try await classifier.classify(photo)
+          XCTAssertEqual(result.preview.width, 224)
+          XCTAssertTrue(result.subject.contains("cat") || result.subject == "tabby", result.labels)
+        }
+      case .foreground:
+        XCTAssertEqual(name, "u2netp")
+        let result = try await SegmentPhoto.predict(nil, source: source, admission: host)
+        XCTAssertEqual(result.images.map { $0.width }, [320, 320, 320])
+        XCTAssertTrue((1...99).contains(result.percent))
+      }
+    }
+  }
+
+  @MainActor
   func testPackageSpeechWindows() throws {
     func accepted(_ rate: Int, _ window: Int) throws -> Bool {
       let json = """

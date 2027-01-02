@@ -32,6 +32,9 @@ public final class Model: Sendable {
     public let execution: Execution
     /// Declared ports of a finite tensor program or direct projection.
     public let tensors: TensorPorts?
+    /// Interfaces accepting source RGB with package-defined geometry.
+    public enum ImageTask: Sendable { case classification, foreground }
+    public let imageTask: ImageTask?
     public let generation: [String: GenerationView]
 
     public struct GenerationView: Decodable, Sendable {
@@ -95,6 +98,8 @@ public final class Model: Sendable {
     private enum Key: String, CodingKey { case entry, contract, version, availability, execution, generation }
     private enum Field: String, CodingKey { case io }
 
+    private enum ImageField: String, CodingKey { case canvas, labels, geometry }
+
     public init(from decoder: Decoder) throws {
       let data = try decoder.container(keyedBy: Key.self)
       generation = try data.decodeIfPresent([String: GenerationView].self, forKey: .generation) ?? [:]
@@ -103,6 +108,21 @@ public final class Model: Sendable {
       version = try data.decode(UInt32.self, forKey: .version)
       execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
+      if version == 1, availability.status == "needs_preparation",
+         contract == "pkg.nxrt.classification" || contract == "pkg.nxrt.foreground" {
+        let io = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .nestedContainer(keyedBy: ImageField.self, forKey: .io)
+        func declared(_ field: ImageField) throws -> Bool {
+          try io.contains(field) && !io.decodeNil(forKey: field)
+        }
+        if contract == "pkg.nxrt.classification" {
+          imageTask = try declared(.canvas) && declared(.labels) ? .classification : nil
+        } else {
+          imageTask = try declared(.geometry) ? .foreground : nil
+        }
+      } else {
+        imageTask = nil
+      }
       if (contract == "nxrt.tensor" || contract == "nxrt.projection"),
          version == 1, availability.status == "needs_preparation" {
         tensors = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -235,16 +255,16 @@ public final class Model: Sendable {
     Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
   }
 
-  public func prepareForeground() async throws -> ForegroundModel {
-    ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
+  public func prepareForeground(entry: String? = nil) async throws -> ForegroundModel {
+    ForegroundModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.foreground"))
   }
 
   public func prepareSeededNormal() async throws -> SeededNormalModel {
     SeededNormalModel(tensors: try await prepareTensors(contract: "pkg.nxrt.seeded_normal"))
   }
 
-  public func prepareClassifier() async throws -> ClassificationModel {
-    let model = try await prepareTensors(contract: "pkg.nxrt.classification")
+  public func prepareClassifier(entry: String? = nil) async throws -> ClassificationModel {
+    let model = try await prepareTensors(entry: entry, contract: "pkg.nxrt.classification")
     return ClassificationModel(tensors: model)
   }
 

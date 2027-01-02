@@ -692,7 +692,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -925,10 +925,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
             }
             if (slot.source == segment.url.toString()) {
-                key(slot.root) { SegmentLab(segment, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                key(slot.root) { SegmentLab(VisionSource.Catalog(segment, slot.root), lifecycle, idle) { useModel(slot, it) } }
             }
             if (slot.source == vision.url.toString()) {
-                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
+                key(slot.root) { PhotoLab(VisionSource.Catalog(vision, slot.root), lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             if (requested != null) return@Column
             Text(slot.label)
@@ -944,12 +944,31 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             packageCheck?.let { (available, details, speech, workflows) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
-                    Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
+                    Text(when {
+                        available -> "Text workflow declared · execution untested"
+                        speech != null || workflows.isNotEmpty() -> "Package details"
+                        else -> "Text workflow unavailable"
+                    })
                 }
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
                 workflows.forEach { item ->
                     key(slot.root, item.contract, item.entry) {
-                        WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
+                        val source = VisionSource.Package(slot::open, item.entry, modelLimit)
+                        val task = item.imageTask
+                        if (task == null) {
+                            WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
+                        } else {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Photo workflow · ${item.entry ?: "Default"} · ${item.contract}")
+                            }
+                            if (expanded) when (task) {
+                                ai.nxrt.Model.ImageTask.CLASSIFICATION ->
+                                    PhotoLab(source, lifecycle, idle, openStory) { useModel(slot, it) }
+                                ai.nxrt.Model.ImageTask.FOREGROUND ->
+                                    SegmentLab(source, lifecycle, idle) { useModel(slot, it) }
+                            }
+                        }
                     }
                 }
                 if (speech != null) {

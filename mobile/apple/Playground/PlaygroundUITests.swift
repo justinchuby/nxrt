@@ -1082,3 +1082,29 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5), app.debugDescription)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackagePhoto() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Vision fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the vision UI fixture first.")
+    func tap(_ name: String) {
+      let button = app.buttons[name]
+      for _ in 0..<6 {
+        if button.exists && button.isHittable && button.isEnabled { button.tap(); return }
+        app.swipeUp(velocity: .slow)
+      }
+      XCTFail("Missing " + name)
+    }
+    tap("Inspect model")
+    tap("Photo workflow · photo · pkg.nxrt.classification")
+    XCTAssertFalse(app.buttons["Photo workflow · tensor_only · pkg.nxrt.classification"].exists)
+    tap("Try sample photo")
+    let prediction = app.staticTexts["photoLabels"]
+    XCTAssertTrue(prediction.waitForExistence(timeout: 10))
+    XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
+  }
+}

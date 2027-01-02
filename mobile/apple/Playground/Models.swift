@@ -1093,11 +1093,24 @@ struct Models: View {
       }
     }
     if entry.packaged, let check = packageCheck {
-      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
+      let details = check.speech != nil || !check.workflows.isEmpty ? "Package details" : "Text workflow unavailable"
+      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : details) {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let task = item.imageTask {
+          let source = VisionSource.package(entry.open, entry: item.entry, limit: Int(modelLimit))
+          DisclosureGroup("Photo workflow · " + (item.entry ?? "Default") + " · " + item.contract) {
+            switch task {
+            case .classification:
+              PhotoLab(source: source, admission: admission, openStory: openStory,
+                       start: { useModel(entry, $0) }, capturing: $capturing)
+            case .foreground:
+              SegmentLab(source: source, admission: admission, start: { useModel(entry, $0) })
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let ports = item.tensors {
           WorkflowEditor(entry: entry, descriptor: item, form: WorkflowForm(ports: ports),
                          admission: admission, limit: Int(modelLimit), start: { useModel(entry, $0) })
@@ -1125,11 +1138,11 @@ struct Models: View {
         .id(entry.id)
     }
     if let pin = SegmentLab.pin, entry.source == pin.url {
-      SegmentLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      SegmentLab(source: .catalog(pin, entry.id), admission: admission, start: { useModel(entry, $0) })
         .id(entry.id)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
+      PhotoLab(source: .catalog(pin, entry.id), admission: admission, openStory: openStory,
                start: { useModel(entry, $0) }, capturing: $capturing)
     }
     if let declaration {
@@ -1252,7 +1265,7 @@ struct Models: View {
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
-          workflows = inspected.descriptors.filter { $0.tensors != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil }
           for item in inspected.descriptors {
             let status = item.availability.reason ?? "Ready to prepare"
             details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
