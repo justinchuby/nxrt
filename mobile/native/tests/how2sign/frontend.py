@@ -42,7 +42,7 @@ class Frontend(nn.Module):
     def forward(self, rgb):
         x = (rgb.float() / 255 - self.mean) / self.std
         features = self.frame(x.permute(0, 3, 1, 2))
-        # Eight distinct frames, plus eight endpoint copies on each side.
+        # Inputs are padded to a multiple of four before adding endpoint copies.
         padded = torch.cat(
             [features[:1].repeat(8, 1), features, features[-1:].repeat(8, 1)]
         )
@@ -112,6 +112,10 @@ def stage(path, root):
             raise ValueError("Expected finite, order-sensitive temporal embeddings")
     (root / "frames.rgb").write_bytes(rgb.numpy().tobytes())
     (root / "expected.f32").write_bytes(expected.numpy().tobytes())
+    export_frontend(model, rgb, expected, root / "workflow")
+
+
+def export_frontend(model, rgb, expected, package):
     buf = io.BytesIO()
     torch.onnx.export(
         model,
@@ -158,7 +162,6 @@ def stage(path, root):
             }
         },
     }
-    package = root / "workflow"
     package.mkdir(exist_ok=True)
     (package / "inference_metadata.json").write_text(json.dumps(metadata))
     (package / "frontend.onnx").write_bytes(graph.SerializeToString())

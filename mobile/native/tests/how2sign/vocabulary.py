@@ -11,6 +11,7 @@ import sentencepiece as spm
 from frontend import SHA256
 from transformers.models.mbart.tokenization_mbart import FAIRSEQ_LANGUAGE_CODES
 
+VOCABULARY = "5d817ef060051e3059a3a3f5573effcc49154b1dd573d2468bd3b492513fb8e8"
 LABELS = "326d5e8001b394886ea285847903c510eab9b62175299abb275d2be0e6632b8c"
 PIECES = "cfc8146abe2a0488e9e2a0c56de7952f7c11ab059eca145a0a727afce0db2865"
 BASE = "6e55bd7b105d99e6e25fafd4125cd5acb956ad2daef209b74fc4fb72113dcf84"
@@ -77,5 +78,5 @@ def build(checkpoint, labels, base, root):
     print(f"Verified {len(words)} input embedding rows, minimum cosine {minimum:.6f}")
     output = root / "vocabulary.json"
     output.write_text(json.dumps(words, ensure_ascii=False), encoding="utf-8")
-    verify(output, "5d817ef060051e3059a3a3f5573effcc49154b1dd573d2468bd3b492513fb8e8")
+    verify(output, VOCABULARY)
     return words
