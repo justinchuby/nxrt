@@ -221,6 +221,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
 
+    fun prepareSeededNormal() = SeededNormalModel(prepareTensors(contract = "pkg.nxrt.seeded_normal"))
+
     fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
 
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
@@ -320,6 +322,14 @@ private object ModelNative {
 class Classification internal constructor(val indices: LongArray, val probabilities: FloatArray)
 
 class ClassifiedImage internal constructor(val canvas: Tensor, val labels: List<String>, val ranking: Classification)
+
+class SeededNormalModel internal constructor(private val tensors: TensorModel) {
+    /** Replay a sample using a seed in 1..2147483646. */
+    fun sample(seed: Long): Tensor {
+        val input = Tensor.longs(longArrayOf(1), longArrayOf(seed))
+        return tensors.run(mapOf("seed" to input), listOf("sample")).getValue("sample")
+    }
+}
 
 class ClassificationModel internal constructor(private val tensors: TensorModel) {
     /** Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels. */

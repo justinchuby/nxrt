@@ -296,33 +296,23 @@ internal fun SegmentLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle
     }
 }
 
-// Park–Miller followed by Box–Muller. The same seed is replayable across both apps.
-private fun kolamInput(seed: Int): Tensor {
-    var state = seed.toLong()
-    fun uniform(): Double {
-        state = state * 48271 % 2147483647
-        return state / 2147483647.0
-    }
-    return Tensor.floats(longArrayOf(1, 100), FloatArray(100) {
-        (Math.sqrt(-2 * Math.log(uniform())) * Math.cos(2 * Math.PI * uniform())).toFloat()
-    })
-}
-
 private data class Pattern(val image: Bitmap, val summary: String)
 
 private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.ConcurrencyLimiter): Pattern {
-    val output = Stage.open("kolam", model.absolutePath, maxLoadBytes = 3_000_000, admission = host).use {
-        it.run(mapOf("noise" to kolamInput(seed)), listOf("picture")).getValue("picture")
+    val output = Stage.withModel("kolam", model, maxLoadBytes = 3_000_000, admission = host) {
+        it.prepareSeededNormal().sample(seed.toLong())
     }
     currentCoroutineContext().ensureActive()
     val values = output.toFloatArray()
-    require(output.shape.contentEquals(longArrayOf(1, 64, 64)) && values.size == 4096 &&
-        values.all { it in -0.001f..1.001f }) { "Expected a 64 × 64 grayscale image." }
-    val pixels = IntArray(4096) {
+    val shape = output.shape
+    require(shape.size == 3 && shape[0] == 1L && shape[1] in 1L..Int.MAX_VALUE.toLong() &&
+        shape[2] in 1L..Int.MAX_VALUE.toLong() && shape[1] * shape[2] == values.size.toLong() &&
+        values.all { it in -0.001f..1.001f }) { "Expected a grayscale image." }
+    val pixels = IntArray(values.size) {
         val gray = (values[it] * 255).toInt().coerceIn(0, 255)
         Color.rgb(gray, gray, gray)
     }
-    return Pattern(Bitmap.createBitmap(pixels, 64, 64, Bitmap.Config.ARGB_8888),
+    return Pattern(Bitmap.createBitmap(pixels, shape[2].toInt(), shape[1].toInt(), Bitmap.Config.ARGB_8888),
         "Seed $seed · ${values.count { it > .5f }} bright pixels")
 }
 
@@ -336,7 +326,7 @@ internal fun KolamLab(pin: HubArtifact, root: File, idle: Boolean, start: (suspe
         seed = next
     }
     Text("Image generation · CPU", style = MaterialTheme.typography.titleMedium)
-    Text("Generate a 64 × 64 dot-grid pattern from noise. Replay a seed to compare devices.")
+    Text("Generate a dot-grid pattern from noise. Replay a seed to compare devices.")
     Button({ draw(seed % 9999 + 1) }, enabled = idle) { Text(if (seed == 0) "Generate pattern" else "Next pattern") }
     result?.let {
         Text(it.summary)

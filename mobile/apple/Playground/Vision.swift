@@ -356,7 +356,7 @@ struct KolamLab: View {
 
   var body: some View {
     Section("Image generation · CPU") {
-      Text("Generate a 64 × 64 dot-grid pattern from noise. Replay a seed to compare devices.").font(.footnote)
+      Text("Generate a dot-grid pattern from noise. Replay a seed to compare devices.").font(.footnote)
       Button(seed == 0 ? "Generate pattern" : "Next pattern") { draw(seed % 9999 + 1) }
       if let (image, count) = result {
         Text("Seed \(String(seed)) · \(String(count)) bright pixels").accessibilityIdentifier("patternSummary")
@@ -375,31 +375,21 @@ struct KolamLab: View {
 
   private static func generate(_ seed: Int, pin: HubArtifact, root: URL,
                                admission: ConcurrencyLimiter) async throws -> (CGImage, Int) {
-    // Park–Miller followed by Box–Muller, shared with the Compose demo.
-    var state = Int64(seed)
-    func uniform() -> Double {
-      state = state * 48271 % 2147483647
-      return Double(state) / 2147483647
+    let output = try await Stage.withModel("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission) { owner in
+      let sampler = try await owner.prepareSeededNormal()
+      return try await sampler.sample(seed: Int64(seed))
     }
-    let z = (0..<100).map { _ in Float(sqrt(-2 * log(uniform())) * cos(2 * Double.pi * uniform())) }
-    let model = try await Stage.load("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
-    let outputs: [String: Tensor]
-    do {
-      outputs = try await model.run(["noise": Tensor(z, shape: [1, 100])], outputs: ["picture"])
-    } catch {
-      await model.close()
-      throw error
-    }
-    await model.close()
     try Task.checkCancellation()
-    guard let output = outputs["picture"], output.shape == [1, 64, 64],
-          let values = try? output.floats(), values.count == 4096,
+    guard output.shape.count == 3, output.shape[0] == 1,
+          let height = Int(exactly: output.shape[1]), height > 0,
+          let width = Int(exactly: output.shape[2]), width > 0,
+          let values = try? output.floats(), values.count / height == width, values.count % height == 0,
           values.allSatisfy({ (-0.001...1.001).contains($0) }),
           let data = CGDataProvider(data: Data(values.map { UInt8(clamping: Int($0 * 255)) }) as CFData),
-          let image = CGImage(width: 64, height: 64, bitsPerComponent: 8, bitsPerPixel: 8,
-                              bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+                              bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
                               provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-    else { throw LabError("Expected a 64 × 64 grayscale image.") }
+    else { throw LabError("Expected a grayscale image.") }
     return (image, values.filter { $0 > 0.5 }.count)
   }
 }
