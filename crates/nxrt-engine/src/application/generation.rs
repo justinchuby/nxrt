@@ -123,16 +123,21 @@ pub(super) fn check_product(product: &Product, entry: &str) -> Result<()> {
         if view.program.as_deref() != Some(entry) || view.contract.as_deref() != Some(CONTRACT) {
             continue;
         }
-        let mut check = || -> Result<()> {
+        let mut check = || -> Result<bool> {
             let binding = Binding::resolve(resolved, entry, key)?;
             assets.tokenizer(&binding.ports)?;
             if let Some(chat) = &binding.ports.chat {
                 nxrt_model_io::program::generation_template(chat, &assets.sources)?;
             }
-            Ok(())
+            Ok(binding.ports.chat.is_some_and(|chat| chat.rgb.is_some()))
         };
         match check() {
-            Ok(()) => usable = true,
+            Ok(true) => {
+                failures.push(format!(
+                    "interfaces.{key}: use a token stream with an image"
+                ));
+            }
+            Ok(false) => usable = true,
             Err(error) if view.requirement == Requirement::Required => {
                 return Err(error).with_context(|| format!("interfaces.{key} is required"));
             }
@@ -199,6 +204,7 @@ impl Binding {
                 direct.insert(k)
                     && !p.outputs.contains_key(k)
                     && x.default.is_none()
+                    && x.present_as.is_none()
                     && x.dtype == Dtype::Int64
                     && matches!(
                         x.shape.as_slice(),
@@ -222,6 +228,7 @@ impl Binding {
                 direct.insert(key)
                     && !p.outputs.contains_key(key)
                     && image.default.is_none()
+                    && image.present_as.is_none()
                     && image.dtype == Dtype::Uint8
                     && matches!(image.shape.as_slice(),[Dim::Fixed(1),h,w,Dim::Fixed(3)]
                         if *h != Dim::Fixed(0) && *w != Dim::Fixed(0)),
@@ -246,13 +253,31 @@ impl Binding {
             if direct.contains(name) {
                 continue;
             }
+            // ProgramRuntime fills defaults and binds presence flags each step.
+            if input.default.is_some() || input.present_as.is_some() {
+                ensure!(
+                    !p.outputs.contains_key(name),
+                    "{name}: feedback inputs cannot be optional or defaulted"
+                );
+                if input.default.is_some() {
+                    for dim in &input.shape {
+                        ensure!(
+                            matches!(dim, Dim::Fixed(_))
+                                || p.inputs.values().any(|other| other.default.is_none()
+                                    && other.present_as.is_none()
+                                    && other.shape.contains(dim)),
+                            "{name}: default extent {dim:?} needs a required input"
+                        );
+                    }
+                }
+                continue;
+            }
             let next = p
                 .outputs
                 .get(name)
                 .with_context(|| format!("missing matching_zero output {name}"))?;
             ensure!(
                 name != &b.logits
-                    && input.default.is_none()
                     && input.dtype == next.dtype
                     && input.shape.len() == next.shape.len(),
                 "{name}: incompatible feedback ports"
@@ -400,10 +425,22 @@ impl super::ApplicationModel {
 impl TextGenerator<'_> {
     /// Bind pixels to this generator only. The program owns resizing and projection.
     pub fn with_image(mut self, image: Arc<nxrt_session::Tensor>) -> Result<Self> {
-        ensure!(
-            self.rgb().is_some(),
-            "select a chat interface declaring rgb"
-        );
+        let key = self
+            .rgb()
+            .context("select a chat interface declaring rgb")?;
+        let doc = self.runtime.package().declaration().document();
+        let input = &doc.programs[&self.binding.entry].inputs[key];
+        image.validated_byte_len()?;
+        crate::pipeline::program::check_tensor(
+            &TensorType {
+                dtype: input.dtype,
+                shape: input.shape.clone(),
+            },
+            &image,
+            &mut Names::new(),
+            None,
+        )
+        .with_context(|| format!("inputs.{key}: incompatible chat image"))?;
         ensure!(
             image.dtype == DataType::Uint8
                 && matches!(image.shape.as_slice(), [1,h,w,3] if *h > 0 && *w > 0),

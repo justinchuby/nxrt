@@ -123,7 +123,11 @@ fn make_product(requirement: Requirement, image: bool) -> Result<program::Produc
         ("GatherElements", masked, pos, current),
     ];
     if let Some(channel) = indices {
-        ops.push(("Max", current, channel, rows));
+        let gain = g.create_named_value("gain", DataType::Int64, vec![Static(1), n]);
+        g.add_input(gain);
+        let scaled = g.create_named_value("scaled", DataType::Int64, vec![Static(1), n]);
+        ops.push(("Mul", current, gain, scaled));
+        ops.push(("Max", scaled, channel, rows));
     }
     ops.push(("Gather", table, rows, scores));
     for (index, (op, a, b, y)) in ops.into_iter().enumerate() {
@@ -142,10 +146,10 @@ fn make_product(requirement: Requirement, image: bool) -> Result<program::Produc
     let source = if image {
         DECL.replace(
             "      ids: {dtype:",
-            "      photo: {dtype: uint8, shape: [1, 1, 1, 3]}\n      ids: {dtype:",
+            "      gain: {dtype: int64, shape: [1, n], default: 1}\n      photo: {dtype: uint8, shape: [1, 1, 1, 3]}\n      ids: {dtype:",
         )
-        .replace("inputs: {x: ids", "inputs: {pixels: photo, x: ids")
-        .replace("inputs: {prompt: ids", "inputs: {photo: photo, prompt: ids")
+        .replace("inputs: {x: ids", "inputs: {gain: gain, pixels: photo, x: ids")
+        .replace("inputs: {prompt: ids", "inputs: {gain: gain, photo: photo, prompt: ids")
     } else {
         DECL.into()
     };
@@ -192,6 +196,13 @@ fn chat_pixels_are_scoped_to_the_turn_and_match_one_user_slot() -> Result<()> {
     use nxrt_model_io::{ChatMessage, TemplateContentPart as Part};
     let product = make_product(Requirement::Required, true)?;
     let mut model = ApplicationModel::from_product(&product, Default::default(), None)?;
+    let wrong = Tensor::from_raw(DataType::Uint8, vec![1, 1, 2, 3], &[0; 6])?;
+    assert!(
+        model
+            .generator("generate")?
+            .with_image(Arc::new(wrong))
+            .is_err()
+    );
     let question = ChatMessage::user("")
         .with_content_parts(vec![Part::Image, Part::Text { text: "a".into() }]);
     let mut messages = vec![question.clone()];
@@ -228,6 +239,24 @@ fn chat_pixels_are_scoped_to_the_turn_and_match_one_user_slot() -> Result<()> {
             .generate(&[1], 1, Default::default(), BUDGET, &|| false)
             .is_err()
     );
+    Ok(())
+}
+
+#[test]
+fn image_only_generation_requires_an_explicit_media_stream() -> Result<()> {
+    let tmp = tempfile::tempdir()?;
+    let path = tmp.path().join("photo.nxrtpackage");
+    let product = make_product(Requirement::Required, true)?;
+    program::write(&product, &path, ModelFormat::Binary, WeightExport::External)?;
+    let error = InspectedModel::inspect(&path, Default::default())?
+        .check_text_generation()
+        .unwrap_err();
+    assert!(format!("{error:#}").contains("image"), "{error:#}");
+    let Err(error) = crate::application::decoder::DecoderRunner::open(&path, Default::default())
+    else {
+        bail!("text decoder accepted an image-only package")
+    };
+    assert!(format!("{error:#}").contains("image"), "{error:#}");
     Ok(())
 }
 
@@ -486,6 +515,17 @@ fn reject_invalid_generation_bindings_before_execution() -> Result<()> {
             "graph result",
         ),
         (DECL.replace("[1, past]", "[1, total]"), "ambiguous"),
+        (
+            DECL.replace("[1, past]", "[1, past], default: 0"),
+            "feedback inputs",
+        ),
+        (
+            DECL.replace(
+                "pos: {dtype: int64, shape: [1, n]}",
+                "pos: {dtype: int64, shape: [1, n], default: 0}",
+            ),
+            "required",
+        ),
         (
             DECL.replace("positions: pos\n", "positions: ids\n"),
             "distinct",

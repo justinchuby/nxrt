@@ -29,7 +29,9 @@ cannot open a generation driver or call its underlying program directly.
 ## Independent decoder turns
 
 `nxrt_open_decoder` supports a V3 default tensor program with one available
-generation view. If several qualify, select the program and use
+generation view that accepts text alone. An image-required view only
+qualifies for a named token stream with pixels. If several text views
+qualify, select the program and use
 `nxrt_start_tokens` with an explicit interface name. The append-only
 `nxrt_start_decoder` delivers token IDs and UTF-8 fragments, including a
 terminal ID for EOS. A tokenizer that revises already published text needs
@@ -85,6 +87,7 @@ plain text. For example, one follow-up request can supply this history.
 
 Use `TextGenerator::with_image` before encoding or set the image on
 `TokenPrompt::Chat`. Only the structural slot enters Jinja. The driver
+checks the declared dimensions and pixel storage before rendering,
 shares the immutable tensor across steps and counts its bytes against
 each call's budget. The program owns image transforms, projection and
 fusion. It can use history to avoid repeating visual work. This contract
@@ -124,6 +127,12 @@ When input embeddings and logits have different widths, declare
 `input_vocab_size` as the number of embedding rows. Otherwise it defaults
 to `vocab_size`. Every tokenizer ID must fit the input table. An input-only
 ID can appear in a prompt but cannot be selected from logits or stop generation.
+
+The driver leaves unrelated defaulted inputs and presence flags to the
+program runtime on each step. For example, a gain with shape `[1,n]` and
+default `1` follows the current token count during prefill and decode.
+Every symbolic default extent must come from a required input. A port
+with a matching feedback output must be required and have no default.
 
 `feedback: matching_zero` requires unambiguous input/output pairs by exact
 name, compatible dtypes and valid initial zero extents. Validate each
