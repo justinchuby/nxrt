@@ -669,9 +669,30 @@ pub(super) struct ProjectionTail {
     pub output: ValueId,
     pub input_epilogue: Option<(u32, bool)>,
     depth: usize,
+    rows: usize,
     streams: usize,
     dtype: DataType,
     pub gate_first: bool,
+}
+
+// Short rows reuse each weight vector across the whole tile. The
+// coalesced kernel assigns one 32-lane subgroup to each of four streams.
+fn projection_rows(
+    prefix: &[usize],
+    dtype: DataType,
+    depth: usize,
+    streams: usize,
+) -> Option<usize> {
+    if prefix.iter().all(|&n| n == 1) {
+        return Some(1);
+    }
+    let (&rows, leading) = prefix.split_last()?;
+    (leading.iter().all(|&n| n == 1)
+        && (2..=4).contains(&rows)
+        && (dtype == DataType::Uint8 || depth.is_multiple_of(8))
+        && depth <= 256
+        && streams == 4)
+        .then_some(rows)
 }
 
 pub(super) fn projection_tail(
@@ -741,8 +762,7 @@ pub(super) fn projection_tail(
     let weight_bytes = flat.checked_mul(projection_row_bytes(dtype, depth)?)?;
     let output_shape = shape(graph, *output)?;
     let (&width, prefix) = output_shape.split_last()?;
-    if prefix.iter().any(|&n| n != 1)
-        || width == 0
+    if width == 0
         || !width.is_multiple_of(4)
         || !flat.is_multiple_of(width)
         || !(2..=8).contains(&(flat / width))
@@ -777,6 +797,7 @@ pub(super) fn projection_tail(
             output: *output,
             input_epilogue: None,
             depth,
+            rows: projection_rows(prefix, dtype, depth, flat / width)?,
             streams: flat / width,
             dtype,
             gate_first,
@@ -802,6 +823,52 @@ fn projection_row_bytes(dtype: DataType, depth: usize) -> Option<usize> {
     }
 }
 
+// Each lane loads eight values from four columns. Keep the Q8_0 scale
+// on the same side of the dot product as the standalone multi-row GEMM.
+fn tile_weights(dtype: DataType, depth: usize) -> (String, String) {
+    if dtype == DataType::Uint8 {
+        let blocks = depth / 32;
+        let weights = format!(
+            r#"
+  struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
+  device const Q8Block* w = reinterpret_cast<device const Q8Block*>(args.weights.GetHandle())
+      + base_col * {blocks};"#
+        );
+        let load = (0..4)
+            .map(|j| {
+                format!(
+                    r#"
+    device const Q8Block& block{j} = w[{j} * {blocks} + (i >> 2)];
+    ushort4 q{j} = ushort4(block{j}.values[i & 3]);
+    float4 a{j} = float4(as_type<char4>(q{j}.xy)) * float(block{j}.scale);
+    float4 b{j} = float4(as_type<char4>(q{j}.zw)) * float(block{j}.scale);"#
+                )
+            })
+            .collect::<String>();
+        return (weights, load);
+    }
+    let vectors = depth / 4;
+    let weights = format!(
+        r#"
+  device const packed_ushort4* w = reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle())
+      + base_col * {vectors};"#
+    );
+    let load = (0..4)
+        .map(|j| {
+            let widen = |offset| {
+                let v = format!("ushort4(w[{j} * {vectors} + idx2 + {offset}])");
+                if dtype == DataType::BFloat16 {
+                    format!("as_type<float4>(uint4({v}) << 16u)")
+                } else {
+                    format!("float4(as_type<half4>({v}))")
+                }
+            };
+            format!("\n    float4 a{j} = {}, b{j} = {};", widen(0), widen(1))
+        })
+        .collect();
+    (weights, load)
+}
+
 impl ProjectionTail {
     pub(super) fn from_ports(
         g: &Graph,
@@ -811,7 +878,7 @@ impl ProjectionTail {
     ) -> Option<Self> {
         let y = shape(g, output)?;
         let (&width, prefix) = y.split_last()?;
-        if prefix.iter().any(|&i| i != 1) || width == 0 || width % 4 != 0 {
+        if width == 0 || width % 4 != 0 {
             return None;
         }
         let last = |v| {
@@ -836,6 +903,10 @@ impl ProjectionTail {
         {
             return None;
         }
+        let rows = projection_rows(prefix, dtype, depth, streams)?;
+        if rows > 1 && input_epilogue.is_some() {
+            return None;
+        }
         let bytes = projection_row_bytes(dtype, depth)?.checked_mul(flat)?;
         if bytes % 4 != 0 || i32::try_from(bytes / 4).is_err() {
             return None;
@@ -846,6 +917,7 @@ impl ProjectionTail {
             residual,
             output,
             input_epilogue,
+            rows,
             depth,
             streams,
             dtype,
@@ -857,7 +929,17 @@ impl ProjectionTail {
         projection_partials(self.dtype, self.depth)
     }
 
-    pub fn threads(&self) -> u32 {
+    pub(super) fn supports(&self, device: &mldrift_sys::v5::NxrtDriftDeviceInfo) -> bool {
+        // The tiled path exchanges one float4 per stream per row.
+        super::builder::supports_x(device, self.threads())
+            && (self.rows == 1
+                || device.max_workgroup_bytes >= (self.rows * self.streams * 16) as u32)
+    }
+
+    fn threads(&self) -> u32 {
+        if self.rows > 1 {
+            return 128;
+        }
         (4 * self.streams * self.partials()) as u32
     }
 
@@ -885,10 +967,11 @@ impl ProjectionTail {
         } else {
             self.depth as i32
         };
-        if x.shape() != [1, 1, 1, expected_x_depth]
+        let rows = self.rows as i32;
+        if x.shape() != [1, 1, rows, expected_x_depth]
             || weights.shape() != [1, 1, 1, words]
-            || residual.shape() != [1, 1, 1, flat]
-            || output.shape() != [1, 1, 1, width]
+            || residual.shape() != [1, 1, rows, flat]
+            || output.shape() != [1, 1, rows, width]
         {
             return Err(super::invalid(
                 "stream projection layout disagrees with its checked geometry",
@@ -924,23 +1007,9 @@ impl ProjectionTail {
             && self.depth.is_multiple_of(8)
             && vectors <= 64
             && builder.supports_x_workgroup(128)?;
-        let (launch_threads, source) = if half_coalesced {
+        let (launch_threads, source) = if half_coalesced || rows > 1 {
             let vec8 = self.depth / 8;
-            let widen = |v: &str| {
-                if self.dtype == DataType::BFloat16 {
-                    format!("as_type<float4>(uint4({v}) << 16u)")
-                } else {
-                    format!("float4(as_type<half4>({v}))")
-                }
-            };
-            let w_a0 = widen("ushort4(w0[idx2])");
-            let w_b0 = widen("ushort4(w0[idx2 + 1])");
-            let w_a1 = widen("ushort4(w1[idx2])");
-            let w_b1 = widen("ushort4(w1[idx2 + 1])");
-            let w_a2 = widen("ushort4(w2[idx2])");
-            let w_b2 = widen("ushort4(w2[idx2 + 1])");
-            let w_a3 = widen("ushort4(w3[idx2])");
-            let w_b3 = widen("ushort4(w3[idx2 + 1])");
+            let (weights, load) = tile_weights(self.dtype, self.depth);
             let (epilogue_cache, read_x_pair) = if self.input_epilogue.is_some() {
                 let compute_i = read_x_expr("i");
                 (
@@ -959,50 +1028,51 @@ impl ProjectionTail {
             } else {
                 (
                     String::new(),
-                    "float4 x0 = args.x.Read(0, 0, idx2); float4 x1 = args.x.Read(0, 0, idx2 + 1);"
+                    "float4 x0 = args.x.Read(row, 0, idx2); float4 x1 = args.x.Read(row, 0, idx2 + 1);"
                         .to_owned(),
                 )
             };
             let src = format!(
                 r#"
 MAIN_FUNCTION($0) {{
-  threadgroup float4 stream_sum[4];
+  threadgroup float4 stream_sum[{rows}][4];
   int local = ucl::GetLocalId<0>();
   {epilogue_cache}
   int lane = local & 31;
   int stream = local >> 5;
   int slice = ucl::GetGlobalId<2>();
   int base_col = stream * {width} + slice * 4;
-  device const packed_ushort4* weights =
-      reinterpret_cast<device const packed_ushort4*>(args.weights.GetHandle());
-  device const packed_ushort4* w0 = weights + base_col * {vectors};
-  device const packed_ushort4* w1 = weights + (base_col + 1) * {vectors};
-  device const packed_ushort4* w2 = weights + (base_col + 2) * {vectors};
-  device const packed_ushort4* w3 = weights + (base_col + 3) * {vectors};
-  float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
+  {weights}
+  float4 totals[{rows}] = {{}};
   for (int i = lane; i < {vec8}; i += 32) {{
     int idx2 = i * 2;
-    {read_x_pair}
-    t0 += dot(x0, {w_a0}) + dot(x1, {w_b0});
-    t1 += dot(x0, {w_a1}) + dot(x1, {w_b1});
-    t2 += dot(x0, {w_a2}) + dot(x1, {w_b2});
-    t3 += dot(x0, {w_a3}) + dot(x1, {w_b3});
+    {load}
+    for (int row = 0; row < {rows}; ++row) {{
+      {read_x_pair}
+      totals[row].x += dot(x0, a0) + dot(x1, b0);
+      totals[row].y += dot(x0, a1) + dot(x1, b1);
+      totals[row].z += dot(x0, a2) + dot(x1, b2);
+      totals[row].w += dot(x0, a3) + dot(x1, b3);
+    }}
   }}
-  float l0 = ucl::SubGroupReduceAdd(t0);
-  float l1 = ucl::SubGroupReduceAdd(t1);
-  float l2 = ucl::SubGroupReduceAdd(t2);
-  float l3 = ucl::SubGroupReduceAdd(t3);
-  if (lane == 0) {{
-    float4 logits = float4(l0, l1, l2, l3);
-    float4 gate = 1.0f / (1.0f + exp(-logits));
-    float4 residual = args.residual.Read(0, 0, stream * args.output.Slices() + slice);
-    stream_sum[stream] = {product};
+  for (int row = 0; row < {rows}; ++row) {{
+    float l0 = ucl::SubGroupReduceAdd(totals[row].x);
+    float l1 = ucl::SubGroupReduceAdd(totals[row].y);
+    float l2 = ucl::SubGroupReduceAdd(totals[row].z);
+    float l3 = ucl::SubGroupReduceAdd(totals[row].w);
+    if (lane == 0) {{
+      float4 logits = float4(l0, l1, l2, l3);
+      float4 gate = 1.0f / (1.0f + exp(-logits));
+      float4 residual = args.residual.Read(row, 0, stream * args.output.Slices() + slice);
+      stream_sum[row][stream] = {product};
+    }}
   }}
   ucl::SyncThreads<WorkGroup, Local>();
-  if (local == 0) {{
-    float4 sum = ((stream_sum[0] + stream_sum[1]) + stream_sum[2]) + stream_sum[3];
+  if (local < {rows}) {{
+    #pragma clang fp reassociate(off)
+    float4 sum = ((stream_sum[local][0] + stream_sum[local][1]) + stream_sum[local][2]) + stream_sum[local][3];
     float4 result = sum * ucl::Reinterpret<uint, float>({multiplier}u);
-    args.output.Write(result, 0, 0, slice);
+    args.output.Write(result, local, 0, slice);
   }}
 }}
 "#
@@ -1265,7 +1335,7 @@ MAIN_FUNCTION($0) {{
                 ),
             )
         };
-        // SAFETY: one workgroup covers four channels of the checked stream row.
+        // SAFETY: one workgroup covers four channels across the checked rows.
         let result = unsafe {
             builder.shader(
                 &source,
