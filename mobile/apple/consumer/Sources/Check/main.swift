@@ -302,8 +302,15 @@ func checkStore(_ input: URL) async throws {
   let store = ModelStore.shared
   try await store.setLimit(65536, in: library)
   let root = try await store.publish(stage)
+  let alias = library.appendingPathComponent("ModelLab-" + root.lastPathComponent.dropFirst(9).lowercased())
+  let same = FileManager.default.fileExists(atPath: alias.path)
   let values = try await store.withLease(root) {
-    try await store.remove(root)
+    try await store.withLease(same ? alias : root) {
+      try await store.remove(same ? alias : root)
+    }
+    let listed = try await store.roots(in: library)
+    let retired = try await store.budget(library)
+    precondition(listed.isEmpty && retired.charged > 0)
     let session = try await Session.load(root.appendingPathComponent(name))
     let result = try await session.run(["X": Tensor([-1, 0, 2, 3], shape: [1, 4])], outputs: ["Y"])
     await session.close()

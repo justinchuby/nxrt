@@ -18,7 +18,14 @@ public actor ModelStore {
   }
 
   private func key(_ root: URL) -> String {
-    root.deletingLastPathComponent().resolvingSymlinksInPath().appendingPathComponent(root.lastPathComponent).path
+    let directory = root.deletingLastPathComponent().resolvingSymlinksInPath()
+    // Reservations exist before the installation does. Resolve aliases using
+    // the parent volume without following a link at the installation itself.
+    let volume = try? directory.resourceValues(forKeys: [.volumeSupportsCaseSensitiveNamesKey])
+    let name = root.lastPathComponent
+    return directory.appendingPathComponent(
+      volume?.volumeSupportsCaseSensitiveNames == true ? name : name.uppercased()
+    ).path
   }
 
   private var users: [String: Int] = [:]
@@ -153,8 +160,9 @@ extension ModelStore {
   /// Publish a completed, private sibling staging directory. A rejected stage remains caller-owned.
   public func publish(_ stage: URL) async throws -> URL {
     let flags = try stage.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    let name = stage.resolvingSymlinksInPath().lastPathComponent
     guard stage.isFileURL, flags.isDirectory == true, flags.isSymbolicLink == false,
-          !valid(stage.lastPathComponent), !stage.lastPathComponent.hasPrefix(retired) else {
+          !valid(name), !name.hasPrefix(retired) else {
       throw ModelStoreError("Choose a private staging directory outside the installed models.")
     }
     let root = Self.destination(in: stage.deletingLastPathComponent())
