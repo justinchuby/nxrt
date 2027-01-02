@@ -389,6 +389,9 @@ jobs:
             exit 1
           fi
           grep -E 'drift-metal-concurrent nodes=1127 .*parallel=[1-9]' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-buffer-plan records=1132 .*deferred=0' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-buffer-plan records=1141 .*deferred=1' drift-artifacts/fork-join.log
+          grep -E 'drift-metal-concurrent nodes=1135 .*parallel=[1-9]' drift-artifacts/fork-join.log
           NXRT_DRIFT_METAL_TIMING=1 cargo test --locked --release \
             -p nxrt-ep-drift --test strict_session -- \
             strict_mapped_half_projection --exact --ignored --nocapture \

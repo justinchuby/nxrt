@@ -63,7 +63,7 @@ namespace {
 
 // A concurrent encoder trades explicit barriers for overlapping independent
 // dispatches. Keep the small-buffer policy separate from long graphs
-// so only compact graphs request extended scratch lifetimes.
+// so the allocator can bound each policy independently.
 constexpr bool CompactGraphSize(size_t nodes) {
   return nodes >= 64 && nodes <= 1024;
 }
@@ -1536,9 +1536,13 @@ public:
                    entry.second.GetStorageType() == ml_drift::TensorStorageType::kBuffer &&
                    !small_buffer(entry);
           });
+      using ScratchReuse = ml_drift::metal::MemoryManager::ScratchReuse;
+      const auto reuse = compact ? ScratchReuse::kCompact
+                         : long_graph ? ScratchReuse::kWindowed
+                                      : ScratchReuse::kImmediate;
       Check("Compile ML Drift Metal graph",
             inference_.InitFromGpuModel(compile_options, &model, &environment_,
-                                        nullptr, compact));
+                                        nullptr, reuse));
       for (const auto &[id, descriptor] : compile_options.external_mutable_tensors) {
         auto port = std::make_unique<ExternalPort>();
         Check("Create idle ML Drift Metal port",

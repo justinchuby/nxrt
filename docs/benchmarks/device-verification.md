@@ -5478,3 +5478,76 @@ A separate trial extended the softmax tile sum to all 16 positions,
 using zero weights beyond the live count. It failed byte equality at
 2,051 keys. Extending only the value loop passed but lost 21 of 22
 rounds for one query at 2,051 keys. Keep the live bounds on both loops.
+
+### Delay reuse of small temporaries in long Metal graphs
+
+Reusing a buffer too early can make two independent branches conflict.
+The scheduler must wait for the last read on one branch before the
+next write on the other. Keep the existing checks on actual byte ranges
+and change the lifetimes that the allocator sees before scheduling.
+
+Use the existing automatic long-graph candidates (1,025–4,096 known
+dispatches with a large internal activation). For each original final
+use, allow 64 KiB of aligned temporary storage to live up to 16 more
+dispatches. Charge multiple tensors ending at the same dispatch against
+one bucket. No more than 16 extra buckets overlap at any point, so the
+additional live bytes are bounded by 1 MiB. This does not cap allocator
+fragmentation or total process memory. Use the adjusted lifetimes for
+the offset cache lookup. Compact graphs keep the existing all-or-nothing
+budget. External bindings and graph results keep their original contract.
+
+Run the strict fork/join test with Metal timing enabled. Repeat with six
+sets of inputs. A 1,120-dispatch graph of small activations stays serial.
+The 1,127-dispatch large-only graph overlaps work without deferral.
+The mixed graph uses 162 rounds of 32 × 32 branches and a broadcast
+addition with a 512 KiB intermediate. It ran 1,135 dispatches in 492
+batches on the M5 Ultra. Check both outputs after each rebinding.
+
+For real-model reproduction use the 64-core M5 Ultra, Qwen4-35B-A3B
+Q4_K_M, the strided draft sidecar, capacity 4,224 and the same release
+CLI and Drift plugin for both runs. Change only the native Metal backend.
+Use raw 4K Python and fixed MTP depth two. For timing only, set
+`NXRT_DEVICE_TOKEN_LOOP=0`, `NXRT_SPEC_DYNAMIC_K=0` and
+`NXRT_DRIFT_METAL_TIMING=1`. Generate 16 greedy tokens with seed 42.
+Discard one warmup pair, then measure one Function and Inline pair.
+Use median GPU span per graph, including gaps between submissions.
+
+| Measurement | Original | Windowed |
+| --- | ---: | ---: |
+| Three-row verifier dispatches | 1,282 | 1,282 |
+| Verifier batches | 993 | 816 |
+| Batches with parallel work | 192 | 243 |
+| Verifier offset buffer bytes | 10,514,704 | 10,713,104 |
+| Three-row verification ms (12 calls) | 9.517 | 8.716 |
+| Draft ms (16 calls, 131 dispatches) | 0.775 | 0.773 |
+| Prompt chunk ms (4 calls) | 864.25 | 862.81 |
+
+For throughput disable tracing and restore a two-token loop. Generate
+128 tokens with seeds 42–44. Alternate Function and Inline and report
+the median of six measured runs per process. Use tokens and elapsed
+time after first publication. Run the original, windowed twice and
+the original again. The rates in order were 180.56, 190.40, 191.23
+and 154.68 tok/s. All six samples in the last process were below
+the first control's minimum. The first comparison gave a 5.45% gain.
+One further original run measured 181.27 tok/s.
+All five processes accepted 72 of 109 drafts over 55 verifications.
+Treat the last control as evidence of run-to-run variation.
+
+Repeat without MTP, windowed first. For sampling use the same CPU-cache
+chat and high/off profiles as the pooled group comparison, 96 outputs,
+adaptive depth and loop limit three, baseline first. Use seeds 42–44
+for each pair of processes. Include all six samples per process, even
+when a new proposal length needs a different graph on the first run.
+
+| Scenario | Median tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: |
+| Ordinary greedy 4K | 129.57 → 136.53 | 1,752.16 → 1,735.18 | 2,732.53 → 2,666.00 |
+| MTP high | 183.75 → 195.05 | 98.44 → 96.52 | 615.56 → 583.17 |
+| MTP off | 157.37 → 165.86 | 99.81 → 97.58 | 704.60 → 670.91 |
+
+The three high seeds accepted 58/91, 53/104 and 55/91. With thinking
+off they accepted 61/92, 51/101 and 48/108. The different accepted
+lengths make single-seed and multi-seed rates hard to compare. Each
+paired run matched all token IDs, publication sizes and proposal
+statistics. These timings cover one M5 Ultra. The scheduler uses
+buffer lifetimes and graph properties without chip-specific dispatch.
