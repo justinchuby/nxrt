@@ -46,6 +46,25 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun captionBindings() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        fun pins(name: String) = ai.nxrt.HubSelection.restore(
+            assets.open(name).bufferedReader().use { it.readText() }, HubInstaller.ceiling).files
+        fun reversed(files: List<HubArtifact>) =
+            ai.nxrt.HubSelection(files.last(), files.dropLast(1).reversed(), HubInstaller.ceiling)
+        val nano = pins("cohere.json")
+        val aliases = CatalogFiles("nanoFeatures", reversed(nano)).aliases
+        fun path(pin: HubArtifact?) = org.json.JSONObject(checkNotNull(pin).descriptor).getString("filename")
+        assertEquals("tokenizer.json", path(aliases["tokenizer.json"]))
+        assertEquals("alignment_tokenizer/tokenizer.json", path(aliases["alignment_tokenizer.json"]))
+        val live = pins("starling.json")
+        val catalog = CatalogFiles("starlingEncoder", reversed(live))
+        assertTrue(path(catalog.aliases["encoder.onnx"]).startsWith("encoder-"))
+        assertEquals(listOf("zh.wav", "en.wav", "ja.wav"), catalog.samples.map { it.filename })
+        assertTrue(runCatching { CatalogFiles("nanoFeatures", reversed(nano.dropLast(1))) }
+            .exceptionOrNull() is IllegalArgumentException)
+    }
+
     @Test fun catalogCaptions() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("q4") == "true")
         repeat(2) { checkCatalogCaptions() }
@@ -56,7 +75,7 @@ class PlaygroundTest {
         fun pins(name: String) = ai.nxrt.HubSelection.restore(
             context.assets.open(name).bufferedReader().use { it.readText() }, HubInstaller.ceiling)
         val samples = File(context.cacheDir, "nxrt-caption-samples")
-        pins("starling.json").files.drop(4).forEach { it.open(samples) }
+        CatalogFiles("starlingEncoder", pins("starling.json")).samples.forEach { it.open(samples) }
         var lines = ""
         var text = ""
         fun rssBytes() = ProcessMemory.read().residentBytes?.toString() ?: "unknown"
@@ -147,7 +166,7 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "transducer")
-        val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt").map { File(root, it) }
+        val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt").map { File(root, it) to it }
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withTransducer(files, host) { model ->
                 val error = runCatching { model.prepareTransducer("missing-transducer") }.exceptionOrNull()

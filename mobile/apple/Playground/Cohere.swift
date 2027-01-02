@@ -8,22 +8,19 @@ struct Cohere {
   static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   timeline: @MainActor @Sendable (String) -> Void,
                   ready: SpeechStream.Ready, update: @MainActor @Sendable (String, String) -> Void) async throws {
-    let files = try selection.open(in: root)
+    let assets = try CatalogFiles("nanoFeatures", selection).open(in: root)
     var audio: [Float] = []
     if sample {
       let pins = try HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
       let folder = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
-      for pin in pins.files.dropFirst(4) {
+      for pin in try CatalogFiles("starlingEncoder", pins).samples {
         let file: URL
         if let cached = try? pin.open(in: folder) { file = cached }
         else { file = try await pin.download(to: folder) }
         audio += try Speech.waveform(file, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
       }
     }
-    guard files.count == 6 else { throw LabError("Reinstall all six caption model files.") }
     let metadata = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
-    var assets = (0..<4).map { (files[$0], selection.files[$0].url.lastPathComponent) }
-    assets += [(files[4], "tokenizer.json"), (files[5], "alignment_tokenizer.json")]
     let directory = try Stage.assemble(metadata, files: assets)
     defer { try? FileManager.default.removeItem(at: directory) }
     try await UtteranceCaptions.run(directory, entry: "captions", limit: 600_000_000, admission: admission,

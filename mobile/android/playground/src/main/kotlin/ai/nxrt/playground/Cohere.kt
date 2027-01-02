@@ -32,7 +32,7 @@ private suspend fun Context.samples(): List<FloatArray> {
     val descriptor = assets.open("starling.json").bufferedReader().use { it.readText() }
     val folder = File(cacheDir, "nxrt-caption-samples")
     val job = currentCoroutineContext().job
-    return HubSelection.restore(descriptor, HubInstaller.ceiling).files.drop(4).map { pin ->
+    return CatalogFiles("starlingEncoder", HubSelection.restore(descriptor, HubInstaller.ceiling)).samples.map { pin ->
         job.ensureActive()
         val file = runCatching { pin.open(folder) }.getOrElse {
             pin.download(folder, checkCancelled = { job.ensureActive() })
@@ -45,11 +45,8 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
                                            sample: Boolean, stop: Deferred<Unit>, timeline: (String) -> Unit, ready: () -> Unit,
                                            update: (String, String) -> Unit) {
     withContext(Dispatchers.IO) {
-        val files = selection.open(root)
+        val assets = CatalogFiles("nanoFeatures", selection).open(root)
         val audio = if (sample) samples() else null
-        require(files.size == 6) { "Reinstall all six caption model files." }
-        val assets = (0..3).map { files[it] to selection.files[it].filename } +
-            listOf(files[4] to "tokenizer.json", files[5] to "alignment_tokenizer.json")
         Stage.withDocument("nanoFeatures/paired.json", assets, 600_000_000, host) { owner ->
             utteranceCaptions(owner, "captions", audio?.reduce { a, b -> a + b }, stop, timeline, ready, update)
         }

@@ -133,6 +133,20 @@ and [Compose](../android/playground/src/main/kotlin/ai/nxrt/playground/Vision.kt
 examples for orientation, bounds, cancellation between stages and label lookup.
 Reuse sessions on their owner threads for repeated frames if memory permits.
 
+## Caption file bindings
+
+The [Cohere](workflows/nanoFeatures/hub.json) and [Starling](workflows/starlingEncoder/hub.json)
+catalog manifests map each workflow filename to its full path in a pinned Hub
+snapshot. For example, Cohere uses both `tokenizer.json` and
+`alignment_tokenizer/tokenizer.json`. The second file becomes
+`alignment_tokenizer.json` in the staging directory. Each manifest also lists
+sample inputs in playback order. Every pinned path must occur exactly once.
+
+Swift and Kotlin resolve these bindings against the SDK selection, then open
+each required pin through the SDK for integrity checks. Installation identity
+still includes the ordered selection. The catalog mapping only applies when
+assembling loose files. A self-contained `.nxrtpackage` needs no Hub mapping.
+
 ## Continuous multilingual captions
 
 ### Cohere Transcribe 2 Nano

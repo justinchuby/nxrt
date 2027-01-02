@@ -1,13 +1,40 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ConcurrencyLimiter
+import ai.nxrt.HubArtifact
+import ai.nxrt.HubSelection
 import ai.nxrt.Model
+import org.json.JSONObject
 import java.io.File
 import java.io.IOException
 import java.io.InputStream
 import java.nio.file.Files
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+
+/** Bind bundled workflow aliases to exact Hub paths. Only pins open local files. */
+internal class CatalogFiles(folder: String, selection: HubSelection) {
+    private val pins = selection.files.associateBy { JSONObject(it.descriptor).getString("filename") }
+    val aliases: Map<String, HubArtifact>
+    val samples: List<HubArtifact>
+
+    init {
+        val data = checkNotNull(Stage::class.java.getResourceAsStream("/$folder/hub.json"))
+        val manifest = data.bufferedReader().use { JSONObject(it.readText()) }
+        val files = manifest.getJSONObject("files")
+        val audio = manifest.getJSONArray("samples")
+        val names = files.keys().asSequence().associateWith { files.getString(it) }
+        val paths = List(audio.length()) { audio.getString(it) }
+        val all = names.values + paths
+        require(all.size == pins.size && all.toSet() == pins.keys) {
+            "Installed files do not match the workflow. Reinstall the complete example."
+        }
+        aliases = names.mapValues { pins.getValue(it.value) }
+        samples = paths.map { pins.getValue(it) }
+    }
+
+    fun open(root: File) = aliases.map { (name, pin) -> pin.open(root) to name }
+}
 
 /** The SDK owns the worker and model. Keep staged files until native teardown has completed. */
 internal object Stage {

@@ -157,12 +157,47 @@ enum TransducerCaptions {
 
 }
 
+/// Bind bundled workflow aliases to exact Hub paths. Only pins open local files.
+struct CatalogFiles {
+  let aliases: [String: HubArtifact]
+  let samples: [HubArtifact]
+
+  init(_ folder: String, _ selection: HubSelection) throws {
+    struct Manifest: Decodable {
+      let files: [String: String]
+      let samples: [String]
+    }
+    let decoder = JSONDecoder()
+    let url = try Speech.resource("workflows").appendingPathComponent(folder).appendingPathComponent("hub.json")
+    let manifest = try decoder.decode(Manifest.self, from: Data(contentsOf: url))
+    var pins = [String: HubArtifact]()
+    for pin in selection.files {
+      let path = try decoder.decode(HubFileLink.self, from: pin.descriptor).filename
+      pins[path] = pin
+    }
+    func bind(_ path: String) throws -> HubArtifact {
+      guard let pin = pins.removeValue(forKey: path) else {
+        throw LabError("Missing or repeated Hub path: \(path)")
+      }
+      return pin
+    }
+    aliases = try manifest.files.mapValues(bind)
+    samples = try manifest.samples.map(bind)
+    guard pins.isEmpty else { throw LabError("Unexpected files in the installed example.") }
+  }
+
+  func open(in root: URL) throws -> [(URL, String)] {
+    try aliases.map { (try $0.value.open(in: root), $0.key) }
+  }
+}
+
 enum Starling {
   static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   ready: SpeechStream.Ready, update: @escaping TransducerCaptions.Update) async throws {
-    let files = try selection.open(in: root)
-    let audio: [Float]? = sample ? try files.dropFirst(4).flatMap {
-      try Speech.waveform($0, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
+    let catalog = try CatalogFiles("starlingEncoder", selection)
+    let files = try catalog.open(in: root)
+    let audio: [Float]? = sample ? try catalog.samples.flatMap {
+      try Speech.waveform($0.open(in: root), maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
     } : nil
     let folder = try Starling.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
@@ -170,11 +205,9 @@ enum Starling {
                                     audio: audio, ready: ready, update: update)
   }
 
-  static func stage(_ files: [URL]) throws -> URL {
-    let names = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
-    guard files.count >= names.count else { throw LabError("Install the complete caption package.") }
+  static func stage(_ files: [(URL, String)]) throws -> URL {
     return try Stage.assemble(Speech.resource("workflows").appendingPathComponent("starlingEncoder/transducer.json"),
-                              files: Array(zip(files, names)) + [(Speech.resource("starling_features.onnx.textproto"), "features.onnx.textproto")])
+                              files: files + [(Speech.resource("starling_features.onnx.textproto"), "features.onnx.textproto")])
   }
 }
 

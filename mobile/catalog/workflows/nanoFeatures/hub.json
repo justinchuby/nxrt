@@ -1,0 +1,11 @@
+{
+  "files": {
+    "encoder_model_q4.onnx": "onnx/encoder_model_q4.onnx",
+    "encoder_model_q4.onnx_data": "onnx/encoder_model_q4.onnx_data",
+    "decoder_model_merged_q4.onnx": "onnx/decoder_model_merged_q4.onnx",
+    "decoder_model_merged_q4.onnx_data": "onnx/decoder_model_merged_q4.onnx_data",
+    "tokenizer.json": "tokenizer.json",
+    "alignment_tokenizer.json": "alignment_tokenizer/tokenizer.json"
+  },
+  "samples": []
+}

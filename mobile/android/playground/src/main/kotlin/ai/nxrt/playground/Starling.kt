@@ -74,11 +74,9 @@ internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
     }
 }.buffer(capacity).flowOn(Dispatchers.IO)
 
-internal suspend fun <T> Context.withTransducer(files: List<File>, host: ConcurrencyLimiter,
+internal suspend fun <T> Context.withTransducer(files: List<Pair<File, String>>, host: ConcurrencyLimiter,
                                                  body: suspend (Model) -> T): T {
-    val names = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
-    require(files.size >= names.size) { "Install the complete caption package." }
-    return Stage.withDocument("starlingEncoder/transducer.json", files.zip(names), 300_000_000, host,
+    return Stage.withDocument("starlingEncoder/transducer.json", files, 300_000_000, host,
         mapOf(
             "features.onnx.textproto" to { assets.open("starling_features.onnx.textproto") },
         ), body)
@@ -170,9 +168,12 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                     is CaptionPlan.Nano -> context.cohereCaptions(plan.selection, plan.root, host, sample, finish,
                         { stamps = it }, ready, update)
                     is CaptionPlan.Starling -> {
-                        val files = withContext(Dispatchers.IO) { plan.selection.open(plan.root) }
+                        val (files, audio) = withContext(Dispatchers.IO) {
+                            val catalog = CatalogFiles("starlingEncoder", plan.selection)
+                            catalog.open(plan.root) to if (sample) catalog.samples.map { it.open(plan.root) } else null
+                        }
                         context.withTransducer(files, host) { model ->
-                            context.captions(model, null, if (sample) files.drop(4) else null, finish, ready, update)
+                            context.captions(model, null, audio, finish, ready, update)
                         }
                     }
                     is CaptionPlan.Segmented -> {
