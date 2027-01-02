@@ -578,6 +578,44 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testSemanticPackage() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("semantic-fixtures")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+    let rgb = try Photo(root.appendingPathComponent("rotated.png")).rgb
+    XCTAssertEqual(rgb.bytes, try Data(contentsOf: root.appendingPathComponent("source.rgb")))
+    let expected = try Data(contentsOf: root.appendingPathComponent("reference.u8")).map(Int64.init)
+    let path = root.appendingPathComponent("segformer.nxrtpackage")
+    try await Model.withInspected(path, maxLoadBytes: 20_000_000) { owner in
+      let item = try XCTUnwrap(owner.workflowReport.inputInterfaces.first { $0.imageTask == .semanticSegmentation })
+      let model = try await owner.prepareSemanticSegmentation(entry: item.entry)
+      let classes = try await model.segment(rgb)
+      let actual = try classes.int64s()
+      XCTAssertEqual(classes.shape, [1, 128, 192])
+      XCTAssertEqual(expected.count, actual.count)
+      let result = try SegmentPhoto.render(rgb, classes: classes, capability: model.capability)
+      XCTAssertTrue(result.legend.contains { $0.label == "sky" })
+      let overlay = try XCTUnwrap(result.images[0].dataProvider?.data) as Data
+      let mask = try XCTUnwrap(result.images[1].dataProvider?.data) as Data
+      XCTAssertEqual(overlay.count, rgb.bytes.count)
+      XCTAssertEqual(mask.count, rgb.bytes.count)
+      let aligned = zip(overlay, zip(rgb.bytes, mask)).allSatisfy { output, inputs in
+        Int(output) == (Int(inputs.0) + Int(inputs.1)) / 2
+      }
+      XCTAssertTrue(aligned, "Overlay must blend the class mask with the oriented photo at each pixel.")
+      let correct = zip(actual, expected).filter { $0 == $1 }.count
+      print("Semantic agreement \(correct)/\(expected.count)")
+      XCTAssertGreaterThanOrEqual(correct * 100, expected.count * 99)
+      for id in Set(expected) {
+        let pairs = zip(actual, expected)
+        let intersection = pairs.filter { $0 == id && $1 == id }.count
+        let union = pairs.filter { $0 == id || $1 == id }.count
+        let label = model.capability.labels[Int(id)]
+        print("Semantic IoU \(label) \(intersection)/\(union)")
+        XCTAssertGreaterThanOrEqual(intersection * 100, union * 95, label)
+      }
+    }
+  }
+
   func testPackageVision() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("vision-fixtures")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))

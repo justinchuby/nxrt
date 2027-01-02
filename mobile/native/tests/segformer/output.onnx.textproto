@@ -1,0 +1,21 @@
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "align_logits"
+  input {name:"rgb" type {tensor_type {elem_type:2 shape {
+    dim {dim_value:1} dim {dim_param:"height"} dim {dim_param:"width"} dim {dim_value:3}
+  }}}}
+  input {name:"logits" type {tensor_type {elem_type:1 shape {
+    dim {dim_value:1} dim {dim_value:150} dim {dim_value:128} dim {dim_value:128}
+  }}}}
+  initializer {name:"prefix" data_type:7 dims:2 int64_data:1 int64_data:150}
+  node {input:"rgb" output:"hw" op_type:"Shape" attribute {name:"start" type:INT i:1} attribute {name:"end" type:INT i:3}}
+  node {input:"prefix" input:"hw" output:"size" op_type:"Concat" attribute {name:"axis" type:INT i:0}}
+  node {input:"logits" input:"" input:"" input:"size" output:"source" op_type:"Resize"
+        attribute {name:"mode" type:STRING s:"linear"}}
+  node {input:"source" output:"classes" op_type:"ArgMax" attribute {name:"axis" type:INT i:1}
+        attribute {name:"keepdims" type:INT i:0}}
+  output {name:"classes" type {tensor_type {elem_type:7 shape {
+    dim {dim_value:1} dim {dim_param:"height"} dim {dim_param:"width"}
+  }}}}
+}

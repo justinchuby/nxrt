@@ -536,6 +536,50 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun semanticPackage() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("semantic") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "semantic-fixtures")
+        val photo = context.photo(android.net.Uri.fromFile(File(root, "rotated.png")), crop = null)
+        val rgb = photo.input()
+        assertTrue(File(root, "source.rgb").readBytes().contentEquals(rgb.data))
+        val expected = File(root, "reference.u8").readBytes().map { it.toLong() and 255L }
+        val path = File(root, "segformer.nxrtpackage")
+        ai.nxrt.Model.withInspected(path.absolutePath, maxLoadBytes = 20_000_000) { owner ->
+            val item = owner.workflowReport.inputInterfaces.single { it.imageTask == ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION }
+            val model = owner.prepareSemanticSegmentation(item.entry)
+            val classes = model.segment(rgb)
+            val actual = classes.toLongArray()
+            assertTrue(classes.shape.contentEquals(longArrayOf(1, 128, 192)))
+            assertEquals(expected.size, actual.size)
+            val result = renderSemantic(photo, classes, model.capability)
+            assertTrue(result.legend.any { it.label == "sky" })
+            val colors = result.legend.associate { it.label to it.color }
+            assertTrue(actual.indices.all { i ->
+                val x = i % photo.width
+                val y = i / photo.width
+                val label = model.capability.labels[actual[i].toInt()]
+                val mask = result.mask.getPixel(x, y)
+                val pixel = photo.getPixel(x, y)
+                val overlay = result.overlay.getPixel(x, y)
+                mask == colors[label] && (0..16 step 8).all { shift ->
+                    fun channel(p: Int) = (p ushr shift) and 255
+                    channel(overlay) == (channel(pixel) + channel(mask)) / 2
+                }
+            })
+            val correct = expected.indices.count { actual[it] == expected[it] }
+            android.util.Log.i("Semantic", "Agreement $correct/${expected.size}")
+            assertTrue(correct * 100 >= expected.size * 99)
+            for (id in expected.toSet()) {
+                val intersection = expected.indices.count { actual[it] == id && expected[it] == id }
+                val union = expected.indices.count { actual[it] == id || expected[it] == id }
+                val label = model.capability.labels[id.toInt()]
+                android.util.Log.i("Semantic", "IoU $label $intersection/$union")
+                assertTrue(label, intersection * 100 >= union * 95)
+            }
+        }
+    }
+
     @Test fun packageVision() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

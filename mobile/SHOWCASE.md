@@ -17,7 +17,9 @@ programs. Capture, permissions, playback and rendering belong to the apps.
   with explicit turn commits, interruption and replay. Test image grounding
   independently with a follow-up turn and a changed image.
 - **Semantic segmentation.** Render [class IDs](../specs/contracts/CATALOGUE.md#semantic-segmentation)
-  over an oriented photo and compare per-class overlap against a reference.
+  over an oriented photo. The [SegFormer-B0 check](native/tests/segformer/README.md)
+  compares class overlap and overlay alignment with an independent PyTorch
+  run on a rotated ADE20K scene. Use small images to limit score-map memory.
 - **Promptable segmentation.** Start with [SAM 3](https://huggingface.co/facebook/sam3)
   image prompts. Reuse the three prepared feature maps for point and box edits
   via the [tracker import paths](../crates/onnx-transformers-importer/README.md).

@@ -448,6 +448,8 @@ Playground leaves ignored pixels unchanged in the overlay and black in the
 mask. The legend lists up to 12 classes by pixel count. Both mobile test
 suites run the same [dominant-channel fixture](native/tests/categories.json)
 on a 3 × 2 image to check orientation, class order and ignored pixels.
+For a trained model, [package SegFormer-B0 and verify the overlay](native/tests/segformer/README.md)
+against a PyTorch prediction on a rotated photo.
 
 ## Segment a foreground
 
