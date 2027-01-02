@@ -1022,6 +1022,65 @@ fn metal_batched_snake_feeds_convolution() -> anyhow::Result<()> {
 
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
+fn metal_attention_short_queries_with_additive_bias() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let device = metal_device()?;
+    for (queries, keys) in [(2, 257), (8, 2056), (32, 256), (33, 259)] {
+        let mut graph = ir();
+        graph.set_opset_import(String::new(), 29);
+        let [q, k, v, mask, y] = [
+            [1, 4, queries, 8],
+            [1, 2, keys, 8],
+            [1, 2, keys, 8],
+            [1, 1, queries, keys],
+            [1, 4, queries, 8],
+        ]
+        .map(|shape| graph.create_value(DataType::Float32, static_shape(shape)));
+        for id in [q, k, v, mask] {
+            graph.add_input(id);
+        }
+        graph.add_output(y);
+        graph.insert_node(Node::new(
+            NodeId(0),
+            "Attention",
+            vec![Some(q), Some(k), Some(v), Some(mask)],
+            vec![y],
+        ));
+        let executable = crate::drift::graph::compile(&device, &graph)?;
+        let mut data = vec![
+            vec![0.; 4 * queries * 8],
+            vec![0.; 2 * keys * 8],
+            vec![f32::NAN; 2 * keys * 8],
+            vec![f32::NEG_INFINITY; queries * keys],
+            vec![0.; 4 * queries * 8],
+        ];
+        // Broadcast one bias across both KV groups. Masked NaNs must not
+        // leak through zero probabilities, including on a fully masked row.
+        for (head, values) in data[2].chunks_exact_mut(keys * 8).enumerate() {
+            values[..8].fill(2.);
+            values[(keys - 1) * 8..].fill(4. + 2. * head as f32);
+        }
+        for (i, row) in data[3].chunks_exact_mut(keys).enumerate() {
+            if i % 3 != 0 {
+                row[keys - 1] = 0.;
+            }
+            if i % 3 == 1 {
+                row[0] = 0.;
+            }
+        }
+        host_run(&executable, &mut data, &[0, 1, 2, 3], &[4])?;
+        for (i, row) in data[4].chunks_exact(8).enumerate() {
+            let group = (i / queries / 2) as f32;
+            let expected = [0., 3. + group, 4. + 2. * group][(i % queries) % 3];
+            assert_eq!(row, &[expected; 8], "keys={keys}, row={i}");
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_attention_simd_row_softmax_matches_scalar_rows() -> anyhow::Result<()> {
     use crate::attention::lowering::{simd_row_softmax, softmax};
 

@@ -555,9 +555,8 @@ MAIN_FUNCTION($0) {
                 None,
             )?;
             let probability = if metal_subgroup
-                && queries > 1
-                && past > 0
-                && total_keys >= 256
+                && ((past > 0 && queries > 1 && total_keys >= 256)
+                    || lowering::short_query_rows(queries, total_keys))
                 && builder.supports_x_workgroup(32)?
             {
                 lowering::simd_row_softmax(builder, logits)?

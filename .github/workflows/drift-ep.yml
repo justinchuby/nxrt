@@ -225,6 +225,8 @@ jobs:
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift.dylib"
           fallback_tests=(
+            drift::tests::decoder_block::metal_attention_short_queries_with_additive_bias
+            drift::tests::decoder_block::metal_attention_simd_row_softmax_matches_scalar_rows
             drift::tests::decoder_block::matrix::metal_attention_prefix_replays_causal_and_full_rows
             drift::tests::decoder_block::ngram::metal_v5_split_k_flash_decode_matches_reference
             drift::tests::decoder_block::prefill::metal_v5_topk_rolling_large_channels_matches_reference

@@ -378,6 +378,23 @@ const VALUES_FP32: &str = r#"
   }
 "#;
 
+// The dense path has four valid keys per probability vector. Issue the
+// independent loads together, then accumulate in key order. Zero weights
+// must still suppress NaNs in masked value rows.
+const VALUES_ALIGNED: &str = r#"
+  for (int block = 0; block < args.probabilities.Slices(); ++block) {
+    float4 prob = args.probabilities.Read(qpos, head, block, 0);
+    float4 v0 = args.values.Read(block * 4, value_head, slice, 0);
+    float4 v1 = args.values.Read(block * 4 + 1, value_head, slice, 0);
+    float4 v2 = args.values.Read(block * 4 + 2, value_head, slice, 0);
+    float4 v3 = args.values.Read(block * 4 + 3, value_head, slice, 0);
+    if (prob.x != 0.0f) sum += prob.x * v0;
+    if (prob.y != 0.0f) sum += prob.y * v1;
+    if (prob.z != 0.0f) sum += prob.z * v2;
+    if (prob.w != 0.0f) sum += prob.w * v3;
+  }
+"#;
+
 const VALUES_SMALL: &str = r#"
   // Keep tiny BF16 weighted sums in a normal FP32 range. The storage
   // codecs preserve these bits, but denormal arithmetic may flush on the GPU.
@@ -592,6 +609,12 @@ pub(crate) fn values<B: AttentionBuilder>(
     )
 }
 
+// A short query axis alone cannot fill more than one SIMD group per
+// head. Amortize the parallel scan over at least two 32-lane float4 tiles.
+pub(super) fn short_query_rows(queries: i32, keys: i32) -> bool {
+    (2..=32).contains(&queries) && keys >= 256
+}
+
 pub(super) fn values_with_bound<B: AttentionBuilder>(
     builder: &mut B,
     probabilities: B::Port,
@@ -601,7 +624,7 @@ pub(super) fn values_with_bound<B: AttentionBuilder>(
     bound: bool,
     layout: CacheLayout<B::Port>,
 ) -> Result<B::Port> {
-    let [b, heads, q, _] = B::shape(&probabilities);
+    let [b, heads, q, channels] = B::shape(&probabilities);
     let physical = B::shape(&value);
     let mut inputs = vec![(c"probabilities", probabilities), (c"values", value)];
     let ([_, kh, keys, width], read_value) = layout.bind(
@@ -614,6 +637,13 @@ pub(super) fn values_with_bound<B: AttentionBuilder>(
         parts.push(VALUES_PULLBACK);
     } else if bfloat {
         parts.extend([VALUES_SMALL, VALUES_BF16]);
+    } else if !bound
+        && read_value.is_none()
+        && channels == keys
+        && keys % 4 == 0
+        && short_query_rows(q, keys)
+    {
+        parts.push(VALUES_ALIGNED);
     } else {
         parts.push(VALUES_FP32);
     }
