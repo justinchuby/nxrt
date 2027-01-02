@@ -85,14 +85,18 @@ pub(super) fn compile(
         } else {
             builder.float_input(shape)?
         };
-        let value = if shape == output {
+        let value = if shape == output || matches!(operation, Operation::Predicate(..)) {
             value
         } else {
             builder.tile(value, output)?
         };
         operands.push((name, value));
     }
-    let source = shader_source(operation, count, select)?;
+    let source = match operation {
+        Operation::Predicate(op, _) => selection_source(op, inputs, output)?,
+        Operation::Words(words) => arithmetic_source(words, count)?,
+        Operation::Int64Predicate(_) => unreachable!("handled above"),
+    };
     let result = if select && !integer_predicate {
         builder.named_shader(&operands, output, &source)?
     } else {
@@ -101,35 +105,25 @@ pub(super) fn compile(
     builder.finish(&[result])
 }
 
-fn shader_source(operation: Operation, count: usize, select: bool) -> Result<String> {
+fn arithmetic_source(words: Words, count: usize) -> Result<String> {
     let mut source = SHADER_START.to_owned();
+    source.push_str("  args.left::type a = args.left.Read(x, y, s, b);\n");
     if count >= 2 {
         source.push_str("  args.right::type c = args.right.Read(x, y, s, b);\n");
     }
-    match operation {
-        Operation::Predicate(predicate, _) => {
-            if select {
-                source.push_str(SELECT);
-            } else {
-                predicate_source(&mut source, predicate);
-            }
-        }
-        Operation::Int64Predicate(_) => unreachable!("handled above"),
-        Operation::Words(words) => word_source(&mut source, words)?,
-    }
+    word_source(&mut source, words)?;
     source.push_str(SHADER_END);
     Ok(source)
 }
 
 pub(super) fn int64_arithmetic_source(code: u32) -> Result<String> {
-    shader_source(
-        Operation::Words(Words {
+    arithmetic_source(
+        Words {
             code,
             width: 8,
             signed: true,
-        }),
+        },
         2,
-        false,
     )
 }
 
@@ -294,12 +288,48 @@ pub(super) fn int64_predicate_source(op: SelectOp, inputs: &[Shape]) -> Result<S
     Ok(shader)
 }
 
-pub(super) fn word_predicate_source(op: SelectOp, inputs: usize) -> Result<String> {
-    shader_source(Operation::Predicate(op, false), inputs, false)
-}
-
-pub(super) fn fp32_where_source() -> Result<String> {
-    shader_source(Operation::Predicate(SelectOp::Where, false), 3, true)
+/// Single-word operands use aligned BHWC coordinates. A singleton channel
+/// repeats lane zero, including when the output spans multiple slices.
+pub(super) fn selection_source(op: SelectOp, inputs: &[Shape], output: Shape) -> Result<String> {
+    if inputs.len() != op.inputs().len() {
+        return Err(EpError::KernelFailed("invalid selection arity".into()));
+    }
+    let mut source = SHADER_START.to_owned();
+    for ((name, var), &shape) in [("left", "a"), ("right", "c"), ("other", "d")]
+        .into_iter()
+        .zip(inputs)
+    {
+        let [batch, height, width, channels] = shape;
+        if shape
+            .into_iter()
+            .zip(output)
+            .any(|(n, out)| n != 1 && n != out)
+        {
+            return Err(EpError::KernelFailed("invalid selection broadcast".into()));
+        }
+        let coord = |size, index| if size == 1 { "0" } else { index };
+        let x = coord(width, "x");
+        let y = coord(height, "y");
+        let b = coord(batch, "b");
+        let slice = coord(channels, "s");
+        let splat = if channels == 1 && output[3] > 1 {
+            ".xxxx"
+        } else {
+            ""
+        };
+        writeln!(
+            source,
+            "  args.{name}::type {var} = args.{name}.Read({x}, {y}, {slice}, {b}){splat};"
+        )
+        .unwrap();
+    }
+    if op == SelectOp::Where {
+        source.push_str(SELECT);
+    } else {
+        predicate_source(&mut source, op);
+    }
+    source.push_str(SHADER_END);
+    Ok(source)
 }
 
 const INT64_START: &str = r#"
@@ -823,12 +853,10 @@ MAIN_FUNCTION($0) {
       s >= args.output.Slices()) {
     return;
   }
-  args.left::type a = args.left.Read(x, y, s, b);
   args.output::type result;
 "#;
 
 const SELECT: &str = r#"
-  args.other::type d = args.other.Read(x, y, s, b);
   result.x = a.x != 0 ? c.x : d.x;
   result.y = a.y != 0 ? c.y : d.y;
   result.z = a.z != 0 ? c.z : d.z;
@@ -839,3 +867,19 @@ const SHADER_END: &str = r#"
   args.output.Write(result, x, y, s, b);
 }
 "#;
+
+#[test]
+fn selection_coordinates_follow_the_aligned_operand() -> Result<()> {
+    let shape = [2, 3, 4, 7];
+    let code = selection_source(
+        SelectOp::Where,
+        &[[2, 1, 4, 1], [1, 3, 1, 7], [1; 4]],
+        shape,
+    )?;
+    assert!(code.contains("args.left.Read(x, 0, 0, b).xxxx"));
+    assert!(code.contains("args.right.Read(0, y, s, 0);"));
+    assert!(code.contains("args.other.Read(0, 0, 0, 0).xxxx"));
+    assert!(selection_source(SelectOp::Equal, &[shape, [1, 1, 1, 2]], shape).is_err());
+    assert!(selection_source(SelectOp::Where, &[shape, shape], shape).is_err());
+    Ok(())
+}
