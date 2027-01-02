@@ -3828,3 +3828,58 @@ counters. The repeat measured 84.31 and 80.19 tok/s for greedy and
 116.49 and 110.78 for high and off, compared with 118.76 and 113.52
 for the earlier chat runs. Run-to-run variation exceeds the isolated
 mask savings. Use the rebuilt harness for further comparisons.
+
+### Short attention over long additive rows
+
+Use the same 12-token Q8_0 DFlash2 trace. To locate bottlenecks in a
+disposable Metal backend, log the generated shader source by node index,
+raise the diagnostic range queue capacity to 512 and set a one-dispatch
+range only for the 456-node draft. The five softmax operations at zero-based
+indices 80, 163, 244, 325 and 410 each took about 0.34 ms. The value
+reductions immediately following them each took about 0.31 ms. These
+isolated timings include extra submission overhead. Restore the ordinary
+backend for all comparisons below.
+
+The additive bias kept this graph on the separate score, softmax and
+value path. Its keys already included the history, so a check for a
+separate past input left each row on one thread. Use the existing SIMD
+softmax for short multi-query rows with at least 256 keys on capable
+Metal devices. Each subgroup computes exponentials in parallel and
+broadcasts them in key order for the FP32 sum. Across 14 warm draft
+calls the median GPU span fell from 6.032 to 4.503 ms. The five-row
+target spans were 13.992 and 14.057 ms respectively.
+
+For dense FP32 values with complete probability vectors, issuing four
+independent reads before the ordered accumulation reduced draft time
+further to 4.261 ms. The target took 14.077 ms. Keep the zero-weight
+guards so masked NaNs cannot contaminate the sum. The aligned variant
+requires matching key and probability extents. Retain the original
+loop for partial vectors, cache indirection and dynamic bounds.
+
+With timing disabled, repeat the greedy 128-token limit-four benchmark.
+The first separate runs measured 80.19 tok/s for the control, 85.35 for
+SIMD softmax and 85.13 with both changes. Resolve the small difference
+by passing the second plugin via `NXRT_DECODER_BENCH_CANDIDATE` to
+`compare_decoder_dispatch`. Load both before warming either, fix the
+dispatch to Function and alternate first position across seeds 42–45.
+Each row below is a separate paired process on the 64-core M5 Ultra.
+
+| Change | Control tok/s (range) | Candidate tok/s (range) | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: |
+| SIMD softmax | 79.16 (77.90–79.97) | 85.29 (84.85–85.61) | 1,847 → 1,843 | 3,451 → 3,332 |
+| Aligned values on SIMD | 84.56 (78.91–85.82) | 85.77 (82.66–86.96) | 1,842 → 1,820 | 3,349 → 3,323 |
+
+Each candidate won all four pairs. Wall-clock variability was largest
+in the second comparison. Both runs retained the 128 greedy IDs,
+publication boundaries and 58 accepted proposals out of 270. Use the
+paired differences separately. They do not predict a gain for MTP or
+ordinary decode, which have different query geometry.
+
+Repeat with the final plugin and the same CLI as the control, without
+paired plugin loading. The 4K greedy run measured 85.12 tok/s with
+1,831 ms to first publication and 3,323 ms to last. On the short chat
+with adaptive cap four and seeds 42–44, high went from 116.49 to
+117.63 tok/s and off from 110.78 to 111.65. First publication took
+97.06 and 98.96 ms respectively. All tokens, boundaries and counters
+matched each control. The chat differences are within the variation
+of separate runs. These measurements cover only the M5 Ultra.
