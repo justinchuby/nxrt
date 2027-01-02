@@ -103,6 +103,15 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         (1030, 65, 0),
         (1030, 65, 37),
         (1057, 512, 0),
+        // A short run can displace any of the first K sorted lanes.
+        // Cover K at and above the size of the sorted block, plus
+        // both sides of the one-subgroup limit on the extra scores.
+        (529, 127, 2),
+        (1025, 512, 2),
+        (1025, 1024, 2),
+        (1056, 1024, 2),
+        (1056, 1025, 2),
+        (1057, 512, 2),
         (2048, 2048, 0),
         (4099, 5, 0),
         (32768, 31, 0),
@@ -137,6 +146,10 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         if let Some(n) = prefix {
             samples[..n].fill(1.0);
             samples[n..].fill(f32::NEG_INFINITY);
+        } else if pad == 2 {
+            // Include ties with the sorted block and with the padded suffix.
+            samples[channels - 1] = f32::from_bits(0x7fc00003);
+            samples[channels - 2] = f32::from_bits(0xffc00003);
         } else if pad != 0 {
             samples.fill(f32::NEG_INFINITY);
             samples[5] = f32::from_bits(0xffc00003);

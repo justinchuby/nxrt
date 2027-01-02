@@ -1688,6 +1688,10 @@ fn workgroup_selection_source(
   int prefix = simd_max(sub < {threads} / 32 ? ends[sub] : 0);
   int sort_slots = 32;
   while (sort_slots < prefix) sort_slots *= 2;
+  int base = sort_slots / 2;
+  int spill = prefix - base;
+  bool short_run = spill > 0 && spill <= 32 && {k} <= base;
+  if (short_run) sort_slots = base;
   for (int index = prefix + local; index < sort_slots; index += {threads}) {{
     keys[index] = 0u;
     indices[index] = {channels};
@@ -1700,7 +1704,9 @@ fn workgroup_selection_source(
       int tail_count = {channels} - prefix;
       bool from_tail = rank >= before_tail && rank < before_tail + tail_count;
       int slot = rank < before_tail ? rank : max(0, rank - tail_count);
-      int index = from_tail ? prefix + rank - before_tail : indices[slot];
+      if (short_run) slot = indices[base + slot];
+      int index = short_run && slot >= base ? slot : indices[slot];
+      if (from_tail) index = prefix + rank - before_tail;
       uint ordered = from_tail ? key : keys[slot];
 "#
             );
@@ -1718,16 +1724,45 @@ fn workgroup_selection_source(
     let find_tail = if constant_tail_start.is_some() {
         format!(
             r#"
+  if (short_run) {{
+    // Only the first K sorted entries can remain among the K winners.
+    // The unsorted scores still have their original slot as index, so
+    // the upper half of indices can store the K winning slots.
+    for (int pos = local; pos < {k} + spill; pos += {threads}) {{
+      bool extra = pos >= {k};
+      int slot = extra ? base + pos - {k} : pos;
+      uint score = keys[slot];
+      int dst = pos;
+      if (extra) {{
+        dst = 0;
+        int hi = {k};
+        while (dst < hi) {{
+          int mid = (dst + hi) / 2;
+          if (keys[mid] >= score) dst = mid + 1;
+          else hi = mid;
+        }}
+      }}
+      for (int j = 0; j < spill; ++j) {{
+        uint other = keys[base + j];
+        // Every sorted slot precedes every extra on ties. Extras retain their order.
+        dst += int(other > score || (other == score && base + j < slot));
+      }}
+      if (dst < {k}) {{
+        indices[base + dst] = slot;
+      }}
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
+  }}
   uint key;
   uint order_bits = tail_payload;
   {FLOAT_ORDER}
   {invert}
   int before_tail = 0;
   int end = min(prefix, {k});
-  if (end > 0 && keys[end - 1] >= key) before_tail = end;
+  if (end > 0 && keys[short_run ? indices[base + end - 1] : end - 1] >= key) before_tail = end;
   while (before_tail < end) {{
     int mid = (before_tail + end) / 2;
-    if (keys[mid] >= key) before_tail = mid + 1;
+    if (keys[short_run ? indices[base + mid] : mid] >= key) before_tail = mid + 1;
     else end = mid;
   }}
 "#
