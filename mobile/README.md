@@ -2578,7 +2578,11 @@ Opening a selection never starts a repair download.
 Here `runModel` is application code that opens the entrypoint and finishes all
 inference before returning. The lease covers verification of every file and
 the entire callback. Close sessions and mapped files inside it. Use ModelStore
-for deletion so physical removal waits for readers. The descriptor must stay
+for deletion so physical removal waits for readers. A retired installation
+disappears from the listing immediately and stays charged until its last
+lease and reservation end. Swift uses the parent volume’s case rules for
+installation UUIDs, including reservations made before files exist.
+The descriptor must stay
 in trusted storage because it determines which hashes to accept.
 
 The default installation budget is 64 MiB. Larger selections require an

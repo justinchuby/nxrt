@@ -49,3 +49,50 @@ import Testing
   #expect(data == Data("abc".utf8))
   #expect(try await store.budget(directory).charged == 0)
 }
+
+@Test func modelStoreRespectsVolumeCaseWhenLeasingAndReserving() async throws {
+  let store = ModelStore.shared
+  let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+  let id = "ABCDEF12-1234-1234-1234-ABCDEF123456"
+  let root = directory.appendingPathComponent("ModelLab-" + id, isDirectory: true)
+  let alias = directory.appendingPathComponent("ModelLab-" + id.lowercased(), isDirectory: true)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+  defer { try? FileManager.default.removeItem(at: directory) }
+  let file = root.appendingPathComponent("model.onnx")
+  try Data("abc".utf8).write(to: file)
+  let same = FileManager.default.fileExists(atPath: alias.path)
+  if !same {
+    try FileManager.default.createDirectory(at: alias, withIntermediateDirectories: false)
+  }
+  try await store.withLease(root) {
+    if same {
+      let disguised = directory.appendingPathComponent(root.lastPathComponent.lowercased())
+      await #expect(throws: ModelStoreError.self) { try await store.publish(disguised) }
+    }
+    try await store.withLease(alias) {
+      try await store.remove(alias)
+      #expect(FileManager.default.fileExists(atPath: alias.path))
+    }
+    #expect(FileManager.default.fileExists(atPath: alias.path) == same)
+    #expect(try Data(contentsOf: file) == Data("abc".utf8))
+    #expect(try await store.budget(directory).charged == 3)
+  }
+  #expect(!FileManager.default.fileExists(atPath: alias.path))
+  if !same { try await store.remove(root) }
+  #expect(try await store.budget(directory).charged == 0)
+
+  // Check admission before there is any directory to resolve on disk.
+  let next = "BCDEF123-1234-1234-1234-ABCDEF123456"
+  let pending = directory.appendingPathComponent("ModelLab-" + next)
+  let alternate = directory.appendingPathComponent("ModelLab-" + next.lowercased())
+  try await store.reserving(pending, adding: 3) {
+    if same {
+      await #expect(throws: ModelStoreError.self) { try await store.reserving(alternate, adding: 4) {} }
+    } else {
+      try await store.reserving(alternate, adding: 4) {
+        let usage = try await store.budget(directory)
+        #expect(usage.charged == 7)
+      }
+    }
+  }
+}
