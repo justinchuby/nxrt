@@ -84,7 +84,7 @@ impl Emitter<'_, '_> {
         let sq = op.scale_q.map(&mut bind).transpose()?;
         let sc = bind(op.scale_c)?;
         let (raw, y) = if self.plan.subgroup
-            && crate::drift::builder::supports_x(self.device_info, 128)
+            && op.supports_group(self.device_info)
             && (selected || enabled!(DriftConditionedNgramGate, api))
         {
             let t = tensor(g, op.norm_out)?;
@@ -158,7 +158,7 @@ impl Emitter<'_, '_> {
         let other = bind(op.other)?;
         let scale = bind(op.scale)?;
         let (sum, y) = if self.plan.subgroup
-            && crate::drift::builder::supports_x(self.device_info, 128)
+            && fixed::StreamGeometry::supports_group(self.device_info)
             && (selected || enabled!(DriftResidualAddRms, api))
         {
             let outputs = crate::drift::prologue_fusion::emit_residual_add_rms(
@@ -236,7 +236,7 @@ impl Emitter<'_, '_> {
         self.inputs.values.insert(op.output, y);
         Ok(())
     }
-    fn stream_norm(
+    pub(super) fn stream_norm(
         &mut self,
         geo: &fixed::StreamGeometry,
         x: &Value,
@@ -253,9 +253,9 @@ impl Emitter<'_, '_> {
         } = *geo;
         let flat = [1, 1, tokens, streams * width];
         let scale = self.builder.reshape(scale, [1, 1, streams, width])?;
-        let lanes = if tokens == 1 { 32 } else { 128 };
+        let grouped = fixed::StreamGeometry::supports_group(self.device_info);
         if self.plan.subgroup
-            && crate::drift::builder::supports_x(self.device_info, lanes)
+            && (grouped || (tokens == 1 && crate::drift::builder::supports_x(self.device_info, 32)))
             && (selected || enabled!(DriftFlatStreamRms, api))
         {
             let x = self.builder.reshape(x, flat)?;
@@ -266,7 +266,7 @@ impl Emitter<'_, '_> {
                 tokens,
                 streams,
                 width,
-                true,
+                grouped,
             )?;
             committed!(DriftFlatStreamRms, api);
             return Ok(y);

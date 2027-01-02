@@ -210,6 +210,23 @@ before comparing FP16 and BF16 results with the reference. This checks
 kernel selection on the current GPU. Record the chip, OS and memory tier
 when comparing throughput across Apple silicon generations.
 
+### Stream normalization on different GPU limits
+
+A serialized stream operation carries its arithmetic and logical outputs.
+Drift selects the implementation again on the loading device. The
+128-thread RMS kernels reduce four FP32 partials in 16 bytes of
+threadgroup memory. The conditioned gate needs three such arrays, or
+four when it also normalizes the query. Without enough space the gate
+runs as separate operations. A fused writeback can likewise emit its
+raw result first and normalize it separately, keeping both outputs
+available. A single token can use a 32-thread path without explicit
+threadgroup storage. Multi-token inputs retain their row dimension
+through the general RMS path.
+
+The Metal runtime and replay tests check the boundaries at 16, 48 and
+64 bytes by lowering the reported device limit. These tests exercise
+selection and compare the results against reference values.
+
 ### Cached attention and mapped inputs on Metal
 
 For ONNX Attention with matching FP16 or BF16 ports, Drift can read a

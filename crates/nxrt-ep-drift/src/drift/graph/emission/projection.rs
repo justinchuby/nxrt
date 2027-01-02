@@ -31,7 +31,7 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
-    pub(super) fn writeback(&mut self, op: fixed::streams::Write) -> Result<()> {
+    pub(super) fn writeback(&mut self, op: fixed::streams::Write, selected: bool) -> Result<()> {
         let graph = self.revision.graph();
         let (scale, other) = op.blocks();
         let mut bind = |v| bind_value(graph, &mut self.builder, &mut self.inputs.values, v);
@@ -47,8 +47,14 @@ impl Emitter<'_, '_> {
         let order = op.order;
         let output = op.output;
         let expected = tensor(graph, output)?;
-        if let Some(v) = scale {
-            let scale = bind(v)?;
+        let scale = scale.map(bind).transpose()?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        if let Some(ref scale) = scale
+            && self.plan.subgroup
+            && fixed::StreamGeometry::supports_group(self.device_info)
+            && (selected || dispatch!(DriftWritebackRms, api))
+        {
             let norm_expected = expected;
             let (raw_val, rms_val) = crate::drift::stream_writeback::emit_with_grouped_rms(
                 &mut self.builder,
@@ -56,7 +62,7 @@ impl Emitter<'_, '_> {
                 &block,
                 &gates,
                 second_block.as_ref(),
-                &scale,
+                scale,
                 expected,
                 norm_expected,
                 order,
@@ -80,6 +86,23 @@ impl Emitter<'_, '_> {
                 order,
                 gate_slice_opt,
             )?;
+            let result = if let Some(scale) = scale {
+                let [_, _, tokens, total] = expected.shape();
+                let geo = fixed::StreamGeometry {
+                    tokens,
+                    streams: 4,
+                    width: total / 4,
+                    norm: crate::layer_normalization::Spec::last_axis_fp32_rms(4, op.epsilon)
+                        .ok_or_else(|| invalid("invalid writeback RMS epsilon"))?,
+                };
+                let y = self.stream_norm(&geo, &result, &scale, false)?;
+                if let Some(v) = op.raw {
+                    self.inputs.values.insert(v, result);
+                }
+                y
+            } else {
+                result
+            };
             self.inputs.values.insert(output, result);
         }
         Ok(())
