@@ -113,6 +113,44 @@ object ModelStore {
         }
     }
 
+    private fun acceptsLocalName(name: String) =
+        '/' !in name && '\\' !in name && '\u0000' !in name &&
+            (ModelFileFormat.fromFilename(name) != null || name.endsWith(".onnx.textproto", ignoreCase = true))
+
+    /** Resolve one local payload under a store lease. Hub selections have their own manifest. */
+    fun localFile(root: File): File {
+        check(Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)) {
+            "Expected a private model directory. Reopen the library."
+        }
+        val file = root.listFiles()?.filter { it.name != "title" }?.singleOrNull()
+        check(file != null && acceptsLocalName(file.name) &&
+            Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS) && file.length() > 0) {
+            "Expected one complete local model. Reinstall the model or open its Hub selection."
+        }
+        return file
+    }
+
+    /** Install on an I/O worker. Supply a trusted leaf name, never a source display path. */
+    suspend fun installLocal(source: ModelSource, directory: File, name: String, policy: StagingPolicy,
+                             progress: (Long, Long?) -> Unit = { _, _ -> }, checkCancelled: () -> Unit = {}): File {
+        require(acceptsLocalName(name)) { "Choose a local model filename without directory components." }
+        checkCancelled()
+        val stage = Files.createTempDirectory(directory.toPath(), "selection").toFile()
+        try {
+            val file = source.stage(stage, policy, progress, checkCancelled)
+            val cap = minOf(policy.maxBytes, policy.availableBytes ?: Long.MAX_VALUE)
+            check(stage.listFiles()?.singleOrNull() == file && Files.isRegularFile(file.toPath(), NOFOLLOW_LINKS)
+                && file.length() in 1..cap) {
+                "Expected one complete file in staging. Check the model source and size limit."
+            }
+            if (file.name != name) Files.move(file.toPath(), File(stage, name).toPath())
+            File(stage, "title").writeText(source.filename.take(128))
+            return publish(stage, checkCancelled)
+        } finally {
+            if (Files.exists(stage.toPath(), NOFOLLOW_LINKS)) deleteTree(stage.toPath())
+        }
+    }
+
     /** Publish a completed private sibling stage on the I/O worker. Failure leaves it caller-owned. */
     suspend fun publish(stage: File, checkCancelled: () -> Unit = {}): File {
         require(Files.isDirectory(stage.toPath(), NOFOLLOW_LINKS) &&

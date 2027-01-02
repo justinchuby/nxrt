@@ -168,6 +168,33 @@ class DownloadTest {
         }
     }
 
+    @Test fun localInstallation() = runBlocking {
+        val cache = InstrumentationRegistry.getInstrumentation().targetContext.cacheDir
+        val directory = Files.createTempDirectory(cache.toPath(), "single").toFile()
+        try {
+            val input = File(directory, "original.onnx").apply { writeText("abc") }
+            val source = LocalFileSource(input.name) { input.inputStream() }
+            val policy = StagingPolicy(3)
+            for (name in listOf("other.ONNX", "new.nxrtpackage", "example.onnx.textproto")) {
+                val root = ModelStore.installLocal(source, directory, name, policy)
+                val file = ModelStore.localFile(root)
+                check(file.name == name && file.readText() == "abc")
+                val extra = File(root, "other.nxrtpackage").apply { writeText("d") }
+                check(runCatching { ModelStore.localFile(root) }.isFailure)
+                check(extra.delete() && file.delete())
+                check(runCatching { ModelStore.localFile(root) }.isFailure)
+                Files.createSymbolicLink(file.toPath(), input.toPath())
+                check(runCatching { ModelStore.localFile(root) }.isFailure)
+                ModelStore.remove(root)
+            }
+            check(runCatching { ModelStore.installLocal(source, directory, "../escape.onnx", policy) }
+                .exceptionOrNull() is IllegalArgumentException)
+            check(directory.listFiles()?.single() == input)
+        } finally {
+            directory.deleteRecursively()
+        }
+    }
+
     @Test fun modelEntrypoints() {
         val digest = "b".repeat(64)
         val files = listOf(

@@ -2525,6 +2525,47 @@ Timing retains at most 32 or 128 timestamps respectively, with no text or
 IDs. Editing the prompt or backgrounding clears the summary. The tensor
 diagnostics export does not include these results.
 
+## Install one local model
+
+Use this path for a self-contained file selected by the user or shipped with
+the app. Choose the storage name from a trusted format. The source display
+name can contain arbitrary text and is used only for the library title.
+For example, given a selected binary ONNX file and a private library directory,
+install it once and persist the returned root.
+
+Swift with `NXRTModelSource`
+
+```swift
+let root = try await ModelStore.shared.installLocal(
+  LocalFileSource(url), in: directory, as: "local.onnx",
+  policy: StagingPolicy(maxBytes: limit, availableBytes: free))
+try await ModelStore.shared.withLease(root) {
+  let file = try ModelStore.localFile(in: root)
+  // Inspect or run file here, then close native readers before returning.
+}
+```
+
+Kotlin on an I/O worker
+
+```kotlin
+val source = LocalFileSource(displayName) { requireNotNull(resolver.openInputStream(uri)) }
+val job = currentCoroutineContext()
+val root = ModelStore.installLocal(source, directory, "local.onnx", StagingPolicy(limit, free)) {
+    job.ensureActive()
+}
+ModelStore.withLease(root) {
+    val file = ModelStore.localFile(root)
+    // Inspect or run file here, then close native readers before returning.
+}
+```
+
+Use `local.nxrtpackage` for a package. The store also accepts bundled
+`.onnx.textproto` fixtures. A local installation contains one nonempty
+regular model file and an optional display title. Opening fails if the
+payload is missing, ambiguous or a symbolic link. The store enforces the
+transfer budget and library quota. Inspect the contents before running.
+Use a pinned selection for Hub downloads and companion files.
+
 ## Install and reopen a pinned selection
 
 After the user approves a pinned snapshot and a byte budget, pass its

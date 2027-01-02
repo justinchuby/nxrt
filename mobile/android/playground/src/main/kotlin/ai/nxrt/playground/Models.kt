@@ -95,9 +95,6 @@ internal fun localModelName(filename: String): String {
     return "local." + format.extension
 }
 
-private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage"))
-    .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
-
 private data class Entry(val root: File, val label: String = "", val identities: List<HubArtifact.Identity> = emptyList(), val assembled: Boolean = false, val packaged: Boolean = false) {
     val source: String? get() = identities.firstOrNull()?.url
     fun storedPlan(): HubArtifact? = selection()?.files?.first()
@@ -105,7 +102,7 @@ private data class Entry(val root: File, val label: String = "", val identities:
     private fun selection(): HubSelection? = HubSelection.installed(root, HubInstaller.ceiling)
 
     fun open(): File = if (assembled) HubGroup.open(File(root, groupRecord).readText(), root, HubInstaller.ceiling)
-        else selection()?.open(root)?.first() ?: localFile(root)
+        else selection()?.open(root)?.first() ?: ModelStore.localFile(root)
 
     fun delete() {
         ModelStore.remove(root)
@@ -127,7 +124,7 @@ private class Library(private val context: Context) {
                     val title = File(root, "title")
                     if (title.isFile) title.readText() else "Local ONNX"
                 }
-                val payload = plan?.file(root) ?: localFile(root)
+                val payload = plan?.file(root) ?: ModelStore.localFile(root)
                 // Recover a crash between publishing the tree and committing its record.
                 val saved = File(root, groupRecord)
                 val pending = File(root, "pending.json")
@@ -206,7 +203,6 @@ private class Library(private val context: Context) {
                 transfer.value = null
             }
         }
-        val stage = Files.createTempDirectory(context.noBackupFilesDir.toPath(), "selection").toFile()
         try {
             val task = currentCoroutineContext()
             val source: ModelSource = if (bundled != null) {
@@ -226,14 +222,9 @@ private class Library(private val context: Context) {
             }
             val name = bundled ?: localModelName(source.filename)
             val cap = minOf(budget, ModelFileFormat.fromFilename(name)?.resolutionLimit ?: HubInstaller.ceiling, HubInstaller.ceiling)
-            val file = source.stage(stage, StagingPolicy(cap, availableBytes())) { task.ensureActive() }
-            Files.move(file.toPath(), File(stage, name).toPath())
-            File(stage, "title").writeText(source.filename.take(128))
-            task.ensureActive()
-            ModelStore.publish(stage) { task.ensureActive() }
+            ModelStore.installLocal(source, directory, name, StagingPolicy(cap, availableBytes())) { task.ensureActive() }
         } finally {
             transfer.value = null
-            stage.deleteRecursively()
         }
     }
 }
