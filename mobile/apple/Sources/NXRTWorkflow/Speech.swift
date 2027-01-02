@@ -10,6 +10,19 @@ public struct SpeechCapability: Sendable, Decodable {
   public let modes: [String]
   public let defaultMode: String
 
+  static func resolve(_ descriptors: [Model.Descriptor], entry: String?) -> Self? {
+    let profiles = descriptors.compactMap { entry == nil || $0.entry == entry ? $0.speech : nil }
+    return profiles.count == 1 ? profiles.first : nil
+  }
+
+  /// Use the declared model window and ask Rust to resample only when rates differ.
+  /// Check windowSamples against the application's budget before opting in.
+  public func options(inputSampleRate: UInt32) -> SpeechModel.Options {
+    var options = SpeechModel.Options(sampleRate: inputSampleRate, maxWindowSamples: windowSamples)
+    options.resample = inputSampleRate != sampleRate
+    return options
+  }
+
   private enum CodingKeys: String, CodingKey {
     case sampleRate = "sample_rate"
     case windowSamples = "window_samples"
@@ -70,6 +83,11 @@ public struct CaptionWindow: Sendable, Equatable {
 }
 
 extension Model {
+  /// Returns exactly one available profile. A missing explicit entry never falls back.
+  public func speechCapability(entry: String?) -> SpeechCapability? {
+    SpeechCapability.resolve(descriptors, entry: entry)
+  }
+
   public func prepareSpeech(entry: String? = nil) async throws -> SpeechModel {
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
     try await worker.perform { try check(nxrt_prepare_speech_entry($0, entry), "Preparing speech") }

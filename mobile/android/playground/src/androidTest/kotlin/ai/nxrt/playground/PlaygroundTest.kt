@@ -388,8 +388,13 @@ class PlaygroundTest {
                         assertEquals(16000L, draft.endExclusive)
                         assertTrue(checkNotNull(segment.finish()).final)
                     }
-                    check(model.descriptors.single { it.entry == "first" }.speech?.defaultMode == "clean")
-                    check(model.descriptors.single { it.entry == "listen" }.speech?.defaultMode == "verbatim")
+                    check(model.speechCapability("first")?.defaultMode == "clean")
+                    check(model.speechCapability("missing") == null && model.speechCapability("live") == null)
+                    val profile = checkNotNull(model.speechCapability("listen"))
+                    check(profile.defaultMode == "verbatim")
+                    check(!profile.options(16000).resample)
+                    val options = profile.options(48000)
+                    check(options.resample && options.sampleRate == 48000 && options.maxWindowSamples == profile.windowSamples)
                     val failure = runCatching { model.prepareSpeech("missing-speech") }.exceptionOrNull()
                     check(failure?.message?.contains("missing-speech") == true) { "Unexpected result: $failure" }
                 }

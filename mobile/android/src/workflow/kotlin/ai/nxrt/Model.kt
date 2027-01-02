@@ -116,7 +116,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
-    val speech: SpeechCapability?
+    val speech: SpeechCapability? get() = speechCapability(null)
+
+    /** Returns exactly one available profile. A missing explicit entry never falls back. */
+    fun speechCapability(entry: String?): SpeechCapability? = descriptors.resolveSpeech(entry)
+
     data class TransducerCapability(val sampleRate: Int, val hop: Int, val window: Int, val flush: Int)
     val transducer: TransducerCapability?
 
@@ -194,7 +198,6 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances)
         }
         transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
-        speech = descriptors.mapNotNull { it.speech }.singleOrNull()
     }
 
     companion object {

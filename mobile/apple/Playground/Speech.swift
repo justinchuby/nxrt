@@ -367,7 +367,7 @@ struct PackageSpeech: View {
     run: @Sendable (SpeechModel, SpeechCapability) async throws -> T
   ) async throws -> T {
     return try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
-      let profile = entry == nil ? model.speech : model.descriptors.first { $0.entry == entry && $0.speech != nil }?.speech
+      let profile = model.speechCapability(entry: entry)
       guard let capability = profile, supports(capability) else {
         throw LabError("Missing speech entry or unsupported rate or window. Inspect the package again.")
       }
@@ -379,8 +379,7 @@ struct PackageSpeech: View {
     _ speech: SpeechModel, _ capability: SpeechCapability, _ packets: SpeechStream.Blocks,
     rate: UInt32, language: String?, mode: String?, timing: Bool, update: Publish?
   ) async throws -> String {
-    var options = SpeechModel.Options(sampleRate: rate, maxWindowSamples: capability.windowSamples)
-    options.resample = capability.sampleRate != options.sampleRate
+    var options = capability.options(inputSampleRate: rate)
     options.language = language
     options.mode = mode
     options.timing = timing
