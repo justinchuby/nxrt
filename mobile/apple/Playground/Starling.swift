@@ -94,23 +94,49 @@ private struct CaptionSource: AsyncSequence, Sendable {
   }
 }
 
-enum Starling {
+enum CaptionPlan: Sendable {
+  case nano(HubSelection, URL)
+  case starling(HubSelection, URL)
+  case installed(@Sendable () async throws -> URL, String, Int)
+
+  var title: String {
+    switch self {
+    case .nano: "Continuous captions · Cohere Transcribe 2 Nano"
+    case .starling: "Continuous captions · Starling"
+    case .installed: "Continuous captions"
+    }
+  }
+
+  var help: String {
+    switch self {
+    case .nano: "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
+    case .starling: "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
+    case .installed: "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
+    }
+  }
+
+  var sampleLabel: String {
+    if case .installed = self { return "Stream sample" }
+    return "Stream three languages"
+  }
+}
+
+extension TransducerCapability {
+  var supportsCaptions: Bool { sampleRate == 16000 && (1...32000).contains(window) && (0...32000).contains(flush) && hop > 0 }
+}
+
+enum TransducerCaptions {
   typealias Update = @MainActor @Sendable (String, String) -> Void
 
-  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
+  static func run(_ path: URL, entry: String?, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
-    let files = try selection.open(in: root)
-    let audio: [Float]? = sample ? try files.dropFirst(4).flatMap {
-      try Speech.waveform($0, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
-    } : nil
-    let folder = try stage(files)
-    defer { try? FileManager.default.removeItem(at: folder) }
-    let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: admission)
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
-      let recognizer = try await model.prepareTransducer()
-      guard let profile = model.descriptors.compactMap(\.transducer).first else {
-        throw LabError("Missing transducer clock. Check the workflow metadata.")
+      let matches = model.descriptors.filter { entry == nil || $0.entry == entry }.compactMap(\.transducer)
+      guard matches.count == 1, let profile = matches.first, profile.supportsCaptions else {
+        throw LabError("Select one 16 kHz transducer with window and flush up to 32000 samples.")
       }
+      let recognizer = try await model.prepareTransducer(entry: entry)
       try await SpeechStream.input(audio, ready: ready) { blocks, rate in
         let source = CaptionSource(blocks: blocks, rate: rate)
         try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
@@ -131,6 +157,21 @@ enum Starling {
     await model.close()
   }
 
+}
+
+enum Starling {
+  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
+                  ready: SpeechStream.Ready, update: @escaping TransducerCaptions.Update) async throws {
+    let files = try selection.open(in: root)
+    let audio: [Float]? = sample ? try files.dropFirst(4).flatMap {
+      try Speech.waveform($0, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
+    } : nil
+    let folder = try Starling.stage(files)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    try await TransducerCaptions.run(folder, entry: nil, limit: 300_000_000, admission: admission,
+                                    audio: audio, ready: ready, update: update)
+  }
+
   static func stage(_ files: [URL]) throws -> URL {
     let names = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"]
     guard files.count >= names.count else { throw LabError("Install the complete caption package.") }
@@ -141,10 +182,8 @@ enum Starling {
 
 struct CaptionLab: View {
   static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: Downloads.ceiling)
-  private var nanoSelected: Bool { selection.files.first?.url == Self.nano?.files.first?.url }
   static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
-  let selection: HubSelection
-  let root: URL
+  let plan: CaptionPlan
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Binding var control: SpeechControl?
@@ -156,10 +195,10 @@ struct CaptionLab: View {
   @State private var expanded = false
 
   var body: some View {
-    Section(nanoSelected ? "Continuous captions · Cohere Transcribe 2 Nano" : "Continuous captions · Starling") {
+    Section(plan.title) {
       if control == nil {
-        Text(nanoSelected ? "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." : "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.").font(.footnote)
-        Button("Stream three languages") { begin(sample: true) }
+        Text(plan.help).font(.footnote)
+        Button(plan.sampleLabel) { begin(sample: true) }
         Button("Start continuous captions") { begin(sample: false) }
       }
       if !status.isEmpty { Text(status) }
@@ -195,9 +234,9 @@ struct CaptionLab: View {
         let ready: SpeechStream.Ready = { finish in
           guard !Task.isCancelled else { return }
           control = .active("Finish captions", finish)
-          status = sample ? "Streaming Chinese, English and Japanese…" : "Listening…"
+          status = sample ? "Streaming sample…" : "Listening…"
         }
-        let update: Starling.Update = { value, timing in
+        let update: TransducerCaptions.Update = { value, timing in
           guard !Task.isCancelled && phase == .active else { return }
           metrics = timing
           text = value
@@ -205,12 +244,17 @@ struct CaptionLab: View {
             control = .active(label, finish, captions: String(value.suffix(200)), timing: metrics)
           }
         }
-        if nanoSelected {
+        switch plan {
+        case .nano(let selection, let root):
           try await Cohere.run(selection, root: root, admission: admission, sample: sample, timeline: { lines in
             if !Task.isCancelled && phase == .active { stamps = lines }
           }, ready: ready, update: update)
-        } else {
+        case .starling(let selection, let root):
           try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
+        case .installed(let resolve, let entry, let limit):
+          let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
+          try await TransducerCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
+                                          audio: audio, ready: ready, update: update)
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"

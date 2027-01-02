@@ -1057,7 +1057,9 @@ struct Models: View {
       if modelLimit < captions.bytes {
         raiseLimit(1024)
       } else {
-        CaptionLab(selection: captions, root: entry.id, admission: admission,
+        let plan: CaptionPlan = entry.source == CaptionLab.nano?.files.first?.url
+          ? .nano(captions, entry.id) : .starling(captions, entry.id)
+        CaptionLab(plan: plan, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }
@@ -1101,6 +1103,16 @@ struct Models: View {
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let profile = item.transducer, let name = item.entry {
+          DisclosureGroup("Streaming transducer · " + name) {
+            if profile.supportsCaptions {
+              CaptionLab(plan: .installed({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
+                         start: { useModel(entry, $0) }, control: $speechControl)
+            } else {
+              Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let ctc = item.ctc {
           DisclosureGroup("CTC transcription · " + (item.entry ?? "Default")) {
             if ctc.sampleRate == 16_000 && ctc.maxSamples >= 1600 {
@@ -1311,7 +1323,7 @@ struct Models: View {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")

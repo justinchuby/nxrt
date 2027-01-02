@@ -558,8 +558,10 @@ private extension StreamRun {
 }
 
 extension Model {
-  public func prepareTransducer() async throws -> TransducerModel {
-    try await worker.perform { try check(nxrt_prepare_transducer($0), "Preparing transducer") }
+  /// Select a public transducer interface. Omit the key for default resolution.
+  public func prepareTransducer(entry: String? = nil) async throws -> TransducerModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform { try check(nxrt_prepare_transducer_entry($0, entry), "Preparing transducer") }
     return TransducerModel(model: self)
   }
 }

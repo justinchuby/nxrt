@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -896,7 +896,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         if (slot != null) {
             listOf(nano, starling).firstOrNull { slot.source == it.files.first().url.toString() }?.let { captions ->
                 if (modelLimit < captions.bytes) Text("Choose 1024 MiB or higher to run captions.")
-                else key(slot.root) { CaptionLab(captions, captions == nano, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                else key(slot.root) {
+                    val plan = if (captions == nano) CaptionPlan.Nano(captions, slot.root)
+                        else CaptionPlan.Starling(captions, slot.root)
+                    CaptionLab(plan, lifecycle, idle) { useModel(slot, it) }
+                }
             }
             if (slot.source == voice.model.url.toString()) {
                 if (modelLimit < voice.model.bytes) {
@@ -966,7 +970,21 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         val entailment = item.entailment
                         val sampler = item.seededNormal
                         val ctc = item.ctc
-                        if (ctc != null) {
+                        val profile = item.transducer
+                        val name = item.entry
+                        if (profile != null && name != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Streaming transducer · $name")
+                            }
+                            if (expanded) {
+                                if (profile.supportsCaptions()) {
+                                    CaptionLab(CaptionPlan.Installed(slot::open, name, modelLimit), lifecycle, idle) {
+                                        useModel(slot, it)
+                                    }
+                                } else Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")
+                            }
+                        } else if (ctc != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("CTC transcription · ${item.entry ?: "Default"}")

@@ -122,6 +122,14 @@ final class DownloadTests: XCTestCase {
     let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { root.appendingPathComponent($0) }
     let folder = try Starling.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
+    let invalid = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
+    do {
+      _ = try await invalid.prepareTransducer(entry: "missing-transducer")
+      XCTFail("Unknown key selected a different transducer.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("missing-transducer"), error.localizedDescription)
+    }
+    await invalid.close()
     let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
     do {
       let recognizer = try await model.prepareTransducer()

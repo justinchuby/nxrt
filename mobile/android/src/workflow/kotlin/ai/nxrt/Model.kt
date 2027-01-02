@@ -97,7 +97,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null,
                           val entailment: EntailmentCapability? = null,
                           val seededNormal: SeededNormalCapability? = null,
-                          val ctc: CTCCapability? = null)
+                          val ctc: CTCCapability? = null,
+                          val transducer: TransducerCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -152,6 +153,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 SeededNormalCapability(port(io.getJSONObject("noise"), "noise"), port(io.getJSONObject("sample"), "sample"))
             } else null
+            val transducerView = if (contract == "pkg.nxrt.speech.transducer" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                TransducerCapability(io.getInt("sample_rate"), io.getInt("hop"), io.getInt("window"), io.getInt("flush"))
+            } else null
             val ctc = if (contract == "pkg.nxrt.speech.ctc" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -172,14 +178,9 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView)
         }
-        transducer = descriptors.indexOfFirst {
-            it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
-        }.takeIf { it >= 0 }?.let { index ->
-            val io = entries.getJSONObject(index).getJSONObject("availability").getJSONObject("io")
-            TransducerCapability(io.getInt("sample_rate"), io.getInt("hop"), io.getInt("window"), io.getInt("flush"))
-        }
+        transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
         speech = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.encoder_decoder" && it.version == 1 && it.status == "needs_preparation"
         }.takeIf { it >= 0 }?.let { index ->
@@ -283,8 +284,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return TensorStreamModel(::live)
     }
 
-    fun prepareTransducer(): TransducerModel {
-        StreamNative.prepareTransducer(live())
+    fun prepareTransducer(entry: String? = null): TransducerModel {
+        StreamNative.prepareTransducerEntry(live(), entry?.utf8("Transducer entry"))
         return TransducerModel(::live)
     }
 

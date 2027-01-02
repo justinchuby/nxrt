@@ -890,9 +890,11 @@ extern "C" JNIEXPORT jobject JNICALL Java_ai_nxrt_StreamNative_nextTensor(
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareTransducer(JNIEnv *env, jobject, jlong model) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareTransducerEntry(
+    JNIEnv *env, jobject, jlong model, jbyteArray key) {
     guarded<int>(env, [&] {
-        check(env, nxrt_prepare_transducer(reinterpret_cast<NxrtModel *>(model)));
+        check(env, nxrt_prepare_transducer_entry(reinterpret_cast<NxrtModel *>(model),
+                                                 key ? utf8(env, key).c_str() : nullptr));
         return 0;
     });
 }

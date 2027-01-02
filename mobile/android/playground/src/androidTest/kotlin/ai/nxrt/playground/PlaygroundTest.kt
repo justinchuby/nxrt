@@ -140,35 +140,37 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun transducer() {
+    @Test fun transducer() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "transducer")
         val files = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt").map { File(root, it) }
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withTransducer(files, host) { model ->
+                val error = runCatching { model.prepareTransducer("missing-transducer") }.exceptionOrNull()
+                assertTrue(error.toString(), error?.message?.contains("missing-transducer") == true)
+            }
+            context.withTransducer(files, host) { model ->
                 val recognizer = model.prepareTransducer()
                 assertEquals(5120, model.transducer?.hop)
-                runBlocking {
-                    var reference: List<String>? = null
-                    for (size in listOf(1600, 4093)) {
-                        val source = kotlinx.coroutines.flow.flow {
-                            for (name in listOf("zh", "en", "ja")) {
-                                val pcm = context.waveform(null, File(root, "$name.wav")).toFloatArray() + FloatArray(32000)
-                                for (i in pcm.indices step size) emit(pcm.copyOfRange(i, minOf(i + size, pcm.size)))
-                            }
+                var reference: List<String>? = null
+                for (size in listOf(1600, 4093)) {
+                    val source = kotlinx.coroutines.flow.flow {
+                        for (name in listOf("zh", "en", "ja")) {
+                            val pcm = context.waveform(null, File(root, "$name.wav")).toFloatArray() + FloatArray(32000)
+                            for (i in pcm.indices step size) emit(pcm.copyOfRange(i, minOf(i + size, pcm.size)))
                         }
-                        val deltas = mutableListOf<String>()
-                        recognizer.steps(source, 16000, 32000, lineBreakAfter = 30, queueItems = 1).collect {
-                            assertEquals(deltas.size >= 100, it.flushing)
-                            deltas.add(it.delta)
-                        }
-                        assertEquals(103, deltas.size)
-                        if (reference != null) assertEquals(reference, deltas)
-                        val text = deltas.joinToString("")
-                        for (word in listOf("研究", "LIGHT", "看板")) assertTrue(text, text.contains(word))
-                        reference = deltas
                     }
+                    val deltas = mutableListOf<String>()
+                    recognizer.steps(source, 16000, 32000, lineBreakAfter = 30, queueItems = 1).collect {
+                        assertEquals(deltas.size >= 100, it.flushing)
+                        deltas.add(it.delta)
+                    }
+                    assertEquals(103, deltas.size)
+                    if (reference != null) assertEquals(reference, deltas)
+                    val text = deltas.joinToString("")
+                    for (word in listOf("研究", "LIGHT", "看板")) assertTrue(text, text.contains(word))
+                    reference = deltas
                 }
             }
         }
@@ -628,6 +630,21 @@ class PlaygroundTest {
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
         if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
         removeExample(download)
+    }
+
+    @Test fun packageTransducer() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("trUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Transducer fixture", substring = true)
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("1024 MiB").performClick()
+        tap("Inspect model")
+        waitForText("Streaming transducer · first")
+        tap("Streaming transducer · listen")
+        tap("Stream sample")
+        waitForText("Captions complete", 60000)
+        waitForText("BROTHER", substring = true)
+        waitForText("Compute RTF", substring = true)
     }
 
     @Test fun packageCTC() {

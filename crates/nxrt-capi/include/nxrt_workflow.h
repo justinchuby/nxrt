@@ -586,11 +586,20 @@ struct NxrtStatus *nxrt_caption_unit(const struct NxrtCaption *caption,
 void nxrt_release_caption(struct NxrtCaption *caption);
 
 /*
- Prepare all declared transducer programs on one owner.
+ Prepare the default transducer and all of its programs on one owner.
  # Safety
  Exclusively borrow an inspected model on the owner thread.
  */
 struct NxrtStatus *nxrt_prepare_transducer(struct NxrtModel *model);
+
+/*
+ Prepare the transducer selected by its public interface key.
+ A null entry delegates default selection to the workflow resolver.
+ # Safety
+ Exclusively borrow an inspected model on the owner thread and borrow
+ a null or NUL-terminated UTF-8 entry through return.
+ */
+struct NxrtStatus *nxrt_prepare_transducer_entry(struct NxrtModel *model, const char *entry);
 
 /*
  Start fresh at sample zero. A zero blank gap disables line breaks.
