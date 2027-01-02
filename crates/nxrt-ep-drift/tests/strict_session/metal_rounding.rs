@@ -84,9 +84,10 @@ fn division_rounds_before_linked_affine_consumers() -> anyhow::Result<()> {
 fn convolution_regions_preserve_bias_groups_and_shared_outputs() -> anyhow::Result<()> {
     let build = strict_test_builder()?;
     for bias in [false, true] {
-        for (group, mode) in [1, 2]
+        for ((group, mode), standalone) in [1, 2]
             .into_iter()
             .flat_map(|g| ["NOTSET", "SAME_UPPER", "SAME_LOWER", "VALID"].map(|m| (g, m)))
+            .flat_map(|spec| [false, true].map(|standalone| (spec, standalone)))
         {
             let mut graph = Graph::new();
             graph.set_opset_import(String::new(), 29);
@@ -122,9 +123,11 @@ fn convolution_regions_preserve_bias_groups_and_shared_outputs() -> anyhow::Resu
             conv.attributes
                 .insert("group".into(), Attribute::Int(group as i64));
             graph.insert_node(conv);
-            graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(c)], vec![y]));
             graph.add_output(c);
-            graph.add_output(y);
+            if !standalone {
+                graph.insert_node(Node::new(NodeId(1), "Relu", vec![Some(c)], vec![y]));
+                graph.add_output(y);
+            }
             let mut cpu = InferenceSession::from_graph(graph.clone())?;
             let mut metal = build(graph)?;
             let mut data: Vec<_> = (0..x_shape.iter().product())

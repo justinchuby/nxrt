@@ -162,6 +162,7 @@ pub enum ShapeInference {
     /// Conv with explicit spatial axis rules.
     Conv {
         out_channels: usize,
+        same_padding: bool,
         per_axis: Vec<ConvSpatialAxis>,
     },
     /// GroupQueryAttention.
@@ -1047,12 +1048,13 @@ pub(super) fn build_conv(
     node: &Node,
     input_shapes: &[Vec<Option<usize>>],
 ) -> Option<ShapeInference> {
-    let auto_pad = node
-        .attr("auto_pad")
-        .and_then(|a| a.as_str())
-        .unwrap_or("NOTSET");
-    if auto_pad != "NOTSET" {
-        // SAME_UPPER / SAME_LOWER require runtime spatial size — defer to runtime.
+    let auto_pad = match node.attr("auto_pad") {
+        Some(attr) => attr.as_str()?,
+        None => "NOTSET",
+    };
+    if !matches!(auto_pad, "NOTSET" | "VALID" | "SAME_UPPER" | "SAME_LOWER")
+        || (auto_pad != "NOTSET" && node.attr("pads").is_some())
+    {
         return None;
     }
     // input[0]: [N, C_in, d0, d1, ...]
@@ -1068,43 +1070,39 @@ pub(super) fn build_conv(
         .and_then(|w| w.first().copied())
         .flatten()?;
 
-    let kernel_shape: Vec<usize> = node
-        .attr("kernel_shape")
-        .and_then(|a| a.as_ints())
-        .map(|v| v.iter().map(|&x| x as usize).collect())
-        .or_else(|| {
-            // derive from weight shape: weight=[out_ch, in_ch/group, k0, k1, ...]
-            let w = input_shapes.get(1)?;
-            if w.len() == 2 + spatial_dims {
-                // Fail closed: all kernel dims must be static.
-                w[2..].iter().copied().collect::<Option<Vec<usize>>>()
-            } else {
-                None
-            }
-        })?;
-
-    let strides: Vec<usize> = node
-        .attr("strides")
-        .and_then(|a| a.as_ints())
-        .map(|v| v.iter().map(|&x| x as usize).collect())
-        .unwrap_or_else(|| vec![1; spatial_dims]);
-
-    let dilations: Vec<usize> = node
-        .attr("dilations")
-        .and_then(|a| a.as_ints())
-        .map(|v| v.iter().map(|&x| x as usize).collect())
-        .unwrap_or_else(|| vec![1; spatial_dims]);
-
-    let pads: Vec<usize> = node
-        .attr("pads")
-        .and_then(|a| a.as_ints())
-        .map(|v| v.iter().map(|&x| x as usize).collect())
-        .unwrap_or_else(|| vec![0; 2 * spatial_dims]);
+    let kernel_shape: Vec<usize> = if let Some(attr) = node.attr("kernel_shape") {
+        attr.as_ints()?
+            .iter()
+            .map(|&v| usize::try_from(v).ok())
+            .collect::<Option<_>>()?
+    } else {
+        let weights = input_shapes.get(1)?;
+        if weights.len() != 2 + spatial_dims {
+            return None;
+        }
+        weights[2..].iter().copied().collect::<Option<_>>()?
+    };
+    let dimensions = |name: &str, count: usize, default: usize| -> Option<Vec<usize>> {
+        match node.attr(name) {
+            Some(attr) => attr
+                .as_ints()?
+                .iter()
+                .map(|&v| usize::try_from(v).ok())
+                .collect(),
+            None => Some(vec![default; count]),
+        }
+    };
+    let strides = dimensions("strides", spatial_dims, 1)?;
+    let dilations = dimensions("dilations", spatial_dims, 1)?;
+    let pads = dimensions("pads", 2 * spatial_dims, 0)?;
 
     if kernel_shape.len() != spatial_dims
         || strides.len() != spatial_dims
         || dilations.len() != spatial_dims
         || pads.len() != 2 * spatial_dims
+        || kernel_shape.contains(&0)
+        || strides.contains(&0)
+        || dilations.contains(&0)
     {
         return None;
     }
@@ -1121,6 +1119,7 @@ pub(super) fn build_conv(
 
     Some(ShapeInference::Conv {
         out_channels,
+        same_padding: matches!(auto_pad, "SAME_UPPER" | "SAME_LOWER"),
         per_axis,
     })
 }
@@ -2074,29 +2073,49 @@ pub(super) fn infer_shapes(
 
         ShapeInference::Conv {
             out_channels,
+            same_padding,
             per_axis,
         } => {
             if inputs.is_empty() {
                 return Err("Conv: no inputs".into());
             }
             let in_shape = inputs[0].shape;
-            if in_shape.len() < 2 {
-                return Err("Conv: input must have rank ≥2".into());
+            if in_shape.len() != per_axis.len() + 2 {
+                return Err(format!(
+                    "Conv: input rank {} does not match {} spatial rules",
+                    in_shape.len(),
+                    per_axis.len()
+                ));
             }
             let n = in_shape[0];
             let spatial: Vec<usize> = in_shape[2..]
                 .iter()
                 .zip(per_axis)
                 .map(|(&dim, ax)| {
-                    let eff = ax.dilation * (ax.kernel - 1) + 1;
-                    let padded = dim + ax.pad_before + ax.pad_after;
-                    if padded < eff {
+                    if ax.stride == 0 || ax.kernel == 0 || ax.dilation == 0 {
+                        return Err(
+                            "Conv: kernel, stride and dilation must be positive".to_string()
+                        );
+                    }
+                    if *same_padding {
+                        return Ok(dim.div_ceil(ax.stride));
+                    }
+                    let eff = ax
+                        .dilation
+                        .checked_mul(ax.kernel - 1)
+                        .and_then(|v| v.checked_add(1))
+                        .ok_or("Conv: effective kernel exceeds index capacity")?;
+                    let padded = dim
+                        .checked_add(ax.pad_before)
+                        .and_then(|v| v.checked_add(ax.pad_after))
+                        .ok_or("Conv: padded input exceeds index capacity")?;
+                    Ok(if padded < eff {
                         0
                     } else {
                         (padded - eff) / ax.stride + 1
-                    }
+                    })
                 })
-                .collect();
+                .collect::<Result<_, String>>()?;
             let mut out = vec![n, *out_channels];
             out.extend(spatial);
             Ok(vec![out])

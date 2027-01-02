@@ -173,6 +173,7 @@ fn conv_1d_no_padding() {
     let res = infer(
         &ShapeInference::Conv {
             out_channels: 16,
+            same_padding: false,
             per_axis: vec![ConvSpatialAxis {
                 kernel: 3,
                 pad_before: 0,
@@ -202,6 +203,7 @@ fn conv_2d_with_padding() {
     let res = infer(
         &ShapeInference::Conv {
             out_channels: 16,
+            same_padding: false,
             per_axis: vec![rule.clone(), rule],
         },
         &[view(&s, &st)],
@@ -651,4 +653,47 @@ fn a_pooled_buffer_survives_the_run_that_retired_it() {
         "the buffer survived the `Run` boundary but is no longer the one \
              that was retired"
     );
+}
+
+#[test]
+fn conv_auto_padding_uses_live_spatial_extents() {
+    for mode in ["SAME_UPPER", "SAME_LOWER", "VALID"] {
+        let mut node = nxrt_ir::Node::new(nxrt_ir::NodeId(0), "Conv", vec![], vec![]);
+        node.attributes
+            .insert("auto_pad".into(), nxrt_ir::Attribute::String(mode.into()));
+        node.attributes
+            .insert("strides".into(), nxrt_ir::Attribute::Ints(vec![2, 2]));
+        let rule = ShapeInference::for_node(
+            &node,
+            &[
+                vec![None, Some(2), None, None],
+                vec![Some(24), Some(2), Some(4), Some(8)],
+            ],
+            1,
+        );
+        assert!(matches!(rule, ShapeInference::Conv { .. }));
+        for shape in [[1usize, 2, 96, 511], [2, 2, 97, 512]] {
+            let strides = [0i64; 4];
+            let actual = infer(&rule, &[view(&shape, &strides)]).unwrap();
+            let spatial = if mode == "VALID" {
+                vec![(shape[2] - 4) / 2 + 1, (shape[3] - 8) / 2 + 1]
+            } else {
+                vec![shape[2].div_ceil(2), shape[3].div_ceil(2)]
+            };
+            assert_eq!(actual, vec![vec![shape[0], 24, spatial[0], spatial[1]]]);
+        }
+        node.attributes
+            .insert("pads".into(), nxrt_ir::Attribute::Ints(vec![0; 4]));
+        assert!(matches!(
+            ShapeInference::for_node(
+                &node,
+                &[
+                    vec![Some(1), Some(2), Some(96), Some(511)],
+                    vec![Some(24), Some(2), Some(4), Some(8)]
+                ],
+                1
+            ),
+            ShapeInference::Declined { .. }
+        ));
+    }
 }

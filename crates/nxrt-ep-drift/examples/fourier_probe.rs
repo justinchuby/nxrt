@@ -61,7 +61,32 @@ fn main() -> Result<()> {
             )?;
             Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?)
         }
-        other => anyhow::bail!("unsupported provider {other}; choose cpu, metal or metal-plugin"),
+        other if other.starts_with("plugin:") => {
+            let registration = other.trim_start_matches("plugin:");
+            let (registration, options) = if registration == "ane-fp16" {
+                (
+                    "ane",
+                    nxrt_ep_api::abi::PluginSessionOptions::new([(
+                        "ep.ane.allow_fp16_compute".into(),
+                        "1".into(),
+                    )])?,
+                )
+            } else {
+                (registration, Default::default())
+            };
+            let spec = nxrt_session::plugin_interop::NativePluginSpec::host(
+                args[2].clone().into(),
+                Some(registration.into()),
+                registration,
+                registration,
+                options,
+                nxrt_session::plugin_interop::PluginPlacement::AllowCpuFallback,
+            )?;
+            Arc::new(PluginExecutionProvider::new(spec, cpu.clone())?)
+        }
+        other => anyhow::bail!(
+            "unsupported provider {other}; choose cpu, metal, metal-plugin, or plugin:REGISTRATION"
+        ),
     };
     let mut builder = InferenceSession::builder()
         .model(&args[0])
