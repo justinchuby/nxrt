@@ -3601,3 +3601,82 @@ pre-change tokens, boundaries and counters for each mode. Medians over
 six warm requests were 149.85 tokens/s for high and 130.14 for off,
 with first publication at 99.25 and 101.53 ms respectively. The saved
 controls used an earlier backend build, so use these as absolute rates.
+
+### Verification depth, scheduling and sparse reduction order
+
+Use `bd85ceedb`, the same M5 Ultra, Q4_K_M, BF16 MTP and 4,096-token
+Python prefix. Set capacity 4,224, 128 greedy outputs, device loop
+limit four, `NXRT_SPEC_DYNAMIC_K=0`, seeds 42 and 43, and run one
+process per proposal limit. Discard a warmup pair and take the median
+over the four subsequent Inline and Function requests. The ID column
+is the SHA-256 prefix over little-endian u32 output tokens.
+
+| Depth | Calls | Accepted / proposed | Decode tok/s | First ms | Last ms | IDs |
+| ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 1 | 71 | 56 / 71 | 145.95 | 1,841 | 2,711 | 6511de0364 |
+| 2 | 55 | 72 / 109 | 154.69 | 1,833 | 2,656 | 6511de0364 |
+| 3 | 48 | 79 / 140 | 140.33 | 1,851 | 2,757 | 6511de0364 |
+| 4 | 46 | 81 / 181 | 93.39 | 1,855 | 3,215 | 84dbc5d14a |
+
+A local greedy scheduling trial compared the existing warmed widths
+{1, 2} or {1, 3}. Time each cycle from selection through state repair,
+before publication. Use the first two samples per width to initialize
+its cost to their minimum. Update with weight 0.2 and clip each new
+sample to 1.5 times the estimate. For each position reached through the
+first rejection, decay successes and trials by 0.94 before adding the
+observation, then estimate conditional acceptance as (successes + 1) /
+(trials + 2). Score by cumulative expected yield divided by measured
+cost as above. Require a 2% advantage to switch, probing widths after
+16 unused cycles. Exclude cooldown from this prototype.
+
+The two limits measured 154.80 and 146.57 tokens/s. Greedy IDs matched
+ordinary decoding. With limit two the four warm requests used 55, 62,
+55 and 57 verification steps. Limit three used 62 each time. The
+0.11 tokens/s difference from fixed two gives little evidence of a
+speedup. Timing-dependent block sizes also change random draw order
+for sampled decoding. Keep the existing deterministic controller
+and the strict publication comparison in the benchmark.
+
+At depth four, five query rows entered sparse prefill. The first
+difference was token 49 (newline ID 198 in place of 567). Repeating
+with the plugin preceding grouped compaction gave the same IDs and
+acceptance trace as the depth-four control. The discontinuity also
+matches the earlier multi-row failure at `34ad30b86`.
+
+Keep the decode split and merge order through 16 sparse query rows.
+A split owns one head and one query, so threadgroup memory is unchanged.
+The extra global partial storage compared with prefill is
+`queries × heads × splits × (value_width + 4) × 4` bytes. At 16 rows,
+16 heads, 32 splits and width 256 this is 8.125 MiB. Retain prefill for
+larger windows. The test compares the first head of the first query
+bitwise with single-row decode through 16 rows and checks all rows
+against an independent FP32 calculation, including 17-row prefill.
+
+With just this change, fixed four returned `6511de0364` and accepted
+86 of 155 proposals over 41 calls. Decode reached 127.54 tokens/s
+(+36.6%), first publication 1,981 ms and last publication 2,976 ms.
+The slower first publication and changed continuation limit what the
+rate says about individual kernels. Compare the full requests. With
+Metal timing and only seed 42 the candidate reached 133.24 tokens/s.
+The fastest measured fixed width on this input remained two.
+
+The debug Metal replay suite ran five timed executions per arm.
+Across 36 sparse fixtures, median synchronous execution time was
+456 µs enabled, 1,368 µs with DriftSparseIndices disabled and 452 µs
+on reload. Individual enabled/disabled ratios ranged from 0.10 to
+1.09, including regressions on some fixtures. This comparison switches
+the entire fusion, independently of the row cutoff experiment.
+
+With seed 42, device loop limit seven and two warm requests per
+depth, both fixed five and fixed seven matched the full 128-token
+ordinary sequence. Five took 40 calls (87 of 188 proposals accepted)
+at 122.00 tokens/s. Seven took 38 calls (89 of 242 accepted) at
+106.79 tokens/s. Extending the window improved consistency here.
+It does not justify selecting a wider default.
+
+Repeat the preceding 96-token chat with fixed four and loop limit
+four. High measured 105.60 tokens/s and off 121.86, with first
+publication at 98.64 and 100.30 ms. Inline and Function matched IDs,
+publication sizes and proposal counters within each of the three
+seeds per mode. These sampled continuations have different schedules
+from the earlier adaptive measurements.

@@ -8,12 +8,15 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
     for depth in [12, 100, 260] {
         check_sparse_indices(depth, 1024, 513, &[1, 3, 4])?;
     }
+    // Cross the old four-row cutoff and the split/prefill boundary
+    // with aligned packed readers and a partial final key group.
+    check_sparse_indices(128, 1024, 513, &[1, 5, 16, 17])?;
     // Exercise the 32-split merge with a partial last SIMD group.
     // Row three has no valid keys and row zero must match single decode.
     check_sparse_indices(132, 2048, 1024, &[1, 4])?;
     // Uneven bitmap ranges, a partially populated final word, and a
     // sparse domain exceeding the word-scan budget.
-    check_sparse_indices(256, 4224, 2051, &[1, 2, 3, 4, 6])?;
+    check_sparse_indices(256, 4224, 2051, &[1, 2, 3, 4, 5, 6])?;
     check_sparse_indices(256, 16_384, 2052, &[1, 2, 3, 4, 6])?;
     check_sparse_indices(256, 16_383, 2052, &[1, 4])?;
     check_sparse_indices(256, 16_384, 127, &[1, 4])
@@ -486,7 +489,7 @@ fn sparse_case(
         // that the verifier preserves the single-row reduction bit for bit.
         if queries == 1 {
             first_row.extend(actual[..depth].iter().map(|x| x.to_bits()));
-        } else if queries <= 4 {
+        } else if queries <= 16 {
             assert!(
                 actual[..depth]
                     .iter()
@@ -495,7 +498,7 @@ fn sparse_case(
                 "first sparse row changed with {queries} queries"
             );
         }
-        let tol = if queries > 4 && tensor_ops {
+        let tol = if queries > 16 && tensor_ops {
             2e-3
         } else {
             1e-4
