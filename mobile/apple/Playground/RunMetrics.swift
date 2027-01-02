@@ -61,6 +61,18 @@ struct RunMemory: Encodable {
     """
   }
 
+  func workflowSummary(afterClose: ProcessMemory) -> String {
+    func checkpoints(_ key: KeyPath<ProcessMemory, UInt64?>) -> String {
+      "before \(size(beforeLoad[keyPath: key])) · prepared \(size(afterLoad[keyPath: key]))"
+        + " · returned \(size(afterRuns.last?[keyPath: key])) · closed \(size(afterClose[keyPath: key]))"
+    }
+    return """
+    Process RSS · \(checkpoints(\.residentBytes))
+    Physical footprint · \(checkpoints(\.physicalFootprintBytes))
+    Process lifetime peak RSS · \(size(beforeLoad.lifetimePeakResidentBytes)) → \(size(afterClose.lifetimePeakResidentBytes))
+    """
+  }
+
   var loadSummary: String {
     """
     Physical footprint · before \(size(beforeLoad.physicalFootprintBytes)) · loaded \(size(afterLoad.physicalFootprintBytes))

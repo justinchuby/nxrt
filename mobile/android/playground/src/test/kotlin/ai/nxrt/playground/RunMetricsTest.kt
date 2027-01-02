@@ -17,6 +17,13 @@ class RunMetricsTest {
         assertEquals("incomplete", base.assessment(listOf(base, base, missing)))
     }
 
+    @Test fun workflowMemoryCheckpoints() {
+        val memory = RunMemory(ProcessMemory(100, 900), ProcessMemory(null, null), listOf(ProcessMemory(300, 900)))
+        val text = memory.workflowSummary(ProcessMemory(120, 900))
+        assertTrue(text.contains("before 100 B · prepared unavailable · returned 300 B · closed 120 B"))
+        assertTrue(text.contains("Process lifetime peak RSS · 900 B → 900 B"))
+    }
+
     @Test fun unavailablePlanIsDistinctFromZero() {
         val sample = ProcessMemory(null, null)
         val memory = RunMemory(sample, sample, listOf(sample))

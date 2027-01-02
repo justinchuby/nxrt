@@ -302,6 +302,18 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertEqual(timing.realTimeFactor, 0.5, accuracy: 1e-12)
   }
 
+  func testWorkflowMemoryCheckpoints() {
+    let before = ProcessMemory(residentBytes: 100, lifetimePeakResidentBytes: 900)
+    let prepared = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
+    let returned = ProcessMemory(residentBytes: 300, lifetimePeakResidentBytes: 900)
+    let closed = ProcessMemory(residentBytes: 120, lifetimePeakResidentBytes: 900)
+    let report = RunMemory(beforeLoad: before, afterLoad: prepared, afterRuns: [returned])
+    let text = report.workflowSummary(afterClose: closed)
+    XCTAssertTrue(text.contains("before 100 B · prepared unavailable · returned 300 B · closed 120 B"))
+    XCTAssertTrue(text.contains("Physical footprint · before unavailable"))
+    XCTAssertTrue(text.contains("Process lifetime peak RSS · 900 B → 900 B"))
+  }
+
   func testMissingCountersAndEarlierPeak() throws {
     let missing = ProcessMemory(residentBytes: nil, lifetimePeakResidentBytes: nil)
     let sample = ProcessMemory(residentBytes: 1024, lifetimePeakResidentBytes: 8192)

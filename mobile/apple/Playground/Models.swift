@@ -1728,8 +1728,10 @@ private struct WorkflowEditor: View {
       let payload = estimate
       Text(payload.summary).font(.footnote).accessibilityIdentifier("workflowPayload")
       if requested.isEmpty { Text("Select at least one output.").font(.footnote) }
-      Button("Run tensor workflow") { start { try await run() } }
-        .disabled(requested.isEmpty || payload.blocked)
+      Group {
+        Button("Run tensor workflow") { start { try await run(measure: false) } }
+        Button("Run with memory checks") { start { try await run(measure: true) } }
+      }.disabled(requested.isEmpty || payload.blocked)
       if !result.isEmpty {
         Text(result).font(.system(.footnote, design: .monospaced))
           .textSelection(.enabled).accessibilityIdentifier("workflowResult")
@@ -1740,20 +1742,33 @@ private struct WorkflowEditor: View {
     }
   }
 
-  @MainActor private func run() async throws {
+  @MainActor private func run(measure: Bool) async throws {
     result = ""
     let inputs = try form.feeds(edits, sizes, media: media)
     let names = requested
-    try await Model.withInspected(entry.open(), maxLoadBytes: limit, admission: admission) { owner in
+    let before = measure ? ProcessMemory.read() : nil
+    let (text, memory) = try await Model.withInspected(entry.open(), maxLoadBytes: limit, admission: admission) {
+      owner -> (String, RunMemory?) in
       let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,
                                                  version: descriptor.version)
+      let prepared = measure ? ProcessMemory.read() : nil
       let outputs = try await model.run(inputs, outputs: names)
       try Task.checkCancellation()
-      result = try names.map { name in
+      let returned = measure ? ProcessMemory.read() : nil
+      let preview = try names.map { name in
         guard let value = outputs[name] else { throw LabError("Missing workflow output \(name). Inspect the package again.") }
         let preview = EditorType(rawValue: value.dataType)?.preview(value.bytes) ?? "\(value.bytes.count) bytes"
         return "\(name) \(value.shape) · \(preview)"
       }.joined(separator: "\n")
+      let inputBytes = inputs.values.reduce(0) { $0 + $1.bytes.count }
+      let outputBytes = outputs.values.reduce(0) { $0 + $1.bytes.count }
+      let text = "\(preview)\nActual tensors · inputs \(inputBytes) B · outputs \(outputBytes) B"
+      if let before, let prepared, let returned {
+        return (text, RunMemory(beforeLoad: before, afterLoad: prepared, afterRuns: [returned]))
+      }
+      return (text, nil)
     }
+    try Task.checkCancellation()
+    result = text + (memory.map { "\n" + $0.workflowSummary(afterClose: .read()) } ?? "")
   }
 }

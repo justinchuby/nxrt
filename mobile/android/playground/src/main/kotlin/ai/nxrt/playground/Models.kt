@@ -1624,7 +1624,7 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
     }
     Text(payload.summary, Modifier.testTag("workflowPayload"), style = MaterialTheme.typography.bodySmall)
     if (names.isEmpty()) Text("Select at least one output.", style = MaterialTheme.typography.bodySmall)
-    Button({
+    fun runWorkflow(measure: Boolean) {
         result = ""
         val values = edits.toMap()
         val dims = sizes.toMap()
@@ -1632,17 +1632,33 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
         start {
             result = withContext(Dispatchers.IO) {
                 val inputs = form.feeds(values, dims, attached)
-                ai.nxrt.Model.withInspected(slot.open().absolutePath, limit, host) { owner ->
+                val before = if (measure) ProcessMemory.read() else null
+                val (text, memory) = ai.nxrt.Model.withInspected(slot.open().absolutePath, limit, host) { owner ->
                     val model = owner.prepareTensors(item.entry, item.contract, item.version)
+                    val prepared = if (measure) ProcessMemory.read() else null
                     val outputs = model.run(inputs, names)
-                    names.joinToString("\n") { name ->
+                    currentCoroutineContext().ensureActive()
+                    val returned = if (measure) ProcessMemory.read() else null
+                    val preview = names.joinToString("\n") { name ->
                         val value = outputs.getValue(name)
                         val preview = EditorType.from(value.dtype)?.preview(value.data) ?: "${value.data.size} bytes"
                         "$name ${value.shape.contentToString()} · $preview"
                     }
+                    val inputBytes = inputs.values.sumOf { it.data.size.toLong() }
+                    val outputBytes = outputs.values.sumOf { it.data.size.toLong() }
+                    val text = "$preview\nActual tensors · inputs $inputBytes B · outputs $outputBytes B"
+                    val memory = if (before != null && prepared != null && returned != null) {
+                        RunMemory(before, prepared, listOf(returned))
+                    } else null
+                    text to memory
                 }
+                currentCoroutineContext().ensureActive()
+                if (memory == null) text else text + "\n" + memory.workflowSummary(ProcessMemory.read())
             }
         }
-    }, enabled = idle && names.isNotEmpty() && !payload.blocked) { Text("Run tensor workflow") }
+    }
+    val ready = idle && names.isNotEmpty() && !payload.blocked
+    Button({ runWorkflow(false) }, enabled = ready) { Text("Run tensor workflow") }
+    OutlinedButton({ runWorkflow(true) }, enabled = ready) { Text("Run with memory checks") }
     if (result.isNotEmpty()) Text(result, Modifier.testTag("workflowResult"))
 }
