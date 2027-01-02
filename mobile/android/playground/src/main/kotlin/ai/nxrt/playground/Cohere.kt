@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubInstaller
-import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.CaptionWindow
 import ai.nxrt.Model
@@ -39,16 +38,13 @@ private suspend fun Context.samples(): List<File> {
     }
 }
 
-internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File, host: ConcurrencyLimiter,
-                                           sample: Boolean, stop: Deferred<Unit>, timeline: (String) -> Unit, ready: () -> Unit,
-                                           update: (String, String) -> Unit) {
-    withContext(Dispatchers.IO) {
-        val assets = CatalogFiles("nanoFeatures", selection).open(root)
-        val audio = if (sample) samples() else null
-        Stage.withDocument("nanoFeatures/paired.json", assets, 600_000_000, host) { owner ->
-            captions(owner, null, audio, stop, timeline, ready, update)
-        }
-    }
+internal fun CaptionPlan.Companion.nano(selection: HubSelection, root: File) = CaptionPlan(
+    "Continuous captions · Cohere Transcribe 2 Nano",
+    "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified).",
+    "Stream three languages", null, { samples() },
+) { host, body ->
+    val files = withContext(Dispatchers.IO) { CatalogFiles("nanoFeatures", selection).open(root) }
+    Stage.withDocument("nanoFeatures/paired.json", files, 600_000_000, host, body = body)
 }
 
 internal suspend fun utteranceCaptions(owner: Model, entry: String?, source: Flow<FloatArray>,

@@ -4,13 +4,16 @@ import NXRT
 import NXRTWorkflow
 import NXRTHub
 
-struct Cohere {
-  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
-                  timeline: @MainActor @Sendable (String) -> Void,
-                  ready: SpeechStream.Ready, update: @escaping TransducerCaptions.Update) async throws {
-    let assets = try CatalogFiles("nanoFeatures", selection).open(in: root)
-    var audio: [Float] = []
-    if sample {
+extension CaptionPlan {
+  static func nano(_ selection: HubSelection, _ root: URL) -> Self {
+    Self(title: "Continuous captions · Cohere Transcribe 2 Nano",
+         help: "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified).",
+         limit: 600_000_000, source: .staged {
+      let assets = try CatalogFiles("nanoFeatures", selection).open(in: root)
+      let metadata = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
+      return try Stage.assemble(metadata, files: assets)
+    }, sampleAudio: {
+      var audio: [Float] = []
       let pins = try HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
       let folder = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
       for pin in try CatalogFiles("starlingEncoder", pins).samples {
@@ -19,12 +22,8 @@ struct Cohere {
         else { file = try await pin.download(to: folder) }
         audio += try Speech.waveform(file, maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
       }
-    }
-    let metadata = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
-    let directory = try Stage.assemble(metadata, files: assets)
-    defer { try? FileManager.default.removeItem(at: directory) }
-    try await LiveCaptions.run(directory, limit: 600_000_000, admission: admission,
-                                    audio: sample ? audio : nil, timeline: timeline, ready: ready, update: update)
+      return audio
+    })
   }
 }
 
