@@ -519,7 +519,7 @@ jobs:
         with:
           persist-credentials: false
           submodules: recursive
-          fetch-depth: 2
+          fetch-depth: 0
       # The Rust toolchain is pinned in rust-toolchain.toml so a runner image
       # rolling forward cannot turn `-D warnings` red with no commit to blame,
       # and so a contributor sees the same lints CI does. The cache key still
