@@ -209,9 +209,11 @@ class HubArtifact private constructor(val descriptor: String, private val maxByt
             report.getString("explanation"))
     }
 
-    // Rust derives the basename from the digest. URL.equals could perform a DNS lookup.
-    internal fun samePin(other: HubArtifact) = url.toExternalForm() == other.url.toExternalForm() &&
-        bytes == other.bytes && basename == other.basename
+    /** Credential-free identity. Use URL text so equality never performs DNS lookups. */
+    data class Identity internal constructor(val url: String, val bytes: Long, private val basename: String)
+
+    // Rust derives the content-addressed basename from the pin's digest.
+    val identity = Identity(url.toExternalForm(), bytes, basename)
 
     /** For existence checks or deletion. Call open before use. */
     fun file(directory: File) = File(directory, basename)

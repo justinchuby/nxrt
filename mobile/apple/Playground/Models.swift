@@ -18,7 +18,13 @@ struct LabError: LocalizedError {
 private struct Entry: Identifiable, Sendable {
   let id: URL
   let label: String
-  let source: URL?
+  let identities: [HubArtifact.Identity]
+  var source: URL? { identities.first?.url }
+
+  func matches(_ scenario: Scenario) -> Bool {
+    guard let files = scenario.files else { return false }
+    return identities == files.map(\.identity)
+  }
   var assembled = false
   var packaged = false
 
@@ -70,9 +76,16 @@ private enum Library {
       let name = root.lastPathComponent
       let suffix = name.suffix(6)
       do {
-        let plan = try storedPlan(in: root)
+        let selection = try Library.selection(in: root)
+        let plan = selection?.files.first
         let file = plan?.file(in: root) ?? localFile(in: root)
-        let size = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+        let size: String
+        if let selection, selection.files.count > 1 {
+          size = "\(selection.files.count) files · \(selection.bytes) bytes"
+        } else {
+          let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
+          size = "\(bytes) bytes"
+        }
         let title = plan?.url.lastPathComponent
           ?? (try? String(contentsOf: root.appendingPathComponent("title"), encoding: .utf8)) ?? "Local ONNX"
         let saved = root.appendingPathComponent(groupRecord)
@@ -81,11 +94,11 @@ private enum Library {
            (try? HubGroup.open(descriptor: data, in: root, maxBytes: HubInstaller.ceiling)) != nil {
           try fm.moveItem(at: pending, to: saved)
         }
-        entries.append(Entry(id: root, label: "\(title) · \(size) bytes · \(suffix)", source: plan?.url,
+        entries.append(Entry(id: root, label: "\(title) · \(size) · \(suffix)", identities: selection?.identities ?? [],
                              assembled: fm.fileExists(atPath: saved.path),
                              packaged: file.pathExtension.lowercased() == "nxrtpackage"))
       } catch {
-        entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", source: nil))
+        entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", identities: []))
       }
     }
     return entries.sorted { $0.label < $1.label }
@@ -151,8 +164,9 @@ private enum Library {
   }
 
   static func install(hub: HubArtifact, companions: [HubArtifact], progress: Progress, budget: UInt64) async throws -> URL {
-    if try await entries().contains(where: { $0.source == hub.url }) {
-      throw LabError("This revision is already installed. Select it from the library.")
+    let pins = ([hub] + companions).map(\.identity)
+    if try await entries().contains(where: { $0.identities == pins }) {
+      throw LabError("This file selection is already installed. Select it from the library.")
     }
     return try await playgroundDownloads.install(hub, companions: companions, progress: progress, budget: budget)
   }
@@ -428,7 +442,7 @@ struct Models: View {
       Form {
         if let scenario {
           let current = selected.flatMap { item in
-            Scenario.allCases.first { $0.source == item.source }
+            Scenario.allCases.first(where: item.matches)
           } ?? scenario
           Section {
             Label(current.rawValue, systemImage: current.symbol)
@@ -475,7 +489,7 @@ struct Models: View {
             if let selected {
               library(selected)
             } else if let scenario {
-              if scenario.source == nil {
+              if scenario.files == nil {
                 Text("This model is unavailable in this build.")
               } else {
                 catalog
@@ -592,8 +606,8 @@ struct Models: View {
             if let selected, !items.contains(where: { $0.id == selected.id }) {
               select(nil)
             }
-            if selected == nil, let url = scenario?.source {
-              select(items.first { $0.source == url })
+            if selected == nil, let scenario {
+              select(items.first { $0.matches(scenario) })
             }
           }
           await updateBudget()
@@ -898,34 +912,35 @@ struct Models: View {
         }.disabled(modelLimit < starling.bytes)
       }
     }
-    if scenario == nil || scenario == .voice, let voice = Synthesis.pins {
+    if scenario == nil || scenario == .voice, let files = Scenario.voice.files {
+      let bytes = files.reduce(UInt64(0)) { $0 + $1.bytes }
       Section("Text to speech · English") {
         Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
         Link("Review MMS voice license", destination: URL(string: "https://huggingface.co/facebook/mms-tts-eng")!)
-        if modelLimit < voice.model.bytes + voice.vocab.bytes {
+        if modelLimit < bytes {
           raiseLimit(256)
         }
         Button("Download MMS voice") {
-          start { try await download(voice.model, companions: [voice.vocab]) }
-        }.disabled(modelLimit < voice.model.bytes + voice.vocab.bytes)
+          start { try await download(files[0], companions: Array(files.dropFirst())) }
+        }.disabled(modelLimit < bytes)
       }
     }
-    if scenario == nil || scenario == .decision, let decision = Decision.pins {
+    if scenario == nil || scenario == .decision, let files = Scenario.decision.files {
       Section("Decision · English") {
         Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
         Link("Review MobileBERT model card", destination: URL(string: "https://huggingface.co/Xenova/mobilebert-uncased-mnli")!)
         Button("Download MobileBERT") {
-          start { try await download(decision.model, companions: [decision.tokenizer]) }
+          start { try await download(files[0], companions: Array(files.dropFirst())) }
         }
       }
     }
-    if scenario == nil || scenario == .story, let stories = Stories.pins {
+    if scenario == nil || scenario == .story, let files = Scenario.story.files {
       Section("Story completion") {
         Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
         Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
         Button("Download TinyStories") {
           start {
-            try await download(stories.model, companions: [stories.tokenizer])
+            try await download(files[0], companions: Array(files.dropFirst()))
           }
         }
       }
@@ -977,7 +992,7 @@ struct Models: View {
     pending = try await playgroundDownloads.list()
     entries = items
     if let scenario {
-      select(scenario.source.flatMap { url in items.first { $0.source == url } })
+      select(items.first { $0.matches(scenario) })
     } else {
       select(items.first { $0.id == preferred } ?? items.first)
     }
@@ -1025,8 +1040,7 @@ struct Models: View {
   }
 
   private var openTicket: ((String) -> Void)? {
-    guard let decision = Decision.pins,
-          let destination = entries?.first(where: { $0.source == decision.model.url }) else { return nil }
+    guard let destination = entries?.first(where: { $0.matches(.decision) }) else { return nil }
     return { text in
       select(destination)
       ticket = text
@@ -1034,8 +1048,7 @@ struct Models: View {
   }
 
   private var openStory: ((String) -> Void)? {
-    guard let stories = Stories.pins,
-          let destination = entries?.first(where: { $0.source == stories.model.url }) else { return nil }
+    guard let destination = entries?.first(where: { $0.matches(.story) }) else { return nil }
     return { text in
       select(destination)
       storyPrompt = text
@@ -1043,18 +1056,18 @@ struct Models: View {
   }
 
   @ViewBuilder private func library(_ entry: Entry) -> some View {
-    if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.source == $0.files[0].url }) {
+    if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.identities == $0.identities }) {
       if modelLimit < captions.bytes {
         raiseLimit(1024)
       } else {
-        let plan: CaptionPlan = entry.source == CaptionLab.nano?.files.first?.url
+        let plan: CaptionPlan = entry.matches(.captions)
           ? .nano(captions, entry.id) : .starling(captions, entry.id)
         CaptionLab(plan: plan, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }
-    if let voice = Synthesis.pins, entry.source == voice.model.url {
-      if modelLimit < voice.model.bytes {
+    if let voice = Synthesis.pins, entry.matches(.voice) {
+      if modelLimit < voice.model.bytes + voice.vocab.bytes {
         raiseLimit(256)
       } else {
         SynthesisLab(capability: nil, render: { text in
@@ -1063,11 +1076,11 @@ struct Models: View {
           .id(entry.id)
       }
     }
-    if let decision = Decision.pins, entry.source == decision.model.url {
+    if let decision = Decision.pins, entry.matches(.decision) {
       DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) }, ticket: $ticket)
         .id(entry.id)
     }
-    if let stories = Stories.pins, entry.source == stories.model.url {
+    if let stories = Stories.pins, entry.matches(.story) {
       Text("Story limit · \(Stories.maxRows) rows")
         .font(.footnote).accessibilityIdentifier("storyCapacity")
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
@@ -1195,19 +1208,19 @@ struct Models: View {
         }
       }
     }
-    if let pin = SpeechLab.pin, entry.source == pin.url {
+    if let pin = SpeechLab.pin, entry.identities == [pin.identity] {
       SpeechLab(source: .catalog(pin, entry.id), admission: admission, openTicket: openTicket, openStory: openStory,
                 start: { useModel(entry, $0) }, control: $speechControl)
     }
-    if let pin = KolamLab.pin, entry.source == pin.url {
+    if let pin = KolamLab.pin, entry.identities == [pin.identity] {
       KolamLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
         .id(entry.id)
     }
-    if let pin = SegmentLab.pin, entry.source == pin.url {
+    if let pin = SegmentLab.pin, entry.identities == [pin.identity] {
       SegmentLab(source: .catalog(pin, entry.id), admission: admission, start: { useModel(entry, $0) })
         .id(entry.id)
     }
-    if let pin = PhotoLab.pin, entry.source == pin.url {
+    if let pin = PhotoLab.pin, entry.identities == [pin.identity] {
       PhotoLab(source: .catalog(pin, entry.id), admission: admission, openStory: openStory,
                start: { useModel(entry, $0) }, capturing: $capturing)
     }

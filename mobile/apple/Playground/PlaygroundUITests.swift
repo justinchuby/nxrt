@@ -531,6 +531,7 @@ extension PlaygroundUITests {
 
   @MainActor
   func testStoryInputs() throws {
+    continueAfterFailure = false
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
@@ -541,10 +542,14 @@ extension PlaygroundUITests {
     func tap(_ title: String, afterDownload: Bool = false) throws {
       let button = app.buttons[title]
       if afterDownload {
-        XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 90), app.debugDescription)
+        XCTAssertTrue(app.buttons["Add model"].waitForExistence(timeout: 90), app.debugDescription)
       }
-      if !button.waitForExistence(timeout: 2) || !button.isHittable { app.swipeUp() }
-      guard button.waitForExistence(timeout: 10) else { return XCTFail(app.debugDescription) }
+      for _ in 0..<6 {
+        if button.waitForExistence(timeout: 1), button.isHittable { break }
+        if button.exists && button.frame.minY < app.frame.minY + 80 { app.swipeDown() }
+        else { app.swipeUp() }
+      }
+      guard button.isHittable else { return XCTFail("Could not reach \(title). " + app.debugDescription) }
       button.tap()
     }
     func generate(_ prompt: String) throws {
@@ -583,6 +588,50 @@ extension PlaygroundUITests {
       try tap("Delete from Models")
     }
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5))
+  }
+
+  @MainActor
+  func testStoryCompanions() throws {
+    let app = XCUIApplication()
+    app.launchArguments += ["-initialHubLink", "https://huggingface.co/onnx-community/TinyStories-1M-ONNX/blob/b873615e9ceb8f2cdb6c14a90641c99052fa4a7f/onnx/model_quantized.onnx"]
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    guard app.buttons["Check Hub file"].waitForExistence(timeout: 8) else {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Use an empty library.")
+      return XCTFail(app.debugDescription)
+    }
+    app.buttons["Check Hub file"].tap()
+    try reviewHubFile(app).tap()
+    XCTAssertTrue(app.buttons["Library (1)"].waitForExistence(timeout: 60), app.debugDescription)
+    XCTAssertFalse(app.staticTexts["storyCapacity"].exists)
+    app.tabBars.buttons["Explore"].tap()
+    let story = app.buttons["Write a story"]
+    if !story.isHittable { app.swipeUp() }
+    story.tap()
+    let download = app.buttons["Download TinyStories"]
+    XCTAssertTrue(download.waitForExistence(timeout: 8), app.debugDescription)
+    download.tap()
+    let generate = app.buttons["Generate story"]
+    XCTAssertTrue(generate.waitForExistence(timeout: 90), app.debugDescription)
+    generate.tap()
+    let result = app.staticTexts["story"]
+    XCTAssertTrue(result.waitForExistence(timeout: 45), app.debugDescription)
+    XCTAssertTrue(result.label.hasPrefix("Once upon a time, there was a little girl"))
+    app.tabBars.buttons["Models"].tap()
+    guard app.buttons["Library (2)"].waitForExistence(timeout: 8) else { return XCTFail(app.debugDescription) }
+    app.buttons["Library (2)"].tap()
+    let complete = app.buttons.matching(NSPredicate(format: "label CONTAINS %@", "2 files · 16002498 bytes")).firstMatch
+    XCTAssertTrue(complete.waitForExistence(timeout: 5), app.debugDescription)
+    complete.tap()
+    XCTAssertTrue(app.staticTexts["storyCapacity"].waitForExistence(timeout: 8))
+    let remove = app.buttons["Delete from Models"]
+    if !remove.isHittable { app.swipeUp() }
+    remove.tap()
+    XCTAssertTrue(app.buttons["Library (1)"].waitForExistence(timeout: 8))
+    XCTAssertFalse(app.staticTexts["storyCapacity"].exists)
+    XCTAssertTrue(remove.waitForExistence(timeout: 8))
+    remove.tap()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 8))
   }
 
   @MainActor

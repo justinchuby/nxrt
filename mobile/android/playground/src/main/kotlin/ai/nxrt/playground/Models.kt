@@ -92,7 +92,8 @@ private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsW
 private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage"))
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
-private data class Entry(val root: File, val label: String = "", val source: String? = null, val assembled: Boolean = false, val packaged: Boolean = false) {
+private data class Entry(val root: File, val label: String = "", val identities: List<HubArtifact.Identity> = emptyList(), val assembled: Boolean = false, val packaged: Boolean = false) {
+    val source: String? get() = identities.firstOrNull()?.url
     fun storedPlan(): HubArtifact? = selection()?.files?.first()
 
     private fun selection(): HubSelection? = HubSelection.installed(root, HubInstaller.ceiling)
@@ -114,7 +115,8 @@ private class Library(private val context: Context) {
     fun entries(): List<Entry> = synchronized(ModelStore) {
         ModelStore.roots(directory).map { root ->
             runCatching {
-                val plan = Entry(root).storedPlan()
+                val selection = HubSelection.installed(root, HubInstaller.ceiling)
+                val plan = selection?.files?.first()
                 val name = if (plan != null) plan.url.path.substringAfterLast('/') else {
                     val title = File(root, "title")
                     if (title.isFile) title.readText() else "Local ONNX"
@@ -127,7 +129,9 @@ private class Library(private val context: Context) {
                     runCatching { HubGroup.open(pending.readText(), root, HubInstaller.ceiling) }.isSuccess) {
                     Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 }
-                Entry(root, "$name · ${payload.length()} bytes · ${root.name.takeLast(6)}", plan?.url?.toString(), saved.isFile,
+                val size = if (selection != null && selection.files.size > 1)
+                    "${selection.files.size} files · ${selection.bytes} bytes" else "${payload.length()} bytes"
+                Entry(root, "$name · $size · ${root.name.takeLast(6)}", selection?.identities.orEmpty(), saved.isFile,
                     payload.extension.equals("nxrtpackage", true))
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
         }.sortedBy { it.label }
@@ -186,8 +190,9 @@ private class Library(private val context: Context) {
             "This example is already installed. Select it from the library."
         }
         if (plan != null) {
-            check(entries().none { it.source == plan.url.toString() }) {
-                "This revision is already installed. Select it from the library."
+            val pins = (listOf(plan) + companions).map { it.identity }
+            check(entries().none { it.identities == pins }) {
+                "This file selection is already installed. Select it from the library."
             }
             try {
                 return@withContext downloads.install(plan, companions, budget) { done, total -> transfer.value = done to total }
@@ -431,7 +436,7 @@ private class Demo(
     val linkLabel: String? = null,
     val link: String? = null
 ) {
-    val source = files.first().url.toString()
+    val identities = files.map { it.identity }
     val bytes = files.sumOf { it.bytes }
     val requiredMiB = modelLimitsMiB.first { bytes <= it * 1048576L }
 }
@@ -527,7 +532,9 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 "Review Starling model and samples", "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")
         )
     }
-    val requested = scene?.let { task -> demos.single { it.scene == task } }
+    val byScene = remember(demos) { demos.filter { it.scene != null }.associateBy { it.scene } }
+    fun demoFor(task: Scene) = byScene.getValue(task)
+    val requested = scene?.let(::demoFor)
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
     var source by remember { mutableStateOf(Source.Link) }
@@ -604,7 +611,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         val items = withContext(Dispatchers.IO) { library.entries() }
         pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
-        select(if (requested != null) items.find { it.source == requested.source }
+        select(if (requested != null) items.find { it.identities == requested.identities }
             else items.find { it.root == preferred } ?: items.firstOrNull())
     }
 
@@ -851,7 +858,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         message?.let { Text(it, Modifier.testTag("model-error"), color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
-        val unfinished = pending.filter { requested == null || it.files.firstOrNull()?.url?.toString() == requested.source }
+        val unfinished = pending.filter { requested == null || it.selection?.identities == requested.identities }
         if (requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
             LimitPrompt(requested, modelLimit, idle) { modelLimit = requested.requiredMiB * 1048576L }
             if (selectedEntry != null) return@Column
@@ -889,7 +896,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
-            listOf(nano, starling).firstOrNull { slot.source == it.files.first().url.toString() }?.let { captions ->
+            listOf(nano, starling).firstOrNull { slot.identities == it.identities }?.let { captions ->
                 if (modelLimit < captions.bytes) Text("Choose 1024 MiB or higher to run captions.")
                 else key(slot.root) {
                     val plan = if (captions == nano) CaptionPlan.Nano(captions, slot.root)
@@ -897,44 +904,44 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     CaptionLab(plan, lifecycle, idle) { useModel(slot, it) }
                 }
             }
-            if (slot.source == voice.model.url.toString()) {
-                if (modelLimit < voice.model.bytes) {
+            if (slot.identities == demoFor(Scene.Voice).identities) {
+                if (modelLimit < demoFor(Scene.Voice).bytes) {
                     Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
                 } else {
                     key(slot.root) { SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }) { useModel(slot, it) } }
                 }
             }
-            if (slot.source == decision.model.url.toString()) {
+            if (slot.identities == demoFor(Scene.Decision).identities) {
                 key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle, ticket, { ticket = it }) { useModel(slot, it) } }
             }
-            if (slot.source == stories.model.url.toString()) {
+            if (slot.identities == demoFor(Scene.Story).identities) {
                 key(slot.root) {
                     Text("Story limit · ${Stories.maxRows} rows")
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }
-            val openStory: ((String) -> Unit)? = items.find { requested == null && it.source == stories.model.url.toString() }?.let { destination ->
+            val openStory: ((String) -> Unit)? = items.find { requested == null && it.identities == demoFor(Scene.Story).identities }?.let { destination ->
                 { text ->
                     select(destination)
                     storyPrompt = text
                 }
             }
-            val openTicket: ((String) -> Unit)? = items.find { requested == null && it.source == decision.model.url.toString() }?.let { destination ->
+            val openTicket: ((String) -> Unit)? = items.find { requested == null && it.identities == demoFor(Scene.Decision).identities }?.let { destination ->
                 { text ->
                     select(destination)
                     ticket = text
                 }
             }
-            if (slot.source == speech.url.toString()) {
+            if (slot.identities == demoFor(Scene.Transcribe).identities) {
                 key(slot.root) { SpeechLab(CTCSource.Catalog(speech, slot.root), lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
             }
-            if (slot.source == kolam.url.toString()) {
+            if (slot.identities == demoFor(Scene.Art).identities) {
                 key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
             }
-            if (slot.source == segment.url.toString()) {
+            if (slot.identities == demoFor(Scene.Segment).identities) {
                 key(slot.root) { SegmentLab(VisionSource.Catalog(segment, slot.root), lifecycle, idle) { useModel(slot, it) } }
             }
-            if (slot.source == vision.url.toString()) {
+            if (slot.identities == demoFor(Scene.Photo).identities) {
                 key(slot.root) { PhotoLab(VisionSource.Catalog(vision, slot.root), lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             if (requested != null) return@Column
@@ -1256,7 +1263,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
             Text("Ready to try", style = MaterialTheme.typography.titleLarge)
             demos.forEach { demo ->
-                val saved = items.find { it.source == demo.source }
+                val saved = items.find { it.identities == demo.identities }
                 DemoCard(demo, modelLimit, idle, installed = saved != null) {
                     if (saved != null) select(saved)
                     else start { refresh(library.install(demo.files.first(), null, companions = demo.files.drop(1), budget = modelLimit)) }

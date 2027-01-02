@@ -1,4 +1,5 @@
 import NXRT
+import NXRTHub
 import SwiftUI
 
 enum Scenario: String, CaseIterable, Identifiable {
@@ -14,16 +15,16 @@ enum Scenario: String, CaseIterable, Identifiable {
 
   var id: String { rawValue }
 
-  var source: URL? {
+  var files: [HubArtifact]? {
     switch self {
-    case .captions: CaptionLab.nano?.files.first?.url
-    case .art: KolamLab.pin?.url
-    case .voice: Synthesis.pins?.model.url
-    case .segment: SegmentLab.pin?.url
-    case .classify: PhotoLab.pin?.url
-    case .story: Stories.pins?.model.url
-    case .decision: Decision.pins?.model.url
-    case .audio: SpeechLab.pin?.url
+    case .captions: CaptionLab.nano?.files
+    case .art: KolamLab.pin.map { [$0] }
+    case .voice: Synthesis.pins.map { [$0.model, $0.vocab] }
+    case .segment: SegmentLab.pin.map { [$0] }
+    case .classify: PhotoLab.pin.map { [$0] }
+    case .story: Stories.pins.map { [$0.model, $0.tokenizer] }
+    case .decision: Decision.pins.map { [$0.model, $0.tokenizer] }
+    case .audio: SpeechLab.pin.map { [$0] }
     case .digits: nil
     }
   }
