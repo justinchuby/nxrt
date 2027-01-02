@@ -385,6 +385,14 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return ClassificationModel(tensors, descriptors.any { (entry == null || it.entry == entry) && it.hasClassLabels })
     }
 
+    /** Revalidate a detached choice against this inspection before preparing its owner. */
+    fun prepareGeneration(choice: GenerationChoice): GenerationModel {
+        require(choice in generationChoices) {
+            "Generation interface unavailable or changed. Inspect the model again and select an available interface."
+        }
+        return GenerationModel(prepareTensors(entry = choice.program), choice)
+    }
+
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
         require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }
         ModelNative.prepare(live(), entry?.utf8("Workflow entry"), contract.utf8("Contract"), version)
@@ -434,6 +442,34 @@ internal fun List<ChatMessage>.messagesJson(): String {
 data class ChatOptions(val maxRenderedBytes: Int, val maxOperations: Long, val toolsJson: String? = null) {
     init {
         require(maxRenderedBytes > 0 && maxOperations > 0) { "Choose positive chat byte and operation limits." }
+    }
+}
+
+/** A generation interface bound to its prepared program. Each collection starts fresh. */
+class GenerationModel internal constructor(private val tensors: TensorModel, val choice: Model.GenerationChoice) {
+    sealed interface Input {
+        data class Text(val text: String) : Input
+        data class Chat(val messages: List<ChatMessage>, val options: ChatOptions) : Input
+    }
+
+    /** Reserve context for the requested output before Rust encodes the prompt. */
+    fun generate(input: Input, maxNewTokens: Int, maxPromptTokens: Int = Int.MAX_VALUE,
+                 samplingJson: String? = null, queueItems: Int = 2, outputBytes: Int = 4096,
+                 rendering: TokenRendering = TokenRendering.GENERATED,
+                 onMetrics: ((StreamMetrics) -> Unit)? = null): Flow<TokenEvent> {
+        require(maxPromptTokens > 0 && maxNewTokens.toLong() in 1L..choice.maxRows) {
+            "Use a positive prompt limit and request 1–${choice.maxRows} new tokens."
+        }
+        val prompt = minOf(maxPromptTokens, choice.budget(maxNewTokens).prompt)
+        return when (input) {
+            is Input.Text -> tensors.tokens(input.text, choice.name, prompt, maxNewTokens,
+                queueItems, outputBytes, samplingJson, rendering, onMetrics)
+            is Input.Chat -> {
+                require(choice.chat) { "Select a chat interface or supply plain text." }
+                tensors.chat(input.messages, choice.name, input.options, prompt, maxNewTokens,
+                    queueItems, outputBytes, samplingJson, rendering, onMetrics)
+            }
+        }
     }
 }
 

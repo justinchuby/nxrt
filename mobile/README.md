@@ -1042,15 +1042,25 @@ In either Playground, open **Models → Add text generation example → Inspect 
 Each named v3 text interface gets its own prompt, output limit and history.
 The SDK exposes `model.workflowReport.generationChoices` (also available
 as `model.generationChoices`) with the owning program, interface
-name, context rows and chat availability. Bind `choice.program` with
-`prepareTensors`, then pass `choice.name` to the token or chat stream. A
-default program is optional. Each request must fit
+name, context rows and chat availability. Pass the selected choice to
+`prepareGeneration`. This checks that the current inspection still offers
+the same choice before loading its program. A disabled driver or changed
+choice requires a fresh selection. Matching choices do not establish file
+identity. Keep the installation lease for the entire run.
+
+The prepared generator binds the program and interface together. Use text
+for raw completion or chat messages with explicit template limits for a
+chat-capable choice. Both paths use Rust tokenization and start with
+fresh state. The caller supplies conversation history on each chat turn.
+A default program is optional. Each request must fit
 `promptTokens + maxNewTokens - 1 <= maxRows`. Lower **Output limit** to
 leave room for a longer prompt. The UI caps output at 128 tokens per turn.
 
 For a positive output request, use `choice.budget(requestedOutput: 32)` in
-Swift or `choice.budget(32)` in Kotlin. Pass the resulting `prompt` and
-`output` limits to the stream. The last sampled token is never fed back.
+Swift or `choice.budget(32)` in Kotlin to size UI controls. The bound
+generator computes the prompt budget from the requested output and
+applies any stricter caller limit. Requests beyond the context are rejected.
+The last sampled token is never fed back.
 Rust validates the encoded prompt, including the rendered chat template.
 
 Inspection sums the bytes in one row of every bound feedback tensor.
@@ -1069,9 +1079,8 @@ the model worker, so switch to the main dispatcher for UI updates.
 ```swift
 try await Model.withInspected(url, maxLoadBytes: 67_108_864) { model in
   guard let choice = model.generationChoices.first(where: { $0.name == "reply" }) else { return }
-  let program = try await model.prepareTensors(entry: choice.program)
-  try await program.withTokens("user hello assistant", interface: choice.name,
-                               maxPromptTokens: 3, maxNewTokens: 2, rendering: .generated) { events in
+  let generator = try await model.prepareGeneration(choice)
+  try await generator.withGeneration(.text("user hello assistant"), maxNewTokens: 2) { events in
     for try await event in events where event.changed {
       if let text = event.text { await show(text) }
     }
@@ -1082,9 +1091,8 @@ try await Model.withInspected(url, maxLoadBytes: 67_108_864) { model in
 ```kotlin
 Model.withInspected(path, maxLoadBytes = 67108864L) { model ->
     val choice = model.generationChoices.single { it.name == "reply" }
-    val program = model.prepareTensors(entry = choice.program)
-    program.tokens("user hello assistant", choice.name, 3, 2,
-        rendering = TokenRendering.GENERATED).collect { event ->
+    val generator = model.prepareGeneration(choice)
+    generator.generate(GenerationModel.Input.Text("user hello assistant"), maxNewTokens = 2).collect { event ->
         event.text?.let { text -> withContext(Dispatchers.Main) { show(text) } }
     }
 }
@@ -2958,12 +2966,12 @@ is unavailable. The SDK makes no assumptions about axis order, layer count,
 weight precision or the physical layout of opaque state.
 
 Both Playgrounds look up the [TinyStories generation interface](catalog/workflows/tiny/inference_metadata.json)
-through `model.generationChoices`. The demo selects `generate` for greedy
-completion. The same program also declares an optional `sample` interface.
+through `model.generationChoices`. Choose `generate` for greedy completion
+or `sample` for seeded sampling. Both choices use the same program.
 The SDK reports 95 context rows for `generate`. Reserving up to 32 new
 tokens leaves 64 prompt tokens because the decoder never consumes the last
-sampled token. The app checks the declaration again when opening the model
-for generation and prepares the program that owns the selected interface.
+sampled token. When the app reopens the model, `prepareGeneration` checks
+the choice against the current report and binds the owning program.
 
 After generation, Rust reports the logical feedback payload. This excludes
 logits, workspace and overlapping old and new buffers.

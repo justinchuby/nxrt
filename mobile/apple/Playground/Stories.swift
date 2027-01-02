@@ -33,13 +33,10 @@ struct Stories: Sendable {
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
       throw LabError("Enter 1–1024 bytes of text.")
     }
-    return try await withChoices(root, admission) { package, choices in
-      guard choices.contains(choice) else { throw LabError("Generation interface changed. Reopen the model.") }
-      let plan = choice.budget(requestedOutput: 32)
-      let decoder = try await package.prepareTensors(entry: choice.program)
-      return try await decoder.withTokens(prompt, interface: choice.name, maxPromptTokens: plan.prompt,
-                                          maxNewTokens: plan.output, outputBytes: 1 << 20,
-                                          rendering: .withPrompt) { snapshots in
+    return try await withChoices(root, admission) { package, _ in
+      let decoder = try await package.prepareGeneration(choice)
+      return try await decoder.withGeneration(.text(prompt), maxNewTokens: choice.budget(requestedOutput: 32).output,
+                                              outputBytes: 1 << 20, rendering: .withPrompt) { snapshots in
         try await StreamTiming.consume(snapshots, started: start, admission: admission, update: update)
       }
     }

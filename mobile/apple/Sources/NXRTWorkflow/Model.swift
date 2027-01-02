@@ -452,6 +452,14 @@ public final class Model: Sendable {
     return ClassificationModel(tensors: model, labeled: labeled)
   }
 
+  /// Revalidate a detached choice against this inspection before preparing its owner.
+  public func prepareGeneration(_ choice: GenerationChoice) async throws -> GenerationModel {
+    guard generationChoices.contains(choice) else {
+      throw NXRTError("Generation interface unavailable or changed. Inspect the model again and select an available interface.")
+    }
+    return GenerationModel(tensors: try await prepareTensors(entry: choice.program), choice: choice)
+  }
+
   public func prepareTensors(entry: String? = nil, contract: String = "nxrt.tensor", version: UInt32 = 1) async throws -> TensorModel {
     guard !contract.isEmpty, !contract.utf8.contains(0) else { throw NXRTError("Provide a contract ID without NUL.") }
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
@@ -466,6 +474,41 @@ public final class Model: Sendable {
     await withCheckedContinuation { worker.stop($0) }
   }
   deinit { decoderGate?.close(); worker.stop(nil) }
+}
+
+/// A generation interface bound to its prepared program. Each call starts fresh.
+public struct GenerationModel: Sendable {
+  fileprivate let tensors: TensorModel
+  public let choice: Model.GenerationChoice
+
+  public enum Input: Sendable {
+    case text(String)
+    case chat([ChatMessage], options: ChatOptions)
+  }
+
+  /// Reserve context for the requested output before Rust encodes the prompt.
+  public func withGeneration<T: Sendable>(
+    _ input: Input, maxNewTokens: Int, maxPromptTokens: Int = .max,
+    samplingJSON: String? = nil, queueItems: Int = 2, outputBytes: Int = 4096,
+    rendering: TokenRendering = .generated, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
+    _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
+  ) async throws -> T {
+    guard maxPromptTokens > 0, (1...choice.maxRows).contains(maxNewTokens) else {
+      throw NXRTError("Use a positive prompt limit and request 1–\(choice.maxRows) new tokens.")
+    }
+    let prompt = min(maxPromptTokens, choice.budget(requestedOutput: maxNewTokens).prompt)
+    switch input {
+    case .text(let text):
+      return try await tensors.withTokens(text, interface: choice.name, maxPromptTokens: prompt,
+        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON, queueItems: queueItems,
+        outputBytes: outputBytes, rendering: rendering, onMetrics: onMetrics, body)
+    case .chat(let messages, let options):
+      guard choice.chat else { throw NXRTError("Select a chat interface or supply plain text.") }
+      return try await tensors.withChat(messages, interface: choice.name, options: options, maxPromptTokens: prompt,
+        maxNewTokens: maxNewTokens, samplingJSON: samplingJSON, queueItems: queueItems,
+        outputBytes: outputBytes, rendering: rendering, onMetrics: onMetrics, body)
+    }
+  }
 }
 
 /// Retains its originating model. Closing either handle ends the shared scope.

@@ -171,9 +171,9 @@ class PlaygroundTest {
                         assertEquals(0L, choice.feedbackBytes(0))
                         assertEquals(null, choice.feedbackBytes(choice.maxRows + 1))
                         assertEquals(64, choice.budget(32).prompt)
-                        val decoder = owner.prepareTensors(entry = choice.program)
+                        val decoder = owner.prepareGeneration(choice)
                         val traces = mutableListOf<ai.nxrt.StreamMetrics>()
-                        fun tokens() = decoder.tokens("Once upon a time", choice.name, 64, 32,
+                        fun tokens() = decoder.generate(ai.nxrt.GenerationModel.Input.Text("Once upon a time"), 32,
                             queueItems = 1, outputBytes = 4096, rendering = ai.nxrt.TokenRendering.WITH_PROMPT,
                             onMetrics = { traces.add(it) })
                         fun settled(cancelled: Boolean): ai.nxrt.StreamMetrics {
@@ -1620,14 +1620,23 @@ class PlaygroundTest {
         val file = File.createTempFile("scoped", ".nxrtpackage", context.cacheDir)
         try {
             context.assets.open("chat.nxrtpackage").use { input -> file.outputStream().use { input.copyTo(it) } }
+            val previous = ai.nxrt.Model.withInspected(file.absolutePath) { it.generationChoices.single() }
+            ai.nxrt.Model.withInspected(file.absolutePath, disabledDrivers = setOf("pkg.nxrt.text.generate@1")) { restricted ->
+                try {
+                    restricted.prepareGeneration(previous)
+                    fail("Reused a generation view excluded by current policy")
+                } catch (error: IllegalArgumentException) {
+                    assertTrue(error.message.orEmpty().contains("Inspect the model again"))
+                }
+            }
             lateinit var cancelled: ai.nxrt.Model
             var received = false
             val job = launch {
                 ai.nxrt.Model.withInspected(file.absolutePath) { model ->
                     cancelled = model
                     val choice = model.generationChoices.single()
-                    val program = model.prepareTensors(entry = choice.program)
-                    program.tokens("user hello assistant", choice.name, 3, 2).collect {
+                    val program = model.prepareGeneration(choice)
+                    program.generate(ai.nxrt.GenerationModel.Input.Text("user hello assistant"), 2, rendering = ai.nxrt.TokenRendering.IDS).collect {
                         received = true
                         cancel()
                         kotlinx.coroutines.yield()
@@ -1639,9 +1648,9 @@ class PlaygroundTest {
             cancelled.awaitClosed()
             ai.nxrt.Model.withInspected(file.absolutePath) { model ->
                 val choice = model.generationChoices.single()
-                val program = model.prepareTensors(entry = choice.program)
+                val program = model.prepareGeneration(choice)
                 val ids = mutableListOf<Long>()
-                program.tokens("user hello assistant", choice.name, 3, 2).collect { ids += it.token }
+                program.generate(ai.nxrt.GenerationModel.Input.Text("user hello assistant"), 2, rendering = ai.nxrt.TokenRendering.IDS).collect { ids += it.token }
                 assertEquals(listOf(4L, 5L), ids)
             }
         } finally {

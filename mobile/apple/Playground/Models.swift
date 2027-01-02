@@ -1615,23 +1615,16 @@ private struct PackageGeneration: View {
 
   @MainActor private func run(_ choice: Model.GenerationChoice, url: URL, started: ContinuousClock.Instant) async throws -> StreamTiming {
     return try await Model.withInspected(url, maxLoadBytes: limit, admission: admission) { owner in
-      let program = try await owner.prepareTensors(entry: choice.program)
+      let program = try await owner.prepareGeneration(choice)
       try checkAdmission()
       status = "Generating…"
-      let result: StreamTiming
-      if chat {
-        let options = ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000)
-        result = try await program.withChat(history + [.init(.user, prompt)], interface: choice.name,
-          options: options, maxPromptTokens: min(8192, budget.prompt), maxNewTokens: outputLimit, outputBytes: 1 << 20) { events in
-          try await consume(events, started: started)
-        }
-      } else {
-        result = try await program.withTokens(prompt, interface: choice.name, maxPromptTokens: min(8192, budget.prompt),
-          maxNewTokens: outputLimit, outputBytes: 1 << 20, rendering: .generated) { events in
-          try await consume(events, started: started)
-        }
+      let input: GenerationModel.Input = chat
+        ? .chat(history + [.init(.user, prompt)], options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000))
+        : .text(prompt)
+      return try await program.withGeneration(input, maxNewTokens: outputLimit,
+                                              maxPromptTokens: 8192, outputBytes: 1 << 20) { events in
+        try await consume(events, started: started)
       }
-      return result
     }
   }
 

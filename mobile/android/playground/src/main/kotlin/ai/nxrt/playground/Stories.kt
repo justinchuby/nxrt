@@ -34,11 +34,9 @@ internal class Stories(private val model: HubArtifact, val tokenizer: HubArtifac
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
-        withChoices(root, host) { owner, choices ->
-            check(choice in choices) { "Generation interface changed. Reopen the model." }
-            val plan = choice.budget(32)
-            val stream = owner.prepareTensors(entry = choice.program).tokens(prompt, choice.name,
-                plan.prompt, plan.output, outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
+        withChoices(root, host) { owner, _ ->
+            val stream = owner.prepareGeneration(choice).generate(ai.nxrt.GenerationModel.Input.Text(prompt),
+                choice.budget(32).output, outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
             timing.consume(stream, start, host, update)
         }
         return timing

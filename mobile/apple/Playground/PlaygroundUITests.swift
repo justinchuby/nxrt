@@ -850,7 +850,7 @@ extension PlaygroundUITests {
       if !generate.isHittable { app.swipeDown() }
     }
     let remove = app.buttons["Delete from Models"]
-    for _ in 0..<6 where !remove.exists || !remove.isHittable { app.swipeUp() }
+    for _ in 0..<6 where !remove.exists || !remove.isHittable { app.swipeDown() }
     remove.tap()
     XCTAssertTrue(app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5))
   }
