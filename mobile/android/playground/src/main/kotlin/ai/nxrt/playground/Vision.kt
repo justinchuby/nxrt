@@ -250,7 +250,41 @@ internal fun PhotoLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
     }
 }
 
-internal data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int)
+internal data class RegionLabel(val label: String, val color: Int, val count: Int)
+internal data class Segmentation(val photo: Bitmap, val mask: Bitmap, val overlay: Bitmap, val percent: Int,
+                                 val legend: List<RegionLabel> = emptyList())
+
+internal fun renderSemantic(photo: Bitmap, classes: Tensor, capability: Model.SemanticCapability): Segmentation {
+    val ids = classes.toLongArray()
+    require(classes.shape.contentEquals(longArrayOf(1, photo.height.toLong(), photo.width.toLong())) &&
+        ids.size == photo.width * photo.height) { "Expected one class per source pixel." }
+    val palette = IntArray(capability.labels.size) { id ->
+        // An odd stride permutes the 24-bit RGB space. Keep both previews identical.
+        Color.BLACK or ((0x28c3dc + id * 0x9e3779) and 0xffffff)
+    }
+    val counts = IntArray(palette.size)
+    val pixels = IntArray(ids.size)
+    photo.getPixels(pixels, 0, photo.width, 0, 0, photo.width, photo.height)
+    val mask = IntArray(ids.size) { Color.BLACK }
+    var labeled = 0
+    ids.forEachIndexed { i, id ->
+        if (id != capability.ignoreIndex) {
+            require(id >= 0 && id < palette.size) { "Unknown semantic class." }
+            val color = palette[id.toInt()]
+            counts[id.toInt()]++
+            labeled++
+            val p = pixels[i]
+            mask[i] = color
+            pixels[i] = Color.rgb((Color.red(p) + Color.red(color)) / 2, (Color.green(p) + Color.green(color)) / 2,
+                (Color.blue(p) + Color.blue(color)) / 2)
+        }
+    }
+    val legend = counts.indices.filter { counts[it] > 0 }.map {
+        RegionLabel(capability.labels[it], palette[it], counts[it])
+    }.sortedByDescending { it.count }
+    fun bitmap(data: IntArray) = Bitmap.createBitmap(data, photo.width, photo.height, Bitmap.Config.ARGB_8888)
+    return Segmentation(photo, bitmap(mask), bitmap(pixels), labeled * 100 / ids.size, legend)
+}
 
 internal suspend fun segment(source: Bitmap, model: VisionSource, host: ai.nxrt.ConcurrencyLimiter): Segmentation {
     currentCoroutineContext().ensureActive()
@@ -286,7 +320,7 @@ internal suspend fun segment(source: Bitmap, model: VisionSource, host: ai.nxrt.
 }
 
 @Composable
-internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
+internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean, semantic: Boolean = false,
                         start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
@@ -296,7 +330,16 @@ internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolea
         result = null
         mode = 0
         val prediction = withContext(Dispatchers.IO) {
-            segment(context.photo(uri, crop = null), source, host)
+            val photo = context.photo(uri, crop = null)
+            if (semantic) {
+                require(source is VisionSource.Package)
+                Model.withInspected(source.open().absolutePath, source.limit, host) {
+                    val model = it.prepareSemanticSegmentation(source.entry)
+                    val classes = model.segment(photo.input())
+                    currentCoroutineContext().ensureActive()
+                    renderSemantic(photo, classes, model.capability)
+                }
+            } else segment(photo, source, host)
         }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) result = prediction
     }
@@ -306,14 +349,23 @@ internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolea
         onDispose { lifecycle.removeObserver(observer) }
     }
     val picker = rememberLauncherForActivityResult(PickVisualMedia()) { if (it != null) run(it) }
-    Text("Foreground segmentation · CPU", style = MaterialTheme.typography.titleMedium)
-    Text("Highlight the main subject in teal. The entire photo stays on this device.")
+    Text(if (semantic) "Semantic segmentation · CPU" else "Foreground segmentation · CPU", style = MaterialTheme.typography.titleMedium)
+    Text(if (semantic) "Color regions by class. Ignored pixels stay unchanged in the overlay." else "Highlight the main subject in teal. The entire photo stays on this device.")
     Button({ run(null) }, enabled = idle) { Text("Segment sample") }
     OutlinedButton({ picker.launch(PickVisualMediaRequest(PickVisualMedia.ImageOnly)) }, enabled = idle) {
         Text("Choose photo to segment")
     }
     result?.let {
-        Text("Foreground · ${it.percent}% of model canvas")
+        if (semantic) {
+            Text("Labeled · ${it.percent}% of source · ${it.legend.size} classes")
+            it.legend.take(12).forEach { region ->
+                androidx.compose.foundation.layout.Row {
+                    Text("●  ", color = androidx.compose.ui.graphics.Color(region.color))
+                    Text("${region.label} · ${region.count} px")
+                }
+            }
+            if (it.legend.size > 12) Text("Showing the 12 largest classes.")
+        } else Text("Foreground · ${it.percent}% of model canvas")
         val labels = listOf("Overlay", "Mask", "Original")
         Image(listOf(it.overlay, it.mask, it.photo)[mode].asImageBitmap(), labels[mode], Modifier.size(280.dp))
         TextButton({ mode = (mode + 1) % 3 }) { Text("Show ${labels[(mode + 1) % 3].lowercase(Locale.ROOT)}") }

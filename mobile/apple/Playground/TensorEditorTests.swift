@@ -75,6 +75,31 @@ final class TensorEditorTests: XCTestCase {
     }
   }
 
+  func testSemanticSegmentation() async throws {
+    let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "categories", withExtension: "json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("inference_metadata.json"))
+    let graph = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "categories", withExtension: "onnx.textproto"))
+    try FileManager.default.copyItem(at: graph, to: root.appendingPathComponent(graph.lastPathComponent))
+    try await Model.withInspected(root) { owner in
+      let item = try XCTUnwrap(owner.workflowReport.inputInterfaces.first { $0.semantic != nil })
+      XCTAssertEqual(item.imageTask, .semanticSegmentation)
+      let model = try await owner.prepareSemanticSegmentation(entry: item.entry)
+      XCTAssertEqual(model.capability.labels, ["red", "green"])
+      XCTAssertEqual(model.capability.ignoreIndex, 2)
+      let rgb = Tensor(dataType: 2, shape: [1, 2, 3, 3], bytes: Data([8,0,0, 0,9,0, 0,0,5, 0,4,1, 4,4,1, 1,1,3]))
+      let classes = try await model.segment(rgb)
+      XCTAssertEqual(try classes.int64s(), [0, 1, 2, 1, 0, 2])
+      let result = try SegmentPhoto.render(rgb, classes: classes, capability: model.capability)
+      XCTAssertEqual(result.percent, 66)
+      XCTAssertEqual(result.legend.map { $0.count }, [2, 2])
+      let overlay = try XCTUnwrap(result.images.first?.dataProvider?.data)
+      XCTAssertEqual(Array((overlay as Data)[6..<9]), [0, 0, 5])
+    }
+  }
+
   func testTypedWorkflow() async throws {
     let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "typed", withExtension: "json"))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

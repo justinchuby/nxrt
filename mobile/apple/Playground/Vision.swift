@@ -285,11 +285,63 @@ enum SegmentPhoto {
   struct Result {
     let images: [CGImage]
     let percent: Int
+    var legend: [Region] = []
+  }
+
+  struct Region {
+    let label: String
+    let color: Color
+    let count: Int
+  }
+
+  static func render(_ rgb: Tensor, classes: Tensor, capability: Model.Descriptor.SemanticCapability) throws -> Result {
+    let original = try Photo.image(rgb)
+    let ids = try classes.int64s()
+    guard classes.shape == Array(rgb.shape.prefix(3)), ids.count == original.width * original.height else {
+      throw LabError("Expected one class per source pixel.")
+    }
+    let palette = capability.labels.indices.map { id in
+      // An odd stride permutes the 24-bit RGB space. Keep both previews identical.
+      let color = 0x28c3dc + id * 0x9e3779
+      return [UInt8(truncatingIfNeeded: color >> 16), UInt8(truncatingIfNeeded: color >> 8), UInt8(truncatingIfNeeded: color)]
+    }
+    var counts = [Int](repeating: 0, count: palette.count)
+    var pixels = [UInt8](rgb.bytes)
+    var mask = [UInt8](repeating: 0, count: pixels.count)
+    var labeled = 0
+    for (i, id) in ids.enumerated() where id != capability.ignoreIndex {
+      let index = Int(id)
+      guard palette.indices.contains(index) else { throw LabError("Unknown semantic class.") }
+      counts[index] += 1
+      labeled += 1
+      for c in 0..<3 {
+        let offset = i * 3 + c
+        mask[offset] = palette[index][c]
+        pixels[offset] = UInt8((Int(pixels[offset]) + Int(mask[offset])) / 2)
+      }
+    }
+    let legend = counts.indices.filter { counts[$0] > 0 }.map { id in
+      let c = palette[id].map { Double($0) / 255 }
+      return Region(label: capability.labels[id], color: Color(red: c[0], green: c[1], blue: c[2]), count: counts[id])
+    }.sorted { $0.count > $1.count }
+    func image(_ bytes: [UInt8]) throws -> CGImage {
+      try Photo.image(Tensor(dataType: 2, shape: rgb.shape, bytes: Data(bytes)))
+    }
+    return try Result(images: [image(pixels), image(mask), original], percent: labeled * 100 / ids.count, legend: legend)
   }
 
   static func predict(_ item: PhotosPickerItem?, source: VisionSource,
-                      admission: ConcurrencyLimiter) async throws -> Result {
+                      admission: ConcurrencyLimiter, semantic: Bool = false) async throws -> Result {
     let photo = try await Photo.source(item)
+    if semantic {
+      guard case .package(let open, let entry, let limit) = source else { throw LabError("Select a semantic workflow.") }
+      return try await Model.withInspected(open(), maxLoadBytes: limit, admission: admission) { owner in
+        let model = try await owner.prepareSemanticSegmentation(entry: entry)
+        let classes = try await model.segment(photo.rgb)
+        try Task.checkCancellation()
+        return try render(photo.rgb, classes: classes, capability: model.capability)
+      }
+    }
     let output = try await source.segment(photo.rgb, admission: admission)
     try Task.checkCancellation()
     let scores = try output.mask.floats()
@@ -320,6 +372,7 @@ enum SegmentPhoto {
 struct SegmentLab: View {
   let source: VisionSource
   let admission: ConcurrencyLimiter
+  var semantic = false
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
   @State private var result: SegmentPhoto.Result?
@@ -328,15 +381,29 @@ struct SegmentLab: View {
   private let labels = ["Overlay", "Mask", "Original"]
 
   var body: some View {
-    Section("Foreground segmentation · CPU") {
-      Text("Highlight the main subject in teal. The entire photo stays on this device.").font(.footnote)
+    Section(semantic ? "Semantic segmentation · CPU" : "Foreground segmentation · CPU") {
+      Text(semantic ? "Color regions by class. Ignored pixels stay unchanged in the overlay." : "Highlight the main subject in teal. The entire photo stays on this device.").font(.footnote)
       Button("Segment sample") { run(nil) }
       PhotosPicker("Choose photo to segment", selection: $item, matching: .images)
         .onChange(of: item) { selected in
           if let selected { item = nil; run(selected) }
         }
       if let result {
-        Text("Foreground · \(result.percent)% of model canvas").accessibilityIdentifier("foreground")
+        if semantic {
+          Text("Labeled · \(result.percent)% of source · \(result.legend.count) classes")
+          ForEach(result.legend.prefix(12).indices, id: \.self) { i in
+            let region = result.legend[i]
+            HStack {
+              Circle().fill(region.color).frame(width: 14, height: 14)
+              Text(region.label)
+              Spacer()
+              Text("\(region.count) px").foregroundStyle(.secondary)
+            }
+          }
+          if result.legend.count > 12 { Text("Showing the 12 largest classes.") }
+        } else {
+          Text("Foreground · \(result.percent)% of model canvas").accessibilityIdentifier("foreground")
+        }
         Image(result.images[mode], scale: 1, label: Text(labels[mode])).resizable().scaledToFit()
         Button("Show " + labels[(mode + 1) % 3].lowercased()) { mode = (mode + 1) % 3 }
       }
@@ -348,7 +415,7 @@ struct SegmentLab: View {
     start {
       result = nil
       mode = 0
-      let prediction = try await SegmentPhoto.predict(selected, source: source, admission: admission)
+      let prediction = try await SegmentPhoto.predict(selected, source: source, admission: admission, semantic: semantic)
       try Task.checkCancellation()
       if phase != .background { result = prediction }
     }

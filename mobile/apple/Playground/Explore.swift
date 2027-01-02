@@ -21,7 +21,7 @@ enum Scenario: String, CaseIterable, Identifiable {
   func presents(_ item: Model.Descriptor) -> Bool {
     switch self {
     case .classify: item.imageTask == .classification
-    case .segment: item.imageTask == .foreground
+    case .segment: item.imageTask == .foreground || item.imageTask == .semanticSegmentation
     case .voice: item.synthesis != nil
     case .decision: item.entailment != nil
     case .art: item.seededNormal != nil
@@ -36,7 +36,7 @@ enum Scenario: String, CaseIterable, Identifiable {
     case .captions: "Follow speech in 14 languages with on-device transcription."
     case .art: "Generate a geometric Kolam pattern from a random seed."
     case .voice: "Turn English text into spoken audio."
-    case .segment: "Separate the foreground from the background in a photo."
+    case .segment: "Highlight a subject or label regions in a photo."
     case .classify: "Identify objects in your photos or try a sample image."
     case .story: "Start an English story and let TinyStories continue it."
     case .decision: "Route a support ticket and check which claims it supports."

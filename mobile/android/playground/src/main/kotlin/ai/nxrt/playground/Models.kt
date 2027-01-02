@@ -902,7 +902,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         lifecycle, idle, storyPrompt, { storyPrompt = it }, run)
                     Scene.Transcribe -> SpeechLab(CTCSource.Catalog(pin, slot.root), lifecycle, idle, openStory, openTicket, run)
                     Scene.Art -> KolamLab(pin, slot.root, idle, run)
-                    Scene.Segment -> SegmentLab(VisionSource.Catalog(pin, slot.root), lifecycle, idle, run)
+                    Scene.Segment -> SegmentLab(VisionSource.Catalog(pin, slot.root), lifecycle, idle, start = run)
                     Scene.Photo -> PhotoLab(VisionSource.Catalog(pin, slot.root), lifecycle, idle, openStory, run)
                     Scene.Digits -> Unit
                 }
@@ -1036,8 +1036,8 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                             if (expanded) when (task) {
                                 ai.nxrt.Model.ImageTask.CLASSIFICATION ->
                                     PhotoLab(source, lifecycle, idle, openStory) { useModel(slot, it) }
-                                ai.nxrt.Model.ImageTask.FOREGROUND ->
-                                    SegmentLab(source, lifecycle, idle) { useModel(slot, it) }
+                                ai.nxrt.Model.ImageTask.FOREGROUND, ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION ->
+                                    SegmentLab(source, lifecycle, idle, semantic = task == ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION) { useModel(slot, it) }
                             }
                         } else item.tensors?.let { ports ->
                             WorkflowEditor(slot, item, remember(item) { WorkflowForm(ports) }, modelLimit, idle, lifecycle) { useModel(slot, it) }

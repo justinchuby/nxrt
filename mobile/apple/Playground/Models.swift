@@ -1223,8 +1223,8 @@ struct Models: View {
             case .classification:
               PhotoLab(source: source, admission: admission, openStory: openStory,
                        start: { useModel(entry, $0) }, capturing: $capturing)
-            case .foreground:
-              SegmentLab(source: source, admission: admission, start: { useModel(entry, $0) })
+            case .foreground, .semanticSegmentation:
+              SegmentLab(source: source, admission: admission, semantic: task == .semanticSegmentation, start: { useModel(entry, $0) })
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }

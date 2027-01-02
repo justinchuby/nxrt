@@ -76,7 +76,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         }
 
     /** Interfaces accepting source RGB with package-defined geometry. */
-    enum class ImageTask { CLASSIFICATION, FOREGROUND }
+    enum class ImageTask { CLASSIFICATION, FOREGROUND, SEMANTIC_SEGMENTATION }
+    data class SemanticCapability(val rgb: Port, val classes: Port, val labels: List<String>, val ignoreIndex: Long?)
 
     /** Character rules are descriptive. The runtime validates and encodes text. */
     data class SynthesisCapability(val alphabet: String, val separators: String, val lowercaseAscii: Boolean,
@@ -100,7 +101,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val seededNormal: SeededNormalCapability? = null,
                           val ctc: CTCCapability? = null,
                           val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null,
-                          val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false)
+                          val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false,
+                          val semantic: SemanticCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long,
@@ -204,11 +206,20 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 TensorPorts(ports(io.getJSONObject("inputs")), ports(io.getJSONObject("outputs")))
             } else null
+            val semantic = if (contract == "pkg.nxrt.semantic_segmentation" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                val labels = io.getJSONArray("labels")
+                SemanticCapability(port(io.getJSONObject("rgb"), "rgb"), port(io.getJSONObject("classes"), "classes"),
+                    List(labels.length()) { labels.getString(it) },
+                    if (io.isNull("ignore_index")) null else io.getLong("ignore_index"))
+            } else null
             val imageTask = if (version == 1 && status == "needs_preparation") {
                 val io = availability.optJSONObject("io")
                 when {
                     contract == "pkg.nxrt.classification" && io != null &&
                         !io.isNull("canvas") -> ImageTask.CLASSIFICATION
+                    semantic != null -> ImageTask.SEMANTIC_SEGMENTATION
                     contract == "pkg.nxrt.foreground" && io != null &&
                         !io.isNull("geometry") -> ImageTask.FOREGROUND
                     else -> null
@@ -257,6 +268,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
                 d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances,
+                semantic = semantic,
                 hasClassLabels = contract == "pkg.nxrt.classification" && version == 1 && status == "needs_preparation" &&
                     availability.optJSONObject("io")?.isNull("labels") == false)
         }
@@ -375,6 +387,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     fun prepareCTC(entry: String? = null) = CTCModel(prepareTensors(entry = entry, contract = "pkg.nxrt.speech.ctc"))
 
     fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
+
+    fun prepareSemanticSegmentation(entry: String? = null): SemanticSegmentationModel {
+        val choice = requireNotNull(descriptors.singleOrNull {
+            it.semantic != null && (entry == null || it.entry == entry)
+        }) { "Select one available semantic segmentation interface." }
+        return SemanticSegmentationModel(prepareTensors(choice.entry, choice.contract), checkNotNull(choice.semantic))
+    }
 
     fun prepareForeground(entry: String? = null) = ForegroundModel(prepareTensors(entry = entry, contract = "pkg.nxrt.foreground"))
 
@@ -557,6 +576,11 @@ private fun decodeRanking(result: Map<String, Tensor>): Classification {
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
 class AlignedMask internal constructor(val canvas: Tensor, val mask: Tensor)
+
+class SemanticSegmentationModel internal constructor(private val tensors: TensorModel, val capability: Model.SemanticCapability) {
+    /** Oriented uint8 RGB [1,H,W,3] to int64 class IDs [1,H,W] in the same coordinates. */
+    fun segment(rgb: Tensor) = tensors.run(mapOf("rgb" to rgb), listOf("classes")).getValue("classes")
+}
 
 class ForegroundModel internal constructor(private val tensors: TensorModel) {
     fun segmentAligned(rgb: Tensor): AlignedMask {

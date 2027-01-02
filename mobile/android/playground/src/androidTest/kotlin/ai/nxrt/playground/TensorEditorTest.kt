@@ -7,6 +7,7 @@ import ai.nxrt.tensorPayload
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.junit.Test
+import org.junit.Assert.assertEquals
 
 class TensorEditorTest {
     @Test fun contextGrowth() {
@@ -161,6 +162,38 @@ class TensorEditorTest {
                     val y = model.run(mapOf("x" to x), listOf("y")).getValue("y")
                     check(y.dtype == x.dtype && y.data.contentEquals(x.data))
                 }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun semanticSegmentation() = kotlinx.coroutines.runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("categories-workflow").toFile()
+        try {
+            runner.context.assets.open("categories.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            runner.context.assets.open("categories.onnx.textproto").use {
+                java.nio.file.Files.copy(it, File(root, "categories.onnx.textproto").toPath())
+            }
+            ai.nxrt.Model.withInspected(root.absolutePath) { owner ->
+                val item = owner.workflowReport.inputInterfaces.single { it.semantic != null }
+                assertEquals(ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION, item.imageTask)
+                val model = owner.prepareSemanticSegmentation(item.entry)
+                assertEquals(listOf("red", "green"), model.capability.labels)
+                assertEquals(2L, model.capability.ignoreIndex)
+                val photo = android.graphics.Bitmap.createBitmap(
+                    intArrayOf(0xff080000.toInt(), 0xff000900.toInt(), 0xff000005.toInt(),
+                        0xff000401.toInt(), 0xff040401.toInt(), 0xff010103.toInt()),
+                    3, 2, android.graphics.Bitmap.Config.ARGB_8888)
+                val classes = model.segment(photo.input())
+                assertEquals(listOf(0L, 1L, 2L, 1L, 0L, 2L), classes.toLongArray().toList())
+                val result = renderSemantic(photo, classes, model.capability)
+                assertEquals(66, result.percent)
+                assertEquals(listOf(2, 2), result.legend.map { it.count })
+                assertEquals(photo.getPixel(2, 0), result.overlay.getPixel(2, 0))
             }
         } finally {
             root.deleteRecursively()

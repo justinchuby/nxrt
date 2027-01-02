@@ -30,7 +30,7 @@ internal enum class Scene(val title: String, val subtitle: String, val tint: Col
     Captions("Live captions", "Transcribe speech in 14 languages", Color(0xFF4344CB)),
     Art("Generate art", "Kolam patterns", Color(0xFFC25122)),
     Voice("Text to speech", "Read English aloud", Color(0xFF5043BA)),
-    Segment("Segment a photo", "Isolate a subject", Color(0xFF047771)),
+    Segment("Segment a photo", "Highlight subjects or label regions", Color(0xFF047771)),
     Photo("Classify a photo", "Identify objects", Color(0xFF215A9D)),
     Story("Write a story", "Continue a prompt", Color(0xFFAF3F72)),
     Decision("Make a decision", "Test a statement", Color(0xFF0D7362)),
@@ -41,7 +41,7 @@ internal enum class Scene(val title: String, val subtitle: String, val tint: Col
 // Pick controls from SDK declarations. Keep the full report for cross-entry references.
 internal fun Scene.presents(item: Model.Descriptor) = when (this) {
     Scene.Photo -> item.imageTask == Model.ImageTask.CLASSIFICATION
-    Scene.Segment -> item.imageTask == Model.ImageTask.FOREGROUND
+    Scene.Segment -> item.imageTask == Model.ImageTask.FOREGROUND || item.imageTask == Model.ImageTask.SEMANTIC_SEGMENTATION
     Scene.Voice -> item.synthesis != null
     Scene.Decision -> item.entailment != null
     Scene.Art -> item.seededNormal != null

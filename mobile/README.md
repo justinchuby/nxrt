@@ -385,7 +385,7 @@ geometry and preprocessing. Playground displays RGB canvases up to 4096 pixels
 per side. The foreground view switches between overlay, mask and aligned image.
 
 Both SDKs expose `descriptor.imageTask` for classifiers and foreground
-interfaces with canvas geometry. A classifier that takes an already
+interfaces with canvas geometry, and for source-aligned semantic class maps. A classifier that takes an already
 prepared tensor stays available through `classify`. A matching declaration
 still requires successful preparation.
 
@@ -423,6 +423,31 @@ under Application Support or Android no_backup. Set its `title` file to
 `00 Vision fixture`. Run `PlaygroundUITests/testPackagePhoto` and
 `PlaygroundUITests/testPackageClassIDs` on iOS or `PlaygroundTest#packagePhoto`
 and `PlaygroundTest#packageClassIds` with `-e visionUI true` on Android.
+
+## Label regions in a photo
+
+Open a package declaring [semantic segmentation](../specs/contracts/CATALOGUE.md#semantic-segmentation)
+and choose **Segment a photo**. The workflow owns resizing, normalization,
+prediction and alignment back to the supplied photo. Pass oriented uint8 RGB
+`[1,H,W,3]` matching the inspected `descriptor.semantic.rgb` dimensions.
+The SDK returns an int64 `[1,H,W]` tensor. Skip `capability.ignoreIndex`
+before indexing `capability.labels` with each class ID.
+
+```swift
+let segmenter = try await model.prepareSemanticSegmentation(entry: descriptor.entry)
+let classes = try await segmenter.segment(rgb)
+let ids = try classes.int64s()
+```
+
+```kotlin
+val segmenter = model.prepareSemanticSegmentation(descriptor.entry)
+val ids = segmenter.segment(rgb).toLongArray()
+```
+
+Playground leaves ignored pixels unchanged in the overlay and black in the
+mask. The legend lists up to 12 classes by pixel count. Both mobile test
+suites run the same [dominant-channel fixture](native/tests/categories.json)
+on a 3 × 2 image to check orientation, class order and ignored pixels.
 
 ## Segment a foreground
 
@@ -1343,7 +1368,7 @@ and results. Tap the inspection button to refresh the controls.
 |---|---|
 | Write a story | Named text generation views, with chat when declared |
 | Generate art | Seeded normal sampling with optional grayscale preview |
-| Classify a photo or Segment a photo | Classification with canvas geometry or foreground extraction, respectively |
+| Classify a photo or Segment a photo | Classification with canvas geometry, foreground extraction or source-aligned semantic segmentation |
 | Text to speech | Character synthesis |
 | Make a decision | Text entailment |
 | Transcribe audio | CTC or paired speech |
