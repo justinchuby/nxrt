@@ -4943,3 +4943,71 @@ with seed 42, one warmup pair and one measured pair each. Connected
 medians by process were 178.22, 171.54, 178.83 and 175.18 tok/s.
 Pooling the four samples per build gives 176.43 before and 175.45
 after. Keep the copy reduction without claiming a throughput gain.
+
+### Reserved capacity and unaligned prefix attention
+
+Use the 64-core M5 Ultra, Qwen4-35B-A3B Q4_K_M and ordinary greedy
+completion without speculation. With the CLI at d6648547e and Drift
+plugin at faf7774ef, set the device loop limit to two and disable
+tracing. Generate 96 tokens. As above, exclude the initial publication
+from elapsed time and token count, warm both dispatches and alternate
+them. Use 12 measured pairs for the short input and three at 4K.
+
+| Raw input | Capacity | Median tok/s | First token ms |
+| --- | ---: | ---: | ---: |
+| The capital of France is | 128 | 162.07 | 48.76 |
+| Same short input | 4,224 | 138.30 | 50.41 |
+| 4,096-token Python prefix | 4,224 | 127.78 | 1,751.87 |
+
+The first two runs generated the same IDs. The last changes the content
+as well as the length. The first-to-last interval excludes prefill.
+
+To isolate capacity, hold the short input fixed, disable the device
+loop, set `NXRT_DRIFT_METAL_TIMING=1` and use seed 42 with 12 outputs.
+Take the median GPU span of the 22 post-prefill calls in one measured
+pair after warmup. The following measurements precede the alignment fix.
+
+| Capacity | Decode graph nodes | GPU span ms |
+| ---: | ---: | ---: |
+| 128 | 564 | 5.382 |
+| 1,024 | 574 | 5.329 |
+| 2,044 | 574 | 5.319 |
+| 2,047 | 594 | 10.598 |
+| 2,048 | 574 | 5.395 |
+| 2,050 | 594 | 10.583 |
+| 2,051 | 594 | 10.599 |
+| 2,052 | 874 | 6.205 |
+| 4,224 | 866 | 6.414 |
+| 8,192 | 866 | 6.350 |
+
+Two independent effects appear. The GGUF index budget is 2,048 tokens
+with groups of four on ten layers. Up to 2,051 positions all complete
+groups and the unfinished tail fit. The [profile selection](../../crates/nxrt-mobius/src/models/hybrid_causal.rs)
+can omit index history. At 2,052 the next group can complete, so the
+decoder maintains pooled keys and a tail even early in the request.
+Simply dropping that history would break later sparse selection.
+
+Separately, Drift's mask scan visits entire four-key blocks. Prefix
+attention has an explicit live length. Its short kernel stops at the
+exact count and its split kernel clips the last tile to the same count.
+Requiring aligned capacity on both paths forced prefix attention to
+materialize intermediate results unnecessarily. Retain the alignment
+check only for the mask scan.
+
+After the change, capacities 2,050 and 2,051 both ran 574 nodes at
+5.391 and 5.434 ms respectively. For 96 outputs at 2,051 with the
+two-token loop restored, tracing off and seeds 42–44, separate six-sample
+medians were 80.31 and 160.76 tok/s. A second test loaded both plugins
+in one process, held Function dispatch fixed and alternated order over
+the same three seeds. The candidate won all three pairs with medians
+of 77.48 and 142.52 tok/s. IDs and publication groups matched. Neither
+measurement projects a gain for the already aligned 4,224 setting.
+
+For the CPU-cache chat at capacity 2,051, use the recommended
+sampling profiles above, adaptive MTP cap three, loop limit three,
+96 outputs and seeds 42–44. Two engines in one process exhausted
+Metal memory for both profiles. Run one engine at a time, candidate
+first, alternating Function and Inline in each process. The six-sample
+medians were 140.66 to 184.81 tok/s at high effort and 128.30 to
+169.76 with thinking off. Compare these separate runs cautiously.
+IDs, publication groups and speculative counters matched for every seed.
