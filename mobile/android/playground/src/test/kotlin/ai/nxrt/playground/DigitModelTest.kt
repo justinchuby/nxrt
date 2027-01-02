@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import ai.nxrt.HubArtifact
 import ai.nxrt.NxrtException
 import java.io.File
+import kotlinx.coroutines.runBlocking
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertThrows
@@ -27,7 +28,7 @@ class DigitModelTest {
         assertThrows(NxrtException::class.java) { model.artifact.open(temp.root) }
     }
 
-    @Test fun classifyOfflineStroke() {
+    @Test fun classifyOfflineStroke() = runBlocking {
         val source = System.getenv("NXRT_MNIST_MODEL")
         assumeNotNull(source)
         val model = entry()

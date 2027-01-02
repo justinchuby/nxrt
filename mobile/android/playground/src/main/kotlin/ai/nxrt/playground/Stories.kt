@@ -2,7 +2,6 @@ package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
 import ai.nxrt.TokenRendering
-import ai.nxrt.Model
 import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
@@ -32,12 +31,10 @@ internal class Stories(context: Context) {
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
         withContext(Dispatchers.IO) {
-            Stage.withFolder("tiny", model.open(root), tokenizer.open(root) to "text.json") { folder ->
-                Model.withInspected(folder.absolutePath, 16_000_000, host) { owner ->
-                    val stream = owner.prepareTensors().tokens(prompt, "generate", promptLimit, generationLimit,
-                        outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
-                    timing.consume(stream, start, host, update)
-                }
+            Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
+                val stream = owner.prepareTensors().tokens(prompt, "generate", promptLimit, generationLimit,
+                    outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
+                timing.consume(stream, start, host, update)
             }
         }
         return timing

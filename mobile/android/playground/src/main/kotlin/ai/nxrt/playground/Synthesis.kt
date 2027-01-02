@@ -101,7 +101,7 @@ private suspend fun Context.playSpeech(samples: ShortArray, rate: Int) {
 
 internal suspend fun synthesizePackage(text: String, open: () -> File, entry: String?, limit: Long,
                                        host: ConcurrencyLimiter): SpeechClip = withContext(Dispatchers.IO) {
-    Model.inspect(open().absolutePath, limit, host).use { owner ->
+    Model.withInspected(open().absolutePath, limit, host) { owner ->
         ensureActive()
         val audio = owner.prepareSynthesis(entry).synthesize(text)
         ensureActive()

@@ -2,13 +2,44 @@ package ai.nxrt.playground
 
 import ai.nxrt.Tensor
 import java.io.File
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancelAndJoin
+import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.flow.toList
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withTimeout
+import kotlinx.coroutines.yield
 import kotlinx.coroutines.runBlocking
 import org.junit.Assert.*
 import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class CatalogTest {
+    @Test fun cancelAndReopenStagedWorkflow() = runBlocking {
+        val root = System.getenv("NXRT_CATALOG_ROOT")
+        assumeTrue(root != null)
+        val graph = File(root, "mnist").listFiles()!!.single { it.extension == "onnx" }
+        val caller = Thread.currentThread()
+        val ready = CompletableDeferred<Unit>()
+        val run = launch {
+            Stage.withModel("mnist", graph) { model ->
+                val worker = Thread.currentThread()
+                assertNotSame(caller, worker)
+                model.prepareTensors()
+                yield()
+                assertSame(worker, Thread.currentThread())
+                ready.complete(Unit)
+                awaitCancellation()
+            }
+        }
+        withTimeout(10_000) {
+            ready.await()
+            run.cancelAndJoin()
+        }
+        assertTrue(run.isCancelled)
+        Stage.withModel("mnist", graph) { it.prepareTensors(); Unit }
+    }
+
     @Test fun bundledWorkflowResources() {
         val stages = listOf("mnist", "mnli", "tiny", "mms", "normalize", "mobilenet", "kolam", "u2netp",
             "nemoFeatures", "nemo", "nanoFeatures", "nanoEncoder", "nanoDecoder",
@@ -19,19 +50,20 @@ class CatalogTest {
         }
     }
 
-    @Test fun runCatalogStages() {
+    @Test fun runCatalogStages() = runBlocking {
         val root = System.getenv("NXRT_CATALOG_ROOT")
         assumeTrue(root != null)
-        fun open(name: String, execution: Stage.Execution = Stage.Execution.TENSORS): Stage {
+        suspend fun <T> withProgram(name: String, contract: String = "nxrt.tensor", body: (ai.nxrt.TensorModel) -> T): T {
             val files = File(root, name).listFiles()!!
             val graph = files.single { it.extension == "onnx" || it.extension == "textproto" }
             val data = files.singleOrNull { it.name.endsWith("_data") || it.name in setOf("vocab.json", "pair.json") }
             val limit = if (name.startsWith("starling") && graph.extension == "onnx") graph.length() else null
-            return Stage.open(name, graph.absolutePath, maxLoadBytes = limit, execution = execution,
-                externalData = data?.let { it to it.name })
+            return Stage.withModel(name, graph, maxLoadBytes = limit, sidecar = data?.let { it to it.name }) {
+                body(it.prepareTensors(contract = contract))
+            }
         }
-        fun run(name: String, inputs: Map<String, Tensor>, vararg outputs: String, execution: Stage.Execution = Stage.Execution.TENSORS) =
-            open(name, execution).use { stage ->
+        suspend fun run(name: String, inputs: Map<String, Tensor>, vararg outputs: String) =
+            withProgram(name) { stage ->
                 stage.run(inputs, outputs.toList()).also { assertEquals(outputs.toSet(), it.keys) }
             }
         fun zeros(vararg dims: Long) = Tensor.floats(dims, FloatArray(dims.reduce(Long::times).toInt()))
@@ -48,7 +80,7 @@ class CatalogTest {
         val audio = mapOf("pcm" to zeros(1, 16000))
         run("nemo", run("nemoFeatures", audio, "audio_signal", "length"), "logprobs")
         val block = run("starlingFeatures", mapOf("pcm" to zeros(7440)), "x")
-        open("starlingEncoder", execution = Stage.Execution.FEEDBACK).use { encoder ->
+        withProgram("starlingEncoder", "pkg.nxrt.tensor_feedback") { encoder ->
             for (expected in listOf(16L, 32L)) {
                 val result = encoder.run(block, listOf("encoder_out", "cache115"))
                 assertEquals(expected, result.getValue("cache115").toLongArray().single())
@@ -59,7 +91,7 @@ class CatalogTest {
         val features = run("nanoFeatures", audio, "input_features")
         val encoded = run("nanoEncoder", features, "last_hidden_state", "word_timestamp_logits", "word_boundary_logits")
         repeat(2) {
-            open("nanoDecoder", execution = Stage.Execution.FEEDBACK).use { decoder ->
+            withProgram("nanoDecoder", "pkg.nxrt.tensor_feedback") { decoder ->
                 for ((index, input) in listOf(tokens, ids(1)).withIndex()) {
                     val result = decoder.run(mapOf("input_ids" to input, "encoder_hidden_states" to encoded.getValue("last_hidden_state")),
                         listOf("logits", "cache0"))
@@ -69,7 +101,7 @@ class CatalogTest {
         }
     }
 
-    @Test fun feedbackStaysInRustAndResets() {
+    @Test fun feedbackStaysInRustAndResets() = runBlocking {
         val root = System.getenv("NXRT_CATALOG_ROOT")
         assumeTrue(root != null)
         val model = File(root, "tiny").listFiles()!!.single { it.extension == "onnx" }
@@ -83,10 +115,10 @@ class CatalogTest {
             val inputs = mapOf("input_ids" to token, "position_ids" to position, "attention_mask" to token) +
                 (0 until 16).associate { "cache$it" to Tensor.floats(longArrayOf(1, 16, 0, 4), FloatArray(0)) }
             fun logits() = prepared.run(inputs, listOf("logits")).getValue("logits").data
-            fun generate() = runBlocking {
+            suspend fun generate(): List<Long> {
                 val events = prepared.tokens("Once upon a time", "generate", 4, 3).toList()
                 assertEquals(3, events.size)
-                events.mapIndexed { index, event ->
+                return events.mapIndexed { index, event ->
                     assertEquals(4L + index, event.consumed)
                     assertEquals(event.consumed * 4096, event.feedbackBytes)
                     event.token

@@ -681,18 +681,16 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             if (slot.packaged) {
                 val choices = mutableListOf<GenerationChoice>()
                 val capabilities = try {
-                    withContext(Dispatchers.IO) {
-                        ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
-                            choices += inspected.generationChoices
-                            for (item in inspected.descriptors) {
-                                for ((name, view) in item.generation) {
-                                    view.reason?.let { details += "$name · $it" }
-                                }
-                                val status = item.reason ?: "Ready to prepare"
-                                details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
+                    ai.nxrt.Model.withInspected(path.absolutePath, modelLimit, host) { inspected ->
+                        choices += inspected.generationChoices
+                        for (item in inspected.descriptors) {
+                            for ((name, view) in item.generation) {
+                                view.reason?.let { details += "$name · $it" }
                             }
-                            inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null || it.utterances != null }
+                            val status = item.reason ?: "Ready to prepare"
+                            details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                         }
+                        inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null || it.utterances != null }
                     }
                 } catch (error: Exception) {
                     if (error is CancellationException) throw error
@@ -1606,7 +1604,7 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
             result = withContext(Dispatchers.IO) {
                 val inputs = form.feeds(values, dims)
                 val names = form.ports.outputs.keys.sorted()
-                ai.nxrt.Model.inspect(slot.open().absolutePath, limit, host).use { owner ->
+                ai.nxrt.Model.withInspected(slot.open().absolutePath, limit, host) { owner ->
                     val model = owner.prepareTensors(item.entry, item.contract, item.version)
                     val outputs = model.run(inputs, names)
                     names.joinToString("\n") { name ->

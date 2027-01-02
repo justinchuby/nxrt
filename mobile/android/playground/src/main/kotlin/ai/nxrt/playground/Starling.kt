@@ -75,18 +75,13 @@ internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
 }.buffer(capacity).flowOn(Dispatchers.IO)
 
 internal suspend fun <T> Context.withTransducer(files: List<File>, host: ConcurrencyLimiter,
-                                                 body: suspend (Model) -> T): T = withContext(Dispatchers.IO) {
+                                                 body: suspend (Model) -> T): T {
     val names = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
     require(files.size >= names.size) { "Install the complete caption package." }
-    val folder = Stage.assemble("starlingEncoder/transducer.json", files.zip(names))
-    try {
-        assets.open("starling_features.onnx.textproto").use {
-            java.nio.file.Files.copy(it, folder.resolve("features.onnx.textproto").toPath())
-        }
-        Model.withInspected(folder.absolutePath, 300_000_000, host, block = body)
-    } finally {
-        folder.deleteRecursively()
-    }
+    return Stage.withDocument("starlingEncoder/transducer.json", files.zip(names), 300_000_000, host,
+        mapOf(
+            "features.onnx.textproto" to { assets.open("starling_features.onnx.textproto") },
+        ), body)
 }
 
 internal sealed interface CaptionPlan {
@@ -183,7 +178,9 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                     is CaptionPlan.Segmented -> {
                         val file = withContext(Dispatchers.IO) { plan.open() }
                         val pcm = if (sample) withContext(Dispatchers.IO) { context.waveform(null).toFloatArray() } else null
-                        context.utteranceCaptions(file, plan.entry, plan.limit, host, pcm, finish, { stamps = it }, ready, update)
+                        Model.withInspected(file.absolutePath, plan.limit, host) { owner ->
+                            context.utteranceCaptions(owner, plan.entry, pcm, finish, { stamps = it }, ready, update)
+                        }
                     }
                     is CaptionPlan.Installed -> {
                         val path = withContext(Dispatchers.IO) { plan.open().absolutePath }
