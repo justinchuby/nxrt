@@ -100,6 +100,7 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
     Text("Story limit · ${limits.choice.maxRows} rows")
     Text("TinyStories · up to ${limits.output} new tokens")
     OutlinedTextField(prompt, { updatePrompt(it); story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
+    InsertText("story prompt", prompt, idle) { updatePrompt(it); story = ""; timing = null }
     Button({
         val input = prompt
         start {
@@ -108,6 +109,9 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
             timing = stories.generate(root, host, input, limits.choice) { story = it }
         }
     }, enabled = idle) { Text("Generate story") }
-    if (story.isNotEmpty()) Text(story)
+    if (story.isNotEmpty()) {
+        Text(story)
+        if (idle) KeepText(story, idle)
+    }
     timing?.let { Text(it.summary()) }
 }

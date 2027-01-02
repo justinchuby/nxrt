@@ -27,10 +27,18 @@ private struct PlaygroundRoot: View {
   @State private var admission: ConcurrencyLimiter?
   @State private var accepting = false
   @State private var warning: String?
+  @StateObject private var handoff = TextHandoff()
   @State private var recovery: Task<Void, Never>?
 
   var body: some View {
-    Group {
+    VStack(spacing: 0) {
+      if handoff.text != nil {
+        HStack {
+          Text("Text ready. Choose a text input before leaving the app.").font(.footnote)
+          Spacer()
+          Button("Discard text") { handoff.text = nil }
+        }.padding(.horizontal).padding(.vertical, 8).background(.regularMaterial)
+      }
       if let warning {
         ScrollView {
           VStack(spacing: 16) {
@@ -50,8 +58,13 @@ private struct PlaygroundRoot: View {
         ProgressView().onAppear { open() }
       }
     }
-    .onChange(of: phase) { _ in refresh() }
+    .environmentObject(handoff)
+    .onChange(of: phase) {
+      if $0 == .background { handoff.text = nil }
+      refresh()
+    }
     .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in
+      handoff.text = nil
       recovery?.cancel()
       do {
         try admission?.setLimit(0)
@@ -199,6 +212,42 @@ private struct TensorLab: View {
         } catch {
           failure = error.localizedDescription
         }
+      }
+    }
+  }
+}
+
+/// One explicit transfer per scene, independent of model ownership and the system clipboard.
+private final class TextHandoff: ObservableObject {
+  @Published var text: String?
+}
+
+struct KeepText: View {
+  @EnvironmentObject private var handoff: TextHandoff
+  let text: String
+
+  var body: some View {
+    if text.utf8.count > 65536 {
+      Text("Result exceeds the 64 KiB text transfer limit.").font(.footnote)
+    } else if handoff.text != text && !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+      Button(handoff.text == nil ? "Keep text for another tool" : "Replace kept text") {
+        handoff.text = text
+      }
+    }
+  }
+}
+
+struct InsertText: View {
+  @EnvironmentObject private var handoff: TextHandoff
+  let field: String
+  @Binding var value: String
+
+  var body: some View {
+    if handoff.text != nil {
+      Button(value.isEmpty ? "Use kept text as " + field : "Replace " + field + " with kept text") {
+        guard let text = handoff.text else { return }
+        value = text
+        handoff.text = nil
       }
     }
   }

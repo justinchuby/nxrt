@@ -222,10 +222,11 @@ struct PhotoLab: View {
           Text("Classified frames \(count)").accessibilityIdentifier("cameraFrames")
         } else if subject == nil {
           Text("This model provides class IDs without labels.").font(.footnote)
-        } else if let openStory, let subject {
-          Button("Use top label in story") { openStory("Once upon a time, there was a \(subject)") }
-        } else {
-          Text("Install TinyStories first to write a story from the top label.").font(.footnote)
+        } else if let subject {
+          if let openStory {
+            Button("Use top label in story") { openStory("Once upon a time, there was a \(subject)") }
+          }
+          KeepText(text: subject)
         }
         Image(decorative: preview, scale: 1).resizable().aspectRatio(contentMode: .fit)
       }

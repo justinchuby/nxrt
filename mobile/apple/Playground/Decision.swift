@@ -51,6 +51,7 @@ struct DecisionLab: View {
   var body: some View {
     Section("Decision · MobileBERT · CPU") {
       TextField("English ticket", text: $ticket, axis: .vertical).accessibilityIdentifier("ticket")
+      InsertText(field: "ticket", value: $ticket)
       Button("Switch example") { ticket = ticket == billingTicket ? technical : billingTicket }
       TextField("Claim to check", text: $claim, axis: .vertical)
       Button("Analyze ticket") {
@@ -98,6 +99,7 @@ struct ClaimLab: View {
     let options = claims
     TextField("Premise", text: $premise)
       .accessibilityIdentifier("claimPremise")
+    InsertText(field: "premise", value: $premise)
     TextField("Claims, one per line", text: $candidates, axis: .vertical)
       .accessibilityIdentifier("claimCandidates")
     Text("Up to 16 claims · \(String(capability.maxUTF8Bytes)) UTF-8 bytes per text · \(String(capability.maxTokens)) tokens per pair")

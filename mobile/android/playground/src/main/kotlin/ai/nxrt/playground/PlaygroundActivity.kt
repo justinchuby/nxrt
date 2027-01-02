@@ -92,7 +92,7 @@ class PlaygroundActivity : ComponentActivity() {
                         Button({ host.restart(); gate.update(false) }) { Text("Start fresh") }
                     }
                 } else CompositionLocalProvider(LocalAdmission provides checkNotNull(host.grant)) {
-                    Tabs()
+                    WithTextHandoff(lifecycle) { Tabs() }
                 }
             }
         }
@@ -102,6 +102,7 @@ class PlaygroundActivity : ComponentActivity() {
     private fun Tabs() {
         var tab by remember { mutableStateOf(PlaygroundTab.Explore) }
         Scaffold(
+            topBar = { Box(Modifier.statusBarsPadding()) { HandoffNotice() } },
             bottomBar = {
                 NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
                     PlaygroundTab.entries.forEach { item ->

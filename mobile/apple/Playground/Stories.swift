@@ -86,6 +86,7 @@ struct StoryLab: View {
         Text("Story limit · \(plan.choice.maxRows) rows")
           .font(.footnote).accessibilityIdentifier("storyCapacity")
         Text("Up to \(plan.output) new tokens")
+        InsertText(field: "story prompt", value: $prompt)
         TextField("Story prompt", text: $prompt).onChange(of: prompt) { _ in story = ""; timing = nil }
         Button("Generate story") {
           let input = prompt
@@ -99,7 +100,10 @@ struct StoryLab: View {
             timing = measured
           }
         }
-        if !story.isEmpty { Text(story).accessibilityIdentifier("story") }
+        if !story.isEmpty {
+          Text(story).accessibilityIdentifier("story")
+          KeepText(text: story)
+        }
         if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("storyTiming") }
       } else {
         Text(failure ?? "Checking generation…")

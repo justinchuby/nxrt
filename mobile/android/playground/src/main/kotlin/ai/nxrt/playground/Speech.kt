@@ -224,14 +224,11 @@ internal fun SpeechLab(source: CTCSource, lifecycle: Lifecycle, idle: Boolean,
         if (it.text.isNotBlank()) {
             if (openTicket != null) {
                 Button({ openTicket(it.text) }, enabled = idle) { Text("Use transcript as ticket") }
-            } else {
-                Text("Install MobileBERT to review this transcript as a ticket.")
             }
             if (openStory != null) {
                 Button({ openStory(it.text) }, enabled = idle) { Text("Use transcript in story") }
-            } else {
-                Text("Install TinyStories first to continue the transcript as fiction.")
             }
+            KeepText(it.text, idle)
         }
         if (it.timing != null) {
             Text(it.timing.summary())

@@ -1205,7 +1205,9 @@ extension PlaygroundUITests {
       XCTAssertTrue(prediction.label.hasPrefix("Class "), prediction.label)
       XCTAssertTrue(app.staticTexts["This model provides class IDs without labels."].exists)
       XCTAssertFalse(app.buttons["Use top label in story"].exists)
+      XCTAssertFalse(app.buttons["Keep text for another tool"].exists)
     } else {
+      XCTAssertTrue(app.buttons["Keep text for another tool"].waitForExistence(timeout: 5))
       XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
     }
   }
@@ -1226,10 +1228,10 @@ extension PlaygroundUITests {
   }
 
   @MainActor
-  private func exploreLargePackage(_ scenario: String, title: String, limit: Int) throws -> XCUIApplication {
+  private func exploreLargePackage(_ scenario: String, title: String, limit: Int, in current: XCUIApplication? = nil) throws -> XCUIApplication {
     continueAfterFailure = false
-    let app = XCUIApplication()
-    app.launch()
+    let app = current ?? XCUIApplication()
+    if current == nil { app.launch() }
     let task = app.buttons[scenario]
     if !task.isHittable { app.swipeUp() }
     task.tap()
@@ -1288,6 +1290,51 @@ extension PlaygroundUITests {
   }
 
   @MainActor
+  func testTransferTextBetweenPackages() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launch()
+    let story = app.buttons["Write a story"]
+    if !story.isHittable { app.swipeUp() }
+    story.tap()
+    let menu = app.buttons["Use installed package"]
+    try XCTSkipUnless(menu.waitForExistence(timeout: 6), "Stage the text and voice packages.")
+    menu.tap()
+    let item = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Multiple views")).firstMatch
+    try XCTSkipUnless(item.waitForExistence(timeout: 5), "Stage the multiple generation views fixture.")
+    item.tap()
+    try runCompletion(app)
+    let keep = app.buttons["Keep text for another tool"]
+    if !keep.isHittable { app.swipeDown() }
+    XCTAssertTrue(keep.waitForExistence(timeout: 5), app.debugDescription)
+    keep.tap()
+    let discard = app.buttons["Discard text"]
+    XCTAssertTrue(discard.waitForExistence(timeout: 5))
+    discard.tap()
+    XCTAssertTrue(keep.waitForExistence(timeout: 5))
+    keep.tap()
+    XCTAssertTrue(discard.waitForExistence(timeout: 5))
+    app.navigationBars.buttons.firstMatch.tap()
+    XCTAssertTrue(app.staticTexts["Choose a scenario"].waitForExistence(timeout: 5), app.debugDescription)
+    _ = try exploreLargePackage("Text to speech", title: "00 Voice fixture", limit: 256, in: app)
+    let voice = app.buttons["Speech synthesis · narrate"]
+    XCTAssertTrue(voice.waitForExistence(timeout: 10), app.debugDescription)
+    voice.tap()
+    let insert = app.buttons["Use kept text as speech input"]
+    XCTAssertTrue(insert.waitForExistence(timeout: 5), app.debugDescription)
+    insert.tap()
+    XCTAssertEqual(app.textFields["synthesisInput"].value as? String, "reply")
+    XCTAssertFalse(discard.exists)
+    XCTAssertFalse(app.staticTexts["speechReady"].exists)
+    let run = app.buttons["Synthesize speech"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let status = app.staticTexts["speechReady"]
+    XCTAssertTrue(status.waitForExistence(timeout: 45), app.debugDescription)
+    XCTAssertTrue(status.label.contains("16 kHz mono"))
+  }
+
+  @MainActor
   func testExplorePackage() throws {
     continueAfterFailure = false
     let app = XCUIApplication()
@@ -1313,6 +1360,16 @@ extension PlaygroundUITests {
     story.tap()
     try choosePackage()
     try runCompletion(app)
+    let keep = app.buttons["Keep text for another tool"]
+    if !keep.isHittable { app.swipeDown() }
+    keep.tap()
+    let discard = app.buttons["Discard text"]
+    XCTAssertTrue(discard.waitForExistence(timeout: 5))
+    XCUIDevice.shared.press(.home)
+    XCTAssertTrue(app.wait(for: .runningBackground, timeout: 8))
+    app.activate()
+    XCTAssertFalse(discard.exists)
+    XCTAssertFalse(app.buttons["Use kept text as message"].exists)
   }
 
   @MainActor

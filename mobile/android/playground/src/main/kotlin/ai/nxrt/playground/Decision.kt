@@ -64,6 +64,7 @@ internal fun DecisionLab(decision: Decision, root: File, lifecycle: Lifecycle, i
     }
     Text("Decision · MobileBERT · CPU", style = MaterialTheme.typography.titleMedium)
     OutlinedTextField(ticket, { editTicket(it); results = emptyList() }, enabled = idle, label = { Text("English ticket") })
+    InsertText("ticket", ticket, idle) { editTicket(it); results = emptyList() }
     TextButton({ editTicket(if (ticket == billingTicket) technical else billingTicket); results = emptyList() }, enabled = idle) {
         Text("Switch example")
     }
@@ -103,6 +104,7 @@ internal fun ClaimLab(capability: Model.EntailmentCapability, open: () -> File, 
     val claims = candidates.lines().filter { it.isNotBlank() }
     OutlinedTextField(premise, { premise = it; result = "" }, Modifier.testTag("claimPremise"),
         enabled = idle, label = { Text("Premise") })
+    InsertText("premise", premise, idle) { premise = it; result = "" }
     OutlinedTextField(candidates, { candidates = it; result = "" }, Modifier.testTag("claimCandidates"),
         enabled = idle, label = { Text("Claims, one per line") })
     Text("Up to 16 claims · ${capability.maxUtf8Bytes} UTF-8 bytes per text · ${capability.maxTokens} tokens per pair",

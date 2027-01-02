@@ -1468,10 +1468,17 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
             Text(if (message.role == ChatMessage.Role.USER) "You" else "Assistant",
                 style = MaterialTheme.typography.labelMedium)
             Text(message.content, Modifier.testTag("turn-$index"))
+            if (index == history.lastIndex && message.role == ChatMessage.Role.ASSISTANT) KeepText(message.content, idle)
         }
     }
     OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
         modifier = Modifier.testTag("generation-input"), enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
+    InsertText(if (chat) "message" else "raw prompt", prompt, idle) {
+        prompt = it
+        response = ""
+        status = ""
+        timing = null
+    }
     var requested by remember { mutableStateOf(128) }
     val outputLimit = minOf(requested.toLong(), choice.maxRows).toInt()
     var choosing by remember { mutableStateOf(false) }
@@ -1529,7 +1536,10 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
             }
         }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to $outputLimit tokens") }
     }
-    if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
+    if (response.isNotEmpty()) {
+        Text(response, Modifier.testTag("generation-output"))
+        if (!running) KeepText(response, idle)
+    }
     if (status.isNotEmpty()) Text(status, Modifier.testTag("generation-status"), style = MaterialTheme.typography.bodySmall)
     timing?.let { Text(it.summary(), style = MaterialTheme.typography.bodySmall) }
 }

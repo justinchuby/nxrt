@@ -324,7 +324,9 @@ class PlaygroundTest {
         }
         if (entry == "unlabeled") {
             ui.onNodeWithText("This model provides class IDs without labels.").assertExists()
-            ui.onNodeWithText("Install TinyStories first", substring = true).assertDoesNotExist()
+            ui.onNodeWithText("Keep text for another tool").assertDoesNotExist()
+        } else {
+            ui.onNodeWithText("Keep text for another tool").assertExists()
         }
     }
 
@@ -1570,6 +1572,42 @@ class PlaygroundTest {
         } finally {
             file.delete()
         }
+    }
+
+    @Test fun transferTextBetweenPackages() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("transferText") == "true")
+        fun generateReply() {
+            tap("Write a story")
+            tap("Use installed package")
+            waitForText("00 Multiple views", substring = true)
+            ui.onNodeWithText("00 Multiple views", substring = true).performClick()
+            runCompletion()
+        }
+        generateReply()
+        val keep = "Keep text for another tool"
+        tap(keep)
+        ui.onNodeWithText("Discard text").performClick()
+        ui.onNodeWithText("Use kept text as message").assertDoesNotExist()
+        tap(keep)
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.CREATED)
+        ui.activityRule.scenario.moveToState(androidx.lifecycle.Lifecycle.State.RESUMED)
+        ui.onNodeWithText("Discard text").assertDoesNotExist()
+        ui.onNodeWithText("Use kept text as message").assertDoesNotExist()
+
+        ui.onNodeWithText("‹ Back").performClick()
+        generateReply()
+        tap(keep)
+        ui.onNodeWithText("‹ Back").performClick()
+        exploreLargePackage("Text to speech", "00 Voice fixture", 256)
+        tap("Speech synthesis · narrate")
+        ui.onNodeWithText("Synthesize speech").assertIsNotEnabled()
+        tap("Use kept text as speech input")
+        ui.onNodeWithTag("synthesisInput").assertTextContains("reply")
+        ui.onNodeWithText("Discard text").assertDoesNotExist()
+        ui.onNodeWithText("Play speech").assertDoesNotExist()
+        tap("Synthesize speech")
+        waitForText("16 kHz mono", 45000, substring = true)
+        ui.onNodeWithText("Play speech").assertExists()
     }
 
     @Test fun multipleGenerationViews() {
