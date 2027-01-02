@@ -331,14 +331,16 @@ pub(crate) fn score_softmax_value_prefill_sparse_indexed(
             kf,
             super::super::FlatCache::PackedF16 | super::super::FlatCache::PackedF8E4M3
         )
+        && builder.supports_x_workgroup(128)?
+        && let Some(PrefillSlab {
+            ss_offset,
+            sp_offset,
+            skv_offset,
+            slab_floats,
+            ..
+        }) = KvTile::Indexed.slab(depth, vd, builder.max_workgroup_bytes()?)
     {
         let fp8 = kf == super::super::FlatCache::PackedF8E4M3;
-        let sq_floats = (16 * depth) / 2;
-        let ss_offset = sq_floats;
-        let sp_offset = ss_offset + 16 * 32;
-        let skv_offset = sp_offset + (16 * 32) / 2;
-        let main_floats = skv_offset + (32 * depth.max(vd)) / 2;
-        let slab_floats = main_floats.max(16 * vd);
         let scale_lit = literal(scale);
 
         let (kv_decls, qk_load, pv_load) = if fp8 {

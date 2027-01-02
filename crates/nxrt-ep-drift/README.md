@@ -201,8 +201,11 @@ and uses kernels that do not require Metal 4 tensor operations.
 
 Set `NXRT_DRIFT_METAL_DISABLE_TENSOR=1` before launching a fresh process to
 exercise that fallback. Unset the variable for normal selection. The
-`projection_tests` in the [Metal workflow](../../.github/workflows/drift-ep.yml)
-run in both modes. The half prefill test checks the advertised capability
+`fallback_tests` in the [Metal workflow](../../.github/workflows/drift-ep.yml)
+run in both modes. Packed and indexed prefill attention check the 128-thread
+limit and peak threadgroup storage before selecting a tensor kernel. The
+indexed kernel keeps row scales, key indices and rescaling flags live outside
+the shared tile. The half prefill test checks the advertised capability
 before comparing FP16 and BF16 results with the reference. This checks
 kernel selection on the current GPU. Record the chip, OS and memory tier
 when comparing throughput across Apple silicon generations.

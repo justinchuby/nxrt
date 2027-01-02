@@ -102,7 +102,8 @@ pub(crate) fn score_softmax_value_prefill(
     if window <= 0
         && let Some(m4_source) = m4_source
         && builder.supports_tensor_ops()?
-        && m4_source.supports_prefill(queries, keys, depth, vd)
+        && let Some(slab) =
+            m4_source.prefill_slab(queries, keys, depth, vd, builder.max_workgroup_bytes()?)
     {
         return score_softmax_value_prefill_m4(
             builder,
@@ -118,6 +119,7 @@ pub(crate) fn score_softmax_value_prefill(
             depth,
             vd,
             m4_source,
+            slab,
         );
     }
     let q_per_lane = d_slices.div_ceil(32);
@@ -364,8 +366,69 @@ pub(super) enum M4KvSource {
     DenseF32,
 }
 
+pub(super) struct PrefillSlab {
+    pub(super) ss_offset: i32,
+    pub(super) sp_offset: i32,
+    pub(super) skv_offset: i32,
+    pub(super) main_floats: i32,
+    pub(super) slab_floats: i32,
+}
+
+pub(super) enum KvTile {
+    Direct,
+    Staged,
+    Indexed,
+}
+
+impl KvTile {
+    // Callers validate tile geometry before computing offsets.
+    pub(super) fn slab(self, depth: i32, vd: i32, available: u32) -> Option<PrefillSlab> {
+        let sq_floats = (16 * depth) / 2;
+        let ss_offset = sq_floats;
+        let sp_offset = ss_offset + 16 * 32;
+        let skv_offset = sp_offset + (16 * 32) / 2;
+        let staged_kv = !matches!(self, Self::Direct);
+        let main_floats = if staged_kv {
+            skv_offset + (32 * depth.max(vd)) / 2
+        } else {
+            skv_offset
+        };
+        // A 16 x 512 float output occupies the full 32 KiB. Retire the row
+        // factors and SIMD flags before reusing their space for the final store.
+        let (slab_floats, extra) = match self {
+            // Sparse kernels keep row scales, key indices and flags outside the slab.
+            Self::Indexed => (main_floats.max(16 * vd), 16 + 32 + 4),
+            _ => ((main_floats + 16 + 4 + 4).max(16 * vd), 0),
+        };
+        ((slab_floats + extra) as u32 * 4 <= available).then_some(PrefillSlab {
+            ss_offset,
+            sp_offset,
+            skv_offset,
+            main_floats,
+            slab_floats,
+        })
+    }
+}
 impl M4KvSource {
-    pub(super) fn supports_prefill(self, queries: i32, keys: i32, depth: i32, vd: i32) -> bool {
+    pub(super) fn prefill_slab(
+        self,
+        queries: i32,
+        keys: i32,
+        depth: i32,
+        vd: i32,
+        available: u32,
+    ) -> Option<PrefillSlab> {
+        if !self.supports_prefill(queries, keys, depth, vd) {
+            return None;
+        }
+        let tile = match self {
+            Self::PackedF16 => KvTile::Direct,
+            _ => KvTile::Staged,
+        };
+        tile.slab(depth, vd, available)
+    }
+
+    fn supports_prefill(self, queries: i32, keys: i32, depth: i32, vd: i32) -> bool {
         // Only packed half reads both tiles directly from device memory.
         // The wide accumulator pays off only on longer prefills.
         if depth == 512 && vd == 512 {
@@ -375,6 +438,29 @@ impl M4KvSource {
             && [depth, vd]
                 .into_iter()
                 .all(|n| (32..=256).contains(&n) && n % 32 == 0)
+    }
+}
+
+#[test]
+fn prefill_checks_peak_shared_storage_before_emission() {
+    use M4KvSource::*;
+    assert!(KvTile::Indexed.slab(256, 256, 27855).is_none());
+    assert!(KvTile::Indexed.slab(256, 256, 27856).is_some());
+    for (source, d, v, bytes) in [
+        (PackedF16, 512, 512, 32768),
+        (PackedF16, 256, 256, 16384),
+        (PackedF8E4M3, 256, 128, 27744),
+        (DenseF32, 128, 256, 23648),
+    ] {
+        assert!(source.prefill_slab(256, 256, d, v, bytes - 1).is_none());
+        assert_eq!(
+            source
+                .prefill_slab(256, 256, d, v, bytes)
+                .unwrap()
+                .slab_floats as u32
+                * 4,
+            bytes
+        );
     }
 }
 
@@ -403,7 +489,7 @@ fn wide_m4_prefill_requires_direct_kv_tiles_and_long_rows() {
 /// prefill kernel over `PackedF16`, `PackedF8E4M3`, or dense FP32 KV tensors
 /// (`BQ=16, BC=32`).
 #[allow(clippy::too_many_arguments)]
-pub(super) fn score_softmax_value_prefill_m4(
+fn score_softmax_value_prefill_m4(
     builder: &mut crate::drift::builder::Builder,
     query: crate::drift::builder::Value,
     key: crate::drift::builder::Value,
@@ -417,24 +503,19 @@ pub(super) fn score_softmax_value_prefill_m4(
     depth: i32,
     vd: i32,
     kv_source: M4KvSource,
+    slab: PrefillSlab,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [_, heads, queries, _] = query.shape();
     let d_slices = depth / 4;
     let v_slices = vd / 4;
-    let sq_floats = (16 * depth) / 2;
-    let ss_offset = sq_floats;
-    let sp_offset = ss_offset + 16 * 32;
-    let skv_offset = sp_offset + (16 * 32) / 2;
-    let staged_kv = !matches!(kv_source, M4KvSource::PackedF16);
-    let main_floats = if staged_kv {
-        skv_offset + (32 * depth.max(vd)) / 2
-    } else {
-        skv_offset
-    };
-    // A 16 x 512 float output occupies the full 32 KiB. Retire the row
-    // factors and SIMD flags before reusing their space for the final store.
-    let slab_floats = (main_floats + 16 + 4 + 4).max(16 * vd);
+    let PrefillSlab {
+        ss_offset,
+        sp_offset,
+        skv_offset,
+        main_floats,
+        slab_floats,
+    } = slab;
     // Split scale across Q and K for dense FP32 inputs to avoid FP16 overflow on
     // large query/key magnitudes while keeping PackedF16/FP8 exact with existing paths.
     let q_scale_lit = if matches!(kv_source, M4KvSource::DenseF32) {
