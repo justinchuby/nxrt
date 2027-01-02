@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ConcurrencyLimiter
-import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import ai.nxrt.Model
 import ai.nxrt.ModelStore
@@ -28,13 +27,12 @@ import kotlinx.coroutines.*
 internal class SpeechClip(val samples: ShortArray, val rate: Int)
 private const val sample = "Welcome to the playground."
 
-internal class Synthesis(private val model: HubArtifact, private val vocab: HubArtifact) {
+internal class Synthesis(private val files: CatalogFiles) {
 
     private suspend fun <T> withVoice(root: File, host: ConcurrencyLimiter,
                                       body: suspend (Model, Model.Descriptor) -> T): T = withContext(Dispatchers.IO) {
         ensureActive()
-        Stage.withModel("mms", model.open(root), maxLoadBytes = 128_000_000,
-            admission = host, sidecar = vocab.open(root) to "vocab.json") { owner ->
+        files.withModel(root, 128_000_000, host) { owner ->
             val voice = checkNotNull(owner.descriptors.singleOrNull { it.synthesis != null }) {
                 "Expected one speech synthesis interface in the example."
             }

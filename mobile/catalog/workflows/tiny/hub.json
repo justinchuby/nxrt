@@ -1,0 +1,8 @@
+{
+  "repository": "onnx-community/TinyStories-1M-ONNX",
+  "files": {
+    "model.onnx": "onnx/model_quantized.onnx",
+    "text.json": "tokenizer.json"
+  },
+  "samples": []
+}

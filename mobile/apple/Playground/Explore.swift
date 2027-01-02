@@ -1,3 +1,4 @@
+import PlaygroundKit
 import NXRTWorkflow
 import NXRT
 import NXRTHub
@@ -162,9 +163,9 @@ struct Examples: Sendable {
 
   subscript(scene: Scenario) -> HubSelection? { selections[scene] }
 
-  var story: Stories? { self[.story].map { Stories(model: $0.files[0], tokenizer: $0.files[1]) } }
-  var decision: Decision? { self[.decision].map { Decision(model: $0.files[0], tokenizer: $0.files[1]) } }
-  var voice: Synthesis? { self[.voice].map { Synthesis(model: $0.files[0], vocab: $0.files[1]) } }
+  private(set) var story: Stories?
+  private(set) var decision: Decision?
+  private(set) var voice: Synthesis?
 
   init(for scene: Scenario?, read: (String) throws -> Data = { name in
     guard let file = Bundle.main.url(forResource: name, withExtension: "json") else {
@@ -197,11 +198,20 @@ struct Examples: Sendable {
         switch task {
         case .captions: selections[task] = try captions("cohere", "nanoFeatures")
         case .art: selections[task] = try selection("kolam", 3_000_000)
-        case .voice: selections[task] = try selection("mms", 120_000_000, "mms_vocab")
+        case .voice:
+          let pins = try selection("mms", 120_000_000, "mms_vocab")
+          voice = Synthesis(files: try CatalogFiles("mms", pins))
+          selections[task] = pins
         case .segment: selections[task] = try selection("u2netp", 5_000_000)
         case .classify: selections[task] = try selection("mobilenet", 16_000_000)
-        case .story: selections[task] = try selection("tiny", 16_000_000, "tiny_tokenizer")
-        case .decision: selections[task] = try selection("mnli", 32_000_000, "mnli_tokenizer")
+        case .story:
+          let pins = try selection("tiny", 16_000_000, "tiny_tokenizer")
+          story = Stories(files: try CatalogFiles("tiny", pins))
+          selections[task] = pins
+        case .decision:
+          let pins = try selection("mnli", 32_000_000, "mnli_tokenizer")
+          decision = Decision(files: try CatalogFiles("mnli", pins))
+          selections[task] = pins
         case .audio: selections[task] = try selection("nemo", 30_000_000)
         case .digits: continue
         }
@@ -211,5 +221,52 @@ struct Examples: Sendable {
       do { starling = try captions("starling", "starlingEncoder") }
       catch { unavailable.append("Starling") }
     }
+  }
+}
+
+/// Bind bundled workflow aliases to exact Hub paths. Only pins open local files.
+struct CatalogFiles: Sendable {
+  private let metadata: URL
+  let aliases: [String: HubArtifact]
+  let samples: [HubArtifact]
+
+  init(_ folder: String, _ selection: HubSelection) throws {
+    struct Manifest: Decodable {
+      let repository: String?
+      let files: [String: String]
+      let samples: [String]
+    }
+    let decoder = JSONDecoder()
+    let url = try Speech.resource("workflows").appendingPathComponent(folder).appendingPathComponent("hub.json")
+    let manifest = try decoder.decode(Manifest.self, from: Data(contentsOf: url))
+    metadata = url.deletingLastPathComponent().appendingPathComponent("inference_metadata.json")
+    var pins = [String: HubArtifact]()
+    for pin in selection.files {
+      let link = try decoder.decode(HubFileLink.self, from: pin.descriptor)
+      guard manifest.repository == nil || manifest.repository == link.repository,
+            pins.updateValue(pin, forKey: link.filename) == nil else {
+        throw LabError("Unexpected repository or repeated Hub path in the example.")
+      }
+    }
+    func bind(_ path: String) throws -> HubArtifact {
+      guard let pin = pins.removeValue(forKey: path) else {
+        throw LabError("Missing or repeated Hub path: \(path)")
+      }
+      return pin
+    }
+    aliases = try manifest.files.mapValues(bind)
+    samples = try manifest.samples.map(bind)
+    guard pins.isEmpty else { throw LabError("Unexpected files in the installed example.") }
+  }
+
+  func withModel<T: Sendable>(_ root: URL, maxLoadBytes: Int, admission: ConcurrencyLimiter,
+                              _ body: @Sendable (Model) async throws -> T) async throws -> T {
+    let directory = try Stage.assemble(metadata, files: open(in: root))
+    defer { try? FileManager.default.removeItem(at: directory) }
+    return try await Model.withInspected(directory, maxLoadBytes: maxLoadBytes, admission: admission, body)
+  }
+
+  func open(in root: URL) throws -> [(URL, String)] {
+    try aliases.map { (try $0.value.open(in: root), $0.key) }
   }
 }

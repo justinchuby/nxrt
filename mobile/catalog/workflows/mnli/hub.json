@@ -1,0 +1,8 @@
+{
+  "repository": "Xenova/mobilebert-uncased-mnli",
+  "files": {
+    "model.onnx": "onnx/model_quantized.onnx",
+    "pair.json": "tokenizer.json"
+  },
+  "samples": []
+}

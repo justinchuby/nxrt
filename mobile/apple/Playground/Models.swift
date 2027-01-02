@@ -1081,8 +1081,8 @@ struct Models: View {
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }
-    if let voice = examples.voice, entry.matches(examples[.voice]) {
-      if modelLimit < voice.model.bytes + voice.vocab.bytes {
+    if let voice = examples.voice, let selection = examples[.voice], entry.matches(selection) {
+      if modelLimit < selection.bytes {
         raiseLimit(256)
       } else {
         Text("MMS English · Noncommercial use only").font(.footnote)

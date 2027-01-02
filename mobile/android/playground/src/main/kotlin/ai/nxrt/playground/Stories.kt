@@ -1,6 +1,5 @@
 package ai.nxrt.playground
 
-import ai.nxrt.HubArtifact
 import ai.nxrt.Model
 import ai.nxrt.ModelStore
 import ai.nxrt.TokenRendering
@@ -15,10 +14,10 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
 import kotlinx.coroutines.*
 
-internal class Stories(private val model: HubArtifact, val tokenizer: HubArtifact) {
+internal class Stories(private val files: CatalogFiles) {
     private suspend fun <T> withChoices(root: File, host: ai.nxrt.ConcurrencyLimiter,
                                      body: suspend (Model, List<Model.GenerationChoice>) -> T): T = withContext(Dispatchers.IO) {
-        Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
+        files.withModel(root, 16_000_000, host) { owner ->
             val choices = owner.generationChoices.filterNot { it.chat }
             check(choices.isNotEmpty()) { "No raw completion interface available." }
             body(owner, choices)
@@ -58,10 +57,6 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         }
         lifecycle.addObserver(observer)
         onDispose { lifecycle.removeObserver(observer) }
-    }
-    if (!stories.tokenizer.file(root).isFile) {
-        Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
-        return
     }
     var choices by remember(root) { mutableStateOf(emptyList<Model.GenerationChoice>()) }
     var error by remember(root) { mutableStateOf<String?>(null) }

@@ -73,6 +73,24 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun exampleBindings() {
+        val examples = InstrumentationRegistry.getInstrumentation().targetContext.examples(null)
+        for ((scene, folder, alias) in listOf(
+            Triple(Scene.Story, "tiny", "text.json"), Triple(Scene.Decision, "mnli", "pair.json"),
+            Triple(Scene.Voice, "mms", "vocab.json")
+        )) {
+            val pins = checkNotNull(examples[scene]).files
+            val reversed = ai.nxrt.HubSelection(pins[1], listOf(pins[0]), HubInstaller.ceiling)
+            val files = CatalogFiles(folder, reversed)
+            assertEquals(pins[0].descriptor, files.aliases.getValue("model.onnx").descriptor)
+            assertEquals(pins[1].descriptor, files.aliases.getValue(alias).descriptor)
+            val partial = ai.nxrt.HubSelection(pins[0], emptyList(), HubInstaller.ceiling)
+            assertTrue(runCatching { CatalogFiles(folder, partial) }.isFailure)
+        }
+        val story = checkNotNull(examples[Scene.Story]).selection
+        assertTrue(runCatching { CatalogFiles("mnli", story) }.isFailure)
+    }
+
     @Test fun captionBindings() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
         fun pins(name: String) = ai.nxrt.HubSelection.restore(
@@ -160,8 +178,8 @@ class PlaygroundTest {
         val root = ai.nxrt.ModelStore.destination(context.cacheDir)
         try {
             check(File(context.cacheDir, "story").copyRecursively(root))
-            val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
-            val stories = Stories(model, tokenizer)
+            val workflow = checkNotNull(context.examples(Scene.Story)[Scene.Story]?.workflow)
+            val stories = Stories(workflow)
             ai.nxrt.ConcurrencyLimiter(1).use { host ->
                 var story = ""
                 val choices = runBlocking { stories.inspect(root, host) }.associateBy { it.name }
@@ -181,11 +199,11 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "story")
-        val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
+        val workflow = checkNotNull(context.examples(Scene.Story)[Scene.Story]?.workflow)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
                 withTimeout(90_000) {
-                    Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
+                    workflow.withModel(root, 16_000_000, host) { owner ->
                         val choice = owner.generationChoices.single { it.name == "generate" }
                         assertEquals(4096L, choice.feedbackBytesPerRow)
                         assertEquals(0L, choice.feedbackBytes(0))
@@ -275,8 +293,8 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "decision")
-        val (model, tokenizer) = checkNotNull(context.examples(Scene.Decision)[Scene.Decision]).files
-        val decision = Decision(model, tokenizer)
+        val workflow = checkNotNull(context.examples(Scene.Decision)[Scene.Decision]?.workflow)
+        val decision = Decision(workflow)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
                 for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
@@ -297,13 +315,13 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "catalog")
-        val files = checkNotNull(context.examples(Scene.Voice)[Scene.Voice]).files
+        val workflow = checkNotNull(context.examples(Scene.Voice)[Scene.Voice]?.workflow)
         val pins = ai.nxrt.ModelStore.destination(context.cacheDir)
         check(pins.mkdir())
         try {
-            File(root, "mms.onnx").copyTo(files[0].file(pins))
-            File(root, "vocab.json").copyTo(files[1].file(pins))
-            val voice = Synthesis(files[0], files[1])
+            File(root, "mms.onnx").copyTo(workflow.aliases.getValue("model.onnx").file(pins))
+            File(root, "vocab.json").copyTo(workflow.aliases.getValue("vocab.json").file(pins))
+            val voice = Synthesis(workflow)
             ai.nxrt.ConcurrencyLimiter(1).use { host ->
                 val capability = voice.inspect(pins, host)
                 assertEquals(100L, capability.maxUtf8Bytes)

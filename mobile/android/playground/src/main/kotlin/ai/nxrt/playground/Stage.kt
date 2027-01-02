@@ -13,14 +13,19 @@ import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
 
 /** Bind bundled workflow aliases to exact Hub paths. Only pins open local files. */
-internal class CatalogFiles(folder: String, selection: HubSelection) {
-    private val pins = selection.files.associateBy { JSONObject(it.descriptor).getString("filename") }
+internal class CatalogFiles(private val folder: String, selection: HubSelection) {
     val aliases: Map<String, HubArtifact>
     val samples: List<HubArtifact>
 
     init {
         val data = checkNotNull(Stage::class.java.getResourceAsStream("/$folder/hub.json"))
         val manifest = data.bufferedReader().use { JSONObject(it.readText()) }
+        val pins = selection.files.associateBy {
+            val link = JSONObject(it.descriptor)
+            require(!manifest.has("repository") || manifest.getString("repository") == link.getString("repository"))
+            link.getString("filename")
+        }
+        require(pins.size == selection.files.size) { "Repeated Hub path in the example." }
         val files = manifest.getJSONObject("files")
         val audio = manifest.getJSONArray("samples")
         val names = files.keys().asSequence().associateWith { files.getString(it) }
@@ -31,6 +36,11 @@ internal class CatalogFiles(folder: String, selection: HubSelection) {
         }
         aliases = names.mapValues { pins.getValue(it.value) }
         samples = paths.map { pins.getValue(it) }
+    }
+
+    suspend fun <T> withModel(root: File, limit: Long, host: ConcurrencyLimiter,
+                              body: suspend (Model) -> T): T = withContext(Dispatchers.IO) {
+        Stage.withDocument("$folder/inference_metadata.json", open(root), limit, host, body = body)
     }
 
     fun open(root: File) = aliases.map { (name, pin) -> pin.open(root) to name }

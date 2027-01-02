@@ -9,8 +9,7 @@ import SwiftUI
 struct Stories: Sendable {
   private func withChoices<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
                                      _ body: @Sendable (Model, [Model.GenerationChoice]) async throws -> T) async throws -> T {
-    try await Stage.withModel("tiny", model.open(in: root), maxLoadBytes: 16_000_000,
-                              admission: admission, sidecar: (tokenizer.open(in: root), "text.json")) { package in
+    try await files.withModel(root, maxLoadBytes: 16_000_000, admission: admission) { package in
       let choices = package.generationChoices.filter { !$0.chat }
       guard !choices.isEmpty else { throw LabError("No raw completion interface available.") }
       return try await body(package, choices)
@@ -23,8 +22,7 @@ struct Stories: Sendable {
     }
   }
 
-  let model: HubArtifact
-  let tokenizer: HubArtifact
+  let files: CatalogFiles
 
   func generate(root: URL, admission: ConcurrencyLimiter, prompt: String,
                 choice: Model.GenerationChoice,
@@ -58,9 +56,7 @@ struct StoryLab: View {
 
   var body: some View {
     Section("TinyStories") {
-      if !FileManager.default.fileExists(atPath: stories.tokenizer.file(in: root).path) {
-        Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
-      } else if let choice = selected ?? choices.first {
+      if let choice = selected ?? choices.first {
         let plan = choice.budget(requestedOutput: 32)
         if choices.count > 1 {
           Picker("Generation interface", selection: Binding(get: { choice }, set: {

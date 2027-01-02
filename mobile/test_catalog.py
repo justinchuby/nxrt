@@ -30,6 +30,29 @@ class Catalog(unittest.TestCase):
         self.assertEqual(views["complete"]["parameters"]["max_rows"], 6)
         self.assertIn("chat", views["reply"]["parameters"])
 
+    def test_workflow_bindings(self):
+        for name, suffix, role in [
+            ("tiny", "tokenizer", "tokenizer"),
+            ("mnli", "tokenizer", "tokenizer"),
+            ("mms", "vocab", "vocabulary"),
+        ]:
+            with self.subTest(name=name):
+                root = CATALOG / "workflows" / name
+                manifest = json.loads((root / "hub.json").read_text())
+                doc = json.loads((root / "inference_metadata.json").read_text())
+                graph = json.loads((CATALOG / f"{name}.json").read_text())
+                extra = json.loads((CATALOG / f"{name}_{suffix}.json").read_text())
+                self.assertEqual(manifest["repository"], graph["repository"])
+                self.assertEqual(graph["repository"], extra["repository"])
+                self.assertEqual(graph["revision"], extra["revision"])
+                self.assertEqual(manifest["samples"], [])
+                component, = doc["components"].values()
+                for view in doc["interfaces"].values():
+                    self.assertEqual(manifest["files"], {
+                        component["graph"]: graph["filename"],
+                        view["parameters"][role]: extra["filename"],
+                    })
+
     def test_caption_files(self):
         for folder, snapshot in [("starlingEncoder", "starling"), ("nanoFeatures", "cohere")]:
             manifest = json.loads((CATALOG / "workflows" / folder / "hub.json").read_text())

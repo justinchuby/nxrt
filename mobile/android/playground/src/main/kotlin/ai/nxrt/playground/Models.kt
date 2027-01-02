@@ -892,13 +892,13 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     Scene.Voice -> {
                         if (modelLimit < demo.bytes) Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
                         else {
-                            val voice = remember(demo) { Synthesis(pin, demo.files[1]) }
+                            val voice = remember(demo) { Synthesis(checkNotNull(demo.workflow)) }
                             ExampleVoiceLab(voice, slot.root, host, lifecycle, idle, run)
                         }
                     }
-                    Scene.Decision -> DecisionLab(remember(demo) { Decision(pin, demo.files[1]) }, slot.root,
+                    Scene.Decision -> DecisionLab(remember(demo) { Decision(checkNotNull(demo.workflow)) }, slot.root,
                         lifecycle, idle, ticket, { ticket = it }, run)
-                    Scene.Story -> StoryLab(remember(demo) { Stories(pin, demo.files[1]) }, slot.root,
+                    Scene.Story -> StoryLab(remember(demo) { Stories(checkNotNull(demo.workflow)) }, slot.root,
                         lifecycle, idle, storyPrompt, { storyPrompt = it }, run)
                     Scene.Transcribe -> SpeechLab(CTCSource.Catalog(pin, slot.root), lifecycle, idle, openStory, openTicket, run)
                     Scene.Art -> KolamLab(pin, slot.root, idle, run)

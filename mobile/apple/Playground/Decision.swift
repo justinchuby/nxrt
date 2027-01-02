@@ -10,15 +10,13 @@ private let technical = "My computer crashes when I open the app."
 private let refund = "The customer wants a refund."
 
 struct Decision: Sendable {
-  let model: HubArtifact
-  let tokenizer: HubArtifact
+  let files: CatalogFiles
 
   func analyze(root: URL, admission: ConcurrencyLimiter, ticket: String, claim: String) async throws -> [String] {
     guard [ticket, claim].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     else { throw LabError("Enter a ticket and a claim.") }
     let hypotheses = ["This is about a payment.", "This is about a software problem.", "This is about sales."]
-    let (routes, support) = try await Stage.withModel("mnli", model.open(in: root), maxLoadBytes: 32_000_000,
-                                         admission: admission, sidecar: (tokenizer.open(in: root), "pair.json")) { package in
+    let (routes, support) = try await files.withModel(root, maxLoadBytes: 32_000_000, admission: admission) { package in
       let scorer = try await package.prepareEntailment()
       let routes = try await scorer.rank(premise: ticket, hypotheses: hypotheses)
       try Task.checkCancellation()

@@ -133,7 +133,15 @@ and [Compose](../android/playground/src/main/kotlin/ai/nxrt/playground/Vision.kt
 examples for orientation, bounds, cancellation between stages and label lookup.
 Reuse sessions on their owner threads for repeated frames if memory permits.
 
-## Caption file bindings
+## Workflow file bindings
+
+[TinyStories](workflows/tiny/hub.json), [MobileBERT](workflows/mnli/hub.json)
+and [MMS](workflows/mms/hub.json) declare their repository and file bindings in
+`hub.json`. TinyStories and MobileBERT use identical Hub paths for their graphs
+and tokenizers. Checking the repository prevents an accidental swap. The SDK
+pins the revision and content digest. Both apps use the same mapping to stage
+the files named by `inference_metadata.json` regardless of download order.
+
 
 The [Cohere](workflows/nanoFeatures/hub.json) and [Starling](workflows/starlingEncoder/hub.json)
 catalog manifests map each workflow filename to its full path in a pinned Hub
