@@ -470,6 +470,10 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
     for (rows, channels, k, masked_from) in [
         (1usize, 4096usize, 512usize, 2600usize),
         (1, 8192, 1024, 4100),
+        (3, 2081, 512, 2048),
+        (3, 8225, 512, 8192),
+        (3, 8225, 257, 0),
+        (3, 32769, 512, 32768),
         (1, 65_536, 512, 65_536),
         (2, 65_536, 64, 65_536),
         (3, 65_537, 19, 64_000),
@@ -487,6 +491,14 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
             })
             .collect();
         check_topk(&device, &scores, channels, k, true)?;
+    }
+    // Only the last vector of the second 1024-rank block in split zero
+    // beats the threshold. Its hit must reach every subgroup, including
+    // when a wide workgroup has more subgroups than active loaders.
+    for largest in [true, false] {
+        let mut scores = vec![0.0; 16385];
+        scores[2047] = if largest { 1.0 } else { -1.0 };
+        check_topk(&device, &scores, scores.len(), 769, largest)?;
     }
     // The first split spans more than 32 visits per lane. Concentrate
     // all winners in one lane, then make the fourth candidate win by

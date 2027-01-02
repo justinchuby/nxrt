@@ -4773,3 +4773,68 @@ measured 167.73 and Inline 134.55 tok/s, with median first publication
 at 15,848 ms. Both matched the earlier 128 IDs, groups and acceptance
 (80/92). Large variance and intervening changes preclude attributing
 the difference from the historical 116.25 tok/s to this fusion.
+
+### Keep short TopK comparisons in registers
+
+At 32,896 capacity a pooled index score row has 8,224 keys and
+one padding element. TopK retains 512. The split path sorted blocks
+of 512 with a workgroup barrier after every bitonic step, then used
+the same barriers while merging the winners. With aligned 32-lane
+subgroups, XOR partners at distances 16 through 1 stay within the
+subgroup. Keep both the sortable key and the original index in
+registers for these steps. Retain a workgroup barrier between
+register passes and shared-memory comparisons. Use 512 threads on
+devices that support that width for blocks of at least 512, with
+128 as the fallback. The partial tensors and dispatch count stay
+unchanged. A separate trial adding a middle merge stage on eight
+splits slowed the isolated three-row case.
+
+Compare against `4a921e5e6` on the 64-core M5 Ultra with the same
+Metal backend. Use the `check_topk` fixture in
+[the Metal test](../../crates/nxrt-ep-drift/src/drift/tests/decoder_block/prefill.rs)
+with largest first. Use its repeating 251-value pattern, filling
+each row from the active count onward with negative infinity.
+For timing, repeat the prepared Dispatch 32 times in one
+`device.execute` call using the same shared buffers. Measure wall
+time around each call divided by 32. Exclude graph construction,
+compilation and reference checks. Discard five batches then take the
+median of 20 batches. Alternate test binaries in candidate, control,
+control, candidate order four times under the host lock. Report the
+median of eight medians in microseconds. These times include
+amortized command submission and wait time. Single-dispatch GPU
+timings varied considerably more.
+
+| Rows | Channels | Active | K | Control µs | Register merge µs |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 3 | 2081 | 2048 | 512 | 71.5 | 53.4 |
+| 3 | 4129 | 4096 | 512 | 68.2 | 39.9 |
+| 1 | 8225 | 8192 | 512 | 79.1 | 43.3 |
+| 3 | 8225 | 8192 | 512 | 84.6 | 50.5 |
+| 3 | 8225 | 2048 | 512 | 66.9 | 43.4 |
+| 3 | 8225 | 0 | 512 | 36.5 | 30.5 |
+| 3 | 16385 | 16384 | 512 | 108.4 | 57.1 |
+| 3 | 32769 | 32768 | 512 | 136.1 | 67.3 |
+
+Repeat the 32K greedy MTP test above. Both 128-ID sequences and
+publication groups matched, with 80/92 acceptances. Function and
+Inline reached 98.86 and 181.73 tok/s versus the previous 167.73
+and 134.55. First publication took 15,586 ms at the median versus
+15,848 ms. The large spread with a single sample per dispatch
+prevents a throughput conclusion. At 4K with three seeds and both
+dispatches, fixed-depth MTP measured 178.51 tok/s, first publication
+1,828 ms, last publication 2,543 ms. This falls within the earlier
+range. All IDs, groups and counters matched.
+
+For a paired comparison, use the 8,192-token Python corpus prefix,
+capacity 8,320, ordinary greedy decode, loop limit two and 128 outputs.
+Hold Function dispatch fixed and interleave plugins in the same process
+as in the previous ordinary comparison with seeds 42–47.
+Median throughput increased from 114.20 to 117.85 tok/s and first and
+last publication moved from 3,625 and 4,744 ms to 3,586 and 4,664 ms.
+Both builds got faster over the session. The candidate won all six
+pairs with a median paired change of +2.53% and identical IDs.
+
+The same short chat with adaptive MTP and seeds 42–44 produced
+182.55 tok/s at high effort and 153.68 with thinking off. IDs,
+publication groups and speculative statistics matched each control.
+The short prompts do not isolate the long-row TopK path.
