@@ -149,9 +149,18 @@ struct State<I, O, S> {
     cancellation_to_outcome: Option<Duration>,
     detached: bool,
     outcome: Option<Arc<S>>,
+    terminal_deferred: bool,
     epoch: Epoch,
 }
 impl<I, O, S> State<I, O, S> {
+    fn terminal(&self) -> Option<&Arc<S>> {
+        if self.terminal_deferred {
+            None
+        } else {
+            self.outcome.as_ref()
+        }
+    }
+
     fn publish(&mut self, value: O, bytes: usize) {
         self.output.enqueue(value, bytes);
         self.first_publication
@@ -166,6 +175,10 @@ struct Shared<I, O, S> {
 impl<I, O, S> Shared<I, O, S> {
     fn lock(&self) -> MutexGuard<'_, State<I, O, S>> {
         self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+    fn notify_terminal(&self, state: &mut State<I, O, S>) {
+        state.cancellation_to_outcome = state.cancelled_at.map(|at| at.elapsed());
+        self.wake(state);
     }
     fn wake(&self, state: &mut State<I, O, S>) {
         state.epoch.0 = state.epoch.0.wrapping_add(1);
@@ -194,7 +207,7 @@ impl<I, O, S> Control<I, O, S> {
             .0
             .changed
             .wait_while(self.0.lock(), |s| {
-                s.epoch == observed && s.outcome.is_none()
+                s.epoch == observed && s.terminal().is_none()
             })
             .unwrap_or_else(|e| e.into_inner());
     }
@@ -208,7 +221,13 @@ impl<I, O, S> Control<I, O, S> {
         }
     }
     pub fn outcome(&self) -> Option<Arc<S>> {
-        self.0.lock().outcome.clone()
+        self.0.lock().terminal().cloned()
+    }
+    /// Arm before exposing the endpoints. The worker can seal its outcome,
+    /// but readers and waiters see it only after the runner releases admission.
+    pub(super) fn defer_terminal(&self) -> impl Drop + use<I, O, S> {
+        self.0.lock().terminal_deferred = true;
+        TerminalGuard(self.0.clone())
     }
     pub fn cancelled(&self) -> bool {
         self.0.lock().cancelled_at.is_some()
@@ -223,6 +242,19 @@ impl<I, O, S> Control<I, O, S> {
         self.0.wake(&mut s);
         drop(s);
         drop(discard);
+    }
+}
+
+struct TerminalGuard<I, O, S>(Arc<Shared<I, O, S>>);
+
+impl<I, O, S> Drop for TerminalGuard<I, O, S> {
+    fn drop(&mut self) {
+        let shared = &self.0;
+        let mut s = shared.lock();
+        s.terminal_deferred = false;
+        if s.outcome.is_some() {
+            shared.notify_terminal(&mut s);
+        }
     }
 }
 
@@ -258,6 +290,7 @@ pub fn open<I, O, S>(input: Limits, output: Limits, abandoned: S) -> Endpoints<I
             cancellation_to_outcome: None,
             detached: false,
             outcome: None,
+            terminal_deferred: false,
             epoch: Epoch(0),
         }),
         changed: Condvar::new(),
@@ -417,10 +450,11 @@ impl<I, O, S> Worker<I, O, S> {
     fn settle(&self, outcome: S) {
         let shared = &self.control.0;
         let mut s = shared.lock();
-        s.cancellation_to_outcome = s.cancelled_at.map(|at| at.elapsed());
         s.outcome = Some(Arc::new(outcome));
         let discard = std::mem::take(&mut s.input.pending);
-        shared.wake(&mut s);
+        if !s.terminal_deferred {
+            shared.notify_terminal(&mut s);
+        }
         drop(s);
         drop(discard);
     }
@@ -451,7 +485,7 @@ impl<I: Send + 'static, O: Send + 'static, S: Send + Sync + 'static> Reader<I, O
                 _credit: Credit(shared, Direction::Output, bytes),
             });
         }
-        if let Some(outcome) = &s.outcome {
+        if let Some(outcome) = s.terminal() {
             self.ended = true;
             return Delivery::Terminal(outcome.clone());
         }

@@ -2,7 +2,7 @@
 //! boundary, while a driver can borrow both the request and the model.
 use super::transport::{Control, Endpoints, Payload, Reader, Sender, Worker};
 use anyhow::{Context, Result, ensure};
-use nxrt_session::admission::ConcurrencyLimiter;
+use nxrt_session::admission::{CallPermit, ConcurrencyLimiter};
 use std::{
     sync::mpsc::{SyncSender, sync_channel},
     thread::{Builder, JoinHandle},
@@ -61,7 +61,7 @@ impl<I: Send, O: Send, S: Send + Sync> Active for Control<I, O, S> {
 }
 
 // Only the work crosses the channel. M may own thread-affine device state.
-type Command<M> = Box<dyn FnOnce(&mut M, Result<()>) + Send>;
+type Command<M> = Box<dyn FnOnce(&mut M, Result<Option<CallPermit<'_>>>) + Send>;
 
 /// Prepare one thread-affine model. A finite call or a stream exclusively
 /// borrows it until completion. Closing cancels the active run and joins.
@@ -128,7 +128,9 @@ impl<M: 'static> StreamRunner<M> {
         worker
             .commands
             .send(Box::new(move |model, admitted| {
-                let _ = reply.send(admitted.and_then(|()| call(model)));
+                // Release admission before the caller can observe the result.
+                let result = admitted.and_then(|_permit| call(model));
+                let _ = reply.send(result);
             }))
             .map_err(|_| anyhow::anyhow!("model worker stopped, reopen the package"))?;
         receive
@@ -150,11 +152,16 @@ impl<M: 'static> StreamRunner<M> {
         worker
             .commands
             .send(Box::new(move |model, admitted| {
-                let opened = admitted
-                    .and_then(|()| select(model))
-                    .and_then(|owner| request.open(owner));
+                let opened = admitted.and_then(|permit| {
+                    let (run, drive) = request.open(select(model)?)?;
+                    Ok((run, drive, permit))
+                });
                 match opened {
-                    Ok((run, drive)) => {
+                    Ok((run, drive, permit)) => {
+                        // Locals drop in reverse order, including on unwind. The driver
+                        // can commit an outcome before its cleanup has finished.
+                        let _terminal = permit.as_ref().map(|_| run.control.defer_terminal());
+                        let _permit = permit;
                         if reply.send(Ok(run)).is_ok() {
                             drive();
                         }
@@ -213,7 +220,7 @@ fn serve<M>(
             .map(ConcurrencyLimiter::try_enter)
             .transpose();
         match permit {
-            Ok(_permit) => command(&mut model, Ok(())),
+            Ok(permit) => command(&mut model, Ok(permit)),
             Err(counts) => command(
                 &mut model,
                 Err(anyhow::anyhow!(
@@ -223,5 +230,70 @@ fn serve<M>(
                 )),
             ),
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::application::{
+        NoInput,
+        transport::{self, Delivery, Limits},
+    };
+    use std::{num::NonZeroUsize, sync::mpsc, time::Duration};
+
+    struct SlowCleanup {
+        settled: SyncSender<()>,
+        resume: mpsc::Receiver<()>,
+    }
+
+    impl StreamRequest for SlowCleanup {
+        type Model = ();
+        type Input = NoInput;
+        type Output = NoInput;
+        type Outcome = bool;
+
+        fn open<'a>(&'a self, _: &'a mut ()) -> Result<(StreamRun<Self>, impl FnOnce() + 'a)> {
+            let limit = Limits {
+                items: NonZeroUsize::MIN,
+                bytes: NonZeroUsize::MIN,
+            };
+            let ports = transport::open(limit, limit, false);
+            Ok(StreamRun::bind(ports, |worker| {
+                worker.complete(true);
+                self.settled.send(()).unwrap();
+                self.resume.recv_timeout(Duration::from_secs(5)).unwrap();
+            }))
+        }
+    }
+
+    #[test]
+    fn terminal_delivery_releases_admission_before_retry() -> Result<()> {
+        let host = ConcurrencyLimiter::new(1);
+        let mut runner = StreamRunner::prepare(|| Ok(()), Some(host.clone()))?;
+        let (settled, ready) = sync_channel(0);
+        let (release, resume) = sync_channel(0);
+        let mut run = runner.start(SlowCleanup { settled, resume })?;
+        ready.recv_timeout(Duration::from_secs(5))?;
+        let active = host.snapshot().active;
+        let pending =
+            run.control.outcome().is_none() && matches!(run.output.try_next(), Delivery::Pending);
+        release.send(())?;
+        assert_eq!(active, 1);
+        assert!(
+            pending,
+            "terminal outcome escaped while the worker still held the permit"
+        );
+        loop {
+            let epoch = run.control.epoch();
+            if run.control.outcome().is_some() {
+                break;
+            }
+            run.control.wait(epoch);
+        }
+        let _permit = host.try_enter().expect("capacity available at terminal");
+        assert!(matches!(run.output.try_next(), Delivery::Terminal(value) if *value));
+        assert!(matches!(run.output.try_next(), Delivery::End));
+        Ok(())
     }
 }
