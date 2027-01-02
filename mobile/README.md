@@ -520,7 +520,18 @@ timestamps** adds each aligned unit returned by the SDK in seconds relative
 to the original recording. Windows can overlap.
 The SDK resamples the input when the frontend rate differs. Playground accepts
 frontend rates from 8 to 192 kHz and windows up to both 60 seconds and 960,000
-samples. Choose an adequate model limit before installing. The catalog Q4 download stages the pinned files with a
+samples. Choose an adequate model limit before installing.
+
+Choose **Start package microphone** to stream local audio to the same prepared
+speech interface. The first caption needs one full model window plus inference
+time. **Finish captions** flushes shorter recordings and the remaining tail.
+**Cancel** stops the run. Windows may repeat words in their overlap. The view
+retains recent text and clears it in the background. An overrun stops capture
+so the SDK never treats a gap as continuous audio. A package with a long
+window can take tens of seconds to produce its first caption. This path does
+not assume a pause detector or draft policy.
+
+The catalog Q4 download stages the pinned files with a
 [paired contract](catalog/workflows/nanoFeatures/paired.json). Both paths use
 `prepareSpeech`. Rust manages the Q4 decoder feedback tensors.
 
@@ -551,9 +562,10 @@ The separate Q4 catalog test below exercises repeated growing clips.
 For the Playground tests, stage the
 package directly in the app cache as `speech.nxrtpackage` and run
 `DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
-`-e speech true` on Android. Both transcribe the bundled WAV twice,
-once with package defaults and once with English, the declared default mode
-and timestamps. The Android Playground test passed on the 3 GiB emulator
+`-e speech true` on Android. Both check default transcription and compare text and
+timestamps between a single submission and chunked replay. They also hold a
+full window open until a caption arrives, then send a final short clip.
+Replay exercises the SDK stream without opening a microphone. The Android Playground test passed on the 3 GiB emulator
 with the 874 MiB paired package. The managed encoder recycles CPU tensor
 intermediates at last use while the decoder keeps its own sessions.
 

@@ -315,7 +315,44 @@ final class DownloadTests: XCTestCase {
     let text = try await PackageSpeech.transcribe(path, audio: audio, admission: host, limit: limit,
                                                    language: "en", mode: capability?.defaultMode, timing: true)
     XCTAssertTrue(text.contains(" s]"), text)
+    var recent = ""
+    try await PackageSpeech.stream(path, admission: host, limit: limit, language: "en", mode: nil,
+                                   timing: true, sample: Speech.waveform(audio).floats(),
+                                   ready: { _ in }, update: { recent = $0 })
+    XCTAssertEqual(recent, text)
     XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
+
+    // Keep input open until the first complete window is published.
+    let samples = try Speech.waveform(audio).floats()
+    let profile = try XCTUnwrap(capability)
+    let (packets, writer) = SpeechStream.Blocks.makeStream()
+    writer.yield(samples)
+    for start in stride(from: samples.count, to: profile.windowSamples, by: 1600) {
+      writer.yield(Array(repeating: 0, count: min(1600, profile.windowSamples - start)))
+    }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(60))
+      writer.finish(throwing: LabError("No caption while the input was open."))
+    }
+    defer { timeout.cancel(); writer.finish() }
+    let owner = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    var windows = 0
+    do {
+      _ = try await PackageSpeech.recognize(owner.prepareSpeech(), profile, packets, rate: 16000,
+                                            language: "en", mode: nil, timing: false) { value in
+        XCTAssertTrue(value.localizedCaseInsensitiveContains("brother"), value)
+        windows += 1
+        if windows == 1 {
+          writer.yield(samples)
+          writer.finish()
+        }
+      }
+    } catch {
+      await owner.close()
+      throw error
+    }
+    await owner.close()
+    XCTAssertEqual(windows, 2)
   }
   #endif
 
