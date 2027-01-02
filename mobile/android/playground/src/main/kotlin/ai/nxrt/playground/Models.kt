@@ -914,7 +914,6 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             }
             if (slot.identities == demoFor(Scene.Story).identities) {
                 key(slot.root) {
-                    Text("Story limit · ${Stories.maxRows} rows")
                     StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
                 }
             }

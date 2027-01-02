@@ -1,6 +1,8 @@
 package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
+import ai.nxrt.Model
+import ai.nxrt.ModelStore
 import ai.nxrt.TokenRendering
 import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
@@ -14,11 +16,25 @@ import java.io.File
 import kotlinx.coroutines.*
 
 internal class Stories(context: Context) {
-    companion object {
-        private const val promptLimit = 64
-        private const val generationLimit = 32
-        const val maxRows = promptLimit + generationLimit - 1
+    // The final sampled token never needs to be fed back into the decoder.
+    class Plan(val choice: Model.GenerationChoice) {
+        val output = minOf(32L, choice.maxRows).toInt()
+        val prompt = (choice.maxRows - output + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
+
+    private suspend fun <T> withPlan(root: File, host: ai.nxrt.ConcurrencyLimiter,
+                                     body: suspend (Model, Plan) -> T): T = withContext(Dispatchers.IO) {
+        Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
+            // This demo requests greedy completion. A catalog can also offer sampling.
+            val choice = checkNotNull(owner.generationChoices.singleOrNull { it.name == "generate" }) {
+                "Expected one available generate interface."
+            }
+            body(owner, Plan(choice))
+        }
+    }
+
+    suspend fun inspect(root: File, host: ai.nxrt.ConcurrencyLimiter) =
+        ModelStore.withLease(root) { withPlan(root, host) { _, plan -> plan } }
 
     private fun Context.pin(name: String) =
         HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 16_000_000)
@@ -30,12 +46,10 @@ internal class Stories(context: Context) {
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
-        withContext(Dispatchers.IO) {
-            Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
-                val stream = owner.prepareTensors().tokens(prompt, "generate", promptLimit, generationLimit,
-                    outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
-                timing.consume(stream, start, host, update)
-            }
+        withPlan(root, host) { owner, plan ->
+            val stream = owner.prepareTensors(entry = plan.choice.program).tokens(prompt, plan.choice.name,
+                plan.prompt, plan.output, outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
+            timing.consume(stream, start, host, update)
         }
         return timing
     }
@@ -61,7 +75,20 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
         return
     }
-    Text("TinyStories · CPU · up to 32 new tokens")
+    var plan by remember(root) { mutableStateOf<Stories.Plan?>(null) }
+    var error by remember(root) { mutableStateOf<String?>(null) }
+    LaunchedEffect(root) {
+        try {
+            plan = stories.inspect(root, host)
+        } catch (e: CancellationException) {
+            throw e
+        } catch (e: Exception) {
+            error = e.message ?: "Cannot inspect generation."
+        }
+    }
+    val limits = plan ?: run { Text(error ?: "Checking generation…"); return }
+    Text("Story limit · ${limits.choice.maxRows} rows")
+    Text("TinyStories · up to ${limits.output} new tokens")
     OutlinedTextField(prompt, { updatePrompt(it); story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
     Button({
         val input = prompt
