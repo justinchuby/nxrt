@@ -26,9 +26,16 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
 
-private const val formatHelp = "Choose a mono 16 kHz PCM16 WAV recording from 0.1 to 10 seconds."
+private class Recording(val samples: FloatArray, val rate: Int)
 
 internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
+    val pcm = recording(uri, sample, fixedRate = true).samples
+    return Tensor.floats(longArrayOf(1, pcm.size.toLong()), pcm)
+}
+
+private suspend fun Context.recording(uri: Uri?, sample: File?, fixedRate: Boolean): Recording {
+    val formatHelp = if (fixedRate) "Choose a mono 16 kHz PCM16 WAV recording from 0.1 to 10 seconds."
+        else "Choose a mono PCM16 WAV at 8–96 kHz from 0.1 to 10 seconds."
     val extractor = MediaExtractor()
     try {
         val source = if (sample != null) android.content.res.AssetFileDescriptor(
@@ -38,13 +45,14 @@ internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
         source.use { extractor.setDataSource(it) }
         require(extractor.trackCount == 1) { formatHelp }
         val format = extractor.getTrackFormat(0)
+        val rate = format.getInteger(MediaFormat.KEY_SAMPLE_RATE)
         require(format.getString(MediaFormat.KEY_MIME) == MediaFormat.MIMETYPE_AUDIO_RAW &&
             format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) == 1 &&
-            format.getInteger(MediaFormat.KEY_SAMPLE_RATE) == 16000 &&
+            rate in 8000..96000 && (!fixedRate || rate == 16000) &&
             format.containsKey(MediaFormat.KEY_PCM_ENCODING) &&
             format.getInteger(MediaFormat.KEY_PCM_ENCODING) == AudioFormat.ENCODING_PCM_16BIT) { formatHelp }
         extractor.selectTrack(0)
-        val limit = if (sample == null) 320000 else 480000
+        val limit = rate * (if (sample == null) 10 else 15) * Short.SIZE_BYTES
         val pcm = ByteBuffer.allocate(limit).order(ByteOrder.LITTLE_ENDIAN)
         var size = 0
         while (extractor.sampleTrackIndex >= 0) {
@@ -56,11 +64,11 @@ internal suspend fun Context.waveform(uri: Uri?, sample: File? = null): Tensor {
             size += n
             if (!extractor.advance()) break
         }
-        require(size in 3200..limit && size % 2 == 0) { formatHelp }
+        require(size in ((rate + 9) / 10 * Short.SIZE_BYTES)..limit && size % 2 == 0) { formatHelp }
         pcm.flip()
         pcm.limit(size)
         val samples = FloatArray(size / 2) { pcm.short / 32768f }
-        return Tensor.floats(longArrayOf(1, samples.size.toLong()), samples)
+        return Recording(samples, rate)
     } finally {
         extractor.release()
     }
@@ -249,12 +257,20 @@ internal fun ai.nxrt.SpeechCapability.supportedWindow() =
 internal suspend fun Context.transcribePackage(
     file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
     language: String? = null, mode: String? = null, timing: Boolean = false, entry: String? = null
-): String = recognizePackage(file, host, limit, language, mode, timing,
-    flow { emit(waveform(uri).toFloatArray()) }, entry)
+): String {
+    val clip = withContext(Dispatchers.IO) { recording(uri, null, fixedRate = false) }
+    // One second per send stays under the SDK input queue byte limit.
+    val packets = flow {
+        for (start in clip.samples.indices step clip.rate) {
+            emit(clip.samples.copyOfRange(start, minOf(start + clip.rate, clip.samples.size)))
+        }
+    }
+    return recognizePackage(file, host, limit, language, mode, timing, packets, entry, clip.rate)
+}
 
 internal suspend fun recognizePackage(
     file: File, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
-    language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>, entry: String? = null,
+    language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>, entry: String? = null, inputRate: Int = 16000,
     update: (suspend (String) -> Unit)? = null
 ): String = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
     val capability = model.speechCapability(entry)
@@ -263,7 +279,7 @@ internal suspend fun recognizePackage(
     }
     val speech = model.prepareSpeech(entry)
     var transcript = ""
-    val options = capability.options(inputSampleRate = 16000).copy(language = language, mode = mode, timing = timing)
+    val options = capability.options(inputSampleRate = inputRate).copy(language = language, mode = mode, timing = timing)
     speech.captions(packets, options).collect { window ->
         val lines = mutableListOf<String>()
         val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
@@ -348,7 +364,7 @@ internal fun PackageSpeech(entry: String?, capability: ai.nxrt.SpeechCapability,
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(uri)
     }
-    Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
+    Text("Mono PCM16 WAV · 8–96 kHz · 0.1–10 seconds. Each line covers one model window and may overlap.")
     Text("Model · ${capability.sampleRate} Hz · ${capability.windowSamples} samples per window")
     SpeechChoice("Language", capability.languages, language, "Package default", idle) { language = it }
     SpeechChoice("Mode", capability.modes, mode, "Default · ${capability.defaultMode}", idle) { mode = it }

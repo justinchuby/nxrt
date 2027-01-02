@@ -84,21 +84,30 @@ enum Speech {
   }
 
   static func waveform(_ url: URL, maxFrames: Int64 = 160_000) throws -> Tensor {
+    let audio = try recording(url, fixedFrames: maxFrames)
+    return Tensor(audio.samples, shape: [1, Int64(audio.samples.count)])
+  }
+
+  // Fixed-rate tensor and catalog callers keep their original 16 kHz contract.
+  static func recording(_ url: URL, fixedFrames: Int64? = nil) throws -> (samples: [Float], rate: UInt32) {
     let scoped = url.startAccessingSecurityScopedResource()
     defer { if scoped { url.stopAccessingSecurityScopedResource() } }
     let file = try AVAudioFile(forReading: url, commonFormat: .pcmFormatFloat32, interleaved: false)
     let format = file.fileFormat
-    guard format.sampleRate == 16_000, format.channelCount == 1,
+    let invalid: any Error = fixedFrames == nil
+      ? LabError("Choose a mono PCM16 WAV at 8–96 kHz from 0.1 to 10 seconds.")
+      : SpeechError.audio
+    guard let rate = UInt32(exactly: format.sampleRate), (8000...96000).contains(rate),
+          fixedFrames == nil || rate == 16000, format.channelCount == 1,
           format.commonFormat == .pcmFormatInt16,
-          file.length >= 1600, file.length <= maxFrames,
+          file.length >= (Int64(rate) + 9) / 10, file.length <= (fixedFrames ?? Int64(rate) * 10),
           let buffer = AVAudioPCMBuffer(pcmFormat: file.processingFormat, frameCapacity: AVAudioFrameCount(file.length))
-    else { throw SpeechError.audio }
+    else { throw invalid }
     try file.read(into: buffer)
     guard buffer.frameLength == file.length, let samples = buffer.floatChannelData?[0] else {
-      throw SpeechError.audio
+      throw invalid
     }
-    return Tensor(Array(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))),
-                  shape: [1, file.length])
+    return (Array(UnsafeBufferPointer(start: samples, count: Int(buffer.frameLength))), rate)
   }
 
   static func withCTC<T: Sendable>(_ path: URL, admission: ConcurrencyLimiter,
@@ -271,7 +280,7 @@ struct PackageSpeech: View {
 
   var body: some View {
     DisclosureGroup("Package transcription · " + (name ?? "Default")) {
-      Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
+      Text("Mono PCM16 WAV · 8–96 kHz · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
       Text("Model · \(capability.sampleRate) Hz · \(capability.windowSamples) samples per window").font(.caption)
       if !capability.languages.isEmpty {
         Picker("Language", selection: $language) {
@@ -334,10 +343,16 @@ struct PackageSpeech: View {
 
   static func transcribe(_ path: URL, entry: String? = nil, audio: URL, admission: ConcurrencyLimiter, limit: Int,
                          language: String? = nil, mode: String? = nil, timing: Bool = false) async throws -> String {
-    let pcm = try Speech.waveform(audio).floats()
-    let packets = SpeechStream.Blocks { sink in sink.yield(pcm); sink.finish() }
+    let (pcm, rate) = try Speech.recording(audio)
+    // One second per send stays under the SDK input queue byte limit.
+    let packets = SpeechStream.Blocks { sink in
+      for start in stride(from: 0, to: pcm.count, by: Int(rate)) {
+        sink.yield(Array(pcm[start..<min(start + Int(rate), pcm.count)]))
+      }
+      sink.finish()
+    }
     return try await withRecognizer(path, entry: entry, admission: admission, limit: limit) { speech, capability in
-      let text = try await recognize(speech, capability, packets, rate: 16000, language: language,
+      let text = try await recognize(speech, capability, packets, rate: rate, language: language,
                                      mode: mode, timing: timing, update: nil)
       return text.isEmpty ? "No speech detected" : text
     }
