@@ -173,6 +173,19 @@ def stage(args):
     package.mkdir(exist_ok=True)
     source = root / "workflow"
     shutil.copyfile(source / "frontend.onnx", package / "frontend.onnx")
+    export_translation(
+        package,
+        encoder,
+        step,
+        emb,
+        memory,
+        seed,
+        json.loads((source / "inference_metadata.json").read_text()),
+    )
+
+
+def export_translation(package, encoder, step, emb, memory, seed, doc):
+    start = int(seed[0, 0])
     export(encoder, {"embeddings": emb}, ["memory"], package / "encoder.onnx")
     export(
         step,
@@ -181,7 +194,6 @@ def stage(args):
         package / "step.onnx",
     )
     path = package / "inference_metadata.json"
-    doc = json.loads((source / path.name).read_text())
     doc["components"].update(
         encoder={"graph": "encoder.onnx"}, step={"graph": "step.onnx"}
     )

@@ -579,18 +579,33 @@ final class DownloadTests: XCTestCase {
 
   @MainActor
   func testHow2SignDecode() async throws {
-    let root = URL.cachesDirectory.appendingPathComponent("how2sign-decode")
+    try await compareClips("how2sign-decode", frames: 8, cases: [("frames.rgb", "tokens.i64")])
+  }
+
+  @MainActor
+  func testHow2SignSentences() async throws {
+    try await compareClips("how2sign-sentences", frames: 32, cases: (0..<12).map { ("\($0).rgb", "\($0).i64") })
+  }
+
+  @MainActor
+  private func compareClips(_ fixture: String, frames: Int64, cases: [(String, String)]) async throws {
+    let root = URL.cachesDirectory.appendingPathComponent(fixture)
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
-    let rgb = Tensor(dataType: 2, shape: [8, 128, 128, 3],
-                     bytes: try Data(contentsOf: root.appendingPathComponent("frames.rgb")))
-    let expected = try Tensor(dataType: 7, shape: [1, 17],
-                              bytes: Data(contentsOf: root.appendingPathComponent("tokens.i64"))).int64s()
     try await Model.withInspected(root.appendingPathComponent("workflow"), maxLoadBytes: 550_000_000) { owner in
       let model = try await owner.prepareTensors(entry: "translate")
-      let outputs = try await model.run(["rgb": rgb], outputs: ["tokens"])
-      let result = try XCTUnwrap(outputs["tokens"])
-      XCTAssertEqual(result.shape, [1, 17])
-      XCTAssertEqual(try result.int64s(), expected)
+      for (index, files) in cases.enumerated() {
+        let rgb = Tensor(dataType: 2, shape: [frames, 128, 128, 3],
+                         bytes: try Data(contentsOf: root.appendingPathComponent(files.0)))
+        let expected = try Tensor(dataType: 7, shape: [1, 17],
+                                  bytes: Data(contentsOf: root.appendingPathComponent(files.1))).int64s()
+        let start = ContinuousClock.now
+        let outputs = try await model.run(["rgb": rgb], outputs: ["tokens"])
+        let result = try XCTUnwrap(outputs["tokens"])
+        let actual = try result.int64s()
+        print("How2Sign clip \(index) inference \(start.duration(to: .now))")
+        XCTAssertEqual(result.shape, [1, 17])
+        XCTAssertTrue(actual == expected, "Token mismatch on clip \(index)")
+      }
     }
   }
 

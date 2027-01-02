@@ -537,17 +537,31 @@ class PlaygroundTest {
     }
 
     @Test fun how2SignDecode() = runBlocking {
+        compareClips("how2sign-decode", 8, listOf("frames.rgb" to "tokens.i64"))
+    }
+
+    @Test fun how2SignSentences() = runBlocking {
+        compareClips("how2sign-sentences", 32, List(12) { "$it.rgb" to "$it.i64" })
+    }
+
+    private suspend fun compareClips(name: String, frames: Long, cases: List<Pair<String, String>>) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("how2sign") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val root = File(context.cacheDir, "how2sign-decode")
-        val rgb = Tensor(2, longArrayOf(8, 128, 128, 3), File(root, "frames.rgb").readBytes())
+        val root = File(context.cacheDir, name)
         val shape = longArrayOf(1, 17)
-        val expected = Tensor(7, shape, File(root, "tokens.i64").readBytes()).toLongArray()
         ai.nxrt.Model.withInspected(File(root, "workflow").absolutePath, maxLoadBytes = 550_000_000) { owner ->
             val model = owner.prepareTensors(entry = "translate")
-            val result = model.run(mapOf("rgb" to rgb), listOf("tokens")).getValue("tokens")
-            assertArrayEquals(shape, result.shape)
-            assertArrayEquals(expected, result.toLongArray())
+            for ((index, files) in cases.withIndex()) {
+                val rgb = Tensor(2, longArrayOf(frames, 128, 128, 3), File(root, files.first).readBytes())
+                val expected = Tensor(7, shape, File(root, files.second).readBytes()).toLongArray()
+                val start = android.os.SystemClock.elapsedRealtime()
+                val result = model.run(mapOf("rgb" to rgb), listOf("tokens")).getValue("tokens")
+                val actual = result.toLongArray()
+                val ms = android.os.SystemClock.elapsedRealtime() - start
+                android.util.Log.i("NXRTTest", "How2Sign clip $index inference $ms ms")
+                assertArrayEquals(shape, result.shape)
+                assertTrue("Token mismatch on clip $index", expected.contentEquals(actual))
+            }
         }
     }
 
