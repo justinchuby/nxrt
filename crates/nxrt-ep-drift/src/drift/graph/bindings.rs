@@ -170,6 +170,17 @@ pub(super) fn bind(
                 Some(descriptor) => descriptor,
                 None => tensor(graph, id)?,
             };
+            if graph.value(id).dtype() == DataType::Bool
+                && builder.supports_shader()
+                && cfg!(target_endian = "little")
+                && let Ok(count) = i32::try_from(descriptor.bytes / 4)
+                && count % 4 == 0
+            {
+                let packed = builder.input(Tensor::new([1, 1, 1, count / 4], Scalar::I32)?)?;
+                bindings.push((slot, 0..count as usize));
+                values.insert(id, unpack_predicates(builder, &packed, descriptor, count)?);
+                continue;
+            }
             if !half_conv_casts.is_empty()
                 && shifted_filters(slot)
                 && private_half_filter(graph, id)
@@ -195,4 +206,43 @@ pub(super) fn bind(
         compact,
         chunked,
     })
+}
+
+// Host BOOL is byte-addressed. Each invocation normalizes one complete
+// little-endian word to four internal predicate lanes, shared by all uses.
+fn unpack_predicates(
+    builder: &mut Builder,
+    packed: &Value,
+    descriptor: Tensor,
+    count: i32,
+) -> Result<Value> {
+    let grid = crate::region::builder::word_grid(count as usize);
+    let [gx, gy, _] = grid;
+    let source = format!(
+        r#"
+MAIN_FUNCTION($0) {{
+    int i = ucl::GetGlobalId<0>() + {gx} *
+        (ucl::GetGlobalId<1>() + {gy} * ucl::GetGlobalId<2>());
+    if (i >= args.output.Slices()) return;
+    uint bits = uint(args.src.Read(0, 0, i / 4)[i % 4]);
+    int4 result = ucl::Init<int4>(0);
+    for (int lane = 0; lane < 4; ++lane) {{
+        result[lane] = ((bits >> (8 * lane)) & 255u) != 0u ? 1 : 0;
+    }}
+    args.output.Write(result, 0, 0, i);
+}}
+"#
+    );
+    // SAFETY: count is a multiple of four. Exactly count/4 source
+    // words back the count/4 output slices, including the last group.
+    let output = unsafe {
+        builder.shader(
+            &source,
+            &[(c"src", packed)],
+            &[(c"output", Tensor::new([1, 1, 1, count], Scalar::I32)?)],
+            Some(grid.map(|n| n as u32)),
+            None,
+        )
+    }?;
+    builder.reshape(&output[0], descriptor.shape())
 }

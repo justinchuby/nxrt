@@ -448,7 +448,7 @@ pub(super) fn retained_grouped_replacement<'g>(
 }
 
 // ONNX feeds use one byte per BOOL. Drift's internal predicates are
-// normalized I32 words for both constants and runtime input ports.
+// normalized I32 words after loading constants or unpacking feeds.
 pub(super) fn bool_word(byte: u8) -> [u8; 4] {
     i32::from(byte != 0).to_le_bytes()
 }

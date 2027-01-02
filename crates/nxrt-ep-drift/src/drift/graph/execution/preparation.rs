@@ -362,9 +362,11 @@ pub(in super::super) fn prepare_with_filters(
 
         let bytes = input_bytes[*slot];
         if input_shapes[*slot].0 == DataType::Bool {
-            if range.start != 0 || bytes.checked_mul(4) != Some(range.end) {
+            if range.start == 0 && range.end == bytes && bytes.is_multiple_of(4) {
+                staged_inputs[*slot] = false;
+            } else if range.start != 0 || bytes.checked_mul(4) != Some(range.end) {
                 return Err(invalid(
-                    "whole graph BOOL inputs require one word per element",
+                    "whole graph BOOL inputs require complete packed words or one word per element",
                 ));
             }
             continue;

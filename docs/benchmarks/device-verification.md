@@ -2934,3 +2934,42 @@ increased from 25,536 to 5,960,896 bytes. Each connected call reports
 993,280 bytes, four bytes per vocabulary entry despite the one-byte
 host mask. These counters measure different layers. The improvement
 comes with more graph upload work and still requires host history.
+
+### Pack Boolean graph feeds before device normalization
+
+Repeat the 16-token off diagnostic above with engine b8ca47ee2 and
+change only the Drift plugin. A little-endian shader backend can take
+complete groups of four BOOL bytes as one I32 input word. A dispatch
+normalizes nonzero bytes to one and restores the logical shape before
+the first consumer. Partial words keep the previous host widening path.
+
+Both versions used six verification calls and one tail call after
+prefill. The last measured request had these counters in bytes.
+
+| Counter | Host widening | Device unpack |
+| --- | ---: | ---: |
+| Graph host uploads | 5,960,896 | 1,216 |
+| Metal host inputs | 427,344 | 1,917,264 |
+| Graph host downloads | 2,351,708 | 2,351,708 |
+
+The 1,216-byte tail upload is unchanged. For each verification,
+993,280 bytes of staged graph upload become 248,320 bytes of borrowed
+Metal input. This is a 75% reduction in the mask representation at
+the input boundary. The mask still originates on the host and the
+device still produces one word per element for consumers. Each
+connected graph has one extra node.
+
+For throughput, disable tracing. Keep the 4K Python prompt, off
+sampling, 128 outputs and seeds 42–44. Use separate processes for
+each plugin. Run the packed version first for ordinary sampling and
+the control first for adaptive MTP.
+
+| Path | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Ordinary | 116.73 → 117.35 | 1767 → 1766 | 2855 → 2848 |
+| Adaptive MTP | 117.68 → 117.76 | 1851 → 1854 | 2933 → 2932 |
+
+All seeds matched token IDs, publication boundaries and speculation
+counters across plugins. The six-request medians show little change in
+throughput. The benefit measured here is smaller input buffers and
+elimination of host widening for these masks.

@@ -229,11 +229,11 @@ fn whole_graph_requires_matching_outer_product_axes() {
     }
 }
 
-fn mask_cast_graph() -> Graph {
+fn mask_cast_graph(n: usize) -> Graph {
     let mut g = Graph::new();
     g.set_opset_import("", 29);
-    let x = g.create_value(DataType::Bool, nxrt_ir::static_shape([1, 3]));
-    let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([1, 3]));
+    let x = g.create_value(DataType::Bool, nxrt_ir::static_shape([1, n]));
+    let y = g.create_value(DataType::Float32, nxrt_ir::static_shape([1, n]));
     g.add_input(x);
     g.add_output(y);
     let mut cast = Node::new(NodeId(0), "Cast", vec![Some(x)], vec![y]);
@@ -283,7 +283,7 @@ fn high_rank_bool_selection_preserves_broadcast_axes() {
 
 #[test]
 fn bool_feeds_use_words_only_inside_the_graph() {
-    let mut g = mask_cast_graph();
+    let mut g = mask_cast_graph(3);
     assert!(admits_source(&g));
     assert_eq!(
         [0, 1, 255].map(bool_word).map(i32::from_le_bytes),
@@ -295,42 +295,58 @@ fn bool_feeds_use_words_only_inside_the_graph() {
 
 #[test]
 #[ignore = "requires the Metal backend"]
-fn metal_bool_feed_updates_an_odd_byte_view() -> anyhow::Result<()> {
+fn metal_bool_feed_tracks_packed_and_odd_views() -> anyhow::Result<()> {
     use nxrt_ep_api::{DevicePtr, DevicePtrMut};
     use nxrt_ir::DeviceId;
     let path =
         std::env::var_os(crate::BACKEND_PATH).ok_or_else(|| anyhow::anyhow!("select Metal"))?;
     let backend = crate::Backend::load(std::path::Path::new(&path))?;
-    let kernel = prepare(backend.primitive_api.clone(), &mask_cast_graph())?;
-    for data in [[9u8, 0, 1, 255], [9, 1, 0, 0]] {
-        let feed = TensorView::new(
-            DevicePtr(data.as_ptr().cast()),
-            DataType::Bool,
-            &[1, 3],
-            &[3, 1],
-            DeviceId::cpu(),
-        )
-        .with_byte_offset(1);
-        let mut y = [-1f32; 4];
-        kernel.execute(
-            &[feed],
-            &mut [TensorMut::new(
-                DevicePtrMut(y.as_mut_ptr().cast()),
-                DataType::Float32,
-                &[1, 3],
-                &[3, 1],
-                DeviceId::cpu(),
-            )],
+    for n in [3, 4, 12, 68, 262148] {
+        let kernel = prepare_graph_kernel(
+            Device::open_device(backend.primitive_api.clone(), 0)?,
+            &mask_cast_graph(n),
+            crate::packed_codecs::PACKED_ROW_CHUNK_LIMIT,
+            &[],
+            None,
         )?;
-        assert_eq!(
-            y,
-            [
-                f32::from(data[1] != 0),
-                f32::from(data[2] != 0),
-                f32::from(data[3] != 0),
-                -1.
-            ]
-        );
+        let staged = n % 4 != 0;
+        assert_eq!(kernel.staged_inputs, [staged]);
+        assert_eq!(kernel.bindings[0].1.len(), if staged { n * 4 } else { n });
+        let shape = [1, n];
+        let strides = [n as i64, 1];
+        let mut data = vec![0u8; n + 1];
+        for (pass, offset) in [0, 1, 0].into_iter().enumerate() {
+            for (i, x) in data.iter_mut().enumerate() {
+                *x = [0, 1, 255, 128, 0, 0, 17][(i + pass) % 7];
+            }
+            let feed = TensorView::new(
+                DevicePtr(data.as_ptr().cast()),
+                DataType::Bool,
+                &shape,
+                &strides,
+                DeviceId::cpu(),
+            )
+            .with_byte_offset(offset);
+            let mut y = vec![-1f32; n + 1];
+            kernel.execute(
+                &[feed],
+                &mut [TensorMut::new(
+                    DevicePtrMut(y.as_mut_ptr().cast()),
+                    DataType::Float32,
+                    &shape,
+                    &strides,
+                    DeviceId::cpu(),
+                )],
+            )?;
+            for (i, value) in y[..n].iter().enumerate() {
+                assert_eq!(
+                    *value,
+                    f32::from(data[i + offset] != 0),
+                    "offset {offset} index {i} of {n}"
+                );
+            }
+            assert_eq!(y[n], -1.);
+        }
     }
     Ok(())
 }
