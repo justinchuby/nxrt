@@ -55,6 +55,7 @@ pub enum Interface {
     Transducer(Box<Profile>),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
+    Video(super::video_caption::VideoInterface),
     Semantic(SemanticInterface),
     Promptable(promptable_segmentation::Interface),
     SeededNormal(SeededNormalInterface),
@@ -915,6 +916,9 @@ impl Selection {
             promptable_segmentation::ID => self
                 .prepare_promptable_segmentation()
                 .map(|model| FiniteModel::Registered(Box::new(model))),
+            super::video_caption::ID => self
+                .prepare_video_caption()
+                .map(|model| FiniteModel::Registered(Box::new(model))),
             semantic_segmentation::ID => self
                 .prepare_semantic_segmentation()
                 .map(FiniteModel::Semantic),
@@ -1394,6 +1398,24 @@ impl Selection {
                 .entry
                 .context("select a named promptable segmentation interface")?,
         )
+    }
+
+    pub fn prepare_video_caption(self) -> Result<super::video_caption::VideoModel> {
+        ensure!(
+            self.descriptor().contract == super::video_caption::ID,
+            "select the video caption interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Video(io),
+        } = availability
+        else {
+            bail!("select a video caption interface")
+        };
+        Ok(super::video_caption::VideoModel::new(
+            assembly.tensors(target)?,
+            io,
+        ))
     }
 
     pub fn prepare_semantic_segmentation(self) -> Result<SemanticModel> {

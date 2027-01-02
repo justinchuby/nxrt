@@ -192,6 +192,7 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<(&'static str, u32)> {
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
         nxrt_metadata::program::PROMPTABLE_SEGMENTATION => Some(super::promptable_segmentation::ID),
+        super::video_caption::CONTRACT => Some(super::video_caption::ID),
         super::semantic_segmentation::CONTRACT => Some(super::semantic_segmentation::ID),
         super::seeded_normal::CONTRACT => Some(super::seeded_normal::ID),
         nxrt_metadata::program::text_decision::CONTRACT => Some(crate::decision::ID),
@@ -248,6 +249,9 @@ pub(crate) fn finite_interface(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
+        super::video_caption::CONTRACT => {
+            super::video_caption::VideoInterface::read(params, &io).map(super::Interface::Video)
+        }
         super::semantic_segmentation::CONTRACT => {
             super::semantic_segmentation::SemanticInterface::read(params, &io)
                 .map(super::Interface::Semantic)
