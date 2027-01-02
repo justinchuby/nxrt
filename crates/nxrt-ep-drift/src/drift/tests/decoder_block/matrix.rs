@@ -714,7 +714,12 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
         (1usize, true, 8usize),
         (3, true, 8),
         (3, false, 8),
+        (1, true, 9),
+        (3, false, 11),
         (1, true, 260),
+        (3, true, 261),
+        (1, false, 262),
+        (1, true, 2051),
         (4, true, 1152),
         (3, false, 260),
     ] {

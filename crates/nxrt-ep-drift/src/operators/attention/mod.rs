@@ -368,7 +368,9 @@ MAIN_FUNCTION($0) {
             && scalar == 0
             && depth % 4 == 0
             && (4..=max_keys).contains(&keys)
-            && keys % 4 == 0
+            // Prefix kernels bound each token read by the live length,
+            // including the last partial block. Mask scans visit whole blocks.
+            && (prefix || keys % 4 == 0)
             && (4..=512).contains(&vd)
             && vd % 4 == 0
             && builder.supports_x_workgroup(workspace)?;
