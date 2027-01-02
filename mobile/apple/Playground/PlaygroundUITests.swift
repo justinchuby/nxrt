@@ -872,7 +872,8 @@ extension PlaygroundUITests {
     XCTAssertTrue(inspect.waitForExistence(timeout: 5), app.debugDescription)
     inspect.tap()
     XCTAssertTrue(app.buttons["Text workflow unavailable"].waitForExistence(timeout: 5))
-    XCTAssertFalse(app.buttons["Try text generation"].exists)
+    XCTAssertFalse(app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "Generate up to ")).firstMatch.exists)
+    XCTAssertFalse(app.switches["Use chat template"].exists)
     let limit = app.buttons["modelLimit"]
     XCTAssertTrue(limit.label.contains("64 MiB"), limit.label)
     limit.tap()

@@ -104,18 +104,21 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
 
-    val generationChoices: List<GenerationChoice> get() = descriptors.flatMap { descriptor ->
-        if (descriptor.contract != "nxrt.tensor" || descriptor.tensors == null) emptyList()
-        else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
-            val rows = view.maxRows ?: return@mapNotNull null
-            if (view.status == "needs_preparation" && rows > 0)
-                GenerationChoice(descriptor.entry, name, view.chat == true, rows)
-            else null
-        }
-    }
+    val generationChoices: List<GenerationChoice> get() = workflowReport.generationChoices
 
     /** Declaration-time evidence. This snapshot outlives the inspected model. */
     class WorkflowReport internal constructor(val descriptors: List<Descriptor>) {
+        /** Named views available under the inspected driver and placement policy. */
+        val generationChoices: List<GenerationChoice> get() = descriptors.flatMap { descriptor ->
+            if (descriptor.execution.exclusion != null || descriptor.contract != "nxrt.tensor" || descriptor.tensors == null) emptyList()
+            else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
+                val rows = view.maxRows ?: return@mapNotNull null
+                if (view.status == "needs_preparation" && rows > 0)
+                    GenerationChoice(descriptor.entry, name, view.chat == true, rows)
+                else null
+            }
+        }
+
         /** Entries with SDK input descriptions. Preparation can still fail. */
         val inputInterfaces: List<Descriptor> get() = descriptors.filter {
             it.tensors != null || it.imageTask != null || it.synthesis != null ||

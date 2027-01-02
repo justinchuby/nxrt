@@ -1041,9 +1041,17 @@ final class DownloadTests: XCTestCase {
       XCTAssertNil(mismatch)
     }
     let ids = try await HubSelection.withInstalled(in: root, maxBytes: HubInstaller.limit) { paths in
+      let driver = "pkg.nxrt.text.generate@1"
+      let disabled = try await Model.withInspected(paths[0], disabledDrivers: [driver]) { $0.workflowReport }
+      XCTAssertTrue(disabled.generationChoices.isEmpty)
+      XCTAssertTrue(disabled.summary.contains(driver))
+      XCTAssertFalse(disabled.inputInterfaces.isEmpty)
+      let report = try await Model.withInspected(paths[0], maxLoadBytes: Int(HubInstaller.limit)) { $0.workflowReport }
+      XCTAssertEqual(report.generationChoices.map(\.name), ["reply"])
       let model = try await Model.inspect(paths[0], maxLoadBytes: Int(HubInstaller.limit))
       do {
-        let choice = try XCTUnwrap(model.generationChoices.first)
+        XCTAssertEqual(report.generationChoices, model.generationChoices)
+        let choice = try XCTUnwrap(report.generationChoices.first)
         let program = try await model.prepareTensors(entry: choice.program)
         try await ModelStore.shared.remove(root)
         let result = try await program.withTokens("user hello assistant", interface: choice.name,

@@ -392,7 +392,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (choices: [Model.GenerationChoice], canGenerate: Bool, details: String, workflows: [Model.Descriptor])?
+  @State private var packageCheck: (report: Model.WorkflowReport?, details: String)?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -1058,12 +1058,14 @@ struct Models: View {
       }
     }
     if entry.packaged, let check = packageCheck {
-      let details = !check.workflows.isEmpty ? "Package details" : "Text workflow unavailable"
-      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : details) {
+      let workflows = check.report?.inputInterfaces ?? []
+      let choices = check.report?.generationChoices ?? []
+      let details = !workflows.isEmpty ? "Package details" : "Text workflow unavailable"
+      DisclosureGroup(!choices.isEmpty ? "Text workflow declared · execution untested" : details) {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
-      ForEach(check.workflows.indices, id: \.self) { i in
-        let item = check.workflows[i]
+      ForEach(workflows.indices, id: \.self) { i in
+        let item = workflows[i]
         if let speech = item.speech {
           if PackageSpeech.supports(speech) {
             PackageSpeech(name: item.entry, capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
@@ -1074,7 +1076,7 @@ struct Models: View {
         }
         if let policy = item.utterances, let name = item.entry {
           DisclosureGroup("Live transcription · " + name) {
-            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: check.workflows), required <= 960000 {
+            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: workflows), required <= 960000 {
               CaptionLab(plan: .segmented({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
@@ -1149,16 +1151,10 @@ struct Models: View {
             .id(entry.id.appendingPathComponent(String(i)))
         }
       }
-      if check.canGenerate {
-        if check.choices.isEmpty {
-          PackageGeneration(entry: entry, choice: nil, limit: Int(modelLimit), admission: admission, start: { useModel(entry, $0) })
-        } else {
-          ForEach(check.choices, id: \.self) { choice in
-            PackageGeneration(entry: entry, choice: choice, limit: Int(modelLimit), admission: admission,
-                              start: { useModel(entry, $0) })
-          }.id(entry.id)
-        }
-      }
+      ForEach(choices, id: \.self) { choice in
+        PackageGeneration(entry: entry, choice: choice, limit: Int(modelLimit), admission: admission,
+                          start: { useModel(entry, $0) })
+      }.id(entry.id)
     }
     if let pin = SpeechLab.pin, entry.identities == [pin.identity] {
       SpeechLab(source: .catalog(pin, entry.id), admission: admission, openTicket: openTicket, openStory: openStory,
@@ -1281,28 +1277,19 @@ struct Models: View {
       }
       if selected.packaged {
         try Task.checkCancellation()
-        var choices: [Model.GenerationChoice] = []
-        var workflows: [Model.Descriptor] = []
+        let report: Model.WorkflowReport?
         do {
-          try await Model.withInspected(path, maxLoadBytes: Int(modelLimit), admission: admission) { inspected in
-            choices = inspected.generationChoices
-            let report = inspected.workflowReport
-            workflows = report.inputInterfaces
-            details.append(report.summary)
+          report = try await Model.withInspected(path, maxLoadBytes: Int(modelLimit), admission: admission) {
+            $0.workflowReport
           }
+          if let report { details.append(report.summary) }
         } catch {
+          try Task.checkCancellation()
+          report = nil
           details.append("Workflow inspection failed. " + error.localizedDescription)
         }
         try Task.checkCancellation()
-        var available = !choices.isEmpty
-        if choices.isEmpty {
-          do {
-            try await Model.checkTextGeneration(path)
-            available = true
-          } catch { details.append(error.localizedDescription) }
-        }
-        try Task.checkCancellation()
-        packageCheck = (choices, available, details.joined(separator: "\n"), workflows)
+        packageCheck = (report, details.joined(separator: "\n"))
       }
       media = nil
       declaration = graph
@@ -1472,14 +1459,14 @@ private struct MediaPicker: View {
 
 private struct PackageGeneration: View {
   let entry: Entry
-  let choice: Model.GenerationChoice?
+  let choice: Model.GenerationChoice
   let limit: Int
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var requested = 128
-  private var outputLimit: Int { min(requested, choice?.maxRows ?? 128) }
-  @State private var expanded = false
-  @State private var chat = false
+  private var outputLimit: Int { min(requested, choice.maxRows) }
+  @State private var chatOverride: Bool?
+  private var chat: Bool { chatOverride ?? choice.chat }
   @State private var history: [ChatMessage] = []
   @State private var prompt = ""
   @State private var response = ""
@@ -1488,52 +1475,41 @@ private struct PackageGeneration: View {
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
-    Section(choice.map { "Text generation · " + $0.name } ?? "Text generation") {
-      if expanded {
-        if choice?.chat != false {
-          Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
-            chat = value
-            clearConversation()
-          }))
-        }
-        Text(chat ? "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
-          : "Enter a formatted prompt for this decoder.").font(.footnote)
-        if !history.isEmpty {
-          Button("Clear conversation") { clearConversation() }
-          ForEach(Array(history.enumerated()), id: \.offset) { index, message in
-            VStack(alignment: .leading) {
-              Text(message.role == .user ? "You" : "Assistant").font(.caption.bold())
-              Text(message.content).textSelection(.enabled).accessibilityIdentifier("turn-\(index)")
-            }
-          }
-        }
-        TextField(chat ? "Message" : "Raw prompt", text: Binding(get: { prompt }, set: {
-          prompt = $0; response = ""; status = ""; timing = nil
+    Section("Text generation · " + choice.name) {
+      if choice.chat {
+        Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
+          chatOverride = value
+          clearConversation()
         }))
-          .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("generationInput")
-        if let choice {
-          Menu("Output limit · \(outputLimit) tokens") {
-            ForEach([1, 2, 4, 8, 16, 32, 64, 128].filter { $0 <= choice.maxRows }, id: \.self) { count in
-              Button(String(count)) { requested = count }
-            }
-          }
-          Text("Prompt and output share \(choice.maxRows) rows. Reduce the limit for longer prompts.").font(.caption)
-        }
-        Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
-          .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-        if !response.isEmpty { Text(response).textSelection(.enabled) }
-        if !status.isEmpty { Text(status).font(.caption) }
-        if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("packageTiming") }
-      } else {
-        Button("Try text generation") { expanded = true }
       }
+      Text(chat ? "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+        : "Enter a formatted prompt for this decoder.").font(.footnote)
+      if !history.isEmpty {
+        Button("Clear conversation") { clearConversation() }
+        ForEach(Array(history.enumerated()), id: \.offset) { index, message in
+          VStack(alignment: .leading) {
+            Text(message.role == .user ? "You" : "Assistant").font(.caption.bold())
+            Text(message.content).textSelection(.enabled).accessibilityIdentifier("turn-\(index)")
+          }
+        }
+      }
+      TextField(chat ? "Message" : "Raw prompt", text: Binding(get: { prompt }, set: {
+        prompt = $0; response = ""; status = ""; timing = nil
+      }))
+        .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("generationInput")
+      Menu("Output limit · \(outputLimit) tokens") {
+        ForEach([1, 2, 4, 8, 16, 32, 64, 128].filter { $0 <= choice.maxRows }, id: \.self) { count in
+          Button(String(count)) { requested = count }
+        }
+      }
+      Text("Prompt and output share \(choice.maxRows) rows. Reduce the limit for longer prompts.").font(.caption)
+      Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
+        .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+      if !response.isEmpty { Text(response).textSelection(.enabled) }
+      if !status.isEmpty { Text(status).font(.caption) }
+      if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("packageTiming") }
     }.onChange(of: phase) {
       if $0 == .background { clearConversation() }
-    }.onAppear {
-      if let choice, !expanded {
-        expanded = true
-        chat = choice.chat
-      }
     }
   }
 
@@ -1586,30 +1562,11 @@ private struct PackageGeneration: View {
     response = ""
     timing = nil
     let started = ContinuousClock.now
-    var measured = StreamTiming()
     status = "Loading decoder…"
     do {
       let url = try await entry.open()
       try checkAdmission()
-      if let choice {
-        measured = try await run(choice, url: url, started: started)
-      } else {
-        try await Model.withDecoder(url) { model in
-          try checkAdmission()
-          status = "Generating…"
-          let stream = chat ? model.chat(history + [.init(.user, prompt)], maxNewTokens: 128)
-            : model.generate(prompt, maxNewTokens: 128)
-          for try await event in stream {
-            try checkAdmission()
-            switch event {
-            case .token(_, let text):
-              measured.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !text.isEmpty)
-              response += text
-            case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
-            }
-          }
-        }
-      }
+      let measured = try await run(choice, url: url, started: started)
       try Task.checkCancellation()
       if chat {
         history.append(contentsOf: [.init(.user, prompt), .init(.assistant, response)])
