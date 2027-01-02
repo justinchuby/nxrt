@@ -191,6 +191,7 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<(&'static str, u32)> {
         nxrt_metadata::program::TOOLS => Some(super::tools::ID),
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
+        super::semantic_segmentation::CONTRACT => Some(super::semantic_segmentation::ID),
         super::seeded_normal::CONTRACT => Some(super::seeded_normal::ID),
         nxrt_metadata::program::text_decision::CONTRACT => Some(crate::decision::ID),
         nxrt_metadata::program::embedding::CONTRACT => Some(super::embedding::ID),
@@ -242,6 +243,10 @@ pub(crate) fn finite_interface(
         }
         super::foreground::CONTRACT => super::foreground::ForegroundInterface::read(params, &io)
             .map(super::Interface::Foreground),
+        super::semantic_segmentation::CONTRACT => {
+            super::semantic_segmentation::SemanticInterface::read(params, &io)
+                .map(super::Interface::Semantic)
+        }
         super::seeded_normal::CONTRACT => {
             super::seeded_normal::SeededNormalInterface::read(params, &io)
                 .map(super::Interface::SeededNormal)

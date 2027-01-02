@@ -19,6 +19,41 @@ They do not advertise installed support.
 | `pkg.nxrt.synthesis.characters@1` | Check UTF-8 limit, alphabet, separators, ASCII case policy, vocabulary and blank, then bind IDs and mask. Return waveform at the declared rate. Reject unsupported characters and invalid sample rates. |
 | `pkg.nxrt.speech.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
 
+### Semantic segmentation
+
+`pkg.nxrt.semantic_segmentation@1` assigns one class ID per oriented source
+pixel. The program accepts one required `uint8` RGB image of shape
+`[1, height, width, 3]`. It emits an `int64` map of shape `[1, height, width]`.
+The height and width declarations must match on both ports. Check the concrete
+dimensions again when the program returns, including anonymous extents.
+
+```json
+{
+  "program": "segment",
+  "contract": "pkg.nxrt.semantic_segmentation@1",
+  "parameters": {
+    "rgb": "source_pixels",
+    "classes": "class_ids",
+    "labels": ["background", "person", "bicycle"],
+    "ignore_index": 255
+  }
+}
+```
+
+The driver exposes the stable names `rgb` and `classes`. The parameters bind
+them to program ports. The nonempty label array uses zero-based IDs. Reject
+blank labels, an optional ignore index overlapping a named class and any
+returned ID outside the table other than that index. An ignored pixel has no
+class. Keep it transparent and omit it from class counts.
+
+The program owns any resize, crop, padding, normalization and inverse mapping.
+For a coarse score map, specify the model's interpolation convention and
+class selection order in the program. For example, resizing scores before
+ArgMax can give different boundaries than resizing a map of winning IDs.
+The renderer uses the original oriented image, selects colors and displays
+the declared labels. Overlapping object instances require separate masks
+and instance identities.
+
 ### Regular grid forecasts
 
 `pkg.nxrt.regular_grid@1` selects one stateless, effect-free program.

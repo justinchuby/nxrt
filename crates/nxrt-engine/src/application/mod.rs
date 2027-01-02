@@ -11,6 +11,7 @@ pub mod embedding;
 pub mod entailment;
 pub mod foreground;
 pub mod seeded_normal;
+pub mod semantic_segmentation;
 pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
     PublicationModel, Selection, SpeechInterface, TensorModel,

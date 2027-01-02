@@ -6,6 +6,30 @@ question for each demo is what someone can do locally after one download.
 Use the [working examples](README.md#try-playground) today. Only expose a
 new example after both apps can actually run its pinned model.
 
+## Mobile reference workloads
+
+Track these [acceptance criteria](https://github.com/justinchuby/nxrt/issues/6386)
+separately from the installed demos. Both apps should use the same packaged
+programs. Capture, permissions, playback and rendering belong to the apps.
+
+- **Grounded chat and voice conversation.** Use [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B)
+  as a reference. First exercise the [native audio path](../docs/genai/BARE_GGUF_IMPORT.md#realtime-audio-companion)
+  with explicit turn commits, interruption and replay. Test image grounding
+  independently with a follow-up turn and a changed image.
+- **Semantic segmentation.** Render [class IDs](../specs/contracts/CATALOGUE.md#semantic-segmentation)
+  over an oriented photo and compare per-class overlap against a reference.
+- **Promptable segmentation.** Start with [SAM 3](https://huggingface.co/facebook/sam3)
+  image prompts. Reuse the three prepared feature maps for point and box edits
+  via the [tracker import paths](../crates/onnx-transformers-importer/README.md).
+  Map taps through the actual display transform. Test a negative point, a box,
+  cancellation, a changed photo and eviction under pressure. Keep concept
+  prompts and [SAM 3.1 multi-object video tracking](https://github.com/facebookresearch/sam3/blob/main/RELEASE_SAM3p1.md)
+  as separate capability checks. Respect gated access and model terms.
+- **Continuous ASL to English.** Preserve the face, hands and upper body in
+  timestamped frames. Bound capture queues, separate draft subtitles from
+  final translations and measure subtitle lag on signer-disjoint clips.
+  Test pauses, mirrored input, dropped frames and no-sign intervals.
+
 ## What to show next
 
 | Experience | Interaction and visible result | Acceptance beyond successful loading |
