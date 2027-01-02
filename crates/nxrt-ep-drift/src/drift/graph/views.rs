@@ -1687,15 +1687,11 @@ pub(super) fn emit_selection(
             .map(|(input, logical)| {
                 let aligned = aligned_wire(logical, &shape)
                     .ok_or_else(|| unsupported(node, "selection exceeds four broadcast axes"))?;
-                let input = builder.reshape(input, aligned)?;
-                expand_wire(builder, &input, tensor.shape())
+                builder.reshape(input, aligned)
             })
             .collect::<Result<Vec<_>>>()?;
-        let source = if word_predicate {
-            crate::select_shader::word_predicate_source(op, inputs.len())?
-        } else {
-            crate::select_shader::fp32_where_source()?
-        };
+        let wires = operands.iter().map(Value::shape).collect::<Vec<_>>();
+        let source = crate::select_shader::selection_source(op, &wires, tensor.shape())?;
         (source, operands)
     };
     let bindings: Vec<_> = [c"left", c"right", c"other"]

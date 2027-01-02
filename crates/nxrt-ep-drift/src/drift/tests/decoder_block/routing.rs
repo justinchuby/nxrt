@@ -767,3 +767,97 @@ fn metal_v5_single_query_attention_reuses_reads_without_touching_masked_keys() -
     assert!(buffers[5].iter().all(|x| x.is_nan()));
     Ok(())
 }
+
+fn selection_broadcast_graph() -> nxrt_ir::Graph {
+    use nxrt_ir::{DataType, Node, NodeId, static_shape};
+
+    let mut graph = ir();
+    let left = graph.create_value(DataType::Float32, static_shape([2, 1, 3, 1]));
+    let right = graph.create_value(DataType::Float32, static_shape([1, 2, 1, 5]));
+    let mask = graph.create_value(DataType::Bool, static_shape([2, 2, 3, 5]));
+    let output = graph.create_value(DataType::Float32, static_shape([2, 2, 3, 5]));
+    graph.add_input(left);
+    graph.add_input(right);
+    graph.add_output(output);
+    graph.insert_node(Node::new(
+        NodeId(0),
+        "LessOrEqual",
+        vec![Some(left), Some(right)],
+        vec![mask],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Where",
+        vec![Some(mask), Some(left), Some(right)],
+        vec![output],
+    ));
+    graph
+}
+
+#[test]
+fn selection_broadcast_needs_no_tile() -> anyhow::Result<()> {
+    let ports = super::super::record_shader_ports(|api| {
+        let device = Device::open_device(api, 0)?;
+        crate::drift::graph::compile(&device, &selection_broadcast_graph())?;
+        Ok(())
+    })?;
+    assert_eq!(ports, [(2, 1), (3, 1)]);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_selection_broadcasts_singletons_across_all_axes() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    let graph = selection_broadcast_graph();
+    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let mut values = vec![
+        vec![f32::NAN, -2., 3., 6., 0., f32::INFINITY],
+        (0..10).map(|i| i as f32 - 3.).collect(),
+        vec![f32::NAN; 60],
+    ];
+    host_run(&executable, &mut values, &[0, 1], &[2])?;
+    for (i, &actual) in values[2].iter().enumerate() {
+        let a = values[0][i / 30 * 3 + i / 5 % 3];
+        let b = values[1][i / 15 % 2 * 5 + i % 5];
+        assert_eq!(actual, if a <= b { a } else { b }, "output {i}");
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_selection_standalone_where_broadcasts_word_mask() -> anyhow::Result<()> {
+    use crate::select_shader::{Operation, compile};
+
+    let device = metal_device()?;
+    let api = crate::region::builder::Api::new(device.api().clone(), "metal")?;
+    let executable = compile(
+        &api,
+        Operation::Predicate(crate::SelectOp::Where, true),
+        &[[1, 1, 2, 1], [1, 1, 1, 5], [1; 4]],
+        [1, 1, 2, 5],
+    )?;
+    let mask = [1_i32, 0];
+    let yes = [i32::MAX, -1, 123, 0, i32::MIN];
+    let no = [42_i32];
+    let mut out = [0_i32; 10];
+    let mut error = [0; 1024];
+    // SAFETY: Each live array covers its declared dense word shape. The
+    // synchronous call has exclusive access to the separate output buffer.
+    let status = unsafe {
+        executable.run(
+            &[
+                mask.as_ptr().cast(),
+                yes.as_ptr().cast(),
+                no.as_ptr().cast(),
+            ],
+            &[out.as_mut_ptr().cast()],
+            &mut error,
+        )
+    };
+    assert_eq!(status, 0);
+    assert_eq!(out[..5], yes);
+    assert_eq!(out[5..], [42; 5]);
+    Ok(())
+}

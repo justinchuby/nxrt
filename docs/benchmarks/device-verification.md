@@ -1885,3 +1885,50 @@ measured 154.98. Increasing the split from two to four subgroups
 on deep projections with 129–512 output slices measured 156.12 and
 155.07 against the two controls above. None showed a consistent
 advantage.
+
+### Read broadcast operands directly in comparisons and Where
+
+On M5 Ultra, repeat the [sampling comparison](qwen4-sampling.md#reproduce-the-comparison)
+with the same 9a45ce233 CLI and the a7944223f plugin as control.
+Use the full-width grouped RMS kernel in both plugins. In the updated
+plugin each selection operand reads coordinate zero on a singleton
+axis and repeats lane zero on a broadcast channel. This avoids tiling
+a scalar across 248,320 logits for a comparison. One expanded FP32
+operand of this shape occupies 993,280 logical bytes per row. This is
+the intermediate size. Peak allocation and DRAM traffic were not measured.
+
+For a separate timing check use Non-thinking, ordinary decoding,
+the device loop limit of two, seed 42 without the seed sweep, eight
+generated tokens and `NXRT_DRIFT_METAL_TIMING=1`. Exclude both warm-up
+requests. Check the last range end against the graph node count.
+
+| Per call | Calls | Dispatches before → after | Median GPU ms | p95 GPU ms |
+| --- | ---: | ---: | ---: | ---: |
+| Prefill | 24 | 1,826 → 1,826 | 88.333 → 88.386 | 88.495 → 88.508 |
+| Two steps | 72 | 1,213 → 1,197 | 11.857 → 11.814 | 12.200 → 12.113 |
+| Final step | 24 | 610 → 604 | 5.939 → 5.927 | 6.010 → 5.993 |
+
+Disable tracing for 96 tokens. Keep the preceding section's prompt,
+seeds, loop limits and Q8_0 MTP draft head. The controls reuse the
+full-width kernel measurements above. Each cell reports the median
+of 12 Function requests. Compare rates within each seed.
+
+| Profile | Decode | tok/s before → after | Total ms before → after | Faster seeds |
+| --- | --- | ---: | ---: | ---: |
+| Thinking | Ordinary | 151.05 → 151.92 | 723.94 → 722.63 | 10/12 |
+| Non-thinking | Ordinary | 149.61 → 150.61 | 730.96 → 728.54 | 10/12 |
+| Thinking | MTP | 165.93 → 165.65 | 679.12 → 680.76 | 5/12 |
+| Non-thinking | MTP | 150.94 → 151.78 | 737.99 → 734.44 | 11/12 |
+
+All 48 pairs matched IDs, publication sizes and counters. Ordinary
+greedy measured 159.96 and 159.98 tok/s with identical outputs.
+The dispatch reduction is measurable. Throughput differences are
+small and the separate process runs do not show a uniform speedup.
+
+Three independent writeback experiments retained the old selection
+shaders. A scalar gate measured 159.71 tok/s and preloading scale
+vectors measured 160.11. Passing 384 vectors through 6 KiB of extra
+shared storage to restore the earlier 128-lane sum order measured
+159.92. It reproduced all 12 pre-change ordinary Thinking sequences,
+including seed 49, at 150.61 tok/s. These experiments leave the
+production writeback unchanged.
