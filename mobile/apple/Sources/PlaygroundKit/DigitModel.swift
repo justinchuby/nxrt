@@ -12,7 +12,7 @@ public struct DigitModel: Decodable, Sendable {
     let bytes: Int
   }
 
-  let artifact: HubArtifact
+  public let artifact: HubArtifact
   private let entry: Entry
   public var repository: String { entry.repository }
   public var revision: String { entry.revision }
@@ -28,10 +28,6 @@ public struct DigitModel: Decodable, Sendable {
   }
 
   public func file(in directory: URL) -> URL { artifact.file(in: directory) }
-
-  public func download(to directory: URL) async throws {
-    try await artifact.download(to: directory)
-  }
 
   public func checkLocal(in directory: URL) throws {
     _ = try artifact.open(in: directory)

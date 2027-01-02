@@ -23,6 +23,10 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
 import ai.nxrt.Classification
+import ai.nxrt.HubInstaller
+import ai.nxrt.HubSelection
+import ai.nxrt.ModelStore
+import java.io.File
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlinx.coroutines.*
@@ -36,7 +40,9 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
     val scope = rememberCoroutineScope()
     val pixels = remember { mutableStateListOf<Float>().apply { repeat(784) { add(0f) } } }
     var model by remember { mutableStateOf<DigitModel?>(null) }
-    var ready by remember { mutableStateOf(false) }
+    var installation by remember { mutableStateOf<File?>(null) }
+    val ready = installation != null
+    var confirmDelete by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
     var prediction by remember { mutableStateOf<Classification?>(null) }
     var task by remember { mutableStateOf<Job?>(null) }
@@ -60,12 +66,12 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
         start {
             val entry = withContext(Dispatchers.IO) {
                 val json = context.assets.open("mnist.json").bufferedReader().use { it.readText() }
-                DigitModel(JSONObject(json), context.noBackupFilesDir)
+                DigitModel(JSONObject(json))
+            }
+            installation = withContext(Dispatchers.IO) {
+                HubSelection(entry.artifact, maxBytes = entry.bytes.toLong()).findInstallation(context.noBackupFilesDir)
             }
             model = entry
-            ready = withContext(Dispatchers.IO) {
-                entry.file.exists() && run { entry.checkLocal(); true }
-            }
         }
     }
 
@@ -134,18 +140,24 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
                 LinearProgressIndicator(Modifier.fillMaxWidth())
                 TextButton(onClick = { job.cancel() }) { Text("Cancel") }
             } ?: run {
-                if (ready) {
+                val root = installation
+                if (root != null) {
                     Button(onClick = {
                         val values = pixels.toFloatArray()
-                        start { prediction = withContext(Dispatchers.IO) { entry.classify(values, host) } }
+                        start {
+                            prediction = withContext(Dispatchers.IO) {
+                                ModelStore.withLease(root) { entry.classify(values, root, host) }
+                            }
+                        }
                     }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp), enabled = drawn) {
                         Text("Recognize")
                     }
                 } else {
                     Button(onClick = {
                         start {
-                            withContext(Dispatchers.IO) { entry.download() }
-                            ready = true
+                            installation = withContext(Dispatchers.IO) {
+                                HubInstaller(context.noBackupFilesDir).install(entry.artifact)
+                            }
                         }
                     }, modifier = Modifier.fillMaxWidth().heightIn(min = 54.dp)) {
                         Text("Download from Hugging Face", textAlign = TextAlign.Center)
@@ -161,17 +173,25 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
             HorizontalDivider()
             Text("${entry.repository} · ${entry.license} · ${entry.revision.take(8)}",
                 style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
-            if (task == null && entry.file.exists()) {
-                TextButton(onClick = {
-                    start {
-                        withContext(Dispatchers.IO) {
-                            check(entry.file.delete()) { "Could not delete the model. Retry." }
-                        }
-                        ready = false
-                        prediction = null
-                        pixels.fill(0f)
+            val root = installation
+            if (task == null && root != null) {
+                TextButton(onClick = { confirmDelete = true }) { Text("Delete model", color = colors.error) }
+                if (confirmDelete) AlertDialog(
+                    onDismissRequest = { confirmDelete = false },
+                    title = { Text("Remove MNIST from Models and handwriting?") },
+                    dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+                    confirmButton = {
+                        TextButton(onClick = {
+                            confirmDelete = false
+                            start {
+                                withContext(Dispatchers.IO) { ModelStore.remove(root) }
+                                installation = null
+                                prediction = null
+                                pixels.fill(0f)
+                            }
+                        }) { Text("Remove download") }
                     }
-                }) { Text("Delete model", color = colors.error) }
+                )
             }
         } ?: run {
             if (task != null) LinearProgressIndicator(Modifier.fillMaxWidth())

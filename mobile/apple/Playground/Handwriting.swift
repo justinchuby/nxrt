@@ -1,5 +1,7 @@
 import NXRT
 import NXRTWorkflow
+import NXRTHub
+import NXRTModelSource
 import Foundation
 import PlaygroundKit
 import SwiftUI
@@ -8,13 +10,13 @@ struct Handwriting: View {
   let admission: ConcurrencyLimiter
   @Environment(\.scenePhase) private var phase
   @State private var model: DigitModel?
-  @State private var ready = false
+  @State private var installation: URL?
+  private var ready: Bool { installation != nil }
   @State private var message: String?
   @State private var prediction: Classification?
   @State private var task: Task<Void, Never>?
   @State private var pixels = [Float](repeating: 0, count: 784)
   @State private var last: CGPoint?
-  private let directory = URL.applicationSupportDirectory.appendingPathComponent("Digits")
 
   @Environment(\.colorScheme) private var scheme
   @State private var details = false
@@ -84,13 +86,15 @@ struct Handwriting: View {
               }.frame(minHeight: 50)
             } else {
               Button {
-                if ready {
-                  start { prediction = try await model.classify(pixels, in: directory, admission: admission) }
-                } else {
+                if let root = installation {
+                  let input = pixels
                   start {
-                    try await model.download(to: directory)
-                    ready = true
+                    prediction = try await ModelStore.shared.withLease(root) {
+                      try await model.classify(input, in: root, admission: admission)
+                    }
                   }
+                } else {
+                  start { installation = try await playgroundDownloads.install(model.artifact) }
                 }
               } label: {
                 Label(ready ? "Recognize" : "Download from Hugging Face",
@@ -132,12 +136,9 @@ struct Handwriting: View {
             return
           }
           let entry = try JSONDecoder().decode(DigitModel.self, from: Data(contentsOf: url))
+          let selection = try HubSelection(entry.artifact, maxBytes: UInt64(entry.bytes))
+          installation = try await selection.findInstallation(in: .applicationSupportDirectory)
           model = entry
-          ready = false
-          if FileManager.default.fileExists(atPath: entry.file(in: directory).path) {
-            try entry.checkLocal(in: directory)
-            ready = true
-          }
         } catch { message = error.localizedDescription }
       }
     }
@@ -159,16 +160,16 @@ struct Handwriting: View {
           LabeledContent("Revision", value: String(model.revision.prefix(8)))
           LabeledContent("Input", value: "28 × 28 pixels")
         }
-        if FileManager.default.fileExists(atPath: model.file(in: directory).path) {
+        if let root = installation {
           Button("Delete model", role: .destructive) { confirmDelete = true }
             .disabled(task != nil)
-            .confirmationDialog("Remove MNIST from this device?", isPresented: $confirmDelete, titleVisibility: .visible) {
+            .confirmationDialog("Remove MNIST from Models and handwriting?", isPresented: $confirmDelete, titleVisibility: .visible) {
               Button("Remove download", role: .destructive) {
-                do {
-                  try FileManager.default.removeItem(at: model.file(in: directory))
+                start {
+                  try await ModelStore.shared.remove(root)
                   reset()
-                  ready = false
-                } catch { message = error.localizedDescription }
+                  installation = nil
+                }
                 details = false
               }
             }

@@ -19,7 +19,7 @@ import kotlinx.coroutines.ensureActive
 
 /** One private staging directory per pinned URL. Only the final rename publishes a model. */
 class HubInstaller(private val directory: File, private val source: (HubArtifact) -> ModelSource = { it }) {
-    private class Install(val descriptor: String, val worker: Deferred<File>, val bytes: MutableStateFlow<Long>) {
+    private class Install(val selection: HubSelection, val worker: Deferred<File>, val bytes: MutableStateFlow<Long>) {
         var subscribers = 0
     }
 
@@ -93,7 +93,7 @@ class HubInstaller(private val directory: File, private val source: (HubArtifact
         val job = synchronized(jobs) {
             val existing = jobs[key]
             val install = if (existing != null) {
-                check(existing.descriptor == selection.descriptor && existing.subscribers > 0) {
+                check(existing.selection.samePins(selection) && existing.subscribers > 0) {
                     "Another download plan is active or stopping. Wait for it to finish or resume the saved plan."
                 }
                 existing
@@ -107,7 +107,7 @@ class HubInstaller(private val directory: File, private val source: (HubArtifact
                         transfer(selection, root, dest, bytes)
                     }
                 }
-                Install(selection.descriptor, worker, bytes).also { created ->
+                Install(selection, worker, bytes).also { created ->
                     jobs[key] = created
                     worker.invokeOnCompletion { synchronized(jobs) { jobs.remove(key, created) } }
                 }
@@ -140,7 +140,7 @@ class HubInstaller(private val directory: File, private val source: (HubArtifact
     private fun prepare(selection: HubSelection, root: File) {
         if (root.exists()) {
             check(!Files.isSymbolicLink(root.toPath()) &&
-                runCatching { read(root).descriptor }.getOrNull() == selection.descriptor) {
+                runCatching { read(root).samePins(selection) }.getOrDefault(false)) {
                 "Different or unreadable download plan. Resume or discard the saved download first."
             }
         } else {
