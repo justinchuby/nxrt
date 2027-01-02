@@ -643,3 +643,87 @@ fn transpose_default_reverses() {
     let res = infer(&ShapeInference::Transpose { perm: None }, &[view(&s, &st)]).unwrap();
     assert_eq!(res, vec![vec![4, 3, 2]]);
 }
+
+#[test]
+fn runtime_shape_reshape_reads_logical_integer_elements() {
+    let input = view(&[2, 3, 4], &[12, 4, 1]);
+    let values = [99i64, 6, 99, 4];
+    let mut shape = i64_view(&values, &[2], &[2]);
+    shape.byte_offset = std::mem::size_of::<i64>();
+    let rule = ShapeInference::ReshapeData { allowzero: false };
+    assert_eq!(infer(&rule, &[input, shape]).unwrap(), vec![vec![6, 4]]);
+    assert_paths_agree(&rule, &[input, shape]);
+
+    let reversed = [4i64, 6];
+    let mut shape = i64_view(&reversed, &[2], &[-1]);
+    shape.byte_offset = std::mem::size_of::<i64>();
+    assert_eq!(infer(&rule, &[input, shape]).unwrap(), vec![vec![6, 4]]);
+}
+
+#[test]
+fn runtime_shape_integer_readers_validate_layout_and_empty_values() {
+    let read = super::super::shape_inference::read_i64_vec;
+    let scalar = super::super::shape_inference::read_scalar_i64;
+    let empty = typed_view(DataType::Int64, &[0], &[1]);
+    assert_eq!(read(&empty, "test").unwrap(), Vec::<i64>::new());
+    let rule = ShapeInference::ReshapeData { allowzero: false };
+    assert_eq!(
+        infer(&rule, &[view(&[1], &[1]), empty]).unwrap(),
+        vec![Vec::<usize>::new()]
+    );
+    assert_paths_agree(&rule, &[view(&[1], &[1]), empty]);
+    assert!(read(&typed_view(DataType::Float32, &[0], &[1]), "test").is_err());
+    assert!(read(&typed_view(DataType::Int64, &[1, 1], &[1, 1]), "test").is_err());
+    assert!(
+        scalar(
+            &typed_view(DataType::Int64, &[usize::MAX, 2], &[0, 0]),
+            "test"
+        )
+        .is_err()
+    );
+
+    let values = [7i64];
+    let repeated = i64_view(&values, &[3], &[0]);
+    assert_eq!(read(&repeated, "test").unwrap(), vec![7; 3]);
+    let impossible_stride = i64_view(&values, &[2], &[i64::MAX]);
+    assert!(read(&impossible_stride, "test").is_err());
+    let mut impossible_offset = i64_view(&values, &[1], &[1]);
+    impossible_offset.byte_offset = usize::MAX;
+    assert!(scalar(&impossible_offset, "test").is_err());
+
+    let mut bytes = [0u8; 17];
+    bytes[1..9].copy_from_slice(&6i64.to_ne_bytes());
+    bytes[9..17].copy_from_slice(&4i64.to_ne_bytes());
+    let unaligned = TensorView::new(
+        DevicePtr(bytes.as_ptr().cast()),
+        DataType::Int64,
+        &[2],
+        &[1],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(1);
+    assert_eq!(read(&unaligned, "test").unwrap(), vec![6, 4]);
+    assert_eq!(
+        infer(&rule, &[view(&[24], &[1]), unaligned]).unwrap(),
+        vec![vec![6, 4]]
+    );
+    let int32 = [99i32, -2, 99, 5];
+    let int32_view = TensorView::new(
+        DevicePtr(int32.as_ptr().cast()),
+        DataType::Int32,
+        &[2],
+        &[2],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(4);
+    assert_eq!(read(&int32_view, "test").unwrap(), vec![-2, 5]);
+    let scalar_view = TensorView::new(
+        DevicePtr(bytes.as_ptr().cast()),
+        DataType::Int64,
+        &[],
+        &[],
+        DeviceId::cpu(),
+    )
+    .with_byte_offset(1);
+    assert_eq!(scalar(&scalar_view, "test").unwrap(), 6);
+}

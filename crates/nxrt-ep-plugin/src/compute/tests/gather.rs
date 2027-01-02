@@ -673,3 +673,26 @@ fn reduce_sum_opset_12_keeps_attribute_axes() {
         vec![vec![2, 4]]
     );
 }
+
+#[test]
+fn runtime_shape_shape_bounds_clip_both_endpoints() {
+    let shape = [2usize, 3, 4];
+    let input = view(&shape, &[12, 4, 1]);
+    for (start, end, length) in [
+        (3, None, 0),
+        (99, None, 0),
+        (i64::MAX, Some(i64::MAX), 0),
+        (i64::MIN, None, 3),
+        (-99, Some(-1), 2),
+        (2, Some(1), 0),
+        (1, Some(i64::MIN), 0),
+    ] {
+        let rule = ShapeInference::ShapeOp { start, end };
+        assert_eq!(
+            infer(&rule, &[input]).unwrap(),
+            vec![vec![length]],
+            "start={start}, end={end:?}"
+        );
+        assert_paths_agree(&rule, &[input]);
+    }
+}

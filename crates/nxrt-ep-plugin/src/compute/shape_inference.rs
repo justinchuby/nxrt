@@ -12,10 +12,10 @@ use super::*;
 // Per-axis parameters for Conv
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Per-spatial-axis convolution parameters (kernel size, padding, stride, dilation).
+/// Per-spatial-axis convolution parameters. Unknown kernels use live weight metadata.
 #[derive(Clone, Debug)]
 pub struct ConvSpatialAxis {
-    pub kernel: usize,
+    pub kernel: Option<usize>,
     pub pad_before: usize,
     pub pad_after: usize,
     pub stride: usize,
@@ -159,9 +159,10 @@ pub enum ShapeInference {
     },
     /// 1D/2D/3D transposed convolution with explicit spatial parameters.
     ConvTranspose(nxrt_ir::conv::TransposeNd),
-    /// Conv with explicit spatial axis rules.
+    /// Conv with spatial rules and optional cached weight dimensions.
+    /// Missing dimensions are resolved from live weight shapes without reading values.
     Conv {
-        out_channels: usize,
+        out_channels: Option<usize>,
         same_padding: bool,
         per_axis: Vec<ConvSpatialAxis>,
     },
@@ -1064,23 +1065,18 @@ pub(super) fn build_conv(
     }
     let spatial_dims = in_shape.len() - 2;
 
-    // weight[0] first dim is out_channels — fail closed if dynamic.
-    let out_channels = input_shapes
-        .get(1)
-        .and_then(|w| w.first().copied())
-        .flatten()?;
-
-    let kernel_shape: Vec<usize> = if let Some(attr) = node.attr("kernel_shape") {
+    let weights = input_shapes.get(1)?;
+    if weights.len() != in_shape.len() {
+        return None;
+    }
+    let out_channels = weights[0];
+    let kernel_shape: Vec<Option<usize>> = if let Some(attr) = node.attr("kernel_shape") {
         attr.as_ints()?
             .iter()
-            .map(|&v| usize::try_from(v).ok())
+            .map(|&v| usize::try_from(v).ok().map(Some))
             .collect::<Option<_>>()?
     } else {
-        let weights = input_shapes.get(1)?;
-        if weights.len() != 2 + spatial_dims {
-            return None;
-        }
-        weights[2..].iter().copied().collect::<Option<_>>()?
+        weights[2..].to_vec()
     };
     let dimensions = |name: &str, count: usize, default: usize| -> Option<Vec<usize>> {
         match node.attr(name) {
@@ -1100,7 +1096,11 @@ pub(super) fn build_conv(
         || strides.len() != spatial_dims
         || dilations.len() != spatial_dims
         || pads.len() != 2 * spatial_dims
-        || kernel_shape.contains(&0)
+        || kernel_shape.contains(&Some(0))
+        || kernel_shape
+            .iter()
+            .zip(&weights[2..])
+            .any(|(kernel, weight)| matches!((kernel, weight), (Some(k), Some(w)) if k != w))
         || strides.contains(&0)
         || dilations.contains(&0)
     {
@@ -1128,39 +1128,71 @@ pub(super) fn build_conv(
 // Shape inference implementations
 // ──────────────────────────────────────────────────────────────────────────────
 
-/// Read a 1-D `i64` (or `i32`) tensor's values out of a host-accessible view.
-///
-/// Same device refusal as [`read_scalar_i64`], and honours the stride rather
-/// than assuming a packed buffer.
-pub(super) fn read_i64_vec(t: &TensorView<'_>, what: &str) -> Result<Vec<i64>, String> {
+/// Validate the address arithmetic for a scalar or one-dimensional integer view.
+fn integer_shape_layout(
+    t: &TensorView<'_>,
+    what: &str,
+    len: usize,
+) -> Result<(*const u8, isize), String> {
     if !t.device.is_host_accessible() {
         return Err(format!(
-            "{what} is on {:?}, which the host cannot read during shape \
-             inference. An EP with device-resident inputs must copy it to the \
-             host before Compute.",
+            "{what} is on {:?}, which the host cannot read during shape inference; \
+             the device EP must transfer it to the host before Compute",
             t.device
         ));
     }
-    let len: usize = t.shape.iter().product();
-    if len == 0 {
-        return Ok(Vec::new());
-    }
-    let base = t.data.as_ptr::<u8>();
-    if base.is_null() {
-        return Err(format!("{what} has a null data pointer"));
-    }
-    let elem = match t.dtype {
-        DataType::Int64 => 8usize,
+    let elem: isize = match t.dtype {
+        DataType::Int64 => 8,
         DataType::Int32 => 4,
         other => return Err(format!("{what} must be Int32 or Int64, got {other:?}")),
     };
-    let stride = t.strides.first().copied().unwrap_or(1);
-    let mut out = Vec::with_capacity(len);
+    let base = t.data.as_ptr::<u8>();
+    if len == 0 {
+        return Ok((base, 0));
+    }
+    if base.is_null() {
+        return Err(format!("{what} has a null data pointer"));
+    }
+    let overflow = || format!("{what} layout exceeds address capacity");
+    let offset = isize::try_from(t.byte_offset).map_err(|_| overflow())?;
+    let step = if len == 1 {
+        0
+    } else {
+        isize::try_from(t.strides.first().copied().unwrap_or(1))
+            .ok()
+            .and_then(|stride| stride.checked_mul(elem))
+            .ok_or_else(overflow)?
+    };
+    let last = isize::try_from(len - 1)
+        .ok()
+        .and_then(|index| index.checked_mul(step))
+        .and_then(|delta| offset.checked_add(delta))
+        .ok_or_else(overflow)?;
+    last.max(offset)
+        .checked_add(elem - 1)
+        .ok_or_else(overflow)?;
+    // SAFETY: TensorView guarantees readable logical elements. The checked
+    // endpoints above ensure every intermediate signed byte offset is representable.
+    Ok((unsafe { base.offset(offset) }, step))
+}
+
+/// Read a scalar or 1-D Int32/Int64 tensor, respecting offset and signed stride.
+pub(super) fn read_i64_vec(t: &TensorView<'_>, what: &str) -> Result<Vec<i64>, String> {
+    if t.shape.len() > 1 {
+        return Err(format!(
+            "{what} must be scalar or one-dimensional, got {:?}",
+            t.shape
+        ));
+    }
+    let len = t.shape.first().copied().unwrap_or(1);
+    let (base, step) = integer_shape_layout(t, what, len)?;
+    let mut out = Vec::new();
+    out.try_reserve_exact(len)
+        .map_err(|_| format!("{what} element count exceeds allocation capacity"))?;
     for i in 0..len {
-        let off = t.byte_offset as isize + (i as isize) * (stride as isize) * (elem as isize);
-        // SAFETY: host-accessible view of `len` elements of the stated dtype;
-        // the offset is inside it by the view's contract.
-        let p = unsafe { base.offset(off) };
+        // SAFETY: integer_shape_layout checked all signed offsets; TensorView
+        // guarantees readable logical elements, which need not be aligned.
+        let p = unsafe { base.offset((i as isize) * step) };
         out.push(match t.dtype {
             DataType::Int64 => unsafe { p.cast::<i64>().read_unaligned() },
             _ => i64::from(unsafe { p.cast::<i32>().read_unaligned() }),
@@ -1169,39 +1201,24 @@ pub(super) fn read_i64_vec(t: &TensorView<'_>, what: &str) -> Result<Vec<i64>, S
     Ok(out)
 }
 
-/// Read a scalar `i64` (or `i32`) out of a host-accessible view.
-///
-/// Same device restriction, and for the same reason, as [`count_true`]: this
-/// runs on the host, so a device-resident value is refused with an explanation
-/// rather than dereferenced.
+/// Read exactly one host-accessible integer without allocating.
 pub(super) fn read_scalar_i64(t: &TensorView<'_>, what: &str) -> Result<i64, String> {
-    if !t.device.is_host_accessible() {
-        return Err(format!(
-            "{what} is on {:?}, which the host cannot read during shape \
-             inference. An EP with device-resident inputs must copy it to the \
-             host before Compute.",
-            t.device
-        ));
-    }
-    let numel = t.numel();
+    let numel = t
+        .checked_numel()
+        .ok_or_else(|| format!("{what} element count exceeds index capacity"))?;
     if numel != 1 {
         return Err(format!(
             "{what} must contain exactly 1 element, got shape {:?} ({numel} elements)",
             t.shape
         ));
     }
-    let base = t.data.as_ptr::<u8>();
-    if base.is_null() {
-        return Err(format!("{what} has a null data pointer"));
-    }
-    // SAFETY: host-accessible view verified above to hold exactly one element
-    // of the stated dtype; `byte_offset` is inside it by the view's contract.
-    let p = unsafe { base.add(t.byte_offset) };
-    match t.dtype {
-        DataType::Int64 => Ok(unsafe { p.cast::<i64>().read_unaligned() }),
-        DataType::Int32 => Ok(i64::from(unsafe { p.cast::<i32>().read_unaligned() })),
-        other => Err(format!("{what} must be Int32 or Int64, got {other:?}")),
-    }
+    let (p, _) = integer_shape_layout(t, what, 1)?;
+    // SAFETY: validated host-accessible view of exactly one integer. Alignment
+    // is intentionally not required for shape operands.
+    Ok(match t.dtype {
+        DataType::Int64 => unsafe { p.cast::<i64>().read_unaligned() },
+        _ => i64::from(unsafe { p.cast::<i32>().read_unaligned() }),
+    })
 }
 
 /// Resolve a possibly-negative axis against `rank`.
@@ -1803,19 +1820,8 @@ pub(super) fn infer_shapes(
             if inputs.is_empty() {
                 return Err("Shape: no inputs".into());
             }
-            let rank = inputs[0].shape.len() as i64;
-            let s = normalise_axis(*start, inputs[0].shape.len()).unwrap_or(0);
-            let e = if let Some(end_val) = end {
-                if *end_val < 0 {
-                    (rank + end_val).max(0) as usize
-                } else {
-                    (*end_val as usize).min(inputs[0].shape.len())
-                }
-            } else {
-                inputs[0].shape.len()
-            };
-            let len = e.saturating_sub(s);
-            Ok(vec![vec![len]])
+            let axes = nxrt_ir::shape_transform::shape_axes(inputs[0].shape.len(), *start, *end)?;
+            Ok(vec![vec![axes.len()]])
         }
 
         ShapeInference::SpaceDepth(spec) => {
@@ -1871,7 +1877,7 @@ pub(super) fn infer_shapes(
                     "Squeeze: axes input is present in the graph but absent at Compute".into(),
                 );
             }
-            let axes = unsafe { read_i64_tensor(&inputs[1]) }?;
+            let axes = read_i64_tensor(&inputs[1])?;
             Ok(vec![squeeze_axes_shape(inputs[0].shape, &axes)?])
         }
 
@@ -1887,7 +1893,7 @@ pub(super) fn infer_shapes(
                 return Err(format!("Reshape: expected 2 inputs, got {}", inputs.len()));
             }
             // Read the shape tensor from input[1].
-            let shape_vals = unsafe { read_i64_tensor(&inputs[1]) }?;
+            let shape_vals = read_i64_tensor(&inputs[1])?;
             Ok(vec![resolve_reshape(
                 inputs[0].shape,
                 &shape_vals,
@@ -1950,13 +1956,13 @@ pub(super) fn infer_shapes(
             let [data, starts, ends, optional @ ..] = inputs else {
                 return Err("Slice: expected data, starts, and ends".into());
             };
-            let starts = unsafe { read_i64_tensor(starts) }?;
-            let ends = unsafe { read_i64_tensor(ends) }?;
+            let starts = read_i64_tensor(starts)?;
+            let ends = read_i64_tensor(ends)?;
             let read_optional = |index: usize| {
                 optional
                     .get(index)
                     .filter(|value| !value.is_absent() && !value.data.is_null())
-                    .map(|value| unsafe { read_i64_tensor(value) })
+                    .map(|value| read_i64_tensor(value))
                     .transpose()
             };
             let axes = read_optional(0)?;
@@ -2052,7 +2058,7 @@ pub(super) fn infer_shapes(
             }
             let shape = inputs[0].shape;
             let axes_opt: Option<Vec<i64>> = if inputs.len() > 1 && !inputs[1].data.is_null() {
-                Some(unsafe { read_i64_tensor(&inputs[1]) }?)
+                Some(read_i64_tensor(&inputs[1])?)
             } else {
                 None
             };
@@ -2087,12 +2093,30 @@ pub(super) fn infer_shapes(
                     per_axis.len()
                 ));
             }
+            let weights = inputs.get(1).filter(|view| !view.is_absent());
+            if weights.is_some_and(|view| view.shape.len() != in_shape.len()) {
+                return Err("Conv: weight rank must match input rank".into());
+            }
+            let resolve = |known: Option<usize>, axis: usize| -> Result<usize, String> {
+                let live = weights.map(|view| view.shape[axis]);
+                if matches!((known, live), (Some(k), Some(v)) if k != v) {
+                    return Err(format!(
+                        "Conv: weight dimension {axis} disagrees with known shape"
+                    ));
+                }
+                known.or(live).ok_or_else(|| {
+                    format!("Conv: live weights required to resolve dimension {axis}")
+                })
+            };
+            let out_channels = resolve(*out_channels, 0)?;
             let n = in_shape[0];
             let spatial: Vec<usize> = in_shape[2..]
                 .iter()
                 .zip(per_axis)
-                .map(|(&dim, ax)| {
-                    if ax.stride == 0 || ax.kernel == 0 || ax.dilation == 0 {
+                .enumerate()
+                .map(|(axis, (&dim, ax))| {
+                    let kernel = resolve(ax.kernel, axis + 2)?;
+                    if ax.stride == 0 || kernel == 0 || ax.dilation == 0 {
                         return Err(
                             "Conv: kernel, stride and dilation must be positive".to_string()
                         );
@@ -2102,7 +2126,7 @@ pub(super) fn infer_shapes(
                     }
                     let eff = ax
                         .dilation
-                        .checked_mul(ax.kernel - 1)
+                        .checked_mul(kernel - 1)
                         .and_then(|v| v.checked_add(1))
                         .ok_or("Conv: effective kernel exceeds index capacity")?;
                     let padded = dim
@@ -2116,7 +2140,7 @@ pub(super) fn infer_shapes(
                     })
                 })
                 .collect::<Result<_, String>>()?;
-            let mut out = vec![n, *out_channels];
+            let mut out = vec![n, out_channels];
             out.extend(spatial);
             Ok(vec![out])
         }
@@ -2609,30 +2633,12 @@ pub(super) fn reduce_shape(
     }
 }
 
-/// Read all values of a contiguous i64 tensor as a Vec<i64>.
-///
-/// # Safety
-/// `view.data` must point to a valid, readable region of `view.shape.iter().product()`
-/// `i64` elements.
-unsafe fn read_i64_tensor(view: &TensorView<'_>) -> Result<Vec<i64>, String> {
-    if !view.device.is_host_accessible() {
-        return Err(format!(
-            "shape operand is on {:?}, which the plugin host cannot dereference; \
-             the device EP must decline this value-driven shape rule or provide \
-             an explicit bounded metadata transfer",
-            view.device
-        ));
-    }
+/// Read an Int64 shape operand using its logical layout.
+fn read_i64_tensor(view: &TensorView<'_>) -> Result<Vec<i64>, String> {
     if view.dtype != DataType::Int64 {
         return Err(format!("expected Int64 tensor, got {:?}", view.dtype));
     }
-    if view.data.is_null() {
-        return Err("tensor data pointer is null".into());
-    }
-    let numel: usize = view.shape.iter().product();
-    let ptr = view.data.0.cast::<i64>();
-    let vals = unsafe { std::slice::from_raw_parts(ptr, numel) }.to_vec();
-    Ok(vals)
+    read_i64_vec(view, "shape operand")
 }
 
 /// ONNX Reshape output shape for `data_shape` and a requested `shape_vals`.
