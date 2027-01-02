@@ -821,8 +821,30 @@ extension PlaygroundUITests {
     XCTAssertTrue(generate.waitForExistence(timeout: 5))
     let chat = app.switches["Use chat template"]
     XCTAssertEqual(chat.value as? String, "1")
-    for run in 0..<2 {
+    for run in 0..<3 {
       if run == 1 {
+        // Leave an unsent draft alongside the completed turn.
+        let draft = app.textFields["generationInput"]
+        for _ in 0..<4 where !draft.isHittable { app.swipeDown() }
+        draft.tap()
+        draft.typeText("unsent")
+        XCTAssertEqual(draft.value as? String, "unsent")
+        app.terminate()
+        XCTAssertTrue(app.wait(for: .notRunning, timeout: 8))
+        app.launch()
+        app.tabBars.buttons["Models"].tap()
+        XCTAssertTrue(inspect.waitForExistence(timeout: 8))
+        inspect.tap()
+        for _ in 0..<5 where !generate.exists { app.swipeUp() }
+        XCTAssertTrue(generate.waitForExistence(timeout: 5))
+        XCTAssertFalse(generate.isEnabled)
+        XCTAssertEqual(chat.value as? String, "1")
+        XCTAssertFalse(app.buttons["Clear conversation"].exists)
+        XCTAssertFalse(app.staticTexts["turn-1"].exists)
+        XCTAssertFalse(app.staticTexts["packageTiming"].exists)
+        XCTAssertFalse(app.staticTexts["Finished · EOS"].exists)
+      }
+      if run == 2 {
         for _ in 0..<5 where !chat.exists || !chat.isHittable || chat.frame.minY < 100 { app.swipeDown() }
         chat.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertEqual(chat.value as? String, "0")
@@ -830,14 +852,14 @@ extension PlaygroundUITests {
       let input = app.textFields["generationInput"]
       if !input.isHittable { app.swipeUp() }
       input.tap()
-      input.typeText(run == 0 ? "hello" : "user hello assistant")
+      input.typeText(run < 2 ? "hello" : "user hello assistant")
       if !generate.isHittable { app.swipeUp() }
       generate.tap()
-      let output = app.staticTexts[run == 0 ? "turn-1" : "reply"]
+      let output = app.staticTexts[run < 2 ? "turn-1" : "reply"]
       if !output.waitForExistence(timeout: 2) { app.swipeUp() }
       XCTAssertTrue(output.waitForExistence(timeout: 5))
       XCTAssertEqual(output.label, "reply")
-      if run == 1 { XCTAssertFalse(app.buttons["Clear conversation"].exists) }
+      if run == 2 { XCTAssertFalse(app.buttons["Clear conversation"].exists) }
       let finished = app.staticTexts["Finished · EOS"]
       if !finished.waitForExistence(timeout: 2) { app.swipeUp() }
       XCTAssertTrue(finished.waitForExistence(timeout: 5))
