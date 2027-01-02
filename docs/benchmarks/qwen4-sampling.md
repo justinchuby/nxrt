@@ -223,6 +223,35 @@ respectively. Reaching 250 tok/s cuts those budgets to 8.72 and
 8.43 ms. The separate GPU verification target of 10 ms alone cannot
 ensure end-to-end throughput. Actual batches include multiple widths.
 
+## Chat sampling after short projection and stream fusions
+
+Use the same [12 seeds](#sensitivity-to-the-sampling-seed) and loop
+settings as the [draft width comparison](#draft-width-after-transient-buffer-reuse).
+Keep the CLI at 0a5c98c58 and use the release Metal plugin from the
+private slice experiment in [#7255](https://github.com/justinchuby/nxrt/pull/7255).
+That build preceded the final admission check cleanup. The M5 Ultra
+used the same shaders. Compare the two recommended chat profiles
+separately. Rates, first publication and total times are medians of
+12 Function measurements. Wins count paired seeds where MTP had
+higher throughput or lower total latency than plain decoding.
+
+| Effort | Draft cap | tok/s | First ms | Total ms | Rate wins | Total wins |
+| --- | --- | ---: | ---: | ---: | ---: | ---: |
+| high | plain | 145.06 | 95.84 | 750.17 | — | — |
+| high | 2 | 146.14 | 108.28 | 758.39 | 7/12 | 5/12 |
+| high | 3 | 148.04 | 108.33 | 749.96 | 8/12 | 6/12 |
+| off | plain | 143.44 | 96.19 | 758.41 | — | — |
+| off | 2 | 141.52 | 109.91 | 781.54 | 5/12 | 3/12 |
+| off | 3 | 132.50 | 109.69 | 826.86 | 1/12 | 1/12 |
+
+All [72 samples](qwen4-sampling-stream.csv) matched the earlier standard
+ladder's token and publication hashes, proposal counts, acceptances
+and verification calls for the same mode, seed and cap. MTP can change
+the sampled continuation compared with plain decoding. Each profile
+uses one question. At 96 tokens the higher Thinking throughput with
+cap three barely covered the extra first publication time. Plain
+decoding had the lowest median total latency in Non-thinking.
+
 ## Separate GPU timing check
 
 Repeat greedy MTP cap two with six generated tokens,
