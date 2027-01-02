@@ -1080,6 +1080,18 @@ Stage the result like the [voice fixture](#synthesize-a-sentence) with title
 `00 Multiple views`. Run `testMultipleGenerationViews` on iOS or
 `PlaygroundTest#multipleGenerationViews` with `-e multiText true` on Android.
 The raw `complete` interface has six rows. The `reply` interface supports chat.
+Run `testExplorePackage` or `explorePackage` with the same fixture and Android
+flag to verify rejection in Generate art and inference in Write a story.
+With the sampler UI fixture and its Android flag, run `testExploreSampling`
+or `exploreSampling` for seed replay from Explore.
+
+For declaration routing, stage the packages from the individual scenario
+tests in the app cache under `explore-fixtures/`. Name them
+`mobilenet.nxrtpackage`, `u2netp.nxrtpackage`, `seed.nxrtpackage`,
+`claim.nxrtpackage`, `voice.nxrtpackage`, `ctc.nxrtpackage` and
+`transducer.nxrtpackage`. Run `DownloadTests/testExploreInterfaces` or
+`PlaygroundTest#exploreInterfaces`. These checks inspect the SDK reports
+without loading the model weights.
 
 To test the lower-level tensor editor, return to the bundled text example.
 Expand **Tensor workflow · step · nxrt.tensor** and choose **Run tensor workflow**.
@@ -1220,6 +1232,28 @@ speech synthesis, segmentation, photo classification, story completion,
 decision making, audio transcription and handwriting recognition each have
 a dedicated entry. Choosing a task does not start a download. Review the
 model and size first, then choose whether to install it.
+
+To use your own model, install a `.nxrtpackage` from a file or Hugging Face
+in **Models**. Open a scenario under **Explore**, tap **Use installed package**
+and choose the saved copy. The picker lists packages without opening each
+one. Only the selected package is inspected, under a store lease and the
+current load limit. After changing that limit, tap **Inspect package**.
+**Use example** returns to the catalog without removing the package.
+
+| Scenario | Controls from the SDK workflow report |
+|---|---|
+| Write a story | Named text generation views, with chat when declared |
+| Generate art | Seeded normal sampling with optional grayscale preview |
+| Classify a photo or Segment a photo | Classification with canvas geometry or foreground extraction, respectively |
+| Text to speech | Character synthesis |
+| Make a decision | Text entailment |
+| Transcribe audio | CTC or paired speech |
+| Live captions | Streaming transducers, utterance policies or paired speech |
+
+The handwriting canvas still uses its dedicated digit model. A package
+without a matching interface can still be opened in **Models** for its
+other workflows, tensor editor and graph inspection. A matching declaration
+does not establish device support or guarantee the weights will load.
 
 1. **Explore → Recognize digits** uses a [pinned MNIST model](https://huggingface.co/onnxmodelzoo/mnist-12/tree/1cd752f4a3d818fa215aa621c78b8a10a4a1a3a5)
    from Hugging Face. Check the repository, license and download size.

@@ -664,7 +664,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         if (mode == Inspection.Source) {
             val path = withContext(Dispatchers.IO) { slot.open() }
             val details = mutableListOf<String>()
-            val graph = try {
+            val graph = if (scene != null) null else try {
                 withContext(Dispatchers.IO) { Session.inspect(path.absolutePath, graphLimit) }
             } catch (error: Exception) {
                 if (!slot.packaged || error is CancellationException) throw error
@@ -780,7 +780,35 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             Text("Download the model once from Hugging Face. Inputs stay on this device.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        if (requested == null) {
+        val usingPackage = scene != null && selectedEntry?.packaged == true
+        if (scene != null) {
+            val packages = entries.orEmpty().filter { it.packaged }
+            if (packages.isNotEmpty()) {
+                var choosing by remember { mutableStateOf(false) }
+                Box {
+                    OutlinedButton({ choosing = true }, enabled = idle) { Text("Use installed package") }
+                    DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                        packages.forEach { item ->
+                            DropdownMenuItem(text = { Text(item.label) }, onClick = {
+                                choosing = false
+                                select(item)
+                                inspect(item, Inspection.Source)
+                            })
+                        }
+                    }
+                }
+                if (usingPackage) {
+                    Text(checkNotNull(selectedEntry).label, style = MaterialTheme.typography.bodySmall)
+                    TextButton({ select(entries?.find { it.identities == requested?.identities }) }, enabled = idle) {
+                        Text("Use example")
+                    }
+                    if (packageCheck == null && idle) {
+                        Button({ inspect(checkNotNull(selectedEntry), Inspection.Source) }) { Text("Inspect package") }
+                    }
+                }
+            }
+        }
+        if (requested == null || usingPackage) {
             var limitMenu by remember { mutableStateOf(false) }
             Box {
                 TextButton({ limitMenu = true }, enabled = idle) { Text("Model limit · ${modelLimit / 1048576} MiB") }
@@ -804,6 +832,8 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.",
                     style = MaterialTheme.typography.bodySmall)
             }
+        }
+        if (requested == null) {
             var quotaMenu by remember { mutableStateOf(false) }
             Box {
                 val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
@@ -830,8 +860,8 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         message?.let { Text(it, Modifier.testTag("model-error"), color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
-        val unfinished = pending.filter { requested == null || it.selection?.identities == requested.identities }
-        if (requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
+        val unfinished = pending.filter { !usingPackage && (requested == null || it.selection?.identities == requested.identities) }
+        if (!usingPackage && requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
             LimitPrompt(requested, modelLimit, idle) { modelLimit = requested.requiredMiB * 1048576L }
             if (selectedEntry != null) return@Column
         }
@@ -915,25 +945,32 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             if (slot.identities == demoFor(Scene.Photo).identities) {
                 key(slot.root) { PhotoLab(VisionSource.Catalog(vision, slot.root), lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
-            if (requested != null) return@Column
-            Text(slot.label)
-            slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
-            Button({ inspect(slot, Inspection.Source) }, enabled = idle) { Text("Inspect model") }
-            TextButton({
-                start {
-                    withContext(Dispatchers.IO) { slot.delete() }
-                    refresh()
-                }
-            }, enabled = idle) { Text("Delete from Models") }
-            if (slot.assembled && declaration == null) Text("External weights installed")
+            if (requested != null && !usingPackage) return@Column
+            if (requested == null) {
+                Text(slot.label)
+                slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
+                Button({ inspect(slot, Inspection.Source) }, enabled = idle) { Text("Inspect model") }
+                TextButton({
+                    start {
+                        withContext(Dispatchers.IO) { slot.delete() }
+                        refresh()
+                    }
+                }, enabled = idle) { Text("Delete from Models") }
+                if (slot.assembled && declaration == null) Text("External weights installed")
+            }
             packageCheck?.let { (report, details) ->
-                val workflows = report?.inputInterfaces.orEmpty()
-                val choices = report?.generationChoices.orEmpty()
+                val interfaces = report?.inputInterfaces.orEmpty()
+                val workflows = interfaces.filter { scene?.presents(it) ?: true }
+                val choices = if (scene == null || scene == Scene.Story) report?.generationChoices.orEmpty() else emptyList()
+                if (scene != null && workflows.isEmpty() && choices.isEmpty()) {
+                    if (report == null) Text(details, color = MaterialTheme.colorScheme.error)
+                    else Text("No matching workflow for this scenario. Choose another package or use the example.")
+                }
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(when {
                         choices.isNotEmpty() -> "Text workflow declared · execution untested"
-                        workflows.isNotEmpty() -> "Package details"
+                        scene != null || workflows.isNotEmpty() -> "Package details"
                         else -> "Text workflow unavailable"
                     })
                 }
@@ -955,7 +992,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 Text("Live transcription · $name")
                             }
                             if (expanded) {
-                                if (policy.sampleRate == 16000 && policy.requiredSamples(workflows)?.let { it <= 960000 } == true) {
+                                if (policy.sampleRate == 16000 && policy.requiredSamples(interfaces)?.let { it <= 960000 } == true) {
                                     CaptionLab(CaptionPlan.Package(slot::open, name, modelLimit, segmented = true), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
@@ -1051,6 +1088,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     }
                 }
             }
+            if (usingPackage) return@Column
             val external = declaration?.externalInitializerTensors ?: 0L
             declaration?.let {
                 Text("Source IR ${it.irVersion} · opset ${it.defaultOpset.takeIf { v -> v > 0 } ?: "unknown"}")

@@ -1250,6 +1250,39 @@ extension PlaygroundUITests {
     let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Multiple views")).firstMatch
     try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the multiple generation views fixture first.")
     app.buttons["Inspect model"].tap()
+    try runCompletion(app)
+  }
+
+  @MainActor
+  func testExplorePackage() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launch()
+    func choosePackage() throws {
+      let menu = app.buttons["Use installed package"]
+      try XCTSkipUnless(menu.waitForExistence(timeout: 6), "Stage the multiple generation views fixture first.")
+      menu.tap()
+      let item = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Multiple views")).firstMatch
+      XCTAssertTrue(item.waitForExistence(timeout: 5), app.debugDescription)
+      item.tap()
+    }
+    app.buttons["Generate art"].tap()
+    try choosePackage()
+    let mismatch = app.staticTexts["No matching workflow for this scenario. Choose another package or use the example."]
+    XCTAssertTrue(mismatch.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertFalse(app.textFields["generationInput"].exists)
+    app.buttons["Use example"].tap()
+    XCTAssertTrue(app.buttons["Download Kolam Kala"].waitForExistence(timeout: 5) || app.buttons["Generate pattern"].exists)
+    app.navigationBars.buttons.firstMatch.tap()
+    let story = app.buttons["Write a story"]
+    if !story.isHittable { app.swipeUp() }
+    story.tap()
+    try choosePackage()
+    try runCompletion(app)
+  }
+
+  @MainActor
+  private func runCompletion(_ app: XCUIApplication) throws {
     let limit = app.buttons["Output limit · 6 tokens"]
     if !limit.waitForExistence(timeout: 3) { app.swipeUp() }
     XCTAssertTrue(limit.waitForExistence(timeout: 5), app.debugDescription)
@@ -1320,6 +1353,26 @@ extension PlaygroundUITests {
     let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Seed fixture")).firstMatch
     try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the sampler fixture first.")
     app.buttons["Inspect model"].tap()
+    runSampler(app)
+  }
+
+  @MainActor
+  func testExploreSampling() throws {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launch()
+    app.buttons["Generate art"].tap()
+    let menu = app.buttons["Use installed package"]
+    try XCTSkipUnless(menu.waitForExistence(timeout: 5), "Stage the sampler fixture first.")
+    menu.tap()
+    let item = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Seed fixture")).firstMatch
+    try XCTSkipUnless(item.waitForExistence(timeout: 5), "Stage the sampler fixture first.")
+    item.tap()
+    runSampler(app)
+  }
+
+  @MainActor
+  private func runSampler(_ app: XCUIApplication) {
     let panel = app.buttons["Seeded sampling · draw"]
     XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
     panel.tap()

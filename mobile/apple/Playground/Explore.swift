@@ -1,3 +1,4 @@
+import NXRTWorkflow
 import NXRT
 import NXRTHub
 import SwiftUI
@@ -14,6 +15,20 @@ enum Scenario: String, CaseIterable, Identifiable {
   case digits = "Recognize digits"
 
   var id: String { rawValue }
+
+  // Pick controls from SDK declarations. Keep the full report for cross-entry references.
+  func presents(_ item: Model.Descriptor) -> Bool {
+    switch self {
+    case .classify: item.imageTask == .classification
+    case .segment: item.imageTask == .foreground
+    case .voice: item.synthesis != nil
+    case .decision: item.entailment != nil
+    case .art: item.seededNormal != nil
+    case .audio: item.ctc != nil || item.speech != nil
+    case .captions: item.transducer != nil || item.utterances != nil || item.speech != nil
+    case .story, .digits: false
+    }
+  }
 
   var files: [HubArtifact]? {
     switch self {
