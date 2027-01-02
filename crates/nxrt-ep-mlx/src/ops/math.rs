@@ -637,8 +637,8 @@ fn unary_same_type_claim(
     Ok(())
 }
 
-/// fp32/fp16/bf16 only. For ops whose MLX primitive is *silently* float32-accurate on a float64
-/// input — see [`crate::registry::is_mlx_cpu_float`] for the measured list.
+/// fp32/fp16/bf16 only until the complete CPU float64 lowering is verified.
+/// Primitive accuracy alone does not audit a handler's constants and casts.
 fn float_unary_claim(node: &NodeView) -> ClaimResult {
     unary_same_type_claim(node, false, false)
 }
@@ -655,9 +655,8 @@ fn same_shape_or_unknown(a: &[i64], b: &[i64]) -> bool {
             .all(|(&left, &right)| left < 0 || right < 0 || left == right)
 }
 
-/// SwiGLU needs identical float tensors and uses sigmoid, whose float64 MLX
-/// implementation is only float32-accurate. Float8 is intentionally left on
-/// CPU because mlx-c does not expose a float8 elementwise execution path.
+/// SwiGLU needs identical float tensors and retains its verified fp32/fp16/bf16 contract.
+/// Complete CPU float64 lowering needs separate validation. Float8 has no mlx-c path.
 fn swiglu_claim(node: &NodeView) -> ClaimResult {
     require!(
         node.num_inputs() == 2 && node.num_outputs() == 1,
@@ -671,7 +670,7 @@ fn swiglu_claim(node: &NodeView) -> ClaimResult {
     };
     require!(
         a.dtype == b.dtype && b.dtype == out.dtype && is_mlx_float(a.dtype),
-        "A, B, and Y must share an MLX fp32/fp16/bf16 dtype; float64 sigmoid is lossy and float8 has no mlx-c execution path"
+        "A, B, and Y must share an MLX fp32/fp16/bf16 dtype; float64 lowering is unverified and float8 has no mlx-c execution path"
     );
     require!(
         same_shape_or_unknown(&a.shape, &b.shape) && same_shape_or_unknown(&a.shape, &out.shape),
@@ -806,7 +805,7 @@ fn relu_claim(node: &NodeView) -> ClaimResult {
     fp64_unary_claim(node)
 }
 
-/// `mlx_tanh` was measured exact in fp64 (unlike `mlx_exp`/`mlx_sigmoid`).
+/// `mlx_tanh` is checked for double precision by the primitive regression test.
 fn tanh_claim(node: &NodeView) -> ClaimResult {
     fp64_unary_claim(node)
 }

@@ -421,7 +421,7 @@ fn float_unary_claim_inner(node: &NodeView, allow_float64: bool) -> ClaimResult 
     Ok(())
 }
 
-/// `mlx_sigmoid` is silently float32-accurate on a float64 input, so Sigmoid stays fp32/fp16/bf16.
+/// Keep the verified fp32/fp16/bf16 contract until the full float64 handler is audited.
 fn sigmoid_claim(node: &NodeView) -> ClaimResult {
     float_unary_claim_inner(node, false)
 }
@@ -817,7 +817,7 @@ fn is_inf_claim(node: &NodeView) -> ClaimResult {
     Ok(())
 }
 
-/// LogSoftmax is `x - logsumexp(x)`; MLX's logsumexp is only float32-accurate for fp64.
+/// LogSoftmax retains its verified fp32/fp16/bf16 lowering contract.
 fn log_softmax_claim(node: &NodeView) -> ClaimResult {
     float_unary_claim_inner(node, false)?;
     let input = node.input_info(0).expect("validated above");

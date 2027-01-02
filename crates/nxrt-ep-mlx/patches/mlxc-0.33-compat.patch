@@ -1,0 +1,25 @@
+diff --git a/mlx/c/fast.cpp b/mlx/c/fast.cpp
+index 16d63b1..ec689d0 100644
+--- a/mlx/c/fast.cpp
++++ b/mlx/c/fast.cpp
+@@ -294,6 +294,8 @@ extern "C" int mlx_fast_gated_delta_update(
+                  : std::nullopt),
+             (mask.ctx ? std::make_optional(mlx_array_get_(mask))
+                       : std::nullopt),
++            std::nullopt,
++            false,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());
+diff --git a/mlx/c/ops.cpp b/mlx/c/ops.cpp
+index 50ba9b8..ad80b68 100644
+--- a/mlx/c/ops.cpp
++++ b/mlx/c/ops.cpp
+@@ -2991,6 +2991,7 @@ extern "C" int mlx_quantized_matmul(
+             (bits.has_value ? std::make_optional<int>(bits.value)
+                             : std::nullopt),
+             std::string(mode),
++            std::nullopt,
+             mlx_stream_get_(s)));
+   } catch (std::exception& e) {
+     mlx_error(e.what());

@@ -724,6 +724,7 @@ pub(super) fn int8_attention(
                     gathered[0],
                     gathered[1],
                     scale,
+                    -1,
                     c"causal".as_ptr(),
                     empty,
                     empty,

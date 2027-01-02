@@ -24,8 +24,11 @@ fn main() {
             .write_to_file(out.join("mlx.rs"))
             .unwrap();
 
+        // The Release SDK's C++ Allocator layout omits debug tracking fields.
+        // Keep that ABI in Rust debug/test builds as well.
         cc::Build::new()
             .cpp(true)
+            .define("NDEBUG", None)
             .file("native/allocator.mm")
             .flag("-isystem")
             .flag(format!("{mlx}/include"))
@@ -38,6 +41,7 @@ fn main() {
             println!("cargo:rerun-if-changed=native/storage_contract.cpp");
             cc::Build::new()
                 .cpp(true)
+                .define("NDEBUG", None)
                 .file("native/completion_probe.mm")
                 .file("native/storage_contract.cpp")
                 .flag("-isystem")
@@ -52,6 +56,7 @@ fn main() {
 
         cc::Build::new()
             .cpp(true)
+            .define("NDEBUG", None)
             .std("c++20")
             .file("native/primitive.cpp")
             .flag("-isystem")

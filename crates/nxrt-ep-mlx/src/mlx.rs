@@ -512,13 +512,23 @@ mod float64_primitive_tests {
     use super::*;
     use crate::sys::mlx as sys;
 
-    fn scalar_f64(v: f64) -> Array {
-        let shape: [i32; 1] = [1];
-        Array::from_data(
-            &v as *const f64 as *const std::ffi::c_void,
-            &shape,
-            sys::mlx_dtype__MLX_FLOAT64,
-        )
+    fn eval_unary_values(
+        op: unsafe extern "C" fn(*mut sys::mlx_array, sys::mlx_array, sys::mlx_stream) -> i32,
+        values: &[f64],
+        stream: &Stream,
+    ) -> Vec<f64> {
+        let shape = [i32::try_from(values.len()).unwrap()];
+        let a = Array::from_data(values.as_ptr().cast(), &shape, sys::mlx_dtype__MLX_FLOAT64);
+        let mut raw = unsafe { sys::mlx_array_new() };
+        let rc = unsafe { op(&mut raw, a.as_raw(), stream.as_raw()) };
+        assert_eq!(rc, 0, "mlx unary op failed on a float64 CPU-stream array");
+        let out = Array::from_raw(raw);
+        assert_eq!(unsafe { sys::mlx_array_eval(out.as_raw()) }, 0);
+        assert_eq!(out.dtype(), sys::mlx_dtype__MLX_FLOAT64);
+        unsafe {
+            std::slice::from_raw_parts(sys::mlx_array_data_float64(out.as_raw()), values.len())
+                .to_vec()
+        }
     }
 
     fn eval_unary(
@@ -526,18 +536,7 @@ mod float64_primitive_tests {
         x: f64,
         stream: &Stream,
     ) -> f64 {
-        let a = scalar_f64(x);
-        let mut raw = unsafe { sys::mlx_array_new() };
-        let rc = unsafe { op(&mut raw, a.as_raw(), stream.as_raw()) };
-        assert_eq!(rc, 0, "mlx unary op failed on a float64 CPU-stream array");
-        let out = Array::from_raw(raw);
-        unsafe { sys::mlx_array_eval(out.as_raw()) };
-        assert_eq!(
-            out.dtype(),
-            sys::mlx_dtype__MLX_FLOAT64,
-            "float64 input must produce a float64 result"
-        );
-        unsafe { *sys::mlx_array_data_float64(out.as_raw()) }
+        eval_unary_values(op, &[x], stream)[0]
     }
 
     fn eval_softmax<const N: usize>(x: &[f64; N], stream: &Stream) -> Vec<f64> {
@@ -554,7 +553,7 @@ mod float64_primitive_tests {
             "mlx_softmax_axis failed on a float64 CPU-stream array"
         );
         let out = Array::from_raw(raw);
-        unsafe { sys::mlx_array_eval(out.as_raw()) };
+        assert_eq!(unsafe { sys::mlx_array_eval(out.as_raw()) }, 0);
         unsafe { std::slice::from_raw_parts(sys::mlx_array_data_float64(out.as_raw()), N).to_vec() }
     }
 
@@ -569,7 +568,7 @@ mod float64_primitive_tests {
         let rc = unsafe { sys::mlx_logsumexp(&mut raw, a.as_raw(), false, stream.as_raw()) };
         assert_eq!(rc, 0, "mlx_logsumexp failed on a float64 CPU-stream array");
         let out = Array::from_raw(raw);
-        unsafe { sys::mlx_array_eval(out.as_raw()) };
+        assert_eq!(unsafe { sys::mlx_array_eval(out.as_raw()) }, 0);
         unsafe { *sys::mlx_array_data_float64(out.as_raw()) }
     }
 
@@ -581,13 +580,11 @@ mod float64_primitive_tests {
         }
     }
 
-    /// Pins the measured float64 behaviour of the MLX primitives the fp64 opt-in relies on.
+    /// Recheck primitive precision against the pinned SDK, including SIMD lanes and tails.
     ///
-    /// MLX keeps the `float64` dtype but computes some primitives in float32 and widens back, so a
-    /// result can *look* double-precision and carry only ~7 significant digits. The op claim table
-    /// (`is_mlx_cpu_float`) is derived from exactly this split, so if an MLX upgrade moves a
-    /// primitive between the two columns this test fails and the claim table must be revisited —
-    /// rather than the EP silently returning float32-accurate answers for a float64 model.
+    /// MLX 0.32 computed several CPU float64 primitives in float32 and widened the result.
+    /// MLX 0.33 fixes the primitives below. Keep this independent of whole-operator admission:
+    /// an accurate primitive does not validate every handler's constants, casts and composition.
     #[test]
     fn mlx_float64_primitives() {
         let cpu = Stream::new_default_cpu();
@@ -634,28 +631,32 @@ mod float64_primitive_tests {
             );
         }
 
-        // Silently float32-accurate: ops built on these must NOT claim float64.
-        for (name, got, want) in [
-            ("exp", eval_unary(sys::mlx_exp, -3.5, &cpu), (-3.5f64).exp()),
-            ("sin", eval_unary(sys::mlx_sin, -3.5, &cpu), (-3.5f64).sin()),
-            ("cos", eval_unary(sys::mlx_cos, -3.5, &cpu), (-3.5f64).cos()),
+        // These primitives became genuinely double precision in MLX 0.33. Check wide
+        // inputs as well as single values: a scalar fallback cannot prove SIMD precision.
+        type Unary =
+            unsafe extern "C" fn(*mut sys::mlx_array, sys::mlx_array, sys::mlx_stream) -> i32;
+        for (name, op, reference) in [
+            ("exp", sys::mlx_exp as Unary, f64::exp as fn(f64) -> f64),
+            ("sin", sys::mlx_sin as Unary, f64::sin as fn(f64) -> f64),
+            ("cos", sys::mlx_cos as Unary, f64::cos as fn(f64) -> f64),
             (
                 "sigmoid",
-                eval_unary(sys::mlx_sigmoid, -3.5, &cpu),
-                1.0 / (1.0 + 3.5f64.exp()),
+                sys::mlx_sigmoid as Unary,
+                (|x: f64| 1.0 / (1.0 + (-x).exp())) as fn(f64) -> f64,
             ),
         ] {
-            let rel = relative_error(got, want);
-            assert!(
-                rel > 1e-15,
-                "mlx_{name} is now float64-exact (got {got:.17e}, want {want:.17e}) — the ops \
-                 built on it may finally claim float64; update the claim table"
-            );
-            assert!(
-                rel <= 1e-6,
-                "mlx_{name} is neither float64-exact nor float32-accurate (rel={rel:.3e}) — \
-                 something is badly wrong with the fp64 CPU path"
-            );
+            for n in [1, 17, 33] {
+                let values: Vec<_> = (0..n)
+                    .map(|i| (i as f64 / (n.max(2) - 1) as f64 - 0.5) * 1400.0)
+                    .collect();
+                for (got, x) in eval_unary_values(op, &values, &cpu).into_iter().zip(values) {
+                    let want = reference(x);
+                    assert!(
+                        relative_error(got, want) <= 1e-15,
+                        "mlx_{name}, n={n}, x={x}: {got:.17e} != {want:.17e}"
+                    );
+                }
+            }
         }
 
         let softmax = eval_softmax(&compound_input, &cpu);
@@ -668,14 +669,8 @@ mod float64_primitive_tests {
             relative_error(eval_logsumexp(&compound_input, &cpu), compound_sum.ln());
         for (name, rel) in [("softmax", softmax_rel), ("logsumexp", logsumexp_rel)] {
             assert!(
-                rel > 1e-15,
-                "mlx_{name} is now float64-exact (max rel={rel:.3e}) — the ops built on it may \
-                  finally claim float64; update the claim table"
-            );
-            assert!(
-                rel <= 1e-6,
-                "mlx_{name} is neither float64-exact nor float32-accurate (max rel={rel:.3e}) — \
-                  something is badly wrong with the fp64 CPU path"
+                rel <= 1e-15,
+                "mlx_{name} lost float64 precision (max rel={rel:.3e})"
             );
         }
     }
