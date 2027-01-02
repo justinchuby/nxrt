@@ -1826,3 +1826,62 @@ in aligned gate and down projections. Its ordinary greedy rates were
 prototype, control order. Both experiments matched their controls on
 greedy IDs, publication sizes and counters. Neither showed a repeatable
 gain. Keep the original kernels.
+
+### Parallelize fused residual writeback and grouped RMS normalization
+
+At the maximum supported width of 2,048 FP32 values, the fused kernel
+used 128 threads per stream. Each thread carried four vectors across
+the reduction. A complete 512-vector tile can instead give each thread
+one vector. Require support for 512 threads and 64 bytes of shared
+memory for 16 subgroup sums. Smaller tiles and limited devices keep
+the 128-thread traversal. All lanes participate in the barrier even
+when their column index is out of range. The new reduction changes the
+order of FP32 addition. Check the raw and normalized outputs against
+the CPU calculation at widths 16, 516, 2,044 and 2,048 with
+`metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate`.
+
+On M5 Ultra, use the same CLI, baseline plugin and target as in the
+preceding section. Replace only the plugin. Disable timing for the
+[sampling comparison](qwen4-sampling.md#reproduce-the-comparison).
+Set the device loop limit to two for ordinary decoding and three
+for adaptive cap-three MTP. Use 96 tokens, 12 greedy repetitions
+and chat seeds 42–53. The MTP controls reuse the last matching
+[BF16 and Q8_0 measurements](qwen4-sampling.md#quantize-only-the-draft-output-projection).
+All chat MTP runs use the Q8_0 draft head.
+
+| Mode | Decode | Median tok/s before → after | First ms before → after | Total ms before → after | Faster seeds |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Greedy | Ordinary | 155.41 → 159.96 | 48.68 → 48.50 | 660.26 → 642.20 | — |
+| Greedy | MTP BF16 | 191.22 → 192.66 | 49.09 → 48.93 | 545.85 → 542.01 | — |
+| Greedy | MTP Q8_0 | 209.84 → 211.66 | 48.22 → 47.96 | 500.84 → 496.87 | — |
+| Thinking | Ordinary | 146.32 → 151.05 | 95.77 → 95.19 | 745.08 → 723.94 | 12/12 |
+| Non-thinking | Ordinary | 145.42 → 149.61 | 96.53 → 95.90 | 749.98 → 730.96 | 12/12 |
+| Thinking | MTP | 162.88 → 165.93 | 107.00 → 107.02 | 690.06 → 679.12 | 12/12 |
+| Non-thinking | MTP | 148.11 → 150.94 | 108.41 → 108.53 | 750.06 → 737.99 | 12/12 |
+
+Function and Inline agreed in each configuration. Across builds all
+greedy and MTP cases matched IDs, publication sizes and counters.
+Ordinary Non-thinking matched all seeds. Ordinary Thinking diverged
+on seed 49 at token 85 (one-based). The other 11 seeds matched.
+Do not assume bitwise reproducibility across reduction schedules.
+
+The first two ordinary greedy runs of the wider kernel measured
+159.94 and 159.69 tok/s. Two controls measured 155.00 and 155.41.
+The table uses the second control. Both MTP drafts kept 64 accepted
+proposals out of 86 across 30 greedy verification calls. The Q8_0
+greedy and GPU timing runs used the prototype with the same shader
+on this geometry. The final build also rejects nonpositive widths.
+
+Repeat the [separate GPU check](qwen4-sampling.md#separate-gpu-timing-check)
+with the Q8_0 draft head. Across 48 warm three-row calls, the median
+fell from 9.399 to 9.185 ms and p95 from 9.450 to 9.300 ms. Single
+draft calls measured 0.893 and 0.887 ms median. Runs use separate
+processes and one prompt per profile.
+
+Other single-row prototypes kept the original writeback. Recomputing
+the Q8_0 stream projection input activation in registers measured
+154.48 tok/s. Using a subgroup sum to combine split Q8_0 partials
+measured 154.98. Increasing the split from two to four subgroups
+on deep projections with 129–512 output slices measured 156.12 and
+155.07 against the two controls above. None showed a consistent
+advantage.

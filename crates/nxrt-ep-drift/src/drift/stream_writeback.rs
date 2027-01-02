@@ -283,7 +283,7 @@ pub(super) fn emit_with_grouped_rms(
 ) -> Result<(Value, Value)> {
     let slices = width / 4;
     let tokens = output.shape()[2];
-    if streams != 4 || width % 4 != 0 || slices > 512 || tokens < 1 {
+    if streams != 4 || width <= 0 || width % 4 != 0 || slices > 512 || tokens < 1 {
         return Err(super::invalid(
             "fused stream writeback + grouped RMS requires 4 streams with width <= 2048",
         ));
@@ -324,40 +324,28 @@ pub(super) fn emit_with_grouped_rms(
         .checked_mul(width)
         .is_some_and(|total| stored_scale.shape() == [1, 1, 1, total]);
     let scale_port = if flat_scale { &stored_scale } else { scale };
-    let read_scale = |idx: &str| {
-        if flat_scale {
-            format!("args.scale.Read(0, 0, base + {idx})")
-        } else {
-            format!("args.scale.Read(stream, 0, {idx})")
-        }
+    let read_scale = if flat_scale {
+        "args.scale.Read(0, 0, base + s)"
+    } else {
+        "args.scale.Read(stream, 0, s)"
     };
-    let rs0 = read_scale("local");
-    let rs1 = read_scale("local + 128");
-    let rs2 = read_scale("local + 256");
-    let rs3 = read_scale("local + 384");
+    // A full tile can keep one vector per lane through the reduction.
+    // Smaller devices and partial tiles retain the 128-lane traversal.
+    let threads = if slices == 512
+        && builder.supports_x_workgroup(512)?
+        && builder.max_workgroup_bytes()? >= 64
+    {
+        512u32
+    } else {
+        128u32
+    };
+    let groups = threads / 32;
+    let steps = (slices as u32).div_ceil(threads);
     let eps_bits = epsilon.to_bits();
-    let compute_elem = |vname: &str, idx: &str| {
-        format!(
-            r#"if ({idx} < {slices}) {{
-    int s = {idx};
-    float4 blk = args.block.Read(row, 0, s);
-    {combine}
-    float4 orig = args.original.Read(row, 0, base + s);
-    float4 product = {multiply};
-    {vname} = {add};
-    args.output.Write({vname}, row, 0, base + s);
-    sum += {vname} * {vname};
-  }}"#
-        )
-    };
-    let c0 = compute_elem("v0", "local");
-    let c1 = compute_elem("v1", "local + 128");
-    let c2 = compute_elem("v2", "local + 256");
-    let c3 = compute_elem("v3", "local + 384");
     let source = format!(
         r#"
 MAIN_FUNCTION($0) {{
-  threadgroup float partials[4];
+  threadgroup float partials[{groups}];
   int local = ucl::GetLocalId<0>();
   int lane = local % 32;
   int sg = local / 32;
@@ -365,57 +353,38 @@ MAIN_FUNCTION($0) {{
   int stream = ucl::GetGroupId<2>();
   int base = stream * {slices};
   {read_gate}
-  float4 v0 = float4(0.0f), v1 = float4(0.0f), v2 = float4(0.0f), v3 = float4(0.0f);
+  float4 values[{steps}];
   float4 sum = float4(0.0f);
-  {c0}
-  {c1}
-  {c2}
-  {c3}
+  for (int i = 0; i < {steps}; ++i) {{
+    int s = local + i * {threads};
+    if (s >= {slices}) break;
+    float4 blk = args.block.Read(row, 0, s);
+    {combine}
+    float4 orig = args.original.Read(row, 0, base + s);
+    float4 product = {multiply};
+    float4 value = {add};
+    values[i] = value;
+    args.output.Write(value, row, 0, base + s);
+    sum += value * value;
+  }}
   float sg_sum = ucl::SubGroupReduceAdd(sum.x + sum.y + sum.z + sum.w);
   if (lane == 0) partials[sg] = sg_sum;
   ucl::SyncThreads<WorkGroup, Local>();
-  float total = partials[0] + partials[1] + partials[2] + partials[3];
+  float total = partials[0];
+  for (int i = 1; i < {groups}; ++i) total += partials[i];
   float rms = sqrt(total / float({width}) + ucl::Reinterpret<uint, float>({eps_bits}u));
   float4 inv = ucl::Init<float4>(rms);
-  if (local < {slices}) {{
-    float4 sc = {rs0};
+  for (int i = 0; i < {steps}; ++i) {{
+    int s = local + i * {threads};
+    if (s >= {slices}) break;
+    float4 sc = {read_scale};
     float4 result;
     {{
       #pragma clang fp reassociate(off)
       #pragma clang fp contract(off)
-      result = (v0 / inv) * sc;
+      result = (values[i] / inv) * sc;
     }}
-    args.norm_output.Write(result, row, 0, base + local);
-  }}
-  if (local + 128 < {slices}) {{
-    float4 sc = {rs1};
-    float4 result;
-    {{
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      result = (v1 / inv) * sc;
-    }}
-    args.norm_output.Write(result, row, 0, base + local + 128);
-  }}
-  if (local + 256 < {slices}) {{
-    float4 sc = {rs2};
-    float4 result;
-    {{
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      result = (v2 / inv) * sc;
-    }}
-    args.norm_output.Write(result, row, 0, base + local + 256);
-  }}
-  if (local + 384 < {slices}) {{
-    float4 sc = {rs3};
-    float4 result;
-    {{
-      #pragma clang fp reassociate(off)
-      #pragma clang fp contract(off)
-      result = (v3 / inv) * sc;
-    }}
-    args.norm_output.Write(result, row, 0, base + local + 384);
+    args.norm_output.Write(result, row, 0, base + s);
   }}
 }}
 "#
@@ -427,15 +396,15 @@ MAIN_FUNCTION($0) {{
         (c"scale", scale_port),
     ];
     ports.extend(second_block.map(|value| (c"second_block", value)));
-    // SAFETY: `tokens * 4` workgroups x 128 threads cover all disjoint
+    // SAFETY: Each workgroup owns one row and stream. Strided lanes cover disjoint
     // `(row, stream, slice)` lanes across both raw and normalized outputs.
     let mut out = unsafe {
         builder.shader(
             &source,
             &ports,
             &[(c"output", output), (c"norm_output", norm_output)],
-            Some([128, tokens as u32, streams as u32]),
-            Some([128, 1, 1]),
+            Some([threads, tokens as u32, streams as u32]),
+            Some([threads, 1, 1]),
         )?
     };
     let norm = out.pop().expect("norm output");
