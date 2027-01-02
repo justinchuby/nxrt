@@ -4074,3 +4074,80 @@ device-resident scan and exact rescore on greedy drafts first. Keep
 target verification exact. Sampled speculation needs the actual draft
 distribution for the acceptance and correction rules. Candidate
 recall alone cannot validate that distribution or predict GPU speed.
+
+### Strided buckets for greedy draft selection
+
+Use the preceding 109 BF16 draft inputs to compare alternatives to
+a global top-k sort. Split a vocabulary of V rows into B buckets.
+Strided bucket j contains row IDs j, j+B, j+2B and so on. Contiguous
+bucket j covers IDs from floor(jV/B) to floor((j+1)V/B) exclusive.
+Rescore only the highest coarse score per bucket with the original
+BF16 weights. Break ties by lower ID. Either layout can discard the
+winner when high-scoring rows collide.
+
+For the CPU oracle concatenate one request's raw projection input
+captures from the 133-node and 159-node graphs, 66 rows then 43.
+The row order does not affect aggregate recall. Use the original
+sidecar and a headerless file of little-endian FP32 values.
+
+```sh
+uv run --python 3.12 scripts/benchmark_draft_buckets.py "$MTP" inputs.f32 --buckets 512 2048 4096 8192
+uv run --python 3.12 scripts/test_benchmark_draft_buckets.py
+```
+
+In a local standalone Metal prototype on the same 64-core M5 Ultra,
+pack each 128 weights as four masks followed by one word holding the
+BF16 gap and lower mean. One 32-lane SIMD group forms eight bit planes
+for 32 signed activation codes offset by 128. For each mask, sum the
+popcounts of its intersections with the planes weighted by powers of
+two, subtract 128 times the mask popcount, and multiply by the activation
+scale. Apply the gap and lower mean correction as above. One SIMD group
+scores four vocabulary rows. Reduce each bucket with one SIMD group.
+Use the same four-row FP32 dot product and SIMD reduction for full and
+gathered BF16 rows, followed by argmax.
+
+Each sample encodes all stages for one vector in one command buffer.
+Rotate full, 512, 2048, 8192 and 4096 choices by one position per input.
+Exclude five warmup rounds. Report median GPU start-to-end microseconds
+over 109 vectors, excluding offline packing, model loading and host
+submission. The full control uses 512 partial maxima before the final
+reduction. The CPU oracle and Metal agreed on all eight match counts.
+
+| Buckets | Contiguous matches | Strided matches | Strided accepted IDs retained | Strided µs |
+| ---: | ---: | ---: | ---: | ---: |
+| Full | 109 | 109 | 72 | 881.62 |
+| 512 | 92 | 107 | 71 | 95.33 |
+| 2048 | 101 | 109 | 72 | 76.46 |
+| 4096 | 102 | 109 | 72 | 84.50 |
+| 8192 | 105 | 109 | 72 | 107.12 |
+
+For a separate local end-to-end experiment start with the BF16 depth-two
+4K protocol above, including device loop limit two. In the instrumented
+backend replace each draft projection with activation packing, scoring,
+2,048 strided bucket maxima and gathered BF16 rescoring. Initialize the
+other draft scores to the lowest finite FP32 value and retain the existing
+greedy reduction. Leave the target graph's Q8_0 projection intact.
+A diagnostic run logged 872 replacements across eight requests, exactly
+109 per request on average. Its six measured requests reached median
+175.96 tok/s. Disable logging for the comparison below.
+
+| Run | Median tok/s | Range | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: |
+| Full before | 153.19 | 150.29–154.92 | 1884.17 | 2717.53 |
+| Strided | 174.49 | 173.02–176.36 | 1847.52 | 2577.32 |
+| Full after | 154.41 | 151.23–156.95 | 1850.19 | 2675.06 |
+
+All three processes used the same backend build. Other simulator work
+was active on this host, so retain both controls. The prototype gained
+13.0–13.9% with identical IDs, publication boundaries and acceptance
+counts. Reaching 200 tok/s still requires saving about 93 ms across the
+127 timed tokens. Do not extrapolate the recall or timing to other
+prompts, chips or sampling policies.
+
+Only the CPU replay tool is included here. The local Metal experiment
+uses a separately prepared copy of one draft matrix. A production path
+needs explicit authoring of approximate proposal selection, validated
+weight identity, capability checks and memory accounting. Replacing
+an ordinary projection by shape would silently change its semantics.
+Keep the original full projection available for arbitrary logits
+consumers and sampling paths that need the proposal distribution.
