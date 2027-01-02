@@ -1164,7 +1164,13 @@ extension PlaygroundUITests {
 
 extension PlaygroundUITests {
   @MainActor
-  func testPackagePhoto() throws {
+  func testPackagePhoto() throws { try checkPackagePhoto("photo") }
+
+  @MainActor
+  func testPackageClassIDs() throws { try checkPackagePhoto("unlabeled") }
+
+  @MainActor
+  private func checkPackagePhoto(_ entry: String) throws {
     let app = XCUIApplication()
     app.launch()
     app.tabBars.buttons["Models"].tap()
@@ -1179,12 +1185,18 @@ extension PlaygroundUITests {
       XCTFail("Missing " + name)
     }
     tap("Inspect model")
-    tap("Photo workflow · photo · pkg.nxrt.classification")
+    tap("Photo workflow · \(entry) · pkg.nxrt.classification")
     XCTAssertFalse(app.buttons["Photo workflow · tensor_only · pkg.nxrt.classification"].exists)
     tap("Try sample photo")
     let prediction = app.staticTexts["photoLabels"]
     XCTAssertTrue(prediction.waitForExistence(timeout: 10))
-    XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
+    if entry == "unlabeled" {
+      XCTAssertTrue(prediction.label.hasPrefix("Class "), prediction.label)
+      XCTAssertTrue(app.staticTexts["This model provides class IDs without labels."].exists)
+      XCTAssertFalse(app.buttons["Use top label in story"].exists)
+    } else {
+      XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
+    }
   }
 }
 

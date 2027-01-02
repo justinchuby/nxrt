@@ -104,7 +104,7 @@ internal fun Bitmap.input(): Tensor {
     return Tensor(2, longArrayOf(1, height.toLong(), width.toLong(), 3), pixels)
 }
 
-internal data class Prediction(val labels: String, val subject: String)
+internal data class Prediction(val labels: String, val subject: String?)
 
 internal suspend fun <T> Context.withNormalizer(host: ai.nxrt.ConcurrencyLimiter, block: (ai.nxrt.TensorModel) -> T): T {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
@@ -163,10 +163,11 @@ internal suspend fun <T> Context.withClassifier(graph: File, host: ai.nxrt.Concu
 
 internal fun ClassificationModel.predict(bitmap: Bitmap): Pair<Bitmap, Prediction> {
     val result = classifyImage(bitmap.input())
-    val summary = result.labels.indices.take(3).joinToString("\n") {
-        String.format(Locale.ROOT, "%s · %.1f%%", result.labels[it], 100 * result.ranking.probabilities[it])
-    }
-    return result.canvas.bitmap() to Prediction(summary, result.labels.first())
+    val summary = result.ranking.indices.take(3).mapIndexed { position, id ->
+        val name = result.labels.getOrNull(position) ?: "Class $id"
+        String.format(Locale.ROOT, "%s · %.1f%%", name, 100 * result.ranking.probabilities[position])
+    }.joinToString("\n")
+    return result.canvas.bitmap() to Prediction(summary, result.labels.firstOrNull())
 }
 
 @Composable
@@ -239,6 +240,8 @@ internal fun PhotoLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
         Text(prediction.labels, Modifier.testTag("photoLabels"))
         if (cameraJob != null) {
             Text("Frames stay on this device and are discarded when you stop.")
+        } else if (prediction.subject == null) {
+            Text("This model provides class IDs without labels.")
         } else if (openStory != null) {
             Button({ openStory("Once upon a time, there was a ${prediction.subject}") }, enabled = idle) {
                 Text("Use top label in story")

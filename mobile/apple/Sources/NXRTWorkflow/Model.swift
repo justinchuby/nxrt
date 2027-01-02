@@ -35,6 +35,7 @@ public final class Model: Sendable {
     /// Interfaces accepting source RGB with package-defined geometry.
     public enum ImageTask: Sendable { case classification, foreground }
     public let imageTask: ImageTask?
+    public let hasClassLabels: Bool
     /// The output is a tensor. Its shape alone does not specify a media format.
     public let seededNormal: SeededNormalCapability?
 
@@ -153,6 +154,7 @@ public final class Model: Sendable {
       version = try data.decode(UInt32.self, forKey: .version)
       execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
+      var labeled = false
       if version == 1, availability.status == "needs_preparation",
          contract == "pkg.nxrt.classification" || contract == "pkg.nxrt.foreground" {
         let io = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -161,13 +163,15 @@ public final class Model: Sendable {
           try io.contains(field) && !io.decodeNil(forKey: field)
         }
         if contract == "pkg.nxrt.classification" {
-          imageTask = try declared(.canvas) && declared(.labels) ? .classification : nil
+          imageTask = try declared(.canvas) ? .classification : nil
+          labeled = try declared(.labels)
         } else {
           imageTask = try declared(.geometry) ? .foreground : nil
         }
       } else {
         imageTask = nil
       }
+      hasClassLabels = labeled
       if (contract == "nxrt.tensor" || contract == "nxrt.projection"),
          version == 1, availability.status == "needs_preparation" {
         tensors = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -386,7 +390,10 @@ public final class Model: Sendable {
 
   public func prepareClassifier(entry: String? = nil) async throws -> ClassificationModel {
     let model = try await prepareTensors(entry: entry, contract: "pkg.nxrt.classification")
-    return ClassificationModel(tensors: model)
+    let labeled = descriptors.contains {
+      (entry == nil || $0.entry == entry) && $0.hasClassLabels
+    }
+    return ClassificationModel(tensors: model, labeled: labeled)
   }
 
   public func prepareTensors(entry: String? = nil, contract: String = "nxrt.tensor", version: UInt32 = 1) async throws -> TensorModel {
@@ -447,13 +454,19 @@ public struct SeededNormalModel: Sendable {
 public struct ClassificationModel: Sendable {
   fileprivate let tensors: TensorModel
 
-  /// Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels.
+  fileprivate let labeled: Bool
+
+  /// Classify packed sRGB8 [1,H,W,3]. Labels are empty when the interface omits them.
   public func classifyImage(_ rgb: Tensor) async throws -> (canvas: Tensor, labels: [String], ranking: Classification) {
-    let result = try await tensors.run(["input": rgb], outputs: ["indices", "probabilities", "labels", "canvas"])
+    var outputs = ["indices", "probabilities", "canvas"]
+    if labeled { outputs.append("labels") }
+    let result = try await tensors.run(["input": rgb], outputs: outputs)
     let ranking = try Self.decode(result)
-    guard let canvas = result["canvas"], let data = result["labels"]?.bytes,
+    guard let canvas = result["canvas"] else { throw NXRTError("Expected an RGB canvas.") }
+    guard labeled else { return (canvas, [], ranking) }
+    guard let data = result["labels"]?.bytes,
           let text = String(data: data, encoding: .utf8) else {
-      throw NXRTError("Expected an RGB canvas and UTF-8 labels. Check the image classification contract.")
+      throw NXRTError("Expected UTF-8 labels. Check the image classification contract.")
     }
     let names = text.components(separatedBy: "\n")
     guard names.count == ranking.indices.count else { throw NXRTError("Expected one label per ranked class.") }

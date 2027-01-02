@@ -255,7 +255,7 @@ class PlaygroundTest {
             context.withClassifier(File(root, "mobilenet.onnx"), host) {
                 val (preview, prediction) = it.predict(source)
                 check(preview.width == 224 && preview.height == 224)
-                check("cat" in prediction.subject || prediction.subject == "tabby") { prediction.labels }
+                check(prediction.subject?.contains("cat") == true || prediction.subject == "tabby") { prediction.labels }
             }
             val graph = File(root, "u2netp.onnx")
             val black = Tensor(2, longArrayOf(1, 320, 320, 3), ByteArray(320 * 320 * 3))
@@ -293,17 +293,26 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun packagePhoto() {
+    @Test fun packagePhoto() = checkPackagePhoto("photo")
+
+    @Test fun packageClassIds() = checkPackagePhoto("unlabeled")
+
+    private fun checkPackagePhoto(entry: String) {
         assumeTrue(InstrumentationRegistry.getArguments().getString("visionUI") == "true")
         ui.onNodeWithText("Models").performClick()
         waitForText("00 Vision fixture", substring = true)
         tap("Inspect model")
-        tap("Photo workflow · photo · pkg.nxrt.classification")
+        tap("Photo workflow · $entry · pkg.nxrt.classification")
         ui.onNodeWithText("Photo workflow · tensor_only · pkg.nxrt.classification").assertDoesNotExist()
         tap("Try sample photo")
         ui.waitUntil(10000) {
-            val cat = hasText("cat", substring = true) or hasText("tabby", substring = true)
-            ui.onAllNodes(hasTestTag("photoLabels") and cat).fetchSemanticsNodes().isNotEmpty()
+            val expected = if (entry == "unlabeled") hasText("Class ", substring = true)
+                else hasText("cat", substring = true) or hasText("tabby", substring = true)
+            ui.onAllNodes(hasTestTag("photoLabels") and expected).fetchSemanticsNodes().isNotEmpty()
+        }
+        if (entry == "unlabeled") {
+            ui.onNodeWithText("This model provides class IDs without labels.").assertExists()
+            ui.onNodeWithText("Install TinyStories first", substring = true).assertDoesNotExist()
         }
     }
 
@@ -321,7 +330,20 @@ class PlaygroundTest {
                         assertEquals("needs_preparation", raw.status)
                         assertNull(raw.imageTask)
                     }
-                    model.descriptors.single { it.imageTask != null }
+                    val images = model.descriptors.filter { it.imageTask != null }
+                    if (name == "mobilenet") {
+                        val ids = images.single { it.entry == "unlabeled" }
+                        assertFalse(ids.hasClassLabels)
+                        val classifier = model.prepareClassifier(ids.entry)
+                        val result = classifier.classifyImage(photo.input())
+                        assertTrue(result.labels.isEmpty())
+                        val (preview, prediction) = classifier.predict(photo)
+                        assertNull(prediction.subject)
+                        assertTrue(prediction.labels.startsWith("Class ${result.ranking.indices.first()} ·"))
+                        assertEquals(224, preview.width)
+                    }
+                    assertEquals(if (name == "mobilenet") 2 else 1, images.size)
+                    images.single { it.entry == "photo" }
                 }
                 assertEquals("photo", item.entry)
                 val source = VisionSource.Package({ path }, item.entry, 20000000L)
@@ -330,7 +352,7 @@ class PlaygroundTest {
                         assertEquals("mobilenet", name)
                         val (preview, prediction) = it.predict(photo)
                         assertEquals(224, preview.width)
-                        check("cat" in prediction.subject || prediction.subject == "tabby") { prediction.labels }
+                        check(prediction.subject?.contains("cat") == true || prediction.subject == "tabby") { prediction.labels }
                     }
                     ai.nxrt.Model.ImageTask.FOREGROUND -> {
                         assertEquals("u2netp", name)

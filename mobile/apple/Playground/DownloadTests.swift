@@ -260,7 +260,7 @@ final class DownloadTests: XCTestCase {
       let result = try await classifier.classify(source)
       XCTAssertEqual(result.preview.width, 224)
       XCTAssertEqual(result.preview.height, 224)
-      XCTAssertTrue(result.subject.contains("cat") || result.subject == "tabby", result.labels)
+      XCTAssertTrue(result.subject?.contains("cat") == true || result.subject == "tabby", result.labels)
     }
     let recipe = try Speech.resource("workflows").appendingPathComponent("u2netp/input.onnx.textproto")
     let front = try await Session.load(recipe)
@@ -337,8 +337,23 @@ final class DownloadTests: XCTestCase {
         XCTAssertEqual(raw.availability.status, "needs_preparation")
         XCTAssertNil(raw.imageTask)
       }
-      XCTAssertEqual(images.count, 1)
-      let item = try XCTUnwrap(images.first)
+      if name == "mobilenet" {
+        let ids = try XCTUnwrap(images.first { $0.entry == "unlabeled" })
+        XCTAssertFalse(ids.hasClassLabels)
+        let source = VisionSource.package({ path }, entry: ids.entry, limit: 20000000)
+        try await source.withClassifier(admission: host) { classifier in
+          let ranked = try await classifier.model.classifyImage(photo.rgb)
+          XCTAssertTrue(ranked.labels.isEmpty)
+          let first = try XCTUnwrap(ranked.ranking.indices.first)
+          let result = try await classifier.classify(photo)
+          XCTAssertNil(result.subject)
+          XCTAssertTrue(result.labels.hasPrefix("Class \(first) ·"), result.labels)
+          XCTAssertEqual(result.preview.width, 224)
+        }
+      }
+      XCTAssertEqual(images.count, name == "mobilenet" ? 2 : 1)
+      let item = try XCTUnwrap(images.first { $0.entry == "photo" })
+      XCTAssertEqual(item.hasClassLabels, name == "mobilenet")
       XCTAssertEqual(item.entry, "photo")
       let source = VisionSource.package({ path }, entry: item.entry, limit: 20000000)
       switch try XCTUnwrap(item.imageTask) {
@@ -347,7 +362,7 @@ final class DownloadTests: XCTestCase {
         try await source.withClassifier(admission: host) { classifier in
           let result = try await classifier.classify(photo)
           XCTAssertEqual(result.preview.width, 224)
-          XCTAssertTrue(result.subject.contains("cat") || result.subject == "tabby", result.labels)
+          XCTAssertTrue(result.subject?.contains("cat") == true || result.subject == "tabby", result.labels)
         }
       case .foreground:
         XCTAssertEqual(name, "u2netp")

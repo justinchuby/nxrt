@@ -18,7 +18,10 @@ def stage(root: Path, name: str, graph: Path, recipe: str, assets: dict[str, Pat
     (interface,) = metadata["interfaces"].values()
     metadata["interfaces"] = {"photo": interface}
     if name == "mobilenet":
-        # A second classifier accepts a tensor without source image geometry.
+        ids = dict(interface["parameters"])
+        del ids["labels"]
+        metadata["interfaces"]["unlabeled"] = {**interface, "parameters": ids}
+        # This classifier accepts a tensor without source image geometry.
         raw = dict(interface["parameters"])
         del raw["canvas"]
         metadata["interfaces"]["tensor_only"] = {**interface, "parameters": raw}

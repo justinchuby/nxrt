@@ -99,7 +99,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val seededNormal: SeededNormalCapability? = null,
                           val ctc: CTCCapability? = null,
                           val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null,
-                          val utterances: UtteranceCapability? = null)
+                          val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -147,7 +147,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.optJSONObject("io")
                 when {
                     contract == "pkg.nxrt.classification" && io != null &&
-                        !io.isNull("canvas") && !io.isNull("labels") -> ImageTask.CLASSIFICATION
+                        !io.isNull("canvas") -> ImageTask.CLASSIFICATION
                     contract == "pkg.nxrt.foreground" && io != null &&
                         !io.isNull("geometry") -> ImageTask.FOREGROUND
                     else -> null
@@ -195,7 +195,9 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances,
+                hasClassLabels = contract == "pkg.nxrt.classification" && version == 1 && status == "needs_preparation" &&
+                    availability.optJSONObject("io")?.isNull("labels") == false)
         }
         transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
     }
@@ -318,7 +320,10 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareSeededNormal(entry: String? = null) = SeededNormalModel(prepareTensors(entry = entry, contract = "pkg.nxrt.seeded_normal"))
 
-    fun prepareClassifier(entry: String? = null) = ClassificationModel(prepareTensors(entry = entry, contract = "pkg.nxrt.classification"))
+    fun prepareClassifier(entry: String? = null): ClassificationModel {
+        val tensors = prepareTensors(entry = entry, contract = "pkg.nxrt.classification")
+        return ClassificationModel(tensors, descriptors.any { (entry == null || it.entry == entry) && it.hasClassLabels })
+    }
 
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
         require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }
@@ -426,11 +431,14 @@ class SeededNormalModel internal constructor(private val tensors: TensorModel) {
     }
 }
 
-class ClassificationModel internal constructor(private val tensors: TensorModel) {
-    /** Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels. */
+class ClassificationModel internal constructor(private val tensors: TensorModel, private val labeled: Boolean) {
+    /** Classify packed sRGB8 [1,H,W,3]. Labels are empty when the interface omits them. */
     fun classifyImage(rgb: Tensor): ClassifiedImage {
-        val result = tensors.run(mapOf("input" to rgb), listOf("indices", "probabilities", "labels", "canvas"))
+        val outputs = mutableListOf("indices", "probabilities", "canvas")
+        if (labeled) outputs.add("labels")
+        val result = tensors.run(mapOf("input" to rgb), outputs)
         val ranking = decodeRanking(result)
+        if (!labeled) return ClassifiedImage(result.getValue("canvas"), emptyList(), ranking)
         val names = result.getValue("labels").data.decodeToString(throwOnInvalidSequence = true).split('\n')
         check(names.size == ranking.indices.size) { "Expected one label per ranked class." }
         return ClassifiedImage(result.getValue("canvas"), names, ranking)
