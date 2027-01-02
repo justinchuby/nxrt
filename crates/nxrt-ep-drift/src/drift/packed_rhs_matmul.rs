@@ -509,13 +509,13 @@ MAIN_FUNCTION($0) {{
         return Ok(result.remove(0));
     }
 
-    // Single-query FP8 decode lightning-indexer ultra-fast path (`heads <= 4`,
-    // `depth % 16 == 0`): each lane reads one coalesced 16-byte `int4` (16 FP8
-    // values = 4 float4s) ONCE and accumulates all `heads` simultaneously in
-    // registers with ZERO workgroup barriers and 128 keys per 128-thread WG.
-    if queries == 1
+    // Accumulate all heads from each key load within one subgroup.
+    // Keep the FP32 path's original eight-lane dot order. Packed FP8
+    // lanes instead decode four consecutive words from a single int4.
+    let fp32 = right_dtype == DataType::Float32;
+    if ((queries == 1 && right_dtype == DataType::Float8E4M3FN)
+        || (fp32 && (queries == 1 || (queries <= 4 && keys >= 1024))))
         && sum_heads
-        && right_dtype == DataType::Float8E4M3FN
         && let Some((mask_val, scale)) = mask
         && keys >= 128
         && keys % 4 == 0
@@ -523,7 +523,24 @@ MAIN_FUNCTION($0) {{
         && depth == 128
         && builder.supports_x_workgroup(128)?
     {
-        let decode_word = crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr("w");
+        let (tiles, channel, preload, key_load) = if fp32 {
+            (
+                1u32,
+                "ch_u4 + j * 8",
+                "",
+                read_rhs_slice("key", "ch_u4 + j * 8"),
+            )
+        } else {
+            let decoded = crate::region::word_cast_shader::unpack_f8e4m3_u32_to_half4_expr(
+                "ucl::Reinterpret<int, uint>(kw[j])",
+            );
+            (
+                8,
+                "ch_u4 * 4 + j",
+                "int4 kw = args.right.Read(0, 0, key * 8 + ch_u4);",
+                format!("float4({decoded})"),
+            )
+        };
         let relu_expr = |h: usize| {
             if relu {
                 format!("tot += max(p{h}, 0.0f);")
@@ -539,7 +556,7 @@ MAIN_FUNCTION($0) {{
         let mut p_sums = String::new();
         for h in 0..heads as usize {
             q_decls.push_str(&format!("  float4 q{h}[4];\n"));
-            q_loads.push_str(&format!("    q{h}[j] = args.left.Read({h}, 0, c);\n"));
+            q_loads.push_str(&format!("    q{h}[j] = args.left.Read({h}, query, c);\n"));
             p_decls.push_str(&format!("    float p{h} = 0.0f;\n"));
             p_dots.push_str(&format!("        p{h} += dot(q{h}[j], kfv);\n"));
             p_reduces.push_str(&format!(
@@ -555,29 +572,29 @@ MAIN_FUNCTION($0) {{
   int lane = local & 31;
   int ki = lane >> 3;
   int ch_u4 = lane & 7;
-  int slice_base = ucl::GetGroupId<2>() * 32 + sg * 8;
+  int query = ucl::GetGroupId<1>();
+  int slice_base = (ucl::GetGroupId<2>() * 4 + sg) * {tiles};
   float neg_inf = ucl::Reinterpret<uint, float>(0xff800000u);
 
 {q_decls}  #pragma unroll
   for (int j = 0; j < 4; ++j) {{
-    int c = ch_u4 * 4 + j;
+    int c = {channel};
 {q_loads}  }}
 
-  for (int sub = 0; sub < 8; ++sub) {{
+  for (int sub = 0; sub < {tiles}; ++sub) {{
     int slice = slice_base + sub;
     if (slice >= args.output.Slices()) break;
-    int4 valid = args.mask.Read(0, 0, slice);
+    int4 valid = args.mask.Read(query, 0, slice);
     if ((valid.x | valid.y | valid.z | valid.w) == 0) {{
-      if (lane == 0) args.output.Write(float4(neg_inf), 0, 0, slice);
+      if (lane == 0) args.output.Write(float4(neg_inf), query, 0, slice);
       continue;
     }}
     int key = slice * 4 + ki;
 {p_decls}    if (key < {keys} && valid[ki] != 0) {{
-      int4 kw = args.right.Read(0, 0, key * 8 + ch_u4);
+      {preload}
       #pragma unroll
       for (int j = 0; j < 4; ++j) {{
-        uint w = ucl::Reinterpret<int, uint>(kw[j]);
-        float4 kfv = float4({decode_word});
+        float4 kfv = {key_load};
 {p_dots}      }}
     }}
 {p_reduces}    float tot = 0.0f;
@@ -588,20 +605,20 @@ MAIN_FUNCTION($0) {{
       for (int i = 0; i < 4; ++i) {{
         out_v[i] = valid[i] != 0 ? (out_v[i] / {scale:.9e}f) : neg_inf;
       }}
-      args.output.Write(out_v, 0, 0, slice);
+      args.output.Write(out_v, query, 0, slice);
     }}
   }}
 }}
 "#
         );
-        // SAFETY: each 128-thread workgroup owns 32 disjoint 4-key slices
-        // (4 simdgroups x 8 slices) with zero cross-simdgroup sharing.
+        // SAFETY: each subgroup owns disjoint slices of a single query.
+        // The aligned depth bounds all four reads per lane.
         let mut result = unsafe {
             builder.shader(
                 &source,
                 &[(c"left", left), (c"right", right), (c"mask", mask_val)],
                 &[(c"output", output)],
-                Some([128, 1, (keys as u32).div_ceil(128)]),
+                Some([128, queries as u32, (keys as u32).div_ceil(16 * tiles)]),
                 Some([128, 1, 1]),
             )
         }?;

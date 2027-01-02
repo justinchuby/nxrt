@@ -16,7 +16,7 @@ CONTROLS = {
     "Filter": (4, {"DriftChannelsLastFilter"}),
     "ResizeConv": (2, {"DriftResizeConv"}),
     "TokenMajorConv": (6, {"DriftTokenMajorConv"}),
-    "PackedRhsScores": (4, {"DriftPackedRhsMatMul"}),
+    "PackedRhsScores": (8, {"DriftPackedRhsMatMul"}),
     # 30 direct index cases and three group widths at two row counts.
     "SparseAttention": (30 + 3 * 2, {"DriftSparseIndices", "IndexVisibility"}),
     # Five shapes and two limited replays per format plus four sliced

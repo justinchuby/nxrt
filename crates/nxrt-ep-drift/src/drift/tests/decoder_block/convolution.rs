@@ -3,27 +3,32 @@ use super::*;
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::Result<()> {
-    for (queries, keys, packed) in [
-        (24, 32, true),
-        (1, 35, false),
-        (3, 35, false),
-        (16, 36, false),
+    use nxrt_ir::DataType::{Float8E4M3FN, Float16, Float32};
+    for (queries, keys, dtype) in [
+        (24, 32, Float16),
+        (1, 35, Float32),
+        (3, 35, Float32),
+        (16, 36, Float32),
+        (1, 144, Float8E4M3FN),
+        (1, 132, Float32),
+        (3, 1056, Float32),
+        (4, 1028, Float32),
     ] {
-        check_masked_scores(queries, keys, packed)?;
+        check_masked_scores(queries, keys, dtype)?;
     }
     Ok(())
 }
 
-fn check_masked_scores(queries: usize, keys: usize, packed: bool) -> anyhow::Result<()> {
+fn check_masked_scores(
+    queries: usize,
+    keys: usize,
+    dtype: nxrt_ir::DataType,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let device = metal_device()?;
     let (heads, depth) = (4usize, 128usize);
-    let dtype = if packed {
-        DataType::Float16
-    } else {
-        DataType::Float32
-    };
+    let packed = dtype != DataType::Float32;
     let scale = (depth as f32).sqrt();
 
     let mut graph = ir();
@@ -153,7 +158,17 @@ fn check_masked_scores(queries: usize, keys: usize, packed: bool) -> anyhow::Res
     let mut vk: Vec<f32> = (0..keys * depth)
         .map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.07)
         .collect();
-    let bank = if packed {
+    let bank = if dtype == DataType::Float8E4M3FN {
+        use nxrt_ep_api::float8_cast::{CastAttributes, Float8};
+        let opts = CastAttributes::defaults(19).resolve("Cast", DataType::Float32, dtype)?;
+        vk.iter_mut()
+            .map(|v| {
+                let code = Float8::E4M3FN.encode(f64::from(*v), opts);
+                *v = Float8::E4M3FN.decode(code) as f32;
+                code
+            })
+            .collect()
+    } else if packed {
         vk.iter_mut()
             .flat_map(|v| {
                 let h = half::f16::from_f32(*v);
@@ -168,7 +183,9 @@ fn check_masked_scores(queries: usize, keys: usize, packed: bool) -> anyhow::Res
         .map(|idx| {
             let q = idx / keys;
             let k = idx % keys;
-            i64::from(if packed {
+            i64::from(if keys >= 128 {
+                q != 2 && (k == keys - 1 || (k < keys - 16 && (k + q) % 7 != 0))
+            } else if packed {
                 k < 20 && k <= q
             } else {
                 k < 20 || k == keys - 1 - q
