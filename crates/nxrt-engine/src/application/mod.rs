@@ -10,6 +10,7 @@ pub use execution::Execution;
 pub mod embedding;
 pub mod entailment;
 pub mod foreground;
+pub mod seeded_normal;
 pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
     PublicationModel, Selection, SpeechInterface, TensorModel,

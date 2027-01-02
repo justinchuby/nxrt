@@ -4,6 +4,7 @@ use super::classification::{self, ClassificationInterface, Classifier};
 use super::embedding::{self, EmbeddingModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::seeded_normal::{self, SeededNormalInterface, SeededNormalModel};
 use super::speculation::{self, SpeculativeDecoder};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::text::{self, TextInterface, TextModel};
@@ -50,6 +51,7 @@ pub enum Interface {
     Transducer(Box<Profile>),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
+    SeededNormal(SeededNormalInterface),
     Synthesis(SynthesisInterface),
     Text(TextInterface),
     Speculation(Box<speculation::Roles>),
@@ -769,6 +771,7 @@ pub enum FiniteModel {
     Acoustic(AcousticModel),
     Classification(Classifier),
     Foreground(ForegroundModel),
+    SeededNormal(SeededNormalModel),
     Synthesis(Synthesizer),
     Text(Box<TextModel>),
 }
@@ -802,6 +805,7 @@ impl FiniteModel {
             Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
+            Self::SeededNormal(model) => model.run(inputs, outputs),
             Self::Text(model) => model.dynamic(inputs, outputs),
             Self::Synthesis(model) => model.run(inputs, outputs),
         }
@@ -889,6 +893,7 @@ impl Selection {
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            seeded_normal::ID => self.prepare_seeded_normal().map(FiniteModel::SeededNormal),
             text::ID => {
                 if let Availability::NeedsPreparation {
                     io: Interface::Text(binding),
@@ -1345,6 +1350,24 @@ impl Selection {
         })
     }
 
+    pub fn prepare_seeded_normal(self) -> Result<SeededNormalModel> {
+        ensure!(
+            self.descriptor().contract == seeded_normal::ID,
+            "select the seeded_normal interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::SeededNormal(io),
+        } = availability
+        else {
+            bail!("select the seeded_normal interface before preparing a sampler")
+        };
+        Ok(SeededNormalModel {
+            model: assembly.tensors(target)?,
+            io,
+        })
+    }
+
     pub fn descriptor(&self) -> &Descriptor {
         &self.model.descriptors[self.index]
     }
@@ -1587,6 +1610,11 @@ impl InspectedModel {
     pub fn prepare_foreground(self) -> Result<ForegroundModel> {
         self.resolve(None, Some((foreground::ID, 1)))?
             .prepare_foreground()
+    }
+
+    pub fn prepare_seeded_normal(self) -> Result<SeededNormalModel> {
+        self.resolve(None, Some((seeded_normal::ID, 1)))?
+            .prepare_seeded_normal()
     }
 
     pub fn prepare_classifier(self) -> Result<Classifier> {

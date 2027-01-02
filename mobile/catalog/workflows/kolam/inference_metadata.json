@@ -47,5 +47,16 @@
         }
       ]
     }
+  },
+  "interfaces": {
+    "generate": {
+      "program": "main",
+      "contract": "pkg.nxrt.seeded_normal@1",
+      "parameters": {
+        "noise": "noise",
+        "output": "picture",
+        "algorithm": "park_miller_48271_box_muller_cos"
+      }
+    }
   }
 }

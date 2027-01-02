@@ -239,6 +239,10 @@ public final class Model: Sendable {
     ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
   }
 
+  public func prepareSeededNormal() async throws -> SeededNormalModel {
+    SeededNormalModel(tensors: try await prepareTensors(contract: "pkg.nxrt.seeded_normal"))
+  }
+
   public func prepareClassifier() async throws -> ClassificationModel {
     let model = try await prepareTensors(contract: "pkg.nxrt.classification")
     return ClassificationModel(tensors: model)
@@ -283,6 +287,20 @@ public struct TensorModel: Sendable {
 public struct Classification: Sendable {
   public let indices: [Int64]
   public let probabilities: [Float]
+}
+
+public struct SeededNormalModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  /// Replay a sample using a seed in 1..<2147483647.
+  public func sample(seed: Int64) async throws -> Tensor {
+    let input = try Tensor(int64: [seed], shape: [1])
+    let result = try await tensors.run(["seed": input], outputs: ["sample"])
+    guard let sample = result["sample"] else { throw NXRTError("Missing generated sample.") }
+    return sample
+  }
+
+  public func close() async { await tensors.close() }
 }
 
 public struct ClassificationModel: Sendable {

@@ -364,6 +364,23 @@ The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
 `[1, 1, canvasHeight, canvasWidth]` with optional `canvas`. Rust checks the declared dimensions during inspection
 and validates alignment and the probability range on every call.
 
+## Generate a sample from a seed
+
+A [seeded workflow](catalog/workflows/kolam/inference_metadata.json) can
+expose `pkg.nxrt.seeded_normal@1` alongside direct tensor execution.
+Call `let sampler = try await model.prepareSeededNormal()` and
+`let sample = try await sampler.sample(seed: 1)` in Swift. In Kotlin use
+`val sample = model.prepareSeededNormal().sample(1L)`. Reuse the prepared
+sampler for subsequent calls. The result is a tensor whose interpretation
+belongs to the consumer.
+
+The dynamic interface maps `seed` (int64[1], 1 through 2147483646) to
+`sample`. Bind `noise` to the program's sole required float32 tensor with
+fixed positive dimensions (up to 64 MiB), and `output` to a program output.
+Set `algorithm` to `park_miller_48271_box_muller_cos`. Rust starts a fresh
+sequence per call. This reproduces the noise sequence without requiring
+bit-identical model execution across execution providers.
+
 ## Synthesize a sentence
 
 The [character synthesis contract](catalog/workflows/mms/inference_metadata.json)
