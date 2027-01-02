@@ -3,6 +3,15 @@ use super::*;
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> anyhow::Result<()> {
+    // Uneven bitmap ranges, a partially populated final word, and a
+    // sparse domain exceeding the word-scan budget.
+    check_sparse_indices(4224, 2051, &[1, 2, 3, 4, 6])?;
+    check_sparse_indices(16_384, 2052, &[1, 2, 3, 4, 6])?;
+    check_sparse_indices(16_383, 2052, &[1, 4])?;
+    check_sparse_indices(16_384, 127, &[1, 4])
+}
+
+fn check_sparse_indices(keys: usize, count: usize, windows: &[usize]) -> anyhow::Result<()> {
     use nxrt_ep_api::float8_cast::{CastAttributes, Float8};
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
     use nxrt_ir::{
@@ -16,10 +25,7 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         CastAttributes::defaults(19).resolve("Cast", DataType::Float32, DataType::Float8E4M3FN)?;
     let cpu = DeviceId::cpu();
 
-    // Cover decode, short verification windows and prefill, including
-    // an all-invalid row, duplicate indices, negative & OOB indices, and Qwen4's
-    // exact W=2052, D=256 geometry exercising slot_w=4096 and multi-item chunks.
-    let (heads, kv_heads, keys, depth, count) = (16usize, 2usize, 16_384usize, 256usize, 2052usize);
+    let (heads, kv_heads, depth) = (16usize, 2usize, 256usize);
     let scale = 1.0f32 / (depth as f32).sqrt();
 
     let vk: Vec<u8> = (0..kv_heads * keys * depth)
@@ -30,7 +36,7 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         .collect();
 
     let mut first_row = Vec::new();
-    for queries in [1usize, 2, 3, 4, 6] {
+    for &queries in windows {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 23);
         let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
@@ -202,7 +208,18 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
                 continue;
             }
             for c in 0..count {
-                host_idx[q * count + c] = if c % 11 == 0 {
+                host_idx[q * count + c] = if c < 8 {
+                    [
+                        0,
+                        31,
+                        32,
+                        31,
+                        1_i64 << 32,
+                        keys as i64 - 1,
+                        (1_i64 << 32) + 1,
+                        0,
+                    ][c]
+                } else if c % 11 == 0 {
                     -5
                 } else if c % 13 == 0 {
                     keys as i64 + 7

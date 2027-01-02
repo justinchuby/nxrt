@@ -2724,3 +2724,52 @@ boundaries and speculation counters. Across six warm requests per
 profile, median first token latency fell from 107.63 to 98.89 ms
 (high) and 109.85 to 100.20 ms (off). Decode rates were 143.96 →
 146.71 and 125.86 → 127.66 tok/s respectively.
+
+### Compact sparse Attention keys with a bitmap
+
+Use the 4,096-token Python prompt, 4,224 capacity and 128 outputs
+described above on the 64-core M5 Ultra. Keep the CLI at 122d8d510
+and backend from #7278. Compare the Drift plugin from #7305 to the
+bitmap implementation. Run the candidate first, ordinary and then
+adaptive MTP, followed by the control in the same order. Set
+`NXRT_DEVICE_TOKEN_LOOP=2` for ordinary and 3 for connected MTP
+with the BF16 draft and depth cap three. Disable tracing. Each cell
+reports a median across four warm requests, alternating Function and
+Inline. Each path preserved all 128 greedy IDs (hash 6511de0364),
+publication boundaries and counters. MTP accepted 74 of 133 proposals
+across 53 verifications.
+
+| Mode | Decode tok/s, sort → bitmap | First ms, sort → bitmap | Last ms, sort → bitmap |
+| --- | ---: | ---: | ---: |
+| Ordinary | 100.41 → 108.47 | 1779 → 1773 | 3043 → 2947 |
+| Adaptive MTP | 121.27 → 129.96 | 1854 → 1862 | 2900 → 2839 |
+
+The compactor handles 2,051 signed indices per row in this example.
+A row with over 2,048 valid indices previously sorted 4,096 slots.
+Now 132 words represent all physical positions. A prefix scan over
+population counts assigns ordered output ranges. Each worker emits
+set bits from low to high, retaining the attention accumulation order.
+Use the sorting fallback when the bitmap exceeds 65,536 positions or
+has more words than input indices.
+
+For attribution, use eight greedy outputs with the loop disabled,
+`NXRT_DRIFT_METAL_TIMING=1` and
+`NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=1`. The diagnostic backend
+also printed shader names, inputs and source for the last 100 nodes.
+Dispatch 1005 (zero-based) in the 1,028-node ordinary graph had one
+input with 4,102 words. Its median over 28 calls including warmup
+fell from 125 to 10 µs. Per-dispatch submission changes scheduling,
+so these isolated timings cannot be summed to predict throughput.
+
+Repeat adaptive MTP on the same raw Python prompt with seed 42,
+top-k 20, and two warm requests per plugin and policy, control first.
+These runs use the sampling parameters only, without the chat template
+or a reasoning-mode switch. The long prefix exceeds the connected
+presence-history limit. Allow the existing fallback. Both profiles
+matched token IDs, publication boundaries and proposal statistics.
+Treat the small samples as a check on this continuation.
+
+| Temperature / top-p / presence | Accepted / proposed | Hash prefix | Decode tok/s, sort → bitmap |
+| --- | ---: | --- | ---: |
+| 1 / 0.95 / 0 | 68 / 128 | 75ff94247e | 114.10 → 123.96 |
+| 0.7 / 0.8 / 1.5 | 61 / 130 | 1d7b582150 | 99.13 → 106.23 |
