@@ -1397,7 +1397,9 @@ class PlaygroundTest {
         fun generate(tag: String, expected: String, tokens: Int) {
             val ready = hasText("Generate up to 128 tokens") and isEnabled()
             ui.waitUntil(10000) { ui.onAllNodes(ready).fetchSemanticsNodes().size == 1 }
-            ui.onNode(ready).performScrollTo().performClick()
+            val button = ui.onNode(ready)
+            ui.waitUntil(10000) { button.performScrollTo().isDisplayed() }
+            button.assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
             ui.waitUntil(30000) {
                 ui.onAllNodes(hasTestTag("generation-status") and !hasText("Loading decoder…") and
                     !hasText("Generating…")).fetchSemanticsNodes().isNotEmpty()
@@ -1412,21 +1414,26 @@ class PlaygroundTest {
             ui.waitUntil(10000) { ui.onAllNodes(hasTestTag("generation-input") and isEnabled()).fetchSemanticsNodes().size == 1 }
         }
         val input = ui.onNodeWithTag("generation-input")
+        fun setPrompt(text: String) {
+            // Keep the IME from changing the viewport while scrolling between turns.
+            input.performScrollTo().performSemanticsAction(SemanticsActions.SetText) {
+                it(androidx.compose.ui.text.AnnotatedString(text))
+            }
+            input.assertTextContains(text)
+        }
         ui.onNodeWithText("Text generation · reply").assertExists()
-        input.performScrollTo().performTextReplacement("hello")
+        setPrompt("hello")
         generate("turn-1", "reply", 2)
-        input.performScrollTo().performTextReplacement("hello hello")
-        input.assertTextContains("hello hello")
+        setPrompt("hello hello")
         generate("turn-3", "reply", 2)
         ui.onNodeWithText("Clear conversation").performScrollTo().performClick()
         ui.onNodeWithTag("turn-1").assertDoesNotExist()
-        input.performScrollTo().performTextReplacement("hello hello")
-        input.assertTextContains("hello hello")
+        setPrompt("hello hello")
         generate("turn-1", "reply reply", 3)
         chat.performScrollTo().performClick()
         chat.assertIsOff()
         ui.onNodeWithTag("turn-1").assertDoesNotExist()
-        input.performScrollTo().performTextReplacement("user hello assistant")
+        setPrompt("user hello assistant")
         generate("generation-output", "reply", 2)
         ui.onNodeWithText("Logical feedback · 4 rows · 16 B", substring = true).assertExists()
         removeExample(add)
