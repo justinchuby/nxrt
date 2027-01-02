@@ -22,7 +22,7 @@ cp ../native/tests/payload.onnx.textproto "$work/sdk/native/tests/"
 cp ../native/{relu,history,accumulator,external,integers,image_mean}.onnx.textproto "$work/sdk/native/"
 cp ../native/{external,history}.nxrtpackage ../native/external.pin.json "$work/sdk/native/"
 if [[ $suffix == -workflow ]]; then
-    cp ../native/{generation,completion}.nxrtpackage ../native/{chat,generation,completion}.pin.json "$work/sdk/native/"
+    cp ../native/{generation,completion,dual}.nxrtpackage ../native/{chat,generation,completion,dual}.pin.json "$work/sdk/native/"
     python3 ../stage_playground.py apple "$work/sdk" "$version"
     mkdir "$work/sdk/native/tiny-llm"
     cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/sdk/native/tiny-llm/"

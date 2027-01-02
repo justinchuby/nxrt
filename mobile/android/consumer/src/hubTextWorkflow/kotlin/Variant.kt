@@ -2,6 +2,7 @@ package ai.nxrt.consumer
 
 import ai.nxrt.ChatMessage
 import ai.nxrt.ChatOptions
+import ai.nxrt.GenerationModel
 import ai.nxrt.Model
 import android.content.Context
 import java.io.File
@@ -16,18 +17,30 @@ fun checkVariant(context: Context) {
 }
 
 suspend fun checkInstalled(file: File) = withTimeout(30_000L) {
-    Model.withInspected(file.absolutePath) { owner ->
-        val choices = owner.generationChoices
-        if (choices.none { it.chat }) {
-            check(choices.size == 1) { "Expected a usable raw completion interface" }
-            return@withInspected "completion"
+    val choices = Model.withInspected(file.absolutePath) { it.generationChoices }
+    check(choices.isNotEmpty() && choices.distinctBy { it.chat }.size == choices.size) {
+        "Expected at most one of each generation interface"
+    }
+    for (choice in choices) {
+        // Preparation consumes one inspection. Rebind each detached choice under the same lease.
+        Model.withInspected(file.absolutePath) { owner ->
+            val generator = owner.prepareGeneration(choice)
+            val input = if (choice.chat) GenerationModel.Input.Chat(
+                listOf(ChatMessage(ChatMessage.Role.USER, "hello")), ChatOptions(65536, 1000000)
+            ) else GenerationModel.Input.Text("user hello hello assistant")
+            val events = generator.generate(input, maxNewTokens = 3, queueItems = 1).toList()
+            val ids = if (choice.chat) listOf(4L, 5L) else listOf(4L, 4L, 5L)
+            val rows = if (choice.chat) listOf(3L, 4L) else listOf(4L, 5L, 6L)
+            check(events.map { it.token } == ids && events.last().stopped &&
+                events.last().text == (if (choice.chat) "reply" else "reply reply") &&
+                events.map { it.consumed } == rows && events.map { it.feedbackBytes } == rows.map { it * 4 }) {
+                "Unexpected installed generation response for ${choice.name}"
+            }
         }
-        val choice = choices.single { it.chat }
-        val program = owner.prepareTensors(entry = choice.program)
-        val events = program.chat(listOf(ChatMessage(ChatMessage.Role.USER, "hello")), choice.name,
-            ChatOptions(65536, 1000000), 8192, 3, queueItems = 1).toList()
-        check(events.map { it.token } == listOf(4L, 5L) && events.last().stopped &&
-            events.last().text == "reply") { "Unexpected installed chat response: $events" }
-        "chat"
+    }
+    when {
+        choices.size == 2 -> "dual"
+        choices.single().chat -> "chat"
+        else -> "completion"
     }
 }

@@ -28,7 +28,7 @@ if [[ -n "${NXRT_SWIFT_DISTRIBUTION:-}" ]]; then
     python3 mobile/sdk_inventory.py "apple-$flavor" "$NXRT_SWIFT_DISTRIBUTION" "$version"
     ditto -x -k "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-$flavor-$version.zip" "$work"
     distribution="$work/sdk"
-    for fixture in external chat generation completion; do
+    for fixture in external chat generation completion dual; do
         cmp "mobile/native/$fixture.nxrtpackage" "$distribution/native/$fixture.nxrtpackage"
         cmp "mobile/native/$fixture.pin.json" "$distribution/native/$fixture.pin.json"
     done
@@ -152,7 +152,7 @@ for platform in iphoneos iphonesimulator; do
             fi
             if [[ "$variant" == hub || "$variant" == hubWorkflow ]]; then
                 fixtures=(external)
-                if [[ "$variant" == hubWorkflow ]]; then fixtures=(chat generation completion); fi
+                if [[ "$variant" == hubWorkflow ]]; then fixtures=(chat generation completion dual); fi
                 for fixture in "${fixtures[@]}"; do
                     mode=$fixture
                     if [[ "$fixture" == generation ]]; then mode=chat; fi

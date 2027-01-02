@@ -128,7 +128,7 @@ if arguments.count >= 3 && arguments[1] == "--package" {
   if installing {
     let fixtures = URL(fileURLWithPath: arguments[3], isDirectory: true)
     let name = arguments[4]
-    precondition(["external", "chat", "generation", "completion"].contains(name))
+    precondition(["external", "chat", "generation", "completion", "dual"].contains(name))
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
     let data = try Data(contentsOf: fixtures.appendingPathComponent(name + ".pin.json"))
     let pin = try HubArtifact(descriptor: data, maxBytes: budget)
@@ -143,25 +143,29 @@ if arguments.count >= 3 && arguments[1] == "--package" {
   let mode = try await HubSelection.withInstalled(in: roots[0], maxBytes: budget) { files in
     precondition(files.count == 1)
     #if CHECK_WORKFLOW
-    return try await Model.withInspected(files[0]) { owner in
-      let choices = owner.generationChoices.filter(\.chat)
-      if choices.isEmpty {
-        precondition(owner.generationChoices.count == 1, "Expected a usable raw completion interface")
-        return "completion"
+    let choices = try await Model.withInspected(files[0]) { $0.generationChoices }
+    precondition(!choices.isEmpty && Set(choices.map(\.chat)).count == choices.count,
+                 "Expected at most one of each generation interface")
+    for choice in choices {
+      // Preparation consumes one inspection. Rebind each detached choice under the same lease.
+      try await Model.withInspected(files[0]) { owner in
+        let generator = try await owner.prepareGeneration(choice)
+        let input: GenerationModel.Input = choice.chat
+          ? .chat([.init(.user, "hello")], options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000))
+          : .text("user hello hello assistant")
+        try await generator.withGeneration(input, maxNewTokens: 3, queueItems: 1) { events in
+          var reply = [TokenEvent]()
+          for try await event in events { reply.append(event) }
+          let ids: [UInt32] = choice.chat ? [4, 5] : [4, 4, 5]
+          let rows = choice.chat ? [3, 4] : [4, 5, 6]
+          precondition(reply.map(\.token) == ids && reply.last?.stopped == true &&
+                       reply.last?.text == (choice.chat ? "reply" : "reply reply") &&
+                       reply.map(\.consumed) == rows && reply.map(\.feedbackBytes) == rows.map { $0 * 4 },
+                       "Unexpected installed generation response for \(choice.name)")
+        }
       }
-      precondition(choices.count == 1, "Expected one installed chat interface")
-      let choice = choices[0]
-      let program = try await owner.prepareTensors(entry: choice.program)
-      try await program.withChat([.init(.user, "hello")], interface: choice.name,
-          options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000),
-          maxPromptTokens: 8192, maxNewTokens: 3, queueItems: 1) { events in
-        var reply = [TokenEvent]()
-        for try await event in events { reply.append(event) }
-        precondition(reply.map(\.token) == [4, 5] && reply.last?.stopped == true &&
-                     reply.last?.text == "reply", "Unexpected installed chat response")
-      }
-      return "chat"
     }
+    return choices.count == 2 ? "dual" : (choices[0].chat ? "chat" : "completion")
     #else
     let session = try await Session.load(files[0])
     let outputs = try await session.run(["X": Tensor([0], shape: [1])], outputs: ["Y"])

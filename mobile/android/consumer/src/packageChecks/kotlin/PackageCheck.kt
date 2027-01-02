@@ -29,7 +29,7 @@ class PackageCheck : Instrumentation() {
             when (phase) {
                 "install" -> {
                     val name = requireNotNull(fixture)
-                    require(name in setOf("external", "chat", "generation", "completion"))
+                    require(name in setOf("external", "chat", "generation", "completion", "dual"))
                     check(directory.deleteRecursively() && directory.mkdir())
                     val assets = targetContext.assets
                     val data = assets.open("$name.pin.json").bufferedReader().use { it.readText() }
