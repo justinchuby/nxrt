@@ -87,22 +87,34 @@ internal fun editorSymbols(signature: ModelSignature) = signature.inputs
     .filter { it.hasInitializer != true }.flatMap { it.shape.orEmpty() }
     .filter { it < 0 }.distinct().sortedDescending()
 
-internal enum class MediaInput(val description: String) {
-    RGB("Center crop · RGB 224 × 224 · NHWC UInt8"),
-    ImageNet("Center crop · ImageNet RGB 224 × 224 · NCHW Float32"),
-    Waveform("Mono 16 kHz PCM16 WAV · 0.1–10 s · Float32 [1, samples]");
+internal sealed class MediaInput(val description: String) {
+    data class RGB(val width: Int, val height: Int) :
+        MediaInput("Center crop · RGB $width × $height · NHWC UInt8")
+    data object ImageNet : MediaInput("Center crop · ImageNet RGB 224 × 224 · NCHW Float32")
+    data object Waveform : MediaInput("Mono 16 kHz PCM16 WAV · 0.1–10 s · Float32 [1, samples]")
 
     companion object {
-        fun forPort(port: ModelPort): MediaInput? {
-            if (port.hasInitializer == true) return null
-            val axes = port.shape ?: return null
+        fun forPort(port: ModelPort): MediaInput? =
+            if (port.hasInitializer == true) null else port.shape?.let { format(port.dtype, it) }
+
+        fun forPort(port: Model.Port): MediaInput? {
+            val type = EditorType.entries.firstOrNull { it.name.lowercase() == port.dtype } ?: return null
+            return format(type.dtype, port.shape.map { (it as? Model.Dimension.Fixed)?.size ?: -1L })
+        }
+
+        private fun format(dtype: Int, axes: List<Long>): MediaInput? {
+            if (axes.isEmpty() || (axes[0] >= 0 && axes[0] != 1L)) return null
             fun matches(vararg shape: Long) = axes.size == shape.size &&
                 axes.indices.all { axes[it] < 0 || axes[it] == shape[it] }
             return when {
-                port.dtype == 2 && matches(1, 224, 224, 3) -> RGB
-                port.dtype == 1 && matches(1, 3, 224, 224) -> ImageNet
-                port.dtype == 1 && axes.size == 2 && (axes[0] < 0 || axes[0] == 1L) &&
-                    (axes[1] < 0 || axes[1] in 1600L..160000L) -> Waveform
+                dtype == 2 && axes.size == 4 && (axes[3] == 3L || axes[3] < 0) -> {
+                    val h = if (axes[1] < 0) 224L else axes[1]
+                    val w = if (axes[2] < 0) 224L else axes[2]
+                    if (h in 1L..4096L && w in 1L..4096L && h * w * 3 <= editorLimit)
+                        RGB(w.toInt(), h.toInt()) else null
+                }
+                dtype == 1 && matches(1, 3, 224, 224) -> ImageNet
+                dtype == 1 && axes.size == 2 && (axes[1] < 0 || axes[1] in 1600L..160000L) -> Waveform
                 else -> null
             }
         }
@@ -215,12 +227,37 @@ internal class WorkflowForm(val ports: Model.TensorPorts) {
         return "$name · ${port.dtype} $shape" + if (port.required == false) " · optional" else ""
     }
 
-    fun feeds(edits: Map<String, String>, sizes: Map<Axis, String>): Map<String, Tensor> {
+    fun bindings(media: Map<String, Tensor>): Map<Axis, String> {
+        val sizes = mutableMapOf<Axis, String>()
+        var remaining = editorLimit
+        for ((name, tensor) in media.toSortedMap()) {
+            val mismatch = "Media shape ${tensor.shape.contentToString()} conflicts with $name or a shared dimension. Choose another file or remove media."
+            val port = ports.inputs[name]
+            require(port != null && port.shape.size == tensor.shape.size &&
+                EditorType.from(tensor.dtype)?.name?.lowercase() == port.dtype) { mismatch }
+            var count = 1L
+            port.shape.forEachIndexed { i, dim ->
+                val n = tensor.shape[i]
+                require(n > 0 && count <= remaining / n) {
+                    "Use positive dimensions and at most one million attached elements in total."
+                }
+                count *= n
+                val key = axis(name, i, dim)
+                if (key == null) require(dim == Model.Dimension.Fixed(n)) { mismatch }
+                else require(sizes.getOrPut(key) { n.toString() } == n.toString()) { mismatch }
+            }
+            remaining -= count
+        }
+        return sizes
+    }
+
+    fun feeds(edits: Map<String, String>, sizes: Map<Axis, String>, media: Map<String, Tensor> = emptyMap()): Map<String, Tensor> {
         var remaining = editorLimit
         val result = mutableMapOf<String, Tensor>()
         for ((name, port) in ports.inputs.toSortedMap()) {
             val text = edits[name].orEmpty()
-            if (port.required == false && text.isBlank()) continue
+            val attached = media[name]
+            if (attached == null && port.required == false && text.isBlank()) continue
             val type = EditorType.entries.firstOrNull { it.name.lowercase() == port.dtype }
                 ?: error("The editor cannot supply $name as ${port.dtype}. Choose another workflow or use the SDK.")
             var count = 1L
@@ -236,7 +273,12 @@ internal class WorkflowForm(val ports: Model.TensorPorts) {
             }
             require(count <= remaining) { "Reduce workflow inputs to one million elements in total." }
             remaining -= count
-            result[name] = Tensor(type.dtype, shape, type.parse(text, count.toInt(), name))
+            result[name] = if (attached != null) {
+                require(attached.shape.contentEquals(shape) && attached.dtype == type.dtype) {
+                    "Sizes changed for $name. Restore the attached shape or remove media."
+                }
+                attached
+            } else Tensor(type.dtype, shape, type.parse(text, count.toInt(), name))
         }
         return result
     }

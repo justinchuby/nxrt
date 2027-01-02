@@ -1,6 +1,21 @@
 {
   "schema_version": "v3",
   "programs": {
+    "media": {
+      "inputs": {
+        "pixels": {"dtype": "uint8", "shape": [1, 96, 160, 3]},
+        "audio": {"dtype": "float32", "shape": [1, "samples"]},
+        "mask": {"dtype": "bool", "shape": [1, "samples"]}
+      },
+      "outputs": {
+        "preview": {"dtype": "uint8", "shape": [1, 96, 160, 3]},
+        "wave": {"dtype": "float32", "shape": [1, "samples"]}
+      },
+      "body": [
+        {"emit": {"output": "preview", "value": "pixels"}},
+        {"emit": {"output": "wave", "value": "audio"}}
+      ]
+    },
     "echo": {
       "inputs": {"x": {"dtype": "int64", "shape": [1]}},
       "outputs": {"y": {"dtype": "int64", "shape": [1]}},

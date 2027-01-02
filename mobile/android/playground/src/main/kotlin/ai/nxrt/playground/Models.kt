@@ -1065,7 +1065,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                     SegmentLab(source, lifecycle, idle) { useModel(slot, it) }
                             }
                         } else item.tensors?.let { ports ->
-                            WorkflowEditor(slot, item, remember(item) { WorkflowForm(ports) }, modelLimit, idle) { useModel(slot, it) }
+                            WorkflowEditor(slot, item, remember(item) { WorkflowForm(ports) }, modelLimit, idle, lifecycle) { useModel(slot, it) }
                         }
                     }
                 }
@@ -1383,7 +1383,8 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, diskBytes: Long?, budget:
 }
 
 @Composable
-private fun MediaPicker(format: MediaInput, idle: Boolean, start: (suspend () -> Unit) -> Unit, attach: (Tensor) -> Unit) {
+private fun MediaPicker(format: MediaInput, idle: Boolean, start: (suspend () -> Unit) -> Unit,
+                        picking: (Boolean) -> Unit = {}, attach: (Tensor) -> Unit) {
     val host = LocalAdmission.current
     val context = LocalContext.current.applicationContext
     var show by remember { mutableStateOf(false) }
@@ -1395,22 +1396,31 @@ private fun MediaPicker(format: MediaInput, idle: Boolean, start: (suspend () ->
         val tensor = withContext(Dispatchers.IO) {
             when (format) {
                 MediaInput.Waveform -> context.waveform(uri)
-                MediaInput.RGB -> context.photo(uri).input()
+                is MediaInput.RGB -> context.photo(uri, format).input()
                 MediaInput.ImageNet -> context.normalized(context.photo(uri), host)
             }
         }
         currentCoroutineContext().ensureActive()
         attach(tensor)
     }
+    fun picked(uri: Uri?) {
+        picking(false)
+        uri?.let(::load)
+    }
     if (format == MediaInput.Waveform) {
-        val audio = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri -> uri?.let(::load) }
+        val audio = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument(), ::picked)
         Button({ load(null) }, enabled = idle) { Text("Attach sample WAV") }
-        OutlinedButton({ audio.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Attach WAV") }
+        OutlinedButton({
+            audio.launch(arrayOf("audio/*"))
+            picking(true)
+        }, enabled = idle) { Text("Attach WAV") }
     } else {
-        val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia()) { uri -> uri?.let(::load) }
+        val photo = rememberLauncherForActivityResult(ActivityResultContracts.PickVisualMedia(), ::picked)
         Button({ load(null) }, enabled = idle) { Text("Attach sample photo") }
-        OutlinedButton({ photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly)) },
-            enabled = idle) { Text("Attach photo") }
+        OutlinedButton({
+            photo.launch(PickVisualMediaRequest(ActivityResultContracts.PickVisualMedia.ImageOnly))
+            picking(true)
+        }, enabled = idle) { Text("Attach photo") }
     }
 }
 
@@ -1570,13 +1580,27 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice?, limit: Lon
 }
 
 @Composable
-private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: WorkflowForm, limit: Long, idle: Boolean,
+private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: WorkflowForm, limit: Long, idle: Boolean, lifecycle: Lifecycle,
                            start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
     val edits = remember(form) { mutableStateMapOf<String, String>() }
     val sizes = remember(form) { mutableStateMapOf<WorkflowForm.Axis, String>() }
     var expanded by remember { mutableStateOf(false) }
     var result by remember(form) { mutableStateOf("") }
+    var media by remember(form) { mutableStateOf<Map<String, Tensor>>(emptyMap()) }
+    // A full-screen system picker stops the activity while adding a second attachment.
+    var picking by remember(form) { mutableStateOf(false) }
+    DisposableEffect(lifecycle, form) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_START) picking = false
+            if (event == Lifecycle.Event.ON_STOP && !picking && media.isNotEmpty()) {
+                media = emptyMap()
+                result = ""
+            }
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer) }
+    }
     OutlinedButton({ expanded = !expanded }) {
         Text("Tensor workflow · ${item.entry ?: "Default"} · ${item.contract}")
     }
@@ -1589,8 +1613,22 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
     }
     for ((name, port) in form.ports.inputs.toSortedMap()) {
         Text(form.label(name, port))
-        OutlinedTextField(edits[name].orEmpty(), { edits[name] = it; result = "" },
-            label = { Text("Values for $name") }, enabled = idle)
+        val attached = media[name]
+        if (attached != null) {
+            Text("Media attached · ${attached.shape.contentToString()}")
+            TextButton({ media = media - name; result = "" }, enabled = idle) { Text("Remove media") }
+        } else {
+            OutlinedTextField(edits[name].orEmpty(), { edits[name] = it; result = "" },
+                label = { Text("Values for $name") }, enabled = idle)
+            MediaInput.forPort(port)?.let { format ->
+                MediaPicker(format, idle, start, picking = { picking = it }) { tensor ->
+                    val next = media + (name to tensor)
+                    sizes.putAll(form.bindings(next))
+                    media = next
+                    result = ""
+                }
+            }
+        }
     }
     for ((name, port) in form.ports.outputs.toSortedMap()) {
         Text("Output · " + form.label(name, port), style = MaterialTheme.typography.bodySmall)
@@ -1599,9 +1637,10 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
         result = ""
         val values = edits.toMap()
         val dims = sizes.toMap()
+        val attached = media
         start {
             result = withContext(Dispatchers.IO) {
-                val inputs = form.feeds(values, dims)
+                val inputs = form.feeds(values, dims, attached)
                 val names = form.ports.outputs.keys.sorted()
                 ai.nxrt.Model.withInspected(slot.open().absolutePath, limit, host) { owner ->
                     val model = owner.prepareTensors(item.entry, item.contract, item.version)

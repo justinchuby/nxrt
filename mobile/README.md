@@ -1023,6 +1023,15 @@ inputs pass through Float32 before narrowing. Values that would produce
 infinity or NaN are rejected. Output previews show up to eight values or a
 byte count for an unfamiliar type.
 
+For compatible ports, expand **Use media input** to attach photos or WAV
+files. Each workflow input can hold its own attachment. The editor checks
+shared dimensions before accepting another file. Attachments replace typed
+values until removed and count toward the same limit. Backgrounding the
+app clears them. Android retains existing attachments while the system
+picker opens for an additional file. Verify the displayed conversion
+against the model card. A compatible shape only enables the picker.
+Choose a conversion explicitly or use numeric input.
+
 The [typed V3 workflow](native/tests/typed.json) and its
 [Identity graph](native/tests/typed.onnx.textproto) exercise all 13 types.
 To run the example locally, save the JSON as `inference_metadata.json` beside
@@ -1032,9 +1041,13 @@ the graph and open the directory with `Model.withInspected`. Select the
 For a [graph-free V3 workflow](native/tests/graphless.json), save just the
 JSON as `inference_metadata.json` in an empty directory. Use the same
 `Model.withInspected` and `prepareTensors` calls to run `echo`. It emits
-the Int64 input `x` as `y`. Declared assets and graph references still
-undergo validation. Publishing a graph-backed `.nxrtpackage` or exporting
-ONNX still requires a primary graph.
+the Int64 input `x` as `y`. The same fixture includes a `media` program
+that returns a 160 × 96 RGB crop and a waveform. Its Boolean mask shares
+the waveform's `samples` axis. The editor fills a blank mask with zeros.
+
+Declared assets and graph references still undergo validation. Publishing
+a graph-backed `.nxrtpackage` or exporting ONNX still requires a primary
+graph.
 
 For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
 The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
@@ -1174,8 +1187,8 @@ model and size first, then choose whether to install it.
 
    | Input type and shape | Explicit conversion |
    | --- | --- |
-   | UInt8 `[1,224,224,3]` | Center crop to 224 × 224, RGB in NHWC order |
-   | Float32 `[1,3,224,224]` | Same crop, divide by 255, subtract RGB means (0.485, 0.456, 0.406), divide by (0.229, 0.224, 0.225), transpose to NCHW |
+   | UInt8 `[1,H,W,3]` | Center crop to W × H, RGB in NHWC order. Each dynamic spatial axis defaults to 224. Each side must be 1–4096 and the crop must fit the element limit. |
+   | Float32 `[1,3,224,224]` | Center crop to 224 × 224, divide by 255, subtract RGB means (0.485, 0.456, 0.406), divide by (0.229, 0.224, 0.225), transpose to NCHW |
    | Float32 `[1,samples]` | Mono PCM16 WAV at 16 kHz, 0.1–10 seconds, scaled by 1/32768. No resampling or padding |
 
    One attachment overrides that port’s numeric field and sets its symbolic

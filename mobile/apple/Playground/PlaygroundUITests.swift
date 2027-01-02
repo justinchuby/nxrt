@@ -501,11 +501,15 @@ extension PlaygroundUITests {
     }
     func tap(_ name: String, upward: Bool = true) throws {
       let button = app.buttons[name]
-      for _ in 0..<4 {
-        if button.waitForExistence(timeout: 1), button.isHittable { break }
+      for _ in 0..<10 {
+        if button.exists && button.isEnabled && button.isHittable {
+          button.tap()
+          return
+        }
         if upward { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
       }
-      try XCTUnwrap(button.isHittable ? button : nil, app.debugDescription).tap()
+      throw NSError(domain: "PlaygroundUITests", code: 1,
+                    userInfo: [NSLocalizedDescriptionKey: "Could not reach " + name + " after scrolling. " + app.debugDescription])
     }
     func run(_ graph: String, sample: String, shape: String, output: String) throws {
       try tap(graph)

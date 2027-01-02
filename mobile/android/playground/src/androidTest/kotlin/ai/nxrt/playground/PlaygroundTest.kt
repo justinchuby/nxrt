@@ -249,7 +249,7 @@ class PlaygroundTest {
             val scores = run("mobilenet", input, "output")
             check(scores.toFloatArray().size == 1000)
             compare("mobilenet", input.getValue("input"), scores)
-            val source = runBlocking { context.photo(null, lab = false) }
+            val source = runBlocking { context.photo(null, crop = null) }
             context.withClassifier(File(root, "mobilenet.onnx"), host) {
                 val (preview, prediction) = it.predict(source)
                 check(preview.width == 224 && preview.height == 224)
@@ -309,7 +309,7 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "vision-fixtures")
-        val photo = context.photo(null, lab = false)
+        val photo = context.photo(null, crop = null)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             for (name in listOf("mobilenet", "u2netp")) {
                 val path = File(root, "$name.nxrtpackage")

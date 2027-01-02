@@ -116,26 +116,36 @@ func editorSymbols(_ signature: ModelSignature) -> [Int64] {
   return Set(dims.filter { $0 < 0 }).sorted(by: >)
 }
 
-enum MediaFormat {
-  case rgb, imageNet, waveform
+enum MediaFormat: Equatable {
+  case rgb(width: Int, height: Int), imageNet, waveform
 
   init?(_ port: ModelPort) {
     guard port.hasInitializer != true, let axes = port.shape else { return nil }
-    func matches(_ shape: [Int64]) -> Bool {
-      axes.count == shape.count && zip(axes, shape).allSatisfy { $0 < 0 || $0 == $1 }
-    }
-    switch port.dataType {
-    case 2 where matches([1, 224, 224, 3]): self = .rgb
-    case 1 where matches([1, 3, 224, 224]): self = .imageNet
-    case 1 where axes.count == 2 && (axes[0] == 1 || axes[0] < 0)
-      && (axes[1] < 0 || (1600...160000).contains(axes[1])): self = .waveform
+    self.init(type: port.dataType, axes: axes)
+  }
+
+  init?(_ port: Model.Descriptor.Port) {
+    guard let type = EditorType.allCases.first(where: { $0.name.lowercased() == port.dtype }) else { return nil }
+    self.init(type: type.rawValue, axes: port.shape.map { if case .fixed(let n) = $0 { return n }; return -1 })
+  }
+
+  private init?(type: Int32, axes: [Int64]) {
+    guard axes.first == 1 || (axes.first ?? 0) < 0 else { return nil }
+    switch type {
+    case 2 where axes.count == 4 && (axes[3] == 3 || axes[3] < 0):
+      let h = axes[1] < 0 ? 224 : axes[1], w = axes[2] < 0 ? 224 : axes[2]
+      guard (1...4096).contains(h), (1...4096).contains(w), h * w * 3 <= editorLimit else { return nil }
+      self = .rgb(width: Int(w), height: Int(h))
+    case 1 where axes.count == 4 && zip(axes, [1, 3, 224, 224]).allSatisfy({ $0 < 0 || $0 == $1 }):
+      self = .imageNet
+    case 1 where axes.count == 2 && (axes[1] < 0 || (1600...160000).contains(axes[1])): self = .waveform
     default: return nil
     }
   }
 
   var description: String {
     switch self {
-    case .rgb: "Center crop · RGB 224 × 224 · NHWC UInt8"
+    case .rgb(let w, let h): "Center crop · RGB \(w) × \(h) · NHWC UInt8"
     case .imageNet: "Center crop · ImageNet RGB 224 × 224 · NCHW Float32"
     case .waveform: "Mono 16 kHz PCM16 WAV · 0.1–10 s · Float32 [1, samples]"
     }
@@ -284,12 +294,37 @@ struct WorkflowForm {
     return "\(name) · \(port.dtype) [\(shape.joined(separator: ", "))]" + (port.required == false ? " · optional" : "")
   }
 
-  func feeds(_ edits: [String: String], _ sizes: [Axis: String]) throws -> [String: Tensor] {
+  func bindings(_ media: [String: Tensor]) throws -> [Axis: String] {
+    var sizes = [Axis: String]()
+    var remaining = editorLimit
+    for (name, tensor) in media.sorted(by: { $0.key < $1.key }) {
+      let mismatch = LabError("Media shape \(tensor.shape) conflicts with \(name) or a shared dimension. Choose another file or remove media.")
+      guard let port = ports.inputs[name], port.shape.count == tensor.shape.count,
+            EditorType(rawValue: tensor.dataType)?.name.lowercased() == port.dtype else { throw mismatch }
+      var count: Int64 = 1
+      for (i, dim) in port.shape.enumerated() {
+        let n = tensor.shape[i]
+        guard n > 0, count <= remaining / n else {
+          throw LabError("Use positive dimensions and at most one million attached elements in total.")
+        }
+        count *= n
+        if let key = axis(dim, name, i) {
+          if let bound = sizes[key], bound != String(n) { throw mismatch }
+          sizes[key] = String(n)
+        } else if dim != .fixed(n) { throw mismatch }
+      }
+      remaining -= count
+    }
+    return sizes
+  }
+
+  func feeds(_ edits: [String: String], _ sizes: [Axis: String], media: [String: Tensor] = [:]) throws -> [String: Tensor] {
     var remaining = editorLimit
     var result: [String: Tensor] = [:]
     for (name, port) in ports.inputs.sorted(by: { $0.key < $1.key }) {
       let text = edits[name] ?? ""
-      if port.required == false && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
+      let attached = media[name]
+      if attached == nil && port.required == false && text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { continue }
       guard let type = EditorType.allCases.first(where: { $0.name.lowercased() == port.dtype }) else {
         throw LabError("The editor cannot supply \(name) as \(port.dtype). Choose another workflow or use the SDK.")
       }
@@ -306,6 +341,13 @@ struct WorkflowForm {
       }
       guard count <= remaining else { throw LabError("Reduce workflow inputs to one million elements in total.") }
       remaining -= count
+      if let attached {
+        guard attached.shape == shape, attached.dataType == type.rawValue else {
+          throw LabError("Sizes changed for \(name). Restore the attached shape or remove media.")
+        }
+        result[name] = attached
+        continue
+      }
       result[name] = Tensor(dataType: type.rawValue, shape: shape,
                             bytes: try type.parse(text, count: Int(count), port: name))
     }
