@@ -3680,3 +3680,71 @@ publication at 98.64 and 100.30 ms. Inline and Function matched IDs,
 publication sizes and proposal counters within each of the three
 seeds per mode. These sampled continuations have different schedules
 from the earlier adaptive measurements.
+
+### Cross-row expert reuse in three-row verification
+
+Start at `9f7982aa4` on the 64-core M5 Ultra. Hold Q4_K_M, BF16 MTP,
+capacity 4,224 and fixed depth two constant. Set
+`NXRT_DEVICE_TOKEN_LOOP=0` and `NXRT_SPEC_DYNAMIC_K=0`. Separate the
+routing census from the timing run because copying intermediate results
+changes the schedule.
+
+For the census use 32 outputs and seed 42. Run one warmup pair and
+one measured pair. In a disposable Metal diagnostic build, record the
+dispatch number and third output ID of each fused gate shader writing
+`router_indices`. Select only tables with 48 signed 32-bit words.
+On these graphs encode in serial order. Immediately after each gate,
+before its storage can be reused, end the compute encoder and blit
+192 bytes from that tensor's buffer and offset to a distinct 256-byte
+slot in shared memory. Resume encoding and inspect only after command
+completion. Production execution has no such copies or barriers.
+
+Read the low words as three rows of eight IDs, checking each row has
+eight distinct entries from the 256-expert bank. Keep layer and call
+boundaries. For each table count how many experts appear once, twice
+and three times. Let those counts be A, B and C. Reading each expert
+once saves B + 2C of the A + 2B + 3C logical reads. Pairing only the
+first two occurrences saves B + C. Matching only at the same TopK
+rank saves the sum of three minus the distinct ID count at each rank.
+These are logical weight reuse opportunities. GPU caches can already
+satisfy some of these reads.
+
+Use the raw 4K Python prompt for greedy and the short CPU-cache chat
+and sampling parameters above for high and off. Each request had 12
+full three-row verifications across 40 layers, or 480 tables with
+11,520 selections. All four captures per workload matched exactly.
+Count one request per workload. Exclude smaller tail verifications.
+
+| Workload | A | B | C | All duplicates | First pair | Same rank only |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Python greedy | 5,536 | 1,792 | 800 | 29.44% | 22.50% | 6.79% |
+| Chat high | 6,223 | 1,840 | 539 | 25.33% | 20.65% | 5.43% |
+| Chat off | 5,463 | 1,686 | 895 | 30.17% | 22.40% | 7.82% |
+
+Restore the regular Metal backend for timing. Use the seven-token
+4K Python protocol with seeds 42 and 43 and record the median GPU
+span of eight warm verifications and twelve warm drafts. In one
+prototype both subgroups selected their own expert, eliminating the
+initial barrier. Only the original writer published the route table.
+For the other two builds, keep TopK separate for short multi-row
+gates whose routes fit in a subgroup. In the paired build each lane
+read one route. A subgroup sum counted matching predecessors, and
+a subgroup minimum found the next matching row. The first occurrence
+read each Q4_K gate and up word once for both activations, with
+separate FP32 accumulators. The second returned early and the third
+used its original dot product. Down projection stayed unchanged.
+
+| Implementation | Verify dispatches | Verify ms | Draft ms |
+| --- | ---: | ---: | ---: |
+| Independent subgroup routing | 1,397 | 10.718 | 1.566 |
+| Fused router control | 1,397 | 10.148 | 1.512 |
+| Separate router with paired reads | 1,477 | 10.560 | 1.515 |
+| Separate router control | 1,477 | 10.457 | 1.510 |
+
+Token IDs, publication sizes and proposal statistics matched. Confirmed
+the paired shader in a separate diagnostic dump. The census used a
+longer generation, so its percentages describe available reuse on
+that workload only. Separating the router cost 0.309 ms in this trial,
+and pairing did not recover that cost. Retain the fused path. A future
+experiment could produce pair indices once while publishing routes,
+avoiding a search in every output slice.
