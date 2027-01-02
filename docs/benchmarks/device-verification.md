@@ -2222,3 +2222,55 @@ builds, with p95 of 21 and 22 µs respectively. Keep the original
 workgroup size. A separate four-subgroup down projection prototype
 measured 160.41 tok/s against 160.82 for the control in independent
 greedy processes. The two runs had identical outputs.
+
+### Ordinary Q4_K loop and shared port reuse
+
+On M5 Ultra repeat the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+with the CLI at `a68408e16`, Q4_K_M, 96 tokens, context 128 and a
+two-token loop. Use the release Drift plugin with the dense prefill
+storage check from #7285 and the native backend from #7278. Rebuild
+the candidate from `cbf32df4d` and compare adjacent Function requests
+using [the paired benchmark](qwen4-sampling.md#reproduce-the-comparison). Neither experiment
+changes the order of FP32 dot products. All 24 pairs matched token IDs,
+publication sizes and counters.
+
+| Q4_K gate experiment | Control tok/s | Candidate tok/s | Median paired change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Separate gate and up passes within one subgroup | 154.20 | 154.69 | +0.14% | 9/12 |
+| Fully unroll the eight-word loop | 153.72 | 144.00 | −6.04% | 0/12 |
+
+For the first experiment loop twice over four columns with loop
+unrolling disabled, accumulating into separate halves of the same
+eight outputs. Each pass reads the activations again. For the second,
+use the original kernel with `#pragma clang loop unroll(full)` on
+the inner word loop. Keep the compiler's default.
+
+In separate processes, submitting the first 16 dispatches early when
+the adaptive range reached 64 or more measured 154.19 tok/s against
+155.03 for the control. A 12-token timing run showed ten submissions
+instead of nine for the 1,141-node graph. Across 120 warm two-step
+calls per configuration, median GPU time went from 11.04 to 11.37 ms.
+Keep the existing scheduler.
+
+To check shared port reuse, count active hits, alternate hits, slot
+replacements and initial attachments inside `BindSharedPortLocked`.
+Reset after input binding. Compare two and three slots with cyclic
+replacement, keeping the active slot until the new binding succeeds.
+Enable `NXRT_DRIFT_METAL_TIMING=1`. Exclude cold requests and count
+both Inline and Function for the 1,141-node graph only. Both builds
+gave the following distribution over 24 × 47 calls. The third slot
+saved no binding work.
+
+| Calls | Active hits | Alternate hits | Replacements | New attachments |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,056 | 83 | 162 | 0 | 0 |
+| 24 | 83 | 40 | 0 | 122 |
+| 24 | 22 | 40 | 122 | 61 |
+| 24 | 83 | 101 | 61 | 0 |
+
+For the two-slot trace, sum the 47 two-step calls and the final
+562-node single step for each warm Function request. Exclude the
+1,626-node prefill. Median time for 95 tokens was 593.56 ms,
+including 543.29 ms of GPU execution and 4.66 ms of port binding.
+At 180 tok/s the entire budget is 527.78 ms. Even with all non-GPU
+time removed, GPU work would need to fall by 15.52 ms in this trace.
