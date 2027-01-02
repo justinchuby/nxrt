@@ -221,7 +221,7 @@ pub(super) fn emit(
   {{
     #pragma clang fp reassociate(off)
     #pragma clang fp contract(off)
-    float4 divided = args.gates.Read(0, 0, {gate_slice}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+    float4 divided = args.gates.Read(x, y, {gate_slice}, b) / ucl::Reinterpret<uint, float>({divisor_bits}u);
     float4 sig = 1.0f / (1.0f + exp(-divided));
     gate_vec = sig * ucl::Reinterpret<uint, float>({multiplier_bits}u);
   }}
@@ -904,9 +904,6 @@ impl ProjectionTail {
             return None;
         }
         let rows = projection_rows(prefix, dtype, depth, streams)?;
-        if rows > 1 && input_epilogue.is_some() {
-            return None;
-        }
         let bytes = projection_row_bytes(dtype, depth)?.checked_mul(flat)?;
         if bytes % 4 != 0 || i32::try_from(bytes / 4).is_err() {
             return None;
@@ -977,22 +974,23 @@ impl ProjectionTail {
                 "stream projection layout disagrees with its checked geometry",
             ));
         }
-        let read_x_expr = |idx: &str| match self.input_epilogue {
-            None => format!("float4 x_val = args.x.Read(0, 0, {idx});"),
+        let read_row = |row: &str, idx: &str| match self.input_epilogue {
+            None => format!("float4 x_val = args.x.Read({row}, 0, {idx});"),
             Some((divisor_bits, false)) => format!(
-                "float4 x_val = args.x.Read(0, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);"
+                "float4 x_val = args.x.Read({row}, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);"
             ),
             Some((divisor_bits, true)) => format!(
                 r#"float4 x_val;
     {{
       #pragma clang fp reassociate(off)
       #pragma clang fp contract(off)
-      float4 divided = args.x.Read(0, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
+      float4 divided = args.x.Read({row}, 0, {idx}) / ucl::Reinterpret<uint, float>({divisor_bits}u);
       float4 sw_gate = 1.0f / (1.0f + exp(-divided));
       x_val = divided * sw_gate;
     }}"#
             ),
         };
+        let read_x_expr = |idx: &str| read_row("0", idx);
         let product = if self.gate_first {
             "gate * residual"
         } else {
@@ -1010,7 +1008,19 @@ impl ProjectionTail {
         let (launch_threads, source) = if half_coalesced || rows > 1 {
             let vec8 = self.depth / 8;
             let (weights, load) = tile_weights(self.dtype, self.depth);
-            let (epilogue_cache, read_x_pair) = if self.input_epilogue.is_some() {
+            let (epilogue_cache, read_x_pair) = if rows > 1 && self.input_epilogue.is_some() {
+                let first = read_row("row", "idx2");
+                let second = read_row("row", "idx2 + 1");
+                (
+                    String::new(),
+                    format!(
+                        r#"
+      float4 x0, x1;
+      {{ {first} x0 = x_val; }}
+      {{ {second} x1 = x_val; }}"#
+                    ),
+                )
+            } else if self.input_epilogue.is_some() {
                 let compute_i = read_x_expr("i");
                 (
                     format!(

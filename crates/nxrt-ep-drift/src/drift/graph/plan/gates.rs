@@ -131,15 +131,26 @@ impl Discovery<'_> {
                 let Ok(wb_tensor) = tensor(graph, wb_out) else {
                     continue;
                 };
-                let [1, 1, 1, _] = wb_tensor.shape() else {
+                let [1, 1, rows, _] = wb_tensor.shape() else {
                     continue;
                 };
                 let Ok(norm_tensor) = tensor(graph, *norm) else {
                     continue;
                 };
-                let [1, 1, 1, norm_channels] = norm_tensor.shape() else {
+                let [1, 1, norm_rows, norm_channels] = norm_tensor.shape() else {
                     continue;
                 };
+                // Standalone slices may ignore trailing columns. Both fused
+                // consumers expect the four gates to end each source row.
+                let Ok(source) = tensor(graph, *src) else {
+                    continue;
+                };
+                let Some(width) = norm_channels.checked_add(4) else {
+                    continue;
+                };
+                if rows != norm_rows || source.shape() != [1, 1, rows, width] {
+                    continue;
+                }
                 let Some(divisor_bits) = node
                     .attr("divisor_bits")
                     .and_then(|v| v.as_int())

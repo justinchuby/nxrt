@@ -1411,3 +1411,34 @@ workgroup admission check, which leaves the shader unchanged.
 A repeat with that check enabled retained 1,363 dispatches and matched
 the baseline outputs. Verification median and p95 were 9.624 and
 9.728 ms, with a draft median of 1.343 ms.
+
+### Read private stream slices in their consumers
+
+For a short projection tile, the projection and writeback kernels
+can each read their own part of the same row. The projection computes
+the division and optional Swish in registers. Writeback reads the four
+trailing gates from the current row. Keep the separate slice dispatch
+for observable outputs or unused trailing columns.
+
+Repeat the preceding M5 Ultra measurements using the preceding tile
+results as the baseline. With the row fix at f55f2f6e4 and this fusion,
+three-row verification dropped from 1,363 to 1,283 dispatches. Across
+48 warm calls the GPU median fell from 9.624 to 9.437 ms and p95 from
+9.728 to 9.537 ms. A variant caching the transformed inputs in
+workgroup memory took 9.439 ms. Use the register implementation to
+avoid the extra barrier. The single draft median remained 1.343 ms.
+
+| Profile | MTP cap | Function tok/s before → after | Total ms before → after |
+| --- | ---: | ---: | ---: |
+| Greedy | 3 | 184.54 → 186.11 | 563.83 → 559.63 |
+| Thinking | 2 | 143.46 → 146.14 | 770.74 → 758.39 |
+| Thinking | 3 | 146.33 → 148.04 | 757.63 → 749.96 |
+| Non-thinking | 2 | 140.31 → 141.52 | 787.12 → 781.54 |
+| Non-thinking | 3 | 130.97 → 132.50 | 835.37 → 826.86 |
+
+All 48 chat comparisons improved and each matched its earlier IDs,
+publication sizes and counters, as did the 12-repeat greedy run.
+The measurements use separate processes and a single prompt per mode.
+Ordinary greedy with loop limit two measured 153.20 tok/s before and
+153.12 after, with overlapping interquartile ranges of 152.54–153.29
+and 152.98–153.21. The ordinary runs also matched outputs.

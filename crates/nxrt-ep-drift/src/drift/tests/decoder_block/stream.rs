@@ -105,6 +105,86 @@ fn stream_projection_graph(
     (graph, projected)
 }
 
+fn sliced_tail(rows: usize, swish: bool, width: usize) -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
+    use crate::drift::graph::stream_calls::{Slices, UpdatePorts};
+    use nxrt_ir::{DataType, static_shape};
+    let (mut graph, _) = stream_projection_graph(rows, 4, DataType::BFloat16);
+    graph.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
+    let normalized = graph.remove_input(0);
+    let original = graph.inputs()[1];
+    let block = graph.remove_output(0);
+    let input = graph.create_value(DataType::Float32, static_shape([rows, width]));
+    let gate = graph.create_value(DataType::Float32, static_shape([rows, 4]));
+    let output = graph.create_value(DataType::Float32, static_shape([rows, 16]));
+    graph.add_input(input);
+    graph.insert_node(
+        Slices {
+            input,
+            normalized,
+            gate,
+            divisor_bits: i64::from(4f32.to_bits()),
+            multiplier_bits: i64::from(2f32.to_bits()),
+            swish: i64::from(swish),
+        }
+        .into_node(),
+    );
+    graph.insert_node(
+        UpdatePorts {
+            original,
+            block,
+            gates: gate,
+            other: None,
+            output,
+            order: 1,
+        }
+        .into_node(),
+    );
+    graph.add_output(output);
+    (graph, gate)
+}
+
+#[test]
+fn stream_slices_redirect_only_private_exact_rows() -> anyhow::Result<()> {
+    for rows in [2, 3, 4] {
+        let (mut graph, gate) = sliced_tail(rows, true, 260);
+        assert_eq!(prologue_ports(&graph)?, [(3, 1), (3, 1)]);
+        graph.add_output(gate);
+        assert_eq!(prologue_ports(&graph)?.len(), 3);
+        let (padded, _) = sliced_tail(rows, true, 264);
+        assert_eq!(prologue_ports(&padded)?.len(), 3);
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_stream_slices_follow_each_projection_row() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    for rows in [2, 3, 4] {
+        for swish in [false, true] {
+            let (mut graph, gate) = sliced_tail(rows, swish, 260);
+            let fused = crate::drift::graph::compile(&device, &graph)?;
+            graph.add_output(gate);
+            let reference = crate::drift::graph::compile(&device, &graph)?;
+            let weight = u32::from(half::bf16::from_f32(1.0 / 256.0).to_bits());
+            let mut values = vec![
+                vec![f32::from_bits(weight | weight << 16); 16 * 128],
+                (0..rows * 16).map(|i| (i % 11) as f32 - 4.).collect(),
+                (0..rows * 260).map(|i| (i as f32 - 350.) / 50.).collect(),
+                vec![f32::NAN; rows * 16],
+                vec![f32::NAN; rows * 16],
+                vec![f32::NAN; rows * 4],
+            ];
+            host_run(&fused, &mut values, &[0, 1, 2], &[3])?;
+            host_run(&reference, &mut values, &[0, 1, 2], &[4, 5])?;
+            for (actual, expected) in values[3].iter().zip(&values[4]) {
+                assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+            }
+        }
+    }
+    Ok(())
+}
+
 #[test]
 fn tiled_projection_checks_workgroup_limits() -> anyhow::Result<()> {
     use nxrt_ir::DataType;
