@@ -1,0 +1,10 @@
+{
+  "schema_version": "v3",
+  "programs": {
+    "echo": {
+      "inputs": {"x": {"dtype": "int64", "shape": [1]}},
+      "outputs": {"y": {"dtype": "int64", "shape": [1]}},
+      "body": [{"emit": {"output": "y", "value": "x"}}]
+    }
+  }
+}

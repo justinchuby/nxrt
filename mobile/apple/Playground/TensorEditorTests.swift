@@ -24,6 +24,22 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertEqual(image.picture?.1, 1)
   }
 
+  func testGraphlessWorkflow() async throws {
+    let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "graphless", withExtension: "json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("inference_metadata.json"))
+    try await Model.withInspected(root) { owner in
+      let model = try await owner.prepareTensors(entry: "echo")
+      for value in [Int64.min, Int64.max] {
+        let x = try Tensor(int64: [value], shape: [1])
+        let result = try await model.run(["x": x], outputs: ["y"])
+        XCTAssertEqual(try result["y"]?.int64s(), [value])
+      }
+    }
+  }
+
   func testTypedWorkflow() async throws {
     let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "typed", withExtension: "json"))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)

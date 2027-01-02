@@ -70,6 +70,25 @@ class TensorEditorTest {
         }
     }
 
+    @Test fun graphlessWorkflow() = kotlinx.coroutines.runBlocking {
+        val root = java.nio.file.Files.createTempDirectory("graphless").toFile()
+        try {
+            InstrumentationRegistry.getInstrumentation().context.assets.open("graphless.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            ai.nxrt.Model.withInspected(root.absolutePath) { owner ->
+                val model = owner.prepareTensors(entry = "echo")
+                for (value in listOf(Long.MIN_VALUE, Long.MAX_VALUE)) {
+                    val x = ai.nxrt.Tensor.longs(longArrayOf(1), longArrayOf(value))
+                    val y = model.run(mapOf("x" to x), listOf("y")).getValue("y")
+                    check(y.dtype == x.dtype && y.data.contentEquals(x.data))
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun typedWorkflow() = kotlinx.coroutines.runBlocking {
         val runner = InstrumentationRegistry.getInstrumentation()
         val root = java.nio.file.Files.createTempDirectory("typed-workflow").toFile()

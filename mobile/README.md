@@ -1017,6 +1017,13 @@ To run the example locally, save the JSON as `inference_metadata.json` beside
 the graph and open the directory with `Model.withInspected`. Select the
 `echo` program. Kernel support depends on the model and execution provider.
 
+For a [graph-free V3 workflow](native/tests/graphless.json), save just the
+JSON as `inference_metadata.json` in an empty directory. Use the same
+`Model.withInspected` and `prepareTensors` calls to run `echo`. It emits
+the Int64 input `x` as `y`. Declared assets and graph references still
+undergo validation. Publishing a graph-backed `.nxrtpackage` or exporting
+ONNX still requires a primary graph.
+
 For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
 The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
 below use a v2 workflow directory.

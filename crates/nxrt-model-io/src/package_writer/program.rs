@@ -33,6 +33,9 @@ pub fn write_loose(product: &Product, path: &Path, mode: WeightExport) -> Result
         product.assets().is_empty(),
         "a loose graph cannot carry auxiliary assets, write a package"
     );
+    let primary = product
+        .primary_id()
+        .context("loose ONNX export requires a graph")?;
     let graph = product
         .single()
         .context("multiple graphs require a package, select a directory or archive")?;
@@ -40,7 +43,7 @@ pub fn write_loose(product: &Product, path: &Path, mode: WeightExport) -> Result
         .metadata()
         .context("supply a checked inference declaration")?
         .declaration();
-    let json = doc.single_graph_json(product.primary_id(), name)?;
+    let json = doc.single_graph_json(primary, name)?;
     let mut model = Model::new(graph.component().graph()).with_weights(graph.weights());
     model
         .metadata
@@ -285,7 +288,11 @@ pub fn write(
         "serialized inference document exceeds the portable limit, reduce the declaration"
     );
     let primary = paths
-        .get(product.primary_id())
+        .get(
+            product
+                .primary_id()
+                .context("package export requires a primary graph")?,
+        )
         .context("assembly lost its primary graph, bind all components")?;
     publish(
         path,
@@ -670,7 +677,7 @@ impl Source {
         let (origin, checked) =
             doc.context("supply an inference sidecar or an embedded declaration")?;
         let primary = match primary {
-            Some(key) => key.to_owned(),
+            Some(key) => Some(key),
             None => {
                 let mut candidates =
                     checked
@@ -683,32 +690,22 @@ impl Source {
                                     .as_ref()
                                     .is_none_or(|file| root.join(graph) == *file) =>
                             {
-                                Some(key)
+                                Some(key.as_str())
                             }
                             _ => None,
                         });
-                let key = candidates
-                    .next()
-                    .context("no graph matches the selected artifact, check the component paths")?;
+                let key = candidates.next();
+                ensure!(
+                    key.is_some() || selected.is_none(),
+                    "no graph matches the selected artifact, check the component paths"
+                );
                 ensure!(
                     candidates.next().is_none(),
                     "multiple graphs match this package, select a primary component explicitly with program::open"
                 );
-                key.clone()
+                key
             }
         };
-        let primary = primary.as_str();
-        let Some(Component::Graph { graph, .. }) = checked.document().components.get(primary)
-        else {
-            bail!("select a declared primary graph component, got {primary}")
-        };
-        if let Some(file) = selected {
-            ensure!(
-                root.join(graph) == file,
-                "primary component {primary} points to {graph}, expected {}",
-                file.display()
-            )
-        }
         let mut load = |key: &str, name: &str| -> Result<_> {
             let file = root.join(name);
             let mut props = vec![];
@@ -725,19 +722,35 @@ impl Source {
             }
             Ok(graph)
         };
-        let (g, w) = match first {
-            Some(pair) => pair,
-            None => load(primary, graph)?,
-        };
-        let mut assembly = ModelAssembly::new(primary, ComponentArtifact::from_graph(g), w);
-        for (key, c) in &checked.document().components {
-            if key != primary
-                && let Component::Graph { graph, .. } = c
-            {
-                let (g, w) = load(key, graph)?;
-                assembly = assembly.component(key, ComponentArtifact::from_graph(g), w)?;
+        let mut assembly = if let Some(primary) = primary {
+            let Some(Component::Graph { graph, .. }) = checked.document().components.get(primary)
+            else {
+                bail!("select a declared primary graph component, got {primary}")
+            };
+            if let Some(file) = selected {
+                ensure!(
+                    root.join(graph) == file,
+                    "primary component {primary} points to {graph}, expected {}",
+                    file.display()
+                );
             }
-        }
+            let (g, w) = match first {
+                Some(pair) => pair,
+                None => load(primary, graph)?,
+            };
+            let mut assembly = ModelAssembly::new(primary, ComponentArtifact::from_graph(g), w);
+            for (key, c) in &checked.document().components {
+                if key != primary
+                    && let Component::Graph { graph, .. } = c
+                {
+                    let (g, w) = load(key, graph)?;
+                    assembly = assembly.component(key, ComponentArtifact::from_graph(g), w)?;
+                }
+            }
+            assembly
+        } else {
+            ModelAssembly::graphless()
+        };
         // One read and one charge per package member, including explicit
         // requests shared with a contract on another public entry.
         let mut names = checked
@@ -786,6 +799,47 @@ mod tests {
     use nxrt_ir::{DataType, Graph, Node, NodeId};
     use nxrt_mobius::assembly::program::direct_program;
     use std::sync::Arc;
+
+    #[test]
+    fn graphless_program_preserves_admission_and_selection() -> Result<()> {
+        let root = tempfile::tempdir()?;
+        let path = root.path();
+        let sidecar = path.join("inference_metadata.json");
+        let mut doc = serde_json::json!({"schema_version":"v3","programs":{"echo":{
+            "inputs":{"x":{"dtype":"int64","shape":[1]}},
+            "outputs":{"y":{"dtype":"int64","shape":[1]}},
+            "body":[{"emit":{"output":"y","value":"x"}}]
+        }}});
+        fs::write(&sidecar, serde_json::to_vec(&doc)?)?;
+        fs::write(path.join("note.txt"), b"abc")?;
+        let inspect = || {
+            Inspection::discover(path, Limits::default(), &Default::default())?
+                .context("missing graphless declaration")
+        };
+        assert!(inspect()?.prepare(Some("absent"), &[], 0, None).is_err());
+        assert!(inspect()?.prepare(None, &["note.txt"], 2, None).is_err());
+        let product = inspect()?.prepare(None, &["note.txt"], 3, None)?;
+        assert_eq!(product.primary_id(), None);
+        assert_eq!(product.components().count(), 0);
+        assert!(product.single().is_none());
+        assert!(product.component("echo").is_none());
+        assert_eq!(product.assets()["note.txt"].len(), 3);
+        let bare = inspect()?.prepare(None, &[], 0, None)?;
+        assert!(write_loose(&bare, &path.join("empty.onnx"), WeightExport::External).is_err());
+        assert!(
+            write(
+                &bare,
+                &path.join("empty.nxrtpackage"),
+                ModelFormat::Binary,
+                WeightExport::External
+            )
+            .is_err()
+        );
+        doc["components"] = serde_json::json!({"missing":{"graph":"missing.onnx"}});
+        fs::write(sidecar, serde_json::to_vec(&doc)?)?;
+        assert!(inspect()?.prepare(None, &[], 0, None).is_err());
+        Ok(())
+    }
 
     fn graph(size: usize) -> Graph {
         let mut g = Graph::new();
@@ -840,7 +894,7 @@ mod tests {
                 assert!(!json.contains("before.onnx"));
             }
             let loaded = open_unambiguous(&path, Limits::default(), &Default::default())?;
-            assert_eq!(loaded.primary_id(), "unique");
+            assert_eq!(loaded.primary_id(), Some("unique"));
             loaded.metadata().unwrap().program("run")?;
         }
         let many = fixture()?;
@@ -1034,14 +1088,14 @@ mod tests {
                         .contains("multiple graphs")
                 );
             } else {
-                assert_eq!(inferred?.primary_id(), "z");
+                assert_eq!(inferred?.primary_id(), Some("z"));
             }
             let actual = load("assets/item.txt", 1)?;
             assert_eq!(&actual.assets()["assets/item.txt"][..], &[7]);
             assert!(load("assets/item.txt", 0).is_err());
             assert!(load("../escaped", 1).is_err());
             assert!(load("missing", 1).is_err());
-            assert_eq!(actual.primary_id(), "z");
+            assert_eq!(actual.primary_id(), Some("z"));
             let resolved = actual.metadata().unwrap();
             assert_eq!(
                 resolved.declaration().document().default.as_deref(),
@@ -1075,7 +1129,7 @@ mod tests {
         read(&path, "z")?;
         assert_eq!(
             open_unambiguous(&path, Limits::default(), &Default::default())?.primary_id(),
-            "z"
+            Some("z")
         );
         let side = tmp.path().join("inference_metadata.json");
         fs::write(&side, serde_json::to_string_pretty(&doc)?)?;

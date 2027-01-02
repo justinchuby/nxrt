@@ -43,11 +43,12 @@ impl<W> ModelComponent<W> {
 }
 
 enum Components<W> {
+    Graphless,
     Single(String, Box<ModelComponent<W>>),
     Multiple(String, BTreeMap<String, ModelComponent<W>>),
 }
 
-/// A final graph (or a named set of components), admitted backing and one
+/// Zero or more final graphs, admitted backing and one
 /// canonical metadata contract. Materializers consume or borrow this product.
 pub struct ModelArtifact<W, M = InferenceMetadata> {
     components: Components<W>,
@@ -57,21 +58,23 @@ pub struct ModelArtifact<W, M = InferenceMetadata> {
 
 impl<W, M> ModelArtifact<W, M> {
     /// Component supplied to ModelAssembly::new, independent of registry ordering.
-    pub fn primary_id(&self) -> &str {
+    pub fn primary_id(&self) -> Option<&str> {
         match &self.components {
-            Components::Single(name, _) | Components::Multiple(name, _) => name,
+            Components::Graphless => None,
+            Components::Single(name, _) | Components::Multiple(name, _) => Some(name),
         }
     }
 
     pub fn single(&self) -> Option<&ModelComponent<W>> {
         match &self.components {
             Components::Single(_, component) => Some(component),
-            Components::Multiple(..) => None,
+            Components::Graphless | Components::Multiple(..) => None,
         }
     }
 
     pub fn component(&self, id: &str) -> Option<&ModelComponent<W>> {
         match &self.components {
+            Components::Graphless => None,
             Components::Single(name, component) => (name == id).then_some(component),
             Components::Multiple(_, components) => components.get(id),
         }
@@ -79,6 +82,7 @@ impl<W, M> ModelArtifact<W, M> {
 
     pub fn components(&self) -> impl Iterator<Item = (&str, &ModelComponent<W>)> {
         let (single, multiple) = match &self.components {
+            Components::Graphless => (None, None),
             Components::Single(name, component) => {
                 (Some((name.as_str(), component.as_ref())), None)
             }
@@ -121,6 +125,16 @@ pub struct ModelAssembly<W> {
 }
 
 impl<W: InitializerResolver> ModelAssembly<W> {
+    /// Start a V3 program that needs no graph. Assets and host components
+    /// still go through the same admission and signature checks.
+    pub fn graphless() -> Self {
+        Self {
+            components: Components::Graphless,
+            metadata: None,
+            assets: BTreeMap::new(),
+        }
+    }
+
     pub fn new(name: impl Into<String>, component: ComponentArtifact, weights: Arc<W>) -> Self {
         Self {
             components: Components::Single(
@@ -141,6 +155,9 @@ impl<W: InitializerResolver> ModelAssembly<W> {
         let name = name.into();
         let entry = ModelComponent { component, weights };
         self.components = match self.components {
+            Components::Graphless => {
+                return Err(invalid("use ModelAssembly::new to supply a primary graph"));
+            }
             Components::Single(first, original) if first != name => Components::Multiple(
                 first.clone(),
                 BTreeMap::from([(first, *original), (name, entry)]),
@@ -228,6 +245,9 @@ impl<W: InitializerResolver> ModelAssembly<W> {
             Ok(metadata)
         };
         let metadata = match &components {
+            Components::Graphless => {
+                return Err(invalid("use finish_program for a graphless assembly"));
+            }
             Components::Single(name, component) => finish(&[(name, component)])?,
             Components::Multiple(_, components) => finish(
                 &components
