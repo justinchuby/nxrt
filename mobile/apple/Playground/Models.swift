@@ -1674,6 +1674,11 @@ private struct WorkflowEditor: View {
   @State private var edits: [String: String] = [:]
   @State private var result = ""
 
+  private var estimate: EditorPayload {
+    do { return EditorPayload(payload: try form.payload(edits, sizes, media: media, outputs: requested)) }
+    catch { return EditorPayload(error: error.localizedDescription) }
+  }
+
   var body: some View {
     DisclosureGroup("Tensor workflow · \(descriptor.entry ?? "Default") · \(descriptor.contract)") {
       Text("Enter comma-separated values. Blank required inputs use zeros. Blank optional inputs use package defaults.")
@@ -1720,9 +1725,11 @@ private struct WorkflowEditor: View {
           Text("Output · " + label).font(.caption)
         }
       }
+      let payload = estimate
+      Text(payload.summary).font(.footnote).accessibilityIdentifier("workflowPayload")
       if requested.isEmpty { Text("Select at least one output.").font(.footnote) }
       Button("Run tensor workflow") { start { try await run() } }
-        .disabled(requested.isEmpty)
+        .disabled(requested.isEmpty || payload.blocked)
       if !result.isEmpty {
         Text(result).font(.system(.footnote, design: .monospaced))
           .textSelection(.enabled).accessibilityIdentifier("workflowResult")

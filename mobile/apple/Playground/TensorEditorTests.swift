@@ -50,6 +50,9 @@ final class TensorEditorTests: XCTestCase {
       XCTAssertThrowsError(try form.feeds([:], [.symbol("samples"): "2"], media: both))
       let second = try form.feeds([:], form.bindings(both), media: both)
       XCTAssertEqual(second["mask"]?.shape, pcm.shape)
+      let estimate = try form.payload([:], form.bindings(both), media: both, outputs: ["wave"])
+      XCTAssertEqual(estimate.inputBytes, Int64(second.values.reduce(0) { $0 + $1.bytes.count }))
+      XCTAssertEqual(estimate.outputBytes, Int64(pcm.bytes.count))
       let wave = try await model.run(second, outputs: ["preview", "wave"])
       XCTAssertEqual(wave["preview"]?.bytes, photo.rgb.bytes)
       XCTAssertEqual(wave["wave"]?.bytes, pcm.bytes)
@@ -121,6 +124,29 @@ final class TensorEditorTests: XCTestCase {
     let input = try form.feeds([:], [.symbol("samples"): "2"], media: ["a": first])
     XCTAssertEqual(input["a"]?.bytes, first.bytes)
     XCTAssertNil(input["b"])
+  }
+
+  func testWorkflowEstimate() throws {
+    let source = #"""
+    {"inputs":{"x":{"dtype":"int64","shape":["batch","Any"]},
+               "optional":{"dtype":"float32","shape":["extra"],"required":false}},
+     "outputs":{"y":{"dtype":"float32","shape":["batch",2]},
+                "z":{"dtype":"float32","shape":["extra"]},
+                "unknown":{"dtype":"float32","shape":["Any"]},
+                "huge":{"dtype":"float64","shape":[9223372036854775807]}}}
+    """#
+    let form = WorkflowForm(ports: try JSONDecoder().decode(Model.Descriptor.TensorPorts.self, from: Data(source.utf8)))
+    let sizes: [WorkflowForm.Axis: String] = [.symbol("batch"): "3", .independent("x", 1): "5"]
+    let first = try form.payload([:], sizes, media: [:], outputs: ["y"])
+    XCTAssertEqual(first.inputBytes, 120)
+    XCTAssertEqual(first.outputBytes, 24)
+    for key in ["z", "unknown", "huge"] {
+      XCTAssertNil(try form.payload([:], sizes, media: [:], outputs: [key]).outputBytes)
+    }
+    let extra = try form.payload(["optional": "0"], sizes, media: [:], outputs: ["z"])
+    XCTAssertEqual(extra.inputBytes, 124)
+    XCTAssertEqual(extra.outputBytes, 4)
+    XCTAssertThrowsError(try form.payload([:], [.symbol("batch"): "1000001"], media: [:], outputs: []))
   }
 
   func testWorkflowInputs() throws {

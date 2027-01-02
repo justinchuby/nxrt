@@ -189,7 +189,10 @@ internal fun editorPayload(signature: ModelSignature, dimensions: Map<Long, Stri
         (dimensions[id] ?: "1").toLongOrNull()?.takeIf { it in 0..editorLimit }
             ?: return EditorPayload("Enter an integer from 0 to 1000000 for size s${-id}.", true)
     }
-    val payload = signature.tensorPayload(sizes)
+    return editorPayload(signature.tensorPayload(sizes))
+}
+
+internal fun editorPayload(payload: TensorPayload): EditorPayload {
     fun display(bytes: Long?) = bytes?.let { "$it B" } ?: "unknown"
     val estimate = "Estimated tensors · inputs ${display(payload.inputBytes)} · outputs ${display(payload.outputBytes)}"
     var remaining = editorLimit
@@ -251,15 +254,17 @@ internal class WorkflowForm(val ports: Model.TensorPorts) {
         return sizes
     }
 
-    fun feeds(edits: Map<String, String>, sizes: Map<Axis, String>, media: Map<String, Tensor> = emptyMap()): Map<String, Tensor> {
+    private data class Input(val name: String, val type: EditorType, val shape: LongArray, val count: Int)
+
+    private fun plan(edits: Map<String, String>, sizes: Map<Axis, String>, media: Map<String, Tensor>): List<Input> {
         var remaining = editorLimit
-        val result = mutableMapOf<String, Tensor>()
+        val result = mutableListOf<Input>()
         for ((name, port) in ports.inputs.toSortedMap()) {
             val text = edits[name].orEmpty()
             val attached = media[name]
             if (attached == null && port.required == false && text.isBlank()) continue
             val type = EditorType.entries.firstOrNull { it.name.lowercase() == port.dtype }
-                ?: error("The editor cannot supply $name as ${port.dtype}. Choose another workflow or use the SDK.")
+                ?: throw IllegalArgumentException("The editor cannot supply $name as ${port.dtype}. Choose another workflow or use the SDK.")
             var count = 1L
             val shape = LongArray(port.shape.size) { i ->
                 val dim = port.shape[i]
@@ -273,13 +278,45 @@ internal class WorkflowForm(val ports: Model.TensorPorts) {
             }
             require(count <= remaining) { "Reduce workflow inputs to one million elements in total." }
             remaining -= count
-            result[name] = if (attached != null) {
+            if (attached != null) {
                 require(attached.shape.contentEquals(shape) && attached.dtype == type.dtype) {
                     "Sizes changed for $name. Restore the attached shape or remove media."
                 }
-                attached
-            } else Tensor(type.dtype, shape, type.parse(text, count.toInt(), name))
+            }
+            result += Input(name, type, shape, count.toInt())
         }
         return result
+    }
+
+    fun payload(edits: Map<String, String>, sizes: Map<Axis, String>, media: Map<String, Tensor>,
+                outputs: List<String>): TensorPayload {
+        val inputs = plan(edits, sizes, media)
+        val symbols = mutableMapOf<String, Long>()
+        for (input in inputs) {
+            ports.inputs.getValue(input.name).shape.forEachIndexed { i, dim ->
+                if (dim is Model.Dimension.Symbol) symbols[dim.name] = input.shape[i]
+            }
+        }
+        // Output-only extents have no binding. Never apply the editor's input default to them.
+        val selected = outputs.map { name ->
+            val port = requireNotNull(ports.outputs[name]) { "Choose an output declared by this workflow." }
+            val shape = LongArray(port.shape.size) { i ->
+                when (val dim = port.shape[i]) {
+                    is Model.Dimension.Fixed -> dim.size
+                    is Model.Dimension.Symbol -> symbols[dim.name] ?: -1L
+                    Model.Dimension.Any -> -1L
+                }
+            }
+            val type = EditorType.entries.firstOrNull { it.name.lowercase() == port.dtype }
+            ModelPort(name, type?.dtype ?: 0, shape)
+        }
+        val feeds = inputs.map { ModelPort(it.name, it.type.dtype, it.shape) }
+        return ModelSignature(feeds, selected).tensorPayload()
+    }
+
+    fun feeds(edits: Map<String, String>, sizes: Map<Axis, String>, media: Map<String, Tensor> = emptyMap()): Map<String, Tensor> {
+        return plan(edits, sizes, media).associate { (name, type, shape, count) ->
+            name to (media[name] ?: Tensor(type.dtype, shape, type.parse(edits[name].orEmpty(), count, name)))
+        }
     }
 }

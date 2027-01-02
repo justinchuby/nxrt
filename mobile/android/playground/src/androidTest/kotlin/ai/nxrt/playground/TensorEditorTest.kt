@@ -85,6 +85,32 @@ class TensorEditorTest {
         check(input["a"] === first && "b" !in input)
     }
 
+    @Test fun workflowEstimate() {
+        val batch = Model.Dimension.Symbol("batch")
+        val extra = Model.Dimension.Symbol("extra")
+        val inputs = mapOf(
+            "x" to Model.Port("int64", listOf(batch, Model.Dimension.Any), true),
+            "optional" to Model.Port("float32", listOf(extra), false)
+        )
+        val outputs = mapOf(
+            "y" to Model.Port("float32", listOf(batch, Model.Dimension.Fixed(2)), null),
+            "z" to Model.Port("float32", listOf(extra), null),
+            "unknown" to Model.Port("float32", listOf(Model.Dimension.Any), null),
+            "huge" to Model.Port("float64", listOf(Model.Dimension.Fixed(Long.MAX_VALUE)), null)
+        )
+        val form = WorkflowForm(Model.TensorPorts(inputs, outputs))
+        val sizes = mapOf(WorkflowForm.Axis("batch") to "3", WorkflowForm.Axis("x", 1) to "5")
+        val first = form.payload(emptyMap(), sizes, emptyMap(), listOf("y"))
+        check(first.inputBytes == 120L && first.outputBytes == 24L)
+        for (key in listOf("z", "unknown", "huge")) {
+            check(form.payload(emptyMap(), sizes, emptyMap(), listOf(key)).outputBytes == null)
+        }
+        val supplied = form.payload(mapOf("optional" to "0"), sizes, emptyMap(), listOf("z"))
+        check(supplied.inputBytes == 124L && supplied.outputBytes == 4L)
+        val invalid = mapOf(WorkflowForm.Axis("batch") to "1000001")
+        check(runCatching { form.payload(emptyMap(), invalid, emptyMap(), emptyList()) }.isFailure)
+    }
+
     @Test fun workflowMedia() = kotlinx.coroutines.runBlocking {
         val runner = InstrumentationRegistry.getInstrumentation()
         val root = java.nio.file.Files.createTempDirectory("media").toFile()
@@ -110,6 +136,9 @@ class TensorEditorTest {
                 check(runCatching { form.feeds(emptyMap(), mapOf(WorkflowForm.Axis("samples") to "2"), both) }.isFailure)
                 val second = form.feeds(emptyMap(), form.bindings(both), both)
                 check(second.getValue("mask").shape.contentEquals(pcm.shape))
+                val estimate = form.payload(emptyMap(), form.bindings(both), both, listOf("wave"))
+                check(estimate.inputBytes == second.values.sumOf { it.data.size.toLong() })
+                check(estimate.outputBytes == pcm.data.size.toLong())
                 val wave = model.run(second, listOf("preview", "wave"))
                 check(wave.getValue("preview").data.contentEquals(photo.data))
                 check(wave.getValue("wave").data.contentEquals(pcm.data))
