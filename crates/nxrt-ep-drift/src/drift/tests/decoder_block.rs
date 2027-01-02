@@ -787,6 +787,7 @@ use packed_rows::*;
 
 mod attention;
 
+mod finite;
 mod gated_projection;
 use gated_projection::*;
 

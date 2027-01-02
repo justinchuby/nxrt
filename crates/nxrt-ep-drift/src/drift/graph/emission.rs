@@ -153,6 +153,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Routed(op) => self.swi_glu_router(call, op, selected),
                     fixed::Kernel::Gated(op) => self.gated_norm(call, op, selected),
                     fixed::Kernel::Permuted(op) => self.permuted_gate(op, selected),
+                    fixed::Kernel::NonFinite(op) => self.non_finite(op, selected),
                     fixed::Kernel::Snake(op) => self.snake(op, selected),
                     fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
                 }

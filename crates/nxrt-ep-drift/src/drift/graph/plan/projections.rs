@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct Candidates {
     pub(super) direct_filters: HashMap<NodeId, ValueId>,
 
+    pub(super) finite_checks: HashMap<NodeId, finite::AnyNonFinite>,
     pub(super) snakes: HashMap<NodeId, snake::Snake>,
     pub(super) l2_normalizations: HashMap<NodeId, fixed::SumSquares>,
     pub(super) direct_matmuls: HashMap<NodeId, ValueId>,
@@ -26,6 +27,31 @@ impl Discovery<'_> {
     ) -> Result<()> {
         let graph = self.layout.graph;
         let subgroup = self.layout.subgroup;
+        if subgroup
+            && crate::drift::builder::supports_x(device_info, 32)
+            && graph.nodes().values().any(|n| n.op_type == "ReduceMax")
+        {
+            for matched in self
+                .layout
+                .matcher
+                .find_matches(&finite::PATTERN, closed_options())
+                .map_err(|e| invalid(format!("matching finite checks: {e}")))?
+            {
+                let Some((root, op)) = finite::recognize(graph, &matched) else {
+                    continue;
+                };
+                if admit!(
+                    DriftAnyNonFinite,
+                    api,
+                    self.layout.selection,
+                    self.layout.skipped_views,
+                    root,
+                    matched.nodes().iter().copied().filter(|&id| id != root)
+                ) {
+                    self.projection.finite_checks.insert(root, op);
+                }
+            }
+        }
         if graph.nodes().values().any(|n| n.op_type == "Sin") {
             for matched in self
                 .layout

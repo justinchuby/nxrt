@@ -287,6 +287,19 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
+    pub(super) fn non_finite(&mut self, op: finite::AnyNonFinite, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.x)?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let parallel = self.plan.subgroup
+            && crate::drift::builder::supports_x(self.device_info, 32)
+            && (selected || dispatch!(DriftAnyNonFinite, api));
+        let result = finite::emit(&mut self.builder, &x, tensor(graph, op.output)?, parallel)?;
+        self.inputs.values.insert(op.output, result);
+        Ok(())
+    }
+
     pub(super) fn snake(&mut self, op: snake::Snake, selected: bool) -> Result<()> {
         let graph = self.revision.graph();
         let [x, a, b] = [op.x, op.alpha, op.gain]

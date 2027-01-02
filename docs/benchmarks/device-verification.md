@@ -1932,3 +1932,42 @@ shared storage to restore the earlier 128-lane sum order measured
 159.92. It reproduced all 12 pre-change ordinary Thinking sequences,
 including seed 49, at 150.61 tok/s. These experiments leave the
 production writeback unchanged.
+
+### Tile private non-finite checks
+
+Drift can check a row for infinities and NaNs without writing an
+absolute value, two Boolean masks and a cast across the entire row.
+For a private FP32 comparison against the maximum finite magnitude,
+each subgroup checks 256 values by their unsigned magnitude bits.
+A 248,320-element row now produces 970 partial flags before the final
+maximum. A different threshold, an observable mask or an incomplete
+tile keeps the source operations. The sampler and its precision are
+unchanged.
+
+Repeat the [sampling comparison](qwen4-sampling.md#reproduce-the-comparison)
+with the preceding section's settings and its scalar broadcast build
+(`cec8062eb`) as control. Use seeds 42–53 and 96 tokens on M5 Ultra.
+Rates exclude the first token. Total latency includes prefill and
+completion. Each cell gives the median of 12 Function requests.
+
+| Profile | Decode | tok/s before → after | Total ms before → after | Faster seeds |
+| --- | --- | ---: | ---: | ---: |
+| Thinking | Ordinary | 151.92 → 152.27 | 722.63 → 719.31 | 9/12 |
+| Non-thinking | Ordinary | 150.61 → 151.21 | 728.54 → 724.52 | 12/12 |
+| Thinking | MTP | 165.65 → 167.10 | 680.76 → 675.35 | 12/12 |
+| Non-thinking | MTP | 151.78 → 153.67 | 734.44 → 726.76 | 12/12 |
+
+All 48 pairs matched token IDs, publication sizes and counters.
+With the preceding eight-token Non-thinking timing protocol, the
+median for 72 two-step calls fell from 11.814 to 11.780 ms while p95
+rose from 12.113 to 12.155 ms. Dispatches fell from 1,197 to 1,187.
+The 24 final single steps used 599 instead of 604 dispatches at an
+unchanged median of 5.927 ms. Prefill stayed at 1,826 dispatches.
+These separate runs show fewer dispatches and small throughput
+differences, with no consistent tail latency improvement.
+
+On the separate greedy capital prompt (context 128, 96 tokens),
+ordinary throughput measured 159.98 → 160.34 tok/s and Q8_0 draft-head
+MTP measured 212.01 → 213.44 tok/s. Both pairs preserved IDs, boundaries
+and counters, with 64 of 86 proposals accepted for MTP. Greedy uses
+a different graph, so its rate changes do not isolate this fusion.
