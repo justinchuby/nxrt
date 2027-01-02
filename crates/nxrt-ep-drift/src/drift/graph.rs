@@ -67,6 +67,7 @@ mod half_rms;
 mod math29;
 mod overlap;
 pub(crate) use math29::split::wire::FuseSplitGlu;
+mod finite;
 pub(crate) mod prefix;
 mod row_layer;
 mod snake;
