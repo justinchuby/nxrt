@@ -735,6 +735,9 @@ pub(super) fn fast_q4k_swiglu(
       uint bits = (group_best & 0x80000000u) != 0u ? group_best ^ 0x80000000u : ~group_best;
       chosen[rank] = ucl::Reinterpret<uint, float>(bits);
       indices[rank] = winner;
+      // Only the writer of the route table needs every rank. All other
+      // groups stop at their own expert, uniformly across the subgroup.
+      if (rank == row && (row != 0 || ucl::GetGroupId<2>() != 0)) break;
     }}
     if (lane == 0) {{
       tg_expert = indices[row];

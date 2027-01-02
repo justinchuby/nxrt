@@ -649,12 +649,15 @@ fn check_conv_la_gated_rms(permuted: bool, device: Option<Device>) -> anyhow::Re
 fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
     check_router_packed_grouped(Some(metal_device()?), 4, false)?;
     check_router_packed_grouped(Some(metal_device()?), 8, false)?;
-    check_router_packed_grouped(Some(metal_device()?), 8, true)
+    check_router_packed_grouped(Some(metal_device()?), 8, true)?;
+    check_router_packed_grouped(Some(metal_device()?), 16, false)?;
+    check_router_packed_grouped(Some(metal_device()?), 16, true)
 }
 
 #[test]
 fn topk_router_fuses_into_q4k_experts_only_for_private_routes() -> anyhow::Result<()> {
-    check_router_packed_grouped(None, 4, false)
+    check_router_packed_grouped(None, 4, false)?;
+    check_router_packed_grouped(None, 16, false)
 }
 
 fn check_router_packed_grouped(

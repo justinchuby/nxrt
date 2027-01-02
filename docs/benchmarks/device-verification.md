@@ -1474,3 +1474,48 @@ Two other ordinary greedy variants also stayed out. Removing a
 single-row projection barrier gave 153.26 tok/s versus 153.12 with
 overlapping interquartile ranges. Giving four subgroups the work of
 eight in the expert down projection measured 152.75 tok/s.
+
+### Stop routing after the requested rank
+
+Repeat the [ordinary router comparison](#single-row-router-fusion-ablation)
+with the release plugin from the [chat sweep](qwen4-sampling.md#chat-sampling-after-short-projection-and-stream-fusions)
+as the control. On M5 Ultra, the first workgroup of the first expert
+still selects all ranks and publishes normalized coefficients and IDs.
+The other groups can stop after finding the expert they project.
+For eight routes that cuts the average number of rank searches from
+eight to about 4.5 per group, excluding the one table writer.
+
+| Ordinary greedy | Function tok/s | Interquartile range | Total ms |
+| --- | ---: | ---: | ---: |
+| Full selection | 152.96 | 152.49–153.09 | 670.62 |
+| Full selection repeat | 152.50 | 151.97–152.55 | 672.95 |
+| Early stop | 154.28 | 153.96–154.35 | 666.02 |
+| Early stop repeat | 154.08 | 153.99–154.19 | 666.05 |
+| Early stop with wider mixture admission | 153.72 | 153.68–153.81 | 667.07 |
+
+Each row uses 12 warm Function samples. The first two early-stop runs
+preceded the staging change for mixtures with more than eight routes.
+All greedy runs matched tokens, publication boundaries and counters.
+Selecting experts independently in each subgroup to avoid a barrier
+measured 152.73 tok/s. Storing the winner separately and breaking
+before updating the key array measured 153.59 tok/s.
+
+Greedy connected MTP cap three went from 186.11 to 186.56 tok/s
+(559.63 to 558.36 ms total), with the same 64 acceptances from
+86 proposals and 30 verification calls. These small differences
+come from separate processes on one prompt.
+
+Use the same ordinary loop and the two recommended sampling policies
+with seeds 42–53. All 24 pairs reproduced IDs and publication sizes.
+The earlier prototype measured 145.28 and 143.34 tok/s respectively,
+winning 8 and 4 seeds. Differences of a few tenths of a token per
+second varied between processes.
+
+| Final build | Function tok/s before → after | Total ms before → after | Faster seeds |
+| --- | ---: | ---: | ---: |
+| Thinking | 145.06 → 145.60 | 750.17 → 747.84 | 11/12 |
+| Non-thinking | 143.44 → 143.83 | 758.41 → 756.18 | 10/12 |
+
+Applying the nibble masks to whole Q4_K words before converting them
+to byte vectors measured 153.75 tok/s (153.66–153.86) on ordinary
+greedy. This overlaps the final build's range. Keep the byte masks.
