@@ -55,11 +55,11 @@ impl DecoderRunner {
             let views = &selection.descriptor().generation;
             let candidates = views.iter()
                 .filter_map(|(name, view)| {
-                    matches!(view, super::GenerationView::NeedsPreparation { .. }).then_some(name)
+                    matches!(view, super::GenerationView::NeedsPreparation { rgb: None, .. }).then_some(name)
                 })
                 .collect::<Vec<_>>();
             let [name] = candidates.as_slice() else {
-                anyhow::bail!("default program {entry:?} needs one available generation interface, select a named token stream explicitly for multiple views: {views:?}");
+                anyhow::bail!("default program {entry:?} needs one available text-only generation interface, select a named token stream for multiple views or image input: {views:?}");
             };
             let interface = (*name).clone();
             let mut model = selection.prepare_tensors()?;
