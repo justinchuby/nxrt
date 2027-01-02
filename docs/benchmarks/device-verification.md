@@ -3410,3 +3410,83 @@ Repeat off back to back with a fresh control and then the candidate.
 The medians were 131.10 and 131.64 tok/s with matching results.
 The measured gain is local to the ranking range. These data do
 not establish an end-to-end speedup.
+
+### Merge a short run across a TopK sorting boundary
+
+Use the same M5 Ultra, Q4_K_M target, BF16 drafts, 4K Python prompt,
+capacity 4,224 and seven-token diagnostic as in the preceding experiment.
+Start with the selected plugin from `e0b8e6878`. Keep two proposals
+and disable adaptive depth and the device loop for GPU range timing.
+
+The number of scores preceding the constant suffix changes during
+generation. Even a single additional score after 1,024 used to grow
+the workgroup sort to 2,048 slots. Instead, if K fits the complete
+power-of-two block and there are at most 32 extra scores, sort that
+block and insert the extras by rank. Only the first K entries of the
+sorted block can still win. Each extra follows all equal scores in the
+sorted block and all earlier extras tied with it. The upper half of
+the index buffer can store the winning slots because the unsorted
+extras retain their original positions.
+
+| Variant | First verification µs | Second verification µs |
+| --- | ---: | ---: |
+| Previous sorted keys | 14 | 23 |
+| Separate rank buffer | 14.5 | 16 |
+| Reuse the upper half of the index buffer | 15 | 15.5 |
+| Compare ties by slot, final build | 15 | 16 |
+
+These medians cover six calls per column at the last large TopK
+range. The final kernel trades one microsecond on the first call
+for seven on the second. It uses the same threadgroup storage
+and device requirements as the control.
+
+For the longer diagnostic increase output length to 128 and use
+seed 42. Include one warmup pair and one measured pair. Each of
+the four requests performed 55 verifications with a fixed proposal
+cap of two. They accepted 72 of 109 proposals. Compare the same
+range for each verification position over 220 calls per plugin.
+
+| Verification positions, one-based | Control median µs | New median µs |
+| --- | ---: | ---: |
+| 1 | 14 | 15 |
+| 2–14 | 22 | 16 |
+| 15–28 | 22 | 17 |
+| 29–42 | 22 | 17 |
+| 43–55 | 22 | 18 |
+| All 220 calls | 22 | 17 |
+
+The p95 for that range went from 23 to 19 µs. The full instrumented
+target median moved from 10.476 to 10.526 ms and the single draft
+median from 1.541 to 1.544 ms. Timing individual dispatch ranges
+changes scheduling. The improvement was specific to the ranking
+kernel and did not establish a faster target graph.
+
+For throughput disable Metal timing, restore adaptive depth and
+set the device loop limit to two. Run one plugin at a time with
+a warmup pair and two more Function and Inline pairs using seeds
+42 and 43. Use 128 greedy outputs, first MTP with a cap of two,
+then ordinary, candidate before control. A separate trial with
+both MTP engines resident was stopped during warmup after more
+than two minutes with no measured pair. It contributes no samples.
+
+| Mode | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Ordinary | 118.54 → 117.86 | 1,766 → 1,813 | 2,839 → 2,891 |
+| Adaptive MTP | 147.80 → 139.78 | 1,837 → 1,891 | 2,698 → 2,798 |
+| Adaptive MTP, candidate repeat | 147.80 → 145.76 | 1,837 → 1,852 | 2,698 → 2,724 |
+| Adaptive MTP, consecutive control and candidate repeat | 146.00 → 147.49 | 1,857 → 1,846 | 2,729 → 2,707 |
+
+Across these adaptive comparisons both plugins returned 128 identical
+IDs with the same publication boundaries and accepted 69 of 104
+proposals. Repeating the control and candidate in succession reversed
+the direction of the throughput change. The measurements establish
+a lower cost for the ranking range over the long run. They do not
+establish an end-to-end throughput improvement.
+
+Repeat the preceding chat high and off protocol with the new plugin.
+All three seeds matched token IDs, publication boundaries and
+acceptance statistics for each profile. High measured 147.90 tok/s
+and off measured 124.61 tok/s, compared to 149.28 and 131.64 in
+the previous run. These short prompts do not exercise the same
+4K sorting boundary. The separate runs leave the chat throughput
+effect unresolved.
