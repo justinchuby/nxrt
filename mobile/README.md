@@ -497,6 +497,19 @@ Swift or `model.prepareSynthesis(descriptor.entry)` in Kotlin. Omitting the
 entry selects the default voice when unambiguous. Rust handles character
 normalization and vocabulary lookup.
 
+The downloaded MMS example uses the same capability view and playback path.
+Inspection takes a ModelStore lease, resolves the single synthesis descriptor
+and closes the model before the user types. Synthesis reopens the installation
+under the run lease. The example supplies its initial phrase and license
+notice. Input limits come from the active descriptor. The bundled example
+allows 100 UTF-8 bytes while the named fixture below allows 24.
+
+To exercise the downloaded model offline, copy the pinned graph and
+vocabulary to `catalog/mms.onnx` and `catalog/vocab.json` in the simulator
+app cache. Run `DownloadTests/testExampleVoice` on iOS or
+`PlaygroundTest#exampleVoice` with `-e catalog true` on Android. Both tests
+check the descriptor and require audible mono samples without starting playback.
+
 To reproduce the package UI tests, run
 `python3 mobile/native/synthesis_fixture.py DIR` with the catalog MMS
 `model.onnx` and `vocab.json` in DIR. This checks the pinned hashes and writes

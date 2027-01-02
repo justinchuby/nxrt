@@ -486,6 +486,29 @@ final class DownloadTests: XCTestCase {
                    "Waveform shape \(waveform.samples.shape), count \(samples.count), peak \(peak)")
   }
 
+  @MainActor
+  func testExampleVoice() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("catalog")
+    let graph = root.appendingPathComponent("mms.onnx")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: graph.path), "Stage MMS and vocab.json.")
+    let voice = try XCTUnwrap(Examples(for: .voice).voice)
+    let pins = ModelStore.destination(in: URL.temporaryDirectory)
+    try FileManager.default.createDirectory(at: pins, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: pins) }
+    try FileManager.default.linkItem(at: graph, to: voice.model.file(in: pins))
+    try FileManager.default.linkItem(at: root.appendingPathComponent("vocab.json"), to: voice.vocab.file(in: pins))
+    let host = try ConcurrencyLimiter(limit: 1)
+    let descriptor = try await voice.inspect(root: pins, admission: host)
+    let capability = try XCTUnwrap(descriptor.synthesis)
+    XCTAssertEqual(capability.maxUTF8Bytes, 100)
+    XCTAssertEqual(capability.sampleRate, 16000)
+    XCTAssertTrue(capability.lowercaseASCII)
+    XCTAssertTrue(capability.alphabet.contains("a"))
+    let clip = try await voice.render(root: pins, admission: host, text: "HelLo, world!")
+    XCTAssertEqual(clip.rate, Int(capability.sampleRate))
+    XCTAssertFalse(clip.samples.isEmpty)
+  }
+
   func testOptionalExamples() throws {
     func read(_ name: String) throws -> Data {
       try Data(contentsOf: Speech.resource(name + ".json"))
