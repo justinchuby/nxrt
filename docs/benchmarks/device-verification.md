@@ -1633,3 +1633,43 @@ Throughput improved in 12 of 12 Thinking pairs and 8 of 12
 Non-thinking pairs. Token IDs, publication boundaries and counters
 matched the control. The small Non-thinking difference warrants
 remeasurement on other prompts.
+
+### Copy independent recurrent planes in parallel
+
+Repeat the preceding M5 Ultra connected cap-three runs, keeping the
+77038ecb2 Drift plugin fixed. Use the earlier CLI as control. An
+eight-second CPU sample during warm greedy completion caught 163
+samples inside the serial recurrent trajectory copy. This happens
+on partial acceptance when the live state must move to an earlier
+row. A separate Q4_K experiment grouping two adjacent output slices
+per gate workgroup left three-row GPU time at 9.284 ms. Keep the
+existing gate.
+
+Before changing any recurrent plane, borrow the accepted rows and
+check the exclusive destinations. Keep the shared buffers and copy
+the FP32 bytes directly. Use the existing CPU task runtime with a
+minimum grain of 4 MiB based on the smallest plane. Small batches,
+nested calls and single-worker execution stay serial. All copies
+finish before state publication. This still moves data through the
+CPU and does not affect ordinary decoding.
+
+A prototype using four scoped threads gave 187.78 tok/s. Reuse the
+runtime's worker budget to avoid creating threads per commit. Compare
+the default with a separate process using `NXRT_CPU_TASK_THREADS=1`
+on the same updated executable. This setting applies process-wide.
+
+| Connected MTP | Control tok/s | Parallel tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 186.20 | 187.69 | 49.32 → 49.06 | 559.43 → 555.33 |
+| Thinking | 148.24 | 149.28 | 108.26 → 108.55 | 749.41 → 744.98 |
+| Non-thinking | 132.72 | 134.86 | 109.80 → 109.76 | 825.46 → 814.42 |
+
+Each of the 24 paired chat runs improved throughput. Median paired
+total savings were 4.39 ms for Thinking and 9.86 ms for Non-thinking.
+Token IDs, publication boundaries and acceptance counts matched
+throughout. These are 96-token requests on one prompt per profile.
+
+The updated greedy executable measured 187.01 tok/s with one worker
+(IQR 186.81–187.42), between the default runs at 187.69 (187.42–188.78)
+and 188.53 (188.29–189.01). The gain over the earlier CLI includes
+changes to how rows are prepared as well as run-to-run variation.

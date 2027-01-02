@@ -79,15 +79,12 @@ impl NativeDecodeSession {
         let traces = self.last_verify_traces.take().expect("checked");
         let mut small_bytes: Vec<(String, Vec<u8>)> = Vec::new();
         let mut histories = Vec::new();
-        let mut gdn_layers: Vec<(String, usize)> = Vec::new();
         let mut pooled_layers: Vec<(String, usize)> = Vec::new();
         for (name, base_owner) in host {
             let (layer_idx, suffix) =
                 verify_traces::parse_hybrid_past_state(name).expect("pre-validated");
             match suffix {
-                "gdn_recurrent" => {
-                    gdn_layers.push((name.clone(), layer_idx));
-                }
+                "gdn_recurrent" => {}
                 "pooled" => {
                     let tail_name = format!("past_state.{layer_idx}.tail");
                     let group_size = host[&tail_name].shape[1];
@@ -157,16 +154,25 @@ impl NativeDecodeSession {
             )?;
         }
         // Copy sliced GDN recurrent planes directly into existing UMA buffers.
-        for (name, layer_idx) in gdn_layers {
-            let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
+        let mut planes = Vec::with_capacity(traces.gdn_trajectories.len());
+        for (name, live) in entries.iter_mut() {
+            let Some((layer_idx, "gdn_recurrent")) = verify_traces::parse_hybrid_past_state(name)
+            else {
+                continue;
+            };
+            if !host.contains_key(name) {
+                continue;
+            }
+            let dst = Arc::get_mut(live)
                 .and_then(past_state::NativePastTensor::ready_mut)
                 .expect("pre-validated exclusive");
-            verify_traces::copy_gdn_trajectory_step_into(
+            planes.push(verify_traces::gdn_trajectory_plane(
                 &traces.gdn_trajectories[&layer_idx],
                 accepted - 1,
                 dst,
-            )?;
+            )?);
         }
+        verify_traces::copy_gdn_planes(&mut planes);
         // Zero uncommitted QSA pooled groups directly in place.
         for (name, group_size) in pooled_layers {
             let dst = Arc::get_mut(entries.get_mut(&name).expect("pre-validated"))
