@@ -364,20 +364,22 @@ MAIN_FUNCTION($0) {{
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
         {
+            let threads = if (1024..=2048).contains(&channels)
+                && (w as u32) <= u32::MAX / 512
+                && builder.supports_x_workgroup(512)?
+            {
+                512
+            } else {
+                SORT_THREADS
+            };
             let source = if channels <= 2048 {
-                workgroup_selection_source(
-                    self.largest,
-                    k,
-                    channels,
-                    SORT_THREADS,
-                    constant_tail_start,
-                )
+                workgroup_selection_source(self.largest, k, channels, threads, constant_tail_start)
             } else {
                 workgroup_rolling_selection_source(
                     self.largest,
                     k,
                     channels,
-                    SORT_THREADS,
+                    threads,
                     constant_tail_start,
                 )
             };
@@ -388,8 +390,8 @@ MAIN_FUNCTION($0) {{
                     &source,
                     &[(c"src", input)],
                     &[(c"values", values), (c"indices", indices)],
-                    Some([w as u32 * SORT_THREADS, h as u32, 1]),
-                    Some([SORT_THREADS, 1, 1]),
+                    Some([w as u32 * threads, h as u32, 1]),
+                    Some([threads, 1, 1]),
                 )
             }?;
             return Ok((pair[0].clone(), pair[1].clone()));
@@ -1669,7 +1671,7 @@ fn workgroup_selection_source(
         if let Some(tail) = constant_tail_start {
             let load = format!(
                 r#"
-  threadgroup int ends[{threads}];
+  threadgroup int ends[{threads} / 32];
   uint tail_payload = ucl::Reinterpret<float, uint>(args.src.Read(x, y, {tail} / 4)[{tail} % 4]);
   int prefix_end = 0;
 "#
@@ -1678,14 +1680,12 @@ fn workgroup_selection_source(
                 "if (valid && order_bits != tail_payload) prefix_end = max(prefix_end, index + 1);";
             let merge = format!(
                 r#"
-  ends[local] = prefix_end;
+  int lane_max = simd_max(prefix_end);
+  if ((local & 31) == 0) ends[local / 32] = lane_max;
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int stride = {threads} / 2; stride > 0; stride /= 2) {{
-    if (local < stride) ends[local] = max(ends[local], ends[local + stride]);
-    ucl::SyncThreads<WorkGroup, Local>();
-  }}
-  int prefix = ends[0];
-  int sort_slots = 1;
+  int sub = local & 31;
+  int prefix = simd_max(sub < {threads} / 32 ? ends[sub] : 0);
+  int sort_slots = 32;
   while (sort_slots < prefix) sort_slots *= 2;
   for (int index = prefix + local; index < sort_slots; index += {threads}) {{
     keys[index] = 0u;
@@ -1759,8 +1759,8 @@ MAIN_FUNCTION($0) {{
   }}
   ucl::SyncThreads<WorkGroup, Local>();
   {merge_suffix}
-  for (int width = 2; width <= sort_slots; width *= 2) {{
-    for (int stride = width / 2; stride > 0; stride /= 2) {{
+  for (int width = 32; width <= sort_slots; width *= 2) {{
+    for (int stride = width / 2; stride >= 32; stride /= 2) {{
       for (int pair = local; pair < sort_slots / 2; pair += {threads}) {{
         int left = pair + pair / stride * stride;
         int right = left + stride;
@@ -1779,6 +1779,27 @@ MAIN_FUNCTION($0) {{
       }}
       ucl::SyncThreads<WorkGroup, Local>();
     }}
+    // Distances below 32 stay within an aligned subgroup. Keep the
+    // initial 32-way sort and each subsequent merge tail in registers.
+    for (int pos = local; pos < sort_slots; pos += {threads}) {{
+      uint mine = keys[pos];
+      int idx = indices[pos];
+      for (int span = width == 32 ? 2 : width; span <= width; span *= 2) {{
+        for (int step = min(16, span / 2); step > 0; step /= 2) {{
+          uint other = simd_shuffle_xor(mine, ushort(step));
+          int peer = simd_shuffle_xor(idx, ushort(step));
+          bool wins = other > mine || (other == mine && peer < idx);
+          bool want_best = ((pos & span) == 0) == ((pos & step) == 0);
+          if (wins == want_best) {{
+            mine = other;
+            idx = peer;
+          }}
+        }}
+      }}
+      keys[pos] = mine;
+      indices[pos] = idx;
+    }}
+    ucl::SyncThreads<WorkGroup, Local>();
   }}
   {find_tail}
   for (int slice = local; slice < args.values.Slices(); slice += {threads}) {{
