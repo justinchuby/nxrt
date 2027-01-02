@@ -61,7 +61,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     }
 
     data class GenerationView(val status: String, val reason: String?, val maxRows: Long?,
-                              val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?, val chat: Boolean?)
+                              val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?, val chat: Boolean?,
+                              val feedbackBytesPerRow: Long? = null)
 
     private fun generation(views: JSONObject): Map<String, GenerationView> =
         views.keys().asSequence().associateWith { key ->
@@ -71,7 +72,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             GenerationView(view.getString("status"), if (view.isNull("reason")) null else view.getString("reason"),
                 count("max_rows"), count("vocab_size"), count("input_rows"),
                 ids?.let { List(it.length()) { i -> it.getLong(i) } },
-                if (view.isNull("chat")) null else view.getBoolean("chat"))
+                if (view.isNull("chat")) null else view.getBoolean("chat"), count("feedback_bytes_per_row"))
         }
 
     /** Interfaces accepting source RGB with package-defined geometry. */
@@ -102,7 +103,25 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
-    data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
+    data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long,
+                                val feedbackBytesPerRow: Long? = null) {
+        data class Budget(val prompt: Int, val output: Int)
+
+        /** Reserve at least one prompt token. The final sampled token is never fed back. */
+        fun budget(requestedOutput: Int): Budget {
+            require(requestedOutput > 0 && maxRows > 0)
+            val output = minOf(requestedOutput.toLong(), maxRows).toInt()
+            return Budget((maxRows - output + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt(), output)
+        }
+
+        /** One logical copy of the feedback tensors. This does not predict peak memory. */
+        fun feedbackBytes(consumedRows: Long): Long? {
+            val stride = feedbackBytesPerRow ?: return null
+            if (stride < 0 || consumedRows !in 0L..maxRows) return null
+            if (stride > 0 && consumedRows > Long.MAX_VALUE / stride) return null
+            return stride * consumedRows
+        }
+    }
 
     val generationChoices: List<GenerationChoice> get() = workflowReport.generationChoices
 
@@ -114,7 +133,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
                 val rows = view.maxRows ?: return@mapNotNull null
                 if (view.status == "needs_preparation" && rows > 0)
-                    GenerationChoice(descriptor.entry, name, view.chat == true, rows)
+                    GenerationChoice(descriptor.entry, name, view.chat == true, rows, view.feedbackBytesPerRow)
                 else null
             }
         }

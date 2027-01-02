@@ -15,10 +15,20 @@ import org.junit.Assume.assumeTrue
 import org.junit.Test
 
 class CatalogTest {
+    @Test fun logicalFeedbackBounds() {
+        val choice = ai.nxrt.Model.GenerationChoice(null, "generate", false, 2)
+        assertEquals(null, choice.feedbackBytes(1))
+        assertEquals(0L, choice.copy(feedbackBytesPerRow = 0).feedbackBytes(2))
+        val large = choice.copy(feedbackBytesPerRow = Long.MAX_VALUE)
+        assertEquals(Long.MAX_VALUE, large.feedbackBytes(1))
+        assertEquals(null, large.feedbackBytes(2))
+        assertEquals(null, large.feedbackBytes(-1))
+    }
+
     @Test fun storyBudgetUsesDeclaredContext() {
         for ((rows, prompt, output) in listOf(Triple(1, 1, 1), Triple(6, 1, 6),
                 Triple(32, 1, 32), Triple(33, 2, 32), Triple(95, 64, 32), Triple(4096, 4065, 32))) {
-            val plan = Stories.Plan(ai.nxrt.Model.GenerationChoice("step", "generate", false, rows.toLong()))
+            val plan = ai.nxrt.Model.GenerationChoice("step", "generate", false, rows.toLong()).budget(32)
             assertEquals(prompt, plan.prompt)
             assertEquals(output, plan.output)
             assertEquals(rows, plan.prompt + plan.output - 1)

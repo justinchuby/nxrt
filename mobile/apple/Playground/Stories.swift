@@ -7,13 +7,6 @@ import NXRTModelSource
 import SwiftUI
 
 struct Stories: Sendable {
-  struct Plan: Sendable {
-    let choice: Model.GenerationChoice
-    var output: Int { min(32, choice.maxRows) }
-    // The final sampled token never needs to be fed back into the decoder.
-    var prompt: Int { choice.maxRows - output + 1 }
-  }
-
   private func withChoices<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
                                      _ body: @Sendable (Model, [Model.GenerationChoice]) async throws -> T) async throws -> T {
     try await Stage.withModel("tiny", model.open(in: root), maxLoadBytes: 16_000_000,
@@ -42,9 +35,9 @@ struct Stories: Sendable {
     }
     return try await withChoices(root, admission) { package, choices in
       guard choices.contains(choice) else { throw LabError("Generation interface changed. Reopen the model.") }
-      let plan = Plan(choice: choice)
-      let decoder = try await package.prepareTensors(entry: plan.choice.program)
-      return try await decoder.withTokens(prompt, interface: plan.choice.name, maxPromptTokens: plan.prompt,
+      let plan = choice.budget(requestedOutput: 32)
+      let decoder = try await package.prepareTensors(entry: choice.program)
+      return try await decoder.withTokens(prompt, interface: choice.name, maxPromptTokens: plan.prompt,
                                           maxNewTokens: plan.output, outputBytes: 1 << 20,
                                           rendering: .withPrompt) { snapshots in
         try await StreamTiming.consume(snapshots, started: start, admission: admission, update: update)
@@ -71,7 +64,7 @@ struct StoryLab: View {
       if !FileManager.default.fileExists(atPath: stories.tokenizer.file(in: root).path) {
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
       } else if let choice = selected ?? choices.first {
-        let plan = Stories.Plan(choice: choice)
+        let plan = choice.budget(requestedOutput: 32)
         if choices.count > 1 {
           Picker("Generation interface", selection: Binding(get: { choice }, set: {
             selected = $0
@@ -83,7 +76,7 @@ struct StoryLab: View {
           .pickerStyle(.menu)
           .accessibilityIdentifier("storyInterface")
         }
-        Text("Story limit · \(plan.choice.maxRows) rows")
+        Text("Story limit · \(choice.maxRows) rows")
           .font(.footnote).accessibilityIdentifier("storyCapacity")
         Text("Up to \(plan.output) new tokens")
         InsertText(field: "story prompt", value: $prompt)

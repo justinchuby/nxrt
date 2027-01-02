@@ -1048,6 +1048,20 @@ default program is optional. Each request must fit
 `promptTokens + maxNewTokens - 1 <= maxRows`. Lower **Output limit** to
 leave room for a longer prompt. The UI caps output at 128 tokens per turn.
 
+For a positive output request, use `choice.budget(requestedOutput: 32)` in
+Swift or `choice.budget(32)` in Kotlin. Pass the resulting `prompt` and
+`output` limits to the stream. The last sampled token is never fed back.
+Rust validates the encoded prompt, including the rendered chat template.
+
+Inspection sums the bytes in one row of every bound feedback tensor.
+`feedbackBytesPerRow` times the consumed rows gives the logical payload
+reported by each token event. Use `choice.feedbackBytes(consumedRows: n)`
+(Swift) or `choice.feedbackBytes(n)` (Kotlin) for checked arithmetic.
+Missing estimates, overflow and out-of-range counts return nil or null.
+Zero means no explicit feedback payload. This counts one copy and excludes
+weights, internal state, extra buffers, transfers and workspace. Keep memory
+admission independent of this number.
+
 Both SDKs own the native worker through inspection, stream collection and
 cleanup. Swift keeps the closure on the caller’s actor. Kotlin runs it on
 the model worker, so switch to the main dispatcher for UI updates.

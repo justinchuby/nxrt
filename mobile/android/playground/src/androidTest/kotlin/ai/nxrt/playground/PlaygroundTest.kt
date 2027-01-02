@@ -167,6 +167,10 @@ class PlaygroundTest {
                 withTimeout(90_000) {
                     Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
                         val choice = owner.generationChoices.single { it.name == "generate" }
+                        assertEquals(4096L, choice.feedbackBytesPerRow)
+                        assertEquals(0L, choice.feedbackBytes(0))
+                        assertEquals(null, choice.feedbackBytes(choice.maxRows + 1))
+                        assertEquals(64, choice.budget(32).prompt)
                         val decoder = owner.prepareTensors(entry = choice.program)
                         val traces = mutableListOf<ai.nxrt.StreamMetrics>()
                         fun tokens() = decoder.tokens("Once upon a time", choice.name, 64, 32,
@@ -185,6 +189,7 @@ class PlaygroundTest {
                         suspend fun complete(): List<ai.nxrt.TokenEvent> {
                             val events = tokens().toList()
                             assertEquals(32, events.size)
+                            events.forEach { assertEquals(it.feedbackBytes, choice.feedbackBytes(it.consumed)) }
                             assertEquals(32L, settled(false).output.accepted)
                             return events.map { it.copy(elapsedNs = 0) }
                         }

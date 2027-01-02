@@ -85,12 +85,13 @@ public final class Model: Sendable {
     public struct GenerationView: Decodable, Sendable {
       public let status: String
       public let reason: String?
-      public let maxRows, vocabSize, inputRows: Int?
+      public let maxRows, vocabSize, inputRows, feedbackBytesPerRow: Int?
       public let stopIDs: [UInt32]?
       public let chat: Bool?
 
       private enum CodingKeys: String, CodingKey {
         case status, reason, chat
+        case feedbackBytesPerRow = "feedback_bytes_per_row"
         case maxRows = "max_rows", vocabSize = "vocab_size", inputRows = "input_rows", stopIDs = "stop_ids"
       }
     }
@@ -237,6 +238,21 @@ public final class Model: Sendable {
     public let name: String
     public let chat: Bool
     public let maxRows: Int
+    public let feedbackBytesPerRow: Int?
+
+    /// Reserve at least one prompt token. The final sampled token is never fed back.
+    public func budget(requestedOutput: Int) -> (prompt: Int, output: Int) {
+      precondition(requestedOutput > 0)
+      let output = min(requestedOutput, maxRows)
+      return (maxRows - output + 1, output)
+    }
+
+    /// One logical copy of the feedback tensors. This does not predict peak memory.
+    public func feedbackBytes(consumedRows: Int) -> Int? {
+      guard let stride = feedbackBytesPerRow, stride >= 0, (0...maxRows).contains(consumedRows) else { return nil }
+      let (bytes, overflow) = stride.multipliedReportingOverflow(by: consumedRows)
+      return overflow ? nil : bytes
+    }
   }
 
   public var generationChoices: [GenerationChoice] { workflowReport.generationChoices }
@@ -252,7 +268,8 @@ public final class Model: Sendable {
         return descriptor.generation.keys.sorted().compactMap { key in
           guard let view = descriptor.generation[key], view.status == "needs_preparation",
                 let rows = view.maxRows, rows > 0 else { return nil }
-          return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows)
+          return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows,
+                                  feedbackBytesPerRow: view.feedbackBytesPerRow)
         }
       }
     }

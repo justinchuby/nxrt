@@ -19,6 +19,22 @@ struct Binding {
     history: Names<History>,
 }
 
+// A generation binding fixes every dimension except the consumed history.
+// Packed rows may share bytes, so their rounded sizes need not be additive.
+fn feedback_bytes_per_row(history: &Names<History>) -> Option<usize> {
+    history
+        .values()
+        .try_fold(0usize, |total, h| {
+            if h.dtype.is_sub_byte() {
+                return None;
+            }
+            let mut shape = h.shape.clone();
+            shape[h.axis] = 1;
+            total.checked_add(nxrt_ir::checked_expected_bytes(h.dtype, &shape)?)
+        })
+        .filter(|&n| i64::try_from(n).is_ok())
+}
+
 /// Driver preflight for a view of a named tensor program. Binding the graph
 /// and validating the tokenizer still require the selected package assets.
 #[derive(Debug, serde::Serialize)]
@@ -29,6 +45,9 @@ pub enum GenerationView {
         #[serde(skip_serializing_if = "Option::is_none")]
         tool_protocol: Option<nxrt_metadata::ToolProtocolDeclaration>,
         max_rows: usize,
+        /// Logical feedback payload per consumed row, excluding workspace and copies.
+        #[serde(skip_serializing_if = "Option::is_none")]
+        feedback_bytes_per_row: Option<usize>,
         vocab_size: usize,
         input_rows: usize,
         stop_ids: Vec<u32>,
@@ -61,6 +80,7 @@ pub(super) fn inspect(
                         chat: p.chat.is_some(),
                         tool_protocol: p.chat.as_ref().and_then(|chat| chat.tool_protocol.clone()),
                         max_rows: p.max_rows,
+                        feedback_bytes_per_row: feedback_bytes_per_row(&binding.history),
                         vocab_size: p.vocab_size,
                         input_rows: p.input_rows(),
                         stop_ids: p.stop_ids,
