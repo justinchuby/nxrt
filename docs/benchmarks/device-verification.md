@@ -3748,3 +3748,41 @@ that workload only. Separating the router cost 0.309 ms in this trial,
 and pairing did not recover that cost. Retain the fused path. A future
 experiment could produce pair indices once while publishing routes,
 avoiding a search in every output slice.
+
+### Precomputing paired routes
+
+Repeat the seven-token protocol above at `d676cc4ba`. Flatten the
+private ID table in the router to remove the separate reshape in each
+layer. For the paired variant, put all rows in one workgroup, one
+subgroup per row, with up to 32 selections in threadgroup memory.
+After a barrier each selected rank finds the first two occurrences of
+its expert across rows. Store the partner position for the first, a
+skip marker for the second and ordinary work for all other positions
+in a private side field. Keep public TopK indices unchanged. The flat
+control uses one workgroup per row and the original single-row reads.
+
+In a separate diagnostic build, capture both fields immediately after
+routing on the 32-token Python workload. Check that every partner is
+in a later row, selects the same expert and has a skip marker. Expand
+the work list and check each of the 24 output slots occurs exactly
+once. All 1,920 tables passed across four repeated requests with
+2,592 pairs per request. Expert sets matched the fused control in every
+row. In one table per request, experts 72 and 164 exchanged ranks in
+the second row. Token IDs, publication sizes and proposal counters
+matched, so this is output agreement with a known intermediate difference.
+
+With the unmodified backend, the median GPU spans in run order were
+
+| Variant | Verify dispatches | Verify ms | Draft ms |
+| --- | ---: | ---: | ---: |
+| Precomputed pairs | 1,437 | 10.506 | 1.506 |
+| Fused | 1,397 | 10.165 | 1.514 |
+| Flat | 1,437 | 11.120 | 1.585 |
+| Flat repeat | 1,437 | 10.293 | 1.518 |
+| Fused repeat | 1,397 | 10.240 | 1.514 |
+
+Draft time also rose in the first flat run, although its kernel was
+unchanged. The flat measurements bracket the paired result, so these
+trials cannot isolate the cost of matching. Neither alternative showed
+an improvement over fused routing on this device. Retain the fused
+path and avoid extrapolating this ordering to other GPU generations.
