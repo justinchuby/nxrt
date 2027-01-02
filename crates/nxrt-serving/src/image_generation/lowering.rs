@@ -543,8 +543,8 @@ mod tests {
             SemanticInputRole, WorkflowInputSource,
             schema::{TextRow, TextTokenization},
         };
-        let path = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/comfyui_workflows/txt2img_sd15");
+        let fixture = crate::image_request::package();
+        let path = fixture.path().to_path_buf();
         let state = crate::state::AppState::load(&path, Some("image-text".into())).unwrap();
         let handle = state.registry.resolve("image-text").unwrap().unwrap();
         let mut directory =

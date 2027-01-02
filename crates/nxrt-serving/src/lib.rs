@@ -68,3 +68,7 @@ pub use nxrt_engine::{
 pub use types::{ChatCompletionRequest, ChatMessage, ChatMessageContent};
 pub mod infill;
 pub mod profile;
+
+#[cfg(test)]
+#[path = "../../../tests/fixtures/comfyui_workflows/image_request.rs"]
+mod image_request;

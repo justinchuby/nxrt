@@ -21,15 +21,14 @@ fn decoder_stamp(version: nxrt_engine::SessionVersion) -> nxrt_engine::NativeSes
 
 #[cfg(test)]
 mod image_metrics_tests {
-    use std::path::PathBuf;
 
     use super::*;
     use crate::state::AppState;
 
     #[tokio::test]
     async fn failed_image_execution_restores_pending_metric() {
-        let model_dir = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-            .join("../../tests/fixtures/comfyui_workflows/txt2img_sd15");
+        let fixture = crate::image_request::package();
+        let model_dir = fixture.path().to_path_buf();
         let state = AppState::load(&model_dir, Some("image-metrics-error".to_string())).unwrap();
         let handle = state
             .registry

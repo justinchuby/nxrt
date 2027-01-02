@@ -73,23 +73,20 @@ The ComfyUI run parameters become typed workflow inputs with the graph's values
 as defaults, so a caller can still override them:
 
 ```yaml
-request.seed:            { role: {kind: runtime, role: seed},            default: 20260821 }
-request.max_iterations:  { role: {kind: runtime, role: max_iterations},  default: 4 }
-request.guidance_scale:  { source: {kind: application, name: guidance_scale}, default: 7.5 }
+request.seed: {dtype: int64, shape: [1], default: 20260821}
+request.max_iterations: {dtype: int64, shape: [1], default: 4}
+request.guidance_scale: {dtype: float32, shape: [1], default: 7.5}
 ```
 
-The sampler choice reaches the solver contract rather than a runtime branch:
+The solver choice selects a concrete component in the shared V3 registry.
 
 ```yaml
 solver_step:
-  contract:
-    id: onnx-genai.solver-step
-    version: '1'
-    parameters: { solver: euler, spacing: karras, prediction: epsilon }
+  graph: policies/euler-karras-epsilon-4/solver_step.onnx.textproto
 ```
 
 Classifier-free guidance is two text-encoder invocations and one
-`onnx-genai.guidance-combine` component — the same shape the natively exported
+`guidance_combine` component — the same shape the natively exported
 `tests/fixtures/onnx_genai_workflows/diffusion_guided` package uses.
 
 Nothing ComfyUI-specific survives the conversion: the emitted document contains

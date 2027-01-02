@@ -143,14 +143,13 @@ async fn test_app_with_config(config: ServerConfig) -> axum::Router {
     app(state)
 }
 
-fn diffusion_fixture_dir() -> PathBuf {
-    PathBuf::from(env!("CARGO_MANIFEST_DIR"))
-        .join("../../tests/fixtures/comfyui_workflows/txt2img_sd15")
-}
+#[path = "../../../tests/fixtures/comfyui_workflows/image_request.rs"]
+mod image_request;
 
 async fn image_app() -> axum::Router {
+    let fixture = image_request::package();
     let state = AppState::load_with_config(
-        &diffusion_fixture_dir(),
+        fixture.path(),
         Some("tiny-diffusion".to_string()),
         nxrt_server::ServerConfig {
             parallel: nxrt_server::ParallelWorkerCount::ONE,
@@ -158,7 +157,7 @@ async fn image_app() -> axum::Router {
         },
     )
     .unwrap();
-    app(state)
+    app(state).layer(axum::Extension(std::sync::Arc::new(fixture)))
 }
 
 fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
@@ -175,8 +174,7 @@ fn copy_tree(source: &std::path::Path, destination: &std::path::Path) {
 }
 
 fn image_package_without_guidance_role() -> tempfile::TempDir {
-    let package = tempfile::tempdir().unwrap();
-    copy_tree(&diffusion_fixture_dir(), package.path());
+    let package = image_request::package();
     let metadata_path = package.path().join("inference_metadata.yaml");
     let metadata = std::fs::read_to_string(&metadata_path)
         .unwrap()
@@ -193,8 +191,9 @@ fn image_package_without_guidance_role() -> tempfile::TempDir {
 }
 
 async fn image_admin_app() -> axum::Router {
+    let fixture = image_request::package();
     let state = AppState::load_with_config(
-        &diffusion_fixture_dir(),
+        fixture.path(),
         Some("tiny-diffusion".to_string()),
         ServerConfig {
             parallel: nxrt_server::ParallelWorkerCount::ONE,
@@ -203,7 +202,7 @@ async fn image_admin_app() -> axum::Router {
         },
     )
     .unwrap();
-    app(state)
+    app(state).layer(axum::Extension(std::sync::Arc::new(fixture)))
 }
 
 async fn post_json(app: axum::Router, uri: &str, body: Value) -> axum::response::Response {
