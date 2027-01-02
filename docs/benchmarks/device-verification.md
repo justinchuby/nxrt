@@ -1,5 +1,7 @@
 # Single-forward draft verification on a Host-visible GPU
 
+For a guide to the experiments, see [Metal decode lessons](metal-decode-lessons.md).
+
 The target can verify a block of deterministic proposals with a single ONNX
 graph after its forward. The graph takes scores, proposed IDs and (for a
 bounded stochastic distribution) explicit acceptance and resampling draws.

@@ -25,6 +25,14 @@ Start with the user's unit of success. For a three-minute song in under three mi
 
 Start with a short representative replay. Include different prompt lengths and an additional architecture for a shared optimization where available. For long-context problems, replay a late window or prefill a long prefix. A tiny empty-cache test can miss the bottleneck.
 
+### When decode rates disagree
+
+- Recover the raw samples and actual invocation. Separate ordinary, fixed-depth and adaptive runs. Record tokenized input length, **reserved capacity**, generated count, stop reason, publication sizes, cache state, loop limit, prompt template, effective sampler and seeds. Match target and draft artifacts independently. Check the benchmark driver for overrides to the advertised recipe.
+- Replay a short prompt at small and large capacity, then a long prompt at the same large capacity. Hold output budget fixed. The first pair isolates planning and allocation choices. The second also changes content, routes and possibly acceptance. Use fixed IDs or teacher forcing to isolate a kernel. Sweep immediately around graph thresholds and test unaligned tails.
+- For multi-token streaming, time committed tokens after the first publication as `(total_tokens - first_batch_tokens) / (last_publication_s - first_publication_s)`. A single publication has no steady interval. Report first publication and total latency separately. Preserve per-seed and per-dispatch samples, including slow runs. Compare across versions within each cell before pooling.
+- For deterministic proposals, record accepted prefix lengths by position. With two proposals and a bonus, expected progress before truncation is `1 + p1 + p1*p2` where p2 is conditional on accepting the first. Charge the next draft, wider verification and state repair against its marginal accepted tokens. Check which widths actually run after warmup, cooldown and tail handling. For sampled targets test history-sensitive penalties on accepted prefixes and after rejection.
+- For NXRT Metal, follow the [decoder trace procedure](../drift-metal-profiling/SKILL.md#profile-ordinary-and-speculative-decode) and [worked comparisons](../../../docs/benchmarks/metal-decode-lessons.md).
+
 ### Balance alternating runs
 
 - Warm both paths separately. For two resident sessions, record complete A–B–B–A blocks after warmup. Each path runs first and second once per block. Save the ordered samples, compare the two means within each block and report variation across blocks. Repeat with B–A–A–B if the result depends on order. Keep interrupted runs visible and repeat incomplete blocks.
