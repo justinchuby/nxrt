@@ -780,7 +780,7 @@ impl Kernel for GraphKernel {
                     )
                 }
             };
-            if self.input_shapes[*slot].0 == DataType::Bool {
+            if self.input_shapes[*slot].0 == DataType::Bool && self.staged_inputs[*slot] {
                 // Widen into the reusable device allocation directly. A
                 // byte-addressed feed cannot be borrowed as an I32 port.
                 for (dst, &v) in buffer.host_bytes()?.chunks_exact_mut(4).zip(bytes) {
