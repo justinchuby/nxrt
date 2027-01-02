@@ -337,8 +337,65 @@ pub(super) fn emit_compact_indices(
     const THREADS: u32 = 128;
     let slot_w = count.next_power_of_two().max(64);
     let out_width = count.div_ceil(4) * 4;
-    let shader = format!(
-        r#"
+    // A bit per physical key removes duplicates before the scan. Bound
+    // both the scratch space and the scan work relative to sorting.
+    let words = width.div_ceil(32);
+    let shader = if width <= MAX_THREADGROUP_WIDTH && words <= count {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  threadgroup atomic_uint bits[{words}];
+  threadgroup uint totals[4];
+  int local = ucl::GetLocalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  for (int w = local; w < {words}; w += {THREADS}) {{
+    atomic_store_explicit(&bits[w], 0u, memory_order_relaxed);
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+  for (int slice = local; slice < args.indices.Slices(); slice += {THREADS}) {{
+    int4 ranks = args.indices.Read(row, 0, slice);
+    for (int i = 0; i < 2; ++i) {{
+      int key = ranks[2 * i];
+      if (2 * slice + i < {count} && ranks[2 * i + 1] == 0 && key >= 0 && key < {width}) {{
+        atomic_fetch_or_explicit(&bits[key >> 5], 1u << (key & 31), memory_order_relaxed);
+      }}
+    }}
+  }}
+  ucl::SyncThreads<WorkGroup, Local>();
+
+  // Contiguous word ranges and low-to-high set bits reproduce the
+  // sorted sequence used by the attention reduction.
+  int begin = local * {words} / {THREADS};
+  int end = (local + 1) * {words} / {THREADS};
+  uint n = 0u;
+  for (int w = begin; w < end; ++w) {{
+    n += popcount(atomic_load_explicit(&bits[w], memory_order_relaxed));
+  }}
+  uint inclusive = simd_prefix_inclusive_sum(n);
+  int sg = local >> 5;
+  if ((local & 31) == 31) totals[sg] = inclusive;
+  ucl::SyncThreads<WorkGroup, Local>();
+  uint dst = inclusive - n;
+  for (int g = 0; g < sg; ++g) dst += totals[g];
+  device int* out_i32 = reinterpret_cast<device int*>(args.unique_keys.GetHandle());
+  for (int w = begin; w < end; ++w) {{
+    uint mask = atomic_load_explicit(&bits[w], memory_order_relaxed);
+    while (mask != 0u) {{
+      int idx = int(dst++);
+      int addr = args.unique_keys.GetAddress(row, 0, idx >> 2) * 4 + (idx & 3);
+      out_i32[addr] = w * 32 + int(ctz(mask));
+      mask &= mask - 1u;
+    }}
+  }}
+  if (local == {THREADS} - 1) {{
+    args.counts.Write(int4(int(dst), 0, 0, 0), row, 0, 0);
+  }}
+}}
+"#
+        )
+    } else {
+        format!(
+            r#"
 MAIN_FUNCTION($0) {{
   threadgroup int buf[{slot_w}];
   threadgroup uint sg_tot[4];
@@ -439,11 +496,12 @@ MAIN_FUNCTION($0) {{
   }}
 }}
 "#
-    );
+        )
+    };
     let unique_desc = Tensor::new([1, 1, rows, out_width as i32], Scalar::I32)?;
     let counts_desc = Tensor::new([1, 1, rows, 4], Scalar::I32)?;
-    // SAFETY: one 128-thread workgroup owns each row; `buf` holds `slot_w`
-    // ints (`<= 16 KiB`), and every output index `u_dst` is strictly disjoint.
+    // SAFETY: one 128-thread workgroup owns each row. Both paths use at most
+    // 16 KiB of key storage and assign disjoint offsets below count.
     let mut outputs = unsafe {
         builder.shader(
             &shader,
