@@ -193,18 +193,18 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun catalogTensors() {
+    @Test fun catalogTensors() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val root = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "catalog")
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
-            fun run(name: String, inputs: Map<String, Tensor>, key: String, execution: Stage.Execution = Stage.Execution.TENSORS): Tensor =
-                Stage.open(name, File(root, "$name.onnx").path, admission = host, execution = execution).use {
-                    val result = it.run(inputs, listOf(key)).getValue(key)
+            suspend fun run(name: String, inputs: Map<String, Tensor>, key: String): Tensor =
+                Stage.withModel(name, File(root, "$name.onnx"), admission = host) {
+                    val result = it.prepareTensors().run(inputs, listOf(key)).getValue(key)
                     check(result.toFloatArray().all { value -> value.isFinite() }) { name }
                     result
                 }
             fun zeros(vararg dims: Long) = Tensor.floats(dims, FloatArray(dims.reduce(Long::times).toInt()))
-            fun compare(name: String, input: Tensor, scores: Tensor) {
+            suspend fun compare(name: String, input: Tensor, scores: Tensor) {
                 val graph = File(root, "$name.onnx")
                 val result = Stage.withModel(name, graph, admission = host) { it.prepareClassifier().classify(input) }
                 val logits = scores.toFloatArray()
@@ -286,15 +286,15 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun packageVision() {
+    @Test fun packageVision() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "vision-fixtures")
-        val photo = runBlocking { context.photo(null, lab = false) }
+        val photo = context.photo(null, lab = false)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             for (name in listOf("mobilenet", "u2netp")) {
                 val path = File(root, "$name.nxrtpackage")
-                val item = ai.nxrt.Model.inspect(path.absolutePath, 20000000L, host).use { model ->
+                val item = ai.nxrt.Model.withInspected(path.absolutePath, 20000000L, host) { model ->
                     if (name == "mobilenet") {
                         val raw = model.descriptors.single { it.entry == "tensor_only" }
                         assertEquals("needs_preparation", raw.status)
@@ -313,7 +313,7 @@ class PlaygroundTest {
                     }
                     ai.nxrt.Model.ImageTask.FOREGROUND -> {
                         assertEquals("u2netp", name)
-                        val result = runBlocking { segment(photo, source, host) }
+                        val result = segment(photo, source, host)
                         assertEquals(320, result.mask.width)
                         assertTrue(result.percent in 1..99)
                     }
@@ -445,7 +445,7 @@ class PlaygroundTest {
         }
     }
 
-    @Test fun bundledWorkflow() {
+    @Test fun bundledWorkflow() = runBlocking {
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             context.withNormalizer(host) { model ->

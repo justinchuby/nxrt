@@ -106,11 +106,11 @@ internal fun Bitmap.input(): Tensor {
 
 internal data class Prediction(val labels: String, val subject: String)
 
-internal inline fun <T> Context.withNormalizer(host: ai.nxrt.ConcurrencyLimiter, block: (Stage) -> T): T {
+internal suspend fun <T> Context.withNormalizer(host: ai.nxrt.ConcurrencyLimiter, block: (ai.nxrt.TensorModel) -> T): T {
     val graph = File.createTempFile("mobilenet_input", ".onnx.textproto", cacheDir)
     return try {
         assets.open("mobilenet_input.onnx.textproto").use { src -> graph.outputStream().use { src.copyTo(it) } }
-        Stage.open("normalize", graph.absolutePath, admission = host).use(block)
+        Stage.withModel("normalize", graph, admission = host) { block(it.prepareTensors()) }
     } finally {
         graph.delete()
     }
@@ -141,25 +141,25 @@ internal sealed interface VisionSource {
     class Package(val open: () -> File, val entry: String?, val limit: Long) : VisionSource
 }
 
-internal inline fun <T> Context.withClassifier(source: VisionSource, host: ai.nxrt.ConcurrencyLimiter,
-                                                run: (ClassificationModel) -> T): T = when (source) {
-    is VisionSource.Catalog -> withClassifier(source.pin.open(source.root), host, run)
-    is VisionSource.Package -> Model.inspect(source.open().absolutePath, source.limit, host).use {
-        run(it.prepareClassifier(source.entry))
+internal suspend fun <T> Context.withClassifier(source: VisionSource, host: ai.nxrt.ConcurrencyLimiter,
+                                                run: suspend (ClassificationModel) -> T): T = withContext(Dispatchers.IO) {
+    when (source) {
+        is VisionSource.Catalog -> withClassifier(source.pin.open(source.root), host, run)
+        is VisionSource.Package -> Model.withInspected(source.open().absolutePath, source.limit, host) {
+            run(it.prepareClassifier(source.entry))
+        }
     }
 }
 
-internal inline fun <T> Context.withClassifier(graph: File, host: ai.nxrt.ConcurrencyLimiter, run: (ClassificationModel) -> T): T {
-    val folder = Stage.assemble("mobilenet/rgb.json", listOf(graph to "model.onnx"))
-    try {
-        for ((name, leaf) in listOf("mobilenet_input.onnx.textproto" to "input.onnx.textproto", "synset.txt" to "synset.txt")) {
-            assets.open(name).use { src -> folder.resolve(leaf).outputStream().use { src.copyTo(it) } }
-        }
-        return Model.inspect(folder.absolutePath, 16_000_000, host).use { run(it.prepareClassifier()) }
-    } finally {
-        folder.deleteRecursively()
+internal suspend fun <T> Context.withClassifier(graph: File, host: ai.nxrt.ConcurrencyLimiter,
+                                                run: suspend (ClassificationModel) -> T): T =
+    Stage.withDocument("mobilenet/rgb.json", listOf(graph to "model.onnx"), 16_000_000, host,
+        mapOf(
+            "input.onnx.textproto" to { assets.open("mobilenet_input.onnx.textproto") },
+            "synset.txt" to { assets.open("synset.txt") },
+        )) {
+        run(it.prepareClassifier())
     }
-}
 
 internal fun ClassificationModel.predict(bitmap: Bitmap): Pair<Bitmap, Prediction> {
     val result = classifyImage(bitmap.input())
@@ -257,7 +257,7 @@ internal suspend fun segment(source: Bitmap, model: VisionSource, host: ai.nxrt.
     val output = when (model) {
         is VisionSource.Catalog -> Stage.withModel("u2netp", model.pin.open(model.root),
             maxLoadBytes = 5_000_000, admission = host) { it.prepareForeground().segmentAligned(source.input()) }
-        is VisionSource.Package -> Model.inspect(model.open().absolutePath, model.limit, host).use {
+        is VisionSource.Package -> Model.withInspected(model.open().absolutePath, model.limit, host) {
             it.prepareForeground(model.entry).segmentAligned(source.input())
         }
     }

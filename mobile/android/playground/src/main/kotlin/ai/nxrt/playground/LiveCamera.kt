@@ -15,7 +15,6 @@ import androidx.camera.lifecycle.ProcessCameraProvider
 import androidx.core.content.ContextCompat
 import androidx.lifecycle.LifecycleOwner
 import androidx.lifecycle.Observer
-import java.util.concurrent.Executors
 import java.util.concurrent.TimeUnit
 import kotlinx.coroutines.*
 import kotlinx.coroutines.channels.Channel
@@ -53,20 +52,20 @@ internal suspend fun Context.liveCamera(owner: LifecycleOwner, model: VisionSour
     try {
         camera = provider.bindToLifecycle(owner, selector, analysis)
         camera.cameraInfo.cameraState.observe(owner, errors)
-        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
-            withContext(worker) {
-                withClassifier(model, host) { classifier ->
-                    while (true) {
-                        val bitmap = withTimeoutOrNull(10000) {
-                            val frame = frames.receive()
-                            try { frame.orientedFrame() } finally { frame.close() }
-                        } ?: error("Camera timed out. Try again or choose a photo.")
-                        ensureActive()
-                        val (preview, prediction) = try { classifier.predict(bitmap) } finally { bitmap.recycle() }
-                        withContext(Dispatchers.Main.immediate) { show(preview, prediction) }
-                        delay(250)
-                    }
+        withClassifier(model, host) { classifier ->
+            while (true) {
+                val bitmap = withTimeoutOrNull(10000) {
+                    val frame = frames.receive()
+                    try { frame.orientedFrame() } finally { frame.close() }
+                } ?: error("Camera timed out. Try again or choose a photo.")
+                val (preview, prediction) = try {
+                    currentCoroutineContext().ensureActive()
+                    classifier.predict(bitmap)
+                } finally {
+                    bitmap.recycle()
                 }
+                withContext(Dispatchers.Main.immediate) { show(preview, prediction) }
+                delay(250)
             }
         }
     } finally {

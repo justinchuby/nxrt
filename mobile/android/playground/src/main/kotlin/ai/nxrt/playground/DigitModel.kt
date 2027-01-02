@@ -15,7 +15,7 @@ internal class DigitModel(entry: JSONObject) {
     val artifact = HubArtifact(entry.toString(), 1024 * 1024)
     val filename = entry.getString("filename")
 
-    fun classify(pixels: FloatArray, directory: File, host: ai.nxrt.ConcurrencyLimiter? = null): Classification {
+    suspend fun classify(pixels: FloatArray, directory: File, host: ai.nxrt.ConcurrencyLimiter? = null): Classification {
         val file = artifact.open(directory)
         return Stage.withModel("mnist", file, admission = host) { model ->
             val image = Tensor.floats(longArrayOf(1, 1, 28, 28), pixels)
