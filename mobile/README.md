@@ -539,16 +539,15 @@ adb -s "$ANDROID_SERIAL" shell am instrument -w -e speech true -e class ai.nxrt.
 ```
 
 With the 874 MiB paired test package, this three-language check passed on a
-12 GiB arm64 API 35 emulator. On 3 and 6 GiB configurations, the default host
-budget rejected an encoder activation. These results do not establish a
-device minimum or the requirements of the separate Q4 catalog model.
+3 GiB arm64 Android emulator under the default host budget. It also checks
+cancellation, bounded queues, source offsets and 48 kHz resampling.
+The separate Q4 catalog test below exercises repeated growing clips.
 
 For the Playground tests, stage the
 package directly in the app cache as `speech.nxrtpackage` and run
 `DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
 `-e speech true` on Android. Both use the bundled WAV.
-The Android test passed with an 8 GiB emulator. The default host admission
-limit on a 3 GiB emulator rejected the encoder activation allocation.
+The Android Playground test also passed on the 3 GiB emulator.
 
 ### Compare distributed speech consumers to Rust
 
@@ -634,10 +633,16 @@ or `.bin` for the external weight files). The tests open and verify local
 files before starting. They run the same samples and caption pipeline
 as **Stream three languages** without opening a microphone.
 
-The Q4 replay passed on the iOS simulator and a 6 GiB arm64 Android emulator.
-On a 3 GiB emulator the default host budget rejected an encoder activation
-for a 1,415-frame clip. A successful model load alone does not guarantee
-that a long utterance fits. These observations do not set a device minimum.
+The Q4 replay passed on the iOS simulator and 3 and 6 GiB arm64 Android
+emulators. Previously the 3 GiB configuration rejected an encoder allocation
+at 1,415 frames. The paired driver now releases CPU intermediates after their
+last use in encoder-only tensor sessions. Decoder sessions, including graphs
+shared by both phases, keep their existing reuse policy.
+
+On the 6 GiB emulator, process RSS at the third final caption went from
+1,778 and 1,777 MiB to 1,175 and 1,176 MiB across two replays of the same
+recordings. These are callback samples. They do not establish peak memory
+or a device minimum.
 
 The tests reload and replay in one process (three times on iOS, twice on Android),
 checking the full transcript and timeline digests on each pass. They report

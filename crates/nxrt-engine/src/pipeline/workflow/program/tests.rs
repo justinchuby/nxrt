@@ -864,3 +864,105 @@ fn routed_classifier_executes_with_exclusive_native_provider() -> Result<()> {
 }
 
 mod plugin_graph;
+
+#[test]
+fn transient_phase_fits_live_set_without_changing_shared_session_policy() -> Result<()> {
+    use nxrt_ep_cpu::{CpuBufferMemory, CpuExecutionProvider, CpuMemoryResources};
+    use nxrt_memory_api::DeviceKey;
+    use nxrt_memory_governor::{AllocationRegistry, LeaseLedger, MemoryLedger};
+
+    // Thirty-two 128 KiB activations exceed this authority's 1 MiB budget
+    // when kept resident, but a single input/output pair fits comfortably.
+    let build = || -> Result<ProgramRuntime> {
+        let manager = AllocationRegistry::new()?;
+        let memory = Arc::new(MemoryLedger::new(LeaseLedger::new_for_device(
+            DeviceKey::HOST,
+            0,
+            1 << 20,
+            0,
+        )));
+        let domain = CpuBufferMemory::governed(&manager, memory)?;
+        let cpu = CpuExecutionProvider::initialized_with_resources(
+            CpuMemoryResources::default().with_buffer_memory(domain)?,
+        )?;
+        let mut g = Graph::new();
+        g.set_opset_import(String::new(), 17);
+        // A static graph allocates its buffers as part of session creation.
+        let rows = g.intern_symbol("rows");
+        let shape = vec![nxrt_ir::Dim::Symbolic(rows), nxrt_ir::Dim::Static(256)];
+        let mut x = g.create_named_value("x", DataType::Float32, shape.clone());
+        g.add_input(x);
+        for i in 0..32 {
+            let y = if i == 31 {
+                g.create_named_value("y", DataType::Float32, shape.clone())
+            } else {
+                g.create_value(DataType::Float32, shape.clone())
+            };
+            g.insert_node(Node::new(NodeId(i), "Softmax", vec![Some(x)], vec![y]));
+            x = y;
+        }
+        g.add_output(x);
+        let session = InferenceSession::from_graph_with_provider(
+            g,
+            Arc::new(nxrt_loader::WeightStore::new()),
+            std::path::Path::new("."),
+            Arc::new(cpu),
+            None,
+        )?;
+        let allocator = session.host_tensor_allocator()?;
+        let source = r#"
+schema_version: v3
+components:
+  first: {graph: model.onnx}
+  alias: {graph: model.onnx}
+programs:
+  phase:
+    inputs: {x: {dtype: float32, shape: [rows, 256]}}
+    outputs: {y: {dtype: float32, shape: [rows, 256]}}
+    body:
+      - invoke: {component: first, inputs: {x: x}, outputs: {y: result}}
+      - emit: {output: y, value: result}
+  shared:
+    inputs: {x: {dtype: float32, shape: [rows, 256]}}
+    outputs: {y: {dtype: float32, shape: [rows, 256]}}
+    body:
+      - invoke: {component: alias, inputs: {x: x}, outputs: {y: result}}
+      - emit: {output: y, value: result}
+  independent:
+    inputs: {x: {dtype: float32, shape: [rows, 256]}}
+    outputs: {y: {dtype: float32, shape: [rows, 256]}}
+    body:
+      - emit: {output: y, value: x}
+"#;
+        ProgramRuntime::bind(
+            parse(source, Limits::default())?,
+            Names::from([("model.onnx".into(), session)]),
+            allocator,
+        )
+    };
+    let run = |runtime: &mut ProgramRuntime, rows: usize| -> Result<_> {
+        let x = Tensor::from_f32(&[rows, 256], &vec![0.; rows * 256])?;
+        runtime.run(
+            "phase",
+            Names::from([("x".into(), x)]),
+            Budget {
+                bytes: 1 << 20,
+                ..BUDGET
+            },
+            &|| false,
+        )
+    };
+    let mut isolated = build()?;
+    isolated.stream_phase_activations("phase", "independent")?;
+    for rows in [64, 128, 64] {
+        let output = run(&mut isolated, rows)?;
+        assert_eq!(output.values["y"].to_vec_f32(), vec![1. / 256.; rows * 256]);
+    }
+    let mut shared = build()?;
+    shared.stream_phase_activations("phase", "shared")?;
+    let Err(error) = run(&mut shared, 128) else {
+        anyhow::bail!("expected the shared session to keep resident activations")
+    };
+    assert!(format!("{error:#}").contains("cannot reserve"), "{error:#}");
+    Ok(())
+}

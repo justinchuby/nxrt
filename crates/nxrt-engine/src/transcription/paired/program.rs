@@ -353,7 +353,10 @@ impl Roles {
                 );
             }
         }
-        let runtime = prepare(&[&self.encoder, &self.profile.decode_program], &owners)?;
+        let mut runtime = prepare(&[&self.encoder, &self.profile.decode_program], &owners)?;
+        // Clip length changes between drafts. Late-bound intermediate shapes
+        // can escape the executor's pre-run activation estimate.
+        runtime.stream_phase_activations(&self.encoder, &self.profile.decode_program)?;
         Ok(SpeechModel {
             programs: Programs::Native(Box::new(Native {
                 runtime,
