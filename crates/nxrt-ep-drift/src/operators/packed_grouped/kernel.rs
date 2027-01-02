@@ -79,9 +79,11 @@ impl Gate {
     }
 }
 
-pub(crate) fn supports_router(device: &Device) -> bool {
-    // fast_q4k_swiglu broadcasts one expert ID across the workgroup.
-    supports_x(device, 32) && device.max_workgroup_bytes >= 4
+pub(crate) fn supports_router(device: &Device, tokens: usize) -> bool {
+    // Multi-row gates split the banks across two subgroups. Reserve
+    // one aligned float4 in addition to the broadcast expert ID.
+    let (threads, bytes) = if tokens > 1 { (64, 32) } else { (32, 4) };
+    supports_x(device, threads) && device.max_workgroup_bytes >= bytes
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -35,6 +35,9 @@ use super::{
 const MAX_BATCH_BYTES: usize = 64 << 20;
 const DEFAULT_BATCH_ROUTES: usize = 8;
 const MAX_MIXTURE_ROUTES: usize = 16;
+// As in the short packed projection path, keep larger batches on the
+// standalone router so repeated selection does not scale into prefill.
+const MAX_FUSED_ROUTER_ROWS: usize = 8;
 
 // A mixture must stage a complete token. Widen the usual batch only
 // for a single larger selection, keeping the same byte budget.
@@ -297,7 +300,7 @@ pub(crate) struct FusedSharedDown<'a> {
     pub k: usize,
 }
 
-/// Fused single-token Softmax + TopK + normalization router evaluated in a
+/// Fused short-row Softmax + TopK + normalization router evaluated in a
 /// subgroup prelude inside `fast_q4k_swiglu`, eliminating the standalone router
 /// dispatch.
 pub(crate) struct FusedRouter<'a> {
@@ -315,7 +318,7 @@ pub(crate) fn can_fuse_router(
     subgroup: bool,
 ) -> bool {
     if !subgroup
-        || tokens != 1
+        || !(1..=MAX_FUSED_ROUTER_ROWS).contains(&tokens)
         || !(128..=1024).contains(&channels)
         || !channels.is_multiple_of(128)
         || !(4..=MAX_MIXTURE_ROUTES).contains(&k)
@@ -705,19 +708,20 @@ pub(crate) fn emit_graph(
     );
     if let Some(fr) = &fused_router
         && (!fast_q4k
-            || tokens != 1
+            || !supports_router(device, tokens)
+            || !(1..=MAX_FUSED_ROUTER_ROWS).contains(&tokens)
             || fr.k != layout.selections
             || fr.channels > layout.groups
             || !(128..=1024).contains(&fr.channels)
             || !fr.channels.is_multiple_of(128)
             || !(4..=MAX_MIXTURE_ROUTES).contains(&fr.k)
             || !fr.k.is_multiple_of(4)
-            || fr.scores.shape() != [1, 1, 1, fr.channels as i32]
+            || fr.scores.shape() != [1, 1, tokens as i32, fr.channels as i32]
             || down.is_none()
             || mixture != Some(fr.k))
     {
         return Err(invalid(
-            "fused router requires single-token subgroup fast Q4_K SwiGLU + down mixture with matching score geometry",
+            "fused router requires short-row subgroup fast Q4_K SwiGLU + down mixture with matching score geometry",
         ));
     }
     let slices = (columns as u32).div_ceil(4);
@@ -774,11 +778,11 @@ pub(crate) fn emit_graph(
     if let Some(fr) = &fused_router {
         shader_outputs.push((
             c"router_weights",
-            Tensor::new([1, 1, 1, fr.k as i32], Scalar::F32)?,
+            Tensor::new([1, 1, tokens as i32, fr.k as i32], Scalar::F32)?,
         ));
         shader_outputs.push((
             c"router_indices",
-            Tensor::new([1, 1, 1, fr.k as i32 * 2], Scalar::I32)?,
+            Tensor::new([1, 1, 1, rows * 2], Scalar::I32)?,
         ));
     }
     let (grid, group) = if fast_q4k {

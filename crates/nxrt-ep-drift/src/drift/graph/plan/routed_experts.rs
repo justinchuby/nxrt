@@ -177,7 +177,7 @@ impl Discovery<'_> {
                 }
             }
         }
-        // Fuse single-token `TopK` router (`Softmax + TopK + normalize`) directly
+        // Fuse short-row `TopK` router (`Softmax + TopK + normalize`) directly
         // into `fast_q4k_swiglu` when its weights and indices feed only one
         // `PackedGrouped` Q4_K SwiGLU + down mixture node.
         {
@@ -191,7 +191,10 @@ impl Discovery<'_> {
                 let Ok(score_shape) = logical_shape(graph, router.scores) else {
                     continue;
                 };
-                if score_shape != [1, router.channels] {
+                let [tokens, channels] = *score_shape.as_slice() else {
+                    continue;
+                };
+                if channels != router.channels {
                     continue;
                 }
                 let [(pg_id, 2)] = *graph.uses(router.indices).as_slice() else {
@@ -227,13 +230,13 @@ impl Discovery<'_> {
                 let Ok(act_shape) = logical_shape(graph, act_id) else {
                     continue;
                 };
-                if act_shape.first().copied() != Some(1) {
+                if act_shape.first().copied() != Some(tokens) {
                     continue;
                 }
-                if !crate::packed_grouped::supports_router(device_info)
+                if !crate::packed_grouped::supports_router(device_info, tokens)
                     || !crate::packed_grouped::can_fuse_router(
                         pg_node,
-                        1,
+                        tokens,
                         router.channels,
                         router.k,
                         subgroup,

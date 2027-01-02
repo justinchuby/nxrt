@@ -690,13 +690,15 @@ pub(super) fn fast_q4k_swiglu(
         format!(
             r#"
   threadgroup int tg_expert;
+  int router_row = row / {top_k};
+  int choice = row % {top_k};
   if (row >= args.output.Width()) return;
   if (sg == 0) {{
     int lane = tid;
     float4 probs[{groups}];
     float largest = -INFINITY;
     for (int j = 0; j < {groups}; ++j) {{
-      float4 x = args.router_scores.Read(0, 0, lane + 32 * j);
+      float4 x = args.router_scores.Read(router_row, 0, lane + 32 * j);
       probs[j] = x;
       largest = max(largest, max(max(x.x, x.y), max(x.z, x.w)));
     }}
@@ -737,11 +739,11 @@ pub(super) fn fast_q4k_swiglu(
       indices[rank] = winner;
       // Only the writer of the route table needs every rank. All other
       // groups stop at their own expert, uniformly across the subgroup.
-      if (rank == row && (row != 0 || ucl::GetGroupId<2>() != 0)) break;
+      if (rank == choice && (choice != 0 || ucl::GetGroupId<2>() != 0)) break;
     }}
     if (lane == 0) {{
-      tg_expert = indices[row];
-      if (row == 0 && ucl::GetGroupId<2>() == 0) {{
+      tg_expert = indices[choice];
+      if (choice == 0 && ucl::GetGroupId<2>() == 0) {{
         float total = 0.0f;
         for (int j = 0; j < {top_k}; j += 4) {{
           float4 wrow = ucl::Init<float4>(chosen[j], chosen[j + 1], chosen[j + 2], chosen[j + 3]);
@@ -753,9 +755,9 @@ pub(super) fn fast_q4k_swiglu(
           float4 weights = wrow / denom;
           int4 low = ucl::Init<int4>(indices[j], 0, indices[j + 1], 0);
           int4 high = ucl::Init<int4>(indices[j + 2], 0, indices[j + 3], 0);
-          args.router_weights.Write(weights, 0, 0, j / 4);
-          args.router_indices.Write(low, 0, 0, j / 2);
-          args.router_indices.Write(high, 0, 0, j / 2 + 1);
+          args.router_weights.Write(weights, router_row, 0, j / 4);
+          args.router_indices.Write(low, 0, 0, (row + j) / 2);
+          args.router_indices.Write(high, 0, 0, (row + j) / 2 + 1);
         }}
       }}
     }}

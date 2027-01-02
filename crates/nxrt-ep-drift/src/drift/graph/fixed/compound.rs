@@ -73,6 +73,7 @@ impl Operator<'_> for Sparse {
 
 pub(in crate::drift::graph) struct Route {
     pub scores: ValueId,
+    pub tokens: usize,
     pub channels: usize,
     pub k: usize,
     pub floor: f32,
@@ -169,20 +170,26 @@ impl Operator<'_> for Expert {
             })
         };
         inputs.finish()?;
+        let tokens = *logical_shape(g, ids[0]).ok()?.first()?;
         let route = if routed {
             let scores = ids[2];
-            let [1, channels] = *logical_shape(g, scores).ok()?.as_slice() else {
+            let [rows, channels] = *logical_shape(g, scores).ok()?.as_slice() else {
                 return None;
             };
             let floor = bank.attributes.remove("router_floor")?.as_float()?;
             let k = bank.attr("mixture_selections")?.as_int()?.try_into().ok()?;
-            if !floor.is_finite() || floor <= 0. || g.value(scores).dtype() != DataType::Float32 {
+            if rows != tokens
+                || !floor.is_finite()
+                || floor <= 0.
+                || g.value(scores).dtype() != DataType::Float32
+            {
                 return None;
             }
             // Both virtual router ports are supplied by the score kernel.
             ids.push(scores);
             Some(Route {
                 scores,
+                tokens,
                 channels,
                 k,
                 floor,
@@ -191,13 +198,11 @@ impl Operator<'_> for Expert {
             None
         };
         bank = bank.with_inputs(ids.into_iter().map(Some).collect());
-        if !crate::packed_grouped::accepts_graph(&bank)
-            || logical_shape(g, bank.inputs()[0]?).ok()?.first() != Some(&1)
-        {
+        if !crate::packed_grouped::accepts_graph(&bank) || (shared.is_some() && tokens != 1) {
             return None;
         }
         if let Some(r) = &route
-            && !crate::packed_grouped::can_fuse_router(&bank, 1, r.channels, r.k, true)
+            && !crate::packed_grouped::can_fuse_router(&bank, tokens, r.channels, r.k, true)
         {
             return None;
         }
