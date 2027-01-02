@@ -3,19 +3,40 @@ use super::*;
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::Result<()> {
+    for (queries, keys, packed) in [
+        (24, 32, true),
+        (1, 35, false),
+        (3, 35, false),
+        (16, 36, false),
+    ] {
+        check_masked_scores(queries, keys, packed)?;
+    }
+    Ok(())
+}
+
+fn check_masked_scores(queries: usize, keys: usize, packed: bool) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
 
     let device = metal_device()?;
-    let (queries, heads, keys, depth) = (24usize, 4usize, 32usize, 128usize);
+    let (heads, depth) = (4usize, 128usize);
+    let dtype = if packed {
+        DataType::Float16
+    } else {
+        DataType::Float32
+    };
     let scale = (depth as f32).sqrt();
 
     let mut graph = ir();
     let q_id = graph.create_value(DataType::Float32, static_shape([1, queries, heads, depth]));
-    let pool_id = graph.create_value(DataType::Float16, static_shape([1, keys, depth]));
+    let pool_id = graph.create_value(dtype, static_shape([1, keys, depth]));
     let mask_i64 = graph.create_value(DataType::Int64, static_shape([1, queries, keys]));
     let zero_i64 = graph.create_value(DataType::Int64, static_shape([]));
     let mask_id = graph.create_value(DataType::Bool, static_shape([1, queries, keys]));
-    let widened = graph.create_value(DataType::Float32, static_shape([1, keys, depth]));
+    let widened = if packed {
+        graph.create_value(DataType::Float32, static_shape([1, keys, depth]))
+    } else {
+        pool_id
+    };
     let transposed = graph.create_value(DataType::Float32, static_shape([1, depth, keys]));
     let rhs = graph.create_value(DataType::Float32, static_shape([1, 1, depth, keys]));
     let dots = graph.create_value(DataType::Float32, static_shape([1, queries, heads, keys]));
@@ -74,10 +95,12 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
         vec![Some(mask_i64), Some(zero_i64)],
         vec![mask_id],
     ));
-    let mut cast = Node::new(NodeId(0), "Cast", vec![Some(pool_id)], vec![widened]);
-    cast.attributes
-        .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
-    graph.insert_node(cast);
+    if packed {
+        let mut cast = Node::new(NodeId(0), "Cast", vec![Some(pool_id)], vec![widened]);
+        cast.attributes
+            .insert("to".into(), Attribute::Int(DataType::Float32 as i64));
+        graph.insert_node(cast);
+    }
     let mut tr = Node::new(
         NodeId(1),
         "Transpose",
@@ -127,15 +150,29 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
     let vq: Vec<f32> = (0..queries * heads * depth)
         .map(|i| (((i * 19 + 7) % 29) as f32 - 14.0) * 0.08)
         .collect();
-    let vk_f16: Vec<u16> = (0..keys * depth)
-        .map(|i| half::f16::from_f32((((i * 13 + 5) % 23) as f32 - 11.0) * 0.07).to_bits())
+    let mut vk: Vec<f32> = (0..keys * depth)
+        .map(|i| (((i * 13 + 5) % 23) as f32 - 11.0) * 0.07)
         .collect();
-    // Causal mask with empty tail keys >= 20 to exercise early-exit fast path.
+    let bank = if packed {
+        vk.iter_mut()
+            .flat_map(|v| {
+                let h = half::f16::from_f32(*v);
+                *v = h.to_f32();
+                h.to_bits().to_ne_bytes()
+            })
+            .collect::<Vec<_>>()
+    } else {
+        vk.iter().flat_map(|v| v.to_ne_bytes()).collect()
+    };
     let vmask: Vec<i64> = (0..queries * keys)
         .map(|idx| {
             let q = idx / keys;
             let k = idx % keys;
-            i64::from(k < 20 && k <= q)
+            i64::from(if packed {
+                k < 20 && k <= q
+            } else {
+                k < 20 || k == keys - 1 - q
+            })
         })
         .collect();
 
@@ -148,10 +185,7 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
         "PackedRhsScores",
         &[
             &float_bytes(&vq),
-            &vk_f16
-                .iter()
-                .flat_map(|v| v.to_ne_bytes())
-                .collect::<Vec<_>>(),
+            &bank,
             &vmask
                 .iter()
                 .flat_map(|v| v.to_ne_bytes())
@@ -175,8 +209,8 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
                 cpu,
             ),
             TensorView::new(
-                DevicePtr(vk_f16.as_ptr().cast()),
-                DataType::Float16,
+                DevicePtr(bank.as_ptr().cast()),
+                dtype,
                 &[1, keys, depth],
                 &[(keys * depth) as i64, depth as i64, 1],
                 cpu,
@@ -212,7 +246,7 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
                     let mut dot = 0.0_f32;
                     for d in 0..depth {
                         let qv = vq[((q * heads) + h) * depth + d];
-                        let kv = half::f16::from_bits(vk_f16[k * depth + d]).to_f32();
+                        let kv = vk[k * depth + d];
                         dot += qv * kv;
                     }
                     total += dot.max(0.0);

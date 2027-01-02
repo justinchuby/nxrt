@@ -168,6 +168,7 @@ impl Scores {
             return None;
         };
         let align = match g.value(self.right).dtype() {
+            DataType::Float32 if q <= 16 && self.mask.is_some() => 4,
             DataType::Float16 => 8,
             DataType::Float8E4M3FN => 16,
             _ => return None,
