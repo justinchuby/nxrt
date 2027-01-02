@@ -1,4 +1,5 @@
 import NXRT
+import NXRTWorkflow
 import Foundation
 import PlaygroundKit
 import SwiftUI
@@ -9,7 +10,7 @@ struct Handwriting: View {
   @State private var model: DigitModel?
   @State private var ready = false
   @State private var message: String?
-  @State private var prediction: Int?
+  @State private var prediction: Classification?
   @State private var task: Task<Void, Never>?
   @State private var pixels = [Float](repeating: 0, count: 784)
   @State private var last: CGPoint?
@@ -49,17 +50,30 @@ struct Handwriting: View {
             .overlay(RoundedRectangle(cornerRadius: 24).stroke(.primary.opacity(0.08)))
             .shadow(color: .black.opacity(0.045), radius: 12, y: 5)
 
-            if let prediction {
-              HStack {
-                Text("Prediction").font(.headline)
-                Spacer()
-                Text(String(prediction)).font(.largeTitle.bold().monospacedDigit()).foregroundStyle(.tint)
+            if let prediction, let winner = prediction.indices.first {
+              VStack(alignment: .leading, spacing: 6) {
+                HStack {
+                  Text("Prediction").font(.headline)
+                  Spacer()
+                  Text(String(winner)).font(.largeTitle.bold().monospacedDigit()).foregroundStyle(.tint)
+                }
+                .accessibilityElement(children: .ignore).accessibilityLabel("Prediction  \(winner)")
+                .accessibilityIdentifier("prediction").accessibilityAddTraits(.isStaticText)
+                .onAppear { UIAccessibility.post(notification: .announcement, argument: "Prediction \(winner)") }
+                Text("Top predictions").font(.caption)
+                ForEach(0..<3, id: \.self) { rank in
+                  let probability = prediction.probabilities[rank]
+                  let label = probability.formatted(.percent.precision(.fractionLength(1)))
+                  HStack {
+                    Text(String(prediction.indices[rank])).bold()
+                    ProgressView(value: probability).accessibilityHidden(true)
+                    Text(label).monospacedDigit()
+                  }
+                  .accessibilityElement(children: .combine)
+                }
               }
               .padding(.horizontal, 18).padding(.vertical, 8)
               .background(.tint.opacity(0.09), in: RoundedRectangle(cornerRadius: 16))
-              .accessibilityElement(children: .ignore).accessibilityLabel("Prediction  \(prediction)")
-              .accessibilityIdentifier("prediction").accessibilityAddTraits(.isStaticText)
-              .onAppear { UIAccessibility.post(notification: .announcement, argument: "Prediction \(prediction)") }
             }
             if let task {
               HStack(spacing: 12) {
