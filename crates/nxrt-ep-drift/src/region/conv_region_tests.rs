@@ -62,3 +62,39 @@ fn malformed_convolution_keeps_the_standalone_boundary() {
     FuseRegions.run(&mut graph, &PassContext::new()).unwrap();
     assert_eq!(graph.num_nodes(), 2);
 }
+
+#[test]
+fn swish_keeps_convolution_chains_in_one_region() {
+    let mut graph = graph(true);
+    let mut activation = graph.node_mut(NodeId(1));
+    activation.set_op_type("Swish");
+    FuseRegions.run(&mut graph, &PassContext::new()).unwrap();
+    assert_eq!(graph.num_nodes(), 1);
+    let region = graph.nodes().values().next().unwrap();
+    let records = region.attr("instructions").unwrap().as_ints().unwrap();
+    assert_eq!(records.len() / RECORD_WORDS, 5);
+    assert_eq!(records[3 * RECORD_WORDS], 7);
+    assert_eq!(records[4 * RECORD_WORDS], i64::from(super::super::MUL_CODE));
+    let inputs = region.inputs().len() as i64;
+    assert_eq!(
+        &records[4 * RECORD_WORDS + 1..4 * RECORD_WORDS + 3],
+        &[inputs + 2, inputs + 3]
+    );
+    assert_eq!(
+        region.attr("output_slots").unwrap().as_ints().unwrap(),
+        &[inputs + 2, inputs + 4]
+    );
+}
+
+#[test]
+fn scaled_swish_retains_its_standalone_boundary() {
+    let mut graph = graph(false);
+    let mut activation = graph.node_mut(NodeId(1));
+    activation.set_op_type("Swish");
+    activation
+        .attributes_mut()
+        .insert("alpha".into(), Attribute::Float(0.5));
+    assert!(instruction(&graph, graph.node(NodeId(1))).is_none());
+    FuseRegions.run(&mut graph, &PassContext::new()).unwrap();
+    assert_eq!(graph.num_nodes(), 2);
+}

@@ -78,6 +78,8 @@ const SLICE: u32 = 16;
 const RMS: u32 = 17;
 const SMALL_ATTENTION: u32 = 18;
 const RECORD_WORDS: usize = 15;
+// Source-only marker, expanded to existing Sigmoid and Mul wire records.
+const SWISH: u32 = u32::MAX;
 
 const FP32_REGION_INPUT: u32 = 0;
 const I64_CAST_REGION_INPUT: u32 = 1;
@@ -311,6 +313,17 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         .input_values()
         .map(fp32_shape)
         .collect::<Option<Vec<_>>>()?;
+    if super::elementwise::swish_alpha(node, opset) == Some(1.0)
+        && inputs.as_slice() == [output.clone()]
+    {
+        return Some(Instruction {
+            op: SWISH,
+            first_operand: 0,
+            bias: false,
+            output: geometry,
+            geometry: [0; 8],
+        });
+    }
     // A 2D NCHW convolution already has the region's four physical axes.
     // Reuse the standalone decoder and emitter, including groups and padding.
     if node.op_type == "Conv" && inputs.first()?.len() == 4 {

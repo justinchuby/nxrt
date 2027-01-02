@@ -420,7 +420,7 @@ pub(super) fn make_node(
             .take(op.arity())
             .map(|value| slots[&value] as i64);
         program.extend([
-            i64::from(op.op),
+            i64::from(if op.op == SWISH { 7 } else { op.op }),
             operands.next()?,
             operands.next().unwrap_or(0),
         ]);
@@ -431,6 +431,17 @@ pub(super) fn make_node(
             geometry[1] = operands.next()?;
         }
         program.extend(geometry);
+        if op.op == SWISH {
+            let sigmoid = boundary.len() + program.len() / RECORD_WORDS - 1;
+            let input = slots[&node.input_values().next()?];
+            program.extend([
+                i64::from(super::super::MUL_CODE),
+                input as i64,
+                sigmoid as i64,
+            ]);
+            program.extend(op.output.map(i64::from));
+            program.extend([0; 8]);
+        }
         if op.bias {
             let conv = boundary.len() + program.len() / RECORD_WORDS - 1;
             let bias = operands.next()?;
