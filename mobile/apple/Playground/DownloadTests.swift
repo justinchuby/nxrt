@@ -135,13 +135,13 @@ final class DownloadTests: XCTestCase {
       XCTAssertEqual(choice.feedbackBytes(consumedRows: 0), 0)
       XCTAssertNil(choice.feedbackBytes(consumedRows: choice.maxRows + 1))
       XCTAssertEqual(choice.budget(requestedOutput: 32).prompt, 64)
-      let decoder = try await model.prepareTensors(entry: choice.program)
+      let decoder = try await model.prepareGeneration(choice)
       func run(cancelAfter count: Int? = nil) async throws -> [TokenEvent] {
         let (metrics, trace) = AsyncStream<StreamMetrics>.makeStream(bufferingPolicy: .bufferingOldest(2))
         let (events, output) = AsyncStream<TokenEvent>.makeStream(bufferingPolicy: .bufferingOldest(33))
         let reader = Task {
           defer { output.finish(); trace.finish() }
-          try await decoder.withTokens("Once upon a time", interface: choice.name, maxPromptTokens: 64,
+          try await decoder.withGeneration(.text("Once upon a time"),
                                        maxNewTokens: 32, queueItems: 1, outputBytes: 4096,
                                        rendering: .withPrompt, onMetrics: { trace.yield($0) }) { stream in
             var delivered = 0
@@ -1190,14 +1190,22 @@ final class DownloadTests: XCTestCase {
       XCTAssertFalse(disabled.inputInterfaces.isEmpty)
       let report = try await Model.withInspected(paths[0], maxLoadBytes: Int(HubInstaller.limit)) { $0.workflowReport }
       XCTAssertEqual(report.generationChoices.map(\.name), ["reply"])
+      let previous = try XCTUnwrap(report.generationChoices.first)
+      try await Model.withInspected(paths[0], disabledDrivers: [driver]) { restricted in
+        do {
+          _ = try await restricted.prepareGeneration(previous)
+          XCTFail("Reused a generation view excluded by current policy")
+        } catch {
+          XCTAssertTrue(String(describing: error).contains("Inspect the model again"))
+        }
+      }
       let model = try await Model.inspect(paths[0], maxLoadBytes: Int(HubInstaller.limit))
       do {
         XCTAssertEqual(report.generationChoices, model.generationChoices)
         let choice = try XCTUnwrap(report.generationChoices.first)
-        let program = try await model.prepareTensors(entry: choice.program)
+        let program = try await model.prepareGeneration(choice)
         try await ModelStore.shared.remove(root)
-        let result = try await program.withTokens("user hello assistant", interface: choice.name,
-                                                  maxPromptTokens: 3, maxNewTokens: 2) { events in
+        let result = try await program.withGeneration(.text("user hello assistant"), maxNewTokens: 2, rendering: .ids) { events in
           var ids: [UInt32] = []
           for try await event in events { ids.append(event.token) }
           return ids

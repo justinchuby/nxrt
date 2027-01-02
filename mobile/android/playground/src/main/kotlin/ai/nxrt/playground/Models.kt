@@ -6,7 +6,7 @@ import ai.nxrt.PackagePreview
 import ai.nxrt.Model.GenerationChoice
 import ai.nxrt.ChatMessage
 import ai.nxrt.ChatOptions
-import ai.nxrt.TokenRendering
+import ai.nxrt.GenerationModel
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
 import ai.nxrt.HubArtifact
@@ -1510,14 +1510,13 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                    val messages = if (chat) history + ChatMessage(ChatMessage.Role.USER, prompt) else null
-                    val input = prompt
+                    val input = if (chat) GenerationModel.Input.Chat(
+                        history + ChatMessage(ChatMessage.Role.USER, prompt), ChatOptions(65536, 1000000)
+                    ) else GenerationModel.Input.Text(prompt)
                     val stopped = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { owner ->
-                        val program = owner.prepareTensors(entry = choice.program)
+                        val program = owner.prepareGeneration(choice)
                         withContext(Dispatchers.Main.immediate) { status = "Generating…" }
-                        val stream = if (messages != null) program.chat(messages, choice.name,
-                            ChatOptions(65536, 1000000), minOf(8192, budget.prompt), outputLimit, outputBytes = 1 shl 20)
-                        else program.tokens(input, choice.name, minOf(8192, budget.prompt), outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
+                        val stream = program.generate(input, outputLimit, maxPromptTokens = 8192, outputBytes = 1 shl 20)
                         measured.consume(stream, started, host) { response = it }
                     }
                     status = if (stopped) "Finished · EOS" else "Finished · token limit"
