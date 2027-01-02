@@ -1999,3 +1999,55 @@ repetition. Keep the original kernels. To check future router changes,
 run `metal_v5_whole_graph_router_packed_grouped` on Metal. The widest
 case compares fused and standalone routing through the expert output
 with 17 equal candidates competing for 16 positions among 1,024 experts.
+
+### Two subgroups per single-row mixed projection
+
+Start from `c5bd1dbd8` and use the same release plugin build, CLI,
+M5 Ultra and 96-token ordinary greedy setup as above. The Q8_0 and
+BF16/FP16 projections share an activation. Each subgroup computes four
+columns independently, so changing the group size preserves both the
+dot reduction order and the storage types. Use two subgroups where the
+device supports 64 threads, otherwise one.
+
+| Workgroup experiment | Median tok/s | Interquartile range | Total ms |
+| --- | ---: | ---: | ---: |
+| 64 threads | 161.30 | 161.16–161.35 | 639.33 |
+| 128 threads, half bank first | 161.04 | 160.88–161.12 | 639.74 |
+| 256 threads | 160.34 | 160.12–160.45 | 641.09 |
+| Control, 128 threads | 160.61 | 160.31–160.70 | 642.22 |
+| Repeat 64 threads | 161.59 | 161.26–161.72 | 636.41 |
+| Control, 128 threads | 160.67 | 160.29–160.89 | 640.30 |
+
+Each row is a separate process with 12 warm Function samples.
+All runs matched tokens, publication sizes and counters. Keep the
+original bank order. The repeated 64-thread run was about 0.6% faster
+than either surrounding control.
+
+For a diagnostic trace use eight greedy tokens with a loop limit of
+two. Compare with the [six-token verification trace](qwen4-sampling.md#separate-gpu-timing-check)
+using the Q8_0 draft head. In a local profiling build split Metal
+command buffers at every dispatch in the zero-based range [144, 224)
+for graphs with more than 500 nodes. Use 144 dispatches per buffer
+outside the window in those graphs. Identify the shaders by their
+source and input sizes. Exclude the first two requests. These isolated
+medians include scheduling effects and do not add up to a request time.
+
+| Dispatch | Ordinary, 72 calls × occurrences | Three-row verification, 48 calls × occurrences |
+| --- | ---: | ---: |
+| Wide Q8_0 input projection | 30 µs × 5 | 36 µs × 2 |
+| Q4_K gate and up | 21 µs × 7 | 34 µs × 3 |
+| Q4_K down mixture | 12 µs × 7 | 20 µs × 3 |
+
+Only the ordinary wide projection includes the narrow bank. Its median
+fell to 29 µs with 64 threads. Its p95 stayed at 30 µs. The two-step
+trace median stayed at 11.168 ms. Use untraced runs for throughput.
+
+Repeat the two recommended [sampling profiles](qwen4-sampling.md#reproduce-the-comparison)
+with seeds 42–53 and 96 tokens, using the ordinary controls from the
+non-finite check experiment. Both policies matched all token IDs and
+publication boundaries. These small changes come from separate runs.
+
+| Ordinary profile | Median tok/s before → after | Total ms before → after | Faster seeds |
+| --- | ---: | ---: | ---: |
+| Thinking | 152.27 → 153.71 | 719.31 → 713.75 | 12/12 |
+| Non-thinking | 151.21 → 151.53 | 724.52 → 724.26 | 11/12 |

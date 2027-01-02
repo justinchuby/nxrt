@@ -271,9 +271,10 @@ fn q8_projection_fuses_half_pair() -> anyhow::Result<()> {
 
 pub(super) fn check_q8_half_pair(device: Option<Device>) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, static_shape};
-    // Q8HalfPair: Q8_0 PackedMatMul (N=2048, K=512) + BF16 TransposedHalfMatMul (N=16, K=512).
+    // An odd number of Q8 slices puts the bank boundary inside a
+    // workgroup and leaves one idle subgroup in the last group.
     let depth = 512usize;
-    let q8_cols = 2048usize;
+    let q8_cols = 2052usize;
     let half_cols = 16usize;
     let mut p_q8 = vec![0_u8; q8_cols * (depth / 32) * 34];
     for (i, block) in p_q8.chunks_exact_mut(34).enumerate() {

@@ -504,8 +504,10 @@ pub(crate) fn emit_graph_q8_half_pair(
     let q8_slices = mq.n / 4;
     let half_slices = mh.n / 4;
     let total_slices = q8_slices + half_slices;
-    let sg_per_wg = if total_slices >= 4 && builder.supports_x_workgroup(128)? {
-        4usize
+    // Each subgroup owns its four columns. Smaller workgroups spread
+    // narrow bank tails across more groups without splitting any dot.
+    let sg_per_wg = if total_slices >= 2 && builder.supports_x_workgroup(64)? {
+        2usize
     } else {
         1usize
     };
