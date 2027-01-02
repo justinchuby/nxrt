@@ -95,11 +95,16 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
         )
     };
 
+    let update = split_tile_update(
+        v_groups,
+        v_slices,
+        "simd_shuffle(key_index, ushort(ti))",
+        &read_value,
+    );
     let split_source = format!(
         r#"
 MAIN_FUNCTION($0) {{
 {q_sh_decl}{v_merge_decl}  threadgroup float tile_scores[16];
-  threadgroup int tile_tokens[16];
   int row = ucl::GetGlobalId<1>();
   int y = row / {queries};
   int qpos = row % {queries};
@@ -135,14 +140,11 @@ MAIN_FUNCTION($0) {{
 
   for (int u0 = u_start; u0 < u_end; u0 += 16) {{
     int tile_len = min(16, u_end - u0);
-    if (slice < tile_len) {{
-      int u = u0 + slice;
-      tile_tokens[slice] = args.unique_keys.Read(qpos, 0, u >> 2)[u & 3];
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
-
+    // Each subgroup owns a copy of the 16 indices, one per lane.
+    int u = u0 + lane;
+    int key_index = lane < tile_len ? args.unique_keys.Read(qpos, 0, u >> 2)[u & 3] : 0;
     for (int ti = sg; ti < tile_len; ti += {num_sg}) {{
-      int token = tile_tokens[ti];
+      int token = simd_shuffle(key_index, ushort(ti));
       float partial = 0.0f;
       for (int d = lane; d < {d_slices}; d += 32) {{
         float4 qv = {load_q};
@@ -154,53 +156,7 @@ MAIN_FUNCTION($0) {{
     }}
     ucl::SyncThreads<WorkGroup, Local>();
 
-    float m_tile = {negative_infinity};
-    int tile_any = 0;
-    for (int ti = 0; ti < tile_len; ++ti) {{
-      float sc = tile_scores[ti];
-      uint bits = ucl::Reinterpret<float, uint>(sc);
-      if ((bits & 0x7fffffffu) > 0x7f800000u) {{
-        has_nan = 1;
-        nan_val = sc;
-        break;
-      }}
-      if (bits != 0xff800000u) {{
-        if (!tile_any || sc > m_tile) m_tile = sc;
-        tile_any = 1;
-      }}
-    }}
-    if (has_nan != 0) break;
-    if (tile_any != 0) {{
-      float m_new = any_cur != 0 ? max(m_cur, m_tile) : m_tile;
-      bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
-      float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
-      acc *= scale_old;
-      float tile_sum = 0.0f;
-      for (int ti = 0; ti < tile_len; ++ti) {{
-        float sc = tile_scores[ti];
-        uint bits = ucl::Reinterpret<float, uint>(sc);
-        if (bits != 0xff800000u) {{
-          tile_sum += m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
-        }}
-      }}
-      if (vl < {v_slices}) {{
-        for (int ti = vg; ti < tile_len; ti += {v_groups}) {{
-          float sc = tile_scores[ti];
-          uint bits = ucl::Reinterpret<float, uint>(sc);
-          if (bits != 0xff800000u) {{
-            float w = m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new);
-            if (w != 0.0f) {{
-              int token = tile_tokens[ti];
-              acc = fma(float4(w), {read_value}, acc);
-            }}
-          }}
-        }}
-      }}
-      l_cur = l_cur * scale_old + tile_sum;
-      m_cur = m_new;
-      any_cur = 1;
-    }}
-    ucl::SyncThreads<WorkGroup, Local>();
+{update}    ucl::SyncThreads<WorkGroup, Local>();
   }}
 {v_merge_code}
   if (slice == 0) {{
