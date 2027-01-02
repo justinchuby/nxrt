@@ -1109,13 +1109,8 @@ Model.withInspected(path, maxLoadBytes = 67108864L) { model ->
 }
 ```
 
-For a no-default regression package, run this in `mobile/native`.
-
-```sh
-python3 -c 'from chat_fixture import build, Path; Path("multi.nxrtpackage").write_bytes(build(4096, multiple=True))'
-```
-
-Stage the result like the [voice fixture](#synthesize-a-sentence) with title
+Stage [dual.nxrtpackage](native/dual.nxrtpackage) like the
+[voice fixture](#synthesize-a-sentence) with title
 `00 Multiple views`. Run `testMultipleGenerationViews` on iOS or
 `PlaygroundTest#multipleGenerationViews` with `-e multiText true` on Android.
 The raw `complete` interface has six rows. The `reply` interface supports chat.
@@ -2000,16 +1995,20 @@ synthetic Hub descriptors. The tests run without a live repository.
 | --- | --- | --- |
 | Hub | [external](native/external.nxrtpackage) | Float32 input `X = [0]` gives `Y = [2]` using packaged weights. |
 | Hub and Workflow | [chat](native/chat.nxrtpackage) | One user turn with `hello` gives token IDs 4 and 5, final text `reply` and EOS. |
-| Same chat client | [generation](native/generation.nxrtpackage) | Same graph and output with a six-row budget instead of 4096. |
-| Same chat client | [completion](native/completion.nxrtpackage) | Inspection exposes one raw generation interface and no chat choice. Stop before preparing a program. |
+| Hub and Workflow | [generation](native/generation.nxrtpackage) | Same graph and output with a six-row budget instead of 4096. |
+| Hub and Workflow | [completion](native/completion.nxrtpackage) | Raw `user hello hello assistant` gives IDs 4, 4 and 5, final text `reply reply` and EOS at six consumed rows. |
+| Hub and Workflow | [dual](native/dual.nxrtpackage) | With no default program, both interfaces independently produce the chat and raw results above. |
 
 For each archive, the first process starts with an empty store, installs
 through `HubInstaller` and runs under `HubSelection.withInstalled`. The next
 process receives only the installation directory. It reopens the verified
 selection, repeats inference, releases its lease and deletes the installation.
-All three generation archives install as `nested/model.nxrtpackage`. The consumer
-selects a unique chat interface from `generationChoices`, prepares its
-program and reads the token stream with a one-item queue.
+All four generation archives install as `nested/model.nxrtpackage`. The
+consumer reads `generationChoices` without relying on filenames. Each
+`prepareGeneration` consumes an inspection, so the client opens a fresh
+inspection for each choice under the same installation lease. Each stream
+uses a one-item queue. The tests check the consumed rows and four bytes of
+feedback per row from this fixture’s scalar Float32 history.
 
 In Playground, run **Add bundled .nxrtpackage** for the external-weight
 case or **Add text generation example** for the chat case. Inspect the

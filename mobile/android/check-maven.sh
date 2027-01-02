@@ -28,11 +28,11 @@ fi
 cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
-cp ../native/{external,chat,generation,completion}.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
+cp ../native/{external,chat,generation,completion,dual}.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
 mkdir -p "$work/src/workflowChecks/assets/tiny-llm" "$work/src/workflowChecks/assets/workflow"
 cp ../native/tests/workflow/inference_metadata.json "$work/src/workflowChecks/assets/workflow/"
 cp ../native/relu.onnx.textproto "$work/src/workflowChecks/assets/workflow/model.onnx.textproto"
-cp ../native/{chat,completion}.nxrtpackage "$work/src/workflowChecks/assets/"
+cp ../native/{chat,completion,dual}.nxrtpackage "$work/src/workflowChecks/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/workflowChecks/assets/tiny-llm/"
 mkdir -p "$work/src/workflowChecks/assets"
 cp ../native/generation.nxrtpackage "$work/src/workflowChecks/assets/"
@@ -161,7 +161,7 @@ for variant in core hub text hubText workflow hubTextWorkflow; do
         fi
         case "$variant" in
             hub) fixtures=(external) ;;
-            hubTextWorkflow) fixtures=(chat generation completion) ;;
+            hubTextWorkflow) fixtures=(chat generation completion dual) ;;
             *) continue ;;
         esac
         for fixture in "${fixtures[@]}"; do

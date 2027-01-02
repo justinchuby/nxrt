@@ -3,6 +3,7 @@ import hashlib
 import json
 from pathlib import Path
 import unittest
+import zipfile
 
 CATALOG = Path(__file__).parent / "catalog"
 
@@ -10,13 +11,24 @@ CATALOG = Path(__file__).parent / "catalog"
 class Catalog(unittest.TestCase):
     def test_offline_install_pins(self):
         native = CATALOG.parent / "native"
-        for fixture in ("external", "chat", "generation", "completion"):
+        for fixture in ("external", "chat", "generation", "completion", "dual"):
             with self.subTest(fixture=fixture):
                 pin = json.loads((native / f"{fixture}.pin.json").read_bytes())
                 data = (native / f"{fixture}.nxrtpackage").read_bytes()
                 self.assertEqual(pin["bytes"], len(data))
                 self.assertEqual(pin["sha256"], hashlib.sha256(data).hexdigest())
                 self.assertEqual(pin["filename"], "nested/model.nxrtpackage")
+
+    def test_generation_without_a_default(self):
+        with zipfile.ZipFile(CATALOG.parent / "native" / "dual.nxrtpackage") as archive:
+            doc = json.loads(archive.read("inference_metadata.json"))
+        self.assertNotIn("default", doc)
+        views = doc["interfaces"]
+        self.assertEqual(set(views), {"complete", "reply"})
+        self.assertEqual(views["complete"]["program"], views["reply"]["program"])
+        self.assertNotIn("chat", views["complete"]["parameters"])
+        self.assertEqual(views["complete"]["parameters"]["max_rows"], 6)
+        self.assertIn("chat", views["reply"]["parameters"])
 
     def test_caption_files(self):
         for folder, snapshot in [("starlingEncoder", "starling"), ("nanoFeatures", "cohere")]:

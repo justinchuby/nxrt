@@ -146,6 +146,7 @@ if __name__ == "__main__":
     root = Path(__file__).parent
     for name, data in (
         ("generation", build(6)),
+        ("dual", build(4096, multiple=True)),
         ("chat", build(4096)),
         ("completion", build(6, completion_only=True)),
     ):
