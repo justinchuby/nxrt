@@ -218,8 +218,16 @@ struct SpeechLab: View {
 }
 
 struct PackageSpeech: View {
-  // The WAV reader accepts 16 kHz. Limit the model context to one minute.
-  static let windowLimit = 60 * 16_000
+  // Keep both a duration limit and the original PCM allocation ceiling.
+  static func supports(_ capability: SpeechCapability) -> Bool {
+    (8000...192000).contains(capability.sampleRate)
+      && (1...min(960000, 60 * Int(capability.sampleRate))).contains(capability.windowSamples)
+  }
+
+  let capability: SpeechCapability
+  @State private var language: String?
+  @State private var mode: String?
+  @State private var timing = false
   let open: () async throws -> URL
   let admission: ConcurrencyLimiter
   let limit: Int
@@ -230,6 +238,20 @@ struct PackageSpeech: View {
   var body: some View {
     Section("Package transcription") {
       Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
+      Text("Model · \(capability.sampleRate) Hz · \(capability.windowSamples) samples per window").font(.caption)
+      if !capability.languages.isEmpty {
+        Picker("Language", selection: $language) {
+          Text("Package default").tag(String?.none)
+          ForEach(capability.languages, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+      }
+      if !capability.modes.isEmpty {
+        Picker("Mode", selection: $mode) {
+          Text("Default · " + capability.defaultMode).tag(String?.none)
+          ForEach(capability.modes, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+      }
+      Toggle("Request timestamps", isOn: $timing)
       Button("Transcribe bundled WAV") { run(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { run($0) }
@@ -241,21 +263,38 @@ struct PackageSpeech: View {
     start {
       captions = nil
       let audio = try file?.get() ?? Speech.resource("brother.wav")
-      captions = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit)
+      captions = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit,
+                                           language: language, mode: mode, timing: timing)
     }
   }
 
-  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int) async throws -> String {
+  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int,
+                         language: String? = nil, mode: String? = nil, timing: Bool = false) async throws -> String {
     let pcm = try Speech.waveform(audio).floats()
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
+      guard let capability = model.speech, supports(capability) else {
+        throw LabError("Unsupported speech rate or window. Inspect the package again.")
+      }
       let speech = try await model.prepareSpeech()
       let packets = AsyncStream<[Float]> { sink in sink.yield(pcm); sink.finish() }
-      let options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: windowLimit)
+      var options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: capability.windowSamples)
+      options.resample = capability.sampleRate != options.sampleRate
+      options.language = language
+      options.mode = mode
+      options.timing = timing
       let text = try await speech.withCaptions(packets, options: options) { captions in
         var lines = [String]()
         for try await caption in captions {
           lines.append(caption.transcript + (caption.stop == .length ? " [length limit]" : ""))
+          if timing {
+            for unit in caption.units ?? [] {
+              let rate = Double(caption.sampleRate)
+              let interval = String(format: "%.3f–%.3f s", locale: Locale(identifier: "en_US_POSIX"),
+                                    Double(unit.samples.lowerBound) / rate, Double(unit.samples.upperBound) / rate)
+              lines.append("[\(interval)] \(unit.text)")
+            }
+          }
         }
         return lines.filter { !$0.isEmpty }.joined(separator: "\n")
       }

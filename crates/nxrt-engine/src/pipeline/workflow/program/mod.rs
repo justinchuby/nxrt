@@ -548,12 +548,7 @@ impl ProgramRuntime {
         let once = sessions(phase)?;
         let resident = sessions(repeated)?;
         for &index in once.difference(&resident) {
-            let session = &mut self.sessions[index];
-            if session.device_id().device_type == nxrt_ir::DeviceType::Cpu
-                && session.heterogeneous_placement_report().is_none()
-            {
-                session.set_release_dead_values(true);
-            }
+            crate::pipeline::stream_cpu_activations(&mut self.sessions[index]);
         }
         Ok(())
     }

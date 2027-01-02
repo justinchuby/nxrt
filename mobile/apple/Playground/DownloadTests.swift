@@ -282,6 +282,23 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testPackageSpeechWindows() throws {
+    func accepted(_ rate: Int, _ window: Int) throws -> Bool {
+      let json = """
+      {"sample_rate":\(rate),"window_samples":\(window),"overlap_samples":0,
+       "languages":[],"modes":[],"default_mode":"default"}
+      """
+      return PackageSpeech.supports(try JSONDecoder().decode(SpeechCapability.self, from: Data(json.utf8)))
+    }
+    XCTAssertTrue(try accepted(8000, 480000))
+    XCTAssertFalse(try accepted(8000, 480001))
+    XCTAssertTrue(try accepted(48000, 960000))
+    XCTAssertFalse(try accepted(48000, 960001))
+    XCTAssertFalse(try accepted(192001, 64000))
+    XCTAssertFalse(try accepted(16000, 0))
+  }
+
+  @MainActor
   func testPackageSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
@@ -291,7 +308,13 @@ final class DownloadTests: XCTestCase {
     let capability = inspected.speech
     await inspected.close()
     XCTAssertEqual(capability?.sampleRate, 16000)
-    let text = try await PackageSpeech.transcribe(path, audio: Speech.resource("brother.wav"), admission: host, limit: limit)
+    let audio = try Speech.resource("brother.wav")
+    let plain = try await PackageSpeech.transcribe(path, audio: audio, admission: host, limit: limit)
+    XCTAssertTrue(plain.localizedCaseInsensitiveContains("brother"), plain)
+    XCTAssertFalse(plain.contains(" s]"))
+    let text = try await PackageSpeech.transcribe(path, audio: audio, admission: host, limit: limit,
+                                                   language: "en", mode: capability?.defaultMode, timing: true)
+    XCTAssertTrue(text.contains(" s]"), text)
     XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
   }
   #endif

@@ -732,6 +732,14 @@ mod host;
 pub use host::HostWorkflow;
 
 impl ManagedWorkflow {
+    /// Each managed entry owns its tensor sessions, even when entries
+    /// share weights. Opaque invocations retain their state policy.
+    pub(crate) fn stream_phase_activations(&mut self) {
+        for session in self.tensors.values_mut() {
+            pipeline::stream_cpu_activations(session);
+        }
+    }
+
     /// Bind every invoked graph. Tensor-only sessions must be free of hidden
     /// semantic state. Explicit tensor carries stay with the interpreter.
     pub fn bind(

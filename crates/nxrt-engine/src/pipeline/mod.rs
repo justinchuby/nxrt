@@ -806,6 +806,16 @@ pub(crate) struct WorkflowRuntime {
     backend: runtime_state::WorkerBackend,
 }
 
+/// Recycle dead intermediates in variable-length, non-repeating phases.
+/// Device and mixed placements keep their own allocation policies.
+pub(crate) fn stream_cpu_activations(session: &mut nxrt_session::InferenceSession) {
+    if session.device_id().device_type == nxrt_ir::DeviceType::Cpu
+        && session.heterogeneous_placement_report().is_none()
+    {
+        session.set_release_dead_values(true);
+    }
+}
+
 pub(crate) fn plan_carries_session_state(
     plan: &nxrt_metadata::state_plan::ResolvedStatePlan,
 ) -> bool {
