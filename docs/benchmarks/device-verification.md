@@ -2366,3 +2366,113 @@ Run the 12-token case in a fresh process with
 `NXRT_DRIFT_METAL_DISABLE_TENSOR=1`. The fallback returned the same
 IDs, publication sizes and counters. This exercises the feature switch
 on the same device. Repeat on each target GPU for performance claims.
+
+### Q4_K activation sharing and command scheduling
+
+Repeat the [paired ordinary comparison](#ordinary-q4_k-loop-and-shared-port-reuse)
+using CLI `ea4eb65d6`, control plugin `7f8dd679a` and the native
+backend from #7278 on M5 Ultra. Use 96 greedy tokens and 12 warm
+pairs for each experiment. All pairs matched IDs, publication
+boundaries and counters.
+
+| Prototype | Median paired change | Wins |
+| --- | ---: | ---: |
+| Convert unpacked integers through half before FP32 | +0.08% | 6/12 |
+| Share activation sums during route selection | −0.11% | 3/12 |
+| Also share the activation vector | +0.49% | 6/12 |
+| Shared vector, plugin order reversed | −0.08% | 6/12 |
+
+For the first experiment convert codes from 0 to 15 to half exactly
+before widening to float in gate, up and down. Keep FP32 projections.
+For the next experiment retain the first subgroup for routing, and
+use two of the waiting subgroups to sum the low and high halves of
+each 64-element activation segment. Broadcast the 64 FP32 sums through
+threadgroup memory at the existing barrier. The last variant also
+stages the 2,048 FP32 activation elements. Require four subgroups
+and enough threadgroup memory. A compile diagnostic confirmed that
+the 2,048 × 512 projections used the shared vector. Keep the original
+kernels.
+
+In the 12-token [greedy trace](#share-a-row-scan-between-argmax-and-the-non-finite-check)
+force `NXRT_DRIFT_METAL_CONCURRENT_GRAPH=1` in a fresh process.
+Dependency analysis grouped 1,126 dispatches into 1,078 batches,
+only 40 with parallel work. The median of 120 warm two-step calls
+went from 11.000 to 11.157 ms and p95 from 11.059 to 11.302 ms.
+The default scheduling threshold keeps this graph serial.
+
+### Prune wide TopK blocks with a per-lane bound
+
+On M5 Ultra use the CLI at `ea4eb65d6`, Metal backend from #7278 and
+release plugin at `7f8dd679a` as control. Rebuild the plugin with the
+updated first stage. For FP32 rows with at least 65,536 effective
+columns, one to four rows and K from 4 through 32, the subgroup
+path splits a row into 256 spans. Each lane retains four key/index
+pairs from its span. Merge up to three ranks per lane. If the
+fourth pair in any lane can beat the current kth pair, scan the span
+again, omitting the three candidates already merged from each lane.
+In particular, one lane can supply all K winners. Equal keys favor
+earlier indices even when the earlier index arrives in the second pass.
+
+For an isolated test adapt
+`metal_v5_topk_rolling_large_channels_matches_reference` to use
+248,320 columns, K = 20 and the row counts below. For each flat index
+`i`, compute `v = (i as u32).wrapping_mul(0x9e3779b9)` and use
+`(v ^ (v >> 16)).wrapping_mul(0x85ebca6b) as i32 as f32` as the
+score. Set columns past the live prefix to negative infinity. In a local
+test build compile both shader
+variants in the same process. Use identical shared buffers, alternate
+which executable goes first for 110 pairs per case, and enable
+`NXRT_DRIFT_METAL_TIMING=1`. Discard ten pairs. Compare the final
+values byte for byte and the INT64 indices against a host sort.
+
+| Input | Previous median / p95 µs | Updated median / p95 µs | Faster pairs |
+| --- | ---: | ---: | ---: |
+| One row | 119 / 121 | 86 / 88 | 100/100 |
+| Three rows | 136.5 / 142.1 | 80.5 / 82 | 100/100 |
+| 64,000 live columns | 51 / 95 | 39 / 71 | 100/100 |
+| Fully masked | 33 / 33 | 33 / 33 | 40/100 |
+| Ascending index as score | 53 / 54 | 32 / 32 | 100/100 |
+| Negated index as score | 57 / 70 | 57.5 / 69 | 25/100 |
+| Index at multiples of 32, zero elsewhere | 57 / 124 | 63 / 136 | 0/100 |
+
+Use a single row unless indicated. Compare within each row since GPU
+timings varied across runs. Concentrating all winners in one lane
+forces a second scan, which can cost more than the earlier rolling
+merge. The new selection uses the same three dispatches and scratch
+buffers as before.
+
+With tracing off, alternate the two plugins for the
+[recommended chat profiles](qwen4-sampling.md#reproduce-the-comparison).
+Use the same 96-token limit, seeds 42–53 and a device loop depth of
+two. Repeat with plugin load order reversed. Each row shows median
+rates over 12 warm Function requests and the median of 12 paired
+rate changes, always updated relative to previous. All 48 pairs
+matched token IDs, publication sizes and counters.
+
+| Profile | Loaded first | Previous tok/s | Updated tok/s | Median paired change | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Thinking | Previous | 147.88 | 148.00 | +0.93% | 8/12 |
+| Thinking | Updated | 151.68 | 151.25 | −0.41% | 5/12 |
+| Non-thinking | Previous | 145.17 | 145.70 | +0.35% | 8/12 |
+| Non-thinking | Updated | 141.22 | 143.60 | +0.06% | 7/12 |
+
+The paired changes across both orders were +0.22% for Thinking
+and +0.10% for Non-thinking. Variation in the full decoder leaves
+the end-to-end benefit uncertain. Greedy sampling uses ArgMax.
+
+For connected MTP repeat both chat profiles with the
+[Q8_0 draft head](qwen4-sampling.md#quantize-only-the-draft-output-projection).
+Use adaptive widths and set the loop limit to the cap. Run the updated
+plugin first in Thinking then Non-thinking order and the previous
+plugin in reverse order. All 24 pairs agreed on IDs, boundaries and
+counters. The table uses separate processes, so changes in system
+load may influence these rates.
+
+| Profile | Cap | Accepted / proposed | Calls | Previous tok/s | Updated tok/s | Updated first / total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 3 | 658 / 1,127 | 459 | 162.78 | 164.63 | 107.17 / 684.47 |
+| Non-thinking | 2 | 573 / 932 | 542 | 148.37 | 157.41 | 108.45 / 712.31 |
+
+One Non-thinking seed (46) differed from the older draft-width
+study. Both builds in this comparison reproduced the same 50
+acceptances from 78 proposals at that seed.
