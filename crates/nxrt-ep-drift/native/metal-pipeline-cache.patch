@@ -87,7 +87,7 @@
      const CreateGpuModelInfo& create_info, GpuModel* gpu_model,
 -    Environment* environment, std::vector<uint8_t>* serialized_model) {
 +    Environment* environment, std::vector<uint8_t>* serialized_model,
-+    bool compact_schedule) {
++    MemoryManager::ScratchReuse reuse) {
    device_ = environment->device();
    flatbuffers::FlatBufferBuilder builder;
    flatbuffers::Offset<ml_drift::data::GpuModel> gpu_model_fb;
@@ -114,7 +114,7 @@
        model_id_, memory_manager_.AllocateMemory(*environment, *gpu_model, external_tensors,
 -                                                external_mutable_tensors_allocated_temporarily));
 +                                                external_mutable_tensors_allocated_temporarily,
-+                                                compact_schedule));
++                                                reuse));
  
 +  const double memory_ms = elapsed();
    GetMutableNodes(create_info.external_mutable_tensors);
@@ -186,22 +186,28 @@
        continue;
 --- a/ml_drift/metal/memory_manager.h
 +++ b/ml_drift/metal/memory_manager.h
-@@ -49,7 +49,7 @@
+@@ -43,4 +43,5 @@
+ class MemoryManager {
+  public:
++  enum class ScratchReuse { kImmediate, kCompact, kWindowed };
+   using ModelId = uint32_t;
+   using Key = std::pair<ModelId, ValueId>;
+@@ -49,7 +50,7 @@
        const Environment& env, const GpuModel& gpu_model,
        const ExternalTensorsInfo& external_tensors,
        std::vector<std::unique_ptr<MetalSpatialTensor>>&
 -          external_mutable_tensors);
-+          external_mutable_tensors, bool compact_schedule = false);
++          external_mutable_tensors, MemoryManager::ScratchReuse reuse = MemoryManager::ScratchReuse::kImmediate);
    MetalSpatialTensor* GetSpatialTensor(Key key);
    // Can be used only with ids from mutable_tensors in external_tensors
    // Must be called after initialization and before execution
-@@ -101,7 +101,8 @@
+@@ -101,7 +102,8 @@
                                               const Environment& env);
    absl::Status AllocateMemoryForBuffers(
        ModelId model_id, const Environment& env,
 -      const std::map<ValueId, int2>& buffer_usages);
 +      const GpuModel& gpu_model,
-+      const std::map<ValueId, int2>& buffer_usages, bool compact_schedule);
++      const std::map<ValueId, int2>& buffer_usages, MemoryManager::ScratchReuse reuse);
    absl::Status AllocateMemoryForTextures(
        ModelId model_id, const Environment& env,
        const std::map<ValueId, int2>& texture_usages);
@@ -341,7 +347,7 @@
      const Environment& env, const GpuModel& gpu_model, const ExternalTensorsInfo& external_tensors,
 -    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors) {
 +    std::vector<std::unique_ptr<MetalSpatialTensor>>& external_mutable_tensors,
-+    bool compact_schedule) {
++    MemoryManager::ScratchReuse reuse) {
 +  using Clock = std::chrono::steady_clock;
 +  auto begin = Clock::now();
 +  const auto elapsed = [&] {
@@ -366,7 +372,7 @@
 -  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(model_id, env, buffer_usages));
 +  const double usage_ms = elapsed();
 +  ABSL_RETURN_IF_ERROR(AllocateMemoryForBuffers(
-+      model_id, env, gpu_model, buffer_usages, compact_schedule));
++      model_id, env, gpu_model, buffer_usages, reuse));
 +  const double buffers_ms = elapsed();
 +  if (std::getenv("NXRT_DRIFT_METAL_TIMING")) {
 +    std::fprintf(stderr, "drift-metal-memory external_ms=%.3f constants_ms=%.3f usage_ms=%.3f buffers_ms=%.3f\n",
@@ -382,11 +388,11 @@
 -                                                     const std::map<ValueId, int2>& buffer_usages) {
 +                                                     const GpuModel& gpu_model,
 +                                                     const std::map<ValueId, int2>& buffer_usages,
-+                                                     bool compact_schedule) {
++                                                     MemoryManager::ScratchReuse reuse) {
    // From Apple documentation:
    // For buffers in the device address space, align the offset to the data type
    // consumed by the compute function (which is always less than or equal to 16
-@@ -318,18 +450,133 @@
+@@ -318,18 +450,149 @@
    }
  
    ObjectsAssignment<size_t> buffer_assignment;
@@ -399,8 +405,8 @@
 +  const size_t offset_limit = std::min<size_t>(
 +      kMaxTotalOffsetSizeToEnableOffsetAssignment, env.GetInfo().GetMaxBufferSize());
 +  // Premature scratch reuse adds write-after-read dependencies between
-+  // independent branches. Delay reuse for two batches of eight dispatches
-+  // only when even a fully disjoint, aligned layout fits the small budget.
++  // independent branches. Compact graphs may defer every buffer if even
++  // a fully disjoint, aligned layout fits the small budget.
 +  const auto fits = [&] {
 +    size_t remaining = std::min<size_t>(offset_limit, 1 << 20);
 +    for (const auto& record : buffer_usage_records) {
@@ -411,13 +417,29 @@
 +    }
 +    return true;
 +  };
-+  const bool deferred = compact_schedule && fits();
-+  if (deferred) {
++  const bool compact = reuse == ScratchReuse::kCompact && fits();
++  const bool windowed = reuse == ScratchReuse::kWindowed;
++  bool deferred = false;
++  if (compact || windowed) {
 +    const TaskId end = gpu_model.nodes.size();
++    // Extend lifetimes by at most two batches of eight dispatches. For
++    // larger graphs, charge aligned bytes to the original last reader.
++    // At any task at most 16 such buckets overlap, bounding additional
++    // live scratch at 1 MiB before allocator fragmentation.
++    constexpr TaskId kDelay = 16;
++    constexpr size_t kBucket = (1 << 20) / kDelay;
++    std::vector<size_t> remaining(windowed ? end : 0, kBucket);
 +    for (auto& record : buffer_usage_records) {
-+      if (record.last_task < end) {
-+        record.last_task += std::min<TaskId>(16, end - record.last_task);
++      if (record.last_task >= end) continue;
++      if (windowed) {
++        auto& available = remaining[record.last_task];
++        if (record.tensor_size > available) continue;
++        const size_t bytes = AlignByN(record.tensor_size, min_common_alignment);
++        if (bytes > available) continue;
++        available -= bytes;
 +      }
++      record.last_task += std::min<TaskId>(kDelay, end - record.last_task);
++      deferred = true;
 +    }
 +  }
 +  // Larger contiguous allocations can hurt compression. Only expand the
@@ -530,7 +552,7 @@
    }
  
    std::vector<const Buffer*> mtl_buffers;
-@@ -368,9 +598,6 @@
+@@ -368,9 +614,6 @@
  
    for (auto& usage : buffer_usages) {
      const auto& td = tensors_descs_[Key(model_id, usage.first)];
@@ -540,7 +562,7 @@
      auto& tensor = value_id_to_buffer_[Key(model_id, usage.first)];
      uint64_t base_buffer_offset = 0;
      const Buffer* selected_buffer = nullptr;
-@@ -380,6 +607,8 @@
+@@ -380,6 +623,8 @@
            offset_assignment
                .offsets[value_id_to_shared_buffer_tensors[usage.first]];
      } else {
@@ -557,7 +579,7 @@
        const CreateGpuModelInfo& create_info, GpuModel* gpu_model,
 -      Environment* env, std::vector<uint8_t>* serialized_model = nullptr);
 +      Environment* env, std::vector<uint8_t>* serialized_model = nullptr,
-+      bool compact_schedule = false);
++      MemoryManager::ScratchReuse reuse = MemoryManager::ScratchReuse::kImmediate);
 
    absl::Status RestoreDeserialized(
        const absl::Span<const uint8_t> serialized_model, id<MTLDevice> device_id,

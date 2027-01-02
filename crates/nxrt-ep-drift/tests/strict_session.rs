@@ -27732,15 +27732,18 @@ fn strict_fork_join_reuses_scratch_without_crossing_dependencies() -> anyhow::Re
     // The same 287 dispatches fit the deferred reuse budget at width 16
     // and exceed it at width 32. Check both schedules across new bindings.
     for width in [16, 32] {
-        check_scratch_reuse(width, 41)?;
+        check_scratch_reuse(width, 41, false)?;
     }
     // Use distinct dispatch counts so CI can check each scheduling decision.
-    // Only the larger case should use a concurrent encoder.
-    check_scratch_reuse(32, 160)?;
-    check_scratch_reuse(272, 161)
+    // The small-only long graph stays serial. Both graphs with a large
+    // intermediate can use concurrent encoding. Only the mixed graph
+    // can extend the lifetimes of the small fork/join buffers.
+    check_scratch_reuse(32, 160, false)?;
+    check_scratch_reuse(272, 161, false)?;
+    check_scratch_reuse(32, 162, true)
 }
 
-fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
+fn check_scratch_reuse(width: usize, rounds: usize, mixed: bool) -> anyhow::Result<()> {
     // Every round reads the previous result four times. The independent
     // masks select complementary columns, so the join restores each row.
     // Reusing a scratch span before all reads finish corrupts later rounds.
@@ -27751,7 +27754,15 @@ fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
     let x = port("x");
     let names = ["a", "b", "c", "d"];
     let weights = names.map(port);
-    g.set_inputs(vec![x, weights[0], weights[1], weights[2], weights[3]]);
+    let mut inputs = vec![x, weights[0], weights[1], weights[2], weights[3]];
+    let planes = 128;
+    let offsets = mixed.then(|| {
+        let offsets =
+            g.create_named_value("offsets", DataType::Float32, static_shape([planes, 1, 1]));
+        inputs.push(offsets);
+        offsets
+    });
+    g.set_inputs(inputs);
     let mut current = x;
     for _ in 0..rounds {
         let mut apply = |op, a, b| {
@@ -27765,6 +27776,19 @@ fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
         current = apply("Add", left, right);
     }
     g.add_output(current);
+    if let Some(offsets) = offsets {
+        let expanded = static_shape([planes, width, width]);
+        let sum = g.create_value(DataType::Float32, expanded.clone());
+        let neg = g.create_value(DataType::Float32, expanded);
+        g.insert_node(Node::new(
+            NodeId(0),
+            "Add",
+            vec![Some(current), Some(offsets)],
+            vec![sum],
+        ));
+        g.insert_node(Node::new(NodeId(0), "Neg", vec![Some(sum)], vec![neg]));
+        g.add_output(neg);
+    }
     let mut session = strict_test_builder()?(g)?;
     for shift in [1, 7, 0, 3, 15, 2] {
         let mask = |lane| {
@@ -27779,7 +27803,21 @@ fn check_scratch_reuse(width: usize, rounds: usize) -> anyhow::Result<()> {
             .map(|i| i as f32 - shift as f32)
             .collect();
         let input = Tensor::from_f32(&shape, &values)?;
-        let outputs = session.run(&[("x", &input), ("a", &a), ("b", &b), ("c", &c), ("d", &d)])?;
+        let mut feeds = vec![("x", &input), ("a", &a), ("b", &b), ("c", &c), ("d", &d)];
+        let offsets = Tensor::from_f32(
+            &[planes, 1, 1],
+            &(0..planes).map(|p| p as f32).collect::<Vec<_>>(),
+        )?;
+        if mixed {
+            feeds.push(("offsets", &offsets));
+        }
+        let outputs = session.run(&feeds)?;
+        if mixed {
+            let expected: Vec<_> = (0..planes)
+                .flat_map(|p| values.iter().map(move |x| -(x + p as f32)))
+                .collect();
+            assert_eq!(outputs[1].to_vec_f32(), expected, "shift {shift}");
+        }
         assert_eq!(outputs[0].to_vec_f32(), values, "shift {shift}");
     }
     Ok(())
