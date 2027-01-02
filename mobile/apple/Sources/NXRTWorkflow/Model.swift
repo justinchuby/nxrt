@@ -33,7 +33,19 @@ public final class Model: Sendable {
     /// Declared ports of a finite tensor program or direct projection.
     public let tensors: TensorPorts?
     /// Interfaces accepting source RGB with package-defined geometry.
-    public enum ImageTask: Sendable { case classification, foreground }
+    public enum ImageTask: Sendable { case classification, foreground, semanticSegmentation }
+    public let semantic: SemanticCapability?
+
+    public struct SemanticCapability: Decodable, Sendable {
+      public let rgb, classes: Port
+      public let labels: [String]
+      public let ignoreIndex: Int64?
+
+      private enum CodingKeys: String, CodingKey {
+        case rgb, classes, labels, ignoreIndex = "ignore_index"
+      }
+    }
+
     public let imageTask: ImageTask?
     public let hasClassLabels: Bool
     /// The output is a tensor. Its shape alone does not specify a media format.
@@ -155,8 +167,16 @@ public final class Model: Sendable {
       version = try data.decode(UInt32.self, forKey: .version)
       execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
+      if version == 1, availability.status == "needs_preparation", contract == "pkg.nxrt.semantic_segmentation" {
+        semantic = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SemanticCapability.self, forKey: .io)
+      } else {
+        semantic = nil
+      }
       var labeled = false
-      if version == 1, availability.status == "needs_preparation",
+      if semantic != nil {
+        imageTask = .semanticSegmentation
+      } else if version == 1, availability.status == "needs_preparation",
          contract == "pkg.nxrt.classification" || contract == "pkg.nxrt.foreground" {
         let io = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
           .nestedContainer(keyedBy: ImageField.self, forKey: .io)
@@ -436,6 +456,15 @@ public final class Model: Sendable {
     Synthesizer(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.synthesis.characters"))
   }
 
+  public func prepareSemanticSegmentation(entry: String? = nil) async throws -> SemanticSegmentationModel {
+    let choices = descriptors.filter { $0.semantic != nil && (entry == nil || $0.entry == entry) }
+    guard choices.count == 1, let choice = choices.first, let capability = choice.semantic else {
+      throw NXRTError("Select one available semantic segmentation interface.")
+    }
+    let tensors = try await prepareTensors(entry: choice.entry, contract: choice.contract)
+    return SemanticSegmentationModel(capability: capability, tensors: tensors)
+  }
+
   public func prepareForeground(entry: String? = nil) async throws -> ForegroundModel {
     ForegroundModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.foreground"))
   }
@@ -604,6 +633,20 @@ public struct ForegroundModel: Sendable {
     let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])
     guard let mask = result["mask"] else { throw NXRTError("Missing foreground mask. Check the native SDK version.") }
     return mask
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+public struct SemanticSegmentationModel: Sendable {
+  public let capability: Model.Descriptor.SemanticCapability
+  fileprivate let tensors: TensorModel
+
+  /// Oriented uint8 RGB [1,H,W,3] to int64 class IDs [1,H,W] in the same coordinates.
+  public func segment(_ rgb: Tensor) async throws -> Tensor {
+    let result = try await tensors.run(["rgb": rgb], outputs: ["classes"])
+    guard let classes = result["classes"] else { throw NXRTError("Missing semantic class map.") }
+    return classes
   }
 
   public func close() async { await tensors.close() }

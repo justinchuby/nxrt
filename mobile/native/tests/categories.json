@@ -1,0 +1,12 @@
+{
+  "schema_version":"v3","default":"segment",
+  "interfaces":{"pixels":{"program":"segment","contract":"pkg.nxrt.semantic_segmentation@1",
+    "parameters":{"rgb":"source","classes":"ids","labels":["red","green"],"ignore_index":2}}},
+  "components":{"segment":{"graph":"categories.onnx.textproto"}},
+  "programs":{"segment":{
+    "inputs":{"source":{"dtype":"uint8","shape":[1,"height","width",3]}},
+    "outputs":{"ids":{"dtype":"int64","shape":[1,"height","width"]}},
+    "body":[{"invoke":{"component":"segment","inputs":{"canvas":"source"},"outputs":{"out":"map"}}},
+      {"emit":{"output":"ids","value":"map"}}]
+  }}
+}
