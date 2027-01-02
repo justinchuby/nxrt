@@ -4,6 +4,7 @@ use super::classification::{self, ClassificationInterface, Classifier};
 use super::embedding::{self, EmbeddingModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
+use super::promptable_segmentation::{self, PromptableModel};
 use super::seeded_normal::{self, SeededNormalInterface, SeededNormalModel};
 use super::semantic_segmentation::{self, SemanticInterface, SemanticModel};
 use super::speculation::{self, SpeculativeDecoder};
@@ -55,6 +56,7 @@ pub enum Interface {
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
     Semantic(SemanticInterface),
+    Promptable(promptable_segmentation::Interface),
     SeededNormal(SeededNormalInterface),
     Synthesis(SynthesisInterface),
     Text(TextInterface),
@@ -910,6 +912,9 @@ impl Selection {
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            promptable_segmentation::ID => self
+                .prepare_promptable_segmentation()
+                .map(|model| FiniteModel::Registered(Box::new(model))),
             semantic_segmentation::ID => self
                 .prepare_semantic_segmentation()
                 .map(FiniteModel::Semantic),
@@ -1370,6 +1375,27 @@ impl Selection {
         })
     }
 
+    pub fn prepare_promptable_segmentation(mut self) -> Result<PromptableModel> {
+        let descriptor = self.model.descriptors.swap_remove(self.index);
+        let Availability::NeedsPreparation {
+            io: Interface::Promptable(binding),
+        } = descriptor.availability
+        else {
+            bail!("select a promptable segmentation interface")
+        };
+        let Source::Program(inspection) = self.model.package else {
+            bail!("select v3 programs for interactive segmentation")
+        };
+        let assembly =
+            ApplicationModel::assemble_program(*inspection, self.model.config, self.model.proofs)?;
+        binding.bind(
+            assembly,
+            &descriptor
+                .entry
+                .context("select a named promptable segmentation interface")?,
+        )
+    }
+
     pub fn prepare_semantic_segmentation(self) -> Result<SemanticModel> {
         ensure!(
             self.descriptor().contract == semantic_segmentation::ID,
@@ -1650,6 +1676,11 @@ impl InspectedModel {
     pub fn prepare_foreground(self) -> Result<ForegroundModel> {
         self.resolve(None, Some((foreground::ID, 1)))?
             .prepare_foreground()
+    }
+
+    pub fn prepare_promptable_segmentation(self) -> Result<PromptableModel> {
+        self.resolve(None, Some((promptable_segmentation::ID, 1)))?
+            .prepare_promptable_segmentation()
     }
 
     pub fn prepare_semantic_segmentation(self) -> Result<SemanticModel> {

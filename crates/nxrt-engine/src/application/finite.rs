@@ -191,6 +191,7 @@ pub(crate) fn finite_driver_id(contract: &str) -> Option<(&'static str, u32)> {
         nxrt_metadata::program::TOOLS => Some(super::tools::ID),
         super::classification::CONTRACT => Some(super::classification::ID),
         super::foreground::CONTRACT => Some(super::foreground::ID),
+        nxrt_metadata::program::PROMPTABLE_SEGMENTATION => Some(super::promptable_segmentation::ID),
         super::semantic_segmentation::CONTRACT => Some(super::semantic_segmentation::ID),
         super::seeded_normal::CONTRACT => Some(super::seeded_normal::ID),
         nxrt_metadata::program::text_decision::CONTRACT => Some(crate::decision::ID),
@@ -213,6 +214,10 @@ pub(crate) fn finite_interface(
         view.inputs.is_none() && view.outputs.is_none(),
         "bind application ports in parameters"
     );
+    if contract == nxrt_metadata::program::PROMPTABLE_SEGMENTATION {
+        return super::promptable_segmentation::Interface::read(view, programs)
+            .map(super::Interface::Promptable);
+    }
     let key = view
         .program
         .as_deref()

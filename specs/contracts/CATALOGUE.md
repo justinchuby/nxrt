@@ -19,6 +19,70 @@ They do not advertise installed support.
 | `pkg.nxrt.synthesis.characters@1` | Check UTF-8 limit, alphabet, separators, ASCII case policy, vocabulary and blank, then bind IDs and mask. Return waveform at the declared rate. Reject unsupported characters and invalid sample rates. |
 | `pkg.nxrt.speech.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
 
+### Promptable image segmentation
+
+`pkg.nxrt.promptable_segmentation@1` binds an image encoder and one or more
+edit programs. Keep the same prepared handle while editing one oriented photo.
+The package owns image sampling, prompt transforms, candidate selection,
+feedback representation and projection of probabilities to the source image.
+The app owns gestures, letterbox hit testing and display. For example, a
+package supporting point edits, rectangle edits and point-based refinement
+can declare this interface in the V3 document.
+
+```json
+{
+  "photo": {
+    "contract": "pkg.nxrt.promptable_segmentation@1",
+    "programs": {
+      "encode": "vision",
+      "points": "select_points",
+      "box": "select_box",
+      "refine_points": "correct_selection"
+    }
+  }
+}
+```
+
+Bind exact public names with no interface remapping or parameters. Each
+program uses required inputs, committed materialized outputs and effect-free
+components without state slots. The driver owns the following cross-call state.
+
+```text
+oriented rgb ──► encode ──► immutable feature tensors + source size
+                                    │ shared across edits
+     normalized points or box ──► edit ◄── previous feedback on refinement
+                                    │
+                              validate mask
+                                    │
+                  publish mask and revision, replace private feedback
+```
+
+* `encode` takes only `rgb` uint8 `[1,H,W,3]`. Emit one or more feature
+  tensors. Choose names distinct from the edit ports. Each edit takes all
+  features by matching name, dtype and dimensions, plus `size` int64
+  `[2]` containing H and W. This allows dynamic source sizes even when
+  the encoder operates on a fixed internal canvas.
+* `points` adds `points` float32 `[N,2]` (x,y) and `labels` int64 `[N]`
+  (1 include, 0 exclude). `box` adds `box` float32 `[4]` (left, top,
+  right, bottom) with strictly positive area. `points_box` adds both.
+  Coordinates use the oriented source edges in [0,1], origin at top left.
+  Supply the complete prompt for that edit. Inspection exposes `rgb`,
+  supported `edits` and the fixed or symbolic N per role in `point_counts`.
+* Every edit returns `mask` float32 `[1,H,W]` with probabilities in [0,1].
+  Add a `refine_` variant of any declared role to accept private `feedback`
+  from the last successful edit. When any refinement is supported, **all**
+  edits must also return `feedback` of the same declared dtype and shape.
+  Otherwise omit it. A package may retain low-resolution logits here.
+
+The finite tensor API uses int64 `[1]` revisions scoped to one handle.
+Submit `rgb` alone and request `["revision"]`. For edits supply the latest
+revision under `revision` for a fresh selection or `previous` for refinement,
+plus the prompt ports. Request `["mask","revision"]` in order. A stale
+revision, invalid prompt or invalid result leaves the previous edit intact.
+Encoding another image releases the old image before allocating replacements,
+even if encoding fails. Call Rust `clear()` or release the handle on reset
+or memory pressure. After eviction, encode again and discard stale UI events.
+
 ### Semantic segmentation
 
 `pkg.nxrt.semantic_segmentation@1` assigns one class ID per oriented source

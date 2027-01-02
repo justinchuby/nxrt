@@ -20,6 +20,7 @@ pub mod embedding;
 mod endpoints;
 pub use endpoints::{DECISION_SET, DecisionSetBinding, DecisionSetResults, TOOLS, ToolBinding};
 pub mod text_decision;
+pub const PROMPTABLE_SEGMENTATION: &str = "pkg.nxrt.promptable_segmentation@1";
 pub const SPECULATION: &str = "pkg.nxrt.speculation@1";
 pub mod feedback;
 pub mod generation;

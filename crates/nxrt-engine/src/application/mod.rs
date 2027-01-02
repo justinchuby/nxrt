@@ -10,6 +10,7 @@ pub use execution::Execution;
 pub mod embedding;
 pub mod entailment;
 pub mod foreground;
+pub mod promptable_segmentation;
 pub mod seeded_normal;
 pub mod semantic_segmentation;
 pub use discovery::{
