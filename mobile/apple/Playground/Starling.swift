@@ -184,8 +184,8 @@ enum Starling {
 }
 
 struct CaptionLab: View {
-  static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: Downloads.ceiling)
-  static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
+  static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: HubInstaller.ceiling)
+  static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
   let plan: CaptionPlan
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void

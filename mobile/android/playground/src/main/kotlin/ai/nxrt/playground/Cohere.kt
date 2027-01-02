@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.HubInstaller
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.Utterances
@@ -33,7 +34,7 @@ private suspend fun Context.samples(): List<FloatArray> {
     val descriptor = assets.open("starling.json").bufferedReader().use { it.readText() }
     val folder = File(cacheDir, "nxrt-caption-samples")
     val job = currentCoroutineContext().job
-    return HubSelection.restore(descriptor, Downloads.ceiling).files.drop(4).map { pin ->
+    return HubSelection.restore(descriptor, HubInstaller.ceiling).files.drop(4).map { pin ->
         job.ensureActive()
         val file = runCatching { pin.open(folder) }.getOrElse {
             pin.download(folder, checkCancelled = { job.ensureActive() })

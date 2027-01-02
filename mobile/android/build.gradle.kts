@@ -72,6 +72,8 @@ android {
 }
 
 dependencies {
+    add("hubImplementation", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
+    add("hubTextImplementation", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     add("workflowApi", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     add("hubTextWorkflowApi", "org.jetbrains.kotlinx:kotlinx-coroutines-core:1.10.2")
     androidTestImplementation("androidx.test:runner:1.6.2")

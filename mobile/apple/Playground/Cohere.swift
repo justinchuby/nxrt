@@ -11,7 +11,7 @@ struct Cohere {
     let files = try selection.open(in: root)
     var audio: [Float] = []
     if sample {
-      let pins = try HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: Downloads.ceiling)
+      let pins = try HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
       let folder = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
       for pin in pins.files.dropFirst(4) {
         let file: URL

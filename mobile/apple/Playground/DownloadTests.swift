@@ -32,7 +32,7 @@ final class DownloadTests: XCTestCase {
     let root = URL.cachesDirectory.appendingPathComponent("q4")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the six verified caption assets.")
     func pins(_ name: String) throws -> HubSelection {
-      try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: Downloads.ceiling)
+      try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: HubInstaller.ceiling)
     }
     let samples = URL.cachesDirectory.appendingPathComponent("nxrt-caption-samples")
     for pin in try pins("starling.json").files.dropFirst(4) { _ = try pin.open(in: samples) }
@@ -628,13 +628,13 @@ final class DownloadTests: XCTestCase {
     // Relu([1]) followed by a 64 MiB unknown protobuf field. Create a sparse suffix.
     let header = try XCTUnwrap(Data(base64Encoded:
       "CAtCAhAdOjYKDAoBWBIBWSIEUmVsdRIEdGVzdFoPCgFYEgoKCAgBEgQKAggBYg8KAVkSCgoICAESBAoCCAGiBoCAgCA="))
-    let size = Downloads.limit + UInt64(header.count)
+    let size = HubInstaller.limit + UInt64(header.count)
     let descriptor = """
       {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa",
        "filename":"large.onnx","bytes":\(size),"sha256":"d3768241330bf0ee9d34558c4c50d40aff347bb16c5f16a2eb6955ed259b2d16"}
       """
     let pin = try HubArtifact(descriptor: Data(descriptor.utf8), maxBytes: size)
-    let store = Downloads(directory: directory)
+    let store = HubInstaller(directory: directory)
     let paused = Task {
       withUnsafeCurrentTask { $0?.cancel() }
       return try await store.install(pin, companions: [], progress: nil, budget: size)
@@ -656,13 +656,13 @@ final class DownloadTests: XCTestCase {
     do {
       _ = try await store.install(saved, companions: [], progress: nil)
       XCTFail("Resume bypassed the current model limit")
-    } catch let error as LabError {
+    } catch let error as HubError {
       XCTAssertTrue(error.message.contains("model limit"))
     }
     let root = try await store.install(saved, companions: [], progress: nil, budget: size)
     let path = try saved.open(in: root)
     do {
-      _ = try await Session.inspect(path, maxLoadBytes: Int(Downloads.limit))
+      _ = try await Session.inspect(path, maxLoadBytes: Int(HubInstaller.limit))
       XCTFail("Inspection bypassed the graph limit")
     } catch is NXRTError {}
     let source = try await Session.inspect(path, maxLoadBytes: Int(size))
@@ -700,7 +700,7 @@ final class DownloadTests: XCTestCase {
       """
     let pin = try HubArtifact(descriptor: Data(json.utf8), maxBytes: 3)
     let source = PausedSource(pin)
-    let store = Downloads(directory: directory) { _ in source }
+    let store = HubInstaller(directory: directory) { _ in source }
     try await ModelStore.shared.setLimit(3, in: directory)
     // The final subscriber leaving should pause the worker and retain its journal.
     let only = Task { try await store.install(pin, companions: [], progress: nil) }
@@ -726,7 +726,8 @@ final class DownloadTests: XCTestCase {
       try await Task.sleep(for: .milliseconds(5))
     }
     let progress = Progress(totalUnitCount: 3)
-    let second = Task { try await store.install(pin, companions: [], progress: progress) }
+    let other = HubInstaller(directory: directory) { _ in source }
+    let second = Task { try await other.install(try HubSelection(pin, maxBytes: 3), progress: progress) }
     defer { second.cancel() }
     for _ in 0..<500 {
       if progress.completedUnitCount == 1 { break }
@@ -736,13 +737,13 @@ final class DownloadTests: XCTestCase {
     do {
       _ = try await store.install(pin, companions: [], progress: nil, budget: 2)
       XCTFail("Joining bypassed a lower budget")
-    } catch is LabError {}
+    } catch is HubError {}
     let changed = json.replacingOccurrences(of: "ba7816", with: "aa7816")
     let conflict = try HubArtifact(descriptor: Data(changed.utf8), maxBytes: 3)
     do {
       _ = try await store.install(conflict, companions: [], progress: nil)
       XCTFail("Joined a different integrity pin")
-    } catch is LabError {}
+    } catch is HubError {}
     first.cancel()
     do {
       _ = try await first.value
@@ -756,6 +757,12 @@ final class DownloadTests: XCTestCase {
     XCTAssertEqual(try Data(contentsOf: pin.open(in: root)), Data("abc".utf8))
     let installed = try await ModelStore.shared.roots(in: directory)
     XCTAssertEqual(installed, [root])
+    let bytes = try await HubSelection.withInstalled(in: root, maxBytes: 3) { paths in
+      try await ModelStore.shared.remove(root)
+      return try Data(contentsOf: paths[0])
+    }
+    XCTAssertEqual(bytes, Data("abc".utf8))
+    XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
   }
 
   func testStorageCandidates() async throws {
@@ -838,6 +845,44 @@ final class DownloadTests: XCTestCase {
     }
   }
 
+  func testOfflineHubWorkflow() async throws {
+    let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
+    defer { try? FileManager.default.removeItem(at: directory) }
+    let url = try XCTUnwrap(Bundle.main.url(forResource: "chat", withExtension: "nxrtpackage"))
+    let bytes = try Data(contentsOf: url)
+    let digest = SHA256.hash(data: bytes).map { String(format: "%02x", $0) }.joined()
+    let json = """
+      {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"chat.nxrtpackage",
+       "bytes":\(bytes.count),"sha256":"\(digest)"}
+      """
+    let pin = try HubArtifact(descriptor: Data(json.utf8), maxBytes: HubInstaller.limit)
+    let installer = HubInstaller(directory: directory) { _ in LocalFileSource(url) }
+    _ = try await installer.install(pin)
+    let roots = try await ModelStore.shared.roots(in: directory)
+    let root = try XCTUnwrap(roots.first)
+    let ids = try await HubSelection.withInstalled(in: root, maxBytes: HubInstaller.limit) { paths in
+      let model = try await Model.inspect(paths[0], maxLoadBytes: Int(HubInstaller.limit))
+      do {
+        let choice = try XCTUnwrap(model.generationChoices.first)
+        let program = try await model.prepareTensors(entry: choice.program)
+        try await ModelStore.shared.remove(root)
+        let result = try await program.withTokens("user hello assistant", interface: choice.name,
+                                                  maxPromptTokens: 3, maxNewTokens: 2) { events in
+          var ids: [UInt32] = []
+          for try await event in events { ids.append(event.token) }
+          return ids
+        }
+        await model.close()
+        return result
+      } catch {
+        await model.close()
+        throw error
+      }
+    }
+    XCTAssertEqual(ids, [4, 5])
+    XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
+  }
+
   func testFailedUpdatePreservesInstalledRevision() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     defer { try? FileManager.default.removeItem(at: directory) }
@@ -848,20 +893,20 @@ final class DownloadTests: XCTestCase {
         "filename": name, "bytes": data.count,
         "sha256": SHA256.hash(data: data).map { String(format: "%02x", $0) }.joined()
       ])
-      return try HubArtifact(descriptor: descriptor, maxBytes: Downloads.limit)
+      return try HubArtifact(descriptor: descriptor, maxBytes: HubInstaller.limit)
     }
     let old = try pin("a", "model.nxrtpackage", bytes)
     let next = try pin("b", "model.nxrtpackage", bytes)
     let config = try pin("b", "config.json", Data("{}".utf8))
-    func store(interrupt: Bool = false, corrupt: Bool = false) -> Downloads {
-      Downloads(directory: directory) {
+    func store(interrupt: Bool = false, corrupt: Bool = false) -> HubInstaller {
+      HubInstaller(directory: directory) {
         RevisionSource(artifact: $0, model: next, payload: bytes, interrupt: interrupt, corrupt: corrupt)
       }
     }
     let root = try await store().install(old, companions: [], progress: nil)
     let files = ModelStore.shared
     func restore(_ url: URL) throws -> HubSelection {
-      try HubSelection(descriptor: Data(contentsOf: url.appendingPathComponent("hub.json")), maxBytes: Downloads.limit)
+      try HubSelection(descriptor: Data(contentsOf: url.appendingPathComponent("hub.json")), maxBytes: HubInstaller.limit)
     }
     func verifyOld() async throws {
       let roots = try await files.roots(in: directory)
@@ -875,7 +920,7 @@ final class DownloadTests: XCTestCase {
       await model.close()
       XCTAssertEqual(try outputs["Y"]?.floats(), [5])
     }
-    func update(_ source: Downloads) async throws {
+    func update(_ source: HubInstaller) async throws {
       _ = try await source.install(next, companions: [config], progress: nil)
       XCTFail("Published a failed update")
     }
@@ -913,7 +958,7 @@ final class DownloadTests: XCTestCase {
       let descriptor = """
         {"repository":"test/model","revision":"aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa","filename":"\(filename)","bytes":\(size),"sha256":"\(hash)"}
         """
-      return try HubArtifact(descriptor: Data(descriptor.utf8), maxBytes: Downloads.limit)
+      return try HubArtifact(descriptor: Data(descriptor.utf8), maxBytes: HubInstaller.limit)
     }
     let model = try pin("model.onnx", 3, "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
     let tokenizer = try pin("tokenizer.json", 2, "44136fa355b3678a1146ad16f7e8649e94fb4fc21fe77e8310c060f61caaff8a")
@@ -926,20 +971,20 @@ final class DownloadTests: XCTestCase {
     }
     let paused = Task {
       withUnsafeCurrentTask { $0?.cancel() }
-      return try await Downloads(directory: directory).install(model, companions: [tokenizer], progress: nil)
+      return try await HubInstaller(directory: directory).install(model, companions: [tokenizer], progress: nil)
     }
     do {
       _ = try await paused.value
       XCTFail("Cancelled install was published")
     } catch is CancellationError {}
-    let store = Downloads(directory: directory)
+    let store = HubInstaller(directory: directory)
     let items = try await store.list()
     let item = try XCTUnwrap(items.first)
     XCTAssertEqual(item.files.map(\.url), [model.url, tokenizer.url])
     do {
       _ = try await store.install(model, companions: [], progress: nil)
       XCTFail("Replaced an unfinished plan")
-    } catch is LabError {}
+    } catch is HubError {}
     try Data("abc".utf8).write(to: model.file(in: item.id))
     let cache = item.id.appendingPathComponent(".transfers")
     try FileManager.default.createDirectory(at: cache, withIntermediateDirectories: true)
@@ -954,6 +999,15 @@ final class DownloadTests: XCTestCase {
     }
     XCTAssertEqual(try Data(contentsOf: part), Data("{}".utf8))
     try await ModelStore.shared.setLimit(5, in: directory)
+    let stray = item.id.appendingPathComponent("unverified")
+    try Data([1]).write(to: stray)
+    do {
+      _ = try await store.install(item.files[0], companions: [item.files[1]])
+      XCTFail("Published an unverified file")
+    } catch let error as HubError {
+      XCTAssertTrue(error.message.contains("Unexpected staging files"))
+    }
+    try FileManager.default.removeItem(at: stray)
     let result = try await store.install(item.files[0], companions: [item.files[1]], progress: nil)
     let usage = try await ModelStore.shared.budget(directory)
     XCTAssertEqual(usage.charged, 5)

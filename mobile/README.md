@@ -2298,6 +2298,56 @@ Timing retains at most 32 or 128 timestamps respectively, with no text or
 IDs. Editing the prompt or backgrounding clears the summary. The tensor
 diagnostics export does not include these results.
 
+## Install and reopen a pinned selection
+
+After the user approves a pinned snapshot and a byte budget, pass its
+`HubSelection` to the optional Hub SDK. Use an app-private library directory.
+Keep the returned installation directory identifier so you can reconstruct
+`root` relative to that library on the next launch. The SDK stores the pins
+in `hub.json`. No Hub credentials or network access are needed to reopen it.
+
+Swift with NXRTHub
+
+```swift
+let installer = HubInstaller(directory: library)
+let root = try await installer.install(selection, budget: cap)
+
+// Also works on a later launch with the restored root.
+try await HubSelection.withInstalled(in: root, maxBytes: cap) { files in
+    try await runModel(files[0])
+}
+```
+
+Kotlin with a Hub variant, on an I/O dispatcher
+
+```kotlin
+val installer = HubInstaller(library)
+val root = installer.install(selection, budget = cap)
+
+HubSelection.withInstalled(root, cap) { files ->
+    runModel(files.first())
+}
+```
+
+Here `runModel` is application code that opens the entrypoint and finishes all
+inference before returning. The lease covers verification of every file and
+the entire callback. Close sessions and mapped files inside it. Use ModelStore
+for deletion so physical removal waits for readers. The descriptor must stay
+in trusted storage because it determines which hashes to accept.
+
+The default installation budget is 64 MiB. Larger selections require an
+explicit budget up to 4 GiB, subject to the library quota and the 2 GiB
+binary ONNX limit. Matching requests in one process share a transfer.
+Cancelling the last subscriber pauses it. Use `list()` to find unfinished
+items, recheck consent and budget, then install the saved selection again or
+call `discard`. Unreadable journals from older Playground builds may need to
+be discarded and downloaded again. Installed descriptors are unchanged.
+
+A custom source factory can supply an authenticated transport, a cache adapter
+or a LocalFileSource. It must stage a regular file directly in the supplied
+directory. The installer verifies all pins and rejects unexpected files before
+publishing the directory atomically. Scope private downloads by account.
+
 ## Inspect an installation before downloading
 
 Before picking a file, call Swift
