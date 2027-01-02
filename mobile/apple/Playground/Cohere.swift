@@ -7,7 +7,7 @@ import NXRTHub
 struct Cohere {
   static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   timeline: @MainActor @Sendable (String) -> Void,
-                  ready: SpeechStream.Ready, update: @MainActor @Sendable (String, String) -> Void) async throws {
+                  ready: SpeechStream.Ready, update: @escaping TransducerCaptions.Update) async throws {
     let assets = try CatalogFiles("nanoFeatures", selection).open(in: root)
     var audio: [Float] = []
     if sample {
@@ -23,12 +23,12 @@ struct Cohere {
     let metadata = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
     let directory = try Stage.assemble(metadata, files: assets)
     defer { try? FileManager.default.removeItem(at: directory) }
-    try await UtteranceCaptions.run(directory, limit: 600_000_000, admission: admission,
+    try await LiveCaptions.run(directory, limit: 600_000_000, admission: admission,
                                     audio: sample ? audio : nil, timeline: timeline, ready: ready, update: update)
   }
 }
 
-enum UtteranceCaptions {
+enum LiveCaptions {
   private static func format(_ caption: CaptionWindow) throws -> (String, [String]) {
     guard caption.stop != .length else { throw LabError("Speech recognition reached its token limit. Try shorter phrases.") }
     if caption.stop == .noSpeech { return ("", []) }
@@ -45,9 +45,16 @@ enum UtteranceCaptions {
 
   static func run(_ path: URL, entry: String? = nil, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   timeline: @MainActor @Sendable (String) -> Void, ready: SpeechStream.Ready,
-                  update: @MainActor @Sendable (String, String) -> Void) async throws {
+                  update: @escaping TransducerCaptions.Update) async throws {
     try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
-      let (speech, segment) = try await model.prepareUtterances(entry: entry, sampleRate: 16000, maxSamples: 960000)
+      guard let binding = model.captionInterface(entry: entry) else {
+        throw LabError("Select one available live caption interface.")
+      }
+      if let profile = binding.transducer {
+        return try await TransducerCaptions.run(model, entry: binding.entry, profile: profile,
+                                               audio: audio, ready: ready, update: update)
+      }
+      let (speech, segment) = try await model.prepareUtterances(entry: binding.entry, sampleRate: 16000, maxSamples: 960000)
       try await SpeechStream.input(audio, ready: ready, capacity: 192) { blocks, rate in
         let source = CaptionSource(blocks: blocks, rate: rate)
         var committed = ""

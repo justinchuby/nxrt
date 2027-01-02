@@ -627,6 +627,23 @@ Run `testPackageCTC` on iOS or `PlaygroundTest#packageCTC` with
 and no default program. Both tests transcribe the bundled 32,640-sample
 recording in one call and through paced replay without microphone access.
 
+## Choose a live caption interface
+
+Call `model.captionInterface(entry: name)` in Swift or
+`model.captionInterface(name)` in Kotlin after inspection. The SDK looks
+across streaming transducers and utterance policies. A package with two
+speech recognizers and one live policy resolves to that policy. A package
+with two live interfaces needs an explicit choice. An unknown key or an
+ambiguous lookup returns nil or null. Offer the eligible entries from
+`model.descriptors` and let the user pick one.
+
+Pass the resolved entry to `prepareTransducer` when the descriptor has
+`transducer`. For `utterances`, pass the policy entry to Swift
+`prepareUtterances` or Kotlin `withUtterances`. The policy selects its own
+recognizer. Playground uses this lookup for both staged Hub examples and
+installed packages. The app checks audio limits and controls capture,
+playback pacing and display.
+
 ## Stream a transducer
 
 A `pkg.nxrt.speech.transducer@1` interface binds multiple programs to one

@@ -585,6 +585,15 @@ private extension StreamRun {
 }
 
 extension Model {
+  /// Resolve exactly one live caption interface across both streaming contracts.
+  /// Pass its entry when preparing the transducer or paired utterances.
+  public func captionInterface(entry: String? = nil) -> Descriptor? {
+    let matches = descriptors.filter {
+      (entry == nil || $0.entry == entry) && ($0.transducer != nil || $0.utterances != nil)
+    }
+    return matches.count == 1 ? matches.first : nil
+  }
+
   /// Resolve one available transducer before loading weights. An explicit key never falls back.
   public func transducerCapability(entry: String? = nil) -> TransducerCapability? {
     let profiles = descriptors.compactMap { entry == nil || $0.entry == entry ? $0.transducer : nil }

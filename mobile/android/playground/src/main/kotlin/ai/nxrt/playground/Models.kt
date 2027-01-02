@@ -975,7 +975,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                             }
                             if (expanded) {
                                 if (policy.sampleRate == 16000 && policy.requiredSamples(workflows)?.let { it <= 960000 } == true) {
-                                    CaptionLab(CaptionPlan.Segmented(slot::open, name, modelLimit), lifecycle, idle) {
+                                    CaptionLab(CaptionPlan.Package(slot::open, name, modelLimit, segmented = true), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
                                 } else Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
@@ -999,7 +999,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                             }
                             if (expanded) {
                                 if (profile.supportsCaptions()) {
-                                    CaptionLab(CaptionPlan.Installed(slot::open, name, modelLimit), lifecycle, idle) {
+                                    CaptionLab(CaptionPlan.Package(slot::open, name, modelLimit, segmented = false), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
                                 } else Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")

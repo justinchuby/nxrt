@@ -158,6 +158,7 @@ final class DownloadTests: XCTestCase {
     await invalid.close()
     let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
     do {
+      XCTAssertEqual(model.captionInterface()?.transducer?.hop, 5120)
       XCTAssertNil(model.transducerCapability(entry: "missing-transducer"))
       XCTAssertEqual(model.transducerCapability()?.hop, 5120)
       let profile = try XCTUnwrap(model.transducerCapability(entry: "transducer"))
@@ -405,6 +406,8 @@ final class DownloadTests: XCTestCase {
       } catch {
         XCTAssertTrue(error.localizedDescription.contains("2 utterance interfaces"), error.localizedDescription)
       }
+      XCTAssertNil(model.captionInterface())
+      XCTAssertNotNil(model.captionInterface(entry: "alternate")?.utterances)
       // The failed choice leaves the inspection usable.
       _ = try await model.prepareUtterances(entry: "alternate", sampleRate: 16000, maxSamples: 960000)
     }
@@ -418,7 +421,9 @@ final class DownloadTests: XCTestCase {
     let host = try ConcurrencyLimiter(limit: 1)
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
     XCTAssertNil(model.speech)
-    let policy = try XCTUnwrap(model.descriptors.first { $0.entry == "live" }?.utterances)
+    XCTAssertEqual(model.captionInterface()?.entry, "live")
+    XCTAssertNil(model.captionInterface(entry: "listen"))
+    let policy = try XCTUnwrap(model.captionInterface(entry: "live")?.utterances)
     XCTAssertEqual(policy.recognizer, "listen")
     XCTAssertNil(policy.requiredSamples(in: model.descriptors.filter { $0.entry != "listen" }))
     XCTAssertEqual(policy.requiredSamples(in: model.descriptors),

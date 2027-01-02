@@ -175,6 +175,7 @@ class PlaygroundTest {
                 assertTrue(error.toString(), error?.message?.contains("missing-transducer") == true)
             }
             context.withTransducer(files, host) { model ->
+                assertEquals(5120, model.captionInterface()?.transducer?.hop)
                 assertTrue(model.transducerCapability("missing-transducer") == null)
                 assertEquals(5120, model.transducer?.hop)
                 val profile = checkNotNull(model.transducerCapability("transducer"))
@@ -379,6 +380,8 @@ class PlaygroundTest {
                         model.withUtterances(sampleRate = 16000, maxSamples = 960000) { _, _ -> }
                     }.exceptionOrNull()
                     check(error?.message?.contains("2 utterance interfaces") == true) { "Unexpected result: $error" }
+                    assertNull(model.captionInterface())
+                    checkNotNull(model.captionInterface("alternate")?.utterances)
                     model.withUtterances("alternate", 16000, 960000) { _, _ -> }
                 }
             }
@@ -394,7 +397,9 @@ class PlaygroundTest {
             runBlocking {
                 ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
                     check(model.speech == null)
-                    val policy = checkNotNull(model.descriptors.single { it.entry == "live" }.utterances)
+                    assertEquals("live", model.captionInterface()?.entry)
+                    assertNull(model.captionInterface("listen"))
+                    val policy = checkNotNull(model.captionInterface("live")?.utterances)
                     assertEquals("listen", policy.recognizer)
                     assertNull(policy.requiredSamples(model.descriptors.filter { it.entry != "listen" }))
                     assertEquals(model.descriptors.single { it.entry == "listen" }.speech?.windowSamples,
@@ -442,7 +447,7 @@ class PlaygroundTest {
                         assertEquals(1, updates.count { it.final })
                         assertFalse(last.window.units.isNullOrEmpty())
                         assertTrue(last.window.transcript.contains("brother", ignoreCase = true))
-                        val policy = checkNotNull(model.descriptors.single { it.entry == "live" }.utterances)
+                        val policy = checkNotNull(model.captionInterface("live")?.utterances)
                         policy.open(16000, 960000).use { interrupted ->
                             val failed = kotlinx.coroutines.flow.flow {
                                 emit(FloatArray(12000) { 0.2f })
