@@ -1657,7 +1657,19 @@ impl Executor {
                     // copies here would retain a second set for the region's life.
                     external.extend_from_slice(exec.graph.outputs());
                 }
-                exec.size_buffers_excluding_slice(&resolved, &external)?;
+                // A static CPU region can exceed its budget before its first
+                // run if every layer is reserved here. Use the same decision
+                // as eager dispatch, which sizes boundaries and streams the rest.
+                if exec.ep.device_id().device_type != nxrt_ir::DeviceType::Cpu
+                    || !exec.should_stream_transient_buffers(
+                        &resolved,
+                        &ExternalBindings::default(),
+                        RunMode::Eager,
+                        false,
+                    )
+                {
+                    exec.size_buffers_excluding_slice(&resolved, &external)?;
+                }
                 if let Some(span) = span.as_mut() {
                     span.set_args(
                         Args::new()

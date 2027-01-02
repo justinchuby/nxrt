@@ -205,11 +205,17 @@ impl ExecutionProvider for ManagedCpu {
     }
 }
 fn fixture(limit: u64) -> (Executor, Arc<ManagedCpu>, ValueId) {
+    with_extent(limit, None)
+}
+
+fn with_extent(limit: u64, elements: Option<usize>) -> (Executor, Arc<ManagedCpu>, ValueId) {
     let ep = ManagedCpu::new(limit);
     let mut graph = Graph::new();
     graph.set_opset_import(String::new(), 29);
-    let n = graph.create_symbol(Some("elements".into()));
-    let shape = vec![Dim::Symbolic(n)];
+    let shape = vec![match elements {
+        Some(n) => Dim::Static(n),
+        None => Dim::Symbolic(graph.create_symbol(Some("elements".into()))),
+    }];
     let input = graph.create_named_value("input", DataType::Float32, shape.clone());
     let middle = graph.create_named_value("middle", DataType::Float32, shape.clone());
     let output = graph.create_named_value("output", DataType::Float32, shape);
@@ -494,5 +500,38 @@ fn unique_shared_restore_needs_no_new_admission_at_full_capacity() {
     assert_eq!(ep.used(), 128);
     ep.deallocate(blocker).unwrap();
     run(&mut executor, &[3.0, 7.0]);
+    assert_complete_cleanup(executor, &ep);
+}
+
+#[test]
+fn eager_cpu_branches_stream_only_oversized_intermediates() {
+    let (executor, ep, middle) = fixture(128);
+    // Exercise admission using resolved extents without making a large allocation.
+    let streams = |elements, mode, nested| {
+        let mut shapes = FastMap::default();
+        shapes.insert(middle, vec![elements]);
+        executor.should_stream_transient_buffers(
+            &shapes,
+            &ExternalBindings::default(),
+            mode,
+            nested,
+        )
+    };
+    let threshold = (256 << 20) / size_of::<f32>();
+    for nested in [false, true] {
+        assert!(!streams(threshold, RunMode::Eager, nested));
+        assert!(streams(threshold + 1, RunMode::Eager, nested));
+        assert!(!streams(threshold + 1, RunMode::Capture, nested));
+        assert!(!streams(threshold + 1, RunMode::Replay, nested));
+    }
+    assert_complete_cleanup(executor, &ep);
+}
+
+#[test]
+fn large_static_cpu_graph_defers_activation_storage_until_dispatch() {
+    // Neither the intermediate nor the result fits in this allocator. Build
+    // should only compile the kernels, leaving dispatch to admit live buffers.
+    let (executor, ep, _) = with_extent(128, Some((256 << 20) / size_of::<f32>() + 1));
+    assert_eq!(ep.used(), 0);
     assert_complete_cleanup(executor, &ep);
 }
