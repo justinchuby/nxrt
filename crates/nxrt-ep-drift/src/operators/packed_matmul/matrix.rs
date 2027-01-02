@@ -639,7 +639,8 @@ pub(crate) fn emit_matrix(
         if subgroup
             && matches!(
                 format,
-                Format::Q4_0
+                Format::Q1_0
+                    | Format::Q4_0
                     | Format::Q4K
                     | Format::Q5K
                     | Format::Q6K

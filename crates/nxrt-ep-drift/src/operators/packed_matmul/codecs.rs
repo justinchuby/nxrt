@@ -100,6 +100,48 @@ pub(super) fn projection_rows(rows: usize) -> (usize, usize) {
     (rows.div_ceil(groups), groups)
 }
 
+// One Q1_0 block stores a half scale followed by 128 little-endian sign
+// bits. Assign half a SIMD group per block. The last 16 lanes can have
+// no work on odd block counts but still participate in the reduction.
+fn metal_q1_0_projection(columns: usize, blocks: usize, sg_per_wg: usize) -> String {
+    format!(
+        r#"
+MAIN_FUNCTION($0) {{
+  struct Q1Block {{ half scale; uchar signs[16]; }};
+  int local = ucl::GetLocalId<0>();
+  int lane = local & 31;
+  int row = ucl::GetGlobalId<1>();
+  int slice = ucl::GetGroupId<2>() * {sg_per_wg} + (local >> 5);
+  int col = slice * 4;
+  if (col >= {columns}) return;
+  device const Q1Block* weights = reinterpret_cast<device const Q1Block*>(args.weights.GetHandle());
+  float4 acc = float4(0.0f);
+  for (int b = lane >> 4; b < {blocks}; b += 2) {{
+    int offset = b * 32 + (lane & 15) * 2;
+    float4 lo = args.x.Read(row, 0, offset);
+    float4 hi = args.x.Read(row, 0, offset + 1);
+    #pragma unroll
+    for (int i = 0; i < 4; ++i) {{
+      device const Q1Block& w = weights[min(col+i, {columns}-1) * {blocks} + b];
+      uint bits = uint(w.signs[lane & 15]);
+      float4 d = float4(float(w.scale));
+      float4 low = select(-d, d, (uint4(bits) & uint4(1,2,4,8)) != uint4(0));
+      float4 high = select(-d, d, (uint4(bits) & uint4(16,32,64,128)) != uint4(0));
+      acc[i] += dot(low, lo) + dot(high, hi);
+    }}
+  }}
+  float4 sum = float4(simd_sum(acc.x),simd_sum(acc.y),simd_sum(acc.z),simd_sum(acc.w));
+  if (lane == 0) {{
+    if (col + 1 >= {columns}) sum.y = 0.0f;
+    if (col + 2 >= {columns}) sum.z = 0.0f;
+    if (col + 3 >= {columns}) sum.w = 0.0f;
+    args.output.Write(sum, row, 0, slice);
+  }}
+}}
+"#
+    )
+}
+
 // A lane owns two sets of four codes in each 256-value superblock. Decode
 // the same bytes once for all rows and keep every partial sum in registers.
 pub(super) fn metal_k_projection(
@@ -109,6 +151,9 @@ pub(super) fn metal_k_projection(
     blocks: usize,
     sg_per_wg: usize,
 ) -> (String, usize) {
+    if format == Format::Q1_0 {
+        return (metal_q1_0_projection(columns, blocks, sg_per_wg), rows);
+    }
     let (tile, groups) = projection_rows(rows);
     let bytes = format.block().1;
     let scales = r#"

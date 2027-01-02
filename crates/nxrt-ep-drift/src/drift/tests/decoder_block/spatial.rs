@@ -56,6 +56,7 @@ fn k_quant_gemm_uses_one_packed_dispatch_for_multiple_rows() -> anyhow::Result<(
     use nxrt_ir::{Attribute, DataType, Node, NodeId, dequantize_packed::Format, static_shape};
 
     for format in [
+        Format::Q1_0,
         Format::Q4K,
         Format::Q5K,
         Format::Q6K,
@@ -113,29 +114,42 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
     let backend = std::sync::Arc::new(backend);
     let cpu = DeviceId::cpu();
 
-    // Non-multiple-of-4 N (13) and multi-superblock K (512 = 2 * 256) exercise
-    // both the 4-column SIMD-group fast path and the tail-column guard.
-    let n = 13usize;
-    let k = 512usize;
     for rows in [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 16, 33] {
-        let x_f32: Vec<f32> = (0..rows * k)
-            .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
-            .collect();
-
-        for (fmt_name, fmt, blk_bytes) in [
-            ("Q4_K", Format::Q4K, 144usize),
-            ("Q5_K", Format::Q5K, 176usize),
-            ("Q6_K", Format::Q6K, 210usize),
-            ("IQ3_S", Format::Iq3S, 110usize),
-            ("IQ4_XS", Format::Iq4Xs, 136usize),
+        for fmt in [
+            Format::Q1_0,
+            Format::Q4K,
+            Format::Q5K,
+            Format::Q6K,
+            Format::Iq3S,
+            Format::Iq4Xs,
         ] {
-            let blocks_per_row = k / 256;
+            let fmt_name = fmt.name();
+            let (block, blk_bytes) = fmt.block();
+            // Odd counts of 18-byte blocks require even N for word-aligned
+            // whole-graph inputs. Both 13 and 14 exercise tail columns.
+            let (n, k) = match (fmt, rows) {
+                (Format::Q1_0, 1) => (13usize, 2048usize),
+                (Format::Q1_0, 2) => (14, 128),
+                (Format::Q1_0, _) => (14, 384),
+                _ => (13, 512),
+            };
+            let x_f32: Vec<f32> = (0..rows * k)
+                .map(|i| ((i as f32 * 0.037).sin()) * 0.5)
+                .collect();
+
+            let blocks_per_row = k / block;
             let row_bytes = blocks_per_row * blk_bytes;
             let mut w_bytes = vec![0u8; n * row_bytes];
             for row in 0..n {
                 for b in 0..blocks_per_row {
                     let off = row * row_bytes + b * blk_bytes;
-                    if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
+                    if fmt == Format::Q1_0 {
+                        let scale = half::f16::from_f32(((row + b) % 7) as f32 * 0.015625);
+                        w_bytes[off..off + 2].copy_from_slice(&scale.to_le_bytes());
+                        for i in 2..blk_bytes {
+                            w_bytes[off + i] = (row * 31 + b * 19 + i * 13) as u8;
+                        }
+                    } else if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
                         w_bytes[off..off + 2]
                             .copy_from_slice(&half::f16::from_f32(0.0001).to_le_bytes());
                         for i in 2..blk_bytes {
@@ -247,7 +261,18 @@ fn metal_k_quant_simdgroup_projections_match_cpu_reference() -> anyhow::Result<(
                 )],
             )?;
             let mut weights = vec![0.0; n * k];
-            if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
+            if fmt == Format::Q1_0 {
+                for (block, dst) in w_bytes.chunks_exact(18).zip(weights.chunks_exact_mut(128)) {
+                    let scale = half::f16::from_le_bytes([block[0], block[1]]).to_f32();
+                    for (i, w) in dst.iter_mut().enumerate() {
+                        *w = if block[2 + i / 8] & (1 << (i % 8)) == 0 {
+                            -scale
+                        } else {
+                            scale
+                        };
+                    }
+                }
+            } else if matches!(fmt, Format::Iq3S | Format::Iq4Xs) {
                 // Independent scalar wire oracle for IQ formats absent from
                 // the shared K-quant row decoder.
                 for (block, dst) in w_bytes
