@@ -948,7 +948,7 @@ impl Executor {
     /// stream intermediates lazily and reclaim them as they die instead of
     /// pre-allocating every layer up front. Steady single-token decode (~55 MiB)
     /// stays well below the threshold and retains its resident buffer set.
-    fn should_stream_transient_buffers(
+    pub(super) fn should_stream_transient_buffers(
         &self,
         resolved: &FastMap<ValueId, Vec<usize>>,
         external: &ExternalBindings<'_>,
@@ -960,7 +960,12 @@ impl Executor {
         } else {
             128 * 1024 * 1024
         };
-        if nested || mode != RunMode::Eager || self.buffer_candidate_ids.is_empty() {
+        // A large eager CPU branch needs the same bounded live set as its
+        // parent. Keep device subgraphs on their existing address policy.
+        if (nested && self.ep.device_id().device_type != nxrt_ir::DeviceType::Cpu)
+            || mode != RunMode::Eager
+            || self.buffer_candidate_ids.is_empty()
+        {
             return false;
         }
         let mut total_bytes = 0usize;
