@@ -4889,3 +4889,57 @@ python3 scripts/measure_decoder_metal.py --mode ordinary --prefill 2382:2 --deco
 python3 scripts/measure_decoder_metal.py --mode split --prefill 2454:2,91:16 --decode 136:66,161:43,1332:55 split.log
 python3 scripts/measure_decoder_metal.py --mode connected --prefill 2454:2,91:16 --decode 1647:11,1679:28,1680:15,1512:1 connected.log
 ```
+
+### Fixed MTP width and verifier row ownership
+
+Repeat the preceding 4K greedy experiment on the M5 Ultra with Metal
+timing off and seeds 42 and 43. Use the same pre-change CLI and Drift
+plugin as above. Set both the proposal limit and device loop limit to
+each width in order 2, 3, 1, 4, 4, 1, 3, 2. Start a process per width,
+discard a warmup pair, then alternate Function and Inline. Pool the
+eight samples per width. All 32 outputs matched the ordinary 128 IDs.
+The final limited step can use a smaller width. Divide first-to-last
+elapsed time by the verification count to include draft and repair.
+
+| Limit | Accepted / proposed | Verifications | Median cycle ms | Median tok/s | Range |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 56 / 71 | 71 | 11.07 | 161.58 | 134.90–164.31 |
+| 2 | 72 / 109 | 55 | 13.10 | 176.32 | 163.09–180.35 |
+| 3 | 79 / 140 | 48 | 15.19 | 174.25 | 164.44–176.35 |
+| 4 | 86 / 155 | 41 | 18.92 | 163.76 | 152.75–165.82 |
+
+Width four saved 14 verifications over width two but missed the
+15.49 ms cycle budget for 200 tok/s at 41 steps. Widths two and
+three had overlapping rates. Other builds ran during this sweep.
+Keep the existing width policy pending more workloads.
+
+The verifier owns a contiguous FP32 vector. Transfer it before rollback,
+truncate to the anchor and the accepted prefix, and keep that order
+until the next draft input. A plain step appends one new hidden row.
+A declined connected proposal leaves the pending batch available to
+the split path.
+
+For width two the 55 post-prefill publications total 127 tokens and
+the last contains two. The old connected path copied 127 rows into a
+snapshot, 127 into the runner and 126 into the next inputs' temporary
+vectors (the initial anchor plus all but the last publication).
+At 8,192 FP32 values per row this removes 11.875 MiB of explicit
+vector copies per request, excluding reallocations. This is source
+accounting. Tensor construction still copies the input and the GPU
+still runs the same projections.
+
+Repeat width two with seeds 42–44 and six measured samples per build.
+With the connected loop disabled, split MTP measured 160.44 tok/s
+before and 166.45 after. The first connected repeat overlapped the
+engine tests and fell from a prior 178.51 to 152.23 tok/s. For the
+96-token adaptive cap-three chat, high effort measured 182.55 then
+180.39 and thinking off 153.68 then 151.29. All IDs, publication
+groups and counters matched their respective controls on both paths
+and both sampling profiles. These separate runs do not resolve the
+latency effect of the removed copies.
+
+After the suite finished, alternate old, new, new, old processes
+with seed 42, one warmup pair and one measured pair each. Connected
+medians by process were 178.22, 171.54, 178.83 and 175.18 tok/s.
+Pooling the four samples per build gives 176.43 before and 175.45
+after. Keep the copy reduction without claiming a throughput gain.

@@ -31,12 +31,13 @@ pub(crate) struct GgufMtpRunner {
     path: PathBuf,
     hidden_width: usize,
     session: NativeDecodeSession,
-    pending_h: Vec<f32>,
     /// Deferred exact-hidden KV catch-up tokens from the previous `accept()`,
     /// fused with the next step's `draft[0]` (`anchor`) into ONE `(m + 1)`-token
     /// forward that computes only the final row's logits.
     pending_refresh_tokens: Vec<TokenId>,
-    pending_refresh_hidden: Vec<f32>,
+    /// One row per deferred token followed by the next anchor's row.
+    /// Keep the verifier's order so the whole batch feeds step zero directly.
+    pending_hidden: Vec<f32>,
     /// Exact anchor checkpoint for separate proposals with destructive
     /// replacements. Connected proposals keep tentative state private.
     sparse_snapshot: Option<RecurrentStateSnapshot>,
@@ -149,9 +150,8 @@ impl GgufMtpRunner {
             path: path.to_path_buf(),
             hidden_width,
             session,
-            pending_h: vec![0.0; hidden_width],
+            pending_hidden: vec![0.0; hidden_width],
             pending_refresh_tokens: Vec::new(),
-            pending_refresh_hidden: Vec::new(),
             sparse_snapshot: None,
             _sources: ordered_sources,
         })
@@ -168,9 +168,9 @@ impl GgufMtpRunner {
 
     pub(crate) fn reset(&mut self) -> anyhow::Result<()> {
         self.session.reset()?;
-        self.pending_h.fill(0.0);
+        self.pending_hidden.resize(self.hidden_width, 0.0);
+        self.pending_hidden.fill(0.0);
         self.pending_refresh_tokens.clear();
-        self.pending_refresh_hidden.clear();
         self.sparse_snapshot = None;
         Ok(())
     }
@@ -213,7 +213,7 @@ impl GgufMtpRunner {
             )?;
             offset += chunk;
         }
-        self.pending_h
+        self.pending_hidden
             .copy_from_slice(&trunk_hidden_rows[(n - 1) * w..n * w]);
         Ok(())
     }
@@ -289,9 +289,7 @@ impl GgufMtpRunner {
             );
         }
         self.pending_refresh_tokens.push(anchor);
-        self.pending_refresh_hidden
-            .extend_from_slice(&self.pending_h);
-        self.pending_h.copy_from_slice(trunk_hidden_row);
+        self.pending_hidden.extend_from_slice(trunk_hidden_row);
         Ok(())
     }
 
@@ -311,46 +309,47 @@ impl GgufMtpRunner {
         if !crate::native_decode::connected::enabled(k) {
             return Ok(None);
         }
-        let mut tokens = self.pending_refresh_tokens.clone();
+        let tokens = &mut self.pending_refresh_tokens;
         anyhow::ensure!(
             self.session.current_len() + tokens.len() == target.current_len(),
             "proposal cursor disagrees with pending refresh"
         );
+        let h = Tensor::from_f32(
+            &[1, tokens.len() + 1, self.hidden_width],
+            &self.pending_hidden,
+        )?;
         tokens.push(anchor);
-        let mut rows = self.pending_refresh_hidden.clone();
-        rows.extend_from_slice(&self.pending_h);
-        let h = Tensor::from_f32(&[1, tokens.len(), self.hidden_width], &rows)?;
         let result = self.connected.propose(
             target,
             history,
             &mut self.session,
-            &tokens,
+            tokens,
             &[("hidden_states".into(), h)],
             k,
             options,
             chain,
             rng,
-        )?;
+        );
+        // A declined connected graph retries with the same deferred rows.
+        tokens.pop();
+        let result = result?;
         if result.is_some() {
             self.sparse_snapshot = None;
-            self.pending_refresh_tokens.clear();
-            self.pending_refresh_hidden.clear();
+            tokens.clear();
+            self.pending_hidden = Vec::new();
         }
         Ok(result)
     }
 
-    /// Propose `k` speculative tokens starting from `(anchor, pending_h)` at
-    /// `base_pos`. Returns `(draft_tokens, first_step_mtp_hidden)` where
-    /// `first_step_mtp_hidden` is the post-block 4-stream residual after step 0
-    /// (also consumed by Phase 5 cooperative DMTP).
+    /// Propose tokens from the anchor and deferred exact verifier rows.
     pub(crate) fn draft(
         &mut self,
         anchor: TokenId,
         base_pos: usize,
         k: usize,
-    ) -> anyhow::Result<(Vec<TokenId>, Vec<f32>)> {
+    ) -> anyhow::Result<Vec<TokenId>> {
         if k == 0 {
-            return Ok((Vec::new(), Vec::new()));
+            return Ok(Vec::new());
         }
         let w = self.hidden_width;
         let refresh_len = self.pending_refresh_tokens.len();
@@ -371,32 +370,19 @@ impl GgufMtpRunner {
         // `accept()` with `(anchor, pending_h)` into ONE `(refresh_len + 1)`-token
         // forward. Causal attention at `base_pos` sees the exact refreshed KV,
         // `logits_indices` evaluates only row `refresh_len`, and `last_mtp_hidden`
-        // returns row `refresh_len` (`first_step_mtp_hidden`).
-        let mut step0_tokens = Vec::with_capacity(refresh_len + 1);
-        step0_tokens.extend_from_slice(&self.pending_refresh_tokens);
-        step0_tokens.push(anchor);
-        let mut step0_hidden = Vec::with_capacity((refresh_len + 1) * w);
-        step0_hidden.extend_from_slice(&self.pending_refresh_hidden);
-        step0_hidden.extend_from_slice(&self.pending_h);
-        self.pending_refresh_tokens.clear();
-        self.pending_refresh_hidden.clear();
-
-        let h0_tensor = Tensor::from_f32(&[1, refresh_len + 1, w], &step0_hidden)?;
-        let first_tok = self.session.decode_greedy_with_step_inputs(
-            &step0_tokens,
+        // returns row `refresh_len` for the next proposal.
+        let h0_tensor = Tensor::from_f32(&[1, refresh_len + 1, w], &self.pending_hidden)?;
+        self.pending_refresh_tokens.push(anchor);
+        let first = self.session.decode_greedy_with_step_inputs(
+            &self.pending_refresh_tokens,
             expected_cursor,
             &[("hidden_states".to_owned(), h0_tensor)],
-        )?;
-        let first_h = self
-            .session
-            .last_mtp_hidden()
-            .context("GGUF MTP draft step 0 omitted mtp_hidden_state output")?
-            .to_vec();
-        let first_hidden = first_h.clone();
-        draft_tokens.push(first_tok);
-
-        let mut cur_tok = first_tok;
-        let mut cur_h = first_h;
+        );
+        self.pending_refresh_tokens.pop();
+        let mut cur_tok = first?;
+        self.pending_refresh_tokens.clear();
+        self.pending_hidden = Vec::new();
+        draft_tokens.push(cur_tok);
         for step in 1..k {
             // Step 0 committed exact `(..., anchor)` through `base_pos`; only
             // snapshot sparse `pooled`/`tail` when non-KV recurrent state exists.
@@ -407,22 +393,23 @@ impl GgufMtpRunner {
                     .context("snapshot GGUF MTP sparse QSA state before speculative draft")?;
                 self.sparse_snapshot = Some(snap);
             }
-            let h_tensor = Tensor::from_f32(&[1, 1, w], &cur_h)?;
+            let hidden = self
+                .session
+                .last_mtp_hidden()
+                .context("GGUF MTP draft step omitted mtp_hidden_state output")?;
+            let h_tensor = Tensor::from_f32(&[1, 1, w], hidden)?;
             let next_tok = self.session.decode_greedy_with_step_inputs(
                 &[cur_tok],
                 base_pos + step,
                 &[("hidden_states".to_owned(), h_tensor)],
             )?;
-            let next_h = self
-                .session
-                .last_mtp_hidden()
-                .context("GGUF MTP draft step omitted mtp_hidden_state output")?
-                .to_vec();
             draft_tokens.push(next_tok);
             cur_tok = next_tok;
-            cur_h = next_h;
         }
-        Ok((draft_tokens, first_hidden))
+        self.session
+            .last_mtp_hidden()
+            .context("GGUF MTP draft step omitted mtp_hidden_state output")?;
+        Ok(draft_tokens)
     }
 
     /// Synchronize MTP KV cache after target verification accepts
@@ -433,7 +420,7 @@ impl GgufMtpRunner {
         &mut self,
         base_pos: usize,
         accepted_draft: &[TokenId],
-        verify_hidden_rows: &[f32],
+        verify_hidden_rows: Vec<f32>,
     ) -> anyhow::Result<()> {
         let w = self.hidden_width;
         let expected_rows = 1 + accepted_draft.len();
@@ -459,19 +446,43 @@ impl GgufMtpRunner {
 
         // Defer exact-hidden KV refresh of `accepted_draft` to the next
         // `draft()` step 0 so both execute in ONE `(m + 1)`-token forward.
-        let m = accepted_draft.len();
         self.pending_refresh_tokens.clear();
         self.pending_refresh_tokens
             .extend_from_slice(accepted_draft);
-        self.pending_refresh_hidden.clear();
-        self.pending_refresh_hidden
-            .extend_from_slice(&verify_hidden_rows[..m * w]);
-
-        // Retain `H_accepted` for the next step's bonus anchor token.
-        self.pending_h
-            .copy_from_slice(&verify_hidden_rows[m * w..expected_rows * w]);
+        self.pending_hidden = verify_hidden_rows;
         Ok(())
     }
+}
+
+/// Keep the anchor and accepted prefix in the verifier's original allocation.
+pub(super) fn accepted_hidden(
+    (rows, mut data): (usize, Vec<f32>),
+    batch: usize,
+    accepted: usize,
+) -> anyhow::Result<Vec<f32>> {
+    anyhow::ensure!(
+        rows == batch && accepted < rows && !data.is_empty() && data.len().is_multiple_of(rows),
+        "GGUF MTP/DMTP invalid hidden layout of {} floats in {rows} rows for batch {batch} with {accepted} accepted",
+        data.len()
+    );
+    data.truncate((accepted + 1) * (data.len() / rows));
+    Ok(data)
+}
+
+#[test]
+fn verifier_transfers_anchor_and_only_accepted_rows() -> anyhow::Result<()> {
+    for accepted in 0..3 {
+        let rows = vec![1., 2., 3., 4., 5., 6.];
+        let ptr = rows.as_ptr();
+        let kept = accepted_hidden((3, rows), 3, accepted)?;
+        assert_eq!(kept.as_ptr(), ptr);
+        assert_eq!(kept, &[1., 2., 3., 4., 5., 6.][..2 * (accepted + 1)]);
+    }
+    assert!(accepted_hidden((0, vec![]), 0, 0).is_err());
+    assert!(accepted_hidden((3, vec![0.; 5]), 3, 1).is_err());
+    assert!(accepted_hidden((3, vec![0.; 6]), 2, 1).is_err());
+    assert!(accepted_hidden((3, vec![0.; 6]), 3, 3).is_err());
+    Ok(())
 }
 
 // Only the first chunk needs a synthetic row. Later chunks borrow the
