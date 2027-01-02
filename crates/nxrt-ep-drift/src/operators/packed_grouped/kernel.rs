@@ -64,10 +64,11 @@ impl Gate {
                 // One workgroup per output slice. Each subgroup reads one
                 // bank and exchanges only the four reduced FP32 values.
                 SplitBanks => {
-                    aligned
-                        && tokens > 1
-                        && supports_x(device, 64)
-                        && device.max_workgroup_bytes >= 16
+                    // Single-row router admission guarantees only an ID.
+                    // Reserve room for both the ID and aligned vector here.
+                    // Multi-row routing checks both in supports_router.
+                    let bytes = if tokens == 1 { 32 } else { 16 };
+                    aligned && supports_x(device, 64) && device.max_workgroup_bytes >= bytes
                 }
                 FourSubgroups => aligned && layout.n.div_ceil(4) >= 4 && supports_x(device, 128),
                 OneSubgroup => aligned,
@@ -80,8 +81,8 @@ impl Gate {
 }
 
 pub(crate) fn supports_router(device: &Device, tokens: usize) -> bool {
-    // Multi-row gates split the banks across two subgroups. Reserve
-    // one aligned float4 in addition to the broadcast expert ID.
+    // Multi-row routing needs both a shared float4 and an expert ID.
+    // Single-row gates can fall back to one subgroup if only the ID fits.
     let (threads, bytes) = if tokens > 1 { (64, 32) } else { (32, 4) };
     supports_x(device, threads) && device.max_workgroup_bytes >= bytes
 }
@@ -166,7 +167,12 @@ fn split_banks_require_two_subgroups_and_one_shared_vector() {
     assert_eq!(choose(3, 64, 64, 15), Gate::OneSubgroup);
     assert_eq!(choose(3, 63, 64, 16), Gate::OneSubgroup);
     assert_eq!(choose(3, 64, 63, 16), Gate::OneSubgroup);
-    assert_eq!(choose(1, 128, 128, 16), Gate::FourSubgroups);
+    assert_eq!(choose(1, 128, 128, 32), Gate::SplitBanks);
+    assert_eq!(choose(1, 64, 64, 32), Gate::SplitBanks);
+    assert_eq!(choose(1, 128, 128, 31), Gate::FourSubgroups);
+    assert_eq!(choose(1, 64, 64, 31), Gate::OneSubgroup);
+    assert_eq!(choose(1, 63, 64, 32), Gate::OneSubgroup);
+    assert_eq!(choose(1, 64, 63, 32), Gate::OneSubgroup);
 }
 
 #[test]
