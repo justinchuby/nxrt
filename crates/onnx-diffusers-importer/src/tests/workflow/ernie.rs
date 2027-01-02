@@ -100,7 +100,7 @@ fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
             )
         };
         assert!(build(0).is_err());
-        let mut engine = package(root.path(), build(3)?.into_transformer()?)?;
+        let mut engine = sampler(root.path(), build(3)?.into_transformer()?)?;
         let mut caption = values(6 * text);
         for perturb in [false, true] {
             if perturb {
@@ -108,22 +108,19 @@ fn ernie_length_dependent_positions_and_masked_padding() -> Result<()> {
                     row[length as usize * text..].fill(7.5);
                 }
             }
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "hidden_states",
-                Tensor::from_slice_f32(&values(8 * width), &[2, 2, 2, width as i64])?,
-            )
-            .with_input(
-                "text_bth",
-                Tensor::from_slice_f32(&caption, &[2, 3, text as i64])?,
-            )
-            .with_input("text_lens", Tensor::from_slice_i64(&lengths, &[2])?)
-            .with_input("timestep", Tensor::from_slice_f32(&[5.5, 2.75], &[2])?);
-            let result = engine.run_pipeline_outputs(req)?;
-            let y = result.aggregate("noise_pred").unwrap();
+            let req = Request::default()
+                .with_input(
+                    "hidden_states",
+                    Tensor::from_slice_f32(&values(8 * width), &[2, 2, 2, width as i64])?,
+                )
+                .with_input(
+                    "text_bth",
+                    Tensor::from_slice_f32(&caption, &[2, 3, text as i64])?,
+                )
+                .with_input("text_lens", Tensor::from_slice_i64(&lengths, &[2])?)
+                .with_input("timestep", Tensor::from_slice_f32(&[5.5, 2.75], &[2])?);
+            let result = engine.graph(req)?;
+            let y = result.get("noise_pred").unwrap();
             assert_eq!(y.shape(), &[2, 3, 2, width as i64]);
             comparisons.compare(
                 &y.to_vec_f32()?,

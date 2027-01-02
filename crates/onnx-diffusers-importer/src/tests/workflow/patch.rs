@@ -237,16 +237,13 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
             )
         };
         assert!(build(usize::MAX).is_err());
-        let mut engine = package(root.path(), build(1)?.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&flow::weights(32), &[1, 2, 4, 4])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?);
+        let mut engine = sampler(root.path(), build(1)?.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&flow::weights(32), &[1, 2, 4, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?);
         let req = if caption {
             req.with_input(
                 "encoder_hidden_states",
@@ -255,11 +252,7 @@ fn native_patch_transformers_match_diffusers() -> Result<()> {
         } else {
             req.with_input("class_labels", Tensor::from_slice_i64(&[7], &[1])?)
         };
-        let actual = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let actual = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
         comparisons.compare(&actual, &expected, 2e-5, format_args!("caption={caption}"));
         let mut cfg: Value = read_json(&dir.join("config.json"), Limits::default())?;
@@ -292,21 +285,18 @@ fn native_latte_mixes_frames_within_each_clip() -> Result<()> {
             Arc::new(Admission),
         )
     };
-    let mut engine = package(root.path(), build()?.into_transformer()?)?;
+    let mut engine = sampler(root.path(), build()?.into_transformer()?)?;
     let mut run = |x: &[f32]| -> Result<Vec<f32>> {
-        let request = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input("sample", Tensor::from_slice_f32(x, &[2, 2, 3, 4, 4])?)
-        .with_input("timestep", Tensor::from_slice_f32(&[731., 127.], &[2])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&flow::weights(72), &[2, 3, 12])?,
-        );
+        let request = Request::default()
+            .with_input("sample", Tensor::from_slice_f32(x, &[2, 2, 3, 4, 4])?)
+            .with_input("timestep", Tensor::from_slice_f32(&[731., 127.], &[2])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&flow::weights(72), &[2, 3, 12])?,
+            );
         Ok(engine
-            .run_pipeline_outputs(request)?
-            .aggregate("noise_pred")
+            .graph(request)?
+            .get("noise_pred")
             .unwrap()
             .to_vec_f32()?)
     };
@@ -401,28 +391,25 @@ fn native_allegro_rotates_rectangular_clips_and_masks_padding() -> Result<()> {
             Arc::new(Admission),
         )
     };
-    let mut engine = package(root.path(), build()?.into_transformer()?)?;
+    let mut engine = sampler(root.path(), build()?.into_transformer()?)?;
     let mut run = |text: &[f32]| -> Result<Vec<f32>> {
-        let request = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&flow::weights(96), &[1, 2, 2, 4, 6])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(text, &[1, 3, 12])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
-        );
+        let request = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&flow::weights(96), &[1, 2, 2, 4, 6])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[731.], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(text, &[1, 3, 12])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
+            );
         Ok(engine
-            .run_pipeline_outputs(request)?
-            .aggregate("noise_pred")
+            .graph(request)?
+            .get("noise_pred")
             .unwrap()
             .to_vec_f32()?)
     };

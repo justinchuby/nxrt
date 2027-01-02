@@ -181,7 +181,7 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
             .count(),
         3
     );
-    let mut engine = package(root.path(), model.into_transformer()?)?;
+    let mut engine = sampler(root.path(), model.into_transformer()?)?;
     // Diffusers 0fe91f03 FP32 eval, varying only the post-attention Plücker input.
     let f = frames as i64;
     for (offset, reference) in [0., 0.5].into_iter().zip(expected) {
@@ -189,32 +189,25 @@ fn check<const N: usize>(frames: usize, times: &[f32], expected: &[[f32; N]; 2])
             .into_iter()
             .map(|x| x + offset)
             .collect::<Vec<_>>();
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(8 * frames), &[1, 2, f, 2, 2])?,
-        )
-        .with_input(
-            "chunk_plucker",
-            Tensor::from_slice_f32(&camera, &[1, 4, f, 2, 2])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(times, &[1, f])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
-        );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(8 * frames), &[1, 2, f, 2, 2])?,
+            )
+            .with_input(
+                "chunk_plucker",
+                Tensor::from_slice_f32(&camera, &[1, 4, f, 2, 2])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(times, &[1, f])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
+            );
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(&y, reference, 5e-5, format_args!("prediction"));
     }

@@ -153,29 +153,26 @@ fn pooled_condition_and_paired_sampling() -> Result<()> {
         };
         assert_eq!(count("Attention"), 19);
         assert_eq!(count("ConvTranspose"), 6);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(128), &[1, 2, 8, 8])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[12. + case as f32], &[1])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., case as f32, 1.], &[1, 3])?,
-        );
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(128), &[1, 2, 8, 8])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[12. + case as f32], &[1])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., case as f32, 1.], &[1, 3])?,
+            );
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 8, 8]);
         comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(7).is_err());

@@ -116,44 +116,37 @@ fn packed_video_matches_ltx_and_sana_refiner() -> Result<()> {
         assert_eq!(count("Attention"), 4);
         assert_eq!(count("RotaryEmbedding"), 4);
         assert_eq!(count("Cos"), 2);
-        let mut engine = package(root.path(), model.into_transformer()?)?;
+        let mut engine = sampler(root.path(), model.into_transformer()?)?;
         let b = batch as i64;
         let coords = [
             0., 0., 0.5, 0.5, 0., 32., 0., 32., 32., 0., 64., 32., 1., 1., 2., 2., 32., 0., 32.,
             0., 0., 32., 64., 96.,
         ];
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(16 * batch), &[b, 4, 4])?,
-        )
-        .with_input(
-            "video_coords",
-            Tensor::from_slice_f32(&coords[..12 * batch], &[b, 3, 4])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(
-                &[0., 0.431, 0.731, 0.2, 0.15, 0.57, 0.72, 0.][..4 * batch],
-                &[b, 4],
-            )?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30 * batch), &[b, 3, 10])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 0.][..3 * batch], &[b, 3])?,
-        );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(16 * batch), &[b, 4, 4])?,
+            )
+            .with_input(
+                "video_coords",
+                Tensor::from_slice_f32(&coords[..12 * batch], &[b, 3, 4])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(
+                    &[0., 0.431, 0.731, 0.2, 0.15, 0.57, 0.72, 0.][..4 * batch],
+                    &[b, 4],
+                )?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30 * batch), &[b, 3, 10])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 0.][..3 * batch], &[b, 3])?,
+            );
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(&y, reference, 3e-5, format_args!("batch {batch},"));
         drop(engine);
@@ -292,7 +285,7 @@ fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
             .count(),
         8
     );
-    let mut engine = package(root.path(), model.into_transformer()?)?;
+    let mut engine = sampler(root.path(), model.into_transformer()?)?;
     // Diffusers 0fe91f03, FP32 eval. Perturb one stream at a time.
     for (dv, da, video, audio) in [
         (
@@ -330,56 +323,53 @@ fn ltx2_exchanges_both_modalities_before_updating_either() -> Result<()> {
         ),
     ] {
         let shift = |n, delta: f32| values(n).into_iter().map(|x| x + delta).collect::<Vec<_>>();
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&shift(16, dv), &[1, 4, 4])?,
-        )
-        .with_input(
-            "audio_sample",
-            Tensor::from_slice_f32(&shift(9, da), &[1, 3, 3])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[0., 0.431, 0.731, 0.2], &[1, 4])?,
-        )
-        .with_input(
-            "audio_timestep",
-            Tensor::from_slice_f32(&[0.3, 0.1, 0.6], &[1, 3])?,
-        )
-        .with_input(
-            "video_coords",
-            Tensor::from_slice_f32(
-                &[0., 0., 0.5, 0.5, 0., 32., 0., 32., 32., 0., 64., 32.],
-                &[1, 3, 4],
-            )?,
-        )
-        .with_input(
-            "audio_coords",
-            Tensor::from_slice_f32(&[0.1, 0.2, 0.3], &[1, 1, 3])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-        )
-        .with_input(
-            "audio_encoder_hidden_states",
-            Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
-        )
-        .with_input(
-            "audio_encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 0.], &[1, 2])?,
-        );
-        let result = engine.run_pipeline_outputs(req)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&shift(16, dv), &[1, 4, 4])?,
+            )
+            .with_input(
+                "audio_sample",
+                Tensor::from_slice_f32(&shift(9, da), &[1, 3, 3])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[0., 0.431, 0.731, 0.2], &[1, 4])?,
+            )
+            .with_input(
+                "audio_timestep",
+                Tensor::from_slice_f32(&[0.3, 0.1, 0.6], &[1, 3])?,
+            )
+            .with_input(
+                "video_coords",
+                Tensor::from_slice_f32(
+                    &[0., 0., 0.5, 0.5, 0., 32., 0., 32., 32., 0., 64., 32.],
+                    &[1, 3, 4],
+                )?,
+            )
+            .with_input(
+                "audio_coords",
+                Tensor::from_slice_f32(&[0.1, 0.2, 0.3], &[1, 1, 3])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            )
+            .with_input(
+                "audio_encoder_hidden_states",
+                Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 1., 0.], &[1, 3])?,
+            )
+            .with_input(
+                "audio_encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 0.], &[1, 2])?,
+            );
+        let result = engine.graph(req)?;
         for (key, reference) in [("noise_pred", &video[..]), ("audio_noise_pred", &audio[..])] {
-            let y = result.aggregate(key).unwrap().to_vec_f32()?;
+            let y = result.get(key).unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
             comparisons.compare(&y, reference, 3e-5, format_args!("{key}"));
         }

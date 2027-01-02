@@ -165,34 +165,27 @@ fn check(
             assert_eq!(model.graph.value(id).shape()[1].as_static(), Some(heads));
         }
     }
-    let mut engine = package(root, model.into_transformer()?)?;
+    let mut engine = sampler(root, model.into_transformer()?)?;
     let b = batch as i64;
     for &(first, reference) in checks {
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(batch * 48), &[b, 2, 4, 6])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(batch * 30), &[b, 3, 10])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&mask[..batch * 3], &[b, 3])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[first, 0.731][..batch], &[b])?,
-        );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(batch * 48), &[b, 2, 4, 6])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(batch * 30), &[b, 3, 10])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&mask[..batch * 3], &[b, 3])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[first, 0.731][..batch], &[b])?,
+            );
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(&y, reference, 4e-5, format_args!("batch {batch}"));
     }

@@ -116,15 +116,13 @@ fn causal_video_decoder_matches_windowed_reference() -> Result<()> {
     ] {
         let graph = import(t)?;
         let out = tempdir()?;
-        let mut engine = package(out.path(), graph.component.into_video_decoder()?)?;
-        let req =
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "latent",
-                    Tensor::from_slice_f32(&data(4 * t), &[1, 2, t as i64, 1, 2])?,
-                );
-        let output = engine.run_pipeline_outputs(req)?;
-        let video = output.aggregate("video").unwrap();
+        let mut engine = sampler(out.path(), graph.component.into_video_decoder()?)?;
+        let req = Request::default().with_input(
+            "latent",
+            Tensor::from_slice_f32(&data(4 * t), &[1, 2, t as i64, 1, 2])?,
+        );
+        let output = engine.graph(req)?;
+        let video = output.get("video").unwrap();
         assert_eq!(video.shape(), &[1, 3, reference.len() as i64, 2, 4]);
         let y = video.to_vec_f32()?;
         for (f, &expected) in reference.iter().enumerate() {
@@ -693,14 +691,13 @@ fn wan_prompt_encodes_once_and_masks_padding_before_sampling() -> Result<()> {
 
 fn check_clip(component: ComponentGraph, t: usize, expected: &[f32]) -> Result<()> {
     let output = tempdir()?;
-    let mut engine = package(output.path(), component.into_video_decoder()?)?;
-    let req = PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-        .with_input(
-            "latent",
-            Tensor::from_slice_f32(&data(12 * t), &[1, 2, t as i64, 2, 3])?,
-        );
-    let result = engine.run_pipeline_outputs(req)?;
-    let y = result.aggregate("video").unwrap();
+    let mut engine = sampler(output.path(), component.into_video_decoder()?)?;
+    let req = Request::default().with_input(
+        "latent",
+        Tensor::from_slice_f32(&data(12 * t), &[1, 2, t as i64, 2, 3])?,
+    );
+    let result = engine.graph(req)?;
+    let y = result.get("video").unwrap();
     assert_eq!(y.shape(), &[1, 3, expected.len() as i64, 8, 12]);
     let pixels = y.to_vec_f32()?;
     for (i, v) in expected.iter().enumerate() {

@@ -288,7 +288,7 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
         }
         let graph = build([2, 4, 4])?;
         crate::tests::quality::assert_clean(&graph.graph);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         for case in if v15 {
             1..3
         } else if packed {
@@ -296,19 +296,16 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
         } else {
             0..1
         } {
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-            );
+            let mut req = Request::default()
+                .with_input(
+                    "sample",
+                    Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+                );
             if v15 {
                 let image = if case == 2 { vec![0.; 12] } else { values(12) };
                 req = req
@@ -342,8 +339,8 @@ fn hunyuan_joint_video_image_mask_and_packed_history() -> Result<()> {
                     );
                 }
             }
-            let result = engine.run_pipeline_outputs(req)?;
-            let y = result.aggregate("noise_pred").unwrap();
+            let result = engine.graph(req)?;
+            let y = result.get("noise_pred").unwrap();
             assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
             comparisons.compare(
                 &y.to_vec_f32()?,
@@ -430,21 +427,18 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
         assert!(build([3, 2, 8], tokens).is_err());
         let graph = build(extent, tokens)?;
         crate::tests::quality::assert_clean(&graph.graph);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(reference.len()), &shape)?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
-        .with_input("guidance", Tensor::from_slice_f32(&[2.5], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-        );
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(reference.len()), &shape)?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+            .with_input("guidance", Tensor::from_slice_f32(&[2.5], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            );
         if volume {
             req = req
                 .with_input(
@@ -453,8 +447,8 @@ fn hunyuan_image_spatial_and_volumetric_predictions() -> Result<()> {
                 )
                 .with_input("timestep_r", Tensor::from_slice_f32(&[1.3], &[1])?);
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), shape.as_slice());
         comparisons.compare(
             &y.to_vec_f32()?,
@@ -639,28 +633,25 @@ fn motif_video_text_attention_and_decoder() -> Result<()> {
                 .count(),
             cross
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-        );
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(64), &[1, 2, 2, 4, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+            );
         if vision {
             req = req.with_input(
                 "image_embeds",
                 Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
             );
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 2, 2, 4, 4]);
         comparisons.compare(
             &y.to_vec_f32()?,

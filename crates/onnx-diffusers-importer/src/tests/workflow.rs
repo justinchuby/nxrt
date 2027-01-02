@@ -2821,31 +2821,24 @@ fn native_packed_predictions_match_diffusers() -> Result<()> {
             _ => PackedImageModel::Bria,
         };
         assert!(build(wrong).is_err());
-        let mut engine = package(root.path(), build(model)?.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&flow::weights(64), &[1, 4, 16])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&flow::weights(96), &[1, 3, 32])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
+        let mut engine = sampler(root.path(), build(model)?.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&flow::weights(64), &[1, 4, 16])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&flow::weights(96), &[1, 3, 32])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
         if matches!(model, PackedImageModel::Fibo) {
             req = req.with_input(
                 "text_encoder_layers",
                 Tensor::from_slice_f32(&flow::weights(72), &[2, 1, 3, 12])?,
             );
         }
-        let actual = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let actual = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), reference.len());
         comparisons.compare(&actual, &reference, 2e-5, format_args!("prediction"));
     }

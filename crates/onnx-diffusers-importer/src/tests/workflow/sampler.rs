@@ -104,6 +104,31 @@ impl Sampler {
             "supplied"
         };
         let key = prefix.map_or_else(|| source.into(), |name| format!("{name}_{source}"));
+        self.invoke(key, r)
+    }
+
+    pub(super) fn graph(&mut self, request: Request) -> Result<Names<Tensor>> {
+        self.invoke("main".into(), request)?
+            .values
+            .into_iter()
+            .map(|(name, t)| {
+                let shape = t
+                    .shape
+                    .iter()
+                    .map(|&n| i64::try_from(n))
+                    .collect::<Result<Vec<_>, _>>()?;
+                let value =
+                    Tensor::from_raw_bytes(t.try_as_host_bytes()?.to_vec(), &shape, t.dtype)?;
+                Ok((name, value))
+            })
+            .collect()
+    }
+
+    fn invoke(
+        &mut self,
+        key: String,
+        r: Request,
+    ) -> Result<nxrt_engine::pipeline::program::Committed> {
         let target = TensorEntry::Program(key.clone());
         if !self.apps.contains_key(&key) {
             let mut config = EngineConfig::default();

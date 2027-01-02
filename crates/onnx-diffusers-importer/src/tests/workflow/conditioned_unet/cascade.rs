@@ -201,21 +201,18 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
             count("Gemm"),
             8 * 6 - 4 + if dec { 5 * 3 + 1 } else { 5 * 4 + 3 }
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(32), &[1, 2, 4, 4])?,
-        )
-        .with_input("timestep_ratio", Tensor::from_slice_f32(&[0.325], &[1])?)
-        .with_input(
-            "clip_text_pooled",
-            Tensor::from_slice_f32(&values(4), &[1, 1, 4])?,
-        )
-        .with_input("sca", Tensor::from_slice_f32(&[0.25], &[1])?);
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(32), &[1, 2, 4, 4])?,
+            )
+            .with_input("timestep_ratio", Tensor::from_slice_f32(&[0.325], &[1])?)
+            .with_input(
+                "clip_text_pooled",
+                Tensor::from_slice_f32(&values(4), &[1, 1, 4])?,
+            )
+            .with_input("sca", Tensor::from_slice_f32(&[0.25], &[1])?);
         let req = if dec {
             req.with_input(
                 "effnet",
@@ -233,8 +230,8 @@ fn prior_and_decoder_with_shared_repeats() -> Result<()> {
             .with_input("clip_img", Tensor::from_slice_f32(&values(5), &[1, 1, 5])?)
             .with_input("crp", Tensor::from_slice_f32(&[0.15], &[1])?)
         };
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 4]);
         comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(if case == 2 { 0 } else { 3 }).is_err());

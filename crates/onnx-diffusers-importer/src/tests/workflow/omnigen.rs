@@ -142,20 +142,17 @@ fn interleaved_omnigen_reference_spans() -> Result<()> {
                 .count(),
             count * 2
         );
-        let mut engine = package(root.path(), model.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
-        )
-        .with_input(
-            "input_ids",
-            Tensor::from_slice_i64(&[1, 3, 7, 11], &[1, 4])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?);
+        let mut engine = sampler(root.path(), model.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
+            )
+            .with_input(
+                "input_ids",
+                Tensor::from_slice_i64(&[1, 3, 7, 11], &[1, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?);
         if count > 0 {
             req = req.with_input(
                 "reference_0",
@@ -169,8 +166,8 @@ fn interleaved_omnigen_reference_spans() -> Result<()> {
                 Tensor::from_slice_f32(&second, &[1, 2, 4, 2])?,
             );
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 6]);
         comparisons.compare(&y.to_vec_f32()?, &reference, 5e-5, format_args!("{count}"));
         cfg["rope_scaling"]["long_factor"] = json!([1., 2.]);

@@ -190,18 +190,15 @@ fn nabla_selects_distinct_tiles_per_head_and_combines_the_window() -> Result<()>
             let covered = build([1, 8, 8])?;
             assert!(!covered.graph.nodes().values().any(|n| n.op_type == "TopK"));
         }
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(576), &[1, 1, 8, 24, 3])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?);
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(576), &[1, 1, 8, 24, 3])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?);
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), [1, 1, 8, 24, 1]);
         comparisons.compare(
             &y.to_vec_f32()?,

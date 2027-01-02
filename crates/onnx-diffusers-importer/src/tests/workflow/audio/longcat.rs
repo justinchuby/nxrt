@@ -125,7 +125,7 @@ fn native_longcat_audio_masks_both_streams() -> Result<()> {
                 Arc::new(Admission),
             )
         };
-        let mut engine = package(root.path(), build()?.into_transformer()?)?;
+        let mut engine = sampler(root.path(), build()?.into_transformer()?)?;
         for padding in [None, Some(100.)] {
             let mut text = values(30).repeat(2);
             let mut x = values(20).repeat(2);
@@ -135,35 +135,28 @@ fn native_longcat_audio_masks_both_streams() -> Result<()> {
                 x[16..20].fill(p);
                 x[32..].fill(p);
             }
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input("sample", Tensor::from_slice_f32(&x, &[2, 5, 4])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&text, &[2, 3, 10])?,
-            )
-            .with_input(
-                "attention_mask",
-                Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 1., 1., 1., 0., 0.], &[2, 5])?,
-            )
-            .with_input(
-                "encoder_attention_mask",
-                Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 0.], &[2, 3])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.76], &[2])?);
+            let mut req = Request::default()
+                .with_input("sample", Tensor::from_slice_f32(&x, &[2, 5, 4])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&text, &[2, 3, 10])?,
+                )
+                .with_input(
+                    "attention_mask",
+                    Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 1., 1., 1., 0., 0.], &[2, 5])?,
+                )
+                .with_input(
+                    "encoder_attention_mask",
+                    Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 0.], &[2, 3])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.76], &[2])?);
             if global {
                 req = req.with_input(
                     "latent_cond",
                     Tensor::from_slice_f32(&x.iter().map(|v| -v).collect::<Vec<_>>(), &[2, 5, 4])?,
                 );
             }
-            let actual = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("velocity")
-                .unwrap()
-                .to_vec_f32()?;
+            let actual = engine.graph(req)?.get("velocity").unwrap().to_vec_f32()?;
             assert_eq!(actual.len(), expected.len());
             comparisons.compare(&actual, &expected, 2e-5, format_args!("global {global}"));
             assert_eq!(&actual[16..20], &[0.; 4]);

@@ -158,30 +158,27 @@ fn layered_captions_and_sparse_routing() -> Result<()> {
                 .count(),
             if case == 0 { 0 } else { singles + 1 }
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(16 * rows), &[1, 2, 2 * rows as i64, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states_t5",
-            Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
-        )
-        .with_input(
-            "encoder_hidden_states_llama3",
-            Tensor::from_slice_f32(&values(108), &[3, 1, 3, 12])?,
-        )
-        .with_input(
-            "pooled_embeds",
-            Tensor::from_slice_f32(&values(6), &[1, 6])?,
-        )
-        .with_input("timesteps", Tensor::from_slice_f32(&[250.], &[1])?);
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(16 * rows), &[1, 2, 2 * rows as i64, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states_t5",
+                Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
+            )
+            .with_input(
+                "encoder_hidden_states_llama3",
+                Tensor::from_slice_f32(&values(108), &[3, 1, 3, 12])?,
+            )
+            .with_input(
+                "pooled_embeds",
+                Tensor::from_slice_f32(&values(6), &[1, 6])?,
+            )
+            .with_input("timesteps", Tensor::from_slice_f32(&[250.], &[1])?);
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 3, 2 * rows as i64, 4]);
         let actual = y.to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());

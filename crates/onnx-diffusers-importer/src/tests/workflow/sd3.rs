@@ -185,29 +185,22 @@ fn native_sd3_rectangular_positions_and_dual_attention() -> Result<()> {
                     }
                 )));
             }
-            let mut engine = package(root.path(), model.into_transformer()?)?;
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(&values(48), &[1, 2, h as i64, w as i64])?,
-            )
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-            )
-            .with_input(
-                "pooled_projections",
-                Tensor::from_slice_f32(&values(6), &[1, 6])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[73.5], &[1])?);
-            let y = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?;
+            let mut engine = sampler(root.path(), model.into_transformer()?)?;
+            let req = Request::default()
+                .with_input(
+                    "sample",
+                    Tensor::from_slice_f32(&values(48), &[1, 2, h as i64, w as i64])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+                )
+                .with_input(
+                    "pooled_projections",
+                    Tensor::from_slice_f32(&values(6), &[1, 6])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[73.5], &[1])?);
+            let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
             comparisons.compare(
                 &y,

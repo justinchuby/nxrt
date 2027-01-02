@@ -121,31 +121,24 @@ fn native_auraflow_registers_and_patch_orientation() -> Result<()> {
             };
             assert_eq!(count("Conv"), 1);
             assert_eq!(count("Attention"), 2);
-            let mut engine = package(root.path(), model.into_transformer()?)?;
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(
-                    &values(48 * batch),
-                    &[batch as i64, 2, h as i64, w as i64],
-                )?,
-            )
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(30 * batch), &[batch as i64, 3, 10])?,
-            )
-            .with_input(
-                "timestep",
-                Tensor::from_slice_f32(&[0.43, 0.72][..batch], &[batch as i64])?,
-            );
-            let y = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?;
+            let mut engine = sampler(root.path(), model.into_transformer()?)?;
+            let req = Request::default()
+                .with_input(
+                    "sample",
+                    Tensor::from_slice_f32(
+                        &values(48 * batch),
+                        &[batch as i64, 2, h as i64, w as i64],
+                    )?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30 * batch), &[batch as i64, 3, 10])?,
+                )
+                .with_input(
+                    "timestep",
+                    Tensor::from_slice_f32(&[0.43, 0.72][..batch], &[batch as i64])?,
+                );
+            let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
             assert_eq!(y.len(), 24 * batch);
             comparisons.compare(
                 &y,

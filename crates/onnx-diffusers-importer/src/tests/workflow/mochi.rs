@@ -137,32 +137,29 @@ fn learned_per_head_phases_and_masked_caption_packing() -> Result<()> {
     let scatter = nodes.values().find(|n| n.op_type == "ScatterND").unwrap();
     let shape = graph.graph.value(scatter.inputs()[1].unwrap()).shape();
     assert_eq!(shape, &[nxrt_ir::Dim::Static(8), nxrt_ir::Dim::Static(1)]);
-    let mut engine = package(root.path(), graph.into_transformer()?)?;
+    let mut engine = sampler(root.path(), graph.into_transformer()?)?;
     for (case, expected) in references.into_iter().enumerate() {
         let mask = if case == 0 {
             vec![1, 1, 0, 0, 0, 1, 0, 1]
         } else {
             vec![0, 0, 0, 0, 1, 1, 1, 1]
         };
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(192), &[2, 2, 2, 4, 6])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(128), &[2, 4, 16])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_raw_bytes(mask, &[2, 4], nxrt_ir::DataType::Bool)?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[25., 250.], &[2])?);
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(192), &[2, 2, 2, 4, 6])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(128), &[2, 4, 16])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_raw_bytes(mask, &[2, 4], nxrt_ir::DataType::Bool)?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[25., 250.], &[2])?);
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 2, 2, 4, 6]);
         comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
     }

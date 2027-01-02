@@ -25,7 +25,8 @@ Engine and EPs stay outside production dependencies.
 
 Use `checked_package` in workflow tests, including tests that edit the package
 before export. It checks every component under its registry name before
-serialization. For a standalone component, call `quality::assert_clean` on its
+serialization. For standalone transformer and video decoder exports, derive the V3 program
+from final graph ports with Mobius `direct_program`. For a standalone component, call `quality::assert_clean` on its
 graph before execution. Keep numerical, layout and checkpoint rejection tests.
 
 If a fixed configuration removes a branch, bind and validate the original

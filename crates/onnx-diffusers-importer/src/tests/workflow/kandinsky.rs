@@ -179,7 +179,7 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
                 .count(),
             if audio { 14 } else { 5 }
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         for change in 0..if case == 1 { 3 } else { 1 } {
             let c = if fixed { 3 } else { 1 };
             let mut x = values(16 * c);
@@ -194,23 +194,20 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
                     *v += 0.25;
                 }
             }
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(&x, &[1, 2, 2, 4, c as i64])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
-            )
-            .with_input(
-                "pooled_projections",
-                Tensor::from_slice_f32(&values(5), &[1, 5])?,
-            );
+            let mut req = Request::default()
+                .with_input(
+                    "sample",
+                    Tensor::from_slice_f32(&x, &[1, 2, 2, 4, c as i64])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
+                )
+                .with_input(
+                    "pooled_projections",
+                    Tensor::from_slice_f32(&values(5), &[1, 5])?,
+                );
             if fixed {
                 req = req
                     .with_input(
@@ -228,14 +225,14 @@ fn kandinsky_bidirectional_predictions_match_diffusers() -> Result<()> {
                     Tensor::from_slice_f32(&sound, &[1, 3, 3])?,
                 );
             }
-            let result = engine.run_pipeline_outputs(req)?;
+            let result = engine.graph(req)?;
             let start = [0, 2, 8][case] + 2 * change;
             for (j, key) in ["noise_pred", "audio_noise_pred"].into_iter().enumerate() {
                 if j == 1 && !audio {
-                    assert!(result.aggregate(key).is_none());
+                    assert!(result.get(key).is_none());
                     continue;
                 }
-                let y = result.aggregate(key).unwrap().to_vec_f32()?;
+                let y = result.get(key).unwrap().to_vec_f32()?;
                 let reference = predictions[start + j];
                 assert_eq!(y.len(), reference.len());
                 comparisons.compare(

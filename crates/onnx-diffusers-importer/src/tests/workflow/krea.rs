@@ -117,32 +117,29 @@ fn layered_fusion_gqa_and_masked_keys() -> Result<()> {
         assert!(nodes.values().any(|n| n.op_type == "Gemm"
             && matches!(n.attr("transA"), Some(nxrt_ir::Attribute::Int(1)))
             && matches!(n.attr("transB"), Some(nxrt_ir::Attribute::Int(1)))));
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let mut caption = values(216);
         for replay in [false, true] {
             if replay {
                 caption[36..72].fill(5.);
                 caption[180..].fill(-2.);
             }
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "hidden_states",
-                Tensor::from_slice_f32(&values(48), &[2, 6, 4])?,
-            )
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&caption, &[2, 3, 3, 12])?,
-            )
-            .with_input(
-                "encoder_attention_mask",
-                Tensor::from_slice_f32(&[1., 0., 1., 1., 1., 0.], &[2, 3])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[0.25, 0.625], &[2])?);
-            let result = engine.run_pipeline_outputs(req)?;
-            let y = result.aggregate("noise_pred").unwrap();
+            let req = Request::default()
+                .with_input(
+                    "hidden_states",
+                    Tensor::from_slice_f32(&values(48), &[2, 6, 4])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&caption, &[2, 3, 3, 12])?,
+                )
+                .with_input(
+                    "encoder_attention_mask",
+                    Tensor::from_slice_f32(&[1., 0., 1., 1., 1., 0.], &[2, 3])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[0.25, 0.625], &[2])?);
+            let result = engine.graph(req)?;
+            let y = result.get("noise_pred").unwrap();
             assert_eq!(y.shape(), &[2, 6, 4]);
             comparisons.compare(
                 &y.to_vec_f32()?,

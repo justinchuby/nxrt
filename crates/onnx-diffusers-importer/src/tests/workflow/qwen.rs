@@ -88,23 +88,16 @@ fn native_centered_image_streams() -> Result<()> {
             }
             assert_eq!(causal, 2);
         }
-        let mut engine = package(root.path(), component.into_transformer()?)?;
+        let mut engine = sampler(root.path(), component.into_transformer()?)?;
         let mut run = |time: f32, x: &[f32], text: &[f32]| -> Result<Vec<f32>> {
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input("sample", Tensor::from_slice_f32(x, &[1, 8, 4])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(text, &[1, 3, 10])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
-            Ok(engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?)
+            let req = Request::default()
+                .with_input("sample", Tensor::from_slice_f32(x, &[1, 8, 4])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(text, &[1, 3, 10])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[time], &[1])?);
+            Ok(engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?)
         };
         let x = values(32);
         let text = values(30);

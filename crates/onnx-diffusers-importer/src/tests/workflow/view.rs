@@ -116,16 +116,12 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
                 .count(),
             if v4 { 4 } else { 0 }
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let req = request(masked)?.with_input(
             "original_size",
             Tensor::from_slice_f32(&[36., 52.], &[1, 2])?,
         );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(
             &y,
@@ -155,20 +151,17 @@ fn cogview_matches_joint_prediction_with_distinct_crop_and_target_sizes() -> Res
     comparisons.finish()
 }
 
-fn request(masked: bool) -> Result<PipelineGenerateRequest> {
-    let mut req = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(vec![]),
-        options: Default::default(),
-    })
-    .with_input(
-        "sample",
-        Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
-    )
-    .with_input(
-        "encoder_hidden_states",
-        Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-    )
-    .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?);
+fn request(masked: bool) -> Result<Request> {
+    let mut req = Request::default()
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?);
     for (key, v) in [("target_size", [32., 48.]), ("crop_coords", [1., 2.])] {
         req = req.with_input(key, Tensor::from_slice_f32(&v, &[1, 2])?);
     }
@@ -287,7 +280,7 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
             matches!(graph.graph.initializers().get(&table),Some(nxrt_ir::WeightRef::Unresolved{dtype,..}) if *dtype==expected),
             "gather must precede widening the codebook"
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         for (drop, reference) in cases {
             let req = request(masked)?
                 .with_input(
@@ -298,11 +291,7 @@ fn glm_image_drops_prior_rows_before_biased_projection() -> Result<()> {
                     "prior_token_drop",
                     Tensor::from_raw_bytes(drop.to_vec(), &[1, 6], nxrt_ir::DataType::Bool)?,
                 );
-            let y = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?;
+            let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
             comparisons.compare(&y, &reference, 4e-5, format_args!("drop={drop:?}"));
         }

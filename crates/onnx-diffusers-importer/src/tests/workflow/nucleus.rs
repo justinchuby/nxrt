@@ -124,26 +124,23 @@ fn expert_choice_across_batches_and_attention_groups() -> Result<()> {
             nodes.values().filter(|n| n.op_type == "TopK").count(),
             2 - usize::from(mixed)
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(48), &[2, 6, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-        )
-        .with_input(
-            "encoder_hidden_states_mask",
-            Tensor::from_slice_f32(&[1.; 6], &[2, 3])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[0.25, 0.625], &[2])?);
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(48), &[2, 6, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+            )
+            .with_input(
+                "encoder_hidden_states_mask",
+                Tensor::from_slice_f32(&[1.; 6], &[2, 3])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[0.25, 0.625], &[2])?);
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[2, 6, 3]);
         comparisons.compare(
             &y.to_vec_f32()?,
