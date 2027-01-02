@@ -2671,6 +2671,144 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
 }
 
 #[test]
+fn promptable_segmentation_reuses_features_and_only_commits_valid_edits() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, promptable_segmentation::ID};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("edit.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import {version:29}
+graph {
+ name: "subtract_prompt"
+ input {name:"base" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:2}}}}}
+ input {name:"xy" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:2}}}}}
+ node {input:"base" input:"xy" output:"out" op_type:"Sub"}
+ output {name:"out" type {tensor_type {elem_type:1 shape {dim {dim_value:1} dim {dim_value:1} dim {dim_value:2}}}}}
+}"#,
+    )?;
+    let map = json!({"dtype":"float32","shape":[1,1,2]});
+    let size = json!({"dtype":"int64","shape":[2]});
+    let mut doc = json!({
+        "schema_version":"v3",
+        "interfaces":{"photo":{"contract":"pkg.nxrt.promptable_segmentation@1",
+            "programs":{"encode":"vision","points":"first","box":"rectangle","refine_points":"again"}}},
+        "components":{"edit":{"graph":"edit.onnx.textproto"}},
+        "programs":{
+            "vision":{
+                "inputs":{"rgb":{"dtype":"uint8","shape":[1,1,2,3]}},
+                "constants":{"value":{"dtype":"float32","shape":[1,1,2],"fill":0.75}},
+                "outputs":{"features":map},
+                "body":[{"emit":{"output":"features","value":"value"}}]},
+            "rectangle":{
+                "inputs":{"features":map,"size":size,"box":{"dtype":"float32","shape":[4]}},
+                "outputs":{"mask":map,"feedback":map},
+                "body":[{"emit":{"output":"mask","value":"features"}},{"emit":{"output":"feedback","value":"features"}}]}
+        }
+    });
+    for (name, base) in [("first", "features"), ("again", "feedback")] {
+        let mut step = json!({
+            "inputs":{"features":map,"size":size,"points":{"dtype":"float32","shape":[1,2]},"labels":{"dtype":"int64","shape":[1]}},
+            "outputs":{"mask":map,"feedback":map},
+            "body":[{"invoke":{"component":"edit","inputs":{"base":base,"xy":"points"},"outputs":{"out":"prediction"}}},
+                {"emit":{"output":"mask","value":"prediction"}},{"emit":{"output":"feedback","value":"prediction"}}]
+        });
+        if name == "again" {
+            step["inputs"]["feedback"] = map.clone();
+        }
+        doc["programs"][name] = step;
+    }
+    save(root, &doc)?;
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    let rgb = Tensor::from_raw(nxrt_ir::DataType::Uint8, vec![1, 1, 2, 3], &[0; 6])?;
+    let xy = Tensor::from_f32(&[1, 2], &[0.25, 0.125])?;
+    let sign = Tensor::from_i64(&[1], &[1])?;
+    let bbox = Tensor::from_f32(&[4], &[0., 0., 1., 1.])?;
+    let mut model = inspect()?.prepare_promptable_segmentation()?;
+    assert_eq!(model.interface().edits, ["box", "points", "refine_points"]);
+    assert_eq!(
+        model.interface().point_counts["points"],
+        nxrt_metadata::program::Dim::Fixed(1)
+    );
+    assert!(model.edit(0, None, Some(&bbox), false).is_err());
+    assert_eq!(model.encode(&rgb)?.to_vec_i64(), [1]);
+    let prompts = Some((&xy, &sign));
+    assert!(model.edit(1, prompts, None, true).is_err());
+    assert!(model.edit(1, prompts, Some(&bbox), false).is_err());
+    let invalid = Tensor::from_f32(&[4], &[1., 0., 0., 1.])?;
+    assert!(model.edit(1, None, Some(&invalid), false).is_err());
+    let invalid_sign = Tensor::from_i64(&[1], &[-1])?;
+    assert!(
+        model
+            .edit(1, Some((&xy, &invalid_sign)), None, false)
+            .is_err()
+    );
+    let (first, rev) = model.edit(1, prompts, None, false)?;
+    assert_eq!(first.to_vec_f32(), [0.5, 0.625]);
+    assert_eq!(rev.to_vec_i64(), [2]);
+    assert!(model.edit(1, prompts, None, false).is_err());
+    for value in [f32::NAN, -0.5, 1.1, 0.75] {
+        let bad = Tensor::from_f32(&[1, 2], &[value, 0.])?;
+        // 0.75 is a valid coordinate but produces a negative probability.
+        assert!(model.edit(2, Some((&bad, &sign)), None, true).is_err());
+    }
+    let (second, rev) = model.edit(2, prompts, None, true)?;
+    assert_eq!(second.to_vec_f32(), [0.25, 0.5]);
+    assert_eq!(rev.to_vec_i64(), [3]);
+    assert_eq!(
+        model.edit(3, None, Some(&bbox), false)?.0.to_vec_f32(),
+        [0.75; 2]
+    );
+    model.clear();
+    assert!(model.edit(4, prompts, None, true).is_err());
+    assert_eq!(model.encode(&rgb)?.to_vec_i64(), [5]);
+    assert!(model.edit(5, prompts, None, true).is_err());
+    assert!(model.encode(&bbox).is_err());
+    assert!(model.edit(5, prompts, None, false).is_err());
+    let mut dynamic = inspect()?
+        .resolve(Some("photo"), Some((ID, 1)))?
+        .prepare_finite()?;
+    let revision = dynamic.run(&[("rgb", &rgb)], &["revision"])?;
+    let edit = dynamic.run(
+        &[("box", &bbox), ("revision", &revision[0])],
+        &["mask", "revision"],
+    )?;
+    let refined = dynamic.run(
+        &[("points", &xy), ("labels", &sign), ("previous", &edit[1])],
+        &["mask", "revision"],
+    )?;
+    assert_eq!(refined[0].to_vec_f32(), first.to_vec_f32());
+    assert_eq!(refined[1].to_vec_i64(), [3]);
+    let mut box_only = doc.clone();
+    box_only["interfaces"]["photo"]["programs"] = json!({"encode":"vision","box":"rectangle"});
+    let rectangle = &mut box_only["programs"]["rectangle"];
+    rectangle["outputs"]
+        .as_object_mut()
+        .unwrap()
+        .remove("feedback");
+    rectangle["body"].as_array_mut().unwrap().pop();
+    save(root, &box_only)?;
+    let mut simple = inspect()?.prepare_promptable_segmentation()?;
+    simple.encode(&rgb)?;
+    assert_eq!(
+        simple.edit(1, None, Some(&bbox), false)?.0.to_vec_f32(),
+        [0.75; 2]
+    );
+    assert!(simple.edit(2, None, Some(&bbox), true).is_err());
+
+    doc["programs"]["again"]["inputs"]["feedback"]["shape"] = json!([2]);
+    save(root, &doc)?;
+    assert!(
+        inspect()
+            .and_then(|m| m.prepare_promptable_segmentation())
+            .is_err()
+    );
+    Ok(())
+}
+
+#[test]
 fn semantic_segmentation_preserves_source_coordinates_and_validates_ids() -> anyhow::Result<()> {
     use nxrt_engine::application::{InspectedModel, semantic_segmentation};
     use nxrt_session::Tensor;
