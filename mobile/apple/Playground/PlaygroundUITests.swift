@@ -1282,3 +1282,33 @@ extension PlaygroundUITests {
     XCTAssertFalse(app.staticTexts["speechDraft"].exists)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageTransducer() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Transducer fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the transducer UI fixture first.")
+    app.buttons["modelLimit"].tap()
+    app.buttons["1024 MiB"].tap()
+    app.buttons["Inspect model"].tap()
+    let first = app.buttons["Streaming transducer · first"]
+    let panel = app.buttons["Streaming transducer · listen"]
+    if !first.waitForExistence(timeout: 5) { app.swipeUp() }
+    XCTAssertTrue(first.waitForExistence(timeout: 10), app.debugDescription)
+    if !panel.isHittable { app.swipeUp() }
+    panel.tap()
+    let run = app.buttons["Stream sample"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let complete = app.staticTexts["Captions complete"]
+    if !complete.waitForExistence(timeout: 8) { app.swipeUp() }
+    XCTAssertTrue(complete.waitForExistence(timeout: 45), app.debugDescription)
+    let captions = app.staticTexts["captions"]
+    if !captions.exists { app.swipeUp() }
+    XCTAssertTrue(captions.label.localizedCaseInsensitiveContains("brother"), captions.label)
+    XCTAssertTrue(app.staticTexts["captionTiming"].label.contains("Compute RTF"))
+  }
+}

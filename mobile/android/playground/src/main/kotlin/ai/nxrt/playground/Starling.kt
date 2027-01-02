@@ -15,7 +15,6 @@ import androidx.compose.runtime.*
 import androidx.compose.ui.platform.LocalContext
 import androidx.lifecycle.*
 import java.io.File
-import java.util.concurrent.Executors
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
@@ -75,7 +74,8 @@ internal fun Flow<FloatArray>.captionQueue(capacity: Int = 20) = channelFlow {
     }
 }.buffer(capacity).flowOn(Dispatchers.IO)
 
-internal inline fun <T> Context.withTransducer(files: List<File>, host: ConcurrencyLimiter, body: (Model) -> T): T {
+internal suspend fun <T> Context.withTransducer(files: List<File>, host: ConcurrencyLimiter,
+                                                 body: suspend (Model) -> T): T = withContext(Dispatchers.IO) {
     val names = listOf("encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt")
     require(files.size >= names.size) { "Install the complete caption package." }
     val folder = Stage.assemble("starlingEncoder/transducer.json", files.zip(names))
@@ -83,52 +83,59 @@ internal inline fun <T> Context.withTransducer(files: List<File>, host: Concurre
         assets.open("starling_features.onnx.textproto").use {
             java.nio.file.Files.copy(it, folder.resolve("features.onnx.textproto").toPath())
         }
-        return Model.inspect(folder.absolutePath, 300_000_000, host).use(body)
+        Model.withInspected(folder.absolutePath, 300_000_000, host, block = body)
     } finally {
         folder.deleteRecursively()
     }
 }
 
-private suspend fun Context.captions(selection: HubSelection, root: File, host: ConcurrencyLimiter, sample: Boolean,
-                                     stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
-    Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
-        withContext(worker) {
-            val files = selection.open(root)
-            withTransducer(files, host) { model ->
-                val recognizer = model.prepareTransducer()
-                val profile = checkNotNull(model.transducer) { "Missing transducer clock. Check the workflow metadata." }
-                val timing = CaptionTiming((profile.hop.toDouble() / profile.sampleRate).seconds)
-                var text = ""
-                val source = if (sample) flow {
-                    withContext(Dispatchers.Main.immediate) { ready() }
-                    val clock = TimeSource.Monotonic.markNow()
-                    var sent = 0
-                    samples@ for (file in files.drop(4)) {
-                        val pcm = waveform(null, file).toFloatArray() + FloatArray(32000)
-                        for (start in pcm.indices step 1600) {
-                            if (stop.isCompleted) break@samples
-                            val end = minOf(start + 1600, pcm.size)
-                            sent += end - start
-                            delay(sent / 16L - clock.elapsedNow().inWholeMilliseconds)
-                            emit(pcm.copyOfRange(start, end))
-                        }
-                    }
-                } else microphone(stop, ready, ::captureBlocks).captionQueue()
-                recognizer.steps(source, 16000, 32000, lineBreakAfter = 30).collect { step ->
-                    text = (text + step.delta).takeLast(1600)
-                    if (!step.flushing) timing.record(step.elapsedNs.nanoseconds)
-                    if (!step.flushing || step.delta.isNotEmpty()) {
-                        val summary = timing.summary()
-                        withContext(Dispatchers.Main.immediate) { update(text, summary) }
-                    }
-                }
+internal sealed interface CaptionPlan {
+    data class Nano(val selection: HubSelection, val root: File) : CaptionPlan
+    data class Starling(val selection: HubSelection, val root: File) : CaptionPlan
+    class Installed(val open: () -> File, val entry: String, val limit: Long) : CaptionPlan
+}
+
+internal fun Model.TransducerCapability.supportsCaptions() =
+    sampleRate == 16000 && window in 1..32000 && flush in 0..32000 && hop > 0
+
+private suspend fun Context.captions(model: Model, entry: String?, samples: List<File?>?,
+                                    stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
+    val profile = model.descriptors.filter { entry == null || it.entry == entry }
+        .mapNotNull { it.transducer }.singleOrNull()
+    require(profile != null && profile.supportsCaptions()) {
+        "Select one 16 kHz transducer with window and flush up to 32000 samples."
+    }
+    val recognizer = model.prepareTransducer(entry)
+    val timing = CaptionTiming((profile.hop.toDouble() / profile.sampleRate).seconds)
+    var text = ""
+    val source = if (samples != null) flow {
+        withContext(Dispatchers.Main.immediate) { ready() }
+        val clock = TimeSource.Monotonic.markNow()
+        var sent = 0
+        samples@ for (file in samples) {
+            val audio = waveform(null, file).toFloatArray()
+            val pcm = if (file == null) audio else audio + FloatArray(32000)
+            for (start in pcm.indices step 1600) {
+                if (stop.isCompleted) break@samples
+                val end = minOf(start + 1600, pcm.size)
+                sent += end - start
+                delay(sent / 16L - clock.elapsedNow().inWholeMilliseconds)
+                emit(pcm.copyOfRange(start, end))
             }
+        }
+    } else microphone(stop, ready, ::captureBlocks).captionQueue()
+    recognizer.steps(source, 16000, 32000, lineBreakAfter = 30).collect { step ->
+        text = (text + step.delta).takeLast(1600)
+        if (!step.flushing) timing.record(step.elapsedNs.nanoseconds)
+        if (!step.flushing || step.delta.isNotEmpty()) {
+            val summary = timing.summary()
+            withContext(Dispatchers.Main.immediate) { update(text, summary) }
         }
     }
 }
 
 @Composable
-internal fun CaptionLab(selection: HubSelection, nano: Boolean, root: File, lifecycle: Lifecycle, idle: Boolean,
+internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                          start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
@@ -160,11 +167,25 @@ internal fun CaptionLab(selection: HubSelection, nano: Boolean, root: File, life
                 lifecycle.withResumed { Unit }
                 val ready = {
                     stop = finish
-                    status = if (sample) "Streaming Chinese, English and Japanese…" else "Listening…"
+                    status = if (sample) "Streaming sample…" else "Listening…"
                 }
                 val update = { value: String, summary: String -> text = value; metrics = summary }
-                if (nano) context.cohereCaptions(selection, root, host, sample, finish, { stamps = it }, ready, update)
-                else context.captions(selection, root, host, sample, finish, ready, update)
+                when (plan) {
+                    is CaptionPlan.Nano -> context.cohereCaptions(plan.selection, plan.root, host, sample, finish,
+                        { stamps = it }, ready, update)
+                    is CaptionPlan.Starling -> {
+                        val files = withContext(Dispatchers.IO) { plan.selection.open(plan.root) }
+                        context.withTransducer(files, host) { model ->
+                            context.captions(model, null, if (sample) files.drop(4) else null, finish, ready, update)
+                        }
+                    }
+                    is CaptionPlan.Installed -> {
+                        val path = withContext(Dispatchers.IO) { plan.open().absolutePath }
+                        Model.withInspected(path, plan.limit, host) { model ->
+                            context.captions(model, plan.entry, if (sample) listOf(null) else null, finish, ready, update)
+                        }
+                    }
+                }
                 status = if (text.isBlank()) "No speech detected" else "Captions complete"
             } catch (error: Throwable) {
                 metrics = ""
@@ -180,10 +201,20 @@ internal fun CaptionLab(selection: HubSelection, nano: Boolean, root: File, life
         if (it && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) begin(false)
         else status = "Allow microphone access in Settings or stream the sample."
     }
-    Text(if (nano) "Continuous captions · Cohere Transcribe 2 Nano" else "Continuous captions · Starling", style = MaterialTheme.typography.titleMedium)
-    if (job == null) Text(if (nano) "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)." else "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.")
+    Text(when (plan) {
+        is CaptionPlan.Nano -> "Continuous captions · Cohere Transcribe 2 Nano"
+        is CaptionPlan.Starling -> "Continuous captions · Starling"
+        is CaptionPlan.Installed -> "Continuous captions"
+    }, style = MaterialTheme.typography.titleMedium)
     if (job == null) {
-        Button({ begin(true) }, enabled = idle) { Text("Stream three languages") }
+        Text(when (plan) {
+            is CaptionPlan.Nano -> "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
+            is CaptionPlan.Starling -> "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
+            is CaptionPlan.Installed -> "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
+        })
+        Button({ begin(true) }, enabled = idle) {
+            Text(if (plan is CaptionPlan.Installed) "Stream sample" else "Stream three languages")
+        }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
             Text("Start continuous captions")
         }

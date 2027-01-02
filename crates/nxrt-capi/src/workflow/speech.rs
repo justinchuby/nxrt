@@ -331,12 +331,32 @@ pub unsafe extern "C" fn nxrt_release_caption(caption: *mut NxrtCaption) {
     }
 }
 
-/// Prepare all declared transducer programs on one owner.
+/// Prepare the default transducer and all of its programs on one owner.
 /// # Safety
 /// Exclusively borrow an inspected model on the owner thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_prepare_transducer(model: *mut NxrtModel) -> *mut OrtStatus {
+    // SAFETY: same exclusive borrow, with no entry requested.
+    unsafe { nxrt_prepare_transducer_entry(model, ptr::null()) }
+}
+
+/// Prepare the transducer selected by its public interface key.
+/// A null entry delegates default selection to the workflow resolver.
+/// # Safety
+/// Exclusively borrow an inspected model on the owner thread and borrow
+/// a null or NUL-terminated UTF-8 entry through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_prepare_transducer_entry(
+    model: *mut NxrtModel,
+    entry: *const c_char,
+) -> *mut OrtStatus {
     guard(|| {
+        let key = if entry.is_null() {
+            None
+        } else {
+            // SAFETY: caller provides a live UTF-8 key through return.
+            Some(unsafe { text(entry)? })
+        };
         // SAFETY: owner grants exclusive access for preparation.
         let m = unsafe { model.as_mut() }
             .ok_or_else(|| invalid("inspect a transducer package first"))?;
@@ -349,8 +369,11 @@ pub unsafe extern "C" fn nxrt_prepare_transducer(model: *mut NxrtModel) -> *mut 
         if let ModelState::Inspected(inspection) =
             std::mem::replace(&mut m.state, ModelState::Failed)
         {
+            let selection = inspection
+                .resolve(key, Some((nxrt_engine::transcription::transducer::ID, 1)))
+                .map_err(failed)?;
             m.state = ModelState::Transducer(Box::new(
-                StreamRunner::prepare(move || inspection.prepare_transducer(), m.host.clone())
+                StreamRunner::prepare(move || selection.prepare_transducer(), m.host.clone())
                     .map_err(failed)?,
             ));
         }

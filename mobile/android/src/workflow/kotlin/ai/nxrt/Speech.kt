@@ -185,7 +185,7 @@ internal object StreamNative {
     external fun nextTensor(run: Long): Tensor?
     external fun startTokens(model: Long, key: ByteArray, prompt: ByteArray, sampling: ByteArray,
         renderedBytes: Int, operations: Long, tools: ByteArray?, rendering: Int, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
-    external fun prepareTransducer(model: Long)
+    external fun prepareTransducerEntry(model: Long, key: ByteArray?)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun startDecoder(model: Long, prompt: ByteArray, chat: Boolean, limit: Int, items: Int, output: Int): Long
     external fun nextStep(run: Long, header: LongArray): ByteArray?

@@ -601,6 +601,51 @@ Run `testPackageCTC` on iOS or `PlaygroundTest#packageCTC` with
 and no default program. Both tests transcribe the bundled 32,640-sample
 recording in one call and through paced replay without microphone access.
 
+## Stream a transducer
+
+A `pkg.nxrt.speech.transducer@1` interface binds multiple programs to one
+persistent speech recognizer. Select the public interface name, then take the
+sample rate, window, hop and flush from that same descriptor. Audio advances
+by the hop. The window also includes overlapping lookahead. Finish the stream
+to receive trailing text. Never drop PCM blocks or append the same delta twice.
+
+```swift
+let recognizer = try await model.prepareTransducer(entry: descriptor.entry)
+try await recognizer.withSteps(blocks, sampleRate: 16000, maxWindowSamples: 32000,
+                               lineBreakAfter: 30) { steps in
+  for try await step in steps { print(step.delta, terminator: "") }
+}
+```
+
+```kotlin
+Model.withInspected(path, maxLoadBytes = loadLimit) { model ->
+    val descriptor = model.descriptors.single { it.entry == "listen" && it.transducer != null }
+    val recognizer = model.prepareTransducer(descriptor.entry)
+    recognizer.steps(blocks, 16000, 32000, lineBreakAfter = 30).collect { print(it.delta) }
+}
+```
+
+Here `blocks` supplies sequential mono float32 PCM at 16 kHz. Playground
+supports a window and flush of up to 32,000 samples each. These are host
+limits. Other clients can choose their own limits. Omitting the name requires
+an unambiguous transducer. In C use `nxrt_prepare_transducer_entry` for a
+named interface or `nxrt_prepare_transducer` for automatic resolution.
+Inspect again after a failed preparation.
+
+Under **Models → Inspect model**, open **Streaming transducer** and select
+**Stream sample** or **Start continuous captions**. The sample replays the
+bundled English recording locally. The app retains recent text in memory.
+
+For the two-entry UI test, run
+`python3 mobile/native/transducer_fixture.py DIR /tmp/transducer.nxrtpackage`
+with the seven pinned local files used by `mobile/native/stage_transducer.py`.
+Stage the output like the [voice fixture](#synthesize-a-sentence) with title
+`00 Transducer fixture`. Run `testPackageTransducer` on iOS or
+`PlaygroundTest#packageTransducer` with `-e trUI true` on Android. Both
+select `listen` from two public interfaces over the same programs without
+a default. The separate multilingual regression replays the three language
+samples with different input block sizes.
+
 ## Stream paired speech
 
 The Workflow distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
