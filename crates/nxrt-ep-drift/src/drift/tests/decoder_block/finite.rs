@@ -131,3 +131,95 @@ fn metal_finite_check() -> anyhow::Result<()> {
     )?;
     Ok(())
 }
+
+fn paired_graph(op: &str, last: bool, expose: bool) -> Graph {
+    let mut g = check_graph(4096, f32::MAX, expose);
+    let index = g.create_value(DataType::Int64, static_shape([4, 1]));
+    let mut n = Node::new(NodeId(5), op, vec![Some(g.inputs()[0])], vec![index]);
+    n.attributes.insert("axis".into(), Attribute::Int(-1));
+    n.attributes
+        .insert("select_last_index".into(), Attribute::Int(last.into()));
+    g.insert_node(n);
+    g.add_output(index);
+    g
+}
+
+#[test]
+fn checked_max_requires_first_argmax() -> anyhow::Result<()> {
+    let ports = |graph: Graph| {
+        super::super::record_shader_ports(|api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &graph)?;
+            Ok(())
+        })
+    };
+    assert_eq!(
+        ports(paired_graph("ArgMax", false, false))?,
+        [(1, 1), (1, 2)]
+    );
+    for g in [
+        paired_graph("ArgMin", false, false),
+        paired_graph("ArgMax", true, false),
+    ] {
+        assert!(!ports(g)?.contains(&(1, 2)));
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_checked_max() -> anyhow::Result<()> {
+    let g = paired_graph("ArgMax", false, false);
+    let run = |exe: &Executable, expose: bool| -> anyhow::Result<()> {
+        let n = 4096;
+        let mut x = vec![-1.; 4 * n];
+        x[31] = -0.;
+        x[n - 1] = 0.;
+        x[n] = f32::NAN;
+        x[n + 42] = 10.;
+        x[2 * n + 55] = f32::NEG_INFINITY;
+        x[2 * n + 3000] = 5.;
+        x[3 * n + 129] = f32::from_bits(0xffc00001);
+        x[4 * n - 1] = f32::INFINITY;
+        let mut buffers = [x, vec![-1.; 4], vec![-1.; 8], vec![-1.; 4 * n]];
+        let outputs: &[usize] = if expose { &[1, 3, 2] } else { &[1, 2] };
+        host_run(exe, &mut buffers, &[0], outputs)?;
+        if expose {
+            for (&v, &mask) in buffers[0].iter().zip(&buffers[3]) {
+                assert_eq!(mask, if v.is_finite() { 0. } else { 1. });
+            }
+        }
+        assert_eq!(buffers[1], [0., 1., 1., 1.]);
+        assert_eq!(
+            buffers[2].iter().map(|v| v.to_bits()).collect::<Vec<_>>(),
+            [31, 0, 0, 0, 3000, 0, 4095, 0]
+        );
+        Ok(())
+    };
+    let device = metal_device()?;
+    let exposed = paired_graph("ArgMax", false, true);
+    run(&crate::drift::graph::compile(&device, &exposed)?, true)?;
+    let check = |exe: &Executable| run(exe, false);
+    #[cfg(feature = "fusion-ablation")]
+    {
+        use crate::fusion::Rules;
+        let mut api = device.api().clone();
+        api.ablation = nxrt_optimizer::ablation::Ablation::default()
+            .without_exact([Rules::DriftArgMaxWithNonFinite])
+            .observed();
+        let disabled = Device::open_device(api, 0)?;
+        check(&crate::drift::graph::compile(&disabled, &g)?)?;
+        let counts = disabled.api().ablation.snapshot();
+        assert_eq!(counts[&Rules::DriftArgMaxWithNonFinite].skipped, 1);
+        assert_eq!(counts[&Rules::DriftAnyNonFinite].changed, 1);
+    }
+    check(&crate::drift::graph::compile(&device, &g)?)?;
+    #[cfg(feature = "fusion-ablation")]
+    crate::drift::graph::check_replay(
+        g,
+        crate::fusion::Rules::DriftArgMaxWithNonFinite,
+        "ArgMaxWithNonFinite",
+        check,
+    )?;
+    Ok(())
+}

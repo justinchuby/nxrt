@@ -225,6 +225,8 @@ jobs:
           export NXRT_ML_DRIFT_BACKEND_LIBRARY="$PWD/drift-artifacts/libnxrt_drift_metal.dylib"
           export NXRT_ML_DRIFT_TEST_PLUGIN="$PWD/drift-artifacts/libnxrt_ep_drift.dylib"
           fallback_tests=(
+            drift::tests::decoder_block::finite::metal_checked_max
+            drift::tests::decoder_block::finite::metal_finite_check
             drift::tests::decoder_block::convolution::metal_v5_attention_prefill_m4_packed_f16_matches_reference
             drift::tests::decoder_block::convolution::metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference
             drift::tests::decoder_block::half_precision::metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference
@@ -293,6 +295,8 @@ jobs:
             --include-ignored --exact --test-threads=1 "${gguf_tests[@]}" | tee drift-artifacts/gguf-metal.log
           grep -F "test result: ok. ${#gguf_tests[@]} passed; 0 failed" drift-artifacts/gguf-metal.log
           runtime_tests=(
+            drift::tests::decoder_block::finite::metal_checked_max
+            drift::tests::decoder_block::finite::metal_finite_check
             drift::graph::fixed::tests::metal_private_activation_with_packed_head
             drift::graph::fixed::tests::metal_shared_projection_ports_rebind_by_slot
             registry::tests::metal_reloaded_runtime_kernels

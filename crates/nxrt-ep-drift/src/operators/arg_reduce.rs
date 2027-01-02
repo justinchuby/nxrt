@@ -55,6 +55,10 @@ impl ArgReduction {
         })
     }
 
+    pub(crate) fn first_row_max(&self, expected: &[usize]) -> bool {
+        self.parameters == [3, 0, 0, 0] && self.output_shape == expected
+    }
+
     fn reduce_dense<T: Copy + PartialOrd>(
         &self,
         src: &[T],
@@ -164,10 +168,9 @@ impl ArgReduction {
         let mut out = bhwc(expected).ok_or_else(fail)?;
         out[3] *= 2;
         let output = Tensor::new(out, Scalar::I32)?;
-        let [axis, minimum, last, _] = self.parameters;
         if subgroup
             && dtype == DataType::Float32
-            && axis == 3
+            && self.parameters[0] == 3
             && let [1, 1, rows, channels] = self.input
             && out == [1, 1, rows, 2]
             && channels >= 4096
@@ -180,9 +183,10 @@ impl ArgReduction {
                 output,
                 rows,
                 channels,
-                minimum != 0,
-                last != 0,
-            );
+                self.parameters,
+                None,
+            )
+            .map(|mut outputs| outputs.remove(0));
         }
         let grid = region::builder::word_grid(
             (out[3] as usize).div_ceil(4) * 4 * (words / out[3]) as usize,
@@ -521,22 +525,75 @@ fn dynamic_arg_reduction_bounds_word_counts_and_axis() {
     assert!(!supports(&node, 29, &[dynamic], &[DataType::Bool]));
 }
 
+pub(crate) fn checked_row_max(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    flags: crate::drift::builder::Tensor,
+    indices: crate::drift::builder::Tensor,
+    combined: bool,
+) -> Result<(
+    Option<crate::drift::builder::Value>,
+    crate::drift::builder::Value,
+)> {
+    let [1, 1, rows, channels] = input.shape() else {
+        return Err(EpError::KernelFailed("invalid checked row layout".into()));
+    };
+    if flags.shape() != [1, 1, rows, 1] || indices.shape() != [1, 1, rows, 2] {
+        return Err(EpError::KernelFailed("invalid checked row outputs".into()));
+    }
+    let spec = ArgReduction {
+        input: input.shape(),
+        parameters: [3, 0, 0, 0],
+        output_shape: vec![rows as usize, 1],
+    };
+    if combined {
+        let outputs = parallel_indices(
+            builder,
+            input,
+            indices,
+            rows,
+            channels,
+            spec.parameters,
+            Some(flags),
+        )?;
+        Ok((Some(outputs[1].clone()), outputs[0].clone()))
+    } else {
+        let index =
+            spec.emit_graph(builder, input, DataType::Float32, &spec.output_shape, false)?;
+        Ok((None, index))
+    }
+}
+
 // Each subgroup scans disjoint channel slices and writes one (key, index).
 // The second dispatch reduces those pairs without rereading the source.
+// Checked rows carry the non-finite flag in the spare third word.
 fn parallel_indices(
     builder: &mut crate::drift::builder::Builder,
     input: &crate::drift::builder::Value,
     output: crate::drift::builder::Tensor,
     rows: i32,
     channels: i32,
-    minimum: bool,
-    last: bool,
-) -> Result<crate::drift::builder::Value> {
+    parameters: [i32; 4],
+    flags: Option<crate::drift::builder::Tensor>,
+) -> Result<Vec<crate::drift::builder::Value>> {
+    let [_, minimum, last, _] = parameters;
+    let (declare, observe, merge, fold, save, write) = if flags.is_some() {
+        (
+            "float bad = 0.0f;",
+            "if (mag >= 0x7f800000u) bad = 1.0f;",
+            "bad = max(bad, float(pair.z));",
+            "bad = min(1.0f, ucl::SubGroupReduceAdd(bad));",
+            "value.z = int(bad);",
+            "args.flags.Write(ucl::Init<float4>(bad), row, 0, 0);",
+        )
+    } else {
+        ("", "", "", "", "", "")
+    };
     use crate::drift::builder::{Scalar, Tensor};
     let splits = (channels as u32).div_ceil(512).min(1024);
     let partial = Tensor::new([1, 1, rows, splits as i32 * 4], Scalar::I32)?;
-    let tie = if last { ">" } else { "<" };
-    let invert = if minimum { "key = ~key;" } else { "" };
+    let tie = if last != 0 { ">" } else { "<" };
+    let invert = if minimum != 0 { "key = ~key;" } else { "" };
     let mut reduce = String::new();
     for delta in [16, 8, 4, 2, 1] {
         reduce.push_str(&format!(
@@ -562,6 +619,7 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   uint best = 0u;
   int index = 0;
+  {declare}
   for (int s = split * 32 + lane; s < args.src.Slices(); s += {splits} * 32) {{
     float4 v = args.src.Read(row, 0, s);
     for (int j = 0; j < 4; ++j) {{
@@ -569,6 +627,7 @@ MAIN_FUNCTION($0) {{
       if (i >= {channels}) break;
       uint bits = ucl::Reinterpret<float, uint>(v[j]);
       uint mag = bits & 0x7fffffffu;
+      {observe}
       if (mag == 0u) bits = 0u;
       uint key = (bits & 0x80000000u) != 0u ? ~bits : bits ^ 0x80000000u;
       {invert}
@@ -580,10 +639,12 @@ MAIN_FUNCTION($0) {{
     }}
   }}
   {reduce}
+  {fold}
   if (lane == 0) {{
     int4 value = ucl::Init<int4>(0);
     value.x = ucl::Reinterpret<uint, int>(best);
     value.y = index;
+    {save}
     args.part.Write(value, row, 0, split);
   }}
 }}
@@ -596,8 +657,10 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   uint best = 0u;
   int index = 0;
+  {declare}
   for (int s = lane; s < {splits}; s += 32) {{
     int4 pair = args.part.Read(row, 0, s);
+    {merge}
     uint key = ucl::Reinterpret<int, uint>(pair.x);
     if (key > best || (key == best && pair.y {tie} index)) {{
       best = key;
@@ -605,9 +668,11 @@ MAIN_FUNCTION($0) {{
     }}
   }}
   {reduce}
+  {fold}
   if (lane == 0) {{
     int4 value = ucl::Init<int4>(0);
     value.x = index;
+    {write}
     args.output.Write(value, row, 0, 0);
   }}
 }}
@@ -623,13 +688,16 @@ MAIN_FUNCTION($0) {{
             Some([32 * splits, rows as u32, 1]),
             Some([32, 1, 1]),
         )?;
-        let result = builder.shader(
+        let mut ports = vec![(c"output", output)];
+        if let Some(flags) = flags {
+            ports.push((c"flags", flags));
+        }
+        builder.shader(
             &second,
             &[(c"part", &tmp[0])],
-            &[(c"output", output)],
+            &ports,
             Some([32, rows as u32, 1]),
             Some([32, 1, 1]),
-        )?;
-        Ok(result[0].clone())
+        )
     }
 }
