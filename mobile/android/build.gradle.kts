@@ -6,6 +6,10 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.2.21"
 }
 
+kotlin {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
 android {
     namespace = "ai.nxrt"
     compileSdk = 35
