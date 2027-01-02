@@ -115,7 +115,7 @@ jobs:
           rustc -Vv
           "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "ndk;28.2.13676358" \
             "platforms;android-35" "build-tools;35.0.0" "cmake;3.22.1"
-          mobile/android/stage-maven.sh :playground:assembleDebug :playground:assembleDebugAndroidTest \
+          mobile/android/stage-maven.sh :assembleWorkflowDebugAndroidTest :playground:assembleDebug :playground:assembleDebugAndroidTest \
             :playground:testDebugUnitTest --tests ai.nxrt.playground.RunMetricsTest --tests ai.nxrt.playground.SpeechStreamTest --tests ai.nxrt.playground.CatalogTest
           python3 mobile/test_stage_speech.py
           python3 mobile/test_catalog.py

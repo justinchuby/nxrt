@@ -30,7 +30,10 @@ In the Workflow distribution, inspect the package before loading its graphs.
 A descriptor with status `needs_preparation` still needs graph, placement
 and memory checks. Inspect the full UTF-8 descriptor document through Swift
 `descriptorData` or Kotlin `descriptorJson` for input and output contracts.
-The following examples use a package with logical ports `pixels` and `scores`.
+Try the following examples offline with the [v3 classifier](native/tests/classifier.json)
+saved as `inference_metadata.json` and the [ReLU graph](native/relu.onnx.textproto)
+saved as `model.onnx.textproto` in the same directory. The tensor program
+exposes `pixels` and `scores` independently of the graph's `X` and `Y` ports.
 
 ```swift
 import NXRTWorkflow
@@ -477,8 +480,26 @@ For opt-in simulator tests, stage the paired Nano test package as
 `speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
 speech run fixtures (16 kHz mono signed 16-bit samples divided by 32768,
 stored as little-endian float32). Set `NXRT_SPEECH_FIXTURES` to this directory
-for Swift's `speechWindows`. For Android use the instrumentation target's
-`cache/speech` directory and pass `-e speech true -e class ai.nxrt.SpeechTest`.
+for Swift's `speechWindows`. On Android, select the target emulator with `ANDROID_SERIAL`.
+Build and install the Workflow test APK from the repository root.
+
+```sh
+mobile/android/build-aar.sh --workflow :assembleWorkflowDebugAndroidTest
+adb -s "$ANDROID_SERIAL" install -r mobile/android/build/outputs/apk/androidTest/workflow/debug/nxrt-workflow-debug-androidTest.apk
+```
+
+Stage those four files under `cache/speech` in the `ai.nxrt.test` sandbox, then run
+
+```sh
+adb -s "$ANDROID_SERIAL" shell am instrument -w -e speech true -e class ai.nxrt.SpeechTest \
+  ai.nxrt.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+With the 874 MiB paired test package, this three-language check passed on a
+12 GiB arm64 API 35 emulator. On 3 and 6 GiB configurations, the default host
+budget rejected an encoder activation. These results do not establish a
+device minimum or the requirements of the separate Q4 catalog model.
+
 For the Playground tests, stage the
 package directly in the app cache as `speech.nxrtpackage` and run
 `DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
@@ -584,7 +605,9 @@ Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
 
-The optional Workflow distributions expose `Workflow` in Swift and Kotlin.
+For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
+The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
+below use a v2 workflow directory.
 The Rust engine loads a directory containing inference metadata and local
 artifacts, or a managed `.nxrtpackage`. Application code uses logical input
 and output names. The same API works after graph ports are renamed in metadata.

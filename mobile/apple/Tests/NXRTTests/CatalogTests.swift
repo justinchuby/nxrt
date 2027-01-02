@@ -23,14 +23,33 @@ let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponen
   await #expect(throws: (any Error).self) { try await model.run(["pixels": input], outputs: ["Y"]) }
   let outputs = try await model.run(["pixels": input], outputs: ["scores"])
   #expect(try outputs["scores"]?.floats() == [0, 2, 0, 3])
+  await model.close()
+  await #expect(throws: (any Error).self) { try await model.reset() }
+}
+
+@Test(arguments: ["classifier.json", "workflow/inference_metadata.json"])
+func inspectPrepareAndRun(metadata: String) async throws {
+  let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+  try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+  defer { try? FileManager.default.removeItem(at: root) }
+  let native = workflowDocuments.appendingPathComponent("../../native").standardizedFileURL
+  try FileManager.default.copyItem(at: native.appendingPathComponent("relu.onnx.textproto"),
+                                   to: root.appendingPathComponent("model.onnx.textproto"))
+  try FileManager.default.copyItem(at: native.appendingPathComponent("tests/\(metadata)"),
+                                   to: root.appendingPathComponent("inference_metadata.json"))
+  let input = Tensor([-1, 2, 0, 3], shape: [1, 4])
   let package = try await Model.inspect(root)
-  let entry = try #require(package.descriptors.first)
-  #expect(entry.entry == nil)
-  #expect(entry.contract == "nxrt.tensor" && entry.version == 1)
+  let entry = try #require(package.descriptors.first { $0.contract == "nxrt.tensor" })
+  #expect(entry.entry == (metadata == "classifier.json" ? "main" : nil))
+  #expect(entry.version == 1)
+  let ports = try #require(entry.tensors)
+  #expect(Array(ports.inputs.keys) == ["pixels"])
+  #expect(Array(ports.outputs.keys) == ["scores"])
   #expect(entry.availability.status == "needs_preparation")
   let prepared = try await package.prepareTensors()
   await #expect(throws: (any Error).self) { try await package.prepareTensors() }
   await #expect(throws: (any Error).self) { try await prepared.run(["X": input], outputs: ["scores"]) }
+  await #expect(throws: (any Error).self) { try await prepared.run(["pixels": input], outputs: ["Y"]) }
   for _ in 0..<2 {
     let values = try await prepared.run(["pixels": input], outputs: ["scores"])
     #expect(try values["scores"]?.floats() == [0, 2, 0, 3])
@@ -38,8 +57,6 @@ let workflowDocuments = URL(fileURLWithPath: #filePath).deletingLastPathComponen
   await prepared.close()
   await package.close()
   await #expect(throws: (any Error).self) { try await prepared.run(["pixels": input], outputs: ["scores"]) }
-  await model.close()
-  await #expect(throws: (any Error).self) { try await model.reset() }
 }
 
 // Optional host qualification against the pinned files, never a network test.

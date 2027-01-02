@@ -108,25 +108,15 @@ class Catalog(unittest.TestCase):
         for path in CATALOG.glob("workflows/*/inference_metadata.json"):
             name = path.parent.name
             doc = json.loads(path.read_text())
-            if doc["schema_version"] == "v3":
-                program = doc["programs"][doc["default"]]
-                components = {key: value["graph"] for key, value in doc["components"].items()}
-                inputs, outputs = program["inputs"], program["outputs"]
-                for view in doc.get("interfaces", {}).values():
-                    if view.get("contract") == "pkg.nxrt.text.generate@1":
-                        params = view["parameters"]
-                        logits = doc["programs"][view["program"]]["outputs"][params["logits"]]
-                        self.assertEqual(params["vocab_size"], logits["shape"][-1], name)
-            else:
-                self.assertEqual(doc["schema_version"], "v2")
-                workflow = doc["pipeline"]["workflow"]
-                components = {key: value["implementation"]["artifact"]
-                              for key, value in workflow["components"].items()}
-                inputs = {key: port["contract"] for key, port in workflow["inputs"].items()}
-                outputs = {key: port["contract"] for key, port in workflow["outputs"].items()}
-                if "tokenizer" in doc.get("package", {}):
-                    vocab = doc["package"]["tokenizer"]["vocab_size"]
-                    self.assertEqual(vocab, outputs["logits"]["shape"][-1], name)
+            self.assertEqual(doc["schema_version"], "v3", path)
+            program = doc["programs"][doc["default"]]
+            components = {key: value["graph"] for key, value in doc["components"].items()}
+            inputs, outputs = program["inputs"], program["outputs"]
+            for view in doc.get("interfaces", {}).values():
+                if view.get("contract") == "pkg.nxrt.text.generate@1":
+                    params = view["parameters"]
+                    logits = doc["programs"][view["program"]]["outputs"][params["logits"]]
+                    self.assertEqual(params["vocab_size"], logits["shape"][-1], name)
             bundled = path.with_name("input.onnx.textproto")
             if bundled.exists():
                 self.assertEqual(components.pop("normalize"), bundled.name)
