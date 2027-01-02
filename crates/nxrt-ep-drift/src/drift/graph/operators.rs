@@ -676,15 +676,17 @@ pub(super) fn emit(
             ));
         }
         let tensor = tensor(graph, output)?;
-        let left = expand_wire(builder, left, tensor.shape())?;
-        let right = expand_wire(builder, right, tensor.shape())?;
-        let source = crate::select_shader::int64_arithmetic_source(code)?;
-        // SAFETY: the shared signed-word shader reads paired INT64 words in
-        // operands expanded to the exact validated output geometry.
+        let source = crate::select_shader::int64_arithmetic_source(
+            code,
+            [left.shape(), right.shape()],
+            tensor.shape(),
+        )?;
+        // SAFETY: the shader validates each wire axis against the output
+        // and broadcasts whole low/high pairs from singleton channels.
         let result = unsafe {
             builder.shader(
                 &source,
-                &[(c"left", &left), (c"right", &right)],
+                &[(c"left", left), (c"right", right)],
                 &[(c"output", tensor)],
                 None,
                 None,

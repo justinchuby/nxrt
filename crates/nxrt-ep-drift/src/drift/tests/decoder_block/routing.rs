@@ -875,3 +875,43 @@ fn metal_selection_standalone_where_broadcasts_word_mask() -> anyhow::Result<()>
     assert_eq!(out[5..], [42; 5]);
     Ok(())
 }
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_selection_standalone_broadcasts_signed_pairs() -> anyhow::Result<()> {
+    use crate::select_shader::{Operation, Words, compile};
+
+    let device = metal_device()?;
+    let api = crate::region::builder::Api::new(device.api().clone(), "metal")?;
+    let executable = compile(
+        &api,
+        Operation::Words(Words {
+            code: 26,
+            width: 8,
+            signed: true,
+        }),
+        &[[1, 1, 2, 2], [1, 1, 1, 6]],
+        [1, 1, 2, 6],
+    )?;
+    let left = [i64::MIN, (1_i64 << 45) + 1];
+    let right = [1_i64, -7, (1_i64 << 39) + 5];
+    let mut out = [0_i64; 6];
+    let mut error = [0; 1024];
+    // SAFETY: Dense little-endian pairs cover the declared word shapes.
+    // The synchronous call writes only to the separate output array.
+    let status = unsafe {
+        executable.run(
+            &[left.as_ptr().cast(), right.as_ptr().cast()],
+            &[out.as_mut_ptr().cast()],
+            &mut error,
+        )
+    };
+    assert_eq!(status, 0);
+    for (row, value) in left.into_iter().enumerate() {
+        assert_eq!(
+            out[row * 3..row * 3 + 3],
+            right.map(|x| value.wrapping_sub(x))
+        );
+    }
+    Ok(())
+}
