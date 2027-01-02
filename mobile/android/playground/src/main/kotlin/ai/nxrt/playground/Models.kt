@@ -848,7 +848,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             Text("Use trusted ONNX models. Local imports must be self-contained. Check the license before downloading. File size does not predict runtime memory.",
                 style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        message?.let { Text(it, Modifier.testTag("model-error"), color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
         val unfinished = pending.filter { requested == null || it.files.firstOrNull()?.url?.toString() == requested.source }

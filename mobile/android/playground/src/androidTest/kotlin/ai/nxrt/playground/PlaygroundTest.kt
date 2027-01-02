@@ -352,6 +352,32 @@ class PlaygroundTest {
                     val samples = context.waveform(null).toFloatArray()
                     for (i in samples.indices step 417) emit(samples.copyOfRange(i, minOf(i + 417, samples.size)))
                 }
+                ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
+                    model.withUtterances("live", 16000, 960000) { speech, segment ->
+                        val updates = mutableListOf<ai.nxrt.Utterances.Caption>()
+                        segment.transcribe(packets, speech, language = "en") { updates.add(it) }
+                        val first = updates.first()
+                        val last = updates.last()
+                        assertFalse(first.final)
+                        assertTrue(first.window.units.isNullOrEmpty())
+                        assertEquals(first.start, last.start)
+                        assertTrue(last.final)
+                        assertEquals(1, updates.count { it.final })
+                        assertFalse(last.window.units.isNullOrEmpty())
+                        assertTrue(last.window.transcript.contains("brother", ignoreCase = true))
+                        val policy = checkNotNull(model.descriptors.single { it.entry == "live" }.utterances)
+                        policy.open(16000, 960000).use { interrupted ->
+                            val failed = kotlinx.coroutines.flow.flow {
+                                emit(FloatArray(12000) { 0.2f })
+                                throw java.io.IOException("capture stopped")
+                            }
+                            val error = runCatching {
+                                interrupted.transcribe(failed, speech) { error("Flushed interrupted input") }
+                            }.exceptionOrNull()
+                            check(error is java.io.IOException && error.message == "capture stopped")
+                        }
+                    }
+                }
                 var recent = ""
                 val result = recognizePackage(file, host, limit, "en", null, true, packets, "listen") { recent = it }
                 assertEquals(text, recent)
@@ -434,6 +460,14 @@ class PlaygroundTest {
                     }
                 }
             }
+        }
+    }
+
+    private fun waitForCaptions(timeout: Long) {
+        ui.waitUntil(timeout) {
+            val error = ui.onAllNodesWithTag("model-error").fetchSemanticsNodes().firstOrNull()
+            if (error != null) fail(error.config[SemanticsProperties.Text].joinToString { it.text })
+            ui.onAllNodesWithText("Captions complete").fetchSemanticsNodes().isNotEmpty()
         }
     }
 
@@ -659,7 +693,7 @@ class PlaygroundTest {
         waitForText("研究", 90000, substring = true)
         ui.onNodeWithText("Finish captions").assertExists()
         ui.onNodeWithText("Compute RTF", substring = true).assertExists()
-        waitForText("Captions complete", 150000)
+        waitForCaptions(150000)
         if (download == "Download Nano") {
             tap("Word & token timestamps")
             ui.onNode(hasText("lamps", substring = true) and hasText("00:", substring = true)).assertExists()
@@ -686,7 +720,7 @@ class PlaygroundTest {
         tap("Inspect model")
         tap("Live transcription · live")
         tap("Stream sample")
-        waitForText("Captions complete", 60000)
+        waitForCaptions(60000)
         waitForText("Final · Compute RTF", substring = true)
         ui.onNodeWithText("brother", substring = true, ignoreCase = true).assertExists()
         tap("Word & token timestamps")
@@ -719,7 +753,7 @@ class PlaygroundTest {
         waitForText("Streaming transducer · first")
         tap("Streaming transducer · listen")
         tap("Stream sample")
-        waitForText("Captions complete", 60000)
+        waitForCaptions(60000)
         waitForText("BROTHER", substring = true)
         waitForText("Compute RTF", substring = true)
     }

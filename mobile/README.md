@@ -839,29 +839,34 @@ than the longest utterance. The SDK checks this before preparing weights.
 ```swift
 let (speech, stream) = try await model.prepareUtterances(
   entry: "live", sampleRate: 16000, maxSamples: 960000)
-for try await block in blocks {
-  try await stream.consume(block) { event in
-    let caption = try await speech.caption(event)
-    display(event.start, caption.transcript, event.final)
-  }
-}
-if let tail = try stream.finish() {
-  let caption = try await speech.caption(tail)
-  display(tail.start, caption.transcript, tail.final)
+try await stream.transcribe(blocks, with: speech) { update in
+  display(update.start, update.window.transcript, update.final)
 }
 ```
 
 ```kotlin
 Model.withInspected(path, maxLoadBytes = limit) { model ->
     model.withUtterances("live", 16000, 960000) { speech, stream ->
-        suspend fun show(event: Utterances.Event) {
-            display(event.start, speech.caption(event).transcript, event.final)
+        stream.transcribe(blocks, speech) { update ->
+            display(update.start, update.window.transcript, update.final)
         }
-        blocks.collect { stream.consume(it, ::show) }
-        stream.finish()?.let { show(it) }
     }
 }
 ```
+
+Supply a `Sendable` Swift `AsyncSequence` of `[Float]` blocks or a Kotlin
+`Flow<FloatArray>`. The SDK splits blocks for the Rust segmenter and awaits
+each recognition and display callback before advancing. It flushes the
+pending utterance once at normal EOF. End input normally to finish the last
+phrase. Cancellation, capture errors and callback failures propagate without
+a final flush. Discard the segmenter after the call.
+
+Updates carry the original sample span, a draft or final flag, the decoded
+`window` and the recognition time in `elapsed`. Replace drafts with the
+same `start`. Check `window.stop` for silence or truncation before committing
+text. Only finals request alignment. Display `window.units` directly on the
+source clock. Pass optional `language` and `mode` arguments to `transcribe`
+to select values advertised by the recognizer.
 
 In Playground, open **Inspect model → Live transcription**. **Stream sample**
 replays the bundled recording offline. **Start continuous captions** uses the
@@ -874,6 +879,10 @@ on iOS or `PlaygroundTest#liveEntry` and `-e pairedUI true` on Android.
 The package's 800-sample frames and one-second draft differ from the
 catalog settings. The named speech tests also check rejection when the
 host budget covers the clip but falls short of the recognition window.
+Use a 6 GiB Android emulator for this 874 MiB paired fixture. On a 3 GiB
+emulator the encoder hit the process memory limit during preparation, even
+with a 1024 MiB model load limit. File admission and runtime allocation
+have separate budgets. The Q4 replay below uses different weights.
 
 Standalone JSON segmentation policies and single-binding V3 documents
 can also open a segmenter directly.

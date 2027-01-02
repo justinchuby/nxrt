@@ -65,7 +65,7 @@ struct CaptionTiming: Sendable {
 }
 
 // Create and flush the platform converter on the sole producer task.
-private struct CaptionSource: AsyncSequence, Sendable {
+struct CaptionSource: AsyncSequence, Sendable {
   let blocks: SpeechStream.Blocks
   let rate: Int
 

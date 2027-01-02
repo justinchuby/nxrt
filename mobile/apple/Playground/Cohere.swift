@@ -32,8 +32,7 @@ struct Cohere {
 }
 
 enum UtteranceCaptions {
-  private static func recognize(_ event: Utterances.Event, with speech: SpeechModel) async throws -> (String, [String]) {
-    let caption = try await speech.caption(event)
+  private static func format(_ caption: CaptionWindow) throws -> (String, [String]) {
     guard caption.stop != .length else { throw LabError("Speech recognition reached its token limit. Try shorter phrases.") }
     if caption.stop == .noSpeech { return ("", []) }
     func stamp(_ sample: UInt64) -> String {
@@ -54,31 +53,22 @@ enum UtteranceCaptions {
     do {
       let (speech, segment) = try await model.prepareUtterances(entry: entry, sampleRate: 16000, maxSamples: 960000)
       try await SpeechStream.input(audio, ready: ready, capacity: 192) { blocks, rate in
-        let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
+        let source = CaptionSource(blocks: blocks, rate: rate)
         var committed = ""
         var stamps: [String] = []
         var compute = Duration.zero
-        func emit(_ event: Utterances.Event?) async throws {
-          guard let event else { return }
-          try Task.checkCancellation()
-          let start = ContinuousClock.now
-          let (phrase, lines) = try await recognize(event, with: speech)
+        try await segment.transcribe(source, with: speech) { event in
+          let (phrase, lines) = try format(event.window)
           if !lines.isEmpty {
             stamps = Array((stamps + lines).suffix(128))
             await timeline(stamps.joined(separator: "\n"))
           }
-          compute += start.duration(to: .now)
+          compute += event.elapsed
           let value = String([committed, phrase].filter { !$0.isEmpty }.joined(separator: "\n").suffix(1600))
           if event.final { committed = value }
-          let ratio = String(format: "%.3f", compute / Duration.seconds(Double(event.endExclusive) / Double(event.sampleRate)))
+          let ratio = String(format: "%.3f", compute / Duration.seconds(Double(event.endExclusive) / Double(event.window.sampleRate)))
           await update(value, (event.final ? "Final" : "Draft") + " · Compute RTF " + ratio)
         }
-        for try await block in blocks {
-          try Task.checkCancellation()
-          try await segment.consume(converter?.convert(block) ?? block, emit: emit)
-        }
-        if let converter { try await segment.consume(converter.convert([]), emit: emit) }
-        try await emit(segment.finish())
       }
     } catch {
       await model.close()

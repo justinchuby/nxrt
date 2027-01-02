@@ -85,6 +85,37 @@ public final class Utterances {
     }
   }
 
+  /// The source span includes trimmed silence. A final replaces drafts at the same start.
+  public struct Caption: Sendable {
+    public let start, endExclusive: UInt64
+    public let final: Bool
+    public let window: CaptionWindow
+    public let elapsed: Duration
+  }
+
+  /// Consume one ordered PCM stream. Await each callback before reading ahead.
+  /// Flush only after normal EOF. Discard the segmenter after cancellation or failure.
+  public func transcribe<Source: AsyncSequence & Sendable>(
+    _ source: Source, with speech: SpeechModel, language: String? = nil, mode: String? = nil,
+    emit: sending @isolated(any) (Caption) async throws -> Void
+  ) async throws where Source.Element == [Float] {
+    func decode(_ event: Event) async throws {
+      try Task.checkCancellation()
+      let start = ContinuousClock.now
+      let window = try await speech.caption(event, language: language, mode: mode)
+      try Task.checkCancellation()
+      try await emit(Caption(start: event.start, endExclusive: event.endExclusive, final: event.final,
+                             window: window, elapsed: start.duration(to: .now)))
+    }
+    try Task.checkCancellation()
+    for try await block in source {
+      try Task.checkCancellation()
+      try await consume(block, emit: decode)
+    }
+    try Task.checkCancellation()
+    if let tail = try finish() { try await decode(tail) }
+  }
+
   public func finish() throws -> Event? { try read([]) }
 
   private func read(_ samples: [Float]) throws -> Event? {
