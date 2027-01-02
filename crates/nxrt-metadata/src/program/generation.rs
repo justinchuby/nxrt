@@ -7,6 +7,9 @@ pub const CONTRACT: &str = "pkg.nxrt.text.generate@1";
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Chat {
+    /// One required oriented uint8 [1,H,W,3] tensor, shared across token steps.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub rgb: Option<String>,
     /// Package-relative UTF-8 Jinja source.
     pub template: String,
     #[serde(skip_serializing_if = "Option::is_none")]

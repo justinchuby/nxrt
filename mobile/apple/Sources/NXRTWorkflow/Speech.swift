@@ -702,11 +702,24 @@ public struct ChatMessage: Encodable, Sendable, Equatable {
 }
 
 public struct ChatOptions: Sendable {
+  /// Attach oriented RGB before the text of a zero-based user message.
+  public struct Image: Sendable {
+    public let messageIndex: Int
+    public let rgb: Tensor
+
+    public init(messageIndex: Int, rgb: Tensor) {
+      self.messageIndex = messageIndex
+      self.rgb = rgb
+    }
+  }
+
+  public let image: Image?
   public let maxRenderedBytes: Int
   public let maxOperations: UInt64
   public let toolsJSON: String?
 
-  public init(maxRenderedBytes: Int, maxOperations: UInt64, toolsJSON: String? = nil) {
+  public init(maxRenderedBytes: Int, maxOperations: UInt64, toolsJSON: String? = nil, image: Image? = nil) {
+    self.image = image
     self.maxRenderedBytes = maxRenderedBytes
     self.maxOperations = maxOperations
     self.toolsJSON = toolsJSON
@@ -726,7 +739,9 @@ private func startTokens(_ model: Model, key: String, prompt: String, maxPromptT
     guard samplingJSON?.isEmpty != true else { throw NXRTError("Supply a sampling JSON object.") }
     let policy = Array((samplingJSON ?? "").utf8)
     func start(_ options: UnsafePointer<NxrtChatOptions>?) throws {
-      try check(nxrt_start_tokens(model, key, options, bytes, bytes.count, policy, policy.count,
+      let image = try chat?.image?.rgb.makeValue("rgb")
+      defer { if let image { nxrt_release_value(image) } }
+      try check(nxrt_start_tokens_with_image(model, key, options, image, bytes, bytes.count, policy, policy.count,
                                       rendering.rawValue, maxPromptTokens, maxNewTokens,
                                       queueItems, outputBytes, &handle), "Starting token stream")
     }
@@ -789,7 +804,19 @@ extension TensorModel {
     rendering: TokenRendering = .generated, onMetrics: (@Sendable (StreamMetrics) -> Void)? = nil,
     _ body: @Sendable @escaping (StreamEvents<TokenEvent>) async throws -> T
   ) async throws -> T {
-    let json = String(decoding: try JSONEncoder().encode(messages), as: UTF8.self)
+    let json: String
+    if let image = options.image {
+      guard messages.indices.contains(image.messageIndex), messages[image.messageIndex].role == .user else {
+        throw NXRTError("Attach the image to a user message in this conversation.")
+      }
+      var history: [[String: Any]] = messages.map { ["role": $0.role.rawValue, "content": $0.content] }
+      history[image.messageIndex]["content"] = [
+        ["type": "image"], ["type": "text", "text": messages[image.messageIndex].content]
+      ]
+      json = String(decoding: try JSONSerialization.data(withJSONObject: history), as: UTF8.self)
+    } else {
+      json = String(decoding: try JSONEncoder().encode(messages), as: UTF8.self)
+    }
     let run = try await startTokens(model, key: interface, prompt: json, maxPromptTokens: maxPromptTokens,
                                         maxNewTokens: maxNewTokens, samplingJSON: samplingJSON,
                                         queueItems: queueItems, outputBytes: outputBytes, rendering: rendering, chat: options)

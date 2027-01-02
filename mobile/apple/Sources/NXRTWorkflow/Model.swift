@@ -122,9 +122,10 @@ public final class Model: Sendable {
       public let maxRows, vocabSize, inputRows, feedbackBytesPerRow: Int?
       public let stopIDs: [UInt32]?
       public let chat: Bool?
+      public let rgb: String?
 
       private enum CodingKeys: String, CodingKey {
-        case status, reason, chat
+        case status, reason, chat, rgb
         case feedbackBytesPerRow = "feedback_bytes_per_row"
         case maxRows = "max_rows", vocabSize = "vocab_size", inputRows = "input_rows", stopIDs = "stop_ids"
       }
@@ -293,6 +294,7 @@ public final class Model: Sendable {
     public let program: String?
     public let name: String
     public let chat: Bool
+    public let rgb: String?
     public let maxRows: Int
     public let feedbackBytesPerRow: Int?
 
@@ -324,7 +326,7 @@ public final class Model: Sendable {
         return descriptor.generation.keys.sorted().compactMap { key in
           guard let view = descriptor.generation[key], view.status == "needs_preparation",
                 let rows = view.maxRows, rows > 0 else { return nil }
-          return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows,
+          return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, rgb: view.rgb, maxRows: rows,
                                   feedbackBytesPerRow: view.feedbackBytesPerRow)
         }
       }

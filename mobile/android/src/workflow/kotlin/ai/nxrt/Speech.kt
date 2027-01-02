@@ -202,7 +202,7 @@ internal object StreamNative {
     external fun sendTensor(run: Long, values: Array<Tensor>): Boolean
     external fun nextTensor(run: Long): Tensor?
     external fun startTokens(model: Long, key: ByteArray, prompt: ByteArray, sampling: ByteArray,
-        renderedBytes: Int, operations: Long, tools: ByteArray?, rendering: Int, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
+        renderedBytes: Int, operations: Long, tools: ByteArray?, images: Array<Tensor>?, rendering: Int, maxPrompt: Int, maxNew: Int, items: Int, output: Int): Long
     external fun prepareTransducerEntry(model: Long, key: ByteArray?)
     external fun startTransducer(model: Long, rate: Int, window: Int, gap: Int, items: Int, input: Int, output: Int): Long
     external fun startDecoder(model: Long, prompt: ByteArray, chat: Boolean, limit: Int, items: Int, output: Int): Long
@@ -285,7 +285,7 @@ private fun startTokens(live: () -> Long, key: String, prompt: String, samplingJ
     require(samplingJson == null || samplingJson.isNotEmpty()) { "Supply a sampling JSON object." }
     return StreamNative.startTokens(live(), key.utf8("Generation key"), prompt.encodeToByteArray(throwOnInvalidSequence = true),
         samplingJson.orEmpty().encodeToByteArray(throwOnInvalidSequence = true),
-        chat?.maxRenderedBytes ?: 0, chat?.maxOperations ?: 0L, chat?.toolsJson?.utf8("Chat tools"),
+        chat?.maxRenderedBytes ?: 0, chat?.maxOperations ?: 0L, chat?.toolsJson?.utf8("Chat tools"), chat?.image?.let { arrayOf(it.rgb) },
         rendering.code, maxPromptTokens, maxNewTokens, queueItems, outputBytes)
 }
 

@@ -51,12 +51,58 @@ pub unsafe extern "C" fn nxrt_start_tokens(
     bytes: usize,
     out: *mut *mut NxrtStreamRun,
 ) -> *mut OrtStatus {
+    // SAFETY: same caller contract, with no attachment.
+    unsafe {
+        nxrt_start_tokens_with_image(
+            model,
+            interface_name,
+            chat,
+            ptr::null(),
+            prompt,
+            length,
+            sampling,
+            sampling_len,
+            render_text,
+            max_prompt,
+            max_new,
+            items,
+            bytes,
+            out,
+        )
+    }
+}
+
+/// Like nxrt_start_tokens, with optional oriented RGB pixels. A non-null
+/// image requires chat options and exactly one user image part in the history.
+/// The stream owns a copy until the turn ends.
+/// # Safety
+/// Same requirements as nxrt_start_tokens. Borrow the optional value through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_start_tokens_with_image(
+    model: *mut NxrtModel,
+    interface_name: *const std::ffi::c_char,
+    chat: *const NxrtChatOptions,
+    image: *const super::OrtValue,
+    prompt: *const u8,
+    length: usize,
+    sampling: *const u8,
+    sampling_len: usize,
+    render_text: i32,
+    max_prompt: usize,
+    max_new: usize,
+    items: usize,
+    bytes: usize,
+    out: *mut *mut NxrtStreamRun,
+) -> *mut OrtStatus {
     // SAFETY: the caller grants exclusive access and valid input through return.
     unsafe {
         create(out, || {
             let m = model
                 .as_mut()
                 .ok_or_else(|| invalid("provide a prepared tensor program"))?;
+            if !image.is_null() && chat.is_null() {
+                return Err(invalid("supply chat options with an image"));
+            }
             let key = super::text(interface_name)?;
             if key.is_empty() {
                 return Err(invalid("select a named generation interface"));
@@ -113,8 +159,20 @@ pub unsafe extern "C" fn nxrt_start_tokens(
                             } else {
                                 Some(super::text(chat.tools_json)?)
                             };
-                            TokenPrompt::chat_json(prompt, tools, limits, max_prompt_tokens)
-                                .map_err(|e| invalid(format!("chat: {e:#}")))?
+                            let mut request =
+                                TokenPrompt::chat_json(prompt, tools, limits, max_prompt_tokens)
+                                    .map_err(|e| invalid(format!("chat: {e:#}")))?;
+                            if let Some(value) = image.as_ref() {
+                                let TokenPrompt::Chat { image, .. } = &mut request else {
+                                    return Err(invalid("supply chat messages with an image"));
+                                };
+                                let pixels =
+                                    nxrt_engine::application::TensorPacket::copy(&value.inner)
+                                        .map_err(failed)?
+                                        .into_tensor();
+                                *image = Some(std::sync::Arc::new(pixels));
+                            }
+                            request
                         } else {
                             TokenPrompt::Text {
                                 prompt: prompt.to_owned(),

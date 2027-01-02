@@ -62,7 +62,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     data class GenerationView(val status: String, val reason: String?, val maxRows: Long?,
                               val vocabSize: Long?, val inputRows: Long?, val stopIds: List<Long>?, val chat: Boolean?,
-                              val feedbackBytesPerRow: Long? = null)
+                              val feedbackBytesPerRow: Long? = null, val rgb: String? = null)
 
     private fun generation(views: JSONObject): Map<String, GenerationView> =
         views.keys().asSequence().associateWith { key ->
@@ -72,7 +72,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             GenerationView(view.getString("status"), if (view.isNull("reason")) null else view.getString("reason"),
                 count("max_rows"), count("vocab_size"), count("input_rows"),
                 ids?.let { List(it.length()) { i -> it.getLong(i) } },
-                if (view.isNull("chat")) null else view.getBoolean("chat"), count("feedback_bytes_per_row"))
+                if (view.isNull("chat")) null else view.getBoolean("chat"), count("feedback_bytes_per_row"),
+                if (view.isNull("rgb")) null else view.getString("rgb"))
         }
 
     /** Interfaces accepting source RGB with package-defined geometry. */
@@ -109,7 +110,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long,
-                                val feedbackBytesPerRow: Long? = null) {
+                                val feedbackBytesPerRow: Long? = null, val rgb: String? = null) {
         data class Budget(val prompt: Int, val output: Int)
 
         /** Reserve at least one prompt token. The final sampled token is never fed back. */
@@ -138,7 +139,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
             else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
                 val rows = view.maxRows ?: return@mapNotNull null
                 if (view.status == "needs_preparation" && rows > 0)
-                    GenerationChoice(descriptor.entry, name, view.chat == true, rows, view.feedbackBytesPerRow)
+                    GenerationChoice(descriptor.entry, name, view.chat == true, rows, view.feedbackBytesPerRow, view.rgb)
                 else null
             }
         }
@@ -489,15 +490,26 @@ data class ChatMessage(val role: Role, val content: String) {
     enum class Role(internal val wire: String) { SYSTEM("system"), USER("user"), ASSISTANT("assistant") }
 }
 
-internal fun List<ChatMessage>.messagesJson(): String {
+internal fun List<ChatMessage>.messagesJson(image: ChatOptions.Image? = null): String {
+    require(image == null || getOrNull(image.messageIndex)?.role == ChatMessage.Role.USER) {
+        "Attach the image to a user message in this conversation."
+    }
     val array = JSONArray()
-    for (message in this) {
-        array.put(JSONObject().put("role", message.role.wire).put("content", message.content))
+    for ((index, message) in withIndex()) {
+        val content = if (image?.messageIndex == index) JSONArray()
+            .put(JSONObject().put("type", "image"))
+            .put(JSONObject().put("type", "text").put("text", message.content))
+        else message.content
+        array.put(JSONObject().put("role", message.role.wire).put("content", content))
     }
     return array.toString()
 }
 
-data class ChatOptions(val maxRenderedBytes: Int, val maxOperations: Long, val toolsJson: String? = null) {
+data class ChatOptions(val maxRenderedBytes: Int, val maxOperations: Long, val toolsJson: String? = null,
+                       val image: Image? = null) {
+    /** Attach oriented RGB before the text of a zero-based user message. */
+    data class Image(val messageIndex: Int, val rgb: Tensor)
+
     init {
         require(maxRenderedBytes > 0 && maxOperations > 0) { "Choose positive chat byte and operation limits." }
     }
@@ -545,7 +557,7 @@ class TensorModel internal constructor(private val live: () -> Long) {
              maxPromptTokens: Int, maxNewTokens: Int, queueItems: Int = 2, outputBytes: Int = 4096,
              samplingJson: String? = null, rendering: TokenRendering = TokenRendering.GENERATED,
              onMetrics: ((StreamMetrics) -> Unit)? = null): kotlinx.coroutines.flow.Flow<TokenEvent> =
-        tokenFlow(live, messages.messagesJson(), interfaceName, maxPromptTokens, maxNewTokens,
+        tokenFlow(live, messages.messagesJson(options.image), interfaceName, maxPromptTokens, maxNewTokens,
             queueItems, outputBytes, samplingJson, rendering, onMetrics, options)
 
     /** Select a direct projection of this program for one call, or use its prepared ports. */

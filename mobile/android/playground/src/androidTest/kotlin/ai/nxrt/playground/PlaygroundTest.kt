@@ -1,5 +1,9 @@
 package ai.nxrt.playground
 
+import ai.nxrt.ChatMessage
+import ai.nxrt.ChatOptions
+import ai.nxrt.GenerationModel
+import kotlinx.coroutines.flow.toList
 import ai.nxrt.HubInstaller
 import android.os.Build
 import ai.nxrt.HubArtifact
@@ -30,6 +34,38 @@ import org.junit.Test
 
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
+
+    @Test fun photoChat() = runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val file = File.createTempFile("chat", ".nxrtpackage", runner.targetContext.cacheDir)
+        try {
+            runner.context.assets.open("photoChat.nxrtpackage").use { input ->
+                file.outputStream().use { input.copyTo(it) }
+            }
+            ai.nxrt.Model.withInspected(file.absolutePath, 1000000) { owner ->
+                val choice = owner.generationChoices.single()
+                assertEquals("photo", choice.rgb)
+                val program = owner.prepareGeneration(choice)
+                val question = ChatMessage(ChatMessage.Role.USER, "color")
+                suspend fun ask(rgb: Tensor?, messages: List<ChatMessage>): Pair<String?, Long> {
+                    val options = ChatOptions(1024, 10000, image = rgb?.let { ChatOptions.Image(0, it) })
+                    val events = program.generate(GenerationModel.Input.Chat(messages, options), 4).toList()
+                    assertTrue(events.last().stopped)
+                    return events.mapNotNull { it.text }.lastOrNull() to events.first().consumed
+                }
+                for ((bytes, label) in listOf(byteArrayOf(-1,0,0) to "red", byteArrayOf(0,-1,0) to "green")) {
+                    val rgb = Tensor(2, longArrayOf(1,1,1,3), bytes)
+                    assertEquals(label to 3L, ask(rgb, listOf(question)))
+                    assertEquals(label to 5L, ask(rgb, listOf(question, ChatMessage(ChatMessage.Role.ASSISTANT, label),
+                        ChatMessage(ChatMessage.Role.USER, "again"))))
+                }
+                val error = runCatching { ask(null, listOf(question)) }.exceptionOrNull()
+                assertTrue(error.toString(), error?.message?.contains("RGB") == true)
+            }
+        } finally {
+            file.delete()
+        }
+    }
 
     @Test fun packageSampleRate() = runBlocking {
         val runner = InstrumentationRegistry.getInstrumentation()
@@ -2098,6 +2134,26 @@ class PlaygroundTest {
         tap("Generate up to 2 tokens")
         waitForText("Finished · EOS")
         ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+    }
+
+    @Test fun photoChatUi() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("photoChatUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Photo chat fixture", substring = true)
+        tap("Inspect model")
+        tap("Use sample photo")
+        waitForText("Clear conversation")
+        for ((turn, question) in listOf("color", "again").withIndex()) {
+            ui.onNodeWithTag("generation-input").performScrollTo().performTextReplacement(question)
+            tap("Generate up to 128 tokens")
+            val tag = if (turn == 0) "turn-1" else "turn-3"
+            ui.waitUntil(15000) { ui.onAllNodesWithTag(tag).fetchSemanticsNodes().isNotEmpty() }
+            ui.onNodeWithTag(tag).assertTextEquals("red")
+        }
+        tap("Clear conversation")
+        ui.onNodeWithTag("turn-1").assertDoesNotExist()
+        ui.onNodeWithText("Attach photo").assertExists()
+        ui.onNodeWithText("Clear conversation").assertDoesNotExist()
     }
 
     @Test fun packagedGeneration() {
