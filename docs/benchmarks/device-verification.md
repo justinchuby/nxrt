@@ -4579,3 +4579,55 @@ short-prompt result with the strided draft. See also the
 [12-seed comparison](qwen4-sampling.md#draft-width-after-transient-buffer-reuse).
 Keep the default. A controller that accounts for cost should demonstrate
 benefit on both prompts before replacing the current policy.
+
+### Direct four-element reads for packed sparse attention
+
+Repeat the [paired value experiment](#pair-fp16-value-slices-in-sparse-verification)
+at `e25bfc875` on the 64-core M5 Ultra, rotating two variants for
+15 measured rounds after one warmup. Keep identical packed FP16
+keys and values and 24 synchronous dispatches per batch. Instead of
+selecting two words from an int4, address each four-channel slice
+as a half4 when the full slice count fits signed 32-bit indexing.
+The cache stays in place. Split boundaries, FP32 reductions and
+masked lanes stay unchanged. All output bytes matched.
+
+| Queries | Control µs | Direct µs | Faster rounds |
+| ---: | ---: | ---: | ---: |
+| 2 | 82.31 | 81.88 | 9/15 |
+| 3 | 92.11 | 90.28 | 14/15 |
+| 4 | 103.99 | 101.69 | 14/15 |
+| 8 | 150.71 | 145.91 | 14/15 |
+| 16 | 232.84 | 225.06 | 15/15 |
+
+The one-query shader is unchanged. Separate trials with 64-bit
+indexing won only seven of 15 three-query rounds and two of 15
+eight-query rounds. Use the original reader outside the paired
+layout or if the index bound fails. Run the Metal test
+`metal_sparse_packed_value_pairs_match_dense_rows` to compare
+dense, packed values only and both banks packed, including empty
+rows and partial splits.
+
+For the Q4_K_M target with the strided draft sidecar, use the 4K
+Python prefix, capacity 4,224, fixed MTP depth two and seeds 42–44.
+Measure seven greedy outputs with the device loop disabled and Metal
+timing enabled. Compare one plugin at a time. Two complete instances
+in one process exceeded the available Metal memory. The 12 warm
+three-row GPU spans had median 9.953 ms before and 10.006 ms after,
+with p95 10.048 and 10.378 ms. The 18 single-row draft calls measured
+0.804 and 0.814 ms at median. These spans exclude host time. The
+seven-token prompt continuation accepted all proposals, so use the
+128-token run for throughput.
+
+Disable timing and use loop limit two for 128 greedy outputs. Run
+the candidate first. The six warm samples measured 170.87 tok/s at
+median versus 170.94 for control. First publication took 1,860 versus
+1,836 ms. Both produced the same IDs, publication groups and 72/109
+acceptances in 55 calls. This experiment establishes a local sparse
+kernel gain. The full request difference is too small to infer a
+throughput gain.
+
+In the short sampled chat with adaptive cap and loop limit three,
+both modes reproduced the previous control IDs, publication groups
+and counters for all three seeds. The new plugin measured 178.82
+tok/s at high effort and 148.84 with thinking off. The previous
+control measured 164.35 and 150.57 in separate runs.
