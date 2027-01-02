@@ -2515,7 +2515,12 @@ ordered list of `HubArtifact.identity` values. They carry no access token
 or HTTP client. Comparing just the first URL could route a graph without its
 tokenizer to a text interface. Identity equality tells you which files were
 selected. It does not detect changed or missing bytes after installation.
-Use `withInstalled` for verification and execution.
+Use `withInstalled` for verification and execution. The callback receives
+paths only after all pinned files pass their size and digest checks. If a
+companion is missing or corrupt, the error identifies its repository path
+(for example, `assets/tokenizer.json`). Offer a separate reinstall action.
+Keep any working revision until the replacement passes verification.
+Opening a selection never starts a repair download.
 
 Here `runModel` is application code that opens the entrypoint and finishes all
 inference before returning. The lease covers verification of every file and

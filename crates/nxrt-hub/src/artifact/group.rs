@@ -285,14 +285,14 @@ impl ArtifactGroup {
             for component in name.split('/') {
                 let meta = fs::symlink_metadata(&path).with_context(|| {
                     format!(
-                        "inspect Hub directory {}; reinstall the model",
-                        path.display()
+                        "Cannot inspect parent of Hub file {:?}. Reinstall the model.",
+                        member.0.filename
                     )
                 })?;
                 ensure!(
                     meta.is_dir(),
-                    "invalid Hub directory {}; reinstall the model",
-                    path.display()
+                    "Invalid parent of Hub file {:?}. Reinstall the model.",
+                    member.0.filename
                 );
                 path.push(component);
             }
@@ -378,8 +378,49 @@ mod tests {
         assert_eq!(saved.open(dir)?, graph);
         let weights = dir.join("assembly/sub/data");
         assert_eq!(fs::read(&weights)?, b"1234");
-        fs::write(weights, b"0000")?;
-        assert!(saved.open(dir).is_err());
+        let check_invalid = || {
+            let error = format!("{:#}", saved.open(dir).unwrap_err());
+            assert!(
+                error.contains("dir/sub/data") && error.contains("Reinstall"),
+                "{error}"
+            );
+            assert!(!error.contains(&dir.display().to_string()));
+        };
+        fs::write(&weights, b"0000")?;
+        check_invalid();
+        fs::write(&weights, b"0")?;
+        check_invalid();
+        fs::remove_file(&weights)?;
+        check_invalid();
+        fs::remove_dir(dir.join("assembly/sub"))?;
+        check_invalid();
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn offline_assembly_rejects_redirected_companions_even_with_matching_bytes() -> Result<()> {
+        use std::os::unix::fs::symlink;
+
+        let group = plan(listing(), 4)?;
+        let root = tempfile::tempdir()?;
+        let dir = root.path();
+        group.entry().install(dir, &b"model"[..])?;
+        let blob = group.files()[0].install(dir, &b"1234"[..])?;
+        group.publish(dir)?;
+        let parent = dir.join("assembly/sub");
+        let weights = parent.join("data");
+        fs::remove_file(&weights)?;
+        symlink(&blob, &weights)?;
+        assert!(group.open(dir).is_err());
+
+        fs::remove_file(&weights)?;
+        fs::remove_dir(&parent)?;
+        let other = tempfile::tempdir()?;
+        fs::copy(blob, other.path().join("data"))?;
+        symlink(other.path(), parent)?;
+        let error = group.open(dir).unwrap_err().to_string();
+        assert!(error.contains("dir/sub/data"));
         Ok(())
     }
 

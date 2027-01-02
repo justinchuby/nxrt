@@ -286,15 +286,21 @@ impl Artifact {
     }
 
     fn verify(&self, path: &Path) -> Result<()> {
-        let meta = fs::symlink_metadata(path)
-            .with_context(|| format!("inspect {}; download the artifact first", path.display()))?;
+        let name = &self.0.filename;
+        let meta = fs::symlink_metadata(path).with_context(|| {
+            format!("Cannot inspect installed Hub file {name:?}. Reinstall the model.")
+        })?;
         ensure!(
             meta.is_file() && meta.len() == self.bytes(),
-            "invalid local artifact {}; expected a regular file of {} bytes, download again",
-            path.display(),
+            "Invalid installed Hub file {name:?}. Expected a regular file of {} bytes. Reinstall the model.",
             self.bytes()
         );
-        self.copy_checked(fs::File::open(path)?, std::io::sink())
+        let file = fs::File::open(path).with_context(|| {
+            format!("Cannot read installed Hub file {name:?}. Check file access.")
+        })?;
+        self.copy_checked(file, std::io::sink()).with_context(|| {
+            format!("Cannot verify installed Hub file {name:?}. Reinstall the model.")
+        })
     }
 
     /// Stage on the destination volume. Dropping a failed write leaves the old blob untouched.

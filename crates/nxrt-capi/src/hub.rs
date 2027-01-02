@@ -360,12 +360,7 @@ fn local(
     } else {
         a.open(root)
     }
-    .map_err(|e| {
-        (
-            OrtErrorCode::Fail,
-            format!("Hub store {directory:?}: {e:#}"),
-        )
-    })?;
+    .map_err(|e| (OrtErrorCode::Fail, format!("Hub store: {e:#}")))?;
     Ok(path
         .to_str()
         .ok_or_else(|| invalid("expected a UTF-8 Hub store path"))?

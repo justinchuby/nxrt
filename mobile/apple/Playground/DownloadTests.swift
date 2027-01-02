@@ -1068,6 +1068,23 @@ final class DownloadTests: XCTestCase {
     let restored = try restore(replacement)
     XCTAssertEqual(restored.files.first?.descriptor, next.descriptor)
     XCTAssertEqual(try restored.open(in: replacement).count, 2)
+    // Neither missing nor same-size corrupted companions may reach inference.
+    let companion = config.file(in: replacement)
+    for payload in [Data("[]".utf8), nil] {
+      if let payload { try payload.write(to: companion) }
+      else { try FileManager.default.removeItem(at: companion) }
+      do {
+        try await HubSelection.withInstalled(in: replacement, maxBytes: HubInstaller.limit) { _ in
+          XCTFail("Opened an incomplete selection")
+        }
+      } catch let error as HubError {
+        XCTAssertTrue(error.message.contains("config.json"), error.message)
+        XCTAssertTrue(error.message.contains("Reinstall"), error.message)
+        XCTAssertFalse(error.message.contains(replacement.lastPathComponent))
+      }
+    }
+    try await files.remove(replacement)
+    try await verifyOld()
     let remaining = try await retry.list()
     XCTAssertTrue(remaining.isEmpty)
   }
