@@ -1504,8 +1504,12 @@ private struct MediaPicker: View {
 
   private func photo(_ item: PhotosPickerItem?) {
     start {
-      let image = try await Photo.load(item)
-      let tensor = format == .rgb ? image.rgb : try await image.normalized(admission: admission)
+      let tensor: Tensor
+      switch format {
+      case .rgb(let w, let h): tensor = try await Photo.load(item, width: w, height: h).rgb
+      case .imageNet: tensor = try await Photo.load(item).normalized(admission: admission)
+      case .waveform: return
+      }
       try Task.checkCancellation()
       try attach(tensor)
     }
@@ -1672,6 +1676,8 @@ private struct WorkflowEditor: View {
   let admission: ConcurrencyLimiter
   let limit: Int
   let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @Environment(\.scenePhase) private var phase
+  @State private var media: [String: Tensor] = [:]
   @State private var sizes: [WorkflowForm.Axis: String] = [:]
   @State private var edits: [String: String] = [:]
   @State private var result = ""
@@ -1689,9 +1695,24 @@ private struct WorkflowEditor: View {
         }
       }
       ForEach(form.ports.inputs.keys.sorted(), id: \.self) { name in
-        Text(form.label(name, form.ports.inputs[name]!))
-        TextField("Values for \(name)", text: Binding(
-          get: { edits[name] ?? "" }, set: { edits[name] = $0; result = "" }))
+        let port = form.ports.inputs[name]!
+        Text(form.label(name, port))
+        if let tensor = media[name] {
+          Text("Media attached · \(tensor.shape.description)")
+          Button("Remove media") { media[name] = nil; result = "" }
+        } else {
+          TextField("Values for \(name)", text: Binding(
+            get: { edits[name] ?? "" }, set: { edits[name] = $0; result = "" }))
+          if let format = MediaFormat(port) {
+            MediaPicker(format: format, admission: admission, start: start) { tensor in
+              var next = media
+              next[name] = tensor
+              sizes.merge(try form.bindings(next)) { _, new in new }
+              media = next
+              result = ""
+            }
+          }
+        }
       }
       ForEach(form.ports.outputs.keys.sorted(), id: \.self) { name in
         Text("Output · " + form.label(name, form.ports.outputs[name]!)).font(.caption)
@@ -1703,11 +1724,14 @@ private struct WorkflowEditor: View {
           .textSelection(.enabled).accessibilityIdentifier("workflowResult")
       }
     }
+    .onChange(of: phase) { value in
+      if value == .background && !media.isEmpty { media = [:]; result = "" }
+    }
   }
 
   @MainActor private func run() async throws {
     result = ""
-    let inputs = try form.feeds(edits, sizes)
+    let inputs = try form.feeds(edits, sizes, media: media)
     let names = form.ports.outputs.keys.sorted()
     try await Model.withInspected(entry.open(), maxLoadBytes: limit, admission: admission) { owner in
       let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,

@@ -32,11 +32,9 @@ import ai.nxrt.ClassificationModel
 import ai.nxrt.Model
 import kotlinx.coroutines.*
 
-internal const val edge = 224
-
 // Read the picker stream once. Bounds, orientation and pixels must come from the same bytes.
 private class EncodedPhoto : ByteArrayOutputStream() {
-    fun decode(lab: Boolean): Bitmap {
+    fun decode(crop: MediaInput.RGB?): Bitmap {
         val opts = BitmapFactory.Options().apply { inJustDecodeBounds = true }
         BitmapFactory.decodeByteArray(buf, 0, count, opts)
         require(opts.outWidth > 0 && opts.outHeight > 0 && opts.outWidth.toLong() * opts.outHeight <= 50_000_000) {
@@ -50,9 +48,11 @@ private class EncodedPhoto : ByteArrayOutputStream() {
             .getAttributeInt(ExifInterface.TAG_ORIENTATION, ExifInterface.ORIENTATION_NORMAL)
         val image = requireNotNull(BitmapFactory.decodeByteArray(buf, 0, count, opts)) { "Cannot decode image." }
         val swap = orientation in ExifInterface.ORIENTATION_TRANSPOSE..ExifInterface.ORIENTATION_ROTATE_270
-        val width = if (lab) edge else if (swap) image.height else image.width
-        val height = if (lab) edge else if (swap) image.width else image.height
-        val scale = if (lab) edge.toFloat() / minOf(image.width, image.height) else 1f
+        val sourceWidth = if (swap) image.height else image.width
+        val sourceHeight = if (swap) image.width else image.height
+        val width = crop?.width ?: sourceWidth
+        val height = crop?.height ?: sourceHeight
+        val scale = maxOf(width.toFloat() / sourceWidth, height.toFloat() / sourceHeight)
         val transform = Matrix().apply {
             setTranslate(-image.width / 2f, -image.height / 2f)
             when (orientation) {
@@ -76,7 +76,7 @@ private class EncodedPhoto : ByteArrayOutputStream() {
     }
 }
 
-internal suspend fun Context.photo(uri: Uri?, lab: Boolean = true): Bitmap {
+internal suspend fun Context.photo(uri: Uri?, crop: MediaInput.RGB? = MediaInput.RGB(224, 224)): Bitmap {
     val data = EncodedPhoto()
     val input = if (uri == null) assets.open("chelsea.png") else requireNotNull(contentResolver.openInputStream(uri))
     input.use {
@@ -89,7 +89,7 @@ internal suspend fun Context.photo(uri: Uri?, lab: Boolean = true): Bitmap {
             data.write(buffer, 0, n)
         }
     }
-    return data.decode(lab)
+    return data.decode(crop)
 }
 
 internal fun Bitmap.input(): Tensor {
@@ -179,7 +179,7 @@ internal fun PhotoLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
         start {
             result = null
             result = withContext(Dispatchers.IO) {
-                val bitmap = context.photo(uri, lab = false)
+                val bitmap = context.photo(uri, crop = null)
                 ensureActive()
                 context.withClassifier(source, host) { it.predict(bitmap) }
             }
@@ -296,7 +296,7 @@ internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolea
         result = null
         mode = 0
         val prediction = withContext(Dispatchers.IO) {
-            segment(context.photo(uri, lab = false), source, host)
+            segment(context.photo(uri, crop = null), source, host)
         }
         if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) result = prediction
     }

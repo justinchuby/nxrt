@@ -41,15 +41,15 @@ struct Photo: Transferable {
     try self.init(image)
   }
 
-  init(_ image: CGImage, lab: Bool = false) throws {
-    let w = lab ? 224 : image.width, h = lab ? 224 : image.height
+  init(_ image: CGImage, crop: (width: Int, height: Int)? = nil) throws {
+    let w = crop?.width ?? image.width, h = crop?.height ?? image.height
     let count = w * h
     guard let space = CGColorSpace(name: CGColorSpace.sRGB),
           let ctx = CGContext(data: nil, width: w, height: h, bitsPerComponent: 8,
                               bytesPerRow: w * 4, space: space,
                               bitmapInfo: CGBitmapInfo.byteOrder32Big.rawValue | CGImageAlphaInfo.premultipliedLast.rawValue),
           let data = ctx.data else { throw PhotoError.image }
-    let scale = lab ? CGFloat(w) / CGFloat(min(image.width, image.height)) : 1
+    let scale = max(CGFloat(w) / CGFloat(image.width), CGFloat(h) / CGFloat(image.height))
     let width = CGFloat(image.width) * scale, height = CGFloat(image.height) * scale
     ctx.setFillColor(gray: 0, alpha: 1)
     ctx.fill(CGRect(x: 0, y: 0, width: w, height: h))
@@ -66,9 +66,9 @@ struct Photo: Transferable {
     rgb = Tensor(dataType: 2, shape: [1, Int64(h), Int64(w), 3], bytes: pixels)
   }
 
-  static func load(_ item: PhotosPickerItem?) async throws -> Photo {
+  static func load(_ item: PhotosPickerItem?, width: Int = 224, height: Int = 224) async throws -> Photo {
     let original = try await source(item)
-    return try Photo(original.preview, lab: true)
+    return try Photo(original.preview, crop: (width, height))
   }
 
   static func source(_ item: PhotosPickerItem?) async throws -> Photo {

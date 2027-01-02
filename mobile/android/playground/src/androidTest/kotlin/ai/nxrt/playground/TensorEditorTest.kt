@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.Model
 import ai.nxrt.Session
 import ai.nxrt.inputPayloadChange
 import ai.nxrt.tensorPayload
@@ -67,6 +68,54 @@ class TensorEditorTest {
             check(signature.tensorPayload(includeInitializers = true).inputs.first().bytes == 4L)
         } finally {
             file.delete()
+        }
+    }
+
+    @Test fun attachmentBounds() {
+        val clip = Model.Port("float32", listOf(Model.Dimension.Fixed(1), Model.Dimension.Symbol("samples")), false)
+        val huge = Model.Port("uint8", listOf(1L, 4096L, 4096L, 3L).map { Model.Dimension.Fixed(it) }, false)
+        check(MediaInput.forPort(huge) == null)
+        val form = WorkflowForm(Model.TensorPorts(mapOf("a" to clip, "b" to clip), emptyMap()))
+        val first = ai.nxrt.Tensor(1, longArrayOf(1, 2), ByteArray(8))
+        val second = ai.nxrt.Tensor(1, longArrayOf(1, 1), ByteArray(4))
+        check(runCatching { form.bindings(mapOf("a" to first, "b" to second)) }.isFailure)
+        val large = ai.nxrt.Tensor(1, longArrayOf(1, 500001), ByteArray(0))
+        check(runCatching { form.bindings(mapOf("a" to large, "b" to large)) }.isFailure)
+        val input = form.feeds(emptyMap(), mapOf(WorkflowForm.Axis("samples") to "2"), mapOf("a" to first))
+        check(input["a"] === first && "b" !in input)
+    }
+
+    @Test fun workflowMedia() = kotlinx.coroutines.runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("media").toFile()
+        try {
+            runner.context.assets.open("graphless.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            ai.nxrt.Model.withInspected(root.absolutePath) { owner ->
+                val ports = checkNotNull(owner.descriptors.single { it.entry == "media" }.tensors)
+                val form = WorkflowForm(ports)
+                val format = MediaInput.forPort(ports.inputs.getValue("pixels"))
+                check(format is MediaInput.RGB && format.width == 160 && format.height == 96)
+                val photo = runner.targetContext.photo(null, format).input()
+                val pixels = mapOf("pixels" to photo)
+                val model = owner.prepareTensors(entry = "media")
+                val first = form.feeds(mapOf("pixels" to "ignored"), emptyMap(), pixels)
+                val preview = model.run(first, listOf("preview", "wave"))
+                check(preview.getValue("preview").data.contentEquals(photo.data))
+                check(MediaInput.forPort(ports.inputs.getValue("audio")) == MediaInput.Waveform)
+                val pcm = runner.targetContext.waveform(null)
+                val both = pixels + ("audio" to pcm)
+                check(runCatching { form.bindings(mapOf("pixels" to pcm)) }.isFailure)
+                check(runCatching { form.feeds(emptyMap(), mapOf(WorkflowForm.Axis("samples") to "2"), both) }.isFailure)
+                val second = form.feeds(emptyMap(), form.bindings(both), both)
+                check(second.getValue("mask").shape.contentEquals(pcm.shape))
+                val wave = model.run(second, listOf("preview", "wave"))
+                check(wave.getValue("preview").data.contentEquals(photo.data))
+                check(wave.getValue("wave").data.contentEquals(pcm.data))
+            }
+        } finally {
+            root.deleteRecursively()
         }
     }
 

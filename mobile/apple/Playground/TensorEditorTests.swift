@@ -24,6 +24,38 @@ final class TensorEditorTests: XCTestCase {
     XCTAssertEqual(image.picture?.1, 1)
   }
 
+  func testWorkflowMedia() async throws {
+    let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "graphless", withExtension: "json"))
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: source, to: root.appendingPathComponent("inference_metadata.json"))
+    try await Model.withInspected(root) { owner in
+      let ports = try XCTUnwrap(owner.descriptors.first { $0.entry == "media" }?.tensors)
+      let form = WorkflowForm(ports: ports)
+      let format = MediaFormat(try XCTUnwrap(ports.inputs["pixels"]))
+      guard case .rgb(let w, let h) = format else { return XCTFail("Missing RGB picker") }
+      XCTAssertEqual(w, 160)
+      XCTAssertEqual(h, 96)
+      let photo = try await Photo.load(nil, width: w, height: h)
+      let pixels = ["pixels": photo.rgb]
+      let model = try await owner.prepareTensors(entry: "media")
+      let first = try form.feeds(["pixels": "ignored"], [:], media: pixels)
+      let preview = try await model.run(first, outputs: ["preview", "wave"])
+      XCTAssertEqual(preview["preview"]?.bytes, photo.rgb.bytes)
+      XCTAssertEqual(MediaFormat(try XCTUnwrap(ports.inputs["audio"])), .waveform)
+      let pcm = try Speech.waveform(Speech.resource("brother.wav"))
+      let both = ["audio": pcm, "pixels": photo.rgb]
+      XCTAssertThrowsError(try form.bindings(["pixels": pcm]))
+      XCTAssertThrowsError(try form.feeds([:], [.symbol("samples"): "2"], media: both))
+      let second = try form.feeds([:], form.bindings(both), media: both)
+      XCTAssertEqual(second["mask"]?.shape, pcm.shape)
+      let wave = try await model.run(second, outputs: ["preview", "wave"])
+      XCTAssertEqual(wave["preview"]?.bytes, photo.rgb.bytes)
+      XCTAssertEqual(wave["wave"]?.bytes, pcm.bytes)
+    }
+  }
+
   func testGraphlessWorkflow() async throws {
     let source = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "graphless", withExtension: "json"))
     let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
@@ -65,6 +97,26 @@ final class TensorEditorTests: XCTestCase {
         XCTAssertEqual(output.bytes, input.bytes)
       }
     }
+  }
+
+  func testAttachmentBounds() throws {
+    let source = #"""
+    {"inputs":{
+      "a":{"dtype":"float32","shape":[1,"samples"],"required":false},
+      "b":{"dtype":"float32","shape":[1,"samples"],"required":false},
+      "huge":{"dtype":"uint8","shape":[1,4096,4096,3],"required":false}
+    },"outputs":{}}
+    """#
+    let form = WorkflowForm(ports: try JSONDecoder().decode(Model.Descriptor.TensorPorts.self, from: Data(source.utf8)))
+    XCTAssertNil(MediaFormat(try XCTUnwrap(form.ports.inputs["huge"])))
+    let first = Tensor([1, 2], shape: [1, 2])
+    let second = Tensor([1], shape: [1, 1])
+    XCTAssertThrowsError(try form.bindings(["a": first, "b": second]))
+    let large = Tensor(dataType: 1, shape: [1, 500001], bytes: Data())
+    XCTAssertThrowsError(try form.bindings(["a": large, "b": large]))
+    let input = try form.feeds([:], [.symbol("samples"): "2"], media: ["a": first])
+    XCTAssertEqual(input["a"]?.bytes, first.bytes)
+    XCTAssertNil(input["b"])
   }
 
   func testWorkflowInputs() throws {
