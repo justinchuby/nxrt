@@ -1,7 +1,7 @@
 use super::*;
 
-/// Split-K single-query sparse-indexed decode attention reading only the
-/// deduplicated ascending key indices `unique_keys[0..counts[0].x]`, bypassing
+/// Split-K sparse-indexed decode attention reading only the
+/// deduplicated ascending key indices `unique_keys[q, 0..counts[q].x]`, bypassing
 /// any O(ctx) boolean visibility mask.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_softmax_value_decode_sparse_indexed(
@@ -16,8 +16,13 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     flat_value: Option<([i32; 4], super::super::FlatCache)>,
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
-    let [_, heads, _, depth] = query.shape();
-    let (query_port, read_query) = decode_query(query)?;
+    let [_, heads, queries, depth] = query.shape();
+    let rows = heads * queries;
+    let (query_port, read_query) = if queries == 1 {
+        decode_query(query)?
+    } else {
+        (query, "args.query.Read(qpos, y, d, 0)")
+    };
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
@@ -65,7 +70,7 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
   ucl::SyncThreads<WorkGroup, Local>();
   if (vg == 0 && vl < {v_slices}) {{
     float4 merged = acc + v_merge[vl];
-    args.partial_out.Write(merged, split_id, y, vl, 0);
+    args.partial_out.Write(merged, split_id, row, vl, 0);
   }}"#
         )
     } else if v_groups > 2 {
@@ -78,14 +83,14 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     ucl::SyncThreads<WorkGroup, Local>();
   }}
   if (vg == 0 && vl < {v_slices}) {{
-    args.partial_out.Write(acc, split_id, y, vl, 0);
+    args.partial_out.Write(acc, split_id, row, vl, 0);
   }}"#
         )
     } else {
         format!(
             r#"
   if (vl < {v_slices}) {{
-    args.partial_out.Write(acc, split_id, y, vl, 0);
+    args.partial_out.Write(acc, split_id, row, vl, 0);
   }}"#
         )
     };
@@ -95,7 +100,9 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
 MAIN_FUNCTION($0) {{
 {q_sh_decl}{v_merge_decl}  threadgroup float tile_scores[16];
   threadgroup int tile_tokens[16];
-  int y = ucl::GetGlobalId<1>();
+  int row = ucl::GetGlobalId<1>();
+  int y = row / {queries};
+  int qpos = row % {queries};
   int split_id = ucl::GetGroupId<0>();
   int slice = ucl::GetLocalId<0>();
   int sg = slice >> 5;
@@ -104,17 +111,17 @@ MAIN_FUNCTION($0) {{
   int vl = slice % {v_group_size};
   int value_head = y / {head_group};
 
-  int n_keys = args.counts.Read(0, 0, 0, 0).x;
+  int n_keys = args.counts.Read(qpos, 0, 0, 0).x;
   int per_split = (n_keys + {splits} - 1) / {splits};
   int u_start = split_id * per_split;
   int u_end = min(u_start + per_split, n_keys);
 
   if (u_start >= u_end) {{
     if (vg == 0 && vl < {v_slices}) {{
-      args.partial_out.Write(ucl::Init<float4>(0.0f), split_id, y, vl, 0);
+      args.partial_out.Write(ucl::Init<float4>(0.0f), split_id, row, vl, 0);
     }}
     if (slice == 0) {{
-      args.partial_ml.Write(float4({negative_infinity}, 0.0f, 0.0f, 0.0f), split_id, y, 0, 0);
+      args.partial_ml.Write(float4({negative_infinity}, 0.0f, 0.0f, 0.0f), split_id, row, 0, 0);
     }}
     return;
   }}
@@ -130,7 +137,7 @@ MAIN_FUNCTION($0) {{
     int tile_len = min(16, u_end - u0);
     if (slice < tile_len) {{
       int u = u0 + slice;
-      tile_tokens[slice] = args.unique_keys.Read(0, 0, u >> 2)[u & 3];
+      tile_tokens[slice] = args.unique_keys.Read(qpos, 0, u >> 2)[u & 3];
     }}
     ucl::SyncThreads<WorkGroup, Local>();
 
@@ -198,14 +205,14 @@ MAIN_FUNCTION($0) {{
 {v_merge_code}
   if (slice == 0) {{
     float4 ml = float4(m_cur, l_cur, has_nan != 0 ? nan_val : (any_cur != 0 ? 1.0f : 0.0f), has_nan != 0 ? 1.0f : 0.0f);
-    args.partial_ml.Write(ml, split_id, y, 0, 0);
+    args.partial_ml.Write(ml, split_id, row, 0, 0);
   }}
 }}
 "#
     );
 
-    let partial_out_desc = Tensor::new([1, heads, splits as i32, width], Scalar::F32)?;
-    let partial_ml_desc = Tensor::new([1, heads, splits as i32, 4], Scalar::F32)?;
+    let partial_out_desc = Tensor::new([1, rows, splits as i32, width], Scalar::F32)?;
+    let partial_ml_desc = Tensor::new([1, rows, splits as i32, 4], Scalar::F32)?;
     let split_outputs = unsafe {
         builder.shader(
             &split_source,
@@ -220,7 +227,7 @@ MAIN_FUNCTION($0) {{
                 (c"partial_out", partial_out_desc),
                 (c"partial_ml", partial_ml_desc),
             ],
-            Some([(wg_threads * splits) as u32, heads as u32, 1]),
+            Some([(wg_threads * splits) as u32, rows as u32, 1]),
             Some([wg_threads as u32, 1, 1]),
         )?
     };
@@ -231,7 +238,9 @@ MAIN_FUNCTION($0) {{
         r#"
 MAIN_FUNCTION($0) {{
   int vl = ucl::GetLocalId<0>();
-  int y = ucl::GetGlobalId<1>();
+  int row = ucl::GetGlobalId<1>();
+  int y = row / {queries};
+  int qpos = row % {queries};
   if (vl >= {v_slices}) return;
 
   float m_global = {negative_infinity};
@@ -239,7 +248,7 @@ MAIN_FUNCTION($0) {{
   int any_nan = 0;
   float nan_val = 0.0f;
   for (int sp = 0; sp < {splits}; ++sp) {{
-    float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+    float4 ml = args.partial_ml.Read(sp, row, 0, 0);
     if (ml.w != 0.0f) {{
       any_nan = 1;
       nan_val = ml.z;
@@ -257,18 +266,18 @@ MAIN_FUNCTION($0) {{
     bool m_global_inf = ucl::Reinterpret<float, uint>(m_global) == 0x7f800000u;
     float l_global = 0.0f;
     for (int sp = 0; sp < {splits}; ++sp) {{
-      float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+      float4 ml = args.partial_ml.Read(sp, row, 0, 0);
       if (ml.z != 0.0f) {{
         float w = m_global_inf ? (ml.x == m_global ? 1.0f : 0.0f) : exp(ml.x - m_global);
         l_global += ml.y * w;
         if (w != 0.0f) {{
-          out_val = fma(float4(w), args.partial_out.Read(sp, y, vl, 0), out_val);
+          out_val = fma(float4(w), args.partial_out.Read(sp, row, vl, 0), out_val);
         }}
       }}
     }}
     out_val /= l_global;
   }}
-  args.output.Write(out_val, 0, y, vl, 0);
+  args.output.Write(out_val, qpos, y, vl, 0);
 }}
 "#
     );
@@ -276,8 +285,11 @@ MAIN_FUNCTION($0) {{
         builder.shader(
             &reduce_source,
             &[(c"partial_out", partial_out), (c"partial_ml", partial_ml)],
-            &[(c"output", Tensor::new([1, heads, 1, width], Scalar::F32)?)],
-            Some([v_group_size as u32, heads as u32, 1]),
+            &[(
+                c"output",
+                Tensor::new([1, heads, queries, width], Scalar::F32)?,
+            )],
+            Some([v_group_size as u32, rows as u32, 1]),
             Some([v_group_size as u32, 1, 1]),
         )?
     };

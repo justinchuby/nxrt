@@ -2526,3 +2526,49 @@ The ordinary two-step runs matched IDs and publication boundaries
 across all six pairs of 96-token requests. Median rates rose from
 101.77 to 159.82 tok/s with reasoning high and from 102.26 to 158.94
 with reasoning off. These are short prompts with spare capacity.
+
+### Sparse verification with per-row split-K
+
+Repeat the preceding Python benchmark at 4,096 input tokens, 128
+generated tokens and capacity 4,224. Use the same corpus and prefix
+with the longer token cut. The UTF-8 prompt SHA-256 is
+`f982be5b93c00128ebcb1a8365be89b3d9bf42d4dcb349a4ddc75c0202a9b90d`.
+The target now has ten sparse indexed Attention layers per forward.
+The Metal diagnostic `drift-sparse-indexed-attention` reports 20
+instances in the two-step graph. Tuning the contiguous prefix kernel
+cannot explain differences in this workload.
+
+At 34ad30b86, the single-step and two-step outputs agreed. Both
+fixed depth one and adaptive depth three first differed from ordinary
+at output 49 and agreed with each other across 128 tokens. The verifier
+used the sparse prefill reduction for multiple queries, while ordinary
+decode split the unique keys into 16 groups. Apply that same grouping
+to each of up to four rows, with separate counts and key lists.
+
+The rates below use four warm requests per configuration. Each hash
+prefix is SHA-256 over 128 little-endian u32 token IDs. Acceptance
+counts are per request.
+
+| Mode | Accepted / proposed | Verify calls | tok/s | First ms | Last ms | Output |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| Ordinary two-step | — | — | 97.81 | 1785.98 | 3085.86 | 6511de0364 |
+| Adaptive MTP before | 71 / 128 | 54 | 80.88 | 2208.36 | 3776.77 | 84dbc5d14a |
+| Adaptive MTP per-row | 74 / 133 | 53 | 94.51 | 2291.33 | 3607.70 | 6511de0364 |
+
+The different continuations change proposal acceptance, so these are
+end-to-end observations. Ordinary decode remained faster for this
+prompt. The matching output establishes parity for this case only.
+
+For comparison, on the 1,024-token input set `NXRT_SPEC_DYNAMIC_K=0`
+and keep the device loop limit at three. Fixed depths one, two and
+three measured 131.62, 174.86 and 185.95 tok/s over six requests each,
+with 68, 52 and 41 verifications. Depth one varied widely, from 100
+to 147 tok/s. Adaptive depth three used 45 verifications for 177.04
+tok/s. All returned the same 128 IDs (7048bdfbe7). This single greedy
+continuation does not justify pinning a global depth.
+
+The 4,096-token depth-one check used two warm requests per build.
+With the same fixed configuration it moved from 71.37 to 116.76 tok/s
+and from 75 to 71 verification calls. Output changed from 84dbc5d14a
+to 6511de0364. Time to last token fell from 3,943 to 3,290 ms, still
+longer than ordinary two-step including prefill.

@@ -711,7 +711,9 @@ MAIN_FUNCTION($0) {
         let key_layout = flat_key.map(|storage| ([1, kh, keys, depth], storage));
         let value_layout = flat_value.map(|storage| ([1, kh, keys, vd], storage));
         let scale_f32 = f32::from_bits(scale as u32);
-        let mut output = if queries == 1 {
+        // Use the same per-row reduction for short verification windows
+        // as for standalone decode. Each split addresses one (head, row).
+        let mut output = if queries <= 4 && qh.checked_mul(queries).is_some() {
             lowering::score_softmax_value_decode_sparse_indexed(
                 builder,
                 query,
