@@ -17,7 +17,8 @@ CONTROLS = {
     "ResizeConv": (2, {"DriftResizeConv"}),
     "TokenMajorConv": (6, {"DriftTokenMajorConv"}),
     "PackedRhsScores": (1, {"DriftPackedRhsMatMul"}),
-    "SparseAttention": (2, {"DriftSparseIndices", "IndexVisibility"}),
+    # 25 direct index cases and three group widths at two row counts.
+    "SparseAttention": (25 + 3 * 2, {"DriftSparseIndices", "IndexVisibility"}),
     # Five shapes and two limited replays per format plus four sliced
     # activation cases for each of four row counts.
     "StreamTail": (7 * 3 + 4 * 4, {"DriftStreamTail"}),
@@ -28,7 +29,7 @@ CONTROLS = {
     ),
     "SharedDown": (1, {"DriftGroupedSharedDown"}),
     "StreamProjectionSlices": (4, {"StreamProjectionSlices"}),
-    "RoutedExpert": (6, {"DriftRouterGrouped"}),
+    "RoutedExpert": (7, {"DriftRouterGrouped"}),
     "NormalizedRouter": (4, {"DriftRouter"}),
     "Writeback": (4, {"DriftWritebackRms"}),
 }

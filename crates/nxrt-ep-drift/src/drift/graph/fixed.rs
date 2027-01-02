@@ -122,7 +122,13 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
                         | ("Add" | "Max" | "Mul", 0 | 1)
                 );
             }
-            "SparseAttention" => return source.op_type == "Unsqueeze" && slot == 1,
+            "SparseAttention" => {
+                return slot == 1
+                    && matches!(
+                        source.op_type.as_str(),
+                        "Unsqueeze" | "Reshape" | "Max" | "Mul" | "Add"
+                    );
+            }
             "RoutedExpert" | "SharedDown" | "NormalizedRouter" => {
                 return matches!(
                     (source.op_type.as_str(), slot),

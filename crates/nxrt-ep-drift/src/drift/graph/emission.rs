@@ -112,9 +112,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Spatial(op) => self.spatial(*op),
                     fixed::Kernel::State(op) => self.recurrence(call, op.spec, Some(*op)),
                     fixed::Kernel::Conv(op) => self.state_conv(call, *op),
-                    fixed::Kernel::Sparse(op) => {
-                        self.attention(call, op.spec, Some((op.indices, op.width)))
-                    }
+                    fixed::Kernel::Sparse(op) => self.attention(call, op.spec, Some(op.source)),
                     fixed::Kernel::Expert(op) => self.routed_expert(*op),
                     fixed::Kernel::Tail(op) => self.stream_tail(call, op),
                     fixed::Kernel::Slices(op) => self.projection_slices(op),

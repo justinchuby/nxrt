@@ -18,16 +18,28 @@ pub(in crate::drift::graph) fn header(g: &Graph, n: &Node) -> bool {
 }
 pub(in crate::drift::graph) struct Sparse {
     pub spec: crate::attention::AttentionSpec,
+    pub source: SparseSource,
+}
+#[derive(Clone, Copy)]
+pub(in crate::drift::graph) struct SparseSource {
+    pub grouped: Option<(ValueId, usize)>,
     pub indices: ValueId,
     pub width: usize,
 }
 impl Sparse {
-    pub(in crate::drift::graph) fn call(n: &Node, indices: ValueId, width: usize) -> Node {
+    pub(in crate::drift::graph) fn call(n: &Node, source: SparseSource) -> Node {
         let mut inputs = n.inputs()[..4].to_vec();
-        inputs[3] = Some(indices);
+        inputs[3] = Some(source.indices);
+        if let Some((tail, _)) = source.grouped {
+            inputs.push(Some(tail));
+        }
         let mut call = private(n, "SparseAttention").with_inputs(inputs);
         call.attributes
-            .insert("key_count".into(), Attribute::Int(width as i64));
+            .insert("key_count".into(), Attribute::Int(source.width as i64));
+        if let Some((_, size)) = source.grouped {
+            call.attributes
+                .insert("group_size".into(), Attribute::Int(size as i64));
+        }
         call
     }
 }
@@ -35,7 +47,9 @@ impl Operator<'_> for Sparse {
     fn decode(g: &Graph, n: &Node) -> Option<Self> {
         if !header(g, n)
             || n.op_type != "SparseAttention"
-            || n.inputs().len() != 4
+            || !matches!(n.inputs().len(), 4 | 5)
+            || n.inputs().iter().any(Option::is_none)
+            || (n.inputs().len() == 5) != n.attr("group_size").is_some()
             || n.outputs().len() != 1
         {
             return None;
@@ -55,8 +69,23 @@ impl Operator<'_> for Sparse {
         {
             return None;
         }
+        let grouped = if n.inputs().len() == 5 {
+            let size = usize::try_from(parent.attributes.remove("group_size")?.as_int()?).ok()?;
+            let tail = n.inputs()[4]?;
+            let [1, r, len] = *logical_shape(g, tail).ok()?.as_slice() else {
+                return None;
+            };
+            if r != rows || g.value(tail).dtype() != DataType::Int64 {
+                return None;
+            }
+            crate::drift::visibility::grouped_count(count, size, len, width)?;
+            parent = parent.with_inputs(n.inputs()[..4].to_vec());
+            Some((tail, size))
+        } else {
+            None
+        };
         let spec = crate::attention::AttentionSpec::parse(&parent, 29)?;
-        let mut shapes = n
+        let mut shapes = parent
             .input_values()
             .map(|v| logical_shape(g, v))
             .collect::<Result<Vec<_>>>()
@@ -65,8 +94,11 @@ impl Operator<'_> for Sparse {
         spec.supports_sparse_indexed(&shapes, rows, width)
             .then_some(Self {
                 spec,
-                indices,
-                width,
+                source: SparseSource {
+                    indices,
+                    width,
+                    grouped,
+                },
             })
     }
 }

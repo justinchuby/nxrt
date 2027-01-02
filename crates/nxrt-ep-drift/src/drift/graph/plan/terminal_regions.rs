@@ -10,7 +10,7 @@ pub(super) struct Candidates {
     pub(super) fused_ngram_hashes: HashMap<NodeId, fixed::NgramIndex>,
     pub(super) scatter_pairs: HashMap<NodeId, fixed::ElementsPair>,
     pub(super) tensor_scatter_pairs: HashMap<NodeId, fixed::TensorPair>,
-    pub(super) sparse_attention_indices: HashMap<NodeId, (ValueId, usize)>,
+    pub(super) sparse_attention_indices: HashMap<NodeId, fixed::compound::SparseSource>,
     pub(super) flat_pairs: HashMap<NodeId, fixed::Dense>,
     pub(super) split_gates: HashMap<NodeId, math29::split::Gate>,
     pub(super) biased_projections: HashMap<NodeId, fixed::Rounded>,
@@ -222,20 +222,39 @@ impl Discovery<'_> {
                     continue;
                 };
                 if spec.supports_sparse_indexed(&attn_shapes, *v_rows, *width) {
+                    let grouped = grouped_source(graph, src_indices, *s_rows, *count, *width)
+                        .filter(|(_, members)| {
+                            members.iter().all(|id| {
+                                !self.layout.skipped_views.contains(id)
+                                    && graph
+                                        .node(*id)
+                                        .output_values()
+                                        .all(|v| self.layout.selection.private_edge(v))
+                            })
+                        });
+                    let extra = grouped
+                        .iter()
+                        .flat_map(|(_, members)| members.iter().copied());
                     if !admit!(
                         DriftSparseIndices,
                         api,
                         self.layout.selection,
                         self.layout.skipped_views,
                         attn_id,
-                        [vis_id, unsq_id]
+                        [vis_id, unsq_id].into_iter().chain(extra)
                     ) {
                         continue;
                     }
-
+                    let source = grouped.map(|(source, _)| source).unwrap_or(
+                        fixed::compound::SparseSource {
+                            indices: src_indices,
+                            width: *width,
+                            grouped: None,
+                        },
+                    );
                     self.terminal
                         .sparse_attention_indices
-                        .insert(attn_id, (src_indices, *width));
+                        .insert(attn_id, source);
                 }
             }
             if graph_timer().is_some() && !self.terminal.sparse_attention_indices.is_empty() {
@@ -361,4 +380,78 @@ impl Discovery<'_> {
         }
         Ok(())
     }
+}
+
+// Recognize a closed expansion of consecutive keys plus a dynamic tail.
+// Keep the original sparse path when any intermediate escapes the region.
+fn grouped_source(
+    g: &Graph,
+    output: ValueId,
+    rows: usize,
+    count: usize,
+    width: usize,
+) -> Option<(fixed::compound::SparseSource, [NodeId; 6])> {
+    let step = |v: ValueId, op: &str| {
+        let id = g.value(v).producer()?;
+        let n = g.node(id);
+        let [Some(x), Some(y)] = *n.inputs() else {
+            return None;
+        };
+        (n.is_default_domain()
+            && n.op_type == op
+            && n.overload.is_empty()
+            && !n.has_runtime_artifact()
+            && g.effective_opset(n) == Some(29)
+            && n.outputs() == [Some(v)]
+            && n.attributes.len() == usize::from(op == "Concat")
+            && nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, n)
+            && [v, x, y]
+                .into_iter()
+                .all(|a| g.value(a).dtype() == DataType::Int64))
+        .then_some((id, x, y))
+    };
+    let (concat, flat, tail) = step(output, "Concat")?;
+    let (reshape, clamped, _) = step(flat, "Reshape")?;
+    let (max, expanded, _) = step(clamped, "Max")?;
+    let (add, base, _) = step(expanded, "Add")?;
+    let (mul, single, _) = step(base, "Mul")?;
+    let (unsqueeze, indices, _) = step(single, "Unsqueeze")?;
+    let [1, r, k] = *logical_shape(g, indices).ok()?.as_slice() else {
+        return None;
+    };
+    let [1, t, len] = *logical_shape(g, tail).ok()?.as_slice() else {
+        return None;
+    };
+    let scalar = |id| views::constant_i64_tensor(g, g.node(id), 1, 0).ok();
+    let [factor] = *scalar(mul)?.as_slice() else {
+        return None;
+    };
+    let size = usize::try_from(factor).ok()?;
+    let total = crate::drift::visibility::grouped_count(k, size, len, width)?;
+    let extent = total - len;
+    let param = |id| views::constant_i64(g, g.node(id), 1).ok();
+    if r != rows
+        || t != rows
+        || total != count
+        || !matches!(g.node(concat).attr("axis")?.as_int()?, -1 | 2)
+        || param(unsqueeze)? != [-1]
+        || scalar(max)? != [-1]
+        || param(reshape)? != [0, 0, extent as i64]
+        || param(add)?.into_iter().ne(0..factor)
+        || logical_shape(g, flat).ok()? != [1, rows, extent]
+        || logical_shape(g, expanded).ok()? != [1, rows, k, size]
+        || logical_shape(g, clamped).ok()? != [1, rows, k, size]
+        || logical_shape(g, single).ok()? != [1, rows, k, 1]
+        || logical_shape(g, base).ok()? != [1, rows, k, 1]
+    {
+        return None;
+    }
+    Some((
+        fixed::compound::SparseSource {
+            indices,
+            width,
+            grouped: Some((tail, size)),
+        },
+        [concat, reshape, max, add, mul, unsqueeze],
+    ))
 }

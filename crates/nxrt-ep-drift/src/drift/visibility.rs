@@ -308,6 +308,24 @@ MAIN_FUNCTION($0) {{
     Ok((values.remove(0), limit))
 }
 
+// A power-of-two group fits in one bitmap word, including at a word boundary.
+pub(super) fn grouped_count(
+    groups: usize,
+    size: usize,
+    tail: usize,
+    width: usize,
+) -> Option<usize> {
+    let count = groups.checked_mul(size)?.checked_add(tail)?;
+    (groups > 0
+        && tail > 0
+        && (2..=32).contains(&size)
+        && size.is_power_of_two()
+        && (1..=MAX_THREADGROUP_WIDTH).contains(&width)
+        && width.div_ceil(32) <= count
+        && count <= MAX_COMPACT_COUNT)
+        .then_some(count)
+}
+
 /// Filter, sort ascending, and deduplicate `[1, 1, rows, 2 * count]` signed
 /// INT64 physical KV indices into compact `unique_keys: [1, 1, rows, aligned]`
 /// and per-row `counts: [1, 1, rows, 4]` without materializing an O(rows * ctx)
@@ -316,6 +334,7 @@ pub(super) fn emit_compact_indices(
     builder: &mut Builder,
     indices: &Value,
     width: usize,
+    grouped: Option<(&Value, usize)>,
 ) -> Result<(Value, Value)> {
     use super::builder::Scalar;
 
@@ -324,7 +343,47 @@ pub(super) fn emit_compact_indices(
             "compact index visibility requires paired INT64 rank rows",
         ));
     };
-    let count = (words_per_row / 2) as usize;
+    let groups = (words_per_row / 2) as usize;
+    let mut ports = vec![(c"indices", indices)];
+    let (count, keys, key_count, expand) = if let Some((tail, size)) = grouped {
+        let [1, 1, r, w] = tail.shape() else {
+            return Err(super::invalid(
+                "grouped visibility tail requires paired INT64 rows",
+            ));
+        };
+        let len = (w / 2) as usize;
+        let count = grouped_count(groups, size, len, width)
+            .filter(|_| r == rows && w % 2 == 0)
+            .ok_or_else(|| {
+                super::invalid(format!(
+                    "cannot compact {groups} groups of size {size} with tail {:?} into {rows} rows of {width} keys, check group alignment and bitmap limits",
+                    tail.shape()
+                ))
+            })?;
+        ports.push((c"tail", tail));
+        // Multiply both words modulo 2^64. Max(-1, key) has no effect on
+        // visibility. Clip a partial final group before emitting its bits.
+        let shift = size.trailing_zeros();
+        let expand = format!(
+            r#"
+  for (int slice = local; slice < args.indices.Slices(); slice += {THREADS}) {{
+    int4 ranks = args.indices.Read(row, 0, slice);
+    for (int i = 0; i < 2; ++i) {{
+      uint lo = uint(ranks[2 * i]);
+      uint hi = (uint(ranks[2 * i + 1]) << {shift}) | (lo >> {carry});
+      uint base = lo << {shift};
+      if (2 * slice + i < {groups} && hi == 0u && base < {width}u) {{
+        uint mask = 0xffffffffu >> (32u - min({size}u, {width}u - base));
+        atomic_fetch_or_explicit(&bits[base >> 5], mask << (base & 31u), memory_order_relaxed);
+      }}
+    }}
+  }}"#,
+            carry = 32 - shift
+        );
+        (count, "tail", len, expand)
+    } else {
+        (groups, "indices", groups, String::new())
+    };
     if rows <= 0
         || words_per_row % 2 != 0
         || !(1..=MAX_COMPACT_COUNT).contains(&count)
@@ -352,11 +411,12 @@ MAIN_FUNCTION($0) {{
     atomic_store_explicit(&bits[w], 0u, memory_order_relaxed);
   }}
   ucl::SyncThreads<WorkGroup, Local>();
-  for (int slice = local; slice < args.indices.Slices(); slice += {THREADS}) {{
-    int4 ranks = args.indices.Read(row, 0, slice);
+  {expand}
+  for (int slice = local; slice < args.{keys}.Slices(); slice += {THREADS}) {{
+    int4 ranks = args.{keys}.Read(row, 0, slice);
     for (int i = 0; i < 2; ++i) {{
       int key = ranks[2 * i];
-      if (2 * slice + i < {count} && ranks[2 * i + 1] == 0 && key >= 0 && key < {width}) {{
+      if (2 * slice + i < {key_count} && ranks[2 * i + 1] == 0 && key >= 0 && key < {width}) {{
         atomic_fetch_or_explicit(&bits[key >> 5], 1u << (key & 31), memory_order_relaxed);
       }}
     }}
@@ -505,7 +565,7 @@ MAIN_FUNCTION($0) {{
     let mut outputs = unsafe {
         builder.shader(
             &shader,
-            &[(c"indices", indices)],
+            &ports,
             &[(c"unique_keys", unique_desc), (c"counts", counts_desc)],
             Some([THREADS, rows as u32, 1]),
             Some([THREADS, 1, 1]),
@@ -514,4 +574,21 @@ MAIN_FUNCTION($0) {{
     let counts = outputs.pop().expect("compact visibility counts");
     let unique_keys = outputs.remove(0);
     Ok((unique_keys, counts))
+}
+
+#[test]
+fn grouped_bitmap_requires_aligned_groups_and_bounded_scan() {
+    assert_eq!(grouped_count(3, 32, 1, 97), Some(97));
+    for (n, size, tail, width) in [
+        (3, 3, 1, 97),
+        (3, 64, 1, 97),
+        (0, 4, 1, 97),
+        (3, 4, 0, 97),
+        (3, 4, 1, 417),
+        (128, 32, 1, 97),
+        (usize::MAX, 4, 1, 97),
+        (2047, 2, 1, 65537),
+    ] {
+        assert_eq!(grouped_count(n, size, tail, width), None);
+    }
 }

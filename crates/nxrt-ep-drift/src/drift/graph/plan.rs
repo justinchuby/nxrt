@@ -240,7 +240,20 @@ pub(in crate::drift) fn replay_standard(graph: &Graph, n: &Node) -> Option<()> {
             return (dims == logical_shape(graph, *out).ok()?).then_some(());
         }
         ("Cast", [Some(x)])
-            if graph.value(*x).dtype() == DataType::Bool
+            if (graph.value(*x).dtype() == DataType::Bool
+                || (version >= 19
+                    && matches!(
+                        graph.value(*x).dtype(),
+                        DataType::Float8E4M3FN | DataType::Float16
+                    )
+                    && !graph.uses(*out).is_empty()
+                    && graph.uses(*out).iter().all(|&(id, slot)| {
+                        matches!(slot, 1 | 2)
+                            && matches!(
+                                fixed::select(graph, graph.node(id)),
+                                Some(fixed::Kernel::Sparse(_))
+                            )
+                    })))
                 && crate::cast::cast_target(n, graph.effective_opset(n)?)
                     == Some(DataType::Float32) =>
         {
@@ -693,11 +706,11 @@ impl<'g> Discovery<'g> {
                 fixed::compound::Expert::call(self.layout.graph.node(id), None, Some(down)),
             );
         }
-        for (id, (indices, width)) in self.terminal.sparse_attention_indices.drain() {
+        for (id, source) in self.terminal.sparse_attention_indices.drain() {
             schedule.fixed(
                 &mut signatures,
                 id,
-                fixed::compound::Sparse::call(self.layout.graph.node(id), indices, width),
+                fixed::compound::Sparse::call(self.layout.graph.node(id), source),
             );
         }
         for (id, call) in self.terminal.resize_convs.drain() {

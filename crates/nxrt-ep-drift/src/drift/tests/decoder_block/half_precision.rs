@@ -19,11 +19,36 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
     check_sparse_indices(256, 16_384, 127, &[1, 4])
 }
 
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_grouped_sparse_attention_matches_expanded_indices() -> anyhow::Result<()> {
+    for size in [2, 4, 32] {
+        sparse_case(
+            if size == 4 { 128 } else { 100 },
+            3071,
+            (if size == 32 { 65 } else { 257 }) * size + 3,
+            &[1, 4],
+            Some(size),
+        )?;
+    }
+    Ok(())
+}
+
 fn check_sparse_indices(
     depth: usize,
     keys: usize,
     count: usize,
     windows: &[usize],
+) -> anyhow::Result<()> {
+    sparse_case(depth, keys, count, windows, None)
+}
+
+fn sparse_case(
+    depth: usize,
+    keys: usize,
+    count: usize,
+    windows: &[usize],
+    group_size: Option<usize>,
 ) -> anyhow::Result<()> {
     use nxrt_ep_api::float8_cast::{CastAttributes, Float8};
     use nxrt_ep_api::{DevicePtr, DevicePtrMut, TensorMut, TensorView};
@@ -65,7 +90,6 @@ fn check_sparse_indices(
         graph.add_input(q_id);
         graph.add_input(k_f8);
         graph.add_input(v_f8);
-        graph.add_input(idx_id);
 
         let add_i64_scalar = |g: &mut Graph, val: i64| {
             let id = g.create_value(DataType::Int64, static_shape([]));
@@ -79,6 +103,88 @@ fn check_sparse_indices(
             );
             id
         };
+        let input_len = group_size.map_or(count, |size| (count - 3) / size);
+        let mut host_groups = Vec::new();
+        let mut expanded_indices = Vec::new();
+        if let Some(size) = group_size {
+            graph.set_opset_import(String::new(), 29);
+            let mut tail = Vec::new();
+            for q in 0..queries {
+                for j in 0..input_len {
+                    let group = if q == 3 {
+                        -1
+                    } else {
+                        match j {
+                            0 => ((keys - 1) / size) as i64,
+                            1 => 1_i64 << 32,
+                            2 => 1_i64 << 30,
+                            3 => -2,
+                            _ => 1 + ((j + q) % 11) as i64,
+                        }
+                    };
+                    host_groups.push(group);
+                    expanded_indices
+                        .extend((0..size).map(|i| (group * size as i64 + i as i64).max(-1)));
+                }
+                let last = if q == 3 {
+                    [-1; 3]
+                } else {
+                    [keys as i64 - 1, -1, keys as i64 - 9]
+                };
+                tail.extend(last);
+                expanded_indices.extend(last);
+            }
+            let groups = graph.create_value(DataType::Int64, static_shape([1, queries, input_len]));
+            graph.add_input(groups);
+            let mut constant = |dims: Vec<usize>, data: Vec<i64>| {
+                let id = graph.create_value(DataType::Int64, static_shape(dims.clone()));
+                graph.set_initializer(
+                    id,
+                    WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                        DataType::Int64,
+                        dims,
+                        data.into_iter().flat_map(i64::to_le_bytes).collect(),
+                    ))),
+                );
+                id
+            };
+            let tail = constant(vec![1, queries, 3], tail);
+            let offsets = constant(vec![size], (0..size as i64).collect());
+            let axes = constant(vec![1], vec![-1]);
+            let dims = constant(vec![3], vec![0, 0, (count - 3) as i64]);
+            let factor = add_i64_scalar(&mut graph, size as i64);
+            let sentinel = add_i64_scalar(&mut graph, -1);
+            let mut x = groups;
+            for (i, (op, y, shape)) in [
+                ("Unsqueeze", axes, vec![1, queries, input_len, 1]),
+                ("Mul", factor, vec![1, queries, input_len, 1]),
+                ("Add", offsets, vec![1, queries, input_len, size]),
+                ("Max", sentinel, vec![1, queries, input_len, size]),
+                ("Reshape", dims, vec![1, queries, count - 3]),
+            ]
+            .into_iter()
+            .enumerate()
+            {
+                let out = graph.create_value(DataType::Int64, static_shape(shape));
+                graph.insert_node(Node::new(
+                    NodeId(20 + i as u32),
+                    op,
+                    vec![Some(x), Some(y)],
+                    vec![out],
+                ));
+                x = out;
+            }
+            let mut concat = Node::new(
+                NodeId(25),
+                "Concat",
+                vec![Some(x), Some(tail)],
+                vec![idx_id],
+            );
+            concat.attributes.insert("axis".into(), Attribute::Int(-1));
+            graph.insert_node(concat);
+        } else {
+            graph.add_input(idx_id);
+        }
         let zero = add_i64_scalar(&mut graph, 0);
         let width_c = add_i64_scalar(&mut graph, keys as i64);
         let last_c = add_i64_scalar(&mut graph, (keys - 1) as i64);
@@ -244,6 +350,12 @@ fn check_sparse_indices(
                 };
             }
         }
+        let feed = if group_size.is_some() {
+            host_idx = expanded_indices;
+            &host_groups
+        } else {
+            &host_idx
+        };
         #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
         let graph = crate::drift::graph::replay::planned_with_inputs(
             graph,
@@ -252,12 +364,22 @@ fn check_sparse_indices(
                 &float_bytes(&vq),
                 &vk,
                 &vv,
-                &host_idx
+                &feed
                     .iter()
                     .flat_map(|v| v.to_ne_bytes())
                     .collect::<Vec<_>>(),
             ],
         )?;
+        #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+        if let Some(size) = group_size {
+            assert!(
+                graph
+                    .nodes()
+                    .values()
+                    .any(|n| n.op_type == "SparseAttention"
+                        && n.attr("group_size").and_then(Attribute::as_int) == Some(size as i64))
+            );
+        }
         let kernel = crate::drift::graph::prepare(backend.primitive_api.clone(), &graph)?;
         let mut actual = vec![0.0f32; heads * queries * depth];
         kernel.execute(
@@ -299,10 +421,10 @@ fn check_sparse_indices(
                     cpu,
                 ),
                 TensorView::new(
-                    DevicePtr(host_idx.as_ptr().cast()),
+                    DevicePtr(feed.as_ptr().cast()),
                     DataType::Int64,
-                    &[1, queries, count],
-                    &[(queries * count) as i64, count as i64, 1],
+                    &[1, queries, input_len],
+                    &[(queries * input_len) as i64, input_len as i64, 1],
                     cpu,
                 ),
             ],
