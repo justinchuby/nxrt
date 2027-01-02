@@ -332,6 +332,73 @@ paired grid gave 154.69. Loading mixture coefficients before the
 expert reduction gave 155.15 and a three-row GPU median of 9.465 ms.
 All matched token IDs. Production kernels remain unchanged.
 
+## Quantize only the draft output projection
+
+On M5 Ultra, changing only the MTP sidecar's output matrix to Q8_0
+raised raw greedy throughput from about 191 to 210 tok/s. This is
+a different draft artifact. Keep the original BF16 sidecar as the
+baseline. The target, embedding, draft experts, sampling settings,
+runtime and Metal backend stay fixed. The runtime never converts a
+weight implicitly.
+
+Use the pinned GGUF files above and the 9a45ce233 CLI with the
+a95e77316 plugin. The benchmark helper accepts a trusted standalone
+little-endian GGUF, an unused destination on a filesystem supporting
+hard links and an optional BF16 matrix name. It writes 32 signed
+codes per block with a half scale. Codes use the unrounded FP32
+scale (block maximum magnitude divided by 127), rounding ties to
+even. Only the tensor type and subsequent offsets change in the
+header. The Q8_0 output matrix uses 540,344,320 bytes in place of
+1,017,118,720. Relative L2 error for this weight was 0.00557.
+
+```sh
+# MTP points to the original BF16 file. Use a new name for MTP_Q8.
+export MTP_Q8="$PWD/mtp-output-q8.gguf"
+uv run --python 3.12 scripts/benchmark_gguf_draft_q8.py "$MTP" "$MTP_Q8" --tensor output.weight
+uv run --python 3.12 scripts/test_benchmark_gguf_draft_q8.py
+shasum -a 256 "$MTP" "$MTP_Q8"
+```
+
+| Draft | SHA-256 |
+| --- | --- |
+| BF16 | `1897fef74c257e268b30741b90b53437ffeaaab75fc1b25edfb3aebbf67520b9` |
+| Q8_0 output | `0bbaec190dc4c126ab827584764b0d1f3f6afa00e8a6e70bc8fe44209a60b168` |
+
+Use the [comparison script](#reproduce-the-comparison) with only
+`("mtp", 3)` and the ordinary 96-token measurement window. Change
+`MTP` between processes. For greedy leave the seed sweep unset and
+use BF16, Q8_0, Q8_0, BF16 in that order. For each chat profile set
+`NXRT_DECODER_BENCH_SEEDS='[42,43,44,45,46,47,48,49,50,51,52,53]'`
+and compare BF16 then Q8_0. See the [96 warm Function samples](qwen4-draft-q8.csv).
+Each entry below is a median over 12 requests.
+
+| Profile | Projection | tok/s | First publication ms | Total ms |
+| --- | --- | ---: | ---: | ---: |
+| Greedy | BF16 | 191.61 | 49.30 | 545.11 |
+| Greedy | Q8_0 | 210.01 | 48.24 | 500.59 |
+| Greedy repeat | Q8_0 | 209.84 | 48.22 | 500.84 |
+| Greedy repeat | BF16 | 191.22 | 49.09 | 545.85 |
+| Thinking | BF16 | 151.88 | 108.18 | 733.80 |
+| Thinking | Q8_0 | 162.88 | 107.00 | 690.06 |
+| Non-thinking | BF16 | 137.74 | 109.75 | 798.71 |
+| Non-thinking | Q8_0 | 148.11 | 108.41 | 750.06 |
+
+All greedy IDs, publication sizes and counters matched, including
+64 of 86 proposals accepted over 30 verification calls. Within each
+draft, Function and Inline agreed for every case. Across draft types
+all 24 chat pairs improved throughput. Thinking accepted 656/1,133
+proposals with BF16 and 658/1,127 with Q8_0. Seeds 42 and 49 produced
+different token sequences. Non-thinking accepted 618/1,223 with
+both drafts and matched IDs and publication boundaries on every seed.
+These results cover one prompt per profile. They do not establish
+distributional equivalence or a general quality bound.
+
+Repeat the [separate GPU timing check](#separate-gpu-timing-check)
+with cap two and the device loop off. Across 96 single-row draft
+calls, GPU median and p95 fell from 1.340 and 1.379 ms to 0.893 and
+0.906 ms. The 48 three-row target verification calls took 9.471 and
+9.411 ms median respectively. The target computation is unchanged.
+
 ## Reproduce the comparison
 
 Build in a checkout of the revision above. Set `MODEL`, `MTP` and
