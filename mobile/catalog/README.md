@@ -339,10 +339,12 @@ quantized ONNX graph and tokenizer together. Both files must pass size and
 SHA-256 checks before publication and are rechecked before each generation.
 
 The [v3 program](workflows/tiny/inference_metadata.json) binds the tokenizer,
-mask, positions, logits and row limit. Both apps prepare the tensor program
-once and select its greedy `generate` interface. Swift uses `withTokens`
-and Kotlin collects `tokens` with prompt-inclusive snapshots. The `sample`
-interface offers seeded categorical sampling over the same graph.
+mask, positions, logits and row limit. Both apps list raw completion
+interfaces from `Model.generationChoices` in SDK order. This document offers
+greedy `generate` first and seeded categorical `sample` over the same graph.
+Changing the selection clears the previous text and timings. Each request
+rechecks the selection and prepares its declared program. Swift uses
+`withTokens` and Kotlin collects `tokens` with prompt-inclusive snapshots.
 Rust initializes empty tensor feedback, runs the full prompt once and
 then passes only the newest token with its mask and position. Greedy decoding stops at EOS (50256) or
 32 new tokens. Prompts are limited to 1024 UTF-8 bytes and 64 tokens.

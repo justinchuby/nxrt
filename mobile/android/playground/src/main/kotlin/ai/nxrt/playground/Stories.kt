@@ -9,6 +9,7 @@ import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.Text
+import androidx.compose.material3.TextButton
 import androidx.compose.runtime.*
 import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
@@ -22,19 +23,17 @@ internal class Stories(context: Context) {
         val prompt = (choice.maxRows - output + 1).coerceAtMost(Int.MAX_VALUE.toLong()).toInt()
     }
 
-    private suspend fun <T> withPlan(root: File, host: ai.nxrt.ConcurrencyLimiter,
-                                     body: suspend (Model, Plan) -> T): T = withContext(Dispatchers.IO) {
+    private suspend fun <T> withChoices(root: File, host: ai.nxrt.ConcurrencyLimiter,
+                                     body: suspend (Model, List<Model.GenerationChoice>) -> T): T = withContext(Dispatchers.IO) {
         Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { owner ->
-            // This demo requests greedy completion. A catalog can also offer sampling.
-            val choice = checkNotNull(owner.generationChoices.singleOrNull { it.name == "generate" }) {
-                "Expected one available generate interface."
-            }
-            body(owner, Plan(choice))
+            val choices = owner.generationChoices.filterNot { it.chat }
+            check(choices.isNotEmpty()) { "No raw completion interface available." }
+            body(owner, choices)
         }
     }
 
     suspend fun inspect(root: File, host: ai.nxrt.ConcurrencyLimiter) =
-        ModelStore.withLease(root) { withPlan(root, host) { _, plan -> plan } }
+        ModelStore.withLease(root) { withChoices(root, host) { _, choices -> choices } }
 
     private fun Context.pin(name: String) =
         HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 16_000_000)
@@ -42,11 +41,14 @@ internal class Stories(context: Context) {
     val model = context.pin("tiny.json")
     val tokenizer = context.pin("tiny_tokenizer.json")
 
-    suspend fun generate(root: File, host: ai.nxrt.ConcurrencyLimiter, prompt: String, update: (String) -> Unit): StreamTiming {
+    suspend fun generate(root: File, host: ai.nxrt.ConcurrencyLimiter, prompt: String,
+                         choice: Model.GenerationChoice, update: (String) -> Unit): StreamTiming {
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
-        withPlan(root, host) { owner, plan ->
+        withChoices(root, host) { owner, choices ->
+            check(choice in choices) { "Generation interface changed. Reopen the model." }
+            val plan = Plan(choice)
             val stream = owner.prepareTensors(entry = plan.choice.program).tokens(prompt, plan.choice.name,
                 plan.prompt, plan.output, outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
             timing.consume(stream, start, host, update)
@@ -75,18 +77,32 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
         return
     }
-    var plan by remember(root) { mutableStateOf<Stories.Plan?>(null) }
+    var choices by remember(root) { mutableStateOf(emptyList<Model.GenerationChoice>()) }
     var error by remember(root) { mutableStateOf<String?>(null) }
     LaunchedEffect(root) {
         try {
-            plan = stories.inspect(root, host)
+            choices = stories.inspect(root, host)
         } catch (e: CancellationException) {
             throw e
         } catch (e: Exception) {
             error = e.message ?: "Cannot inspect generation."
         }
     }
-    val limits = plan ?: run { Text(error ?: "Checking generation…"); return }
+    val first = choices.firstOrNull() ?: run { Text(error ?: "Checking generation…"); return }
+    var selected by remember(root, choices) { mutableStateOf(first) }
+    val limits = Stories.Plan(selected)
+    if (choices.size > 1) {
+        Text("Generation interface")
+        for (choice in choices) {
+            TextButton({
+                selected = choice
+                story = ""
+                timing = null
+            }, enabled = idle && choice != selected) {
+                Text(if (choice == selected) "✓ ${choice.name}" else choice.name)
+            }
+        }
+    }
     Text("Story limit · ${limits.choice.maxRows} rows")
     Text("TinyStories · up to ${limits.output} new tokens")
     OutlinedTextField(prompt, { updatePrompt(it); story = ""; timing = null }, label = { Text("Story prompt") }, enabled = idle)
@@ -95,7 +111,7 @@ internal fun StoryLab(stories: Stories, root: File, lifecycle: Lifecycle, idle: 
         start {
             story = ""
             timing = null
-            timing = stories.generate(root, host, input) { story = it }
+            timing = stories.generate(root, host, input, limits.choice) { story = it }
         }
     }, enabled = idle) { Text("Generate story") }
     if (story.isNotEmpty()) Text(story)

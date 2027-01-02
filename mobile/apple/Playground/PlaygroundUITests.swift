@@ -673,6 +673,16 @@ extension PlaygroundUITests {
     XCTAssertTrue(stats.label.contains("Prefill run"))
     XCTAssertTrue(stats.label.contains("Logical feedback · 35 rows · 143360 B"), stats.label)
     XCTAssertTrue(stats.label.contains("Token gap median"))
+    let picker = app.buttons["storyInterface"]
+    for _ in 0..<4 where !picker.exists || !picker.isHittable { app.swipeDown() }
+    picker.tap()
+    app.buttons["sample"].tap()
+    XCTAssertTrue(stats.waitForNonExistence(timeout: 5))
+    XCTAssertFalse(story.exists)
+    for _ in 0..<4 where !sample.exists || !sample.isHittable { app.swipeUp() }
+    sample.tap()
+    XCTAssertTrue(stats.waitForExistence(timeout: 45))
+    XCTAssertTrue(story.exists)
     let remove = app.buttons["Delete from Models"]
     for _ in 0..<6 where !remove.exists || !remove.isHittable { app.swipeUp() }
     remove.tap()

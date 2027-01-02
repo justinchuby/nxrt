@@ -2003,6 +2003,13 @@ Check for `OK (1 test)` in both runs. Reopen checks the exact installation,
 the Models entry, prediction 1 from the sample stroke and an empty library
 after confirmed deletion.
 
+Repeat the same procedure on an empty emulator for a two-file model.
+Replace `digitPhase` with `storyPhase` and `downloadAndRecognize` with
+`stories`. Reopen checks the installation ID, runs greedy completion,
+switches to the seeded sampling interface and runs again before deletion.
+On iOS, `testStories` exercises both interfaces in one launch with the
+network available.
+
 ### Check companion selection across Models and Explore
 
 On a fresh installation, run iOS `testStoryCompanions` or Android
