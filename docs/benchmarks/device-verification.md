@@ -3352,3 +3352,61 @@ shrank to 0.3% on repeat. The draft graph also uses the sparse shader
 and showed essentially unchanged time on repeat. Keep the original
 order. At 4K the target still exceeds 10 ms even though the short
 prompt meets that budget.
+
+### Read TopK scores from the sorted keys
+
+Repeat the 4K Python diagnostic from the workgroup order experiment
+on the 64-core M5 Ultra with Q4_K_M, BF16 MTP and the plugin built
+from `434abea24`. Keep the native backend fixed. For each plugin
+run six seven-token requests including warmup. The last large TopK
+selects 512 of 1,057 scores per row, including a constant suffix.
+Measure the range starting at 1,396 in the 1,457-dispatch graph.
+Report the two verifications separately because they have distinct
+timings. Each cell covers six calls, rounded to microseconds.
+
+| Build in run order | First verification µs | Second verification µs |
+| --- | ---: | ---: |
+| Prior control from the workgroup order experiment | 15 | 24 |
+| Sorted keys | 14 | 23 |
+| Rebuilt control | 15 | 24 |
+| Sorted keys repeat | 13.5 | 23 |
+
+The FP32 workgroup selection kernel already holds the ordered key
+for each selected value. Invert the ordering transform on that key
+to recover its original bits. A constant suffix uses the retained
+suffix key. Limit the binary search for the suffix insertion point
+to the requested ranks and skip the search when the last candidate
+there already sorts before or ties the suffix. This preserves the
+original index ordering on ties.
+
+The Metal payload test runs both directions against Rust
+`f32::total_cmp` and checks the value bits and index of every
+result. Include negative zero, infinities and NaNs. For a constant
+suffix also test prefix lengths 511, 512 and 513 with K = 512.
+
+For end-to-end runs restore the normal backend, disable tracing
+and use 128 greedy outputs. For ordinary decode use the alternating
+plugin protocol with loop limit two and four paired rounds after
+warmup. For MTP use adaptive depth, loop limit two, cap two, and
+two warm pairs of Function and Inline per plugin after warmup.
+
+Ordinary decode went from 120.02 to 120.51 tok/s. The median
+paired change was +0.075% with two wins in four rounds. Median
+first and last token times went from 1,782 and 2,836 ms to 1,796
+and 2,848 ms.
+MTP measured 147.65 → 146.19 tok/s with median first and last token
+times of 1,862 → 1,869 ms and 2,728 → 2,740 ms. The candidate ran
+first. Both plugins produced the same 128 IDs, publication boundaries
+and counters, including 69 accepted proposals of 104.
+
+For the 96-token chat profiles use cap three, loop limit three
+and seeds 42–44. Compare each with the unchanged plugin from
+the grouped head experiment. Tokens, publication boundaries and
+proposal counts matched for every seed. The earlier high and off
+medians were 134.84 and 131.07 tok/s. This run measured 149.28 and
+120.44 respectively. These were separate runs with substantial
+variation in both directions.
+Repeat off back to back with a fresh control and then the candidate.
+The medians were 131.10 and 131.64 tok/s with matching results.
+The measured gain is local to the ranking range. These data do
+not establish an end-to-end speedup.

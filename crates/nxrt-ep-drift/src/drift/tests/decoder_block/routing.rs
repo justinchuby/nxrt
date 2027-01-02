@@ -114,7 +114,7 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
     ];
     // Exercise both sides of the first subgroup boundary and the
     // transition to a second 1,024-element block with the same graph.
-    let prefixes = [0, 1, 31, 32, 33, 1024, 1025];
+    let prefixes = [0, 1, 31, 32, 33, 511, 512, 513, 1024, 1025];
     for ((channels, count, pad), prefix) in cases
         .into_iter()
         .map(|case| (case, None))

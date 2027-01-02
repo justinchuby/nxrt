@@ -1663,6 +1663,7 @@ fn workgroup_selection_source(
     threads: u32,
     constant_tail_start: Option<usize>,
 ) -> String {
+    let undo = if largest { "" } else { "^ 0xffffffffu" };
     let slots = (channels as u32).next_power_of_two();
     let invert = if largest { "" } else { "key = ~key;" };
     // Padded scores have a proven constant suffix. Compare raw bits to
@@ -1696,10 +1697,11 @@ fn workgroup_selection_source(
             );
             let read = format!(
                 r#"
-      int index;
-      if (rank < before_tail) index = indices[rank];
-      else if (rank < before_tail + {channels} - prefix) index = prefix + rank - before_tail;
-      else index = indices[rank - ({channels} - prefix)];
+      int tail_count = {channels} - prefix;
+      bool from_tail = rank >= before_tail && rank < before_tail + tail_count;
+      int slot = rank < before_tail ? rank : max(0, rank - tail_count);
+      int index = from_tail ? prefix + rank - before_tail : indices[slot];
+      uint ordered = from_tail ? key : keys[slot];
 "#
             );
             (load, track, merge, read)
@@ -1708,7 +1710,7 @@ fn workgroup_selection_source(
                 String::new(),
                 "",
                 format!("int sort_slots = {slots};"),
-                "int index = indices[rank];".to_owned(),
+                "int index = indices[rank]; uint ordered = keys[rank];".to_owned(),
             )
         };
     // Every suffix index follows every prefix index on ties. Merge the
@@ -1721,7 +1723,8 @@ fn workgroup_selection_source(
   {FLOAT_ORDER}
   {invert}
   int before_tail = 0;
-  int end = prefix;
+  int end = min(prefix, {k});
+  if (end > 0 && keys[end - 1] >= key) before_tail = end;
   while (before_tail < end) {{
     int mid = (before_tail + end) / 2;
     if (keys[mid] >= key) before_tail = mid + 1;
@@ -1810,7 +1813,10 @@ MAIN_FUNCTION($0) {{
       int rank = slice * 4 + lane;
       if (rank >= {k}) break;
       {read_index}
-      values[lane] = args.src.Read(x, y, index / 4)[index % 4];
+      // Undo FLOAT_ORDER on the exact key already held in threadgroup memory.
+      uint asc = ordered {undo};
+      uint bits = (asc & 0x80000000u) != 0u ? asc ^ 0x80000000u : ~asc;
+      values[lane] = ucl::Reinterpret<uint, float>(bits);
       if (lane < 2) low[lane * 2] = index;
       else high[(lane - 2) * 2] = index;
     }}
