@@ -630,6 +630,27 @@ class PlaygroundTest {
         removeExample(download)
     }
 
+    @Test fun packageSynthesis() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("voiceUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Voice fixture", substring = true)
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("256 MiB").performClick()
+        tap("Inspect model")
+        tap("Speech synthesis · narrate")
+        val input = ui.onNodeWithTag("synthesisInput")
+        val run = ui.onNodeWithText("Synthesize speech")
+        run.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("语".repeat(9))
+        waitForText("27 / 24 UTF-8 bytes", substring = true)
+        run.assertIsNotEnabled()
+        input.performTextReplacement("Hello world")
+        waitForText("11 / 24 UTF-8 bytes", substring = true)
+        tap("Synthesize speech")
+        waitForText("16 kHz mono", 45000, substring = true)
+        ui.onNodeWithText("Play speech").assertExists()
+    }
+
     @Test fun synthesis() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
         ui.onNodeWithText("Models").performClick()

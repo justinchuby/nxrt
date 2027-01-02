@@ -73,10 +73,14 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     /** Interfaces accepting source RGB with package-defined geometry. */
     enum class ImageTask { CLASSIFICATION, FOREGROUND }
 
+    /** Character rules are descriptive. The runtime validates and encodes text. */
+    data class SynthesisCapability(val alphabet: String, val separators: String, val lowercaseAscii: Boolean,
+                                   val maxUtf8Bytes: Long, val sampleRate: Long)
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
                           val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
-                          val imageTask: ImageTask? = null)
+                          val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null)
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -113,11 +117,17 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     else -> null
                 }
             } else null
+            val synthesis = if (contract == "pkg.nxrt.synthesis.characters" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                SynthesisCapability(io.getString("alphabet"), io.getString("separators"),
+                    io.getBoolean("lowercase_ascii"), io.getLong("max_utf8_bytes"), io.getLong("sample_rate"))
+            } else null
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -231,7 +241,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
 
-    fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
+    fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
 
     fun prepareForeground(entry: String? = null) = ForegroundModel(prepareTensors(entry = entry, contract = "pkg.nxrt.foreground"))
 
