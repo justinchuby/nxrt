@@ -1,5 +1,181 @@
 use super::*;
 
+use nxrt_loader::KeyedWeightFile;
+use nxrt_model_io::program::{self, Inspection};
+
+fn inspect(path: &Path) -> Result<Inspection> {
+    Inspection::discover(path, Default::default(), &Default::default())?
+        .context("expected a program directory")
+}
+
+fn stage_weights(root: &Path, path: &Path, xl: bool) -> Result<()> {
+    let variant = path.join("portable");
+    for (key, source) in [
+        ("vae", "vae/diffusion_pytorch_model.safetensors"),
+        ("unet", "unet/diffusion_pytorch_model.safetensors"),
+        ("clip", "text_encoder/model.safetensors"),
+        ("clip2", "text_encoder_2/model.safetensors"),
+    ]
+    .into_iter()
+    .take(if xl { 4 } else { 3 })
+    {
+        fs::copy(
+            root.join(source),
+            variant.join(format!("{key}.safetensors")),
+        )?;
+    }
+    Ok(())
+}
+
+fn bound(path: &Path) -> Result<Inspection> {
+    let mut inspection = inspect(path)?;
+    for key in ["clip", "clip2", "unet", "vae", "encoder"] {
+        if inspection
+            .declaration()
+            .document()
+            .components
+            .contains_key(key)
+        {
+            let owner = if key == "encoder" { "vae" } else { key };
+            inspection.bind_weights(
+                key,
+                vec![KeyedWeightFile::safetensors(
+                    path.join("portable").join(format!("{owner}.safetensors")),
+                )],
+            )?;
+        }
+    }
+    Ok(inspection)
+}
+
+#[test]
+fn keyed_program_binds_shared_weights_by_component() -> Result<()> {
+    use nxrt_engine::application::{ApplicationModel, Tensor, TensorEntry};
+    use nxrt_engine::pipeline::program::Budget;
+    use nxrt_memory_api::source_mapping::ExternalMappingLease;
+    use std::sync::Mutex;
+
+    #[derive(Default, Debug)]
+    struct Grants(Mutex<Vec<std::path::PathBuf>>);
+    impl nxrt_loader::ExternalMappingAdmission for Grants {
+        fn reserve(
+            &self,
+            path: &Path,
+            _: u64,
+        ) -> Result<Box<dyn ExternalMappingLease>, Box<dyn std::error::Error + Send + Sync>>
+        {
+            self.0.lock().unwrap().push(path.to_owned());
+            Ok(Box::new(()))
+        }
+    }
+
+    let root = snapshot(true);
+    let model = tokens(
+        root.path(),
+        media_options(NoiseInput::ImageEdit { strength: 0.5 }, 1, 4),
+    )?;
+    check_components(&model);
+    let entry = TensorEntry::Program("supplied".into());
+    let run = |mut app: ApplicationModel| -> Result<_> {
+        let inputs = [
+            ("input_ids".into(), Tensor::from_i64(&[1, 3], &[1, 7, 2])?),
+            ("input_ids_2".into(), Tensor::from_i64(&[1, 3], &[1, 8, 2])?),
+            ("noise".into(), Tensor::from_f32(&[1, 4, 3, 5], &data(60))?),
+            (
+                "source_image".into(),
+                Tensor::from_f32(&[1, 3, 6, 10], &[0.5; 180])?,
+            ),
+        ]
+        .into_iter()
+        .collect();
+        let result = app.call(
+            &entry,
+            inputs,
+            Budget {
+                instructions: 4096,
+                events: 0,
+                bytes: 64 << 20,
+            },
+            &|| false,
+        )?;
+        Ok(result.values["image"].to_vec_f32())
+    };
+    let reference = run(ApplicationModel::from_product(
+        &model,
+        EngineConfig::default(),
+        Some(entry.clone()),
+    )?)?;
+    assert_eq!(reference.len(), 180);
+    let exported = tempdir()?;
+    let formats = [
+        ModelFormat::Binary,
+        ModelFormat::TextProto,
+        ModelFormat::ProtoJson,
+    ];
+    for format in formats {
+        let path = exported.path().join(format.extension());
+        program::write(&model, &path, format, WeightExport::ByName)?;
+        let mut pending = bound(&path)?;
+        let wrong = || vec![KeyedWeightFile::safetensors(path.join("missing"))];
+        assert!(pending.bind_weights("graph-0.onnx", wrong()).is_err());
+        assert!(pending.bind_weights("clip", wrong()).is_err());
+        assert!(pending.prepare(None, &[], 0, None).is_err());
+        stage_weights(root.path(), &path, true)?;
+        let mut outside = inspect(&path)?;
+        outside.bind_weights(
+            "clip",
+            vec![KeyedWeightFile::safetensors(
+                root.path().join("text_encoder/model.safetensors"),
+            )],
+        )?;
+        let error = outside
+            .prepare(None, &[], 0, None)
+            .err()
+            .context("accepted a weight outside the selected directory")?;
+        let message = format!("{error:#}");
+        assert!(
+            message.contains("components.clip") && message.contains("escapes package root"),
+            "{message}"
+        );
+    }
+    drop(model);
+    drop(root);
+    for format in formats {
+        let path = exported.path().join(format.extension());
+        let mut partial = inspect(&path)?;
+        assert!(partial.bind_weights("clip", vec![]).is_err());
+        assert!(partial.prepare(None, &[], 0, None).is_err());
+        let grants = Arc::new(Grants::default());
+        let product = bound(&path)?.prepare(None, &[], 0, Some(grants.clone()))?;
+        let mapped = grants.0.lock().unwrap().clone();
+        assert_eq!(mapped.len(), 4, "{mapped:?}");
+        assert_eq!(
+            mapped
+                .iter()
+                .filter(|p| p.ends_with("vae.safetensors"))
+                .count(),
+            1
+        );
+        assert_eq!(
+            run(ApplicationModel::from_product(
+                &product,
+                EngineConfig::default(),
+                Some(entry.clone())
+            )?)?,
+            reference
+        );
+        assert_eq!(
+            run(ApplicationModel::prepare_program(
+                bound(&path)?,
+                EngineConfig::default(),
+                Some(entry.clone())
+            )?)?,
+            reference
+        );
+    }
+    Ok(())
+}
+
 // Model a deployment that provides the original named weights after export.
 pub(super) fn bind_weights(
     root: &Path,
