@@ -3490,3 +3490,43 @@ and off measured 124.61 tok/s, compared to 149.28 and 131.64 in
 the previous run. These short prompts do not exercise the same
 4K sorting boundary. The separate runs leave the chat throughput
 effect unresolved.
+
+### Measure overlapping Metal command buffers during sparse prefill
+
+With `NXRT_DRIFT_METAL_TIMING=1`, read `gpu_span_ms` for the time
+from the earliest valid command buffer start to the latest end of
+one graph execution. This span includes gaps. The existing `gpu_ms`
+sums individual command buffer durations and can count overlapping
+intervals more than once. `wait_ms` starts after encoding, when
+previously submitted work may already be executing. Use request
+timestamps for user-visible latency.
+
+Start at `4c809f8f9` on the 64-core M5 Ultra. Use the Q4_K_M and
+BF16 MTP seven-token diagnostic with 4,096 Python tokens, capacity
+4,224, seeds 42 and 43, fixed depth two and device loop disabled.
+Use the regular backend built from pinned ML Drift with this timing
+change and the default range sizing. Compare two CLI builds with
+the same Drift plugin. For the prototype only, unsqueeze the
+negative-infinity score mask on the last axis, multiply unmasked
+TopK indices by the group size, add the offsets, then use Where
+to fill all excluded offsets with −1. This removes Max but adds
+a mask view. Keep the original graph in production.
+
+Each warm request executed two 2,509-dispatch prefill graphs,
+with 126 submissions apiece. The rows show medians in milliseconds
+over four warm requests. Keep the two calls separate.
+
+| Graph | Call | Host wait | GPU sum | GPU span |
+| --- | ---: | ---: | ---: | ---: |
+| Original | 1 | 842.842 | 843.820 | 843.674 |
+| Prototype | 1 | 843.073 | 1075.016 | 844.500 |
+| Original | 2 | 888.337 | 889.218 | 889.074 |
+| Prototype | 2 | 889.167 | 1134.585 | 890.512 |
+
+The apparent 245 ms increase in the second call's GPU sum corresponds
+to a 1.438 ms change in its span. Median time to first token moved
+from 1,841 to 1,838 ms. The three-row verification graph retained
+1,457 dispatches and a median span of 10.252 ms over eight warm
+calls with each build. The original single draft median span was
+1.526 ms over 12 warm calls. Tokens, publication boundaries and
+proposal counts matched. This trial does not justify the graph change.

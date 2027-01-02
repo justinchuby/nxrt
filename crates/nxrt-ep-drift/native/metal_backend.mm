@@ -86,6 +86,34 @@ static_assert(AutomaticSchedule(1200, 1020));
 static_assert(!AutomaticSchedule(1200, 1021));
 static_assert(!AutomaticSchedule(4097, 1));
 
+// Command buffers can overlap and need not report starts in queue order.
+// The span includes gaps and counts concurrent time only once.
+struct GpuSpan {
+  double first = std::numeric_limits<double>::max();
+  double last = 0.0;
+
+  constexpr void Include(double start, double end) {
+    if (start > 0.0 && end >= start) {
+      first = std::min(first, start);
+      last = std::max(last, end);
+    }
+  }
+  constexpr double Milliseconds() const {
+    return last >= first ? (last - first) * 1000.0 : 0.0;
+  }
+};
+
+static_assert([] {
+  GpuSpan span;
+  span.Include(0.0, 9.0);
+  if (span.Milliseconds() != 0.0) return false;
+  span.Include(2.0, 4.0);
+  span.Include(1.0, 3.0);
+  if (span.Milliseconds() != 3000.0) return false;
+  span.Include(6.0, 7.0);
+  return span.Milliseconds() == 6000.0;
+}());
+
 bool MetalTimingEnabled() {
   static const bool enabled = std::getenv("NXRT_DRIFT_METAL_TIMING") != nullptr;
   return enabled;
@@ -2217,18 +2245,22 @@ public:
       const double inter_run_yield_ms = MetalInterRunYieldMs();
       const bool need_gpu_timing =
           trace || (target_cb_ms > 0.0 && configured_range == 0) || inter_run_yield_ms > 0.0;
-      double gpu_ms =
-          need_gpu_timing
-              ? (commands.GPUEndTime - commands.GPUStartTime) * 1000.0
-              : 0.0;
+      double gpu_ms = 0.0;
+      GpuSpan gpu_span;
+      if (need_gpu_timing && ranges.empty()) {
+        const double start = commands.GPUStartTime;
+        const double end = commands.GPUEndTime;
+        gpu_ms = (end - start) * 1000.0;
+        if (trace) gpu_span.Include(start, end);
+      }
       double max_range_gpu_ms = gpu_ms;
       if (!ranges.empty() && need_gpu_timing) {
         ranges.push_back(commands);
-        gpu_ms = 0.0;
-        max_range_gpu_ms = 0.0;
         for (size_t i = 0; i < ranges.size(); ++i) {
           auto buffer = ranges[i];
-          const double elapsed = (buffer.GPUEndTime - buffer.GPUStartTime) * 1000.0;
+          const double gpu_start = buffer.GPUStartTime;
+          const double gpu_end = buffer.GPUEndTime;
+          const double elapsed = (gpu_end - gpu_start) * 1000.0;
           gpu_ms += elapsed;
           const bool is_transfer =
               split_transfer_trace && (i == 0 || i + 1 == ranges.size());
@@ -2236,6 +2268,7 @@ public:
             max_range_gpu_ms = elapsed;
           }
           if (trace) {
+            gpu_span.Include(gpu_start, gpu_end);
             if (is_transfer) {
               std::fprintf(stderr, "drift-metal-transfer phase=%s gpu_ms=%.3f\n",
                            i == 0 ? "input" : "output", elapsed);
@@ -2369,7 +2402,7 @@ public:
                      "host_input_bytes=%zu mapped_fallback_bytes=%zu reused_import_bytes=%zu repacked_bytes=%zu direct_pack_bytes=%zu "
                      "input_encode_ms=%.3f "
                      "graph_encode_ms=%.3f output_encode_ms=%.3f "
-                     "submissions=%zu wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f "
+                     "submissions=%zu wait_ms=%.3f gpu_ms=%.3f read_ms=%.3f gpu_span_ms=%.3f "
                      "in_copies=%zu/%zu out_copies=%zu/%zu mapped_inputs=%zu shared_inputs=%zu shared_outputs=%zu filled_inputs=%zu "
                      "graph_nodes=%zu first_op=%s last_op=%s\n",
                      input_ids.size(), output_ids.size(),
@@ -2386,6 +2419,7 @@ public:
                      milliseconds(complete - encoded),
                      gpu_ms,
                      milliseconds(Clock::now() - complete),
+                     gpu_span.Milliseconds(),
                      input_copy_dispatches, shared_inputs.size(),
                      output_copy_dispatches, shared_outputs.size(),
                      mapped_inputs, retained_shared_inputs.size(), retained_shared_outputs.size(), filled_inputs,

@@ -249,3 +249,29 @@ fn late_foreign_count_refuses_before_any_operator_then_same_builder_retries() {
     );
     assert_eq!(actual.initializers().len(), healthy.initializers().len());
 }
+
+#[test]
+fn excluded_groups_fill_every_offset_without_masking_the_unfinished_tail() {
+    let graph = graph(4, 9, 3);
+    let mut session = InferenceSession::builder()
+        .model_graph_with_keyed_weights(graph, vec![])
+        .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+        .build()
+        .unwrap();
+    // Two complete groups and a two-token tail. The first complete
+    // group is masked by score, the last candidate is still unfinished.
+    let scores = Tensor::from_f32(&[2, 5, 3], &[f32::NEG_INFINITY, 0., 10.].repeat(10)).unwrap();
+    let counts = Tensor::from_i64(&[2, 5], &[10; 10]).unwrap();
+    let starts = Tensor::from_i64(&[2, 5], &[0; 10]).unwrap();
+    let output = session
+        .run(&[
+            ("scores", &scores),
+            ("counts", &counts),
+            ("starts", &starts),
+        ])
+        .unwrap();
+    assert_eq!(
+        output[0].to_vec_i64(),
+        [4, 5, 6, 7, -1, -1, -1, -1, -1, 8, 9, -1].repeat(10)
+    );
+}
