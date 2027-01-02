@@ -296,6 +296,18 @@ class DownloadTest {
             check(ModelStore.roots(directory).toSet() == setOf(root, replacement))
             val restored = HubSelection.restore(File(replacement, "hub.json").readText(), limit)
             check(restored.files.first().descriptor == next.descriptor && restored.open(replacement).size == 2)
+            // Neither missing nor same-size corrupted companions may reach inference.
+            val companion = config.file(replacement)
+            for (payload in listOf("[]", null)) {
+                if (payload != null) companion.writeText(payload) else check(companion.delete())
+                val error = runCatching {
+                    HubSelection.withInstalled(replacement, limit) { error("Opened an incomplete selection") }
+                }.exceptionOrNull()
+                val message = checkNotNull(error?.message)
+                check("config.json" in message && "Reinstall" in message && replacement.name !in message) { message }
+            }
+            ModelStore.remove(replacement)
+            verifyOld()
             check(retry.list().isEmpty())
         } finally {
             directory.deleteRecursively()
