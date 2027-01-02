@@ -5386,3 +5386,48 @@ samples per profile measured 192.71 to 192.81 tok/s at high effort
 (58/91) and 196.97 to 196.71 with thinking off (61/92). All token
 IDs, publication sizes and speculative counters matched. Treat these
 as correctness checks.
+
+### Read the first position of each pooled group
+
+Each pooled key uses all group members for the key mean, but only
+the first member for the two rotary coefficients. Select row zero
+and the coefficient interval together on axes 2 and 3. Squeeze the
+singleton group axis to keep the same position table contract as
+the query. The slice reads from assembled groups, including any
+saved tail. Selecting from the new input alone would lose the first
+position of a group spanning two chunks.
+
+On the 64-core M5 Ultra, compare builds from 64893e748 with and
+without this Mobius change, using the same Drift plugin, Qwen4-35B-A3B
+Q4_K_M weights and capacity 4,224. With the device loop disabled,
+Metal timing on, seed 42 and the short France prompt, the single-token
+graph falls from 836 to 816 dispatches. The two separate row gathers
+disappear in each of ten layers. The long-context index is still
+maintained even at the beginning of the request.
+
+Disable timing and set the loop limit to two. Use ordinary greedy
+decoding for 96 tokens on the short prompt and 128 on the 4K Python
+prefix. Repeat the latter with two fixed MTP proposals. In separate
+processes run the original build, the change twice and the original
+again. Warm both paths and alternate Function and Inline for seeds
+42–44. Report Function median tok/s from first to last publication
+for each run and the pooled six samples per build.
+
+| Input | Original | Change | Repeat change | Repeat original | Original pooled | Change pooled |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Short prompt | 136.81 | 140.37 | 140.72 | 139.63 | 138.34 | 140.46 |
+| 4K Python | 130.14 | 132.53 | 131.43 | 129.11 | 129.90 | 132.28 |
+| 4K Python with MTP | 180.71 | 180.08 | 180.30 | 180.04 | 180.41 | 180.19 |
+
+Both orders improved ordinary decode. The MTP medians were close
+and one changed-build sample fell to 162.99 tok/s. MTP accepted
+72/109 proposals in 55 verification steps on both builds.
+
+For a sampling check, use the CPU-cache chat with adaptive depth up
+to three, loop limit three, seed 42 and 96 outputs. With top-k 20,
+use temperature 1.0, top-p 0.95 and zero presence penalty for high
+effort, then 0.7, 0.80 and 1.5 with thinking off. The median of one
+Function and one Inline run was 192.63 to 193.70 tok/s (58/91) and
+196.69 to 198.02 (61/92), respectively. The sample is too small
+to establish a speedup. Token IDs, publication groups and proposal
+statistics matched across builds in all cases.
