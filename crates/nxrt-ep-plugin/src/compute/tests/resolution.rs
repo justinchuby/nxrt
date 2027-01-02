@@ -284,14 +284,13 @@ fn tile_rejects_a_repeats_length_that_does_not_match_the_rank() {
 }
 
 #[test]
-fn shared_rule_rejection_preserves_the_existing_plugin_fallback() {
+fn shared_rule_and_plugin_fallback_reject_rank_two_shape_operands() {
     let buf = vec![0.0f32; 6];
     let data = f32_data(&[2, 3], &[3, 1], &buf);
     let reps = [3i64, 2];
     // The native rule correctly rejects this malformed rank-2 `repeats`
-    // tensor. The historical plugin rule only reads its two values and
-    // sizes the output, so the first migration slice deliberately retains
-    // that permissive behavior.
+    // tensor. The legacy reader must reject it too, rather than flattening
+    // a layout that only defines one-dimensional integer operands.
     let r = i64_scalar(&reps, &[2, 1], &[1, 1]);
     let mut node = Node::new(
         nxrt_ir::NodeId(0),
@@ -307,7 +306,12 @@ fn shared_rule_rejection_preserves_the_existing_plugin_fallback() {
 
     let strategy =
         ShapeInference::for_node(&node, &[vec![Some(2), Some(3)], vec![Some(2), Some(1)]], 1);
-    assert_eq!(infer(&strategy, &[data, r]).unwrap(), vec![vec![6, 6]]);
+    assert!(
+        infer(&strategy, &[data, r])
+            .unwrap_err()
+            .contains("one-dimensional")
+    );
+    assert_paths_agree(&strategy, &[data, r]);
 }
 
 #[test]

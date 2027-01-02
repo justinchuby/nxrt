@@ -60,10 +60,9 @@ fn symbolic_dims_preserve_rank() {
     );
 }
 
-/// B2: Conv with all-symbolic spatial dims declines (fail-closed)
-/// rather than producing a wrong answer from truncated rank.
+/// B2: Conv keeps unknown spatial dimensions for runtime weight resolution.
 #[test]
-fn conv_declines_with_symbolic_spatial_dims() {
+fn conv_preserves_symbolic_spatial_dims() {
     use nxrt_ir::{Node, NodeId};
     let node = Node::new(NodeId(0), "Conv", vec![None, None], vec![]);
     // input[0] = [1, 3, None, None] (rank 4, but spatial dims unknown)
@@ -73,11 +72,10 @@ fn conv_declines_with_symbolic_spatial_dims() {
         vec![Some(16), Some(3), None, None],
     ];
     let si = crate::compute::ShapeInference::for_node(&node, &shapes, 1);
-    // Conv should decline because kernel dims are unknown and no
-    // kernel_shape attribute is provided.
+    // Unknown kernel dimensions remain runtime dependencies.
     assert!(
-        matches!(si, crate::compute::ShapeInference::Declined { .. }),
-        "Conv with unknown spatial dims and no kernel_shape attr must Decline; got {si:?}"
+        matches!(si, crate::compute::ShapeInference::Conv { .. }),
+        "Conv must retain unknown weight dimensions for runtime resolution; got {si:?}"
     );
 }
 

@@ -405,6 +405,11 @@ jobs:
           run_miri "nxrt-ep-plugin kernel context" \
             cargo +nightly miri test --locked -p nxrt-ep-plugin --lib kernel_ctx::
 
+          # Runtime shape operands may have byte offsets, negative strides,
+          # unaligned integer storage, or empty null-backed values.
+          run_miri "nxrt-ep-plugin runtime shape operands" \
+            env MIRIFLAGS="-Zmiri-strict-provenance" cargo +nightly miri test --locked -p nxrt-ep-plugin --lib runtime_shape_
+
           # `host_pool` hands ORT the address of a live Rust allocation and
           # lets ORT read through it for the length of the compute call, while
           # this side keeps owning and moving that allocation. That is exactly

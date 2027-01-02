@@ -172,10 +172,10 @@ fn conv_1d_no_padding() {
     let st = [21i64, 7, 1];
     let res = infer(
         &ShapeInference::Conv {
-            out_channels: 16,
+            out_channels: Some(16),
             same_padding: false,
             per_axis: vec![ConvSpatialAxis {
-                kernel: 3,
+                kernel: Some(3),
                 pad_before: 0,
                 pad_after: 0,
                 stride: 1,
@@ -194,7 +194,7 @@ fn conv_2d_with_padding() {
     let s = [1usize, 3, 5, 5];
     let st = [75i64, 25, 5, 1];
     let rule = ConvSpatialAxis {
-        kernel: 3,
+        kernel: Some(3),
         pad_before: 1,
         pad_after: 1,
         stride: 1,
@@ -202,7 +202,7 @@ fn conv_2d_with_padding() {
     };
     let res = infer(
         &ShapeInference::Conv {
-            out_channels: 16,
+            out_channels: Some(16),
             same_padding: false,
             per_axis: vec![rule.clone(), rule],
         },
@@ -696,4 +696,83 @@ fn conv_auto_padding_uses_live_spatial_extents() {
             ShapeInference::Declined { .. }
         ));
     }
+}
+
+#[test]
+fn runtime_shape_conv_preserves_partial_weight_facts() {
+    let mut node = Node::new(
+        NodeId(0),
+        "Conv",
+        vec![Some(ValueId(0)), Some(ValueId(1))],
+        vec![ValueId(2)],
+    );
+    node.version = Some(29);
+    node.attributes
+        .insert("pads".into(), Attribute::Ints(vec![1; 4]));
+    node.attributes
+        .insert("strides".into(), Attribute::Ints(vec![2, 1]));
+    node.attributes.insert("group".into(), Attribute::Int(2));
+    let rule = ShapeInference::for_node(
+        &node,
+        &[
+            vec![None, Some(4), None, None],
+            vec![None, Some(2), None, Some(3)],
+        ],
+        1,
+    );
+    assert!(
+        !matches!(rule, ShapeInference::Declined { .. }),
+        "partial W metadata must be resolved from live weight shapes"
+    );
+    let missing_weights = [view(&[2, 4, 9, 11], &[0; 4])];
+    assert!(
+        infer(&rule, &missing_weights)
+            .unwrap_err()
+            .contains("live weights required")
+    );
+    assert_paths_agree(&rule, &missing_weights);
+    let backing = [0.0f32];
+    let zero_kernel = [
+        view(&[2, 4, 9, 11], &[0; 4]),
+        f32_data(&[6, 2, 0, 3], &[0; 4], &backing),
+    ];
+    assert!(infer(&rule, &zero_kernel).unwrap_err().contains("positive"));
+    assert_paths_agree(&rule, &zero_kernel);
+    for (x, w, expected) in [
+        ([2, 4, 9, 11], [6, 2, 3, 3], [2, 6, 5, 11]),
+        ([1, 4, 12, 13], [10, 2, 5, 3], [1, 10, 5, 13]),
+    ] {
+        let backing = [0.0f32];
+        let inputs = [view(&x, &[0; 4]), f32_data(&w, &[0; 4], &backing)];
+        assert_eq!(infer(&rule, &inputs).unwrap(), vec![expected.to_vec()]);
+        assert_paths_agree(&rule, &inputs);
+    }
+}
+
+#[test]
+fn runtime_shape_conv_validates_live_weight_metadata() {
+    let rule = ShapeInference::Conv {
+        out_channels: Some(6),
+        same_padding: false,
+        per_axis: vec![super::super::shape_inference::ConvSpatialAxis {
+            kernel: Some(3),
+            pad_before: 1,
+            pad_after: 1,
+            stride: 1,
+            dilation: 1,
+        }],
+    };
+    let backing = [0.0f32];
+    for shape in [&[7, 2, 3][..], &[6, 2, 5], &[6, 2]] {
+        let weights = f32_data(shape, &[0; 3], &backing);
+        let inputs = [view(&[2, 4, 9], &[0; 3]), weights];
+        assert!(infer(&rule, &inputs).is_err());
+        assert_paths_agree(&rule, &inputs);
+    }
+    // Cached static geometry also supports initializer-owned weights omitted
+    // from the live input list.
+    assert_eq!(
+        infer(&rule, &[view(&[2, 4, 9], &[0; 3])]).unwrap(),
+        vec![vec![2, 6, 9]]
+    );
 }
