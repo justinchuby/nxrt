@@ -12,7 +12,6 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.cancelAndJoin
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.delay
-import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.withTimeout
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.runBlocking
@@ -186,15 +185,35 @@ class PlaygroundTest {
                             assertEquals(cancelled, trace.cancellationToOutcomeNs != null)
                             return trace
                         }
-                        suspend fun complete(): List<ai.nxrt.TokenEvent> {
-                            val events = tokens().toList()
+                        fun revokeDuringRun() {
+                            host.setLimit(0)
+                            assertEquals(ai.nxrt.ConcurrencyLimiter.Snapshot(0, 1), host.snapshot())
+                        }
+                        suspend fun checkPausedAndResume() {
+                            assertEquals(ai.nxrt.ConcurrencyLimiter.Snapshot(0, 0), host.snapshot())
+                            try {
+                                tokens().collect { fail("Paused host published a token") }
+                                fail("Paused host admitted a new stream")
+                            } catch (error: ai.nxrt.NxrtException) {
+                                assertTrue(error.message.orEmpty().contains("admission denied"))
+                            }
+                            assertTrue(traces.isEmpty())
+                            assertEquals(0, host.snapshot().active)
+                            host.setLimit(1)
+                        }
+                        suspend fun complete(revoke: Boolean = false): List<ai.nxrt.TokenEvent> {
+                            val events = mutableListOf<ai.nxrt.TokenEvent>()
+                            tokens().collect {
+                                events.add(it)
+                                if (revoke && events.size == 7) revokeDuringRun()
+                            }
                             assertEquals(32, events.size)
                             events.forEach { assertEquals(it.feedbackBytes, choice.feedbackBytes(it.consumed)) }
                             assertEquals(32L, settled(false).output.accepted)
                             return events.map { it.copy(elapsedNs = 0) }
                         }
                         val reference = complete()
-                        for (count in listOf(1, 7)) {
+                        for ((count, revoke) in listOf(1 to false, 7 to false, 1 to true, 7 to true)) {
                             val prefix = mutableListOf<ai.nxrt.TokenEvent>()
                             coroutineScope {
                                 val paused = CompletableDeferred<Unit>()
@@ -211,14 +230,20 @@ class PlaygroundTest {
                                 paused.await()
                                 // Keep the consumer suspended until the single queue slot fills.
                                 delay(500)
+                                if (revoke) revokeDuringRun()
                                 reader.cancelAndJoin()
                             }
                             val trace = settled(true)
                             assertTrue(trace.toString(), trace.output.blockedAttempts > 0)
                             assertEquals(count + 1L, trace.output.accepted)
                             assertEquals(reference.take(count), prefix)
+                            if (revoke) checkPausedAndResume()
                             assertEquals(reference, complete())
                         }
+                        // Revocation alone must let an admitted stream finish.
+                        assertEquals(reference, complete(revoke = true))
+                        checkPausedAndResume()
+                        assertEquals(reference, complete())
                     }
                 }
             }
