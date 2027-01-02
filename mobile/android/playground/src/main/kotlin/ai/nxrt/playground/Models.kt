@@ -893,7 +893,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         if (modelLimit < demo.bytes) Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
                         else {
                             val voice = remember(demo) { Synthesis(pin, demo.files[1]) }
-                            SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }, run)
+                            ExampleVoiceLab(voice, slot.root, host, lifecycle, idle, run)
                         }
                     }
                     Scene.Decision -> DecisionLab(remember(demo) { Decision(pin, demo.files[1]) }, slot.root,

@@ -1246,6 +1246,9 @@ extension PlaygroundUITests {
     app.buttons["modelLimit"].tap()
     app.buttons["256 MiB"].tap()
     app.buttons["Inspect model"].tap()
+    // The general Models list also contains tensor workflows above the voice.
+    XCTAssertTrue(app.buttons["Package details"].waitForExistence(timeout: 10), app.debugDescription)
+    if !app.buttons["Speech synthesis · narrate"].isHittable { app.swipeUp() }
     try runVoice(app)
   }
 

@@ -1085,9 +1085,8 @@ struct Models: View {
       if modelLimit < voice.model.bytes + voice.vocab.bytes {
         raiseLimit(256)
       } else {
-        SynthesisLab(capability: nil, render: { text in
-          try await voice.render(root: entry.id, admission: admission, text: text)
-        }, start: { useModel(entry, $0) })
+        Text("MMS English · Noncommercial use only").font(.footnote)
+        ExampleVoiceLab(voice: voice, root: entry.id, admission: admission, start: { useModel(entry, $0) })
           .id(entry.id)
       }
     }

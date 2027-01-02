@@ -446,8 +446,10 @@ exercise both tickets in sequence and check stale results are cleared.
    or reopening this voice. The [FP32 model](mms.json) and [vocabulary](mms_vocab.json)
    together need about 115 MB of storage. The file limit does not cap RAM.
 3. Tap **Download MMS voice**, then **Synthesize speech**. Try
-   “Welcome to the playground.” Enter up to 100 English characters, spell
-   out numbers and use simple punctuation. The app generates one full
+   “Welcome to the playground.” The editor shows the current UTF-8 byte
+   count, the 100-byte limit and the sample rate from the workflow.
+   Expand **Supported characters** to review the alphabet and separators.
+   Spell out numbers and use simple punctuation. The app generates one full
    sentence before enabling **Play speech**. Stop or replay the in-memory
    recording without another model run. Editing the text clears the clip.
    Leaving the foreground stops playback. Backgrounding discards both the

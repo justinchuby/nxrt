@@ -293,6 +293,31 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun exampleVoice() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "catalog")
+        val files = checkNotNull(context.examples(Scene.Voice)[Scene.Voice]).files
+        val pins = ai.nxrt.ModelStore.destination(context.cacheDir)
+        check(pins.mkdir())
+        try {
+            File(root, "mms.onnx").copyTo(files[0].file(pins))
+            File(root, "vocab.json").copyTo(files[1].file(pins))
+            val voice = Synthesis(files[0], files[1])
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                val capability = voice.inspect(pins, host)
+                assertEquals(100L, capability.maxUtf8Bytes)
+                assertEquals(16000L, capability.sampleRate)
+                check(capability.lowercaseAscii && 'a' in capability.alphabet)
+                val clip = voice.render(pins, host, "HelLo, world!")
+                assertEquals(capability.sampleRate.toInt(), clip.rate)
+                check(clip.samples.isNotEmpty())
+            }
+        } finally {
+            pins.deleteRecursively()
+        }
+    }
+
     @Test fun transducerCaptionPlan() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

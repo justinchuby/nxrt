@@ -2,6 +2,7 @@ import PlaygroundKit
 import AVFoundation
 import NXRT
 import NXRTWorkflow
+import NXRTModelSource
 import NXRTHub
 import SwiftUI
 
@@ -11,19 +12,69 @@ struct Synthesis: Sendable {
   let model: HubArtifact
   let vocab: HubArtifact
 
-  func render(root: URL, admission: ConcurrencyLimiter, text: String) async throws -> SpeechClip {
+  private func withVoice<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
+      _ body: @Sendable (Model, Model.Descriptor) async throws -> T) async throws -> T {
     try Task.checkCancellation()
-    let waveform = try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,
-                                             admission: admission, sidecar: (vocab.open(in: root), "vocab.json")) { owner in
-      let voice = try await owner.prepareSynthesis()
-      return try await voice.synthesize(text)
+    return try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,
+                                     admission: admission, sidecar: (vocab.open(in: root), "vocab.json")) { owner in
+      let voices = owner.descriptors.filter { $0.synthesis != nil }
+      guard voices.count == 1, let voice = voices.first else {
+        throw LabError("Expected one speech synthesis interface in the example.")
+      }
+      return try await body(owner, voice)
     }
-    try Task.checkCancellation()
-    return try SpeechClip(waveform.samples, rate: waveform.sampleRate)
+  }
+
+  func inspect(root: URL, admission: ConcurrencyLimiter) async throws -> Model.Descriptor {
+    try await ModelStore.shared.withLease(root) {
+      try await withVoice(root, admission) { _, voice in voice }
+    }
+  }
+
+  func render(root: URL, admission: ConcurrencyLimiter, text: String) async throws -> SpeechClip {
+    try await withVoice(root, admission) { owner, voice in
+      try await SpeechClip.synthesize(text, owner: owner, entry: voice.entry)
+    }
+  }
+}
+
+struct ExampleVoiceLab: View {
+  let voice: Synthesis
+  let root: URL
+  let admission: ConcurrencyLimiter
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var descriptor: Model.Descriptor?
+  @State private var failure: String?
+  @State private var attempt = 0
+
+  var body: some View {
+    Group {
+      if let capability = descriptor?.synthesis {
+        SynthesisLab(capability: capability, initial: sampleText, render: { text in
+          try await voice.render(root: root, admission: admission, text: text)
+        }, start: start)
+      } else if let failure {
+        Text(failure)
+        Button("Retry voice inspection") { attempt += 1 }
+      } else {
+        ProgressView("Checking voice…")
+      }
+    }.task(id: attempt) {
+      failure = nil
+      do { descriptor = try await voice.inspect(root: root, admission: admission) }
+      catch { if !Task.isCancelled { failure = error.localizedDescription } }
+    }
   }
 }
 
 struct SpeechClip: Sendable {
+  static func synthesize(_ text: String, owner: Model, entry: String?) async throws -> SpeechClip {
+    try Task.checkCancellation()
+    let audio = try await owner.prepareSynthesis(entry: entry).synthesize(text)
+    try Task.checkCancellation()
+    return try SpeechClip(audio.samples, rate: audio.sampleRate)
+  }
+
   let samples: [Int16]
 
   let rate: Int
@@ -31,9 +82,12 @@ struct SpeechClip: Sendable {
   init(_ output: Tensor, rate: Int) throws {
     self.rate = rate
     guard (8000...192000).contains(rate), let values = try? output.floats(),
-          output.shape == [1, Int64(values.count)], (1...(rate * 30)).contains(values.count),
-          values.allSatisfy(\.isFinite), values.contains(where: { abs($0) > 0.001 }) else {
-      throw LabError("Expected up to 30 seconds of audible mono speech. Try a shorter sentence.")
+          output.shape == [1, Int64(values.count)], values.allSatisfy(\.isFinite) else {
+      throw LabError("Expected finite mono audio at 8–192 kHz. Check the voice package.")
+    }
+    guard values.count <= rate * 30 else { throw LabError("Speech exceeds 30 seconds. Try a shorter sentence.") }
+    guard values.contains(where: { abs($0) > 0.001 }) else {
+      throw LabError("The voice returned silent audio. Try synthesizing again or change the text.")
     }
     samples = values.map { Int16(max(-1, min(1, $0)) * 32767) }
   }
@@ -83,7 +137,8 @@ struct SpeechClip: Sendable {
 }
 
 struct SynthesisLab: View {
-  let capability: Model.Descriptor.SynthesisCapability?
+  let capability: Model.Descriptor.SynthesisCapability
+  var initial = ""
   let render: (String) async throws -> SpeechClip
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Environment(\.scenePhase) private var phase
@@ -97,26 +152,21 @@ struct SynthesisLab: View {
   nonisolated static func synthesize(_ text: String, path: URL, entry: String?, limit: Int,
                                      admission: ConcurrencyLimiter) async throws -> SpeechClip {
     return try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { owner in
-      let audio = try await owner.prepareSynthesis(entry: entry).synthesize(text)
-      return try SpeechClip(audio.samples, rate: audio.sampleRate)
+      try await SpeechClip.synthesize(text, owner: owner, entry: entry)
     }
   }
 
   var body: some View {
-    Section(capability == nil ? "Text to speech · MMS English · CPU" : "Text to speech") {
-      TextField(capability == nil ? "English sentence" : "Text to speak", text: $text)
+    Section("Text to speech") {
+      TextField("Text to speak", text: $text)
         .accessibilityIdentifier("synthesisInput")
       InsertText(field: "speech input", value: $text)
-      if let capability {
-        Text("\(text.utf8.count) / \(String(capability.maxUTF8Bytes)) UTF-8 bytes · \(String(capability.sampleRate)) Hz")
-          .font(.footnote).accessibilityIdentifier("synthesisLimit")
-        DisclosureGroup("Supported characters") {
-          Text(verbatim: capability.alphabet)
-          Text("Separators · " + capability.separators.debugDescription)
-          if capability.lowercaseASCII { Text("ASCII letters are converted to lowercase.") }
-        }
-      } else {
-        Text("Noncommercial use only").font(.footnote)
+      Text("\(text.utf8.count) / \(String(capability.maxUTF8Bytes)) UTF-8 bytes · \(String(capability.sampleRate)) Hz")
+        .font(.footnote).accessibilityIdentifier("synthesisLimit")
+      DisclosureGroup("Supported characters") {
+        Text(verbatim: capability.alphabet)
+        Text("Separators · " + capability.separators.debugDescription)
+        if capability.lowercaseASCII { Text("ASCII letters are converted to lowercase.") }
       }
       Button("Synthesize speech") {
         let input = text
@@ -127,7 +177,7 @@ struct SynthesisLab: View {
           try Task.checkCancellation()
           if phase != .background && input == text { clip = speech }
         }
-      }.disabled(playback != nil || text.isEmpty || UInt64(text.utf8.count) > (capability?.maxUTF8Bytes ?? .max))
+      }.disabled(playback != nil || text.isEmpty || UInt64(text.utf8.count) > capability.maxUTF8Bytes)
       if let clip {
         let clock = clip.rate % 1000 == 0 ? "\(clip.rate / 1000) kHz" : "\(clip.rate) Hz"
         Text("Speech ready · \(String(clip.milliseconds)) ms · \(clock) mono").accessibilityIdentifier("speechReady")
@@ -147,11 +197,11 @@ struct SynthesisLab: View {
       }
       if let message { Text(message) }
     }
-    .onAppear { if capability == nil && text.isEmpty { text = sampleText } }
+    .onAppear { if text.isEmpty { text = initial } }
     .onChange(of: text) { _ in stop(); clip = nil; message = nil }
     .onChange(of: phase) {
       if $0 != .active { stop() }
-      if $0 == .background { text = capability == nil ? sampleText : ""; clip = nil }
+      if $0 == .background { text = initial; clip = nil }
     }
     .onReceive(NotificationCenter.default.publisher(for: AVAudioSession.routeChangeNotification)) {
       if ($0.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt) == AVAudioSession.RouteChangeReason.oldDeviceUnavailable.rawValue { stop() }
