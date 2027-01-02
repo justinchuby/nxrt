@@ -16,6 +16,13 @@ import ai.nxrt.TensorChunk
 import ai.nxrt.TokenRendering
 import ai.nxrt.NxrtException
 import android.content.Context
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CompletableDeferred
+import kotlinx.coroutines.awaitCancellation
+import kotlinx.coroutines.cancel
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
+import kotlinx.coroutines.flow.flow
 import kotlinx.coroutines.flow.take
 import kotlinx.coroutines.flow.toList
 import kotlinx.coroutines.runBlocking
@@ -300,6 +307,44 @@ internal fun checkInspectedTensors(context: Context) {
             val stream = model.prepareTensorStream()
             runBlocking {
                 withTimeout(15_000) {
+                    // An input source can stop independently while the collector
+                    // is blocked in JNI. Preserve its cause and release this run.
+                    for (mode in listOf("throw", "cancel", "fail")) {
+                        val stopped = mutableListOf<StreamMetrics>()
+                        val source = flow<Tensor> {
+                            when (mode) {
+                                "throw" -> throw CancellationException("source stopped")
+                                "cancel" -> currentCoroutineContext().cancel(CancellationException("source stopped"))
+                                else -> throw IllegalArgumentException("source failed")
+                            }
+                        }
+                        val failure = runCatching {
+                            stream.map(source, "pixels", "scores", 16, 16, queueItems = 1) {
+                                stopped.add(it)
+                            }.toList()
+                        }.exceptionOrNull()
+                        currentCoroutineContext().ensureActive()
+                        if (mode == "fail") {
+                            check(failure is IllegalArgumentException && failure.message == "source failed") { "Source error lost: $failure" }
+                        } else {
+                            check(failure is CancellationException && failure.message == "source stopped") { "Source $mode lost: $failure" }
+                        }
+                        check(stopped.single().cancellationToOutcomeNs != null && stopped.single().firstPublicationNs == null)
+                    }
+                    val entered = CompletableDeferred<Unit>()
+                    val delayed = flow {
+                        emit(pixels)
+                        entered.await()
+                        throw CancellationException("capture stopped")
+                    }
+                    val interrupted = runCatching {
+                        stream.map(delayed, "pixels", "scores", 16, 16).collect {
+                            entered.complete(Unit)
+                            awaitCancellation()
+                        }
+                    }.exceptionOrNull()
+                    check(interrupted is CancellationException && interrupted.message == "capture stopped")
+                    currentCoroutineContext().ensureActive()
                     val traces = mutableListOf<StreamMetrics>()
                     val calls = stream.map(kotlinx.coroutines.flow.flowOf(pixels, pixels, pixels),
                         "pixels", "scores", 16, 16, queueItems = 1) { traces.add(it) }
@@ -324,6 +369,13 @@ internal fun checkInspectedTensors(context: Context) {
             val upload = model.prepareUpload()
             runBlocking {
                 withTimeout(15_000) {
+                    val cancelled = runCatching {
+                        val source = flow<TensorChunk> { throw CancellationException("upload stopped") }
+                        upload.upload(source, "pixels", listOf("scores"), 16, 8, 16)
+                    }.exceptionOrNull()
+                    check(cancelled is CancellationException && cancelled.message == "upload stopped") {
+                        "Upload cancellation lost: $cancelled"
+                    }
                     for (offset in listOf(1L, 2L)) {
                         val chunks = kotlinx.coroutines.flow.flowOf(
                             TensorChunk(0, Tensor.floats(longArrayOf(2), floatArrayOf(-1f, 2f))),

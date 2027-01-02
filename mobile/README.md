@@ -574,7 +574,14 @@ stream.map(packets, "pixels", "scores", inputBytes = 16, outputBytes = 16,
            queueItems = 1).collect { println(it.toFloatArray().contentToString()) }
 ```
 
-Collect Kotlin flows on the model owner. Ending collection early or returning
+Collect Kotlin flows on the model owner. Complete the input flow normally to
+drain pending outputs. If capture stops with a `CancellationException`, the
+SDK cancels the current run and propagates that cancellation to the collector,
+including a collector suspended while processing an output. An input failure
+propagates its original error. After catching a source cancellation, a caller
+whose own job is still active can collect again on the same prepared model.
+
+Ending collection early or returning
 from the Swift closure cancels outstanding work. Swift also cancels the
 current native run when a task awaiting `StreamEvents.AsyncIterator.next()` is cancelled.
 This includes a child reader with its own timeout while the enclosing task
