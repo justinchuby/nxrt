@@ -569,10 +569,18 @@ func checkInspectedTensors(_ catalog: URL) async throws {
   try fm.copyItem(at: catalog.appendingPathComponent("mobilenet_input.onnx.textproto"),
                   to: root.appendingPathComponent("model.onnx.textproto"))
   try await Model.withInspected(root, placement: .require(.webGPU)) { strict in
-    precondition(strict.descriptors.first?.availability.field == "execution.device")
+    let report = strict.workflowReport
+    precondition(report.inputInterfaces.isEmpty)
+    precondition(report.summary.contains("Unavailable · execution.device"))
+    precondition(!report.summary.contains("Planned ·"))
   }
   try await Model.withInspected(root, placement: .prefer(.webGPU)) { inspected in
-    let execution = inspected.descriptors[0].execution
+    let report = inspected.workflowReport
+    precondition(report.inputInterfaces.count == 1)
+    precondition(report.summary.contains("Planned · cpu_ep · cpu:0 · execution untested"))
+    precondition(report.summary.contains("Declared I/O · 752640 B"))
+    precondition(report.summary.contains("Fallback · "))
+    let execution = report.inputInterfaces[0].execution
     precondition(execution.device == "cpu:0" && execution.fallback != nil)
     precondition(execution.workflowIOBytes == 224 * 224 * 3 * 5)
     precondition(inspected.speech == nil && inspected.descriptors.map(\.contract) == ["nxrt.tensor"])
@@ -767,6 +775,9 @@ func checkGeneration(_ assets: URL) async throws {
   let restricted = try await Model.inspect(root, disabledDrivers: [driver, "example.other@2"])
   let disabled = restricted.descriptors.first?.generation[key]
   precondition(disabled?.status == "unavailable" && disabled?.reason?.contains(driver) == true)
+  let report = restricted.workflowReport
+  precondition(report.inputInterfaces.contains { $0.tensors != nil })
+  precondition(report.summary.contains(driver) && report.summary.contains(key + " · "))
   let direct = try await restricted.prepareTensors()
   let input = try Tensor(int64: [0], shape: [1, 1])
   let raw = try await direct.run(["ids": input], outputs: ["logits"])

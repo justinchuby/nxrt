@@ -198,6 +198,18 @@ in `execution.fallback`. For example, use `placement: .prefer(.webGPU)` in
 Swift or `placement = PlacementPolicy.Prefer(ExecutionDevice.WEBGPU)` in Kotlin.
 Per-graph sessions have their own provider selection and placement report.
 
+Use `model.workflowReport` for the same preflight that Playground shows
+under **Inspect model**. The snapshot survives closing the model. Its
+`descriptors` include rejected entries. `inputInterfaces` selects entries
+with SDK input descriptions for building controls. For example, a classifier
+without canvas geometry still appears in the report and accepts a prepared
+tensor through `classify`. It does not offer a photo input.
+
+Use `report.summary` for display. It gives the planned owner or the rejected
+field and reason, CPU fallback when applicable, and the declared I/O estimate.
+Inspect the structured descriptors for programmatic decisions. A plan alone
+does not establish which kernels ran or whether the model fits in memory.
+
 Each descriptor exposes the candidate provider and device, the binary graph
 load limit, and optional `execution.workflowIOBytes`. The estimate counts one
 copy of each declared workflow input and output using tensor shapes and storage

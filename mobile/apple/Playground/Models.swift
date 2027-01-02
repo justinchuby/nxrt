@@ -1327,14 +1327,9 @@ struct Models: View {
         do {
           try await Model.withInspected(path, maxLoadBytes: Int(modelLimit), admission: admission) { inspected in
             choices = inspected.generationChoices
-            workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil || $0.utterances != nil }
-            for item in inspected.descriptors {
-              for (name, view) in item.generation where view.reason != nil {
-                details.append("\(name) · \(view.reason ?? view.status)")
-              }
-              let status = item.availability.reason ?? "Ready to prepare"
-              details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
-            }
+            let report = inspected.workflowReport
+            workflows = report.inputInterfaces
+            details.append(report.summary)
           }
         } catch {
           details.append("Workflow inspection failed. " + error.localizedDescription)

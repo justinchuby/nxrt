@@ -250,6 +250,42 @@ public final class Model: Sendable {
     }
   }
 
+  /// Declaration-time evidence. This snapshot outlives the inspected model.
+  public struct WorkflowReport: Sendable {
+    public let descriptors: [Descriptor]
+
+    /// Entries with SDK input descriptions. Preparation can still fail.
+    public var inputInterfaces: [Descriptor] {
+      descriptors.filter {
+        $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil ||
+        $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil ||
+        $0.transducer != nil || $0.speech != nil || $0.utterances != nil
+      }
+    }
+
+    public var summary: String {
+      descriptors.map { item in
+        let availability = item.availability
+        let execution = item.execution
+        var lines = ["\(item.entry ?? "Default") · \(item.contract) v\(item.version)"]
+        if availability.status == "needs_preparation", execution.exclusion == nil {
+          lines.append("Planned · \(execution.provider) · \(execution.device) · execution untested")
+          if let fallback = execution.fallback { lines.append("Fallback · " + fallback) }
+        } else {
+          let reason = availability.reason ?? execution.exclusion ?? availability.status
+          lines.append("Unavailable · " + [availability.field, reason].compactMap { $0 }.joined(separator: " · "))
+        }
+        let size = execution.workflowIOBytes.map { "\($0) B" } ?? "unknown"
+        lines.append("Declared I/O · " + size + " · excludes weights, state and scratch")
+        for name in item.generation.keys.sorted() {
+          if let reason = item.generation[name]?.reason { lines.append(name + " · " + reason) }
+        }
+        return lines.joined(separator: "\n")
+      }.joined(separator: "\n\n")
+    }
+  }
+
+  public var workflowReport: WorkflowReport { WorkflowReport(descriptors: descriptors) }
   public let descriptors: [Descriptor]
   /// Declaration only. Successful preparation still depends on weights and memory.
   public var speech: SpeechCapability? { speechCapability(entry: nil) }

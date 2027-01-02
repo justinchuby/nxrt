@@ -87,7 +87,7 @@ PYTHON
 if [[ "${NXRT_CHECK_PLAYGROUND:-}" == 1 ]]; then
     adb -s "$ANDROID_SERIAL" install -r "$app"
     adb -s "$ANDROID_SERIAL" install -r "$demo/sample/android/playground/build/outputs/apk/androidTest/debug/Playground-debug-androidTest.apk"
-    for test in packagedGraph packagedGeneration; do
+    for test in packagedGraph packagedGeneration tensorWorkflow; do
         result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
             -e class "ai.nxrt.playground.PlaygroundTest#$test" ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner)
         echo "$result"
