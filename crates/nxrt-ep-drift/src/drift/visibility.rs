@@ -335,6 +335,7 @@ pub(super) fn emit_compact_indices(
     indices: &Value,
     width: usize,
     grouped: Option<(&Value, usize)>,
+    scores: Option<&Value>,
 ) -> Result<(Value, Value)> {
     use super::builder::Scalar;
 
@@ -361,6 +362,19 @@ pub(super) fn emit_compact_indices(
                 ))
             })?;
         ports.push((c"tail", tail));
+        let mask = if let Some(scores) = scores {
+            if scores.shape() != [1, 1, rows, groups as i32] {
+                return Err(super::invalid(
+                    "group score shape does not match index rows",
+                ));
+            }
+            ports.push((c"scores", scores));
+            // A -1 group expands entirely to negative keys. Test the
+            // exact FP32 infinity bits so NaNs remain visible.
+            "if (as_type<uint>(args.scores.Read(row, 0, slice >> 1)[(slice & 1) * 2 + i]) == 0xff800000u) continue;"
+        } else {
+            ""
+        };
         // Multiply both words modulo 2^64. Max(-1, key) has no effect on
         // visibility. Clip a partial final group before emitting its bits.
         let shift = size.trailing_zeros();
@@ -369,6 +383,7 @@ pub(super) fn emit_compact_indices(
   for (int slice = local; slice < args.indices.Slices(); slice += {THREADS}) {{
     int4 ranks = args.indices.Read(row, 0, slice);
     for (int i = 0; i < 2; ++i) {{
+      {mask}
       uint lo = uint(ranks[2 * i]);
       uint hi = (uint(ranks[2 * i + 1]) << {shift}) | (lo >> {carry});
       uint base = lo << {shift};

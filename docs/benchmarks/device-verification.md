@@ -5098,3 +5098,50 @@ recommended profiles preserved IDs, publication groups and proposal
 counters. Separate two-sample medians were 186.46 to 185.17 tok/s at
 high effort and 189.04 to 190.14 with thinking off. This checks
 sampled correctness without establishing a throughput gain.
+
+### Fold the invalid group mask into sparse visibility
+
+A grouped expansion can replace an ID with -1 when its FP32 score
+equals negative infinity. Each key of that group is then negative.
+Pass the original IDs and scores to the bitmap kernel and skip its
+atomic OR for exactly that bit pattern. A NaN leaves the group
+visible. Keep the individual tail, clipping, deduplication and
+ascending reduction order. Require the exact scalar constants, no
+broadcast across score or index rows and private Equal and Where
+results. This preserves a separate mask when another consumer needs it.
+
+Compare the Drift plugin at 1a6bd25dd with the fused version on the
+64-core M5 Ultra. Use the same Q4_K_M model and CLI as the reserved
+capacity test above, context 4,224 and device loop two. Alternate
+plugins in one process with Function dispatch and seeds 42–47.
+Exclude the first publication and disable timing. Token IDs matched.
+
+| Greedy input | Outputs | Before tok/s | After tok/s | Faster pairs |
+| --- | ---: | ---: | ---: | ---: |
+| Short France prompt | 96 | 136.17 | 137.45 | 5/6 |
+| 4,096-token Python prefix | 128 | 126.46 | 127.53 | 4/6 |
+
+Ordinary decode fell from 866 to 846 dispatches. For a separate
+GPU diagnostic use the Python prefix, strided sidecar, seven outputs,
+seed 42, adaptive MTP cap two, loop disabled and Metal timing enabled.
+Run the candidate first. Both proposals were accepted on each step.
+Including warmup, the median of eight three-row GPU spans fell from
+9.732 to 9.510 ms (1,332 to 1,312 nodes). Twelve one-row draft spans
+measured 0.810 and 0.804 ms (136 to 134 nodes). These samples cover
+two verification steps per request and exclude host work.
+
+For a separate check use the 96-token CPU-cache chat, the same
+4,224 capacity, adaptive cap and loop limit three, and seed 42.
+With one Function and one Inline sample per plugin, high effort
+measured 190.57 to 191.58 tok/s and thinking off 196.18 to 195.15.
+IDs, publication groups and proposal counters matched across plugins.
+The speed changes have opposite signs and only one seed was tested.
+
+Finally, disable timing, pin MTP to two proposals, restore loop limit
+two and generate 128 greedy tokens on the 4K prefix. Use seeds 42–44
+and alternate Function and Inline after a warmup pair. Run separate
+processes, control first. The six-sample median went from 175.97 to
+179.44 tok/s. First publication measured 1,831.45 to 1,825.24 ms and
+last publication 2,557.50 to 2,535.78 ms. Both builds accepted 72
+of 109 proposals in 55 verification steps and reproduced the same
+IDs and groups. Process order and run variance can affect this result.

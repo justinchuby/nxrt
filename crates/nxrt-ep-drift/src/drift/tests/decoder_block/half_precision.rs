@@ -206,6 +206,9 @@ fn sparse_case(
         let mut expanded_indices = Vec::new();
         if let Some(size) = group_size {
             graph.set_opset_import(String::new(), 29);
+            // Keep plain grouped cases alongside a masked group expansion.
+            let with_scores = size == 4;
+            let mut scores = Vec::new();
             let mut tail = Vec::new();
             for q in 0..queries {
                 for j in 0..input_len {
@@ -221,6 +224,15 @@ fn sparse_case(
                         }
                     };
                     host_groups.push(group);
+                    let masked = with_scores && (j == 0 || group == 5 || q == 2);
+                    scores.push(if masked {
+                        f32::NEG_INFINITY
+                    } else if group == 6 {
+                        f32::NAN
+                    } else {
+                        0.0
+                    });
+                    let group = if masked { -1 } else { group };
                     expanded_indices
                         .extend((0..size).map(|i| (group * size as i64 + i as i64).max(-1)));
                 }
@@ -253,6 +265,42 @@ fn sparse_case(
             let factor = add_i64_scalar(&mut graph, size as i64);
             let sentinel = add_i64_scalar(&mut graph, -1);
             let mut x = groups;
+            if with_scores {
+                let shape = [1, queries, input_len];
+                let score = graph.create_value(DataType::Float32, static_shape(shape));
+                let scalar = graph.create_value(DataType::Float32, static_shape([]));
+                for (id, dims, bytes) in [
+                    (
+                        score,
+                        shape.to_vec(),
+                        scores.into_iter().flat_map(f32::to_le_bytes).collect(),
+                    ),
+                    (scalar, vec![], f32::NEG_INFINITY.to_le_bytes().to_vec()),
+                ] {
+                    graph.set_initializer(
+                        id,
+                        WeightRef::Inline(std::sync::Arc::new(TensorData::from_raw(
+                            DataType::Float32,
+                            dims,
+                            bytes,
+                        ))),
+                    );
+                }
+                let invalid = graph.create_value(DataType::Bool, static_shape(shape));
+                graph.insert_node(Node::new(
+                    NodeId(18),
+                    "Equal",
+                    vec![Some(score), Some(scalar)],
+                    vec![invalid],
+                ));
+                x = graph.create_value(DataType::Int64, static_shape(shape));
+                graph.insert_node(Node::new(
+                    NodeId(19),
+                    "Where",
+                    vec![Some(invalid), Some(sentinel), Some(groups)],
+                    vec![x],
+                ));
+            }
             for (i, (op, y, shape)) in [
                 ("Unsqueeze", axes, vec![1, queries, input_len, 1]),
                 ("Mul", factor, vec![1, queries, input_len, 1]),
@@ -475,6 +523,7 @@ fn sparse_case(
                     .nodes()
                     .values()
                     .any(|n| n.op_type == "SparseAttention"
+                        && n.inputs().len() == if size == 4 { 6 } else { 5 }
                         && n.attr("group_size").and_then(Attribute::as_int) == Some(size as i64))
             );
         }
