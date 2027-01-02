@@ -6,8 +6,6 @@ import ai.nxrt.HubSelection
 import ai.nxrt.LocalFileSource
 import ai.nxrt.ModelStore
 import kotlinx.coroutines.runBlocking
-import ai.nxrt.Session
-import ai.nxrt.Tensor
 import android.app.Activity
 import android.app.Instrumentation
 import android.os.Bundle
@@ -15,9 +13,11 @@ import java.io.File
 
 /** Each phase runs in a separate process. Only install may read bundled assets. */
 class PackageCheck : Instrumentation() {
+    private var fixture: String? = null
     private var phase: String? = null
 
     override fun onCreate(arguments: Bundle?) {
+        fixture = arguments?.getString("fixture")
         phase = arguments?.getString("phase")
         start()
     }
@@ -28,31 +28,30 @@ class PackageCheck : Instrumentation() {
         val code = try {
             when (phase) {
                 "install" -> {
+                    val name = requireNotNull(fixture)
+                    require(name in setOf("external", "chat", "generation", "completion"))
                     check(directory.deleteRecursively() && directory.mkdir())
                     val assets = targetContext.assets
-                    val data = assets.open("external.pin.json").bufferedReader().use { it.readText() }
+                    val data = assets.open("$name.pin.json").bufferedReader().use { it.readText() }
                     val installer = HubInstaller(directory) {
-                        LocalFileSource("external.nxrtpackage") { assets.open("external.nxrtpackage") }
+                        LocalFileSource("$name.nxrtpackage") { assets.open("$name.nxrtpackage") }
                     }
-                    runBlocking { installer.install(HubArtifact(data, 4096), budget = 4096) }
+                    runBlocking { installer.install(HubArtifact(data, 65536), budget = 65536) }
                 }
-                "reopen" -> check(directory.isDirectory)
+                "reopen" -> check(fixture == null && directory.isDirectory)
                 else -> error("Specify install or reopen")
             }
             val root = ModelStore.roots(directory).single()
-            runBlocking {
-                HubSelection.withInstalled(root, 4096) { files ->
-                    Session.open(files.single().absolutePath).use { session ->
-                        val input = Tensor.floats(longArrayOf(1), floatArrayOf(0f))
-                        val output = session.run(mapOf("X" to input), listOf("Y")).getValue("Y")
-                        check(output.toFloatArray().contentEquals(floatArrayOf(2f)))
-                    }
+            val mode = runBlocking {
+                HubSelection.withInstalled(root, 65536) { files ->
+                    checkInstalled(files.single())
                 }
             }
             if (phase == "reopen") {
                 ModelStore.remove(root)
                 check(!root.exists())
             }
+            result.putString("nxrtMode", mode)
             result.putString("nxrtPackage", phase)
             Activity.RESULT_OK
         } catch (error: Throwable) {

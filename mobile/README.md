@@ -1778,16 +1778,30 @@ the hashes. Obtain them through a trusted release channel.
 
 ### Reopen a package in a new process
 
-The [standalone checks](#standalone-sdk-startup) also run a two-process
-test with the Hub variant. The first process installs
-[external.nxrtpackage](native/external.nxrtpackage) in an empty directory
-using a [synthetic pin](native/external.pin.json) and saves the pin locally.
-The next process reopens the verified file using only that directory.
-Both processes run the default graph with a single Float32 zero and require
-`Y = [2]`, matching Playground's **Add bundled .nxrtpackage** → **Inspect
-model** → **Run locally**. This checks that the packaged weight survives a
-restart. The fixture has no live repository and the test makes no download.
-Run the [UI checks](#device-ui-checks) separately with an empty test library.
+The [standalone checks](#standalone-sdk-startup) exercise these archives
+on an iOS simulator or Android emulator. They use only local fixtures and
+synthetic Hub descriptors. The tests run without a live repository.
+
+| SDK modules | Fixture | Required output in both processes |
+| --- | --- | --- |
+| Hub | [external](native/external.nxrtpackage) | Float32 input `X = [0]` gives `Y = [2]` using packaged weights. |
+| Hub and Workflow | [chat](native/chat.nxrtpackage) | One user turn with `hello` gives token IDs 4 and 5, final text `reply` and EOS. |
+| Same chat client | [generation](native/generation.nxrtpackage) | Same graph and output with a six-row budget instead of 4096. |
+| Same chat client | [completion](native/completion.nxrtpackage) | Inspection exposes one raw generation interface and no chat choice. Stop before preparing a program. |
+
+For each archive, the first process starts with an empty store, installs
+through `HubInstaller` and runs under `HubSelection.withInstalled`. The next
+process receives only the installation directory. It reopens the verified
+selection, repeats inference, releases its lease and deletes the installation.
+All three generation archives install as `nested/model.nxrtpackage`. The consumer
+selects a unique chat interface from `generationChoices`, prepares its
+program and reads the token stream with a one-item queue.
+
+In Playground, run **Add bundled .nxrtpackage** for the external-weight
+case or **Add text generation example** for the chat case. Inspect the
+model, leave chat enabled and enter `hello`. The [UI checks](#device-ui-checks)
+exercise these paths separately. Live download and physical-device checks
+are tracked separately in [#6384](https://github.com/justinchuby/nxrt/issues/6384).
 
 ### Cross-format KV handoff
 

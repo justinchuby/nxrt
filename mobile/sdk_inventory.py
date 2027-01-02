@@ -239,7 +239,9 @@ def apple(root, version, suffix):
         if workflow:
             swift.getinfo("sdk/native/tests/classifier.json")
             swift.getinfo("sdk/native/tests/projection.yaml")
-            swift.getinfo("sdk/native/generation.nxrtpackage")
+            for fixture in ("chat", "generation", "completion"):
+                swift.getinfo(f"sdk/native/{fixture}.nxrtpackage")
+                swift.getinfo(f"sdk/native/{fixture}.pin.json")
             for member in ("inference_metadata.yaml", "dialog.jinja", "text.json", "head.onnx.textproto"):
                 swift.getinfo(f"sdk/native/tests/generation/{member}")
             for module in ("Model", "Speech", "Utterances"):

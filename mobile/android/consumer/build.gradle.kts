@@ -3,6 +3,10 @@ plugins {
     id("org.jetbrains.kotlin.android") version "2.2.21"
 }
 
+kotlin {
+    compilerOptions.jvmTarget.set(org.jetbrains.kotlin.gradle.dsl.JvmTarget.JVM_17)
+}
+
 android {
     namespace = "ai.nxrt.consumer"
     compileSdk = 35
@@ -34,11 +38,14 @@ android {
             assets.srcDir("src/sdkChecks/assets")
         }
     }
+    for (variant in listOf("hub", "hubTextWorkflow")) {
+        sourceSets[variant].java.srcDir("src/packageChecks/kotlin")
+    }
     sourceSets["hub"].java.srcDir("src/hubChecks/kotlin")
     sourceSets["text"].java.srcDir("src/textChecks/kotlin")
     listOf("workflow", "hubTextWorkflow").forEach { variant ->
         sourceSets[variant].apply {
-            manifest.srcFile("src/workflowChecks/AndroidManifest.xml")
+            if (variant == "workflow") manifest.srcFile("src/workflowChecks/AndroidManifest.xml")
             java.srcDir("src/workflowChecks/kotlin")
             assets.srcDir("src/workflowChecks/assets")
         }

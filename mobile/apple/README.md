@@ -374,8 +374,8 @@ come from the ZIP. The checkout supplies the independent consumer and checks.
 
 For local development leave that variable unset. After building the Workflow XCFramework, run `./check-ios.sh` to link the
 Swift consumer for arm64 iOS and Simulator and inspect dynamic dependencies.
-Mobile CI uses `./check-ios.sh --simulator --playground` to run all four
-consumers and the Playground metrics and packaged graph tests on an
+Mobile CI uses `./check-ios.sh --simulator --playground` to run all five
+consumers and the Playground metrics, packaged graph and chat tests on an
 available iPhone simulator. The UI test requires an empty model library.
 Omit `--playground` to run the consumers without installing the app.
 The script prefers an already booted device and shuts down
@@ -383,12 +383,14 @@ only one it started. Use `./check-ios.sh <simulator-UDID>` to target a booted
 simulator explicitly. Each configuration checks repeated inference, admission,
 `external.nxrtpackage` and `history.nxrtpackage`. The Workflow consumer also streams
 `generation.nxrtpackage` through EOS and verifies the Playground's
-`chat.nxrtpackage` with and without conversation history.
+`chat.nxrtpackage` with and without conversation history. The Hub and combined
+Hub + Workflow checks [reopen installed packages in fresh processes](../README.md#reopen-a-package-in-a-new-process).
 
 ### Linked executable size
 
-The first three rows predate the Workflow migration. The last row uses the
-Workflow release simulator archive with SDK 0.1.0-dev.9 and iOS SDK 27.3.
+The simulator measurements use the Workflow release archive from
+`cc0828a38` with SDK 0.1.0-dev.9 and iOS SDK 27.3. The historical device
+measurements predate the Workflow migration.
 Each delta subtracts a minimal Swift executable built with
 the same optimization, dead stripping and symbol stripping flags. Only the
 selected wrappers and calls vary. The CI ceilings leave room for toolchain
@@ -396,10 +398,11 @@ differences while catching accidental inclusion of the full generation stack.
 
 | Swift calls | Device delta (bytes) | Simulator delta (bytes) | CI ceiling |
 | --- | ---: | ---: | ---: |
-| Core | 28,173,328 | 28,080,096 | 36 MiB |
-| Core + Hub | 28,591,432 | 28,501,480 | 36 MiB |
-| Core + Text | 29,774,008 | 29,693,760 | 36 MiB |
-| Core + Workflow | — | 70,000,640 | 80 MiB |
+| Core | 28,173,328 | 28,667,120 | 36 MiB |
+| Core + Hub | 28,591,432 | 29,325,896 | 36 MiB |
+| Core + Text | 29,774,008 | 30,263,392 | 36 MiB |
+| Core + Workflow | — | 72,018,192 | 80 MiB |
+| Core + Hub + Workflow | — | 72,612,928 | 80 MiB |
 
 These figures exclude models, application resources, distribution signing
 and store compression. The device executables were linked and inspected only.

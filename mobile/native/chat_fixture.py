@@ -1,5 +1,6 @@
-"""Build both mobile text packages from a V3 logits program with growing feedback."""
+"""Build mobile text packages and their synthetic offline pins from a V3 logits program with growing feedback."""
 
+import hashlib
 import json
 import struct
 import zipfile
@@ -60,7 +61,7 @@ graph {
 """
 
 
-def build(max_rows: int, *, multiple: bool = False) -> bytes:
+def build(max_rows: int, *, multiple: bool = False, completion_only: bool = False) -> bytes:
     step = {
         "inputs": {
             "ids": {"dtype": "int64", "shape": [1, "seq"]},
@@ -112,7 +113,9 @@ def build(max_rows: int, *, multiple: bool = False) -> bytes:
             }
         },
     }
-    if multiple:
+    if completion_only:
+        del parameters["chat"]
+    elif multiple:
         del metadata["default"]
         raw = {**parameters, "max_rows": 6}
         del raw["chat"]
@@ -126,6 +129,8 @@ def build(max_rows: int, *, multiple: bool = False) -> bytes:
         "inference_metadata.json": json.dumps(metadata, separators=(",", ":")).encode(),
         "tokenizer.json": json.dumps(TOKENIZER, separators=(",", ":")).encode(),
     }
+    if completion_only:
+        del entries["chat.jinja"]
     buffer = BytesIO()
     with zipfile.ZipFile(buffer, "w") as archive:
         for name, data in sorted(entries.items()):
@@ -139,5 +144,18 @@ def build(max_rows: int, *, multiple: bool = False) -> bytes:
 
 if __name__ == "__main__":
     root = Path(__file__).parent
-    (root / "generation.nxrtpackage").write_bytes(build(6))
-    (root / "chat.nxrtpackage").write_bytes(build(4096))
+    for name, data in (
+        ("generation", build(6)),
+        ("chat", build(4096)),
+        ("completion", build(6, completion_only=True)),
+    ):
+        digest = hashlib.sha256(data).hexdigest()
+        pin = {
+            "repository": "org/demo",
+            "revision": digest[:40],
+            "filename": "nested/model.nxrtpackage",
+            "bytes": len(data),
+            "sha256": digest,
+        }
+        (root / f"{name}.nxrtpackage").write_bytes(data)
+        (root / f"{name}.pin.json").write_text(json.dumps(pin, indent=2) + "\n")
