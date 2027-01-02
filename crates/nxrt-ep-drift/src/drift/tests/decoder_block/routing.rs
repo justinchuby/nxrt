@@ -103,6 +103,10 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         (1030, 65, 37),
         (4099, 5, 0),
         (32768, 31, 0),
+        (65_536, 4, 0),
+        (65_537, 32, 0),
+        (65_537, 33, 0),
+        (66_000, 17, 123),
         (248077, 30, 0),
     ] {
         let mut samples = vec![0_f32; channels];
