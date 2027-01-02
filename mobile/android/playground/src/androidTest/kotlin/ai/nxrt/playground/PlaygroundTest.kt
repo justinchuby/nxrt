@@ -52,6 +52,27 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun captionSourceLifetime() {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val folder = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "invalid-caption").toFile()
+        try {
+            val plan = CaptionPlan.installed({ folder }, "missing", 1024, segmented = true)
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                runBlocking {
+                    var ready = false
+                    val failure = runCatching {
+                        plan.run(context, host, false, kotlinx.coroutines.CompletableDeferred(),
+                            {}, { ready = true }, { _, _ -> })
+                    }.exceptionOrNull()
+                    check(failure != null && failure !is kotlinx.coroutines.CancellationException)
+                    check(!ready && folder.isDirectory)
+                }
+            }
+        } finally {
+            folder.delete()
+        }
+    }
+
     @Test fun captionBindings() {
         val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
         fun pins(name: String) = ai.nxrt.HubSelection.restore(
@@ -94,7 +115,7 @@ class PlaygroundTest {
         var finals = 0
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
-                context.cohereCaptions(pins("cohere.json"), File(context.cacheDir, "q4"), host, true,
+                CaptionPlan.nano(pins("cohere.json"), File(context.cacheDir, "q4")).run(context, host, true,
                     kotlinx.coroutines.CompletableDeferred(), { lines = it }, { readyAt = System.nanoTime() }) { value, metric ->
                     val elapsed = readyAt?.let { System.nanoTime() - it }
                     if (metric.startsWith("Draft")) {
@@ -269,6 +290,32 @@ class PlaygroundTest {
                 val error = runCatching { decision.analyze(root, host, "word ".repeat(128), "test") }.exceptionOrNull()
                 assertTrue(error.toString(), error?.message?.contains("128") == true)
             }
+        }
+    }
+
+    @Test fun transducerCaptionPlan() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "transducer")
+        val selection = ai.nxrt.HubSelection.restore(
+            context.assets.open("starling.json").bufferedReader().use { it.readText() }, HubInstaller.ceiling)
+        val catalog = CatalogFiles("starlingEncoder", selection)
+        val pins = java.nio.file.Files.createTempDirectory(context.cacheDir.toPath(), "caption-pins").toFile()
+        try {
+            for ((name, pin) in catalog.aliases) {
+                File(root, name).copyTo(pin.file(pins))
+            }
+            for (pin in catalog.samples) {
+                File(root, pin.url.path.substringAfterLast('/')).copyTo(pin.file(pins))
+            }
+            var text = ""
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                CaptionPlan.starling(selection, pins).run(context, host, true, kotlinx.coroutines.CompletableDeferred(),
+                    {}, {}, { value, _ -> text = value })
+            }
+            for (word in listOf("研究", "LIGHT", "看板")) assertTrue(text, text.contains(word))
+        } finally {
+            pins.deleteRecursively()
         }
     }
 

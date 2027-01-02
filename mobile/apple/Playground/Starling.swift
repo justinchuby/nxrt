@@ -94,33 +94,51 @@ struct CaptionSource: AsyncSequence, Sendable {
   }
 }
 
-enum CaptionPlan: Sendable {
-  case nano(HubSelection, URL)
-  case starling(HubSelection, URL)
-  case segmented(@Sendable () async throws -> URL, String, Int)
-  case installed(@Sendable () async throws -> URL, String, Int)
-
-  var title: String {
-    switch self {
-    case .nano: "Continuous captions · Cohere Transcribe 2 Nano"
-    case .starling: "Continuous captions · Starling"
-    case .installed, .segmented: "Continuous captions"
-    }
+struct CaptionPlan: Sendable {
+  enum Source: Sendable {
+    case staged(@Sendable () throws -> URL)
+    case installed(@Sendable () async throws -> URL, String)
   }
 
-  var help: String {
-    switch self {
-    case .nano: "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
-    case .starling: "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
-    case .segmented: "Drafts update while you speak. A pause or the package clip limit finalizes the text."
-    case .installed: "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
-    }
-  }
+  let title: String
+  let help: String
+  let limit: Int
+  let source: Source
+  let sampleAudio: @Sendable () async throws -> [Float]
 
   var sampleLabel: String {
-    if case .segmented = self { return "Stream sample" }
-    if case .installed = self { return "Stream sample" }
+    if case .installed = source { return "Stream sample" }
     return "Stream three languages"
+  }
+
+  static func package(_ open: @escaping @Sendable () async throws -> URL, _ entry: String,
+                      _ limit: Int, segmented: Bool) -> Self {
+    Self(title: "Continuous captions", help: segmented
+         ? "Drafts update while you speak. A pause or the package clip limit finalizes the text."
+         : "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples.",
+         limit: limit, source: .installed(open, entry),
+         sampleAudio: { try Speech.waveform(Speech.resource("brother.wav")).floats() })
+  }
+
+  func run(admission: ConcurrencyLimiter, sample: Bool,
+           timeline: @MainActor @Sendable (String) -> Void, ready: SpeechStream.Ready,
+           update: @escaping TransducerCaptions.Update) async throws {
+    let audio = sample ? try await sampleAudio() : nil
+    let path: URL
+    let entry: String?
+    switch source {
+    case .installed(let open, let name):
+      path = try await open()
+      entry = name
+    case .staged(let assemble):
+      path = try assemble()
+      entry = nil
+    }
+    defer {
+      if case .staged = source { try? FileManager.default.removeItem(at: path) }
+    }
+    try await LiveCaptions.run(path, entry: entry, limit: limit, admission: admission,
+                               audio: audio, timeline: timeline, ready: ready, update: update)
   }
 }
 
@@ -188,18 +206,17 @@ struct CatalogFiles {
   }
 }
 
-enum Starling {
-  static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
-                  ready: SpeechStream.Ready, update: @escaping TransducerCaptions.Update) async throws {
-    let catalog = try CatalogFiles("starlingEncoder", selection)
-    let files = try catalog.open(in: root)
-    let audio: [Float]? = sample ? try catalog.samples.flatMap {
-      try Speech.waveform($0.open(in: root), maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
-    } : nil
-    let folder = try Starling.stage(files)
-    defer { try? FileManager.default.removeItem(at: folder) }
-    try await LiveCaptions.run(folder, entry: nil, limit: 300_000_000, admission: admission,
-                                    audio: audio, timeline: { _ in }, ready: ready, update: update)
+extension CaptionPlan {
+  static func starling(_ selection: HubSelection, _ root: URL) -> Self {
+    Self(title: "Continuous captions · Starling",
+         help: "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.",
+         limit: 300_000_000, source: .staged {
+      try stage(CatalogFiles("starlingEncoder", selection).open(in: root))
+    }, sampleAudio: {
+      try CatalogFiles("starlingEncoder", selection).samples.flatMap {
+        try Speech.waveform($0.open(in: root), maxFrames: 240000).floats() + [Float](repeating: 0, count: 32000)
+      }
+    })
   }
 
   static func stage(_ files: [(URL, String)]) throws -> URL {
@@ -270,20 +287,9 @@ struct CaptionLab: View {
             control = .active(label, finish, captions: String(value.suffix(200)), timing: metrics)
           }
         }
-        switch plan {
-        case .nano(let selection, let root):
-          try await Cohere.run(selection, root: root, admission: admission, sample: sample, timeline: { lines in
-            if !Task.isCancelled && phase == .active { stamps = lines }
-          }, ready: ready, update: update)
-        case .starling(let selection, let root):
-          try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
-        case .segmented(let resolve, let entry, let limit), .installed(let resolve, let entry, let limit):
-          let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
-          try await LiveCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
-                                     audio: audio, timeline: { lines in
-            if !Task.isCancelled && phase == .active { stamps = lines }
-          }, ready: ready, update: update)
-        }
+        try await plan.run(admission: admission, sample: sample, timeline: { lines in
+          if !Task.isCancelled && phase == .active { stamps = lines }
+        }, ready: ready, update: update)
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"
       } catch {

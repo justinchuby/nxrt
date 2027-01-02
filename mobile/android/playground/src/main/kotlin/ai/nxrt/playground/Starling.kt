@@ -82,10 +82,43 @@ internal suspend fun <T> Context.withTransducer(files: List<Pair<File, String>>,
         ), body)
 }
 
-internal sealed interface CaptionPlan {
-    data class Nano(val selection: HubSelection, val root: File) : CaptionPlan
-    data class Starling(val selection: HubSelection, val root: File) : CaptionPlan
-    class Package(val open: () -> File, val entry: String, val limit: Long, val segmented: Boolean) : CaptionPlan
+internal class CaptionPlan(
+    val title: String,
+    val help: String,
+    val sampleLabel: String,
+    private val entry: String?,
+    private val sampleAudio: suspend Context.() -> List<File?>,
+    private val withModel: suspend Context.(ConcurrencyLimiter, suspend (Model) -> Unit) -> Unit,
+) {
+    suspend fun run(context: Context, host: ConcurrencyLimiter, sample: Boolean, finish: Deferred<Unit>,
+                    timeline: (String) -> Unit, ready: () -> Unit, update: (String, String) -> Unit) {
+        val audio = if (sample) withContext(Dispatchers.IO) { context.sampleAudio() } else null
+        context.withModel(host) { model ->
+            context.captions(model, entry, audio, finish, timeline, ready, update)
+        }
+    }
+
+    companion object {
+        fun installed(open: () -> File, entry: String, limit: Long, segmented: Boolean) = CaptionPlan(
+            "Continuous captions",
+            if (segmented) "Drafts update while you speak. A pause or the package clip limit finalizes the text."
+            else "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples.",
+            "Stream sample", entry, { listOf(null) },
+        ) { host, body ->
+            val path = withContext(Dispatchers.IO) { open().absolutePath }
+            Model.withInspected(path, limit, host) { body(it) }
+        }
+
+        fun starling(selection: HubSelection, root: File) = CaptionPlan(
+            "Continuous captions · Starling",
+            "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory.",
+            "Stream three languages", null,
+            { CatalogFiles("starlingEncoder", selection).samples.map { it.open(root) } },
+        ) { host, body ->
+            val files = withContext(Dispatchers.IO) { CatalogFiles("starlingEncoder", selection).open(root) }
+            withTransducer(files, host, body)
+        }
+    }
 }
 
 internal fun Model.TransducerCapability.supportsCaptions() =
@@ -169,26 +202,7 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                     status = if (sample) "Streaming sample…" else "Listening…"
                 }
                 val update = { value: String, summary: String -> text = value; metrics = summary }
-                when (plan) {
-                    is CaptionPlan.Nano -> context.cohereCaptions(plan.selection, plan.root, host, sample, finish,
-                        { stamps = it }, ready, update)
-                    is CaptionPlan.Starling -> {
-                        val (files, audio) = withContext(Dispatchers.IO) {
-                            val catalog = CatalogFiles("starlingEncoder", plan.selection)
-                            catalog.open(plan.root) to if (sample) catalog.samples.map { it.open(plan.root) } else null
-                        }
-                        context.withTransducer(files, host) { model ->
-                            context.captions(model, null, audio, finish, { stamps = it }, ready, update)
-                        }
-                    }
-                    is CaptionPlan.Package -> {
-                        val path = withContext(Dispatchers.IO) { plan.open().absolutePath }
-                        Model.withInspected(path, plan.limit, host) { model ->
-                            context.captions(model, plan.entry, if (sample) listOf(null) else null,
-                                finish, { stamps = it }, ready, update)
-                        }
-                    }
-                }
+                plan.run(context, host, sample, finish, { stamps = it }, ready, update)
                 status = if (text.isBlank()) "No speech detected" else "Captions complete"
             } catch (error: Throwable) {
                 metrics = ""
@@ -204,20 +218,11 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
         if (it && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) begin(false)
         else status = "Allow microphone access in Settings or stream the sample."
     }
-    Text(when (plan) {
-        is CaptionPlan.Nano -> "Continuous captions · Cohere Transcribe 2 Nano"
-        is CaptionPlan.Starling -> "Continuous captions · Starling"
-        is CaptionPlan.Package -> "Continuous captions"
-    }, style = MaterialTheme.typography.titleMedium)
+    Text(plan.title, style = MaterialTheme.typography.titleMedium)
     if (job == null) {
-        Text(when (plan) {
-            is CaptionPlan.Nano -> "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
-            is CaptionPlan.Starling -> "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
-            is CaptionPlan.Package -> if (plan.segmented) "Drafts update while you speak. A pause or the package clip limit finalizes the text."
-            else "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
-        })
+        Text(plan.help)
         Button({ begin(true) }, enabled = idle) {
-            Text(if (plan is CaptionPlan.Package) "Stream sample" else "Stream three languages")
+            Text(plan.sampleLabel)
         }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
             Text("Start continuous captions")

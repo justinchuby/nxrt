@@ -11,6 +11,30 @@ import XCTest
 final class DownloadTests: XCTestCase {
   #if targetEnvironment(simulator)
   @MainActor
+  func testCaptionSourceLifetime() async throws {
+    let folder = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: folder, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: folder) }
+    let host = try ConcurrencyLimiter(limit: 1)
+    let installed = CaptionPlan.package({ folder }, "missing", 1024, segmented: true)
+    let staged = CaptionPlan(title: "", help: "", limit: 1024, source: .staged { folder },
+                             sampleAudio: { XCTFail("Unexpected sample load"); return [] })
+    for plan in [installed, staged] {
+      do {
+        try await plan.run(admission: host, sample: false, timeline: { _ in },
+                           ready: { _ in XCTFail("Unexpected microphone access") }, update: { _, _ in })
+        XCTFail("An empty directory cannot provide captions")
+      } catch {
+        XCTAssertFalse(error is CancellationError)
+      }
+      if case .installed = plan.source {
+        XCTAssertTrue(FileManager.default.fileExists(atPath: folder.path))
+      }
+    }
+    XCTAssertFalse(FileManager.default.fileExists(atPath: folder.path))
+  }
+
+  @MainActor
   func testCaptionBindings() throws {
     func pins(_ name: String) throws -> [HubArtifact] {
       try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: HubInstaller.ceiling).files
@@ -68,7 +92,7 @@ final class DownloadTests: XCTestCase {
     var residentBytes: [UInt64?] = []
     var drafts = 0
     var finals = 0
-    try await Cohere.run(pins("cohere.json"), root: root, admission: ConcurrencyLimiter(limit: 1),
+    try await CaptionPlan.nano(pins("cohere.json"), root).run(admission: ConcurrencyLimiter(limit: 1),
                          sample: true, timeline: { lines = $0 }, ready: { _ in start = .now }) { value, metric in
       let elapsed = start?.duration(to: .now)
       if metric.hasPrefix("Draft") {
@@ -257,11 +281,33 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testTransducerCaptionPlan() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("transducer")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned transducer and WAVs.")
+    let selection = try HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")),
+                                     maxBytes: HubInstaller.ceiling)
+    let catalog = try CatalogFiles("starlingEncoder", selection)
+    let pins = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: pins, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: pins) }
+    for (name, pin) in catalog.aliases {
+      try FileManager.default.linkItem(at: root.appendingPathComponent(name), to: pin.file(in: pins))
+    }
+    for pin in catalog.samples {
+      try FileManager.default.linkItem(at: root.appendingPathComponent(pin.url.lastPathComponent), to: pin.file(in: pins))
+    }
+    var text = ""
+    try await CaptionPlan.starling(selection, pins).run(admission: ConcurrencyLimiter(limit: 1),
+        sample: true, timeline: { _ in }, ready: { _ in }) { value, _ in text = value }
+    for word in ["研究", "LIGHT", "看板"] { XCTAssertTrue(text.contains(word), text) }
+  }
+
+  @MainActor
   func testTransducer() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("transducer")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned transducer and WAVs on the simulator.")
     let files = ["encoder.onnx", "decoder.onnx", "joiner.onnx", "tokens.txt"].map { (root.appendingPathComponent($0), $0) }
-    let folder = try Starling.stage(files)
+    let folder = try CaptionPlan.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
     let invalid = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
     do {

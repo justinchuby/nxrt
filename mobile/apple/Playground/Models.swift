@@ -1161,7 +1161,7 @@ struct Models: View {
         if let policy = item.utterances, let name = item.entry {
           DisclosureGroup("Live transcription · " + name) {
             if policy.sampleRate == 16000, let required = policy.requiredSamples(in: interfaces), required <= 960000 {
-              CaptionLab(plan: .segmented({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
+              CaptionLab(plan: .package({ try await entry.open() }, name, Int(modelLimit), segmented: true), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
               Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
@@ -1171,7 +1171,7 @@ struct Models: View {
         if let profile = item.transducer, let name = item.entry {
           DisclosureGroup("Streaming transducer · " + name) {
             if profile.supportsCaptions {
-              CaptionLab(plan: .installed({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
+              CaptionLab(plan: .package({ try await entry.open() }, name, Int(modelLimit), segmented: false), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
               Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")
