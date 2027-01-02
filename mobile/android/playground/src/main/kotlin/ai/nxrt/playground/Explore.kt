@@ -21,6 +21,7 @@ import androidx.compose.ui.graphics.drawscope.rotate
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import ai.nxrt.Model
 import androidx.lifecycle.Lifecycle
 import kotlin.math.abs
 import kotlin.math.sin
@@ -35,6 +36,18 @@ internal enum class Scene(val title: String, val subtitle: String, val tint: Col
     Decision("Make a decision", "Test a statement", Color(0xFF0D7362)),
     Transcribe("Transcribe audio", "English speech", Color(0xFFAC4D33)),
     Digits("Recognize digits", "Try handwriting", Color(0xFF8040B2))
+}
+
+// Pick controls from SDK declarations. Keep the full report for cross-entry references.
+internal fun Scene.presents(item: Model.Descriptor) = when (this) {
+    Scene.Photo -> item.imageTask == Model.ImageTask.CLASSIFICATION
+    Scene.Segment -> item.imageTask == Model.ImageTask.FOREGROUND
+    Scene.Voice -> item.synthesis != null
+    Scene.Decision -> item.entailment != null
+    Scene.Art -> item.seededNormal != null
+    Scene.Transcribe -> item.ctc != null || item.speech != null
+    Scene.Captions -> item.transducer != null || item.utterances != null || item.speech != null
+    Scene.Story, Scene.Digits -> false
 }
 
 @Composable

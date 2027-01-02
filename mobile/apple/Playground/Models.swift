@@ -408,13 +408,31 @@ struct Models: View {
           Section {
             Label(current.rawValue, systemImage: current.symbol)
               .font(.title2.bold()).foregroundStyle(PlaygroundStyle.ink)
-            Text(current.description).foregroundStyle(.secondary)
+            if selected?.packaged != true { Text(current.description).foregroundStyle(.secondary) }
+            let packages = (entries ?? []).filter(\.packaged)
+            if !packages.isEmpty {
+              Menu("Use installed package") {
+                ForEach(packages) { item in
+                  Button(item.label) {
+                    select(item)
+                    useModel(item) { try await inspect(item, .source) }
+                  }
+                }
+              }.disabled(job != nil)
+              if let selected, selected.packaged {
+                Text(selected.label).font(.caption)
+                Button("Use example") { select(entries?.first { $0.matches(scenario) }) }.disabled(job != nil)
+                if packageCheck == nil && job == nil {
+                  Button("Inspect package") { useModel(selected) { try await inspect(selected, .source) } }
+                }
+              }
+            }
           }
         }
         Section {
           if scenario == nil {
             storageControls
-          } else if selected == nil {
+          } else if selected == nil || selected?.packaged == true {
             DisclosureGroup("Storage · \(modelLimit / 1_048_576) MiB model limit") {
               storageControls
             }
@@ -1058,9 +1076,17 @@ struct Models: View {
       }
     }
     if entry.packaged, let check = packageCheck {
-      let workflows = check.report?.inputInterfaces ?? []
-      let choices = check.report?.generationChoices ?? []
-      let details = !workflows.isEmpty ? "Package details" : "Text workflow unavailable"
+      let interfaces = check.report?.inputInterfaces ?? []
+      let workflows = interfaces.filter { scenario?.presents($0) ?? true }
+      let choices = scenario == nil || scenario == .story ? (check.report?.generationChoices ?? []) : []
+      if scenario != nil && choices.isEmpty && workflows.isEmpty {
+        if check.report == nil {
+          Text(check.details).foregroundStyle(.red)
+        } else {
+          Text("No matching workflow for this scenario. Choose another package or use the example.")
+        }
+      }
+      let details = scenario != nil || !workflows.isEmpty ? "Package details" : "Text workflow unavailable"
       DisclosureGroup(!choices.isEmpty ? "Text workflow declared · execution untested" : details) {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
@@ -1076,7 +1102,7 @@ struct Models: View {
         }
         if let policy = item.utterances, let name = item.entry {
           DisclosureGroup("Live transcription · " + name) {
-            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: workflows), required <= 960000 {
+            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: interfaces), required <= 960000 {
               CaptionLab(plan: .segmented({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
@@ -1268,12 +1294,16 @@ struct Models: View {
     if mode == .source {
       let graph: ModelDeclaration?
       var details: [String] = []
-      do {
-        graph = try await Session.inspect(path, maxLoadBytes: graphLimit)
-      } catch {
-        guard selected.packaged else { throw error }
+      if scenario != nil {
         graph = nil
-        details.append("Default graph: \(error.localizedDescription)")
+      } else {
+        do {
+          graph = try await Session.inspect(path, maxLoadBytes: graphLimit)
+        } catch {
+          guard selected.packaged else { throw error }
+          graph = nil
+          details.append("Default graph: \(error.localizedDescription)")
+        }
       }
       if selected.packaged {
         try Task.checkCancellation()

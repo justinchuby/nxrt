@@ -320,6 +320,22 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun exploreInterfaces() = runBlocking {
+        val directory = File(InstrumentationRegistry.getInstrumentation().targetContext.cacheDir, "explore-fixtures")
+        assumeTrue(directory.isDirectory)
+        val cases = mapOf(
+            "mobilenet" to Scene.Photo, "u2netp" to Scene.Segment, "seed" to Scene.Art, "claim" to Scene.Decision,
+            "voice" to Scene.Voice, "ctc" to Scene.Transcribe, "transducer" to Scene.Captions
+        )
+        for ((name, expected) in cases) {
+            val file = File(directory, "$name.nxrtpackage")
+            val report = ai.nxrt.Model.withInspected(file.absolutePath, 512L shl 20) { it.workflowReport }
+            val scenes = Scene.entries.filter { scene -> report.inputInterfaces.any { scene.presents(it) } }
+            check(scenes == listOf(expected)) { "$name mapped to $scenes. ${report.summary}" }
+            check(report.generationChoices.isEmpty())
+        }
+    }
+
     @Test fun packageVision() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -887,6 +903,19 @@ class PlaygroundTest {
         ui.onNodeWithText("Models").performClick()
         waitForText("00 Seed fixture", substring = true)
         tap("Inspect model")
+        runSampler()
+    }
+
+    @Test fun exploreSampling() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("seedUI") == "true")
+        tap("Generate art")
+        tap("Use installed package")
+        waitForText("00 Seed fixture", substring = true)
+        ui.onNodeWithText("00 Seed fixture", substring = true).performClick()
+        runSampler()
+    }
+
+    private fun runSampler() {
         tap("Seeded sampling · draw")
         val seed = ui.onNodeWithTag("sampleSeed")
         val run = ui.onNodeWithText("Run sampler")
@@ -1469,6 +1498,29 @@ class PlaygroundTest {
         ui.onNodeWithText("Models").performClick()
         waitForText("00 Multiple views", substring = true)
         tap("Inspect model")
+        runCompletion()
+    }
+
+    @Test fun explorePackage() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("multiText") == "true")
+        fun choosePackage() {
+            tap("Use installed package")
+            waitForText("00 Multiple views", substring = true)
+            ui.onNodeWithText("00 Multiple views", substring = true).performClick()
+        }
+        tap("Generate art")
+        choosePackage()
+        waitForText("No matching workflow for this scenario. Choose another package or use the example.")
+        ui.onNodeWithTag("generation-input").assertDoesNotExist()
+        tap("Use example")
+        waitForText("Download Kolam Kala")
+        ui.onNodeWithText("‹ Back").performClick()
+        tap("Write a story")
+        choosePackage()
+        runCompletion()
+    }
+
+    private fun runCompletion() {
         waitForText("Text generation · complete")
         ui.onNodeWithText("Text generation · reply").assertExists()
         ui.onNodeWithText("Use chat template").assertIsOn()

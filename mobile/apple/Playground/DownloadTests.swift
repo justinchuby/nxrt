@@ -326,6 +326,23 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testExploreInterfaces() async throws {
+    let directory = URL.cachesDirectory.appendingPathComponent("explore-fixtures")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: directory.path), "Stage the Explore packages.")
+    let cases: [(String, Scenario)] = [
+      ("mobilenet", .classify), ("u2netp", .segment), ("seed", .art), ("claim", .decision),
+      ("voice", .voice), ("ctc", .audio), ("transducer", .captions)
+    ]
+    for (name, expected) in cases {
+      let file = directory.appendingPathComponent(name + ".nxrtpackage")
+      let report = try await Model.withInspected(file, maxLoadBytes: 512 << 20) { $0.workflowReport }
+      let scenes = Scenario.allCases.filter { scene in report.inputInterfaces.contains(where: scene.presents) }
+      XCTAssertEqual(scenes, [expected], name + " " + report.summary)
+      XCTAssertTrue(report.generationChoices.isEmpty)
+    }
+  }
+
+  @MainActor
   func testPackageVision() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("vision-fixtures")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
