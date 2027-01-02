@@ -244,8 +244,13 @@ impl ImportedProgram {
                 .expect("checked PT2 product")
                 .declaration();
             Some(
-                doc.single_graph_json(product.primary_id(), name)
-                    .map_err(|e| ImportError::Encode(e.to_string()))?,
+                doc.single_graph_json(
+                    product.primary_id().ok_or_else(|| {
+                        ImportError::Encode("ONNX export requires a primary graph".into())
+                    })?,
+                    name,
+                )
+                .map_err(|e| ImportError::Encode(e.to_string()))?,
             )
         } else {
             None

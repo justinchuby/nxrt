@@ -140,7 +140,9 @@ impl<'a> WorkflowPackage<'a> {
         model: &'a nxrt_mobius::assembly::ModelArtifact<nxrt_loader::WeightStore>,
     ) -> Result<Self> {
         Ok(Self {
-            primary: model.primary_id(),
+            primary: model
+                .primary_id()
+                .context("workflow publication requires a primary graph")?,
             metadata: model
                 .metadata()
                 .context("package export requires assembled workflow metadata")?

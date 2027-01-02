@@ -1866,3 +1866,25 @@ impl SpeechModel {
         Ok((model, resources))
     }
 }
+
+#[test]
+fn graphless_tensor_program_runs_from_inspection() -> Result<()> {
+    let root = tempfile::tempdir()?;
+    std::fs::write(
+        root.path().join("inference_metadata.json"),
+        r#"{"schema_version":"v3","programs":{"echo":{
+            "inputs":{"x":{"dtype":"int64","shape":[1]}},
+            "outputs":{"y":{"dtype":"int64","shape":[1]}},
+            "body":[{"emit":{"output":"y","value":"x"}}]
+        }}}"#,
+    )?;
+    let inspect = || InspectedModel::inspect(root.path(), Default::default());
+    assert!(inspect()?.prepare_tensors(Some("unknown")).is_err());
+    let mut model = inspect()?.prepare_tensors(Some("echo"))?;
+    for value in [i64::MIN, i64::MAX] {
+        let input = nxrt_session::Tensor::from_i64(&[1], &[value])?;
+        let output = model.run(&[("x", &input)], &["y"])?;
+        assert_eq!(output[0].try_as_host_bytes()?, input.try_as_host_bytes()?);
+    }
+    Ok(())
+}

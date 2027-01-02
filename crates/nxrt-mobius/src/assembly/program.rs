@@ -407,7 +407,7 @@ mod tests {
             a.program("predict").unwrap().types,
             b.program("predict").unwrap().types
         );
-        assert_eq!(direct.primary_id(), "core");
+        assert_eq!(direct.primary_id(), Some("core"));
         Ok(())
     }
     #[test]
