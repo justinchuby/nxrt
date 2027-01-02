@@ -5145,3 +5145,55 @@ processes, control first. The six-sample median went from 175.97 to
 last publication 2,557.50 to 2,535.78 ms. Both builds accepted 72
 of 109 proposals in 55 verification steps and reproduced the same
 IDs and groups. Process order and run variance can affect this result.
+
+### Share FP32 bank loads across score heads
+
+For the masked score reduction with four 128-wide heads, each head
+previously read the same bank and exchanged results through shared
+memory. Instead let eight lanes score a key against all four heads
+in registers. Read each FP32 vector once and keep channel order
+`lane % 8 + 8 * j`, the shuffle order 4, 2, 1 and the original head
+order. A subgroup writes four scores. Packed FP8 retains its own
+consecutive channel order and eight slices per subgroup.
+
+Compare against 800bae224 on the 64-core M5 Ultra. Use the FP32
+data patterns in `check_masked_scores` with the first N keys visible
+per query, 4 heads, head width 128, ReLU and division by sqrt(128).
+Pass a flat FP32 bank and an INT32 mask directly to the score shader.
+Rotate control and 1, 2, 4 and 8 slices per subgroup over 30 rounds,
+discarding the first five. Time 32 synchronous dispatches in one
+batch with reused buffers and divide elapsed time by 32. Check all
+variants against the original output bytes in the first round.
+The table compares medians in microseconds with one slice per subgroup.
+
+| Queries | Keys | N | Before | One slice | Faster rounds |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 128 | 128 | 27.46 | 23.47 | 25/25 |
+| 3 | 128 | 128 | 23.11 | 23.34 | 9/25 |
+| 1 | 1,056 | 32 | 28.13 | 23.42 | 25/25 |
+| 1 | 1,056 | 1,024 | 28.12 | 24.17 | 25/25 |
+| 3 | 1,056 | 1,024 | 24.39 | 23.67 | 16/25 |
+| 1 | 8,224 | 8,192 | 32.82 | 28.72 | 25/25 |
+| 3 | 8,224 | 8,192 | 35.45 | 31.22 | 25/25 |
+
+Keep the existing multi-query path below 1,024 keys. Require aligned
+four-key slices and 128-thread workgroup support. As above, repeat
+the ordinary greedy comparison with capacity 4,224, loop limit two,
+Function dispatch and seeds 42–47. The 4K prefix rose from 129.75 to
+130.49 tok/s, with matching IDs and five wins in six pairs.
+The short prompt with the same reservation was essentially flat at
+135.26 versus 135.17 tok/s (two wins in six). The short live prefix
+lets most workgroups skip their score calculation in either kernel.
+
+Against the previous section's MTP measurements, rerun the same
+commands with the new plugin. The 4K fixed-depth median was 178.86
+versus 179.44 tok/s. The CPU-cache chat measured 193.49 versus
+191.58 at high effort and 197.36 versus 195.15 with thinking off.
+These separate measurements reproduced IDs, groups and proposal
+counters. They do not establish an MTP throughput improvement.
+
+At 32,768 prompt tokens, capacity 32,896, seed 42 and fixed depth two,
+Function and Inline reproduced the previous 128 greedy IDs and groups,
+including 80 accepted proposals out of 92 in 46 steps. Median throughput
+was 182.50 tok/s across the two samples. Use this as a correctness check
+given the historical spread and intervening changes.

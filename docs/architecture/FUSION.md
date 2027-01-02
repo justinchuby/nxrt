@@ -3385,7 +3385,7 @@ in the internal test policy.
 | --- | --- |
 | ConvChannelParts, ConvInputPrefix, Filter, GroupSwish, LinearAttention, ResizeConv, StreamProjectionSlices, TokenMajorConv, Writeback | Compare every FP32 output in both plans with deterministic input data, using absolute and relative tolerance 1e-5. |
 | NormalizedRouter | Compare weights with the same tolerance and INT64 routing indices bit for bit. |
-| PackedRhsScores | FP16 keys and INT64 mask. Require identical negative infinity for masked entries and absolute error below 1e-4 for finite entries. |
+| PackedRhsScores | Exercise FP8 E4M3FN, FP16 and FP32 keys with an INT64 mask, including a fully masked query and partial final workgroups. Require identical negative infinity for masked entries and absolute error below 1e-4 for finite entries. |
 | RoutedExpert, SharedDown | Execute the actual packed expert banks. Require bitwise FP32 equality for routed output and absolute error below 1e-4 for shared down projection. |
 | SparseAttention | Feed FP8 keys and values with duplicate, invalid and padded indices across 30 direct cases. Six more cases use group sizes 2, 4 and 32 at one and four queries. Check both packed cache reads and explicit widening on replay. Compare each control separately with absolute and relative tolerance 1e-5. |
 | StreamTail | Check BF16, FP16 and Q8 projections with absolute error below 1e-5. |
