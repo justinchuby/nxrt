@@ -1,4 +1,4 @@
-//! Keep row-major FP16 operands packed through narrow broadcast MatMul.
+//! Keep row-major operands packed through narrow broadcast MatMul.
 
 use std::sync::LazyLock;
 
@@ -22,6 +22,17 @@ static PACKED_RHS_MATMUL: LazyLock<Pattern> = LazyLock::new(|| {
     )
 });
 
+static DIRECT_RHS_MATMUL: LazyLock<Pattern> = LazyLock::new(|| {
+    compile_pattern(
+        "(left, right, axes:slots[0:*]) => {
+            transposed = Transpose(right)
+            expanded = Unsqueeze(transposed, ...axes)
+            out = MatMul(left, expanded)
+            return out
+        }",
+    )
+});
+
 static MASKED_SCORES: LazyLock<Pattern> = LazyLock::new(|| {
     compile_pattern(
         "(scores, scale, mask, fill) => {
@@ -36,7 +47,7 @@ pub(super) struct Match {
     pub(super) left: ValueId,
     pub(super) right: ValueId,
     pub(super) right_dtype: DataType,
-    pub(super) views: [NodeId; 3],
+    pub(super) views: [Option<NodeId>; 3],
     pub(super) relu: Option<(NodeId, ValueId)>,
 }
 
@@ -51,17 +62,43 @@ impl Match {
         }
         let matched = session
             .match_at(&PACKED_RHS_MATMUL, matmul.id(), closed_options())
-            .ok()??;
+            .ok()?
+            .or_else(|| {
+                session
+                    .match_at(&DIRECT_RHS_MATMUL, matmul.id(), closed_options())
+                    .ok()
+                    .flatten()
+            })?;
         if !no_artifacts_or_overload(graph, &matched) {
             return None;
         }
         let left = capture_value(&matched, "left").ok()?;
         let right = capture_value(&matched, "right").ok()?;
-        let widened = capture_value(&matched, "widened").ok()?;
+        let widened = capture_value(&matched, "widened").ok();
         let transposed = capture_value(&matched, "transposed").ok()?;
         let rhs = capture_value(&matched, "expanded").ok()?;
         let output = capture_value(&matched, "out").ok()?;
-        let cast = graph.node(capture_node(&matched, "widened").ok()?);
+        let cast = if let Some(value) = widened {
+            let node = graph.node(capture_node(&matched, "widened").ok()?);
+            if crate::cast::cast_target(node, graph.effective_opset(node)?)
+                != Some(DataType::Float32)
+                || super::graph::logical_shape(graph, value).ok()?
+                    != super::graph::logical_shape(graph, right).ok()?
+            {
+                return None;
+            }
+            Some(node.id())
+        } else {
+            // Never retry a shared or otherwise ineligible widening as a direct bank.
+            if graph
+                .value(right)
+                .producer()
+                .is_some_and(|id| graph.node(id).op_type == "Cast")
+            {
+                return None;
+            }
+            None
+        };
         let transpose = graph.node(capture_node(&matched, "transposed").ok()?);
         let expand = graph.node(capture_node(&matched, "expanded").ok()?);
 
@@ -73,9 +110,10 @@ impl Match {
             return None;
         };
         let right_dtype = graph.value(right).dtype();
-        let align = match right_dtype {
-            DataType::Float16 => 8,
-            DataType::Float8E4M3FN => 16,
+        let align = match (right_dtype, cast) {
+            (DataType::Float32, None) => 4,
+            (DataType::Float16, Some(_)) => 8,
+            (DataType::Float8E4M3FN, Some(_)) => 16,
             _ => return None,
         };
         if !(1..=16384).contains(&queries)
@@ -87,14 +125,11 @@ impl Match {
             || shape(output)?.as_slice() != [1, queries, heads, keys]
             || shape(transposed)?.as_slice() != [1, depth, keys]
             || shape(right)?.as_slice() != [1, keys, depth]
-            || shape(widened)?.as_slice() != [1, keys, depth]
             || [left, rhs, output]
                 .into_iter()
                 .any(|id| graph.value(id).dtype() != DataType::Float32)
             || transpose.attributes.len() != 1
             || transpose.attr("perm").and_then(|attr| attr.as_ints()) != Some(&[0, 2, 1])
-            || crate::cast::cast_target(cast, graph.effective_opset(cast)?)
-                != Some(DataType::Float32)
         {
             return None;
         }
@@ -103,7 +138,7 @@ impl Match {
             left,
             right,
             right_dtype,
-            views: [cast.id(), transpose.id(), expand.id()],
+            views: [cast, Some(transpose.id()), Some(expand.id())],
             relu: private_relu(graph, output),
         })
     }
@@ -279,8 +314,29 @@ pub(super) fn emit(
         return Err(super::invalid("packed broadcast MatMul requires batch one"));
     };
     let keys = output.shape()[3];
+    // Scatter updates can already live in a flat row-major allocation.
+    // Request that view explicitly so keys are indexed by depth, never
+    // by a BHWC width stride. External banks materialize the same view.
+    let flat;
+    let right = if right_dtype == DataType::Float32 {
+        flat = builder.reshape(
+            right,
+            [
+                1,
+                1,
+                1,
+                keys.checked_mul(depth)
+                    .ok_or_else(|| super::invalid("score bank overflow"))?,
+            ],
+        )?;
+        &flat
+    } else {
+        right
+    };
     let read_rhs_slice = |key_expr: &str, ch_expr: &str| {
-        if right_dtype == DataType::Float8E4M3FN {
+        if right_dtype == DataType::Float32 {
+            format!("args.right.Read(0, 0, ({key_expr}) * ({depth} / 4) + ({ch_expr}))")
+        } else if right_dtype == DataType::Float8E4M3FN {
             let word = format!(
                 "ucl::Reinterpret<int, uint>(args.right.Read(0, 0, ({key_expr}) * ({depth} / 16) + ({ch_expr}) / 4)[({ch_expr}) & 3])"
             );
@@ -299,7 +355,8 @@ pub(super) fn emit(
     // each 128-thread workgroup owns 16 queries x 32 pooled keys (8x fewer
     // workgroups than 16x4), unpacks 32 FP8/FP16 keys once into 8 KB SRAM,
     // and evaluates all indexer heads with `mpp::tensor_ops::matmul2d(16, 32, depth)`.
-    if builder.supports_tensor_ops()?
+    if right_dtype != DataType::Float32
+        && builder.supports_tensor_ops()?
         && queries >= 16
         && sum_heads
         && let Some((mask_val, scale)) = mask
@@ -930,7 +987,7 @@ mod tests {
         let pattern = Match::recognize(&graph, &session, graph.node(matmul)).unwrap();
         assert_eq!(pattern.left, q);
         assert_eq!(pattern.right, pool);
-        assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)]);
+        assert_eq!(pattern.views, [NodeId(0), NodeId(1), NodeId(2)].map(Some));
 
         let activated = graph.create_value(DataType::Float32, static_shape([1, 2, 3, 9]));
         graph.insert_node(Node::new(

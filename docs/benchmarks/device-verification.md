@@ -4705,3 +4705,71 @@ first publication moved from 1,828 to 1,829 ms and last publication
 from 2,551 to 2,548 ms. All runs preserved the greedy IDs, groups
 and 72/109 acceptances in 55 calls. The isolated arithmetic benefit
 is clearer than the end-to-end change.
+
+### Read FP32 key banks directly in masked score reductions
+
+The [oMLX selection code](https://github.com/jundot/omlx/blob/df629c8376f72887706afd78763fef109e7a0a40/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py#L2392-L2417)
+distinguishes single-row selection from multi-row scoring. In Drift the
+existing masked score pattern expected a widening Cast. A native FP32
+bank has no Cast, leaving a full transpose and weight conversion before
+each of ten very narrow products. At 4,224 capacity each bank has
+1,056 rows of 128 floats. The ten transposes alone write 5.16 MiB
+per token in ordinary decode.
+
+Repeat the preceding Q4_K_M Python benchmark against `726143a2a` on
+the 64-core M5 Ultra. Use 4,096 prompt tokens, 128 greedy outputs,
+loop limit two and no timing instrumentation. A first implementation
+reused the packed shader's parallel reduction with FP32 reads. With
+the two plugins interleaved in Function mode and seeds 42–47,
+ordinary throughput rose from 126.21 to 129.62 tok/s. The candidate
+won all six pairs and preserved the token sequence.
+
+At fixed MTP depth two, this version reduced the three-row verifier
+from 1,402 to 1,332 nodes but changed the seventh greedy ID from
+264 to 1132. The first six matched. Across 128 outputs, acceptance
+changed from 72/109 to 71/111 and the median rate from 176.63 to
+172.38 tok/s. Reject that comparison as evidence of a speedup.
+A close score match against a scalar reference alone does not
+establish that downstream TopK selects the same blocks.
+
+Keep the reduction unchanged and explicitly request a flat view
+of the FP32 bank. Read slice `key * (depth / 4) + channel`. This
+restored the 128 IDs (digest prefix `6511de0364`), publication
+groups, and 72/109 acceptances in 55 calls. The isolated change
+implicates layout or addressing, though it does not identify the
+first differing GPU value. Replaying with a separate serial dot
+loop also matched the first seven IDs. Keep the existing shaders.
+
+The seven-output diagnostic with device loop disabled and Metal
+timing enabled measured a median 9.852 ms across four three-row
+spans and 0.800 ms across six one-row draft spans. The verifier
+had 1,332 nodes and the one-row draft had 136, down from 1,402
+and 142. These small samples exclude prefill and host work.
+
+For the full fixed-depth run use seeds 42–44 with a Function and
+Inline sample per seed after warmup. Separate processes measured
+176.63 tok/s on the control and 173.08 with flat reads. Repeating
+under one host lock in reverse order gave 178.93 with flat reads
+and 176.75 on the control. First publication in that pair was
+1,828 ms for both. The direction changed between runs. Count this
+as a reduction in dispatches with inconclusive MTP throughput.
+
+Repeat the 96-output CPU-cache chat with adaptive depth and loop
+limit three on the same seeds. Keep top-k 20. High effort (temperature
+1, top-p 0.95, presence penalty 0) measured 181.89 tok/s and thinking
+off (0.7, 0.80, 1.5) measured 154.84. The previous measurements were
+179.78 and 153.79. All IDs, groups and speculative counters matched
+within each mode and seed. These are separate runs.
+
+For the final ordinary decode comparison rerun the interleaved
+Function pair above with the flat plugin, seeds 42–47. Median
+throughput rose from 125.43 to 127.80 tok/s (+1.9%). All six pairs
+improved, by 0.89 to 3.69 tok/s, with identical output IDs. This
+leaves a 52.2 tok/s gap to the lower ordinary target of 180.
+
+For a long-context correctness check, repeat the 32,768-token row
+from the length sweep with capacity 32,896 and seed 42. Function
+measured 167.73 and Inline 134.55 tok/s, with median first publication
+at 15,848 ms. Both matched the earlier 128 IDs, groups and acceptance
+(80/92). Large variance and intervening changes preclude attributing
+the difference from the historical 116.25 tok/s to this fusion.

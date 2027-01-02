@@ -166,13 +166,17 @@ impl Discovery<'_> {
                     // Wide queries (> 16) only use packed_rhs_matmul when the full
                     // masked head-sum lightning indexer matches so unmasked GEMMs keep
                     // their tiled matmul path.
-                    if queries > 16 && masked.is_none() {
+                    if (queries > 16 && masked.is_none())
+                        || (pattern.right_dtype == DataType::Float32
+                            && (queries > 16 || masked.is_none()))
+                    {
                         continue;
                     }
                     let dispatch = masked.as_ref().map_or(node.id(), |m| m.select);
                     let nodes = pattern
                         .views
                         .into_iter()
+                        .flatten()
                         .chain(pattern.relu.map(|v| v.0))
                         .chain(sum.map(|v| v.0))
                         .chain(masked.as_ref().map(|m| m.divide))
