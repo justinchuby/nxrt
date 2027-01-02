@@ -231,7 +231,11 @@ extension PlaygroundUITests {
     inspect.tap()
     XCTAssertTrue(app.staticTexts["IR 7 · opset 12"].waitForExistence(timeout: 5))
     let compare = app.buttons["Compare 5 runs with CPU"]
-    if !compare.isHittable { app.swipeUp() }
+    // SwiftUI materializes the lower rows as the form scrolls.
+    for _ in 0..<3 where !compare.exists || !compare.isHittable {
+      app.swipeUp(velocity: .slow)
+    }
+    XCTAssertTrue(compare.exists && compare.isHittable, app.debugDescription)
     compare.tap()
     if !output.waitForExistence(timeout: 2) { app.swipeUp(velocity: .slow) }
     XCTAssertTrue(output.waitForExistence(timeout: 15))

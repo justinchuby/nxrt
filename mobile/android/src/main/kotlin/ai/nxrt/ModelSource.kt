@@ -3,6 +3,22 @@ package ai.nxrt
 import java.io.File
 import java.io.InputStream
 
+/** An entrypoint filename hint. Content and device compatibility require inspection.
+ * Other files may still be companions. */
+enum class ModelFileFormat(val extension: String) {
+    Onnx("onnx"), Package("nxrtpackage");
+
+    companion object {
+        fun fromFilename(filename: String): ModelFileFormat? {
+            val leaf = filename.substringAfterLast('/')
+            val dot = leaf.lastIndexOf('.')
+            if (dot <= 0) return null
+            val suffix = leaf.substring(dot + 1).lowercase()
+            return entries.firstOrNull { it.extension == suffix }
+        }
+    }
+}
+
 /** A selected file, independent of discovery, publication, leases and eviction. */
 interface ModelSource {
     /** Display label only. Never use as a path or storage key. */

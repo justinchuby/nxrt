@@ -1,5 +1,18 @@
 import Foundation
 
+/// A filename hint for selecting a runnable entrypoint. It does not verify
+/// content or device compatibility. Other files may still be companions.
+public enum ModelFileFormat: String, Sendable {
+  case onnx
+  case package = "nxrtpackage"
+
+  public init?(filename: String) {
+    let leaf = filename.split(separator: "/", omittingEmptySubsequences: false).last ?? ""
+    guard let dot = leaf.lastIndex(of: "."), dot != leaf.startIndex else { return nil }
+    self.init(rawValue: leaf[leaf.index(after: dot)...].lowercased())
+  }
+}
+
 /// One explicitly selected input. The store owns the private staging directory,
 /// atomic publication, leases and eviction. Implementations never publish a model.
 public protocol ModelSource: Sendable {

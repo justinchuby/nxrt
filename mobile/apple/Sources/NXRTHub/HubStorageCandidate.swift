@@ -1,6 +1,26 @@
 import Foundation
 import NXRTModelSource
 
+public extension ModelFileFormat {
+  /// Metadata resolution only. Installation rechecks the current budget.
+  var resolutionLimit: UInt64 {
+    switch self {
+    case .onnx: HubInstaller.graphCeiling
+    case .package: UInt64(Int64.max / 2)
+    }
+  }
+}
+
+public extension HubSnapshot {
+  /// Resolve only a recognized model entrypoint. Use select for companion files.
+  func selectModel(filename: String) throws -> HubArtifact {
+    guard let format = ModelFileFormat(filename: filename) else {
+      throw HubError("Select a .nxrtpackage or binary .onnx file.")
+    }
+    return try select(filename: filename, maxBytes: format.resolutionLimit)
+  }
+}
+
 /// Listing-only estimate for a fresh single-file download plus its verified copy.
 /// Excludes external assets, existing partials, cache hits and execution memory.
 public struct HubStorageCandidate: Sendable {
@@ -18,6 +38,15 @@ public struct HubStorageCandidate: Sendable {
   public let diskShortfall: UInt64?
   public let quotaShortfall: UInt64?
   public let modelShortfall: UInt64
+
+  /// Rank recognized entrypoints without downloading or inspecting their contents.
+  public static func rankModels(_ files: [HubFile], modelLimit: UInt64, availableBytes: UInt64?,
+                                library: ModelStore.Budget?) -> [Self] {
+    rank(files.filter { ModelFileFormat(filename: $0.name) != nil }, modelLimit: modelLimit,
+         availableBytes: availableBytes, library: library) {
+      ModelFileFormat(filename: $0.name)?.resolutionLimit ?? 0
+    }
+  }
 
   /// Pass files from one snapshot. A nil library means unknown quota. A
   /// measured library with no limit means unlimited. Ties retain listing order.

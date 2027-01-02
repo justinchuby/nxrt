@@ -1,5 +1,20 @@
 package ai.nxrt
 
+/** Metadata resolution only. Installation rechecks the current budget. */
+val ModelFileFormat.resolutionLimit: Long
+    get() = when (this) {
+        ModelFileFormat.Onnx -> HubInstaller.graphCeiling
+        ModelFileFormat.Package -> Long.MAX_VALUE / 2
+    }
+
+/** Resolve only a recognized model entrypoint. Use select for companion files. */
+fun HubSnapshot.selectModel(filename: String): HubArtifact {
+    val format = requireNotNull(ModelFileFormat.fromFilename(filename)) {
+        "Select a .nxrtpackage or binary .onnx file."
+    }
+    return select(filename, format.resolutionLimit)
+}
+
 private fun checkBudgets(modelLimit: Long, availableBytes: Long?, library: ModelStore.Budget?) {
     require(modelLimit >= 0 && (availableBytes ?: 0) >= 0 &&
         (library?.limit ?: 0) >= 0 && (library?.charged ?: 0) >= 0) {
@@ -17,6 +32,13 @@ class HubStorageCandidate private constructor(
     enum class Restriction { Empty, MissingDigest, FormatLimit }
 
     companion object {
+        /** Rank recognized entrypoints without downloading or inspecting their contents. */
+        fun rankModels(files: List<HubFile>, modelLimit: Long, availableBytes: Long?,
+                       library: ModelStore.Budget?): List<HubStorageCandidate> =
+            rank(files.filter { ModelFileFormat.fromFilename(it.name) != null }, modelLimit, availableBytes, library) {
+                ModelFileFormat.fromFilename(it.name)?.resolutionLimit ?: 0L
+            }
+
         /** Pass files from one snapshot. A null library means unknown quota.
          * A measured library with no limit means unlimited. Ties retain listing order. */
         fun rank(files: List<HubFile>, modelLimit: Long, availableBytes: Long?, library: ModelStore.Budget?,

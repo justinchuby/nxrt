@@ -52,11 +52,6 @@ private enum Library {
   static let generation = "chat.nxrtpackage"
   static let package = "external.nxrtpackage"
 
-  static func supported(_ name: String) -> Bool {
-    let file = name.lowercased()
-    return file.hasSuffix(".onnx") || file.hasSuffix(".nxrtpackage")
-  }
-
   static func localFile(in root: URL) -> URL {
     for name in mediaGraphs.map(\.name) + [package, generation, "generation.nxrtpackage", "local.nxrtpackage"] {
       let url = root.appendingPathComponent(name)
@@ -96,7 +91,7 @@ private enum Library {
         }
         entries.append(Entry(id: root, label: "\(title) · \(size) · \(suffix)", identities: selection?.identities ?? [],
                              assembled: fm.fileExists(atPath: saved.path),
-                             packaged: file.pathExtension.lowercased() == "nxrtpackage"))
+                             packaged: ModelFileFormat(filename: file.lastPathComponent) == .package))
       } catch {
         entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", identities: []))
       }
@@ -158,11 +153,6 @@ private enum Library {
     }
   }
 
-  // Resolution authorizes metadata only. Installation checks the current budget.
-  static func selectionLimit(_ name: String) -> UInt64 {
-    name.lowercased().hasSuffix(".nxrtpackage") ? UInt64(Int64.max / 2) : HubInstaller.graphCeiling
-  }
-
   static func install(hub: HubArtifact, companions: [HubArtifact], progress: Progress, budget: UInt64) async throws -> URL {
     let pins = ([hub] + companions).map(\.identity)
     if try await entries().contains(where: { $0.identities == pins }) {
@@ -182,10 +172,10 @@ private enum Library {
   }
 
   static func install(_ source: any ModelSource, budget: UInt64) async throws -> URL {
-    guard supported(source.filename) else {
+    guard let format = ModelFileFormat(filename: source.filename) else {
       throw LabError("Choose a .nxrtpackage or self-contained binary .onnx file.")
     }
-    let name = source.filename.lowercased().hasSuffix(".onnx") ? "local.onnx" : "local.nxrtpackage"
+    let name = "local." + format.rawValue
     return try await publish(source, as: name, budget: budget)
   }
 
@@ -198,7 +188,7 @@ private enum Library {
     var flags = URLResourceValues()
     flags.isExcludedFromBackup = true
     try staging.setResourceValues(flags)
-    let cap = min(budget, selectionLimit(name), HubInstaller.ceiling)
+    let cap = min(budget, ModelFileFormat(filename: name)?.resolutionLimit ?? HubInstaller.ceiling, HubInstaller.ceiling)
     let policy = StagingPolicy(maxBytes: cap, availableBytes: availableBytes())
     let file = try await source.stage(in: stage, policy: policy)
     let staged = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
@@ -699,11 +689,9 @@ struct Models: View {
       Button("Back to results") { browser = nil }
       TextField("Filter ONNX files and packages", text: $filter)
       let matches = snapshot.files.filter {
-        Library.supported($0.name) && (filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter))
+        filter.isEmpty || $0.name.localizedCaseInsensitiveContains(filter)
       }
-      let files = HubStorageCandidate.rank(matches, modelLimit: modelLimit, availableBytes: diskBytes, library: budget) {
-        Library.selectionLimit($0.name)
-      }
+      let files = HubStorageCandidate.rankModels(matches, modelLimit: modelLimit, availableBytes: diskBytes, library: budget)
       Text("Fresh install estimates · smallest fitting files first. Extra assets and runtime memory unknown.").font(.caption)
       if files.isEmpty { Text("No matching ONNX files or packages. Try a different filter or repository.") }
       if files.count > 20 { Text("Showing 20 of \(files.count). Narrow the filter to see more.") }
@@ -713,7 +701,7 @@ struct Models: View {
         Button {
           start {
             let pin = try await Task.detached {
-              try snapshot.select(filename: file.name, maxBytes: Library.selectionLimit(file.name))
+              try snapshot.selectModel(filename: file.name)
             }.value
             try Task.checkCancellation()
             plan = pin
@@ -762,7 +750,7 @@ struct Models: View {
           .accessibilityIdentifier("installEstimate")
         if let notice = plan.notice { publisherNotice(notice) }
         Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-        if plan.notice?.restricted != true && plan.url.pathExtension.lowercased() == "nxrtpackage" {
+        if plan.notice?.restricted != true && ModelFileFormat(filename: plan.url.lastPathComponent) == .package {
           Button("Preview package · up to \(min(plan.bytes, 262144)) bytes") {
             start {
               preview = nil
@@ -814,9 +802,9 @@ struct Models: View {
             start {
               let file = try source == .link ? HubFileLink.parse(link)
                 : HubFileLink(repository: repo, revision: revision, filename: filename)
-              guard Library.supported(file.filename) else { throw LabError("Select a .nxrtpackage or binary .onnx file.") }
+              guard let format = ModelFileFormat(filename: file.filename) else { throw LabError("Select a .nxrtpackage or binary .onnx file.") }
               let pin = try await HubArtifact.resolve(repository: file.repository, revision: file.revision,
-                                                      filename: file.filename, maxBytes: Library.selectionLimit(file.filename))
+                                                      filename: file.filename, maxBytes: format.resolutionLimit)
               plan = pin
             }
           }

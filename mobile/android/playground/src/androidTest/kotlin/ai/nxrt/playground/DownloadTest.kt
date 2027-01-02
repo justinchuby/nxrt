@@ -168,6 +168,27 @@ class DownloadTest {
         }
     }
 
+    @Test fun modelEntrypoints() {
+        val digest = "b".repeat(64)
+        val files = listOf(
+            HubFile("assets/tokenizer.json", 1, digest),
+            HubFile("nested/model.ONNX", 7, digest),
+            HubFile("model.onnx.data", 2, digest),
+            HubFile("pkg.NxRtPackage", 4, digest),
+            HubFile("large.onnx", HubInstaller.graphCeiling + 1, digest),
+            HubFile("other.nxrtpackage", 1, null)
+        )
+        val models = HubStorageCandidate.rankModels(files, HubInstaller.ceiling, 100, ModelStore.Budget(0, null))
+        check(models.map { it.file.name } == listOf("pkg.NxRtPackage", "nested/model.ONNX", "other.nxrtpackage", "large.onnx"))
+        check(models[2].restriction == HubStorageCandidate.Restriction.MissingDigest)
+        check(models[3].restriction == HubStorageCandidate.Restriction.FormatLimit)
+        check(localModelName("nested/model.ONNX") == "local.onnx")
+        check(localModelName("pkg.NxRtPackage") == "local.nxrtpackage")
+        for (invalid in listOf("config.json", "model.onnx.data", "weights.zip", "model.onnx/", ".onnx")) {
+            check(runCatching { localModelName(invalid) }.exceptionOrNull() is IllegalArgumentException)
+        }
+    }
+
     @Test fun storageCandidates() {
         check(runCatching { HubStorageCandidate.rank(emptyList(), -1, null, null) }.isFailure)
         val digest = "b".repeat(64)
