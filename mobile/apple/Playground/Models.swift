@@ -1111,6 +1111,16 @@ struct Models: View {
             Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
           }
         }
+        if let policy = item.utterances, let name = item.entry {
+          DisclosureGroup("Live transcription · " + name) {
+            if policy.sampleRate == 16000 && policy.maximumSamples <= 960000 {
+              CaptionLab(plan: .segmented({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
+                         start: { useModel(entry, $0) }, control: $speechControl)
+            } else {
+              Text("Live transcription requires 16 kHz audio and clips up to 60 seconds.")
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let profile = item.transducer, let name = item.entry {
           DisclosureGroup("Streaming transducer · " + name) {
             if profile.supportsCaptions {
@@ -1321,7 +1331,7 @@ struct Models: View {
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil || $0.utterances != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")

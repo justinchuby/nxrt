@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import android.os.Build
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
+import ai.nxrt.withUtterances
 import java.io.File
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.launch
@@ -22,7 +23,8 @@ class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
 
     @Test fun nanoSegments() {
-        captionSegmenter().use { segment ->
+        val policy = checkNotNull(ai.nxrt.Utterances::class.java.getResourceAsStream("/nanoFeatures/paired.json")).use { it.readBytes() }
+        ai.nxrt.Utterances(policy, sampleRate = 16000, maxSamples = 240000).use { segment ->
             val silence = FloatArray(1600)
             val speech = FloatArray(1600) { 0.2f }
             repeat(25) { assertNull(segment.push(silence)) }
@@ -324,6 +326,20 @@ class PlaygroundTest {
             runBlocking {
                 ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
                     check(model.speech == null)
+                    val policy = checkNotNull(model.descriptors.single { it.entry == "live" }.utterances)
+                    assertEquals("listen", policy.recognizer)
+                    val limited = runCatching { model.withUtterances("live", 16000, 240000) { _, _ -> } }.exceptionOrNull()
+                    check(limited?.message?.contains("maxSamples") == true)
+                    check(runCatching { policy.open(16000, 239999).close() }.isFailure)
+                    policy.open(16000, 240000).use { segment ->
+                        assertEquals(800, segment.packetLimit)
+                        val voice = FloatArray(800) { 0.2f }
+                        repeat(19) { assertNull(segment.push(voice)) }
+                        val draft = checkNotNull(segment.push(voice))
+                        assertFalse(draft.final)
+                        assertEquals(16000L, draft.endExclusive)
+                        assertTrue(checkNotNull(segment.finish()).final)
+                    }
                     check(model.descriptors.single { it.entry == "first" }.speech?.defaultMode == "clean")
                     check(model.descriptors.single { it.entry == "listen" }.speech?.defaultMode == "verbatim")
                     val failure = runCatching { model.prepareSpeech("missing-speech") }.exceptionOrNull()
@@ -658,6 +674,22 @@ class PlaygroundTest {
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
         if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
         removeExample(download)
+    }
+
+    @Test fun liveEntry() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("pairedUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Paired fixture", substring = true)
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("1024 MiB").performClick()
+        tap("Inspect model")
+        tap("Live transcription · live")
+        tap("Stream sample")
+        waitForText("Captions complete", 60000)
+        waitForText("Final · Compute RTF", substring = true)
+        ui.onNodeWithText("brother", substring = true, ignoreCase = true).assertExists()
+        tap("Word & token timestamps")
+        waitForText("00:00.", substring = true)
     }
 
     @Test fun pairedEntry() {

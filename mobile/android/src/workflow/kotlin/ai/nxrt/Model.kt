@@ -98,7 +98,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val entailment: EntailmentCapability? = null,
                           val seededNormal: SeededNormalCapability? = null,
                           val ctc: CTCCapability? = null,
-                          val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null)
+                          val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null,
+                          val utterances: UtteranceCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -153,6 +154,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 SeededNormalCapability(port(io.getJSONObject("noise"), "noise"), port(io.getJSONObject("sample"), "sample"))
             } else null
+            val utterances = if (contract == "pkg.nxrt.speech.utterances" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                UtteranceCapability(io.getString("recognizer"), io.getJSONObject("segments"))
+            } else null
             val speechView = if (contract == "pkg.nxrt.speech.encoder_decoder" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -185,7 +191,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances)
         }
         transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
         speech = descriptors.mapNotNull { it.speech }.singleOrNull()

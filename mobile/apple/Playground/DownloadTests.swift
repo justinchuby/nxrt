@@ -351,6 +351,23 @@ final class DownloadTests: XCTestCase {
     let host = try ConcurrencyLimiter(limit: 1)
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
     XCTAssertNil(model.speech)
+    let policy = try XCTUnwrap(model.descriptors.first { $0.entry == "live" }?.utterances)
+    XCTAssertEqual(policy.recognizer, "listen")
+    do {
+      _ = try await model.prepareUtterances(entry: "live", sampleRate: 16000, maxSamples: 240000)
+      XCTFail("The utterance fits, but the recognizer window exceeds the host limit.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("maxSamples"), error.localizedDescription)
+    }
+    XCTAssertThrowsError(try policy.open(sampleRate: 16000, maxSamples: 239999))
+    let stream = try policy.open(sampleRate: 16000, maxSamples: 240000)
+    XCTAssertEqual(stream.packetLimit, 800)
+    let voice = [Float](repeating: 0.2, count: 800)
+    for _ in 0..<19 { XCTAssertNil(try stream.push(voice)) }
+    let draft = try XCTUnwrap(stream.push(voice))
+    XCTAssertFalse(draft.final)
+    XCTAssertEqual(draft.endExclusive, 16000)
+    XCTAssertEqual(try stream.finish()?.final, true)
     XCTAssertEqual(model.descriptors.first { $0.entry == "first" }?.speech?.defaultMode, "clean")
     XCTAssertEqual(model.descriptors.first { $0.entry == "listen" }?.speech?.defaultMode, "verbatim")
     do {

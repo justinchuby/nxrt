@@ -821,11 +821,62 @@ tests use capacity one in both directions.
 
 ### Segment audio for a clip recognizer
 
-For a recognizer that re-encodes a growing clip, both apps use `Utterances`
-with the same [v3 document](catalog/workflows/nanoFeatures/paired.json) used to prepare speech.
-Rust resolves one `pkg.nxrt.speech.utterances@1` binding to the paired recognizer,
-checks program roles and clock, and bounds each clip to a single recognition window.
-Standalone JSON segmentation policies are also supported.
+For a recognizer that re-encodes a growing clip, a V3 package can expose
+`pkg.nxrt.speech.utterances@1`. The [Nano example](catalog/workflows/nanoFeatures/paired.json)
+names its paired recognizer in `parameters.recognizer` and defines silence
+thresholds, draft offsets and clip limits in `parameters.segments`.
+Rust validates the target, shared encode/decode roles, clock and segment
+bounds during inspection. Each binding names its own recognizer even if
+several share weights. An unavailable optional binding leaves the separate
+speech interface usable.
+
+Select a descriptor with `utterances` and pass its public name to the SDK.
+For example, the [paired test package](#stream-paired-speech) has a `live`
+interface targeting `listen`. Both examples assume contiguous 16 kHz mono
+PCM. The host budget must cover the recognizer window, which can be larger
+than the longest utterance. The SDK checks this before preparing weights.
+
+```swift
+let (speech, stream) = try await model.prepareUtterances(
+  entry: "live", sampleRate: 16000, maxSamples: 960000)
+for try await block in blocks {
+  try await stream.consume(block) { event in
+    let caption = try await speech.caption(event)
+    display(event.start, caption.transcript, event.final)
+  }
+}
+if let tail = try stream.finish() {
+  let caption = try await speech.caption(tail)
+  display(tail.start, caption.transcript, tail.final)
+}
+```
+
+```kotlin
+Model.withInspected(path, maxLoadBytes = limit) { model ->
+    model.withUtterances("live", 16000, 960000) { speech, stream ->
+        suspend fun show(event: Utterances.Event) {
+            display(event.start, speech.caption(event).transcript, event.final)
+        }
+        blocks.collect { stream.consume(it, ::show) }
+        stream.finish()?.let { show(it) }
+    }
+}
+```
+
+In Playground, open **Inspect model → Live transcription**. **Stream sample**
+replays the bundled recording offline. **Start continuous captions** uses the
+microphone. Both use the same binding as the catalog demo. Playground
+supports 16 kHz and a 60-second window ceiling. A package that declares only
+the paired recognizer keeps windowed transcription without inferred drafts.
+
+To exercise this path, use the paired UI fixture above with `testLiveEntry`
+on iOS or `PlaygroundTest#liveEntry` and `-e pairedUI true` on Android.
+The package's 800-sample frames and one-second draft differ from the
+catalog settings. The named speech tests also check rejection when the
+host budget covers the clip but falls short of the recognition window.
+
+Standalone JSON segmentation policies and single-binding V3 documents
+can also open a segmenter directly.
 Use `consume` to split a capture block, awaiting each event before reading more audio.
 Call `speech.caption(event)` to decode one such event at its original sample offset.
 Drafts skip alignment. Finals request timed units.

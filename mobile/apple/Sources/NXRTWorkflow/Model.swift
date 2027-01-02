@@ -138,6 +138,7 @@ public final class Model: Sendable {
 
     public let speech: SpeechCapability?
     public let transducer: TransducerCapability?
+    public let utterances: UtteranceCapability?
 
     private enum Key: String, CodingKey { case entry, contract, version, availability, execution, generation }
     private enum Field: String, CodingKey { case io }
@@ -197,6 +198,12 @@ public final class Model: Sendable {
           .decode(SynthesisCapability.self, forKey: .io)
       } else {
         synthesis = nil
+      }
+      if contract == "pkg.nxrt.speech.utterances", version == 1, availability.status == "needs_preparation" {
+        utterances = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(UtteranceCapability.self, forKey: .io)
+      } else {
+        utterances = nil
       }
       if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
         transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)

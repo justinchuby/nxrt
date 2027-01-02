@@ -97,13 +97,14 @@ private struct CaptionSource: AsyncSequence, Sendable {
 enum CaptionPlan: Sendable {
   case nano(HubSelection, URL)
   case starling(HubSelection, URL)
+  case segmented(@Sendable () async throws -> URL, String, Int)
   case installed(@Sendable () async throws -> URL, String, Int)
 
   var title: String {
     switch self {
     case .nano: "Continuous captions · Cohere Transcribe 2 Nano"
     case .starling: "Continuous captions · Starling"
-    case .installed: "Continuous captions"
+    case .installed, .segmented: "Continuous captions"
     }
   }
 
@@ -111,11 +112,13 @@ enum CaptionPlan: Sendable {
     switch self {
     case .nano: "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
     case .starling: "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
+    case .segmented: "Drafts update while you speak. A pause or the package clip limit finalizes the text."
     case .installed: "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
     }
   }
 
   var sampleLabel: String {
+    if case .segmented = self { return "Stream sample" }
     if case .installed = self { return "Stream sample" }
     return "Stream three languages"
   }
@@ -208,7 +211,7 @@ struct CaptionLab: View {
       if control == nil && !stamps.isEmpty {
         Button("Word & token timestamps") { expanded.toggle() }
         if expanded {
-          Text(stamps).monospacedDigit().textSelection(.enabled).accessibilityIdentifier("nanoTimeline")
+          Text(stamps).monospacedDigit().textSelection(.enabled).accessibilityIdentifier("captionTimeline")
         }
       }
       if control == nil && !text.isEmpty { Text(text).textSelection(.enabled).accessibilityIdentifier("captions") }
@@ -251,6 +254,12 @@ struct CaptionLab: View {
           }, ready: ready, update: update)
         case .starling(let selection, let root):
           try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
+        case .segmented(let resolve, let entry, let limit):
+          let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
+          try await UtteranceCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
+                                          audio: audio, timeline: { lines in
+            if !Task.isCancelled && phase == .active { stamps = lines }
+          }, ready: ready, update: update)
         case .installed(let resolve, let entry, let limit):
           let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
           try await TransducerCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,

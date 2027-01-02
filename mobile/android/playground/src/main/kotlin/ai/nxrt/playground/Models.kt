@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null }
+                            inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null || it.utterances != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -973,7 +973,20 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         val profile = item.transducer
                         val name = item.entry
                         val speech = item.speech
-                        if (speech != null) {
+                        val policy = item.utterances
+                        if (policy != null && name != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Live transcription · $name")
+                            }
+                            if (expanded) {
+                                if (policy.sampleRate == 16000 && policy.maximumSamples <= 960000) {
+                                    CaptionLab(CaptionPlan.Segmented(slot::open, name, modelLimit), lifecycle, idle) {
+                                        useModel(slot, it)
+                                    }
+                                } else Text("Live transcription requires 16 kHz audio and clips up to 60 seconds.")
+                            }
+                        } else if (speech != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Package transcription · ${name ?: "Default"}")

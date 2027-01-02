@@ -2,7 +2,7 @@
 //! Silence is measured over fixed frames, independently of source packets.
 use anyhow::{Context, Result, ensure};
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, Clone, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
 struct Policy {
     version: u32,
@@ -16,17 +16,17 @@ struct Policy {
     draft_samples: Vec<usize>,
 }
 
-const CONTRACT: &str = "pkg.nxrt.speech.utterances@1";
+pub const ID: &str = "pkg.nxrt.speech.utterances";
+pub(crate) const CONTRACT: &str = "pkg.nxrt.speech.utterances@1";
 
-#[derive(serde::Deserialize)]
+#[derive(Debug, serde::Deserialize, serde::Serialize)]
 #[serde(deny_unknown_fields)]
-struct Binding {
-    recognizer: String,
+pub struct Binding {
+    pub recognizer: String,
     segments: Policy,
 }
 
 fn policy(source: &[u8]) -> Result<Policy> {
-    use super::paired::program as speech;
     use nxrt_metadata::program::{Limits, discover};
 
     let standalone = match serde_json::from_slice::<Policy>(source) {
@@ -45,11 +45,24 @@ fn policy(source: &[u8]) -> Result<Policy> {
         .next()
         .with_context(|| format!("declare a {CONTRACT} interface"))?;
     ensure!(
-        views.next().is_none()
+        views.next().is_none(),
+        "select one {CONTRACT} interface through model inspection"
+    );
+    Ok(binding(&checked, view)?.segments)
+}
+
+pub(crate) fn binding(
+    checked: &nxrt_metadata::program::CheckedDocument,
+    view: &nxrt_metadata::program::Interface,
+) -> Result<Binding> {
+    use super::paired::program as speech;
+    let doc = checked.document();
+    ensure!(
+        view.contract.as_deref() == Some(CONTRACT)
             && view.inputs.is_none()
             && view.outputs.is_none()
             && view.program.is_none(),
-        "declare exactly one {CONTRACT} interface with encode and decode roles and no tensor aliases"
+        "declare a {CONTRACT} interface with encode and decode roles and no tensor aliases"
     );
     let binding: Binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)
         .context("declare recognizer and segments in the utterance interface")?;
@@ -58,31 +71,32 @@ fn policy(source: &[u8]) -> Result<Policy> {
         .get(&binding.recognizer)
         .with_context(|| format!("declare speech interface {:?}", binding.recognizer))?;
     ensure!(
-        target.contract.as_deref() == Some(speech::CONTRACT)
-            && target.programs == view.programs
-            && doc
-                .interfaces
-                .values()
-                .filter(|v| v.contract.as_deref() == Some(speech::CONTRACT))
-                .count()
-                == 1,
-        "bind recognizer {:?} to the sole paired speech interface with matching encode and decode roles",
+        target.contract.as_deref() == Some(speech::CONTRACT) && target.programs == view.programs,
+        "bind recognizer {:?} to a paired speech interface with matching encode and decode roles",
         binding.recognizer
     );
     let roles = speech::Roles::read(target, &doc.programs)?;
-    roles.slot_root(&checked)?;
+    roles.slot_root(checked)?;
     let frontend = roles.profile.frontend;
     let window = frontend
         .max_audio_clip_s
         .checked_mul(frontend.sampling_rate as usize)
         .context("speech window exceeds the host sample range")?;
-    let p = binding.segments;
+    let p = &binding.segments;
     ensure!(
         p.sample_rate == frontend.sampling_rate && p.maximum_samples <= window,
         "set segments.sample_rate to {} Hz and maximum_samples to at most {window} for one caption per utterance",
         frontend.sampling_rate
     );
-    Ok(p)
+    p.validate(frontend.sampling_rate, window)?;
+    Ok(binding)
+}
+
+impl Binding {
+    /// Open a fresh segmenter under the caller's audio budget.
+    pub fn open(&self, rate: u32, limit: usize) -> Result<Utterances> {
+        Utterances::new(self.segments.clone(), rate, limit)
+    }
 }
 
 /// A draft replaces the previous draft with the same start. A final closes
@@ -105,10 +119,9 @@ pub struct Utterances {
     reset: bool,
 }
 
-impl Utterances {
-    pub fn open(document: &[u8], rate: u32, limit: usize) -> Result<Self> {
-        let policy = policy(document).context("resolve utterance segmentation")?;
-        let p = &policy;
+impl Policy {
+    fn validate(&self, rate: u32, limit: usize) -> Result<()> {
+        let p = self;
         ensure!(
             p.version == 1,
             "unsupported utterance policy {}, use version 1",
@@ -144,6 +157,19 @@ impl Utterances {
                         && n.is_multiple_of(p.frame_samples)),
             "choose increasing draft offsets on frame boundaries from the minimum up to but excluding the maximum"
         );
+        Ok(())
+    }
+}
+
+impl Utterances {
+    pub fn open(document: &[u8], rate: u32, limit: usize) -> Result<Self> {
+        let policy = policy(document).context("resolve utterance segmentation")?;
+        Self::new(policy, rate, limit)
+    }
+
+    fn new(policy: Policy, rate: u32, limit: usize) -> Result<Self> {
+        policy.validate(rate, limit)?;
+        let p = &policy;
         let mut frame = Vec::new();
         let mut audio = Vec::new();
         frame
