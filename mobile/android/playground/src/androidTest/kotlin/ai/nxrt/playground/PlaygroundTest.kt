@@ -175,8 +175,11 @@ class PlaygroundTest {
                 assertTrue(error.toString(), error?.message?.contains("missing-transducer") == true)
             }
             context.withTransducer(files, host) { model ->
-                val recognizer = model.prepareTransducer()
+                assertTrue(model.transducerCapability("missing-transducer") == null)
                 assertEquals(5120, model.transducer?.hop)
+                val profile = checkNotNull(model.transducerCapability("transducer"))
+                assertEquals(7440, profile.window)
+                val recognizer = model.prepareTransducer()
                 var reference: List<String>? = null
                 for (size in listOf(1600, 4093)) {
                     val source = kotlinx.coroutines.flow.flow {

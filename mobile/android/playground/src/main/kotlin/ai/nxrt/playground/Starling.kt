@@ -94,8 +94,7 @@ internal fun Model.TransducerCapability.supportsCaptions() =
 
 private suspend fun Context.captions(model: Model, entry: String?, samples: List<File?>?,
                                     stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
-    val profile = model.descriptors.filter { entry == null || it.entry == entry }
-        .mapNotNull { it.transducer }.singleOrNull()
+    val profile = model.transducerCapability(entry)
     require(profile != null && profile.supportsCaptions()) {
         "Select one 16 kHz transducer with window and flush up to 32000 samples."
     }

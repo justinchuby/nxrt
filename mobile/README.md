@@ -636,7 +636,12 @@ by the hop. The window also includes overlapping lookahead. Finish the stream
 to receive trailing text. Never drop PCM blocks or append the same delta twice.
 
 ```swift
-let recognizer = try await model.prepareTransducer(entry: descriptor.entry)
+let entry = "listen"
+guard let profile = model.transducerCapability(entry: entry),
+      profile.sampleRate == 16000, profile.window <= 32000, profile.flush <= 32000 else {
+  return // Offer another interface or audio configuration.
+}
+let recognizer = try await model.prepareTransducer(entry: entry)
 try await recognizer.withSteps(blocks, sampleRate: 16000, maxWindowSamples: 32000,
                                lineBreakAfter: 30) { steps in
   for try await step in steps { print(step.delta, terminator: "") }
@@ -645,8 +650,10 @@ try await recognizer.withSteps(blocks, sampleRate: 16000, maxWindowSamples: 3200
 
 ```kotlin
 Model.withInspected(path, maxLoadBytes = loadLimit) { model ->
-    val descriptor = model.descriptors.single { it.entry == "listen" && it.transducer != null }
-    val recognizer = model.prepareTransducer(descriptor.entry)
+    val entry = "listen"
+    val profile = requireNotNull(model.transducerCapability(entry))
+    require(profile.sampleRate == 16000 && profile.window <= 32000 && profile.flush <= 32000)
+    val recognizer = model.prepareTransducer(entry)
     recognizer.steps(blocks, 16000, 32000, lineBreakAfter = 30).collect { print(it.delta) }
 }
 ```
@@ -654,7 +661,9 @@ Model.withInspected(path, maxLoadBytes = loadLimit) { model ->
 Here `blocks` supplies sequential mono float32 PCM at 16 kHz. Playground
 supports a window and flush of up to 32,000 samples each. These are host
 limits. Other clients can choose their own limits. Omitting the name requires
-an unambiguous transducer. In C use `nxrt_prepare_transducer_entry` for a
+an unambiguous transducer. An unknown name returns nil or null during
+capability lookup, so the app can offer a different interface before preparation.
+In C use `nxrt_prepare_transducer_entry` for a
 named interface or `nxrt_prepare_transducer` for automatic resolution.
 Inspect again after a failed preparation.
 

@@ -585,6 +585,12 @@ private extension StreamRun {
 }
 
 extension Model {
+  /// Resolve one available transducer before loading weights. An explicit key never falls back.
+  public func transducerCapability(entry: String? = nil) -> TransducerCapability? {
+    let profiles = descriptors.compactMap { entry == nil || $0.entry == entry ? $0.transducer : nil }
+    return profiles.count == 1 ? profiles.first : nil
+  }
+
   /// Select a public transducer interface. Omit the key for default resolution.
   public func prepareTransducer(entry: String? = nil) async throws -> TransducerModel {
     guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
