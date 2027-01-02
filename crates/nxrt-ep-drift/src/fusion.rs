@@ -66,6 +66,7 @@ nxrt_optimizer::fusion_rules! {
     DriftL2Square, "DriftL2Square", "compiler";
     DriftDirectMatMul, "DriftDirectMatMul", "compiler";
     DriftConvNorm, "DriftConvNorm", "compiler";
+    DriftPaddedTopK, "DriftPaddedTopK", "compiler";
     DriftPermutedGate, "DriftPermutedGate", "compiler";
     DriftRouter, "DriftRouter", "compiler";
     DriftStreamTail, "DriftStreamTail", "compiler";

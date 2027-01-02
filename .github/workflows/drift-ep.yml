@@ -342,6 +342,7 @@ jobs:
             drift::tests::decoder_block::stream::metal_v5_whole_graph_pairs_stream_projection_slices
             drift::tests::decoder_block::recurrence::metal_v5_whole_graph_router_packed_grouped
             drift::tests::decoder_block::routing::metal_v5_whole_graph_router_preserves_ties_and_denominator_floor
+            drift::tests::decoder_block::routing::metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties
             drift::tests::decoder_block::gated_projection::metal_v5_whole_graph_writeback_grouped_rms_and_q8_input_gate
             drift::graph::fixed::elements_pair::tests::metal_reloaded_elements_pair_checks_signed_positions
             drift::graph::fixed::streams::tests::metal_stream_and_visibility_replay

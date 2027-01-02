@@ -136,6 +136,7 @@ impl<'g> Emitter<'g, '_> {
                     ),
                     fixed::Kernel::Embedding(op) => self.embedding(call, op),
                     fixed::Kernel::Affine(op) => self.affine(call, op),
+                    fixed::Kernel::PaddedTopK(op) => self.padded_topk(call, op, selected),
                     fixed::Kernel::Router(op) => self.router(call, op, selected),
                     fixed::Kernel::Scores(op) => self.packed_rhs(call, op, selected),
                     fixed::Kernel::Rounded(op) => self.biased_projection(call, op, selected),

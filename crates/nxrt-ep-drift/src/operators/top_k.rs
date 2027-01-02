@@ -32,6 +32,10 @@ fn split_slot_count(k: usize) -> Option<u32> {
 }
 
 impl TopK {
+    pub(crate) fn largest(&self) -> bool {
+        self.largest
+    }
+
     pub(crate) fn last_axis(&self) -> bool {
         self.axis + 1 == self.rank
     }
@@ -381,7 +385,13 @@ MAIN_FUNCTION($0) {{
                 SORT_THREADS
             };
             let source = if channels <= 2048 {
-                workgroup_selection_source(self.largest, k, channels, threads, constant_tail_start)
+                workgroup_selection_source(
+                    self.largest,
+                    k,
+                    channels,
+                    threads,
+                    constant_tail_start.map(Tail::Materialized),
+                )
             } else {
                 workgroup_rolling_selection_source(
                     self.largest,
@@ -1690,31 +1700,70 @@ MAIN_FUNCTION($0) {{
     (stage1, stage_mid, stage_final)
 }
 
+pub(crate) fn emit_padded(
+    builder: &mut crate::drift::builder::Builder,
+    input: &crate::drift::builder::Value,
+    channels: i32,
+    k: i32,
+    largest: bool,
+    fill: u32,
+    threads: u32,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    use crate::drift::builder::{Scalar, Tensor};
+    let [b, h, w, _] = input.shape();
+    let source =
+        workgroup_selection_source(largest, k, channels, threads, Some(Tail::FillBits(fill)));
+    let values = Tensor::new([b, h, w, k], Scalar::F32)?;
+    let indices = Tensor::new([b, h, w, k * 2], Scalar::I32)?;
+    // SAFETY: one group per row. Only the physical prefix is read.
+    // The merge synthesizes every rank in the logical constant suffix.
+    let pair = unsafe {
+        builder.shader(
+            &source,
+            &[(c"src", input)],
+            &[(c"values", values), (c"indices", indices)],
+            Some([w as u32 * threads, h as u32, 1]),
+            Some([threads, 1, 1]),
+        )
+    }?;
+    Ok((pair[0].clone(), pair[1].clone()))
+}
+
+#[derive(Clone, Copy)]
+enum Tail {
+    Materialized(usize),
+    FillBits(u32),
+}
+
 fn workgroup_selection_source(
     largest: bool,
     k: i32,
     channels: i32,
     threads: u32,
-    constant_tail_start: Option<usize>,
+    tail: Option<Tail>,
 ) -> String {
     let undo = if largest { "" } else { "^ 0xffffffffu" };
     let slots = (channels as u32).next_power_of_two();
     let invert = if largest { "" } else { "key = ~key;" };
     // Padded scores have a proven constant suffix. Compare raw bits to
     // discover whether the runtime mask extends that suffix into the prefix.
-    let (load_suffix, track_prefix, merge_suffix, read_index) =
-        if let Some(tail) = constant_tail_start {
-            let load = format!(
-                r#"
+    let (load_suffix, track_prefix, merge_suffix, read_index) = if let Some(source) = tail {
+        let payload = match source {
+            Tail::Materialized(start) => format!(
+                "ucl::Reinterpret<float, uint>(args.src.Read(x, y, {start} / 4)[{start} % 4])"
+            ),
+            Tail::FillBits(bits) => format!("{bits}u"),
+        };
+        let load = format!(
+            r#"
   threadgroup int ends[{threads} / 32];
-  uint tail_payload = ucl::Reinterpret<float, uint>(args.src.Read(x, y, {tail} / 4)[{tail} % 4]);
+  uint tail_payload = {payload};
   int prefix_end = 0;
 "#
-            );
-            let track =
-                "if (valid && order_bits != tail_payload) prefix_end = max(prefix_end, index + 1);";
-            let merge = format!(
-                r#"
+        );
+        let track = "if (index < args.src.Channels() && order_bits != tail_payload) prefix_end = max(prefix_end, index + 1);";
+        let merge = format!(
+            r#"
   int lane_max = simd_max(prefix_end);
   if ((local & 31) == 0) ends[local / 32] = lane_max;
   ucl::SyncThreads<WorkGroup, Local>();
@@ -1732,9 +1781,9 @@ fn workgroup_selection_source(
   }}
   ucl::SyncThreads<WorkGroup, Local>();
 "#
-            );
-            let read = format!(
-                r#"
+        );
+        let read = format!(
+            r#"
       int tail_count = {channels} - prefix;
       bool from_tail = rank >= before_tail && rank < before_tail + tail_count;
       int slot = rank < before_tail ? rank : max(0, rank - tail_count);
@@ -1743,19 +1792,19 @@ fn workgroup_selection_source(
       if (from_tail) index = prefix + rank - before_tail;
       uint ordered = from_tail ? key : keys[slot];
 "#
-            );
-            (load, track, merge, read)
-        } else {
-            (
-                String::new(),
-                "",
-                format!("int sort_slots = {slots};"),
-                "int index = indices[rank]; uint ordered = keys[rank];".to_owned(),
-            )
-        };
+        );
+        (load, track, merge, read)
+    } else {
+        (
+            String::new(),
+            "",
+            format!("int sort_slots = {slots};"),
+            "int index = indices[rank]; uint ordered = keys[rank];".to_owned(),
+        )
+    };
     // Every suffix index follows every prefix index on ties. Merge the
     // constant run at the first strictly worse key in the sorted prefix.
-    let find_tail = if constant_tail_start.is_some() {
+    let find_tail = if tail.is_some() {
         format!(
             r#"
   if (short_run) {{

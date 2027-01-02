@@ -30,6 +30,7 @@ CONTROLS = {
     "SharedDown": (1, {"DriftGroupedSharedDown"}),
     "StreamProjectionSlices": (4, {"StreamProjectionSlices"}),
     "RoutedExpert": (7, {"DriftRouterGrouped"}),
+    "PaddedTopK": (6, {"DriftPaddedTopK"}),
     "NormalizedRouter": (4, {"DriftRouter"}),
     "Writeback": (4, {"DriftWritebackRms"}),
 }

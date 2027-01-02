@@ -66,6 +66,39 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
+    pub(super) fn padded_topk(
+        &mut self,
+        id: NodeId,
+        op: fixed::banks::PaddedTopK,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let graph = self.revision.graph();
+        let Some(threads) = op
+            .threads(self.device_info)
+            .filter(|_| self.plan.subgroup && (selected || dispatch!(DriftPaddedTopK, api)))
+        else {
+            return Err(unsupported(
+                graph.node(id),
+                "PaddedTopK needs the enabled 32-lane kernel, at least 128 threads and shared sort storage. Recompile the original Pad and TopK graph on this device",
+            ));
+        };
+        let scores = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.scores)?;
+        let (values, indices) = crate::top_k::emit_padded(
+            &mut self.builder,
+            &scores,
+            op.width as i32,
+            op.k as i32,
+            op.largest != 0,
+            op.fill_bits as u32,
+            threads,
+        )?;
+        self.inputs.values.insert(op.values, values);
+        self.inputs.values.insert(op.indices, indices);
+        Ok(())
+    }
+
     pub(super) fn router(
         &mut self,
         id: NodeId,

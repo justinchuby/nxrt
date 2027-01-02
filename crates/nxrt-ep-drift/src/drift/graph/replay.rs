@@ -108,6 +108,33 @@ fn round_trip(source: Graph, expected: &str, device: &Device) -> anyhow::Result<
                     .is_none()
             );
         }
+        if expected == "PaddedTopK" {
+            let mut exposed = prepared.as_ref().clone();
+            let padded = exposed
+                .nodes()
+                .values()
+                .find(|n| n.op_type == "Pad")
+                .unwrap()
+                .outputs()[0]
+                .unwrap();
+            exposed.add_output(padded);
+            let mut limited = info;
+            limited.max_workgroup_bytes = 0;
+            for (source, target) in [(&exposed, &info), (prepared.as_ref(), &limited)] {
+                let fallback = plan::discover(source, target, subgroup, &[], &api)?;
+                let ops = fallback
+                    .program
+                    .graph()
+                    .nodes()
+                    .values()
+                    .map(|n| n.op_type.as_str())
+                    .collect::<Vec<_>>();
+                assert!(
+                    ops.contains(&"Pad") && ops.contains(&"TopK") && !ops.contains(&expected),
+                    "{ops:?}"
+                );
+            }
+        }
         let plan = plan::discover(prepared.as_ref(), &info, subgroup, &[], &api)?;
         // The source controls above already execute both binding paths.
         // Serialize before creating a builder for this plan. No emitter

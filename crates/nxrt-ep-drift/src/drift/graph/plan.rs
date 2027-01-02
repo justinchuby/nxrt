@@ -713,6 +713,9 @@ impl<'g> Discovery<'g> {
                 fixed::compound::Sparse::call(self.layout.graph.node(id), source),
             );
         }
+        for (id, call) in self.terminal.padded_topk.drain() {
+            schedule.fixed(&mut signatures, id, call.into_node());
+        }
         for (id, call) in self.terminal.resize_convs.drain() {
             schedule.fixed(&mut signatures, id, call);
         }

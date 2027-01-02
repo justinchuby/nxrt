@@ -36,7 +36,7 @@ class Replay(unittest.TestCase):
     def test_complete(self):
         rows, affine = validate(fixture())
         self.assertEqual(
-            (len(rows), sum(map(len, rows.values())), len(affine)), (19, 168, 210)
+            (len(rows), sum(map(len, rows.values())), len(affine)), (20, 174, 210)
         )
 
     def test_incomplete_or_relabelled(self):
