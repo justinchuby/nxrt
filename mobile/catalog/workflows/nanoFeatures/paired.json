@@ -639,7 +639,7 @@
         "encode": "encode",
         "decode": "decode"
       },
-      "contract": "org.example.utterances@1",
+      "contract": "pkg.nxrt.speech.utterances@1",
       "parameters": {
         "recognizer": "encoder_decoder",
         "segments": {

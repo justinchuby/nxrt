@@ -3297,6 +3297,32 @@ fn paired_slot_discovery_requires_a_complete_read_only_acoustic_cut() -> anyhow:
 }
 
 #[test]
+fn paired_utterances_bind_one_recognizer_clock_and_window() -> anyhow::Result<()> {
+    use nxrt_engine::transcription::utterances::Utterances;
+    let source =
+        include_str!("../../../../../../../mobile/catalog/workflows/nanoFeatures/paired.json");
+    let doc: serde_json::Value = serde_json::from_str(source)?;
+    let open = |doc: &serde_json::Value| Utterances::open(&serde_json::to_vec(doc)?, 16000, 480000);
+    assert_eq!(open(&doc)?.packet_limit(), 1600);
+    for (path, value) in [
+        ("/programs/decode", json!("encode")),
+        ("/parameters/recognizer", json!("captions")),
+        ("/parameters/recognizer", json!("missing")),
+        ("/parameters/segments/maximum_samples", json!(241600)),
+        ("/parameters/segments/sample_rate", json!(8000)),
+        ("/contract", json!("pkg.nxrt.speech.utterances@2")),
+    ] {
+        let mut changed = doc.clone();
+        *changed["interfaces"]["captions"].pointer_mut(path).unwrap() = value;
+        assert!(open(&changed).is_err(), "{path}");
+    }
+    let mut duplicate = doc.clone();
+    duplicate["interfaces"]["duplicate"] = doc["interfaces"]["captions"].clone();
+    assert!(open(&duplicate).is_err());
+    Ok(())
+}
+
+#[test]
 fn paired_speech_checks_roles_axes_and_driver_requirements_before_loading() -> anyhow::Result<()> {
     use nxrt_engine::application::InspectedModel;
     use nxrt_metadata::transcription::paired::ID;

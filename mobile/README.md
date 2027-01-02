@@ -602,7 +602,13 @@ tests use capacity one in both directions.
 ### Segment audio for a clip recognizer
 
 For a recognizer that re-encodes a growing clip, both apps use `Utterances`
-with a shared [JSON policy](catalog/workflows/nanoFeatures/utterances.json).
+with the same [v3 document](catalog/workflows/nanoFeatures/paired.json) used to prepare speech.
+Rust resolves one `pkg.nxrt.speech.utterances@1` binding to the paired recognizer,
+checks program roles and clock, and bounds each clip to a single recognition window.
+Standalone JSON segmentation policies are also supported.
+Use `consume` to split a capture block, awaiting each event before reading more audio.
+Call `speech.caption(event)` to decode one such event at its original sample offset.
+Drafts skip alignment. Finals request timed units.
 Open with the PCM sample rate and a host maximum in samples. Feed ordered
 nonempty mono float packets of at most `packetLimit` samples. Rust reblocks
 short packets, skips leading silence, and retains at most one utterance
@@ -627,6 +633,11 @@ sample feed. Under the Playground cache, install all six
 or `.bin` for the external weight files). The tests open and verify local
 files before starting. They run the same samples and caption pipeline
 as **Stream three languages** without opening a microphone.
+
+The Q4 replay passed on the iOS simulator and a 6 GiB arm64 Android emulator.
+On a 3 GiB emulator the default host budget rejected an encoder activation
+for a 1,415-frame clip. A successful model load alone does not guarantee
+that a long utterance fits. These observations do not set a device minimum.
 
 The tests reload and replay in one process (three times on iOS, twice on Android),
 checking the full transcript and timeline digests on each pass. They report

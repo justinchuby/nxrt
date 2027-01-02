@@ -33,7 +33,7 @@ moves. A generic SDK caller cannot assume them for another package.
   [features](workflows/nanoFeatures/inference_metadata.json),
   [encoder](workflows/nanoEncoder/inference_metadata.json) and
   [decoder](workflows/nanoDecoder/inference_metadata.json) remain graph fixtures.
-  The shared [utterance policy](workflows/nanoFeatures/utterances.json) uses 100 ms blocks,
+  The shared [utterance policy](workflows/nanoFeatures/paired.json) uses 100 ms blocks,
   mean-square silence below 0.00000625, 800 ms quiet or 15 seconds per
   utterance, minimum 300 ms, up to 150 ms trailing quiet and optional drafts
   at 2, 5 and 10 seconds. The Rust segmenter returns absolute sample

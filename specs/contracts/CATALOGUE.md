@@ -17,7 +17,7 @@ They do not advertise installed support.
 | `pkg.nxrt.foreground@1` | Bind RGB canvas and mask, apply declared letterbox padding and remove it when projecting to source geometry. Reject impossible dimensions. |
 | `pkg.nxrt.text.entailment@1` | Bind tokenizer, byte and token limits, ID, mask and segment ports and ordered class labels. Require a score per label. Reject excess lengths before invocation. |
 | `pkg.nxrt.synthesis.characters@1` | Check UTF-8 limit, alphabet, separators, ASCII case policy, vocabulary and blank, then bind IDs and mask. Return waveform at the declared rate. Reject unsupported characters and invalid sample rates. |
-| `org.example.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
+| `pkg.nxrt.speech.utterances@1` | Resolve the named paired recognizer without cycles. Honor sample rate, frame size, silence threshold, retained silence, minimum, maximum and increasing draft thresholds in samples. Replace drafts and finalize once. Reject clock mismatch. |
 
 ### Regular grid forecasts
 
