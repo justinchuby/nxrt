@@ -552,11 +552,11 @@ MAIN_FUNCTION($0) {{
         tokens: i32,
         streams: i32,
         width: i32,
-        subgroup: bool,
+        four_subgroups: bool,
     ) -> Result<crate::drift::builder::Value> {
         use crate::drift::builder::{Scalar, Tensor};
         let slices = width / 4;
-        if subgroup && width % 4 == 0 && builder.supports_x_workgroup(128)? {
+        if four_subgroups && width % 4 == 0 {
             // Consume underlying storage directly when `x` or `scale` carries a
             // pending `[1, tokens, streams, width] <-> [1, 1, tokens, streams * width]`
             // reshape, avoiding 80 GPU reshape dispatches across 40 layers.
@@ -709,6 +709,9 @@ MAIN_FUNCTION($0) {{
                 )
             }?[0]
                 .clone());
+        }
+        if tokens != 1 {
+            return Err(self.failure("single-token flat RMS fallback requires one row"));
         }
         let grouped = builder.reshape(x, [1, 1, streams, width])?;
         let deviation = self.rms_deviation(builder, &grouped, 1 << 3)?;

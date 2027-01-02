@@ -120,7 +120,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Slices(op) => self.projection_slices(op),
                     fixed::Kernel::Mix(op) => self.stream_mix(op),
                     fixed::Kernel::Visibility(op) => self.visibility(op),
-                    fixed::Kernel::Write(op) => self.writeback(op),
+                    fixed::Kernel::Write(op) => self.writeback(op, selected),
                     fixed::Kernel::Glu(op) => self.split_gate(call, op, selected),
                     fixed::Kernel::Rotary(op) => self.rotary(
                         call,

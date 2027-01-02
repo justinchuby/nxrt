@@ -26,7 +26,7 @@ impl Discovery<'_> {
         let order_pos = self.layout.selection.schedule();
         let subgroup = self.layout.subgroup;
         {
-            if subgroup && crate::drift::builder::supports_x(device_info, 128) {
+            if subgroup && fixed::StreamGeometry::supports_group(device_info) {
                 for (anchor, spec) in crate::drift::prologue_fusion::match_conditioned_ngram_gate(
                     graph,
                     &self.layout.matcher,
@@ -35,7 +35,8 @@ impl Discovery<'_> {
                     &self.layout.skipped_views,
                 ) {
                     let Some(raw) = spec.op.raw_out else { continue };
-                    if spec.op.width(graph).is_none()
+                    if !spec.op.supports_group(device_info)
+                        || spec.op.width(graph).is_none()
                         || !self.layout.selection.upgrade(
                             selection::Candidate::new(anchor, spec.skipped.iter().copied())
                                 .publish([raw, spec.op.norm_out]),

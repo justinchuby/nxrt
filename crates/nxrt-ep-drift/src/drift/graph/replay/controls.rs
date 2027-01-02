@@ -175,6 +175,21 @@ pub(super) fn reload(
 ) -> anyhow::Result<()> {
     let mut trial = Trial::compile(device, g, limit, feeds)?;
     compare(g, call, "reload", &values, trial.results());
+    if call == "Writeback" {
+        let rule = Rules::DriftWritebackRms;
+        for (bytes, disable) in [(0, false), (15, false), (16, false), (16, true)] {
+            let mut api = device.api().clone();
+            api.test_workgroup_limit = bytes;
+            let (report, limited) = observed(&api, disable.then(|| rule.clone()))?;
+            let probe = Trial::compile(&limited, g, limit, feeds)?;
+            compare(g, call, "reload-writeback", &values, probe.results());
+            let counts = report.snapshot().remove(&rule).unwrap_or_default();
+            assert_eq!(
+                (counts.changed, counts.skipped),
+                (usize::from(bytes >= 16 && !disable), usize::from(disable))
+            );
+        }
+    }
     if let Some(runs) = super::runs() {
         timing::measure(g, call, "reload", &values, runs, &mut trial, None)?;
     }

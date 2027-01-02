@@ -211,6 +211,31 @@ pub(super) fn check_replay_with_aliases(
     assert_eq!((on.len(), off.len()), (1, 1));
     assert_ne!(on, off);
 
+    let scratch = match name {
+        "FlatStreamRMS" | "ResidualAddRMS" => 16,
+        "ConditionedNgramGate" if graph.inputs().len() == 6 => 64,
+        "ConditionedNgramGate" => 48,
+        _ => return Ok(graph),
+    };
+    for bytes in [scratch - 1, scratch] {
+        let mut api = base.api().clone();
+        api.test_workgroup_limit = bytes;
+        api.ablation = Ablation::default().observed();
+        let limited = Device::open_device(api, 0)?;
+        execute(&compile(&limited, &graph)?)?;
+        let counts = limited
+            .api()
+            .ablation
+            .snapshot()
+            .remove(&rule)
+            .unwrap_or_default();
+        assert_eq!(
+            counts.changed,
+            usize::from(bytes == scratch),
+            "{name} at {bytes} bytes"
+        );
+    }
+
     Ok(graph)
 }
 

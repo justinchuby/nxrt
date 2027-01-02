@@ -295,6 +295,9 @@ jobs:
             --include-ignored --exact --test-threads=1 "${gguf_tests[@]}" | tee drift-artifacts/gguf-metal.log
           grep -F "test result: ok. ${#gguf_tests[@]} passed; 0 failed" drift-artifacts/gguf-metal.log
           runtime_tests=(
+            drift::tests::decoder_block::convolution::metal_v5_flat_stream_rms_prefill_matches_reference
+            drift::tests::decoder_block::stream::metal_v5_whole_graph_prologue_fusions
+            drift::tests::decoder_block::stream::metal_v5_whole_graph_flat_rms_matches_observable_grouped_norm
             drift::tests::decoder_block::finite::metal_checked_max
             drift::tests::decoder_block::finite::metal_finite_check
             drift::graph::fixed::tests::metal_private_activation_with_packed_head
