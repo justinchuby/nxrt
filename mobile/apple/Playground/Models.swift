@@ -1105,11 +1105,11 @@ struct Models: View {
         }
       }
       if let speech = check.speech {
-        if speech.sampleRate == 16000 && speech.windowSamples <= PackageSpeech.windowLimit {
-          PackageSpeech(open: entry.open, admission: admission, limit: Int(modelLimit),
+        if PackageSpeech.supports(speech) {
+          PackageSpeech(capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
                         start: { useModel(entry, $0) }).id(entry.id)
         } else {
-          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
         }
       }
       if check.canGenerate {

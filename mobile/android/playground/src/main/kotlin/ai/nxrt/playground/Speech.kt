@@ -220,21 +220,33 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     }
 }
 
-// The WAV reader accepts 16 kHz. Limit the model context to one minute.
-internal const val packageWindowLimit = 60 * 16_000
+// Keep both a duration limit and the original PCM allocation ceiling.
+internal fun ai.nxrt.SpeechCapability.supportedWindow() =
+    sampleRate in 8000..192000 && windowSamples in 1..minOf(960000, 60 * sampleRate)
 
 internal suspend fun Context.transcribePackage(
-    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long
+    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
+    language: String? = null, mode: String? = null, timing: Boolean = false
 ): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
     withContext(worker) {
         val samples = waveform(uri).toFloatArray()
         ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val capability = model.speech
+            require(capability != null && capability.supportedWindow()) {
+                "Unsupported speech rate or window. Inspect the package again."
+            }
             val speech = model.prepareSpeech()
             val lines = mutableListOf<String>()
-            val options = ai.nxrt.SpeechOptions(16000, packageWindowLimit)
+            val options = ai.nxrt.SpeechOptions(16000, capability.windowSamples,
+                language = language, mode = mode, timing = timing, resample = capability.sampleRate != 16000)
             speech.captions(kotlinx.coroutines.flow.flowOf(samples), options).collect { window ->
                 val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
                 lines.add(window.transcript + suffix)
+                if (timing) for (unit in window.units.orEmpty()) {
+                    val rate = window.sampleRate.toDouble()
+                    lines.add(String.format(java.util.Locale.ROOT, "[%.3f–%.3f s] %s",
+                        unit.start / rate, unit.endExclusive / rate, unit.text))
+                }
             }
             lines.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "No speech detected" }
         }
@@ -242,20 +254,43 @@ internal suspend fun Context.transcribePackage(
 }
 
 @Composable
-internal fun PackageSpeech(open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+private fun SpeechChoice(label: String, choices: List<String>, selected: String?, default: String,
+                         idle: Boolean, select: (String?) -> Unit) {
+    if (choices.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    androidx.compose.foundation.layout.Box {
+        OutlinedButton({ expanded = true }, enabled = idle) { Text("$label · ${selected ?: default}") }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem({ Text(default) }, { expanded = false; select(null) })
+            for (value in choices) {
+                DropdownMenuItem({ Text(value) }, { expanded = false; select(value) })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PackageSpeech(capability: ai.nxrt.SpeechCapability, open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
     var captions by remember { mutableStateOf<String?>(null) }
+    var language by remember { mutableStateOf<String?>(null) }
+    var mode by remember { mutableStateOf<String?>(null) }
+    var timing by remember { mutableStateOf(false) }
     fun run(uri: Uri?) = start {
         captions = null
         val file = withContext(Dispatchers.IO) { open() }
-        captions = context.transcribePackage(file, uri, host, limit)
+        captions = context.transcribePackage(file, uri, host, limit, language, mode, timing)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(uri)
     }
     Text("Package transcription", style = MaterialTheme.typography.titleMedium)
     Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
+    Text("Model · ${capability.sampleRate} Hz · ${capability.windowSamples} samples per window")
+    SpeechChoice("Language", capability.languages, language, "Package default", idle) { language = it }
+    SpeechChoice("Mode", capability.modes, mode, "Default · ${capability.defaultMode}", idle) { mode = it }
+    FilterChip(timing, { timing = !timing }, { Text("Request timestamps") }, enabled = idle)
     Button({ run(null) }, enabled = idle) { Text("Transcribe bundled WAV") }
     OutlinedButton({ picker.launch(arrayOf("audio/wav", "audio/x-wav")) }, enabled = idle) { Text("Choose WAV") }
     captions?.let { Text(it) }

@@ -164,7 +164,7 @@ impl SpeechContract {
             "speech owner capacity must cover at least {} rows",
             p.required_capacity()
         );
-        let [encoder, decoder]: [_; 2] = ManagedWorkflow::bind_inspected_group(
+        let [mut encoder, decoder]: [_; 2] = ManagedWorkflow::bind_inspected_group(
             source,
             &[
                 ManagedEntrypoint::new(None),
@@ -175,6 +175,7 @@ impl SpeechContract {
         .try_into()
         .ok()
         .context("expected two speech workflows")?;
+        encoder.stream_phase_activations();
         let assets = encoder.assets();
         let features = assets
             .directory

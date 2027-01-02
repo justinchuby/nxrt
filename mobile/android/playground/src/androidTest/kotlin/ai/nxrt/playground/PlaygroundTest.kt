@@ -269,10 +269,16 @@ class PlaygroundTest {
         val file = File(context.cacheDir, "speech.nxrtpackage")
         val limit = 1024L * 1024 * 1024
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
-            ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val mode = ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
                 check(model.speech?.sampleRate == 16000)
+                checkNotNull(model.speech).defaultMode
             }
-            val text = runBlocking { context.transcribePackage(file, null, host, limit) }
+            val plain = runBlocking { context.transcribePackage(file, null, host, limit) }
+            check(plain.contains("brother", ignoreCase = true) && " s]" !in plain) { plain }
+            val text = runBlocking {
+                context.transcribePackage(file, null, host, limit, language = "en", mode = mode, timing = true)
+            }
+            check(" s]" in text) { text }
             check(text.contains("brother", ignoreCase = true)) { text }
         }
     }

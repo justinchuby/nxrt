@@ -11,6 +11,17 @@ import org.junit.Assert.*
 import org.junit.Test
 
 class SpeechStreamTest {
+    @Test fun packageSpeechWindows() {
+        fun accepted(rate: Int, window: Int) =
+            ai.nxrt.SpeechCapability(rate, window, 0, emptyList(), emptyList(), "default").supportedWindow()
+        assertTrue(accepted(8000, 480000))
+        assertFalse(accepted(8000, 480001))
+        assertTrue(accepted(48000, 960000))
+        assertFalse(accepted(48000, 960001))
+        assertFalse(accepted(192001, 64000))
+        assertFalse(accepted(16000, 0))
+    }
+
     @Test fun captionTiming() {
         val timing = CaptionTiming(320.milliseconds)
         assertNull(timing.factor)

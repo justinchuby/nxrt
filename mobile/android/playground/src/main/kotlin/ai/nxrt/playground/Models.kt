@@ -953,10 +953,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     }
                 }
                 if (speech != null) {
-                    if (speech.sampleRate == 16000 && speech.windowSamples <= packageWindowLimit) {
-                        key(slot.root) { PackageSpeech(slot::open, modelLimit, idle) { useModel(slot, it) } }
+                    if (speech.supportedWindow()) {
+                        key(slot.root) { PackageSpeech(speech, slot::open, modelLimit, idle) { useModel(slot, it) } }
                     } else {
-                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
                     }
                 }
                 if (available) {
