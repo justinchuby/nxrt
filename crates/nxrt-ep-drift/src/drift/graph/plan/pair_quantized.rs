@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
+    pub(super) partitions: HashMap<NodeId, fixed::partition::Partition>,
     pub(super) q8_gated_projs: HashMap<NodeId, Q8ScalarGate>,
     pub(super) q8_split_gates: HashMap<NodeId, fixed::Split>,
     pub(super) q8_kv_pairs: HashMap<NodeId, Q8KvPair>,
@@ -13,6 +14,7 @@ pub(super) struct Candidates {
 impl Discovery<'_> {
     pub(super) fn pair_quantized(
         &mut self,
+        info: &ffi::NxrtDriftDeviceInfo,
         #[cfg(feature = "fusion-ablation")] api: &Api,
     ) -> Result<()> {
         let graph = self.layout.graph;
@@ -68,12 +70,27 @@ impl Discovery<'_> {
                 self.quantized.q8_gated_projs.insert(node.id(), gated);
             }
         }
-        // Match QSA Q+gate: single-row Q8_0 PackedMatMul -> Reshape([..., G, 2*W])
-        // -> Slice(0..W) & Slice(W..2*W) [+ optional Reshape + optional Sigmoid].
         for node in graph.nodes().values() {
             if self.layout.skipped_views.contains(&node.id()) {
                 continue;
             }
+            if info.max_buffer_arguments >= 4
+                && let Some((op, body)) = fixed::partition::recognize(graph, node)
+                && admit!(
+                    DriftQ8Partition,
+                    api,
+                    self.layout.selection,
+                    self.layout.skipped_views,
+                    node.id(),
+                    body,
+                    [op.left, op.right]
+                )
+            {
+                self.quantized.partitions.insert(node.id(), op);
+                continue;
+            }
+            // Match QSA Q+gate: single-row Q8_0 PackedMatMul -> Reshape([..., G, 2*W])
+            // -> Slice(0..W) & Slice(W..2*W) [+ optional Reshape + optional Sigmoid].
             if let Some((sg, body)) = match_q8_split_gate(graph, node, &self.layout.skipped_views) {
                 if !self.layout.selection.commit(
                     selection::Candidate::new(node.id(), body).publish([sg.out0, sg.out1]),

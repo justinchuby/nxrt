@@ -822,12 +822,12 @@ pub(super) fn conv_channel_parts(
     Some((*transpose, token_channel_parts(graph, *view, 1, channels)?))
 }
 
-pub(super) fn token_channel_parts(
+pub(super) fn token_channel_parts<const N: usize>(
     graph: &Graph,
     view: ValueId,
     length: usize,
     channels: usize,
-) -> Option<[(NodeId, ValueId, i32); 3]> {
+) -> Option<[(NodeId, ValueId, i32); N]> {
     if nxrt_optimizer::selection::observable(graph, view)
         || graph.value(view).dtype() != DataType::Float32
     {
@@ -866,10 +866,15 @@ pub(super) fn token_channel_parts(
         slices.push((start, end, (id, *part, i32::try_from(width).ok()?)));
     }
     slices.sort_unstable_by_key(|&(start, _, _)| start);
-    let [(0, a, first), (b, c, second), (d, e, third)] = *slices.as_slice() else {
-        return None;
-    };
-    (a == b && c == d && e == channels).then_some([first, second, third])
+    let slices: [_; N] = slices.try_into().ok()?;
+    let mut next = 0;
+    for &(start, end, _) in &slices {
+        if start != next {
+            return None;
+        }
+        next = end;
+    }
+    (next == channels).then(|| slices.map(|(_, _, part)| part))
 }
 
 // A sole static reshape can consume the convolution directly in head layout.

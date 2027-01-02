@@ -789,6 +789,7 @@ mod attention;
 
 mod finite;
 mod gated_projection;
+mod partition;
 use gated_projection::*;
 
 mod rotary;

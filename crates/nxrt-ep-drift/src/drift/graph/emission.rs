@@ -103,6 +103,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Product(op) => self.direct_mat_mul(call, op, selected),
                     fixed::Kernel::Pair(op) => self.paired_projection(call, op, selected),
                     fixed::Kernel::ProjectionGate(op) => self.gated_projection(op, selected),
+                    fixed::Kernel::Partition(op) => self.partition(op, selected),
                     fixed::Kernel::Split(op) => self.split_projection(op, selected),
                     fixed::Kernel::Qkv(op) => {
                         let (q, kv) = op.parts();

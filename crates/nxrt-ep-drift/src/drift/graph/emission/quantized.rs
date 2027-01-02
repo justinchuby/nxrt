@@ -261,4 +261,53 @@ impl Emitter<'_, '_> {
         }
         Ok(())
     }
+
+    pub(super) fn partition(
+        &mut self,
+        op: fixed::partition::Partition,
+        selected: bool,
+    ) -> Result<()> {
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let g = self.revision.graph();
+        let matrix = op
+            .matrix(g)
+            .ok_or_else(|| invalid("invalid partitioned Q8 projection"))?;
+        let x = bind_value(g, &mut self.builder, &mut self.inputs.values, op.activation)?;
+        let w = bind_value(g, &mut self.builder, &mut self.inputs.values, op.weights)?;
+        let left = tensor(g, op.left)?;
+        let right = tensor(g, op.right)?;
+        let (a, b) = if self.plan.subgroup
+            && self.device_info.max_buffer_arguments >= 4
+            && crate::drift::builder::supports_x(self.device_info, 32)
+            && (selected || dispatch!(DriftQ8Partition, api))
+        {
+            crate::packed_matmul::emit_partition(&mut self.builder, &matrix, &x, &w, left, right)?
+        } else {
+            let [_, _, rows, cut] = left.shape();
+            let columns = cut + right.shape()[3];
+            let raw = crate::packed_matmul::emit_matrix(
+                &mut self.builder,
+                &matrix,
+                &x,
+                &w,
+                &logical_shape(g, op.activation)?,
+                (DataType::Uint8, &logical_shape(g, op.weights)?),
+                &[1, rows as usize, columns as usize],
+                self.plan.subgroup,
+                false,
+                None,
+                None,
+                None,
+            )?;
+            (
+                self.builder.slice(&raw, [0; 4], left.shape(), [1; 4])?,
+                self.builder
+                    .slice(&raw, [0, 0, 0, cut], [1, 1, rows, columns], [1; 4])?,
+            )
+        };
+        self.inputs.values.insert(op.left, a);
+        self.inputs.values.insert(op.right, b);
+        Ok(())
+    }
 }

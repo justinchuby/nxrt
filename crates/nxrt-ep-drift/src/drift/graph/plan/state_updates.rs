@@ -251,7 +251,7 @@ impl Discovery<'_> {
             let parts = if *length <= 4
                 && ports <= device_info.max_buffer_arguments as usize
                 && !self.layout.selection.exposed(*out_val)
-                && let Some(slots) = token_channel_parts(graph, *out_val, *length, *channels)
+                && let Some(slots) = token_channel_parts::<3>(graph, *out_val, *length, *channels)
                 && upgrade!(
                     DriftConvChannelParts,
                     api,

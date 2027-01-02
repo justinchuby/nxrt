@@ -145,7 +145,7 @@ fn packed_projection_balances_rows_without_extra_weight_reads() {
 fn q8_projection_clamps_partial_columns_and_gates_once() {
     for gate in [false, true] {
         for (source, row) in [
-            (metal_q8_gemm_prefill(5, 7, 17, 4, 2, gate), "r"),
+            (metal_q8_gemm_prefill(5, 7, 17, 4, 2, gate, None), "r"),
             (metal_q8_gemm_prefill_split(5, 7, 17, 4, gate), "r"),
             (metal_q8_4col(7, 17, 2, "READ_PAIR", gate), "row"),
             (metal_q8_4col_split(7, 17, 4, "READ_PAIR", gate), "row"),
@@ -167,12 +167,25 @@ pub(super) fn metal_q8_gemm_prefill(
     tile_m: usize,
     sg_per_wg: usize,
     has_gate: bool,
+    partition: Option<usize>,
 ) -> String {
+    let (limit, write) = match partition {
+        None => (
+            "args.output.Slices()".to_owned(),
+            "args.output.Write(result, r, 0, slice);".to_owned(),
+        ),
+        Some(cut) => (
+            columns.div_ceil(4).to_string(),
+            format!(
+                "if (slice < {cut}) args.left.Write(result, r, 0, slice); else args.right.Write(result, r, 0, slice - {cut});"
+            ),
+        ),
+    };
     let last_col = columns - 1;
     let last_row = rows - 1;
     let gate_epilogue = q8_gate(has_gate, "r");
     shader_template!(
-        tile_m, sg_per_wg, rows, last_col, blocks, last_row, columns, gate_epilogue;
+        tile_m, sg_per_wg, rows, last_col, blocks, last_row, columns, gate_epilogue, limit, write;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -183,7 +196,7 @@ MAIN_FUNCTION($0) {{
   int sg = local >> 5;
   int row0 = ucl::GetGlobalId<1>() * {tile_m};
   int slice = ucl::GetGroupId<2>() * {sg_per_wg} + sg;
-  if (row0 >= {rows} || slice >= args.output.Slices()) return;
+  if (row0 >= {rows} || slice >= {limit}) return;
 "#,
         q8_weight_rows!(),
         r#"
@@ -250,7 +263,7 @@ MAIN_FUNCTION($0) {{
           base_col + 2 < {columns} ? r2 : 0.0f,
           base_col + 3 < {columns} ? r3 : 0.0f);
       {gate_epilogue}
-      args.output.Write(result, r, 0, slice);
+      {write}
     }}
   }}
 }}
