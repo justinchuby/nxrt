@@ -275,8 +275,16 @@ class DownloadTest {
                 check(HubSelection(HubArtifact(other, limit), maxBytes = limit).findInstallation(directory) == null)
             }
             val ids = HubSelection.withInstalled(root, limit) { files ->
-                ai.nxrt.Model.withInspected(files.single().absolutePath, limit) { model ->
-                    val choice = model.generationChoices.single()
+                val driver = "pkg.nxrt.text.generate@1"
+                val path = files.single().absolutePath
+                val disabled = ai.nxrt.Model.withInspected(path, limit, disabledDrivers = setOf(driver)) { it.workflowReport }
+                check(disabled.generationChoices.isEmpty() && driver in disabled.summary)
+                check(disabled.inputInterfaces.isNotEmpty())
+                val report = ai.nxrt.Model.withInspected(path, limit) { it.workflowReport }
+                check(report.generationChoices.map { it.name } == listOf("reply"))
+                ai.nxrt.Model.withInspected(path, limit) { model ->
+                    check(report.generationChoices == model.generationChoices)
+                    val choice = report.generationChoices.single()
                     val program = model.prepareTensors(entry = choice.program)
                     ModelStore.remove(root)
                     val result = mutableListOf<Long>()

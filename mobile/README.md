@@ -201,7 +201,10 @@ Per-graph sessions have their own provider selection and placement report.
 Use `model.workflowReport` for the same preflight that Playground shows
 under **Inspect model**. The snapshot survives closing the model. Its
 `descriptors` include rejected entries. `inputInterfaces` selects entries
-with SDK input descriptions for building controls. For example, a classifier
+with SDK input descriptions for building controls. Use
+`report.generationChoices` to populate text controls from the same inspection.
+It preserves the program and interface name for each usable generation view.
+Disabled views remain in the report with their rejection reason. For example, a classifier
 without canvas geometry still appears in the report and accepts a prepared
 tensor through `classify`. It does not offer a photo input.
 
@@ -1031,7 +1034,8 @@ Simulator timings and resident memory do not establish device performance.
 
 In either Playground, open **Models → Add text generation example → Inspect model**.
 Each named v3 text interface gets its own prompt, output limit and history.
-The SDK exposes `model.generationChoices` with the owning program, interface
+The SDK exposes `model.workflowReport.generationChoices` (also available
+as `model.generationChoices`) with the owning program, interface
 name, context rows and chat availability. Bind `choice.program` with
 `prepareTensors`, then pass `choice.name` to the token or chat stream. A
 default program is optional. Each request must fit
@@ -2747,8 +2751,12 @@ components without a standalone default graph. Tap the text workflow status
 for details, including a missing default graph or invalid metadata.
 
 - Use `Session.inspect` to read the default graph declarations.
-- Use `Model.inspect` and `generationChoices` to find all declared v3 generation entries.
-  To check the default separately, call `try await Model.checkTextGeneration(url)`
+- Playground uses one bounded `Model.withInspected` call for workflow discovery.
+  It displays text controls only for named v3 views in the returned
+  `workflowReport.generationChoices`. If inspection fails or all views are
+  rejected, inspect the details. A package with only a managed default decoder
+  has no named text control in Playground.
+- For an explicit default decoder check outside Playground, call `try await Model.checkTextGeneration(url)`
   in Swift or `Model.checkTextGeneration(file)` from a Kotlin coroutine.
   For v3, this checks the default program's generation interfaces, graph
   signatures, tokenizer and declared chat template. The check may map weights

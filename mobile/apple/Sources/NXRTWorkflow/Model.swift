@@ -239,20 +239,23 @@ public final class Model: Sendable {
     public let maxRows: Int
   }
 
-  public var generationChoices: [GenerationChoice] {
-    descriptors.flatMap { descriptor -> [GenerationChoice] in
-      guard descriptor.contract == "nxrt.tensor", descriptor.tensors != nil else { return [] }
-      return descriptor.generation.keys.sorted().compactMap { key in
-        guard let view = descriptor.generation[key], view.status == "needs_preparation",
-              let rows = view.maxRows, rows > 0 else { return nil }
-        return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows)
-      }
-    }
-  }
+  public var generationChoices: [GenerationChoice] { workflowReport.generationChoices }
 
   /// Declaration-time evidence. This snapshot outlives the inspected model.
   public struct WorkflowReport: Sendable {
     public let descriptors: [Descriptor]
+
+    /// Named views available under the inspected driver and placement policy.
+    public var generationChoices: [GenerationChoice] {
+      descriptors.flatMap { descriptor -> [GenerationChoice] in
+        guard descriptor.execution.exclusion == nil, descriptor.contract == "nxrt.tensor", descriptor.tensors != nil else { return [] }
+        return descriptor.generation.keys.sorted().compactMap { key in
+          guard let view = descriptor.generation[key], view.status == "needs_preparation",
+                let rows = view.maxRows, rows > 0 else { return nil }
+          return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows)
+        }
+      }
+    }
 
     /// Entries with SDK input descriptions. Preparation can still fail.
     public var inputInterfaces: [Descriptor] {
