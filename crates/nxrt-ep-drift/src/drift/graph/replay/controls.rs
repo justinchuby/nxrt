@@ -18,6 +18,7 @@ fn controls(call: &str) -> Vec<(Fusion, usize)> {
                 (Rules::DriftLaGatedRms, 1),
             ];
         }
+        "PaddedTopK" => Rules::DriftPaddedTopK,
         "NormalizedRouter" => Rules::DriftRouter,
         "PackedRhsScores" => Rules::DriftPackedRhsMatMul,
         "ResizeConv" => Rules::DriftResizeConv,
@@ -48,6 +49,13 @@ pub(super) fn compare(
     assert_eq!(expected.len(), actual.len());
     for (port, (x, y)) in expected.iter().zip(actual).enumerate() {
         assert_eq!(x.len(), y.len());
+        if call == "PaddedTopK" {
+            assert!(
+                x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()),
+                "{call} {arm} port {port}"
+            );
+            continue;
+        }
         if g.value(g.outputs()[port]).dtype() == DataType::Int64 {
             assert_eq!(call, "NormalizedRouter");
             assert!(x.iter().zip(y).all(|(a, b)| a.to_bits() == b.to_bits()));

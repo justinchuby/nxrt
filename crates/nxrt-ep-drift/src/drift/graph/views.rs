@@ -1407,6 +1407,55 @@ pub(super) fn constant_pad_schema(graph: &Graph, node: &Node, output: ValueId, o
         })
 }
 
+// Fold only an immutable suffix on the selected axis. Keep the exact
+// fill bits because the suffix can outrank real scores, even at -infinity.
+pub(super) fn padded_topk(
+    graph: &Graph,
+    node: &Node,
+) -> Option<(NodeId, fixed::banks::PaddedTopK)> {
+    if node.op_type != "TopK"
+        || !node.overload.is_empty()
+        || node.has_runtime_artifact()
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, node)
+    {
+        return None;
+    }
+    let [Some(input), Some(_)] = *node.inputs() else {
+        return None;
+    };
+    let [Some(values), Some(indices)] = *node.outputs() else {
+        return None;
+    };
+    let pad = graph.node(graph.value(input).producer()?);
+    if pad.op_type != "Pad"
+        || !constant_pad_schema(graph, pad, input, graph.effective_opset(pad)?)
+        || !nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(graph, pad)
+    {
+        return None;
+    }
+    let shape = logical_shape(graph, input).ok()?;
+    let spec = crate::top_k::TopK::parse(node, graph.effective_opset(node)?, shape.len())?;
+    let scores = pad.inputs()[0]?;
+    let original = logical_shape(graph, scores).ok()?;
+    if !spec.last_axis() || constant_pad_tail(graph, input, &shape)? != *original.last()? {
+        return None;
+    }
+    let [k] = *constant_i64(graph, node, 1).ok()?.as_slice() else {
+        return None;
+    };
+    let call = fixed::banks::PaddedTopK {
+        scores,
+        values,
+        indices,
+        k,
+        width: i64::try_from(*shape.last()?).ok()?,
+        largest: i64::from(spec.largest()),
+        fill_bits: i64::from(constant_pad(graph, pad, &original, input).ok()?.fill),
+    };
+    call.valid(graph)?;
+    Some((pad.id(), call))
+}
+
 struct ConstantPad {
     result: Vec<usize>,
     per_axis: Vec<(i32, i32)>,

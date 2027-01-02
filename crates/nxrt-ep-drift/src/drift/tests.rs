@@ -878,6 +878,11 @@ fn metal_v5_topk_constant_tail_preserves_values_and_indices() -> anyhow::Result<
         Ok(())
     };
     check(5, 5, 9, 8)?;
+    // A single padding element lets the active scores straddle the
+    // last full power-of-two run without changing the sort kernel.
+    for active in [31, 32, 33, 1024, 1025, 1056] {
+        check(1056, active, 512, 1)?;
+    }
     // Keep a fixed padded width and vary the live prefix across subgroup
     // and merge boundaries. The constant tail can also outrank live keys.
     for active in [0, 1, 31, 32, 33, 257, 511, 512, 513, 2048] {

@@ -1,6 +1,7 @@
 use super::*;
 #[derive(Default)]
 pub(super) struct Candidates {
+    pub(super) padded_topk: HashMap<NodeId, fixed::banks::PaddedTopK>,
     pub(super) resize_convs: HashMap<NodeId, Node>,
     pub(super) group_swishes: HashMap<NodeId, group::Activation>,
     pub(super) flat_norms: HashMap<NodeId, FlatStreamRms>,
@@ -364,6 +365,19 @@ impl Discovery<'_> {
 
         if subgroup {
             for &id in &self.order {
+                if let Some((pad, call)) = views::padded_topk(graph, graph.node(id))
+                    && call.threads(device_info).is_some()
+                    && admit!(
+                        DriftPaddedTopK,
+                        api,
+                        self.layout.selection,
+                        self.layout.skipped_views,
+                        id,
+                        [pad]
+                    )
+                {
+                    self.terminal.padded_topk.insert(id, call);
+                }
                 if let Some((anchor, call)) = resize_call(graph, graph.node(id), device_info)
                     && admit!(
                         DriftResizeConv,

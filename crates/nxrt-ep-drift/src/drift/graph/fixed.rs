@@ -98,6 +98,12 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
     }
     if source.is_default_domain() {
         match call.op_type.as_str() {
+            "PaddedTopK" => {
+                return matches!(
+                    (source.op_type.as_str(), slot),
+                    ("Pad", 1 | 2) | ("TopK", 1)
+                );
+            }
             "SelectedRowDot" => return source.op_type == "ReduceSum" && slot == 1,
             "AnyNonFinite" | "ArgMaxWithNonFinite" => {
                 return matches!(source.op_type.as_str(), "LessOrEqual" | "ReduceMax") && slot == 1;
@@ -238,6 +244,7 @@ register_kernels! {
     Affine(banks::Table) { "AffineProjection" => custom(banks::projection) }
     Embedding(banks::Table) { "AffineEmbedding" => custom(banks::embedding) }
     Scores(banks::Scores) { "PackedRhsScores" => typed(banks::Packed) }
+    PaddedTopK(banks::PaddedTopK) { "PaddedTopK" => typed(banks::PaddedRank) }
     Router(banks::Router) { "NormalizedRouter" => typed(banks::Rank) }
     Rounded(Rounded) { "RoundedProjection" => typed(rounded::Kernel) }
     ElementsPair(ElementsPair) { "ScatterElementsPair" => typed(elements_pair::Kernel) }

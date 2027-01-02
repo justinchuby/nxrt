@@ -102,6 +102,7 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         (512, 512, 0),
         (1030, 65, 0),
         (1030, 65, 37),
+        (513, 640, 127),
         (1057, 512, 0),
         // A short run can displace any of the first K sorted lanes.
         // Cover K at and above the size of the sorted block, plus
@@ -157,7 +158,14 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
             samples[31] = 1.0;
         }
         let input_buffer = shared(&device, &samples)?;
-        samples.resize(channels + pad, f32::NEG_INFINITY);
+        // The unaligned 513-score row needs every padded rank. Preserve
+        // signed zero and order it against negative infinity and NaNs.
+        let fill_value = if count > channels {
+            -0.0_f32
+        } else {
+            f32::NEG_INFINITY
+        };
+        samples.resize(channels + pad, fill_value);
 
         for largest in [false, true] {
             let mut graph = ir();
@@ -197,7 +205,7 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
                     WeightRef::Inline(Arc::new(TensorData::from_raw(
                         DataType::Float32,
                         vec![],
-                        f32::NEG_INFINITY.to_le_bytes().to_vec(),
+                        fill_value.to_le_bytes().to_vec(),
                     ))),
                 );
                 graph.insert_node(Node::new(
@@ -220,6 +228,12 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
                 .insert("largest".into(), Attribute::Int(i64::from(largest)));
             graph.insert_node(topk);
 
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let graph = if pad == 37 || pad == 127 || prefix == Some(1025) {
+                crate::drift::graph::replay::planned(graph, "PaddedTopK")?
+            } else {
+                graph
+            };
             let executable = crate::drift::graph::compile(&device, &graph)?;
             let mut selected = device.allocate(count * 4, true)?;
             let mut indices = device.allocate(count * 8, true)?;

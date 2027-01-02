@@ -11,6 +11,9 @@ nxrt_ir::define_operator!(pub(in crate::drift::graph) Embedding,crate::drift::DR
 nxrt_ir::define_operator!(pub(in crate::drift::graph) Scores,crate::drift::DRIFT_DOMAIN,"PackedRhsScores",1,
  inputs [left,right],optional [mask],outputs [output],optional [],
  attributes [relu:i64="relu"=>0,sum_heads:i64="sum_heads"=>0,scale:f32="scale"=>1.]);
+nxrt_ir::define_operator!(pub(in crate::drift::graph) PaddedTopK,crate::drift::DRIFT_DOMAIN,"PaddedTopK",1,
+ inputs [scores],optional [],outputs [values,indices],optional [],
+ attributes [width:i64="width"=>return None,fill_bits:i64="fill_bits"=>return None,largest:i64="largest"=>return None,k:i64="k"=>return None]);
 nxrt_ir::define_operator!(pub(in crate::drift::graph) Router,crate::drift::DRIFT_DOMAIN,"NormalizedRouter",1,
  inputs [scores],optional [],outputs [weights,indices],optional [],
  attributes [floor:f32="floor"=>return None]);
@@ -122,6 +125,39 @@ impl Embedding {
         .table(g, true)
     }
 }
+impl PaddedTopK {
+    pub(in crate::drift::graph) fn threads(self, device: &ffi::NxrtDriftDeviceInfo) -> Option<u32> {
+        // One key and one index per slot, plus a maximum per subgroup.
+        let bytes = 8 * (self.width as u32).next_power_of_two();
+        [512, 128].into_iter().find(|&threads| {
+            (threads == 128 || self.width >= 1024)
+                && crate::drift::builder::supports_x(device, threads)
+                && bytes + 4 * (threads / 32) <= device.max_workgroup_bytes
+        })
+    }
+
+    pub(in crate::drift::graph) fn valid(self, g: &Graph) -> Option<()> {
+        ports(g, [self.scores, self.values, self.indices])?;
+        let mut shape = logical_shape(g, self.scores).ok()?;
+        let [1, _, w, n] = crate::bhwc(&shape)? else {
+            return None;
+        };
+        let k = usize::try_from(self.k).ok()?;
+        *shape.last_mut()? = k;
+        u32::try_from(self.fill_bits).ok()?;
+        (matches!(self.largest, 0 | 1)
+            && (512..=2048).contains(&self.width)
+            && (64..self.width).contains(&i64::from(n))
+            && (64..=self.width).contains(&self.k)
+            && w as u32 <= u32::MAX / 512
+            && g.value(self.scores).dtype() == DataType::Float32
+            && g.value(self.values).dtype() == DataType::Float32
+            && g.value(self.indices).dtype() == DataType::Int64
+            && logical_shape(g, self.values).ok()? == shape
+            && logical_shape(g, self.indices).ok()? == shape)
+            .then_some(())
+    }
+}
 impl Router {
     pub(in crate::drift::graph) fn geometry(self, g: &Graph) -> Option<(usize, usize)> {
         ports(g, [self.scores, self.weights, self.indices])?;
@@ -219,6 +255,7 @@ macro_rules! register {
 register! {
     Dot,Product,|p:Product,g|p.table(g,false).is_some();
     Lookup,Embedding,|p:Embedding,g|p.table(g).is_some();
+    PaddedRank,PaddedTopK,|p:PaddedTopK,g|p.valid(g).is_some();
     Rank,Router,|p:Router,g|p.geometry(g).is_some();
     Packed,Scores,|p:Scores,g|p.valid(g).is_some();
 }

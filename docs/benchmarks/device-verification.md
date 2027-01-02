@@ -5313,3 +5313,76 @@ For one row at width 4,224 with 512 live groups, median time was
 stores. Three rows took 22.97, 22.67 and 23.03 µs. Increasing width
 to 32,768 gave 23.50, 23.93 and 24.37 µs at three rows. Keep the
 existing per-key loop.
+
+### Fuse constant suffix padding with TopK
+
+When a last-axis FP32 Pad only supplies a TopK, Drift can read the
+original scores and carry the fill bits and logical width in a private
+`PaddedTopK` call. Find the last physical score with a different bit
+pattern. Sort that prefix and insert the constant suffix in rank order,
+including all original indices on ties. Even negative infinity can rank
+ahead of a negative NaN. Simply deleting the padding would also break
+K values larger than the source width.
+
+Use the existing single-workgroup kernel for logical widths 512–2,048
+with at least 64 physical scores and K ≥ 64. Keep the original Pad if
+another consumer or a graph output needs its result. Check subgroup,
+thread and shared storage limits again on reload. The replay fixtures
+cover largest and smallest selection on unaligned 1,030-score rows,
+513 inputs padded to K = 640 with negative zero, and the first active
+rank beyond the 1,024-entry sort boundary. Match the CPU total order,
+FP32 bits and both words of each INT64 index. Compare enabled, disabled
+and reloaded execution and reject a claimed noncontiguous port.
+
+For a temporary isolation experiment on the 64-core M5 Ultra, compile
+two graphs with the same 1,056 scores, a single negative infinity
+appended and K = 512. Materialize Pad in one graph and pass the
+negative infinity bits to TopK in the other. Fill the first N inputs
+by repeating 2, negative infinity, 2, −1, −1 and set the last active
+score to 2. Mask the rest with negative infinity. After warmup,
+alternate 40 pairs of batches, each averaging 32 executions with
+resident buffers. Median wall time includes submission overhead.
+
+| N | Separate µs | Fused µs | Faster pairs |
+| ---: | ---: | ---: | ---: |
+| 0 | 23.21 | 20.92 | 38/40 |
+| 32 | 23.22 | 21.14 | 39/40 |
+| 512 | 39.67 | 35.58 | 39/40 |
+| 1,024 | 28.34 | 26.20 | 38/40 |
+| 1,025 | 29.07 | 27.03 | 36/40 |
+| 1,056 | 30.66 | 28.81 | 35/40 |
+
+Two other experiments kept the extra dispatch. Skipping suffix loads
+lost 25 of 30 pairs at N = 32 with 512 padding entries. Unrolling
+the subgroup comparisons won 30 of 32 isolated pairs at N = 1,024
+with one padding entry. That version lost six of eight ordinary
+4K decode pairs in each plugin load order (130.38 to 129.06 and
+131.26 to 130.46 tok/s). Retain the existing comparison loops.
+
+Compare against #7413 on the same hardware with the d6648547e CLI
+and the Q4_K_M model. Reserve 4,224 tokens and alternate the optimized
+plugins in one process using Function dispatch, ordinary greedy
+decoding, loop limit two and seeds 42–49. Exclude the first publication.
+The measured fusion predates the final device-limit checks, which
+select the same 512-thread kernel here.
+
+| Input | Outputs | Separate tok/s | Fused tok/s | Faster pairs | Median paired change |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Short France prompt | 96 | 129.79 | 131.29 | 6/8 | +0.40% |
+| 4K Python prefix | 128 | 131.15 | 131.29 | 4/8 | −0.01% |
+
+All IDs matched. The 4K comparison shows no reliable throughput
+gain. The short prompt varied substantially between runs. With
+Metal timing enabled separately, loop disabled, seven outputs and
+seed 42, the 4K decode graph dropped from 846 to 836 dispatches.
+
+After the device-limit checks, before the final Rust enum refactor,
+run separate processes at the same capacity. Use fixed two-proposal
+MTP on the 4K input with seeds 42–44. The six-sample median rose
+from 180.10 to 180.35 tok/s with 72/109 proposals accepted in 55
+steps. On the CPU-cache chat at seed 42, use adaptive cap and loop
+limit three, 96 outputs and the two recommended profiles. The two
+samples per profile measured 192.71 to 192.81 tok/s at high effort
+(58/91) and 196.97 to 196.71 with thinking off (61/92). All token
+IDs, publication sizes and speculative counters matched. Treat these
+as correctness checks.
