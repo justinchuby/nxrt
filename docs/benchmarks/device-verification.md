@@ -2149,3 +2149,38 @@ each triple, tokens, publication sizes and counters matched. The BF16
 slowdown in one process needs replication before attributing it to the
 change. None of the three experiments established a consistent gain.
 Keep the existing kernels and route validation.
+
+### Stream projection scratch and replay
+
+Use the M5 Ultra, Q4_K_M target and
+[96-token ordinary protocol](qwen4-sampling.md#reproduce-the-comparison)
+with a two-token device loop and the Metal backend from `8f5ef8133`.
+A four-stream projection with 256 inputs can cache 64 transformed FP32
+vectors alongside four stream sums. The cache costs 1,024 bytes and
+one workgroup barrier. The sums occupy another 64 bytes. Recomputing
+the input pair in registers removes that first barrier but repeats
+the activation in each subgroup.
+
+| Greedy experiment in run order | Median tok/s | Interquartile range |
+| --- | ---: | ---: |
+| Control | 160.51 | 160.20–160.73 |
+| Unroll the mixed projection Q8_0 loop by two | 159.69 | 159.18–160.38 |
+| Recompute the half projection inputs | 161.93 | 161.40–162.09 |
+| Control | 160.97 | 160.89–161.02 |
+| Recompute the half projection inputs | 155.70 | 155.08–157.18 |
+| Control | 159.91 | 156.65–161.05 |
+
+Keep caching where it fits. With resource checks in place, the
+ordinary greedy run measured 161.12 tok/s (IQR 160.46–161.47).
+Thinking and non-thinking measured 153.54 and 151.23 tok/s over
+seeds 42–53. All 24 sampled outputs matched the earlier two-subgroup
+mixed projection run on token IDs, publication sizes and counters.
+These measurements preceded the separate replay fallback and used
+the full device budget. They do not establish a speedup.
+
+To exercise smaller budgets, run the Metal replay suite with
+`fusion-ablation`. The stream fixtures constrain the advertised
+threadgroup storage on a real GPU. They compare the cached and
+uncached paths with an exposed gate and reload the same graph with
+zero available scratch. This tests resource selection independently
+of chip generation.
