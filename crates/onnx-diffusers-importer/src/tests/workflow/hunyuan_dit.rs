@@ -109,32 +109,29 @@ fn dual_caption_long_skip_and_optional_style() -> Result<()> {
         };
         assert!(build([1, 5, 6]).is_err());
         let graph = build([1, 4, 6])?;
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(36), &[1, 3, 12])?,
-        )
-        .with_input(
-            "encoder_hidden_states_t5",
-            Tensor::from_slice_f32(&values(64), &[1, 4, 16])?,
-        )
-        .with_input(
-            "text_embedding_mask",
-            Tensor::from_slice_i64(&[1, 1, 0], &[1, 3])?,
-        )
-        .with_input(
-            "text_embedding_mask_t5",
-            Tensor::from_slice_i64(&[1, 0, 1, 0], &[1, 4])?,
-        );
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.7], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(36), &[1, 3, 12])?,
+            )
+            .with_input(
+                "encoder_hidden_states_t5",
+                Tensor::from_slice_f32(&values(64), &[1, 4, 16])?,
+            )
+            .with_input(
+                "text_embedding_mask",
+                Tensor::from_slice_i64(&[1, 1, 0], &[1, 3])?,
+            )
+            .with_input(
+                "text_embedding_mask_t5",
+                Tensor::from_slice_i64(&[1, 0, 1, 0], &[1, 4])?,
+            );
         if styled {
             req = req
                 .with_input("style", Tensor::from_slice_i64(&[0], &[1])?)
@@ -143,8 +140,8 @@ fn dual_caption_long_skip_and_optional_style() -> Result<()> {
                     Tensor::from_slice_f32(&[64., 96., 32., 48., 3., 4.], &[1, 6])?,
                 );
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, if styled { 4 } else { 2 }, 4, 6]);
         comparisons.compare(&y.to_vec_f32()?, reference, 5e-5, format_args!("{styled}"));
         cfg["learn_sigma"] = json!(!styled);

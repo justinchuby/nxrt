@@ -75,7 +75,7 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
             Arc::new(Admission),
         )
     };
-    let mut engine = package(root.path(), build()?.into_transformer()?)?;
+    let mut engine = sampler(root.path(), build()?.into_transformer()?)?;
     let short: [f32; 40] = [
         0.079376, 0.084062, 0.088663, 0.093016, 0.081172, 0.040423, 0.030921, 0.021656, 0.012796,
         0.005269, -0.029092, -0.034568, -0.040235, -0.045838, 0.021747, -0.074304, -0.064876,
@@ -94,28 +94,21 @@ fn stable_audio_reuses_one_package_for_two_lengths() -> Result<()> {
         -0.161092, -0.15059, -0.14008, -0.077542, -0.06779,
     ];
     for (frames, expected) in [(5, &short[..]), (8, &full[..]), (5, &short[..])] {
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(8 * frames), &[2, 4, frames as i64])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-        )
-        .with_input(
-            "global_hidden_states",
-            Tensor::from_slice_f32(&values(12), &[2, 1, 6])?,
-        );
-        let actual = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(8 * frames), &[2, 4, frames as i64])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+            )
+            .with_input(
+                "global_hidden_states",
+                Tensor::from_slice_f32(&values(12), &[2, 1, 6])?,
+            );
+        let actual = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
         comparisons.compare(&actual, expected, 2e-5, format_args!("length {frames}"));
     }
@@ -279,25 +272,22 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
                 })
                 .count();
             assert_eq!(local_parameters, if local { 8 } else { 0 });
-            let mut engine = package(root.path(), graph.into_transformer()?)?;
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input("sample", Tensor::from_slice_f32(&values(40), &[2, 4, 5])?)
-            .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-            )
-            .with_input(
-                "encoder_attention_mask",
-                Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 1.], &[2, 3])?,
-            )
-            .with_input(
-                "global_hidden_states",
-                Tensor::from_slice_f32(&values(12), &[2, 6])?,
-            );
+            let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+            let mut req = Request::default()
+                .with_input("sample", Tensor::from_slice_f32(&values(40), &[2, 4, 5])?)
+                .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+                )
+                .with_input(
+                    "encoder_attention_mask",
+                    Tensor::from_slice_f32(&[1., 1., 0., 1., 0., 1.], &[2, 3])?,
+                )
+                .with_input(
+                    "global_hidden_states",
+                    Tensor::from_slice_f32(&values(12), &[2, 6])?,
+                );
 
             if local {
                 req = req.with_input(
@@ -305,11 +295,7 @@ fn stable_audio_three_modes_share_original_weights() -> Result<()> {
                     Tensor::from_slice_f32(&values(50), &[2, 5, 5])?,
                 );
             }
-            let actual = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?;
+            let actual = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
             assert_eq!(actual.len(), reference.len());
             comparisons.compare(
                 &actual,

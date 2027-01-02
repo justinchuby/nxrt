@@ -199,44 +199,37 @@ fn check(comparisons: &mut References, batch: usize, video: bool, reference: &[f
     };
     assert_eq!(count("Attention"), 2);
     assert_eq!(count("MatMul"), if video { 6 } else { 4 });
-    let mut engine = package(root.path(), model.into_transformer()?)?;
+    let mut engine = sampler(root.path(), model.into_transformer()?)?;
     let b = batch as i64;
-    let mut req = PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(vec![]),
-        options: Default::default(),
-    })
-    .with_input(
-        "sample",
-        if video {
-            Tensor::from_slice_f32(&values(64 * batch * batch), &[b, 2, 2 * b, 4, 4])?
-        } else {
-            Tensor::from_slice_f32(&values(batch * 32), &[b, 2, 4, 4])?
-        },
-    )
-    .with_input(
-        "encoder_hidden_states",
-        Tensor::from_slice_f32(&values(batch * 30), &[b, 3, 10])?,
-    )
-    .with_input(
-        "encoder_attention_mask",
-        Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 0.][..batch * 3], &[b, 3])?,
-    )
-    .with_input(
-        "timestep",
-        if video && !guided {
-            Tensor::from_slice_f32(&[0., 0., 0., 0., 0.431, 0.431, 0.431, 0.431], &[1, 8])?
-        } else {
-            Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?
-        },
-    );
+    let mut req = Request::default()
+        .with_input(
+            "sample",
+            if video {
+                Tensor::from_slice_f32(&values(64 * batch * batch), &[b, 2, 2 * b, 4, 4])?
+            } else {
+                Tensor::from_slice_f32(&values(batch * 32), &[b, 2, 4, 4])?
+            },
+        )
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(batch * 30), &[b, 3, 10])?,
+        )
+        .with_input(
+            "encoder_attention_mask",
+            Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 0.][..batch * 3], &[b, 3])?,
+        )
+        .with_input(
+            "timestep",
+            if video && !guided {
+                Tensor::from_slice_f32(&[0., 0., 0., 0., 0.431, 0.431, 0.431, 0.431], &[1, 8])?
+            } else {
+                Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?
+            },
+        );
     if guided {
         req = req.with_input("guidance", Tensor::from_slice_f32(&[2., 3.], &[2])?);
     }
-    let y = engine
-        .run_pipeline_outputs(req)?
-        .aggregate("noise_pred")
-        .unwrap()
-        .to_vec_f32()?;
+    let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
     assert_eq!(y.len(), reference.len());
     comparisons.compare(&y, reference, 4e-5, format_args!("batch {batch}"));
     for (key, value) in [

@@ -1,5 +1,16 @@
 # onnx-diffusers-importer
 
+## Export one component
+
+`ComponentGraph::into_transformer()` and `into_video_decoder()` produce
+checked V3 products. The `main` program invokes one graph, registered as
+`transformer` or `vae`, with its original input and output names. The caller
+owns scheduling, preprocessing and state outside that graph. Use
+`nxrt_model_io::program::write` for directory or archive publication and
+select `TensorEntry::Program("main".into())` through the application SDK.
+For a by-name directory, supply [component weight bindings](../../specs/inference/AUTHORING.md)
+through `program::Inspection` before preparation.
+
 ## Export a local pipeline
 
 ```sh

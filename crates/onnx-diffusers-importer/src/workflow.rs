@@ -2248,46 +2248,32 @@ fn counted_loop(
     })
 }
 
+type GraphProgram = ModelArtifact<WeightStore, nxrt_metadata::program::resolve::ResolvedPackage>;
+
 impl ComponentGraph {
-    /// Package a standalone transformer invocation. The caller supplies the
-    /// graph inputs by name and owns the scheduler and any surrounding codecs.
-    pub fn into_transformer(self) -> Result<ModelArtifact<WeightStore>> {
+    /// Publish one V3 transformer invocation. The caller owns scheduling.
+    pub fn into_transformer(self) -> Result<GraphProgram> {
         self.standalone("transformer")
     }
-    /// Package one decoder invocation under the standard VAE component name.
-    pub fn into_video_decoder(self) -> Result<ModelArtifact<WeightStore>> {
+
+    /// Publish one V3 decoder invocation with the original graph ports.
+    pub fn into_video_decoder(self) -> Result<GraphProgram> {
         self.standalone("vae")
     }
-    fn standalone(self, name: &'static str) -> Result<ModelArtifact<WeightStore>> {
+
+    fn standalone(self, name: &'static str) -> Result<GraphProgram> {
         let stage = Stage::learned(name, self)?;
-        let ports = stage.ports()?;
-        let (mut wf, model) = register_stages(WorkflowBuilder::new(), stage, [])?;
-        let mut inputs = BTreeMap::new();
-        for (name, port) in ports.inputs {
-            wf = wf.application_input(name.clone(), name.clone(), port);
-            inputs.insert(name.clone(), name);
-        }
-        let outputs = ports
-            .outputs
-            .keys()
-            .map(|k| (k.clone(), format!("prediction_{k}")))
-            .collect();
-        wf = wf.step(WorkflowStep::Invoke {
-            component: name.into(),
-            inputs,
-            outputs,
-            state_groups: Default::default(),
-        });
-        for (name, port) in ports.outputs {
-            wf = wf.output(name.clone(), WorkflowOutputRole::Tensor, port);
-            wf = wf.emit(
-                name.clone(),
-                format!("prediction_{name}"),
-                WorkflowEmitMode::Replace,
-            );
-        }
-        Ok(model
-            .metadata(MetadataBuilder::new().workflow(wf.build()?).build()?)?
-            .finish()?)
+        let declaration = nxrt_mobius::assembly::program::direct_program(
+            "main",
+            name,
+            &format!("{name}.onnx"),
+            &stage.graph,
+        )?;
+        Ok(ModelAssembly::new(
+            name,
+            ComponentArtifact::from_graph(stage.graph),
+            stage.weights,
+        )
+        .finish_program(declaration.check(Default::default())?)?)
     }
 }

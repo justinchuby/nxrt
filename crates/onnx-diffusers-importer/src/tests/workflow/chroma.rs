@@ -75,33 +75,26 @@ fn native_chroma_distilled_modulation() -> Result<()> {
         };
         assert_eq!(count("Attention"), 4);
         assert_eq!(count("Split"), 1);
-        let mut engine = package(root.path(), model.into_transformer()?)?;
+        let mut engine = sampler(root.path(), model.into_transformer()?)?;
         let b = batch as i64;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(batch * 24), &[b, 6, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(batch * 18), &[b, 3, 6])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 1.][..batch * 3], &[b, 3])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?,
-        );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(batch * 24), &[b, 6, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(batch * 18), &[b, 3, 6])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 1., 1., 1., 0., 1.][..batch * 3], &[b, 3])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?,
+            );
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), batch * 24);
         comparisons.compare(&y, &reference[..y.len()], 3e-5, format_args!("{dtype}"));
         for (k, v) in [

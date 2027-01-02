@@ -119,25 +119,18 @@ fn native_flux2_shared_modulation_and_packed_gate() -> Result<()> {
         assert_eq!(count("Attention"), 4);
         // Three shared modulations and one packed input projection per single block.
         assert_eq!(count("Gemm"), if guided { 39 } else { 37 });
-        let mut engine = package(root.path(), model.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input("sample", Tensor::from_slice_f32(&values(24), &[1, 6, 4])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[0.431], &[1])?);
+        let mut engine = sampler(root.path(), model.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input("sample", Tensor::from_slice_f32(&values(24), &[1, 6, 4])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[0.431], &[1])?);
         if guided {
             req = req.with_input("guidance", Tensor::from_slice_f32(&[3.5], &[1])?);
         }
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(&y, &reference, 3e-5, format_args!("{dtype}"));
         for (k, v) in [

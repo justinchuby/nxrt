@@ -141,7 +141,7 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
         assert!(bound("double_blocks.0.txt_mlp.net.2.weight"));
         assert!(bound("double_blocks.1.attn.txt_attn_qkv.weight"));
         assert!(!bound("double_blocks.1.txt_mlp.net.2.weight"));
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let shape = match case {
             0 => vec![1, 2, 1, 4, 4],
             1 => vec![1, 3, 2, 1, 2, 4],
@@ -161,19 +161,16 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
                 text[10..20].fill(-3.);
                 text[50..60].fill(3.);
             }
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input("sample", Tensor::from_slice_f32(&x, &shape)?)
-            .with_input(
-                "timestep",
-                Tensor::from_slice_f32(&[3.51, 7.25][..b as usize], &[b])?,
-            )
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&text, &[b, 3, 10])?,
-            );
+            let mut req = Request::default()
+                .with_input("sample", Tensor::from_slice_f32(&x, &shape)?)
+                .with_input(
+                    "timestep",
+                    Tensor::from_slice_f32(&[3.51, 7.25][..b as usize], &[b])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&text, &[b, 3, 10])?,
+                );
             if case == 2 {
                 req = req.with_input(
                     "encoder_hidden_states_mask",
@@ -184,8 +181,8 @@ fn joy_dense_target_order_and_batched_reference_grids_match_diffusers() -> Resul
                     )?,
                 );
             }
-            let result = engine.run_pipeline_outputs(req)?;
-            let y = result.aggregate("noise_pred").unwrap();
+            let result = engine.graph(req)?;
+            let y = result.get("noise_pred").unwrap();
             assert_eq!(y.shape(), output_shape);
             let y = y.to_vec_f32()?;
             assert_eq!(y.len(), reference.len());

@@ -160,7 +160,7 @@ fn causal_text_and_joint_generation() -> Result<()> {
                 .count(),
             3
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let len = [7, 10, 12, 12][case];
         let pos = [
             [0, 1, 2, 10, 10, 11, 11, 20, 21, 22, 30, 31],
@@ -173,23 +173,20 @@ fn causal_text_and_joint_generation() -> Result<()> {
             .collect::<Vec<i64>>();
         let times = [125., 125., 750., 750., 50., 250., 1000., 50., 750.];
         let times = &times[if case == 3 { 2 } else { 0 }..len - 3];
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input("input_ids", Tensor::from_slice_i64(&[5, 1, 7], &[3])?)
-        .with_input(
-            "position_ids",
-            Tensor::from_slice_i64(&ids, &[3, len as i64])?,
-        )
-        .with_input(
-            "vision_tokens",
-            Tensor::from_slice_f32(&values(8 * width), &[1, 2, 2, 2, width as i64])?,
-        )
-        .with_input(
-            "timesteps",
-            Tensor::from_slice_f32(times, &[times.len() as i64])?,
-        );
+        let mut req = Request::default()
+            .with_input("input_ids", Tensor::from_slice_i64(&[5, 1, 7], &[3])?)
+            .with_input(
+                "position_ids",
+                Tensor::from_slice_i64(&ids, &[3, len as i64])?,
+            )
+            .with_input(
+                "vision_tokens",
+                Tensor::from_slice_f32(&values(8 * width), &[1, 2, 2, 2, width as i64])?,
+            )
+            .with_input(
+                "timesteps",
+                Tensor::from_slice_f32(times, &[times.len() as i64])?,
+            );
         if sound {
             req = req.with_input(
                 "sound_tokens",
@@ -202,16 +199,16 @@ fn causal_text_and_joint_generation() -> Result<()> {
                 Tensor::from_slice_f32(&values(6), &[2, 3])?,
             );
         }
-        let result = engine.run_pipeline_outputs(req)?;
+        let result = engine.graph(req)?;
         for (j, key) in ["noise_pred", "audio_noise_pred", "action_noise_pred"]
             .into_iter()
             .enumerate()
         {
             if j > case {
-                assert!(result.aggregate(key).is_none());
+                assert!(result.get(key).is_none());
                 continue;
             }
-            let y = result.aggregate(key).unwrap();
+            let y = result.get(key).unwrap();
             let shape: &[i64] = match j {
                 0 => &[1, 2, 2, 2, width as i64],
                 1 => &[4, 3],

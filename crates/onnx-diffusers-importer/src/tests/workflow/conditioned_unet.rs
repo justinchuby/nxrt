@@ -275,29 +275,28 @@ fn check_xl_motion_prediction(path: &Path, dir: &Path) -> Result<()> {
         true,
     )?;
     let tmp = tempdir()?;
-    let mut engine = package(tmp.path(), model.into_transformer()?)?;
+    let mut engine = sampler(tmp.path(), model.into_transformer()?)?;
     let mut pooled = Vec::new();
     for group in values(32).chunks_exact(16) {
         pooled.extend(group.repeat(3));
     }
-    let request =
-        PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(&values(192), &[6, 4, 2, 4])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[12.; 3], &[3])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(432), &[6, 3, 24])?,
-            )
-            .with_input("text_embeds", Tensor::from_slice_f32(&pooled, &[6, 16])?)
-            .with_input(
-                "time_ids",
-                Tensor::from_slice_f32(&[4., 8., 0., 0., 4., 8.].repeat(6), &[6, 6])?,
-            );
-    let outputs = engine.run_pipeline_outputs(request)?;
-    let y = outputs.aggregate("noise_pred").unwrap();
+    let request = Request::default()
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(192), &[6, 4, 2, 4])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[12.; 3], &[3])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(432), &[6, 3, 24])?,
+        )
+        .with_input("text_embeds", Tensor::from_slice_f32(&pooled, &[6, 16])?)
+        .with_input(
+            "time_ids",
+            Tensor::from_slice_f32(&[4., 8., 0., 0., 4., 8.].repeat(6), &[6, 6])?,
+        );
+    let outputs = engine.graph(request)?;
+    let y = outputs.get("noise_pred").unwrap();
     assert_eq!(y.shape(), [6, 4, 2, 4]);
     let expected = [
         [0.03337429, -0.11492449, -0.33221224],
@@ -749,25 +748,22 @@ fn motion_prediction() -> Result<()> {
         };
         let graph = build(3)?;
         check_video_weights(&graph, compute);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(48 * batch), &[b, 2, 3, 2, 4])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(36 * batch), &[3 * b, 2, 6])?,
-        );
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(48 * batch), &[b, 2, 3, 2, 4])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(36 * batch), &[3 * b, 2, 6])?,
+            );
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 3, 2, 4]);
         check_video_prediction(&mut comparisons, &y.to_vec_f32()?, expected, compute, case);
         assert!(build(6).is_err());
@@ -873,29 +869,26 @@ fn spatio_temporal_prediction() -> Result<()> {
         assert_eq!(count("Tile"), 0);
         assert_eq!(count("Attention"), 16);
         check_video_weights(&graph, compute);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(96 * batch), &[b, 3, 4, 2, 4])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
-        )
-        .with_input(
-            "added_time_ids",
-            Tensor::from_slice_f32(&[6., 127., 0.02, 8., 50., 0.1][..3 * batch], &[b, 3])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
-        );
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(96 * batch), &[b, 3, 4, 2, 4])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
+            )
+            .with_input(
+                "added_time_ids",
+                Tensor::from_slice_f32(&[6., 127., 0.02, 8., 50., 0.1][..3 * batch], &[b, 3])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
+            );
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 3, 2, 2, 4]);
         check_video_prediction(&mut comparisons, &y.to_vec_f32()?, expected, compute, case);
         for (key, value) in [
@@ -998,44 +991,41 @@ fn independent_audio_contexts() -> Result<()> {
                 .count(),
             [26, 30][case]
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(16 * batch), &[b, 2, 2, 4])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
-        )
-        .with_input(
-            "encoder_hidden_states_1",
-            Tensor::from_slice_f32(&values(24 * batch), &[b, 3, 8])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(
-                if case == 0 {
-                    &[1., 1.]
-                } else {
-                    &[1., 0., 0., 1.]
-                },
-                &[b, 2],
-            )?,
-        )
-        .with_input(
-            "encoder_attention_mask_1",
-            Tensor::from_slice_f32(&[1., 0., 1., 1., 1., 0.][..3 * batch], &[b, 3])?,
-        );
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(16 * batch), &[b, 2, 2, 4])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[12., 50.][..batch], &[b])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(12 * batch), &[b, 2, 6])?,
+            )
+            .with_input(
+                "encoder_hidden_states_1",
+                Tensor::from_slice_f32(&values(24 * batch), &[b, 3, 8])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(
+                    if case == 0 {
+                        &[1., 1.]
+                    } else {
+                        &[1., 0., 0., 1.]
+                    },
+                    &[b, 2],
+                )?,
+            )
+            .with_input(
+                "encoder_attention_mask_1",
+                Tensor::from_slice_f32(&[1., 0., 1., 1., 1., 0.][..3 * batch], &[b, 3])?,
+            );
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 2, 4]);
         comparisons.compare(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
         for dims in [

@@ -107,29 +107,26 @@ fn prx_prefix_visibility_and_resolution() -> Result<()> {
             )
         };
         assert!(build(0).is_err());
-        let mut engine = package(root.path(), build(2)?.into_transformer()?)?;
+        let mut engine = sampler(root.path(), build(2)?.into_transformer()?)?;
         let mut caption = values(30);
         let mask = if bottleneck { [1., 0., 1.] } else { [1.; 3] };
         for replay in 0..=usize::from(bottleneck) {
             if replay > 0 {
                 caption[10..20].fill(4.5);
             }
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "hidden_states",
-                Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
-            )
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&caption, &[1, 3, 10])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[0.25], &[1])?)
-            .with_input("attention_mask", Tensor::from_slice_f32(&mask, &[1, 3])?);
-            let result = engine.run_pipeline_outputs(req)?;
-            let y = result.aggregate("noise_pred").unwrap();
+            let req = Request::default()
+                .with_input(
+                    "hidden_states",
+                    Tensor::from_slice_f32(&values(48), &[1, 2, 4, 6])?,
+                )
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&caption, &[1, 3, 10])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[0.25], &[1])?)
+                .with_input("attention_mask", Tensor::from_slice_f32(&mask, &[1, 3])?);
+            let result = engine.graph(req)?;
+            let y = result.get("noise_pred").unwrap();
             assert_eq!(y.shape(), &[1, 2, 4, 6]);
             comparisons.compare(
                 &y.to_vec_f32()?,

@@ -138,36 +138,33 @@ fn embedding_prior_visibility_and_normalization() -> Result<()> {
             )
         };
         assert!(build(0).is_err());
-        let mut engine = package(root.path(), build(2)?.into_transformer()?)?;
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(24), &[2, 12])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[3.7, 1.2], &[2])?)
-        .with_input(
-            "proj_embedding",
-            Tensor::from_slice_f32(&values(20), &[2, 10])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(96), &[2, 4, 12])?,
-        );
+        let mut engine = sampler(root.path(), build(2)?.into_transformer()?)?;
+        let mut req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(24), &[2, 12])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[3.7, 1.2], &[2])?)
+            .with_input(
+                "proj_embedding",
+                Tensor::from_slice_f32(&values(20), &[2, 10])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(96), &[2, 4, 12])?,
+            );
         if masked {
             req = req.with_input(
                 "attention_mask",
                 Tensor::from_slice_i64(&[1, 1, 0, 0, 1, 0, 1, 1], &[2, 4])?,
             );
         }
-        let outputs = engine.run_pipeline_outputs(req)?;
+        let outputs = engine.graph(req)?;
         for (name, expected) in ["predicted_image_embedding", "post_processed_prediction"]
             .into_iter()
             .zip(reference)
         {
-            let y = outputs.aggregate(name).unwrap();
+            let y = outputs.get(name).unwrap();
             assert_eq!(y.shape(), &[2, 12]);
             comparisons.compare(
                 &y.to_vec_f32()?,

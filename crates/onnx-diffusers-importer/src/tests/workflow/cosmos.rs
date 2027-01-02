@@ -139,37 +139,34 @@ fn temporal_patch_order_frame_modulation_and_padding() -> Result<()> {
                 .count(),
             usize::from(padding)
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let time = if per_frame {
             Tensor::from_slice_f32(&[25., 50.], &[1, 1, 2, 1, 1])?
         } else {
             Tensor::from_slice_f32(&[25.], &[1])?
         };
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(3 * width), &[1, 3, width as i64])?,
-        )
-        .with_input(
-            "attention_mask",
-            Tensor::from_raw_bytes(vec![1, 0, 1], &[1, 3], nxrt_ir::DataType::Bool)?,
-        )
-        .with_input("timestep", time);
+        let mut req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(3 * width), &[1, 3, width as i64])?,
+            )
+            .with_input(
+                "attention_mask",
+                Tensor::from_raw_bytes(vec![1, 0, 1], &[1, 3], nxrt_ir::DataType::Bool)?,
+            )
+            .with_input("timestep", time);
         if padding {
             req = req.with_input(
                 "padding_mask",
                 Tensor::from_slice_f32(&values(24), &[1, 1, 4, 6])?,
             );
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 2, 4, 6]);
         comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         assert!(build(0).is_err());

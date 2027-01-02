@@ -186,14 +186,10 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
     assert_eq!(windows.len(), 4);
     assert_eq!(windows.iter().filter(|w| **w == [Some(1); 2]).count(), 1);
     assert_eq!(windows.iter().filter(|w| **w == [None; 2]).count(), 3);
-    let mut engine = package(root.path(), component.into_transformer()?)?;
+    let mut engine = sampler(root.path(), component.into_transformer()?)?;
     for (n, expected) in [(7, &ODD[..]), (8, &EVEN[..])] {
         let req = audio_request(n)?;
-        let actual = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("velocity")
-            .unwrap()
-            .to_vec_f32()?;
+        let actual = engine.graph(req)?.get("velocity").unwrap().to_vec_f32()?;
         assert_eq!(actual.len(), expected.len());
         comparisons.compare(&actual, expected, 2e-5, format_args!("length {n}"));
     }
@@ -212,25 +208,22 @@ fn native_ace_step_handles_aligned_and_padded_audio() -> Result<()> {
     comparisons.finish()
 }
 
-fn audio_request(n: usize) -> Result<PipelineGenerateRequest> {
-    Ok(PipelineGenerateRequest::new(GenerateRequest {
-        prompt: GeneratePrompt::TokenIds(vec![]),
-        options: Default::default(),
-    })
-    .with_input(
-        "sample",
-        Tensor::from_slice_f32(&values(8 * n), &[2, n as i64, 4])?,
-    )
-    .with_input(
-        "context_latents",
-        Tensor::from_slice_f32(&values(16 * n), &[2, n as i64, 8])?,
-    )
-    .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
-    .with_input("timestep_r", Tensor::from_slice_f32(&[0.43, 0.15], &[2])?)
-    .with_input(
-        "encoder_hidden_states",
-        Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
-    ))
+fn audio_request(n: usize) -> Result<Request> {
+    Ok(Request::default()
+        .with_input(
+            "sample",
+            Tensor::from_slice_f32(&values(8 * n), &[2, n as i64, 4])?,
+        )
+        .with_input(
+            "context_latents",
+            Tensor::from_slice_f32(&values(16 * n), &[2, n as i64, 8])?,
+        )
+        .with_input("timestep", Tensor::from_slice_f32(&[0.43, 0.72], &[2])?)
+        .with_input("timestep_r", Tensor::from_slice_f32(&[0.43, 0.15], &[2])?)
+        .with_input(
+            "encoder_hidden_states",
+            Tensor::from_slice_f32(&values(60), &[2, 3, 10])?,
+        ))
 }
 
 #[test]
@@ -262,11 +255,11 @@ fn low_precision_audio_keeps_float_request_ports() -> Result<()> {
             assert!(!inputs.is_empty(), "missing {op}");
             assert!(inputs.iter().all(|&dt| dt == precision), "{op}: {inputs:?}");
         }
-        let mut engine = package(root.path(), component.into_transformer()?)?;
+        let mut engine = sampler(root.path(), component.into_transformer()?)?;
         for (n, expected) in [(7, &ODD[..]), (8, &EVEN[..])] {
             let actual = engine
-                .run_pipeline_outputs(audio_request(n)?)?
-                .aggregate("velocity")
+                .graph(audio_request(n)?)?
+                .get("velocity")
                 .unwrap()
                 .to_vec_f32()?;
             assert_eq!(actual.len(), 8 * n);
@@ -418,26 +411,24 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
     assert!(encode(7).is_err());
     let stage = encode(5)?;
     let tmp = tempdir()?;
-    let mut encoder = package(tmp.path(), stage.into_transformer()?)?;
+    let mut encoder = sampler(tmp.path(), stage.into_transformer()?)?;
     let request = |n: usize| -> Result<_> {
-        Ok(
-            PipelineGenerateRequest::new(GenerateRequest::new(GeneratePrompt::TokenIds(vec![])))
-                .with_input(
-                    "noise",
-                    Tensor::from_slice_f32(&values(n * 4), &[1, n as i64, 4])?,
-                )
-                .with_input(
-                    "lyric_hidden_states",
-                    Tensor::from_slice_f32(&values(24), &[1, 4, 6])?,
-                )
-                .with_input(
-                    "text_hidden_states",
-                    Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
-                ),
-        )
+        Ok(Request::default()
+            .with_input(
+                "noise",
+                Tensor::from_slice_f32(&values(n * 4), &[1, n as i64, 4])?,
+            )
+            .with_input(
+                "lyric_hidden_states",
+                Tensor::from_slice_f32(&values(24), &[1, 4, 6])?,
+            )
+            .with_input(
+                "text_hidden_states",
+                Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
+            ))
     };
-    let out = encoder.run_pipeline_outputs(request(9)?)?;
-    let context = out.aggregate("context_latents").unwrap().to_vec_f32()?;
+    let out = encoder.graph(request(9)?)?;
+    let context = out.get("context_latents").unwrap().to_vec_f32()?;
     let silence = values(24);
     assert_eq!(context.len(), 72);
     for (i, row) in context.chunks_exact(8).enumerate() {
@@ -446,7 +437,7 @@ fn ace_conditioning_packs_unpadded_sequences_and_repeats_silence() -> Result<()>
         assert_eq!(row[4..], [1.; 4]);
     }
     // Diffusers 0.44.0 with the same weights and one five-frame reference.
-    let hidden = out.aggregate("encoder_hidden_states").unwrap();
+    let hidden = out.get("encoder_hidden_states").unwrap();
     assert_eq!(hidden.shape(), [1, 7, 10]);
     let packed = hidden.to_vec_f32()?;
     for (i, v) in [

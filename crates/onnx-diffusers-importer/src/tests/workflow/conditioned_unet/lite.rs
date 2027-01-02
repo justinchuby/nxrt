@@ -192,27 +192,24 @@ fn compact_grouped_attention() -> Result<()> {
             assert_eq!(n.attr("kv_num_heads").unwrap().as_int(), Some(kv as i64));
         }
         assert_eq!(count, 10 + 2 * kv);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(32), &[1, 2, 4, 4])?,
-        )
-        .with_input("timestep", Tensor::from_slice_f32(&[12.], &[1])?)
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
-        )
-        .with_input(
-            "encoder_attention_mask",
-            Tensor::from_slice_f32(&[1., 0., 1.], &[1, 3])?,
-        )
-        .with_input("time_ids", Tensor::from_slice_f32(&[4., 8.], &[1, 2])?);
-        let output = engine.run_pipeline_outputs(req)?;
-        let y = output.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(32), &[1, 2, 4, 4])?,
+            )
+            .with_input("timestep", Tensor::from_slice_f32(&[12.], &[1])?)
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(18), &[1, 3, 6])?,
+            )
+            .with_input(
+                "encoder_attention_mask",
+                Tensor::from_slice_f32(&[1., 0., 1.], &[1, 3])?,
+            )
+            .with_input("time_ids", Tensor::from_slice_f32(&[4., 8.], &[1, 2])?);
+        let output = engine.graph(req)?;
+        let y = output.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, 2, 4, 4]);
         comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
         for (key, value) in [

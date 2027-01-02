@@ -109,37 +109,34 @@ fn pose_and_face_video() -> Result<()> {
         };
         assert_eq!(count("Conv"), 2 + 3 + 7 * 5usize.div_ceil(chunk));
         assert_eq!(count("Attention"), 8);
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let mut face = values(960);
         let mut pose = values(64);
         for (case, expected) in references.into_iter().enumerate() {
-            let req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                Tensor::from_slice_f32(&values(384), &[1, 8, 3, 4, 4])?,
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(5120), &[1, 512, 10])?,
-            )
-            .with_input(
-                "encoder_hidden_states_image",
-                Tensor::from_slice_f32(&values(36), &[1, 3, 12])?,
-            )
-            .with_input(
-                "pose_hidden_states",
-                Tensor::from_slice_f32(&pose, &[1, 2, 2, 4, 4])?,
-            )
-            .with_input(
-                "face_pixel_values",
-                Tensor::from_slice_f32(&face, &[1, 3, 5, 8, 8])?,
-            );
-            let out = engine.run_pipeline_outputs(req)?;
-            let y = out.aggregate("noise_pred").unwrap();
+            let req = Request::default()
+                .with_input(
+                    "sample",
+                    Tensor::from_slice_f32(&values(384), &[1, 8, 3, 4, 4])?,
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[3.25], &[1])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(5120), &[1, 512, 10])?,
+                )
+                .with_input(
+                    "encoder_hidden_states_image",
+                    Tensor::from_slice_f32(&values(36), &[1, 3, 12])?,
+                )
+                .with_input(
+                    "pose_hidden_states",
+                    Tensor::from_slice_f32(&pose, &[1, 2, 2, 4, 4])?,
+                )
+                .with_input(
+                    "face_pixel_values",
+                    Tensor::from_slice_f32(&face, &[1, 3, 5, 8, 8])?,
+                );
+            let out = engine.graph(req)?;
+            let y = out.get("noise_pred").unwrap();
             assert_eq!(y.shape(), &[1, 1, 3, 4, 4]);
             comparisons.compare(&y.to_vec_f32()?, &expected, 5e-5, format_args!("{case}"));
             if case == 0 {

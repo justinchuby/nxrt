@@ -251,25 +251,22 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
             count("RotaryEmbedding"),
             if easy || temporal { 4 } else { 0 }
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         for change in 0..if face { 4 } else { 1 } {
-            let mut req = PipelineGenerateRequest::new(GenerateRequest {
-                prompt: GeneratePrompt::TokenIds(vec![]),
-                options: Default::default(),
-            })
-            .with_input(
-                "sample",
-                if easy {
-                    Tensor::from_slice_f32(&values(48), &[1, 1, 2, 6, 4])?
-                } else {
-                    Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?
-                },
-            )
-            .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
-            .with_input(
-                "encoder_hidden_states",
-                Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
-            );
+            let mut req = Request::default()
+                .with_input(
+                    "sample",
+                    if easy {
+                        Tensor::from_slice_f32(&values(48), &[1, 1, 2, 6, 4])?
+                    } else {
+                        Tensor::from_slice_f32(&values(96), &[1, 2, 2, 4, 6])?
+                    },
+                )
+                .with_input("timestep", Tensor::from_slice_f32(&[3.51], &[1])?)
+                .with_input(
+                    "encoder_hidden_states",
+                    Tensor::from_slice_f32(&values(30), &[1, 3, 10])?,
+                );
             if temporal {
                 req = req.with_input("ofs", Tensor::from_slice_f32(&[0.73], &[1])?);
             }
@@ -281,16 +278,12 @@ fn joint_clips_match_spatial_temporal_and_separate_text_projections() -> Result<
                     let mut vision = values(32);
                     vision.rotate_right(k + usize::from(change == k + 2));
                     req = req.with_input(
-                        format!("id_vit_hidden_{k}"),
+                        &format!("id_vit_hidden_{k}"),
                         Tensor::from_slice_f32(&vision, &[1, 4, 8])?,
                     );
                 }
             }
-            let y = engine
-                .run_pipeline_outputs(req)?
-                .aggregate("noise_pred")
-                .unwrap()
-                .to_vec_f32()?;
+            let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
             assert_eq!(y.len(), reference.len());
             if change != 0 {
                 assert!(

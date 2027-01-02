@@ -109,32 +109,25 @@ fn native_z_image_visible_alignment_tokens() -> Result<()> {
         };
         assert_eq!(count("Attention"), 4);
         assert_eq!(count("Conv"), 1);
-        let mut engine = package(root.path(), model.into_transformer()?)?;
+        let mut engine = sampler(root.path(), model.into_transformer()?)?;
         let b = batch as i64;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(&values(batch * 16), &[b, 2, 2, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(
-                &values(batch * text_tokens * 10),
-                &[b, text_tokens as i64, 10],
-            )?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?,
-        );
-        let y = engine
-            .run_pipeline_outputs(req)?
-            .aggregate("noise_pred")
-            .unwrap()
-            .to_vec_f32()?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(&values(batch * 16), &[b, 2, 2, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(
+                    &values(batch * text_tokens * 10),
+                    &[b, text_tokens as i64, 10],
+                )?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[0.431, 0.731][..batch], &[b])?,
+            );
+        let y = engine.graph(req)?.get("noise_pred").unwrap().to_vec_f32()?;
         assert_eq!(y.len(), reference.len());
         comparisons.compare(&y, reference, 4e-5, format_args!("{dtype}"));
         for (k, v) in [

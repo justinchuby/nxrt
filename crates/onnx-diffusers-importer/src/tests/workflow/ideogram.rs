@@ -115,7 +115,7 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
         };
         assert!(build(0).is_err());
         let graph = build(4)?;
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
         let mut pos = vec![1, 1, 1, 2, 2, 2];
         if edit {
             pos.extend([5, 6, 4, 7, 2, 8]);
@@ -126,20 +126,17 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
         } else {
             Tensor::from_slice_f32(&[0.25], &[1])?
         };
-        let mut req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "hidden_states",
-            Tensor::from_slice_f32(&values(16), &[1, 4, 4])?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
-        )
-        .with_input("position_ids", Tensor::from_slice_i64(&pos, &[1, l, 3])?)
-        .with_input("timestep", time);
+        let mut req = Request::default()
+            .with_input(
+                "hidden_states",
+                Tensor::from_slice_f32(&values(16), &[1, 4, 4])?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(20), &[1, 2, 10])?,
+            )
+            .with_input("position_ids", Tensor::from_slice_i64(&pos, &[1, l, 3])?)
+            .with_input("timestep", time);
         if segmented {
             req = req.with_input(
                 "segment_ids",
@@ -152,8 +149,8 @@ fn compact_ideogram_generation_and_edit() -> Result<()> {
                 Tensor::from_slice_f32(&values(12), &[1, 2, 6])?,
             );
         }
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[1, l, 4]);
         comparisons.compare(&y.to_vec_f32()?, reference, 5e-5, format_args!("{index}"));
         if v46 {

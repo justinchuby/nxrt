@@ -101,32 +101,29 @@ fn video_with_and_without_visual_conditioning() -> Result<()> {
                 .count(),
             6
         );
-        let mut engine = package(root.path(), graph.into_transformer()?)?;
-        let req = PipelineGenerateRequest::new(GenerateRequest {
-            prompt: GeneratePrompt::TokenIds(vec![]),
-            options: Default::default(),
-        })
-        .with_input(
-            "sample",
-            Tensor::from_slice_f32(
-                &values(16 * channels * batch),
-                &[b, 2, 2, 4, channels as i64],
-            )?,
-        )
-        .with_input(
-            "encoder_hidden_states",
-            Tensor::from_slice_f32(&values(30 * batch), &[b, 3, 10])?,
-        )
-        .with_input(
-            "pooled_projections",
-            Tensor::from_slice_f32(&values(6 * batch), &[b, 6])?,
-        )
-        .with_input(
-            "timestep",
-            Tensor::from_slice_f32(&[250., 125.][..batch], &[b])?,
-        );
-        let result = engine.run_pipeline_outputs(req)?;
-        let y = result.aggregate("noise_pred").unwrap();
+        let mut engine = sampler(root.path(), graph.into_transformer()?)?;
+        let req = Request::default()
+            .with_input(
+                "sample",
+                Tensor::from_slice_f32(
+                    &values(16 * channels * batch),
+                    &[b, 2, 2, 4, channels as i64],
+                )?,
+            )
+            .with_input(
+                "encoder_hidden_states",
+                Tensor::from_slice_f32(&values(30 * batch), &[b, 3, 10])?,
+            )
+            .with_input(
+                "pooled_projections",
+                Tensor::from_slice_f32(&values(6 * batch), &[b, 6])?,
+            )
+            .with_input(
+                "timestep",
+                Tensor::from_slice_f32(&[250., 125.][..batch], &[b])?,
+            );
+        let result = engine.graph(req)?;
+        let y = result.get("noise_pred").unwrap();
         assert_eq!(y.shape(), &[b, 2, 2, 4, 2]);
         assert_eq!(expected.len(), 32 * batch);
         comparisons.compare(&y.to_vec_f32()?, expected, 5e-5, format_args!("{case}"));
