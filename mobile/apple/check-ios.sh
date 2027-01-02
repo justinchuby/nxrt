@@ -186,7 +186,7 @@ if [[ "${2:-}" == --playground ]]; then
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
     required=(
-        testInFlightPressure testSpeechSynthesis testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
+        testInFlightPressure testWideAudioConvolution testSpeechSynthesis testSpeechWindows testSpeechResampling testSpeechSlowConsumerKeepsFinalWindow
         testHostConditionsCoverBothSessions testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput testContextGrowth

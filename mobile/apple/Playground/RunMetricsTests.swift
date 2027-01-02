@@ -42,6 +42,51 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertEqual(base.assessment(against: [base, base, missing]), "incomplete")
   }
 
+  // Exercise the native CPU audio path without downloading a voice. Some
+  // simulator BNNS versions report success but leave wide images untouched.
+  func testWideAudioConvolution() async throws {
+    let graph = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".onnx.textproto")
+    let model = """
+      ir_version: 9
+      opset_import { version: 18 }
+      graph {
+        name: "wide_audio"
+        input { name: "x" type { tensor_type { elem_type: 1 shape {
+          dim { dim_value: 1 } dim { dim_value: 32 } dim { dim_param: "samples" }
+        } } } }
+        input { name: "w" type { tensor_type { elem_type: 1 shape {
+          dim { dim_value: 1 } dim { dim_value: 32 } dim { dim_value: 7 }
+        } } } }
+        initializer { name: "b" data_type: 1 dims: 1 float_data: 4 }
+        node { op_type: "Conv" input: "x" input: "w" input: "b" output: "y"
+          attribute { name: "pads" type: INTS ints: 3 ints: 3 } }
+        output { name: "y" type { tensor_type { elem_type: 1 shape {
+          dim { dim_value: 1 } dim { dim_value: 1 } dim { dim_param: "samples" }
+        } } } }
+      }
+      """
+    try model.write(to: graph, atomically: true, encoding: .utf8)
+    defer { try? FileManager.default.removeItem(at: graph) }
+    let session = try await Session.load(graph)
+    var weights = [Float](repeating: 0, count: 32 * 7)
+    weights[3] = 1
+    weights[31 * 7 + 3] = 2
+    let w = Tensor(weights, shape: [1, 32, 7])
+    do {
+      for count in [1024, 46336, 48640] {
+        let x = Tensor([Float](repeating: 1, count: 32 * count), shape: [1, 32, Int64(count)])
+        let result = try await session.run(["x": x, "w": w], outputs: ["y"])
+        let samples = try XCTUnwrap(result["y"]).floats()
+        XCTAssertEqual(samples.count, count)
+        XCTAssertTrue(samples.allSatisfy { $0 == 7 }, "Incorrect convolution at length \(count)")
+      }
+    } catch {
+      await session.close()
+      throw error
+    }
+    await session.close()
+  }
+
   func testSpeechSynthesis() throws {
     let clip = try SpeechClip(Tensor([-1.2, 0.5, 1.2], shape: [1, 3]), rate: 16000)
     XCTAssertEqual(clip.samples, [-32767, 16383, 32767])
