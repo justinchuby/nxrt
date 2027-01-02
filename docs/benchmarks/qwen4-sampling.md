@@ -126,6 +126,54 @@ three saved 21.45 ms overall with a 12.62 ms delay to first publication.
 At cap two, Non-thinking took 94.53 ms longer than ordinary decoding.
 These comparisons do not establish a default cap for other prompts.
 
+## Sensitivity to the sampling seed
+
+Use the connected chat settings above and export
+`NXRT_DECODER_BENCH_SEEDS='[42,43,44,45,46,47,48,49,50,51,52,53]'`
+with the updated benchmark harness. Round zero warms both dispatches
+with the original CLI seed. Each subsequent round runs both dispatches
+once with the corresponding seed. Check IDs, publication sizes and
+metrics within that pair. Leave the variable unset for the original
+12 repetitions of a single seed.
+
+The [72 Function samples](qwen4-sampling-seeds.csv) use one question
+and one measured request per seed and configuration. Rates, first
+publication and total times are medians across seeds. Acceptance counts
+are sums. Each seed can produce a different continuation. Even a fixed
+seed can lead to different draws across proposal schedules.
+
+| Profile | Strategy | Draft cap | Accepted/proposed | Function tok/s | First publication ms | Total ms | Faster than ordinary |
+| --- | --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | Ordinary | — | — | 143.86 | 96.65 | 757.41 | — |
+| Thinking | MTP | 2 | 585/900 | 135.84 | 108.18 | 807.43 | 4/12 |
+| Thinking | MTP | 3 | 656/1133 | 136.99 | 108.14 | 802.00 | 4/12 |
+| Non-thinking | Ordinary | — | — | 141.70 | 97.16 | 767.70 | — |
+| Non-thinking | MTP | 2 | 575/929 | 131.64 | 109.95 | 831.66 | 0/12 |
+| Non-thinking | MTP | 3 | 618/1223 | 120.99 | 109.43 | 894.71 | 1/12 |
+
+The final column counts seeds where Function throughput exceeded
+ordinary decoding for the same profile. Non-thinking at cap three
+reached 150.5 tok/s on seed 42, its only win. Neither cap beat the
+ordinary median in either profile. A single seed can make a favorable
+trajectory look like a general speedup.
+
+The measurements use 7503afb9a with the seed loop added to the CLI
+test. Seed 42 reproduced the previous hashes and all three counts in
+the CSV. The single-forward verifier omitted the separate count of
+steps accepting at least two drafts. For example, Thinking at cap three
+accepted 56 drafts in 39 steps but reported zero multi-token accepts.
+The fix shares the acceptance accounting used by the other verifiers.
+The seed sweep does not use that field.
+
+An experimental controller allowed an intermediate width of two
+between one and three at cap three. Its medians were 117.41 tok/s
+for Thinking and 110.01 for Non-thinking. It beat the existing ladder
+on only one and two seeds respectively. In Non-thinking both policies
+accepted 618 tokens in aggregate. The intermediate width required
+1,184 proposals compared to 1,223, yet it was slower. Counts alone
+cannot predict the cost of switching between verification shapes.
+The runtime keeps the original ladder.
+
 ## Separate GPU timing check
 
 Repeat greedy MTP cap two with six generated tokens,

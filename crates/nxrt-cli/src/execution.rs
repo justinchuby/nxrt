@@ -638,13 +638,32 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
     };
     let prompt = args.take_prompt().map_err(anyhow::Error::msg)?;
     args.cpu.apply().map_err(anyhow::Error::msg)?;
+    // A sweep compares dispatches within each seed. Without a sweep,
+    // compare every repetition with the original warmup as well.
+    let seeds = std::env::var_os("NXRT_DECODER_BENCH_SEEDS")
+        .map(|raw| serde_json::from_str::<Vec<u64>>(&raw.to_string_lossy()))
+        .transpose()
+        .context("set NXRT_DECODER_BENCH_SEEDS to a JSON array of unsigned 64-bit integers")?;
+    let rounds = seeds.as_ref().map_or(12, Vec::len);
+    anyhow::ensure!(
+        rounds > 0,
+        "NXRT_DECODER_BENCH_SEEDS needs at least one seed"
+    );
     let mut backend = Backend::load(&args.model, None, super::generate::load_config(&args)?)?;
     let mut options = args.text_options();
     backend.resolve_sampling(&mut options, &args.sampling)?;
     options.cold_start = true;
     let mut expected = None;
     let cases = [Inline, Function];
-    for round in 0..=12 {
+    for round in 0..=rounds {
+        if let Some(seeds) = &seeds
+            && round > 0
+        {
+            let seed = seeds[round - 1];
+            options.seed = Some(seed);
+            expected = None;
+            eprintln!("SEED,{round},{seed}");
+        }
         for j in 0..cases.len() {
             let dispatch = cases[(round + j) % cases.len()];
             let request = GenerateRequest {
@@ -665,6 +684,14 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
             let elapsed = started.elapsed();
             let stats = backend.engine.last_speculative_stats();
             assert_eq!(ids, result.token_ids.as_slice());
+            assert!(stats.multi_token_accepts <= stats.verification_steps);
+            assert!(stats.multi_token_accepts <= stats.accepted_tokens / 2);
+            if stats.accepted_tokens > stats.verification_steps {
+                assert!(
+                    stats.multi_token_accepts > 0,
+                    "missing multi-token accepts in {stats:?}"
+                );
+            }
             let (first, n) = stamps[0];
             let answer = (ids, stamps.iter().map(|s| s.1).collect::<Vec<_>>(), stats);
             if let Some(prior) = &expected {
