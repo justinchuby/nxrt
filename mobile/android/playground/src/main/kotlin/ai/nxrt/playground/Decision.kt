@@ -5,7 +5,6 @@ import ai.nxrt.HubArtifact
 import ai.nxrt.Model
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
-import android.content.Context
 import androidx.compose.material3.*
 import androidx.compose.runtime.*
 import androidx.lifecycle.Lifecycle
@@ -18,11 +17,7 @@ internal const val billingTicket = "I was charged twice. Please refund my money 
 private const val technical = "My computer crashes when I open the app."
 private const val refund = "The customer wants a refund."
 
-internal class Decision(context: Context) {
-    private fun Context.pin(name: String) =
-        HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 32_000_000)
-    val model = context.pin("mnli.json")
-    val tokenizer = context.pin("mnli_tokenizer.json")
+internal class Decision(private val model: HubArtifact, private val tokenizer: HubArtifact) {
 
     suspend fun analyze(root: File, host: ConcurrencyLimiter, ticket: String, claim: String): List<String> =
         withContext(Dispatchers.IO) {

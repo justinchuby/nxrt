@@ -4,7 +4,6 @@ import ai.nxrt.HubArtifact
 import ai.nxrt.Model
 import ai.nxrt.ModelStore
 import ai.nxrt.TokenRendering
-import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
 import androidx.compose.material3.OutlinedTextField
@@ -16,7 +15,7 @@ import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
 import kotlinx.coroutines.*
 
-internal class Stories(context: Context) {
+internal class Stories(private val model: HubArtifact, val tokenizer: HubArtifact) {
     // The final sampled token never needs to be fed back into the decoder.
     class Plan(val choice: Model.GenerationChoice) {
         val output = minOf(32L, choice.maxRows).toInt()
@@ -35,11 +34,6 @@ internal class Stories(context: Context) {
     suspend fun inspect(root: File, host: ai.nxrt.ConcurrencyLimiter) =
         ModelStore.withLease(root) { withChoices(root, host) { _, choices -> choices } }
 
-    private fun Context.pin(name: String) =
-        HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 16_000_000)
-
-    val model = context.pin("tiny.json")
-    val tokenizer = context.pin("tiny_tokenizer.json")
 
     suspend fun generate(root: File, host: ai.nxrt.ConcurrencyLimiter, prompt: String,
                          choice: Model.GenerationChoice, update: (String) -> Unit): StreamTiming {

@@ -27,11 +27,7 @@ import kotlinx.coroutines.*
 internal class SpeechClip(val samples: ShortArray, val rate: Int)
 private const val sample = "Welcome to the playground."
 
-internal class Synthesis(context: Context) {
-    private fun Context.pin(name: String) =
-        HubArtifact(assets.open(name).bufferedReader().use { it.readText() }, 120_000_000)
-    val model = context.pin("mms.json")
-    val vocab = context.pin("mms_vocab.json")
+internal class Synthesis(private val model: HubArtifact, private val vocab: HubArtifact) {
 
     suspend fun render(root: File, host: ConcurrencyLimiter, text: String): SpeechClip = withContext(Dispatchers.IO) {
         ensureActive()

@@ -421,21 +421,6 @@ private class Measurement(val requestedPlacement: String, val cpuReference: CpuR
     }
 }
 
-private val modelLimitsMiB = listOf(64, 256, 1024, 4096)
-
-private class Demo(
-    val scene: Scene?,
-    val name: String,
-    val description: String,
-    val files: List<HubArtifact>,
-    val linkLabel: String? = null,
-    val link: String? = null
-) {
-    val identities = files.map { it.identity }
-    val bytes = files.sumOf { it.bytes }
-    val requiredMiB = modelLimitsMiB.first { bytes <= it * 1048576L }
-}
-
 @Composable
 private fun DemoCard(
     demo: Demo, modelLimit: Long, idle: Boolean, installed: Boolean = false,
@@ -485,51 +470,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     val host = LocalAdmission.current
     val activity = LocalContext.current
     val context = activity.applicationContext
-    val nano = remember {
-        val descriptor = context.assets.open("cohere.json").bufferedReader().use { it.readText() }
-        HubSelection.restore(descriptor, HubInstaller.ceiling)
-    }
-    val starling = remember {
-        val descriptor = context.assets.open("starling.json").bufferedReader().use { it.readText() }
-        HubSelection.restore(descriptor, HubInstaller.ceiling)
-    }
-    val voice = remember { Synthesis(context) }
-    val decision = remember { Decision(context) }
-    val stories = remember { Stories(context) }
-    val speech = remember {
-        HubArtifact(context.assets.open("nemo.json").bufferedReader().use { it.readText() }, 30_000_000)
-    }
-    val kolam = remember {
-        HubArtifact(context.assets.open("kolam.json").bufferedReader().use { it.readText() }, 3_000_000)
-    }
-    val segment = remember {
-        HubArtifact(context.assets.open("u2netp.json").bufferedReader().use { it.readText() }, 5_000_000)
-    }
-    val vision = remember {
-        HubArtifact(context.assets.open("mobilenet.json").bufferedReader().use { it.readText() }, 16_000_000)
-    }
-    // Both entry points use the same pins, companion files, and installation path.
-    val demos = remember {
-        listOf(
-            Demo(Scene.Captions, "Nano", "Cohere Transcribe 2 Nano · Q4 · 14 languages · Apache 2.0",
-                nano.files, "Review Nano model", "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX"),
-            Demo(Scene.Art, "Kolam Kala", "ai-journey-india/kolam-kala-dcgan · MIT", listOf(kolam)),
-            Demo(Scene.Voice, "MMS voice", "Xenova/mms-tts-eng · Base model CC BY-NC 4.0 · Noncommercial use only",
-                listOf(voice.model, voice.vocab), "Review MMS voice license", "https://huggingface.co/facebook/mms-tts-eng"),
-            Demo(Scene.Segment, "U²-Net", "nfa04/u2netp-onnx · Apache-2.0", listOf(segment)),
-            Demo(Scene.Photo, "MobileNetV2", "onnxmodelzoo/mobilenetv2-12 · Apache-2.0", listOf(vision)),
-            Demo(Scene.Story, "TinyStories", "onnx-community/TinyStories-1M-ONNX · License unspecified",
-                listOf(stories.model, stories.tokenizer), "Review model card", "https://huggingface.co/onnx-community/TinyStories-1M-ONNX"),
-            Demo(Scene.Decision, "MobileBERT", "Xenova/mobilebert-uncased-mnli · License unspecified",
-                listOf(decision.model, decision.tokenizer), "Review MobileBERT model card", "https://huggingface.co/Xenova/mobilebert-uncased-mnli"),
-            Demo(Scene.Transcribe, "NeMo", "branchkit/nemo-ctc-en-conformer-small-onnx · CC BY 4.0", listOf(speech)),
-            Demo(null, "Starling", "PengChengStarling · 8 languages · License unspecified", starling.files,
-                "Review Starling model and samples", "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")
-        )
-    }
-    val byScene = remember(demos) { demos.filter { it.scene != null }.associateBy { it.scene } }
-    fun demoFor(task: Scene) = byScene.getValue(task)
-    val requested = scene?.let(::demoFor)
+    var catalog by remember(scene) { mutableStateOf<Examples?>(null) }
+    LaunchedEffect(scene) { catalog = withContext(Dispatchers.IO) { context.examples(scene) } }
+    val examples = catalog ?: return LinearProgressIndicator(Modifier.fillMaxWidth())
+    val requested = scene?.let { examples[it] }
     val library = remember { Library(context) }
     val scope = rememberCoroutineScope()
     var source by remember { mutableStateOf(Source.Link) }
@@ -618,7 +562,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         val items = withContext(Dispatchers.IO) { library.entries() }
         pending = withContext(Dispatchers.IO) { library.downloads.list() }
         entries = items
-        select(if (requested != null) items.find { it.identities == requested.identities }
+        select(if (scene != null) items.find { it.identities == requested?.identities }
             else items.find { it.root == preferred } ?: items.firstOrNull())
     }
 
@@ -787,10 +731,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         Modifier.verticalScroll(scroll).padding(vertical = 20.dp),
         verticalArrangement = Arrangement.spacedBy(10.dp)
     ) {
-        if (requested == null) PlaygroundHeading("Models")
+        if (scene == null) PlaygroundHeading("Models")
         else if (entries == null) LinearProgressIndicator(Modifier.fillMaxWidth())
-        else if (selectedEntry == null) {
-            Text(checkNotNull(scene).subtitle, style = MaterialTheme.typography.titleLarge)
+        else if (selectedEntry == null && requested != null) {
+            Text(scene.subtitle, style = MaterialTheme.typography.titleLarge)
             Text("Download the model once from Hugging Face. Inputs stay on this device.",
                 color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
@@ -835,7 +779,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
             }
         }
-        if (requested == null || usingPackage) {
+        if (scene == null || usingPackage) {
             var limitMenu by remember { mutableStateOf(false) }
             Box {
                 TextButton({ limitMenu = true }, enabled = idle) { Text("Model limit · ${modelLimit / 1048576} MiB") }
@@ -853,7 +797,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     style = MaterialTheme.typography.bodySmall)
             }
         }
-        if (requested == null) {
+        if (scene == null) {
             var quotaMenu by remember { mutableStateOf(false) }
             Box {
                 val used = budget?.let { "%.2f MiB".format(it.charged / 1048576.0) } ?: "unknown"
@@ -880,7 +824,9 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         message?.let { Text(it, Modifier.testTag("model-error"), color = MaterialTheme.colorScheme.error) }
         if (!idle && transfer == null) TextButton({ job?.cancel() }) { Text("Cancel") }
         val items = entries ?: return@Column
-        val unfinished = pending.filter { !usingPackage && (requested == null || it.selection?.identities == requested.identities) }
+        val unfinished = pending.filter {
+            !usingPackage && (scene == null || (requested != null && it.selection?.identities == requested.identities))
+        }
         if (!usingPackage && requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
             LimitPrompt(requested, modelLimit, idle) { changeModelLimit(requested.requiredMiB) }
             if (selectedEntry != null) return@Column
@@ -905,7 +851,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             }, enabled = idle) { Text("Discard download") }
         }
         val slot = selectedEntry
-        if (requested == null && items.isNotEmpty()) {
+        if (scene == null && items.isNotEmpty()) {
             var expanded by remember { mutableStateOf(false) }
             Box {
                 OutlinedButton({ expanded = true }, enabled = idle) { Text("Library (${items.size})") }
@@ -918,55 +864,51 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             if (slot != null) TextButton({ select(null) }, enabled = idle) { Text("Add model") }
         }
         if (slot != null) {
-            listOf(nano, starling).firstOrNull { slot.identities == it.identities }?.let { captions ->
-                if (modelLimit < captions.bytes) Text("Choose 1024 MiB or higher to run captions.")
-                else key(slot.root) {
-                    val plan = if (captions == nano) CaptionPlan.Nano(captions, slot.root)
-                        else CaptionPlan.Starling(captions, slot.root)
-                    CaptionLab(plan, lifecycle, idle) { useModel(slot, it) }
-                }
-            }
-            if (slot.identities == demoFor(Scene.Voice).identities) {
-                if (modelLimit < demoFor(Scene.Voice).bytes) {
-                    Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
-                } else {
-                    key(slot.root) { SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }) { useModel(slot, it) } }
-                }
-            }
-            if (slot.identities == demoFor(Scene.Decision).identities) {
-                key(slot.root) { DecisionLab(decision, slot.root, lifecycle, idle, ticket, { ticket = it }) { useModel(slot, it) } }
-            }
-            if (slot.identities == demoFor(Scene.Story).identities) {
-                key(slot.root) {
-                    StoryLab(stories, slot.root, lifecycle, idle, storyPrompt, { storyPrompt = it }) { useModel(slot, it) }
-                }
-            }
-            val openStory: ((String) -> Unit)? = items.find { requested == null && it.identities == demoFor(Scene.Story).identities }?.let { destination ->
+            val openStory: ((String) -> Unit)? = items.find { scene == null && it.identities == examples[Scene.Story]?.identities }?.let { destination ->
                 { text ->
                     select(destination)
                     storyPrompt = text
                 }
             }
-            val openTicket: ((String) -> Unit)? = items.find { requested == null && it.identities == demoFor(Scene.Decision).identities }?.let { destination ->
+            val openTicket: ((String) -> Unit)? = items.find { scene == null && it.identities == examples[Scene.Decision]?.identities }?.let { destination ->
                 { text ->
                     select(destination)
                     ticket = text
                 }
             }
-            if (slot.identities == demoFor(Scene.Transcribe).identities) {
-                key(slot.root) { SpeechLab(CTCSource.Catalog(speech, slot.root), lifecycle, idle, openStory, openTicket) { useModel(slot, it) } }
+            val demo = examples.demos.singleOrNull { it.identities == slot.identities }
+            if (demo != null && !slot.packaged) key(slot.root) {
+                val pin = demo.files.first()
+                val run: (suspend () -> Unit) -> Unit = { useModel(slot, it) }
+                when (demo.scene) {
+                    Scene.Captions, null -> {
+                        if (modelLimit < demo.bytes) Text("Choose 1024 MiB or higher to run captions.")
+                        else {
+                            val plan = if (demo.scene == Scene.Captions) CaptionPlan.Nano(demo.selection, slot.root)
+                                else CaptionPlan.Starling(demo.selection, slot.root)
+                            CaptionLab(plan, lifecycle, idle, run)
+                        }
+                    }
+                    Scene.Voice -> {
+                        if (modelLimit < demo.bytes) Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
+                        else {
+                            val voice = remember(demo) { Synthesis(pin, demo.files[1]) }
+                            SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }, run)
+                        }
+                    }
+                    Scene.Decision -> DecisionLab(remember(demo) { Decision(pin, demo.files[1]) }, slot.root,
+                        lifecycle, idle, ticket, { ticket = it }, run)
+                    Scene.Story -> StoryLab(remember(demo) { Stories(pin, demo.files[1]) }, slot.root,
+                        lifecycle, idle, storyPrompt, { storyPrompt = it }, run)
+                    Scene.Transcribe -> SpeechLab(CTCSource.Catalog(pin, slot.root), lifecycle, idle, openStory, openTicket, run)
+                    Scene.Art -> KolamLab(pin, slot.root, idle, run)
+                    Scene.Segment -> SegmentLab(VisionSource.Catalog(pin, slot.root), lifecycle, idle, run)
+                    Scene.Photo -> PhotoLab(VisionSource.Catalog(pin, slot.root), lifecycle, idle, openStory, run)
+                    Scene.Digits -> Unit
+                }
             }
-            if (slot.identities == demoFor(Scene.Art).identities) {
-                key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
-            }
-            if (slot.identities == demoFor(Scene.Segment).identities) {
-                key(slot.root) { SegmentLab(VisionSource.Catalog(segment, slot.root), lifecycle, idle) { useModel(slot, it) } }
-            }
-            if (slot.identities == demoFor(Scene.Photo).identities) {
-                key(slot.root) { PhotoLab(VisionSource.Catalog(vision, slot.root), lifecycle, idle, openStory, { useModel(slot, it) }) }
-            }
-            if (requested != null && !usingPackage) return@Column
-            if (requested == null) {
+            if (scene != null && !usingPackage) return@Column
+            if (scene == null) {
                 Text(slot.label)
                 slot.source?.let { Text(it, style = MaterialTheme.typography.bodySmall) }
                 Button({ inspect(slot, Inspection.Source) }, enabled = idle) { Text("Inspect model") }
@@ -1219,6 +1161,8 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     }) { Text("Share diagnostics") }
                 }
             }
+        } else if (scene != null && requested == null) {
+            Text("Example unavailable in this build. Use an installed package or add one in Models.")
         } else if (requested != null) {
             if (unfinished.isEmpty()) DemoCard(requested, modelLimit, idle,
                 raiseLimit = { changeModelLimit(requested.requiredMiB) }) {
@@ -1291,7 +1235,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             }
             OutlinedButton({ picker.launch(arrayOf("*/*")) }, enabled = idle) { Text("Choose local ONNX or package") }
             Text("Ready to try", style = MaterialTheme.typography.titleLarge)
-            demos.forEach { demo ->
+            if (examples.unavailable.isNotEmpty()) {
+                Text("Unavailable examples: " + examples.unavailable.joinToString() + ". Check the app installation.")
+            }
+            examples.demos.forEach { demo ->
                 val saved = items.find { it.identities == demo.identities }
                 DemoCard(demo, modelLimit, idle, installed = saved != null) {
                     if (saved != null) select(saved)

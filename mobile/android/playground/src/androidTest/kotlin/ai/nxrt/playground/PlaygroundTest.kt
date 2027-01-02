@@ -130,7 +130,8 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "story")
-        val stories = Stories(context)
+        val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
+        val stories = Stories(model, tokenizer)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             var story = ""
             val choices = runBlocking { stories.inspect(root, host) }.associateBy { it.name }
@@ -147,7 +148,8 @@ class PlaygroundTest {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val root = File(context.cacheDir, "decision")
-        val decision = Decision(context)
+        val (model, tokenizer) = checkNotNull(context.examples(Scene.Decision)[Scene.Decision]).files
+        val decision = Decision(model, tokenizer)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             runBlocking {
                 for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
@@ -698,6 +700,45 @@ class PlaygroundTest {
         ui.onNodeWithText("Run on device").performScrollTo().performSemanticsAction(SemanticsActions.OnClick)
         waitForText("Output Y", substring = true)
         ui.onNodeWithContentDescription("Y1 = 10.0, Y2 = 0.0, Y3 = 2.0, Y4 = 3.0").performScrollTo().assertIsDisplayed()
+    }
+
+    @Test fun optionalExamples() {
+        val assets = InstrumentationRegistry.getInstrumentation().targetContext.assets
+        val reads = mutableListOf<String>()
+        fun read(name: String): String {
+            reads += name
+            return assets.open(name).bufferedReader().use { it.readText() }
+        }
+        val story = readExamples(Scene.Story, ::read).demos.single()
+        assertEquals(listOf("tiny.json", "tiny_tokenizer.json"), reads)
+        assertEquals(2, story.files.size)
+        val all = readExamples(null, ::read)
+        assertEquals(9, all.demos.size)
+        assertTrue(all.unavailable.isEmpty())
+        assertEquals(story.identities, all[Scene.Story]?.identities)
+
+        val partial = readExamples(null) { name ->
+            when (name) {
+                "tiny_tokenizer.json" -> throw java.io.FileNotFoundException(name)
+                "cohere.json" -> "invalid"
+                "mnli_tokenizer.json" -> read("tiny_tokenizer.json")
+                else -> read(name)
+            }
+        }
+        assertEquals(setOf("TinyStories", "Nano", "MobileBERT"), partial.unavailable.toSet())
+        assertNull(partial[Scene.Story])
+        assertNull(partial[Scene.Captions])
+        assertNull(partial[Scene.Decision])
+        assertEquals(all[Scene.Photo]?.identities, partial[Scene.Photo]?.identities)
+        assertEquals(6, partial.demos.size)
+        val incomplete = readExamples(Scene.Captions) { name ->
+            org.json.JSONArray(read(name)).apply { remove(0) }.toString()
+        }
+        assertTrue(incomplete.demos.isEmpty())
+        assertEquals(listOf("Nano"), incomplete.unavailable)
+        assertTrue(readExamples(Scene.Art) { throw java.io.FileNotFoundException(it) }.demos.isEmpty())
+        val cancelled = runCatching { readExamples(null) { throw kotlinx.coroutines.CancellationException() } }
+        assertTrue(cancelled.exceptionOrNull() is kotlinx.coroutines.CancellationException)
     }
 
     @Test fun exploreBeforeDownloading() {
@@ -1548,6 +1589,12 @@ class PlaygroundTest {
         waitForText("Download Kolam Kala")
         ui.onNodeWithText("‹ Back").performClick()
         tap("Write a story")
+        if (InstrumentationRegistry.getArguments().getString("missingExample") == "true") {
+            waitForText("Example unavailable in this build.", substring = true)
+            ui.onNodeWithText("Download TinyStories").assertDoesNotExist()
+        } else {
+            waitForText("Download TinyStories")
+        }
         choosePackage()
         runCompletion()
     }
