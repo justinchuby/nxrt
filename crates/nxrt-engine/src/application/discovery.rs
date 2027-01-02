@@ -5,6 +5,7 @@ use super::embedding::{self, EmbeddingModel};
 use super::entailment::{self, EntailmentInterface, EntailmentModel};
 use super::foreground::{self, ForegroundInterface, ForegroundModel};
 use super::seeded_normal::{self, SeededNormalInterface, SeededNormalModel};
+use super::semantic_segmentation::{self, SemanticInterface, SemanticModel};
 use super::speculation::{self, SpeculativeDecoder};
 use super::synthesis::{self, SynthesisInterface, Synthesizer};
 use super::text::{self, TextInterface, TextModel};
@@ -53,6 +54,7 @@ pub enum Interface {
     Transducer(Box<Profile>),
     Classification(ClassificationInterface),
     Foreground(ForegroundInterface),
+    Semantic(SemanticInterface),
     SeededNormal(SeededNormalInterface),
     Synthesis(SynthesisInterface),
     Text(TextInterface),
@@ -784,6 +786,7 @@ pub enum FiniteModel {
     Acoustic(AcousticModel),
     Classification(Classifier),
     Foreground(ForegroundModel),
+    Semantic(SemanticModel),
     SeededNormal(SeededNormalModel),
     Synthesis(Synthesizer),
     Text(Box<TextModel>),
@@ -818,6 +821,7 @@ impl FiniteModel {
             Self::Acoustic(model) => model.run(inputs, outputs),
             Self::Classification(model) => model.run(inputs, outputs),
             Self::Foreground(model) => model.run(inputs, outputs),
+            Self::Semantic(model) => model.run(inputs, outputs),
             Self::SeededNormal(model) => model.run(inputs, outputs),
             Self::Text(model) => model.dynamic(inputs, outputs),
             Self::Synthesis(model) => model.run(inputs, outputs),
@@ -906,6 +910,9 @@ impl Selection {
             acoustic::ID => self.prepare_acoustic().map(FiniteModel::Acoustic),
             classification::ID => self.prepare_classifier().map(FiniteModel::Classification),
             foreground::ID => self.prepare_foreground().map(FiniteModel::Foreground),
+            semantic_segmentation::ID => self
+                .prepare_semantic_segmentation()
+                .map(FiniteModel::Semantic),
             seeded_normal::ID => self.prepare_seeded_normal().map(FiniteModel::SeededNormal),
             text::ID => {
                 if let Availability::NeedsPreparation {
@@ -1363,6 +1370,26 @@ impl Selection {
         })
     }
 
+    pub fn prepare_semantic_segmentation(self) -> Result<SemanticModel> {
+        ensure!(
+            self.descriptor().contract == semantic_segmentation::ID,
+            "select the semantic segmentation interface"
+        );
+        let (assembly, target, availability) = self.driver_program()?;
+        let Availability::NeedsPreparation {
+            io: Interface::Semantic(io),
+        } = availability
+        else {
+            bail!(
+                "select the semantic segmentation interface before preparing a segmentation model"
+            )
+        };
+        Ok(SemanticModel {
+            model: assembly.tensors(target)?,
+            io,
+        })
+    }
+
     pub fn prepare_seeded_normal(self) -> Result<SeededNormalModel> {
         ensure!(
             self.descriptor().contract == seeded_normal::ID,
@@ -1623,6 +1650,11 @@ impl InspectedModel {
     pub fn prepare_foreground(self) -> Result<ForegroundModel> {
         self.resolve(None, Some((foreground::ID, 1)))?
             .prepare_foreground()
+    }
+
+    pub fn prepare_semantic_segmentation(self) -> Result<SemanticModel> {
+        self.resolve(None, Some((semantic_segmentation::ID, 1)))?
+            .prepare_semantic_segmentation()
     }
 
     pub fn prepare_seeded_normal(self) -> Result<SeededNormalModel> {

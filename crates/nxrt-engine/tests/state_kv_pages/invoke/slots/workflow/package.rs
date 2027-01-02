@@ -2671,6 +2671,79 @@ fn classification_is_explicit_and_shares_the_dynamic_execution() -> anyhow::Resu
 }
 
 #[test]
+fn semantic_segmentation_preserves_source_coordinates_and_validates_ids() -> anyhow::Result<()> {
+    use nxrt_engine::application::{InspectedModel, semantic_segmentation};
+    use nxrt_session::Tensor;
+    let tmp = tempfile::tempdir()?;
+    let root = tmp.path();
+    fs::write(
+        root.join("categories.onnx.textproto"),
+        r#"
+ir_version: 11
+opset_import { version: 29 }
+graph {
+  name: "dominant_channel"
+  input {name: "canvas" type {tensor_type {elem_type:2 shape {dim {dim_value:1} dim {dim_value:2} dim {dim_value:3} dim {dim_value:3}}}}}
+  node {input:"canvas" output:"scores" op_type:"Cast" attribute {name:"to" type:INT i:1}}
+  node {input:"scores" output:"out" op_type:"ArgMax" attribute {name:"axis" type:INT i:3} attribute {name:"keepdims" type:INT i:0}}
+  output {name:"out" type {tensor_type {elem_type:7 shape {dim {dim_value:1} dim {dim_value:2} dim {dim_value:3}}}}}
+}"#,
+    )?;
+    let mut doc = json!({
+      "schema_version":"v3","default":"segment",
+      "interfaces":{"pixels":{"program":"segment","contract":"pkg.nxrt.semantic_segmentation@1",
+        "parameters":{"rgb":"source","classes":"ids","labels":["red","green"],"ignore_index":2}}},
+      "components":{"segment":{"graph":"categories.onnx.textproto"}},
+      "programs":{"segment":{
+        "inputs":{"source":{"dtype":"uint8","shape":[1,2,3,3]}},
+        "outputs":{"ids":{"dtype":"int64","shape":[1,2,3]}},
+        "body":[{"invoke":{"component":"segment","inputs":{"canvas":"source"},"outputs":{"out":"map"}}},
+          {"emit":{"output":"ids","value":"map"}}]
+      }}
+    });
+    let inspect = || InspectedModel::inspect(root, Default::default());
+    save(root, &doc)?;
+    let input = Tensor::from_raw(
+        nxrt_ir::DataType::Uint8,
+        vec![1, 2, 3, 3],
+        &[8, 0, 0, 0, 9, 0, 0, 0, 5, 0, 4, 1, 4, 4, 1, 1, 1, 3],
+    )?;
+    let mut model = inspect()?.prepare_semantic_segmentation()?;
+    assert_eq!(model.interface().labels, ["red", "green"]);
+    assert_eq!(model.interface().ignore_index, Some(2));
+    let map = model.segment(&input)?;
+    assert_eq!(map.shape, [1, 2, 3]);
+    assert_eq!(map.to_vec_i64(), [0, 1, 2, 1, 0, 2]);
+    let selected = inspect()?.resolve(None, Some((semantic_segmentation::ID, 1)))?;
+    let descriptor = serde_json::to_string(selected.descriptor())?;
+    assert!(descriptor.contains(r#""labels":["red","green"]"#));
+    let mut driver = selected.prepare_finite()?;
+    assert!(driver.run(&[("source", &input)], &["ids"]).is_err());
+    assert!(driver.run(&[("rgb", &input)], &["mask"]).is_err());
+    assert_eq!(
+        driver.run(&[("rgb", &input)], &["classes"])?[0].as_bytes(),
+        map.as_bytes()
+    );
+
+    doc["interfaces"]["pixels"]["parameters"]["ignore_index"] = json!(255);
+    save(root, &doc)?;
+    let err = inspect()?
+        .prepare_semantic_segmentation()?
+        .segment(&input)
+        .err()
+        .unwrap();
+    assert!(err.to_string().contains("class ID 2 at pixel 2"), "{err}");
+    doc["interfaces"]["pixels"]["parameters"]["ignore_index"] = json!(1);
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_semantic_segmentation().is_err());
+    doc["interfaces"]["pixels"]["parameters"]["ignore_index"] = json!(2);
+    doc["programs"]["segment"]["outputs"]["ids"]["shape"] = json!([1, 3, 2]);
+    save(root, &doc)?;
+    assert!(inspect()?.prepare_semantic_segmentation().is_err());
+    Ok(())
+}
+
+#[test]
 fn foreground_requires_aligned_canvas_and_probabilities() -> anyhow::Result<()> {
     use nxrt_engine::application::{InspectedModel, foreground};
     use nxrt_session::Tensor;
