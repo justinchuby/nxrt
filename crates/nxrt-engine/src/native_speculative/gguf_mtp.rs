@@ -187,7 +187,7 @@ impl GgufMtpRunner {
         if n == 0 {
             return Ok(());
         }
-        if trunk_hidden_rows.len() != n * w {
+        if n.checked_mul(w) != Some(trunk_hidden_rows.len()) {
             bail!(
                 "GGUF MTP prefill hidden size mismatch: got {} floats for {n} tokens * {w}",
                 trunk_hidden_rows.len()
@@ -195,41 +195,23 @@ impl GgufMtpRunner {
         }
         self.reset()?;
 
-        // Build shifted hidden input `[1, n, w]`: row 0 = zeros, row k = H[k - 1].
-        let mut shifted = vec![0.0f32; n * w];
-        if n > 1 {
-            shifted[w..].copy_from_slice(&trunk_hidden_rows[..(n - 1) * w]);
-        }
-        // Chunk MTP prefill along canonical power-of-two widths on plugin/Metal
-        // sessions so arbitrary prompt lengths (e.g. n=28, 37, 51) reuse cached
-        // Metal specializations instead of triggering a ~1.4 s JIT compile per
-        // unseen prompt length.
-        let mut offset = 0usize;
-        if self.session.has_plugin_fused() && n > 1 {
-            const MTP_PREFILL_LADDER: &[usize] = &[256, 128, 64, 32, 16, 8, 4, 2, 1];
-            while offset < n {
-                let remaining = n - offset;
-                let chunk = MTP_PREFILL_LADDER
-                    .iter()
-                    .copied()
-                    .find(|&width| width <= remaining)
-                    .unwrap_or(1);
-                let h_tensor =
-                    Tensor::from_f32(&[1, chunk, w], &shifted[offset * w..(offset + chunk) * w])?;
-                let _ = self.session.decode_greedy_with_step_inputs(
-                    &prompt_tokens[offset..offset + chunk],
-                    offset,
-                    &[("hidden_states".to_owned(), h_tensor)],
-                )?;
-                offset += chunk;
-            }
-        } else {
-            let h_tensor = Tensor::from_f32(&[1, n, w], &shifted)?;
-            let _ = self.session.decode_greedy_with_step_inputs(
-                prompt_tokens,
-                0,
-                &[("hidden_states".to_owned(), h_tensor)],
+        let plugin = self.session.has_plugin_fused();
+        let mut offset = 0;
+        while offset < n {
+            // Keep plugin specializations on the power-of-two ladder.
+            let remaining = n - offset;
+            let chunk = if plugin {
+                1 << remaining.min(256).ilog2()
+            } else {
+                remaining
+            };
+            let hidden = shifted_chunk(trunk_hidden_rows, w, offset, chunk)?;
+            self.session.prefill_mtp_chunk(
+                &prompt_tokens[offset..offset + chunk],
+                offset,
+                &[("hidden_states".to_owned(), hidden)],
             )?;
+            offset += chunk;
         }
         self.pending_h
             .copy_from_slice(&trunk_hidden_rows[(n - 1) * w..n * w]);
@@ -490,4 +472,42 @@ impl GgufMtpRunner {
             .copy_from_slice(&verify_hidden_rows[m * w..expected_rows * w]);
         Ok(())
     }
+}
+
+// Only the first chunk needs a synthetic row. Later chunks borrow the
+// preceding target row across the boundary before copying into the tensor.
+fn shifted_chunk(
+    rows: &[f32],
+    width: usize,
+    offset: usize,
+    count: usize,
+) -> anyhow::Result<Tensor> {
+    let shape = [1, count, width];
+    let end = (offset + count - 1) * width;
+    if offset > 0 {
+        return Ok(Tensor::from_f32(&shape, &rows[(offset - 1) * width..end])?);
+    }
+    let mut first = Vec::with_capacity(count * width);
+    first.resize(width, 0.0);
+    first.extend_from_slice(&rows[..end]);
+    Ok(Tensor::from_f32(&shape, &first)?)
+}
+
+#[test]
+fn shifted_prefill_preserves_rows_across_chunk_boundaries() -> anyhow::Result<()> {
+    for chunks in [&[1][..], &[5], &[256, 4, 2, 1]] {
+        let n = chunks.iter().sum::<usize>();
+        let rows = (1..=n * 2).map(|v| v as f32).collect::<Vec<_>>();
+        let mut actual = Vec::new();
+        let mut offset = 0;
+        for &count in chunks {
+            let chunk = shifted_chunk(&rows, 2, offset, count)?;
+            assert_eq!(chunk.shape.as_slice(), &[1, count, 2]);
+            actual.extend(chunk.to_vec_f32());
+            offset += count;
+        }
+        assert_eq!(&actual[..2], &[0., 0.]);
+        assert_eq!(&actual[2..], &rows[..(n - 1) * 2]);
+    }
+    Ok(())
 }

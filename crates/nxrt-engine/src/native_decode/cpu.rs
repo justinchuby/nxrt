@@ -249,6 +249,8 @@ fn scoped_native_host_input<'input>(
 /// Explicit invocation lifetime, independent of model family or cache profile.
 #[derive(Clone, Copy)]
 pub(super) enum NativeCpuForwardPurpose<'a> {
+    /// Populate draft KV only. The next hidden row comes from the target.
+    MtpPrefill,
     Generation,
     NextToken,
     HistoricalReplay(&'a nxrt_session::HostArenaTicket),

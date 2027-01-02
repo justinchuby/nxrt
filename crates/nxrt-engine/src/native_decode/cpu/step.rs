@@ -459,9 +459,13 @@ impl NativeDecodeSession {
                                 },
                                 &self.state_bindings,
                                 &self.logits,
-                                self.fixed_prefix_identity
-                                    .as_ref()
-                                    .and(self.hidden_output.as_deref()),
+                                if matches!(purpose, NativeCpuForwardPurpose::MtpPrefill) {
+                                    Some(super::super::verify_traces::MTP_HIDDEN_OUTPUT)
+                                } else {
+                                    self.fixed_prefix_identity
+                                        .as_ref()
+                                        .and(self.hidden_output.as_deref())
+                                },
                                 logits_rows,
                                 sequence_rows,
                                 total_len,
@@ -551,6 +555,9 @@ impl NativeDecodeSession {
             if metadata.name == self.logits {
                 logits = Some(tensor);
             } else if metadata.name == super::super::verify_traces::MTP_HIDDEN_OUTPUT {
+                if matches!(purpose, NativeCpuForwardPurpose::MtpPrefill) {
+                    continue;
+                }
                 if self.conditioning_outputs.contains(&metadata.name) {
                     hidden.insert(metadata.name.clone(), tensor.try_clone()?);
                 }

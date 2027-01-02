@@ -357,7 +357,9 @@ impl NativeDecodeSession {
                 NativeCpuDecodeResult::Logits(logits)
             }
         };
-        let conditioning = if self.conditioning_outputs.is_empty() {
+        let conditioning = if self.conditioning_outputs.is_empty()
+            || matches!(purpose, NativeCpuForwardPurpose::MtpPrefill)
+        {
             None
         } else {
             let tensors = self.conditioning_outputs.iter().map(|name| {
@@ -365,6 +367,9 @@ impl NativeDecodeSession {
             }).collect::<anyhow::Result<Vec<_>>>()?;
             let allocator = self.session.host_tensor_allocator()?;
             Some(match purpose {
+                NativeCpuForwardPurpose::MtpPrefill => {
+                    unreachable!("prefill discards conditioning")
+                }
                 NativeCpuForwardPurpose::Generation | NativeCpuForwardPurpose::NextToken => {
                     NativeConditioningOutputs::from_cpu_tensors_at_row(
                         self.conditioning_outputs.clone(),
