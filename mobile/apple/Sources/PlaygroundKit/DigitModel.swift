@@ -1,6 +1,9 @@
 import NXRTHub
 import Foundation
 import NXRT
+#if NXRT_WORKFLOW
+import NXRTWorkflow
+#endif
 
 // This descriptor is part of the signed application. Never decode it from the network.
 public struct DigitModel: Decodable, Sendable {
@@ -35,15 +38,15 @@ public struct DigitModel: Decodable, Sendable {
   }
 
   #if NXRT_WORKFLOW
-  public func classify(_ pixels: [Float], in directory: URL, admission: ConcurrencyLimiter? = nil, metadataRoot: URL? = nil) async throws -> Int {
+  public func classify(_ pixels: [Float], in directory: URL, admission: ConcurrencyLimiter? = nil, metadataRoot: URL? = nil) async throws -> Classification {
     try checkLocal(in: directory)
     return try await Stage.withModel("mnist", file(in: directory), admission: admission, metadataRoot: metadataRoot) { model in
       let classifier = try await model.prepareClassifier()
       let result = try await classifier.classify(Tensor(pixels, shape: [1, 1, 28, 28]))
-      guard result.indices.count == 10, let best = result.indices.first else {
+      guard result.indices.count == 10 else {
         throw Failure("Expected ten digit classes. Check the installed model.")
       }
-      return Int(best)
+      return result
     }
   }
   #endif

@@ -133,6 +133,7 @@ final class PlaygroundUITests: XCTestCase {
       let prediction = app.staticTexts["prediction"]
       XCTAssertTrue(prediction.waitForExistence(timeout: 8))
       XCTAssertEqual(prediction.label, "Prediction  1")
+      XCTAssertTrue(app.staticTexts["Top predictions"].exists)
     }
     app.buttons["digitDetails"].tap()
     app.buttons["Delete model"].tap()

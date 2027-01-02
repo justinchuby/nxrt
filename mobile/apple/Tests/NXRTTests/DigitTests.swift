@@ -67,7 +67,11 @@ func classifyStroke() async throws {
     for x in 13...15 { pixels[28 * y + x] = 1 }
   }
   let offline = try descriptor()
-  #expect(try await offline.classify(pixels, in: dir, metadataRoot: workflowDocuments) == 1)
+  let ranking = try await offline.classify(pixels, in: dir, metadataRoot: workflowDocuments)
+  #expect(ranking.indices.first == 1)
+  #expect(ranking.indices.sorted() == Array(Int64(0)...9))
+  #expect(abs(ranking.probabilities.reduce(0, +) - 1) < 0.00001)
+  #expect(ranking.probabilities == ranking.probabilities.sorted(by: >))
   try FileManager.default.removeItem(at: offline.file(in: dir))
   #expect(throws: (any Error).self) { try offline.checkLocal(in: dir) }
 }

@@ -480,6 +480,7 @@ class PlaygroundTest {
             canvas.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Drawing present"))
             ui.onNodeWithText("Recognize").performScrollTo().performClick()
             waitForText("Prediction  1")
+            waitForText("Top predictions")
         }
         ui.onNodeWithText("Delete model").performScrollTo().performClick()
         waitForText(download)
