@@ -161,19 +161,38 @@ final class RunMetricsTests: XCTestCase {
     }
   }
 
-  func testContinuousMicrophoneResampling() throws {
-    for rate in [8000, 44100, 48000] {
-      let converter = try CaptionResampler(rate: rate)
-      var count = 0
-      for offset in stride(from: 0, to: rate * 15, by: 997) {
-        let chunk = [Float](repeating: 0, count: min(997, rate * 15 - offset))
-        let pcm = try converter.convert(chunk)
-        XCTAssertTrue(pcm.allSatisfy { $0 == 0 })
-        count += pcm.count
+  func testContinuousMicrophoneResampling() async throws {
+    func convert(_ samples: [Float], block: Int, from: Int, to: Int) async throws -> [Float] {
+      let source = SpeechStream.Blocks { continuation in
+        continuation.yield([])
+        for offset in stride(from: 0, to: samples.count, by: block) {
+          continuation.yield(Array(samples[offset..<min(offset + block, samples.count)]))
+        }
+        continuation.finish()
       }
-      count += try converter.convert([]).count
-      XCTAssertEqual(count, 16000 * 15, accuracy: 1, "Input rate \(rate)")
+      var pcm = [Float]()
+      for try await chunk in try ResampledPCM(source, from: UInt32(from), to: UInt32(to)) {
+        XCTAssertFalse(chunk.isEmpty)
+        pcm += chunk
+      }
+      return pcm
     }
+    for (rate, target) in [(8000, 16000), (44100, 16000), (48000, 24000), (16000, 16000), (16000, 8000)] {
+      let signal = (0..<rate).map { Float($0 % 301) / 301 }
+      let single = try await convert(signal, block: rate, from: rate, to: target)
+      let split = try await convert(signal, block: 997, from: rate, to: target)
+      XCTAssertEqual(split.count, target)
+      XCTAssertTrue(single == split)
+      if rate == target { XCTAssertTrue(split == signal) }
+    }
+    let failed = SpeechStream.Blocks { source in
+      source.yield([1])
+      source.finish(throwing: CancellationError())
+    }
+    do {
+      for try await _ in try ResampledPCM(failed, from: 16000, to: 24000) { XCTFail("Unexpected tail") }
+      XCTFail("Lost cancellation")
+    } catch is CancellationError {}
   }
 
   func testPacedFileWaitsForReader() async throws {
@@ -190,20 +209,48 @@ final class RunMetricsTests: XCTestCase {
     }
   }
 
+  @MainActor
+  func testPackageSampleRate() async throws {
+    let root = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: false)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for ext in ["json", "txt", "onnx.textproto"] {
+      let src = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "clipRate", withExtension: ext))
+      try FileManager.default.copyItem(at: src, to: root.appendingPathComponent(
+        ext == "json" ? "inference_metadata.json" : src.lastPathComponent))
+    }
+    let host = try ConcurrencyLimiter(limit: 1)
+    let source = try await Model.withInspected(root, maxLoadBytes: 1000000, admission: host) { model in
+      let descriptor = try XCTUnwrap(model.descriptors.first { $0.ctc != nil })
+      let ctc = try XCTUnwrap(descriptor.ctc)
+      return CTCSource.package({ root }, descriptor.entry, 1000000, Int(ctc.maxSamples), rate: Int(ctc.sampleRate))
+    }
+    let result = try await Speech.transcribe(Speech.resource("brother.wav"), source: source, admission: host)
+    XCTAssertEqual(result.text, "complete")
+    XCTAssertEqual(result.timing?.audioSeconds, 2.04)
+    var final = ""
+    try await SpeechStream.run(sample: true, source: source, admission: host, ready: { _ in }) { text, count, done in
+      if done {
+        XCTAssertEqual(count, 48960)
+        final = text
+      }
+    }
+    XCTAssertEqual(final, "complete")
+  }
+
   func testCTCClipLimit() async throws {
-    let clip = CTCSource.package({ throw LabError("Unexpected open") }, "listen", 1000, 17137)
+    let clip = CTCSource.package({ throw LabError("Unexpected open") }, "listen", 1000, 17137, rate: 16000)
     XCTAssertNoThrow(try clip.check(17137))
     XCTAssertThrowsError(try clip.check(17138))
     for rate in [16000, 44100, 48000] {
       let (blocks, source) = SpeechStream.Blocks.makeStream()
       let (windows, output) = SpeechStream.Windows.makeStream()
-      source.yield(Array(repeating: 0, count: rate * 2))
+      for _ in 0..<2 { source.yield(Array(repeating: 0, count: rate)) }
       source.finish()
       try await SpeechStream.collect(blocks, rate: rate, maxSamples: 17_137, into: output)
       var frames: Int64?
       for try await window in windows {
-        XCTAssertTrue(window.final)
-        frames = try window.waveform().shape[1]
+        if window.final { frames = try window.waveform().shape[1] }
       }
       XCTAssertTrue((17136...17137).contains(try XCTUnwrap(frames)))
     }
@@ -228,15 +275,20 @@ final class RunMetricsTests: XCTestCase {
     XCTAssertThrowsError(try SpeechWindow(samples: [0], rate: 16000, final: true).waveform())
   }
 
-  func testSpeechResampling() throws {
+  func testSpeechResampling() async throws {
     for rate in [8000, 16000, 44100, 48000] {
       let samples = (0..<rate).map { Float(sin(2 * Double.pi * 440 * Double($0) / Double(rate))) }
-      let output = try SpeechWindow(samples: samples, rate: rate, final: true).waveform().floats()
-      XCTAssertEqual(output.count, 16000)
+      let (blocks, source) = SpeechStream.Blocks.makeStream()
+      let (windows, writer) = SpeechStream.Windows.makeStream()
+      source.yield(samples)
+      source.finish()
+      try await SpeechStream.collect(blocks, rate: rate, target: 24000, maxSamples: 24000, into: writer)
+      var iterator = windows.makeAsyncIterator()
+      let final = try await iterator.next()
+      let output = try XCTUnwrap(final).waveform().floats()
+      XCTAssertEqual(output.count, 24000)
       let crossings = zip(output, output.dropFirst()).filter { $0 <= 0 && $1 > 0 }.count
       XCTAssertEqual(Double(crossings), 440, accuracy: 2)
-      let partial = SpeechWindow(samples: Array(samples.prefix(rate / 2 + 37)), rate: rate, final: true)
-      XCTAssertEqual(try partial.waveform().floats().count, partial.samples.count * 16000 / rate)
     }
   }
 

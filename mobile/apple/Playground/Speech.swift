@@ -19,8 +19,9 @@ private enum SpeechError: LocalizedError {
 struct SpeechTiming {
   let frames: Int64
   let input, preparation, recognition, cleanup: Duration
+  var rate = 16000
 
-  var audioSeconds: Double { Double(frames) / 16_000 }
+  var audioSeconds: Double { Double(frames) / Double(rate) }
   var elapsed: Duration { input + preparation + recognition + cleanup }
   var realTimeFactor: Double { elapsed / .seconds(audioSeconds) }
 
@@ -35,18 +36,23 @@ struct SpeechTiming {
   }
 }
 
-private struct Transcript {
+struct Transcript {
   let text: String
   let timing: SpeechTiming?
 }
 
 enum CTCSource: Sendable {
   case catalog(HubArtifact, URL)
-  case package(@Sendable () async throws -> URL, String?, Int, Int)
+  case package(@Sendable () async throws -> URL, String?, Int, Int, rate: Int)
 
   var maxSamples: Int {
-    if case .package(_, _, _, let cap) = self { return cap }
+    if case .package(_, _, _, let cap, _) = self { return cap }
     return 160_000
+  }
+
+  var rate: Int {
+    if case .package(_, _, _, _, let rate) = self { return rate }
+    return 16000
   }
 
   var isCatalog: Bool {
@@ -57,7 +63,7 @@ enum CTCSource: Sendable {
   func open() async throws -> URL {
     switch self {
     case .catalog(let pin, let root): return try pin.open(in: root)
-    case .package(let resolve, _, _, _): return try await resolve()
+    case .package(let resolve, _, _, _, _): return try await resolve()
     }
   }
 
@@ -65,7 +71,7 @@ enum CTCSource: Sendable {
                                    _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
     switch self {
     case .catalog: return try await Speech.withCTC(path, admission: admission, body)
-    case .package(_, let entry, let limit, _):
+    case .package(_, let entry, let limit, _, _):
       return try await Speech.withPreparedCTC(path, entry: entry, limit: limit, admission: admission, body)
     }
   }
@@ -124,23 +130,41 @@ enum Speech {
     }
   }
 
-  fileprivate static func transcribe(_ file: URL, source: CTCSource, admission: ConcurrencyLimiter) async throws -> Transcript {
+  static func transcribe(_ file: URL, source: CTCSource, admission: ConcurrencyLimiter) async throws -> Transcript {
     let start = ContinuousClock.now
-    let samples = try waveform(file)
-    try source.check(Int(samples.shape[1]))
+    let clip = try recording(file)
+    let frames = clip.samples.count * source.rate
+    try source.check((frames + Int(clip.rate) / 2) / Int(clip.rate))
+    let pcm: [Float]
+    if clip.rate == source.rate {
+      pcm = clip.samples
+    } else {
+      let blocks = SpeechStream.Blocks { writer in
+        for start in stride(from: 0, to: clip.samples.count, by: 16000) {
+          writer.yield(Array(clip.samples[start..<min(start + 16000, clip.samples.count)]))
+        }
+        writer.finish()
+      }
+      var converted: [Float] = []
+      for try await block in try ResampledPCM(blocks, from: clip.rate, to: UInt32(source.rate)) {
+        converted += block
+      }
+      pcm = converted
+    }
+    let samples = Tensor(pcm, shape: [1, Int64(pcm.count)])
     let path = try await source.open()
     let ready = ContinuousClock.now
     try Task.checkCancellation()
     let (text, prepared, recognized) = try await source.withRecognizer(path, admission: admission) { recognizer in
       let prepared = ContinuousClock.now
       try Task.checkCancellation()
-      let text = try await recognizer.transcribe(samples, sampleRate: 16_000)
+      let text = try await recognizer.transcribe(samples, sampleRate: source.rate)
       return (text, prepared, ContinuousClock.now)
     }
     try Task.checkCancellation()
     return Transcript(text: text, timing: SpeechTiming(
       frames: samples.shape[1], input: ready - start, preparation: prepared - ready,
-      recognition: recognized - prepared, cleanup: ContinuousClock.now - recognized))
+      recognition: recognized - prepared, cleanup: ContinuousClock.now - recognized, rate: source.rate))
   }
 }
 
@@ -167,11 +191,11 @@ struct SpeechLab: View {
 
   var body: some View {
     Section(source.isCatalog ? "English transcription · CPU" : "Speech recognition") {
-      Text("Mono 16 kHz PCM16 WAV · 1600–" + String(source.maxSamples) + " samples. Recordings stay on this device.").font(.footnote)
+      Text("Mono 8–96 kHz PCM16 WAV · \(source.rate) Hz model · \((source.rate + 9) / 10)–" + String(source.maxSamples) + " samples. Recordings stay on this device.").font(.footnote)
       Button("Transcribe sample") { predict(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { file in predict(file) }
-      Text("Each draft reprocesses the whole utterance. Recording stops at " + String(format: "%.3g", Double(source.maxSamples) / 16000) + " seconds.").font(.footnote)
+      Text("Each draft reprocesses the whole utterance. Recording stops at " + String(format: "%.3g", Double(source.maxSamples) / Double(source.rate)) + " seconds.").font(.footnote)
       if control == nil {
         Button("Stream sample") { stream(sample: true) }
         Button("Start microphone") { stream(sample: false) }
@@ -195,7 +219,7 @@ struct SpeechLab: View {
           Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.")
             .font(.footnote)
         } else {
-          Text(verbatim: "Final · \(finalSamples / 16) ms · Drafts \(drafts)")
+          Text(verbatim: "Final · \(finalSamples * 1000 / source.rate) ms · Drafts \(drafts)")
             .accessibilityIdentifier("speechFinal")
         }
       }
@@ -233,7 +257,7 @@ struct SpeechLab: View {
             transcript = Transcript(text: text, timing: nil)
           } else {
             drafts += 1
-            draft = "Draft · \(samples / 16000) s · \(text)"
+            draft = "Draft · \(samples / source.rate) s · \(text)"
           }
         }
       } catch {

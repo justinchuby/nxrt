@@ -746,9 +746,14 @@ Model.withInspected(path) { model ->
 ```
 
 Open **Models → Inspect model → CTC transcription**. Playground accepts
-16 kHz mono PCM16 WAV input and microphone utterances from 0.1 seconds
+8–96 kHz mono PCM16 WAV input and microphone utterances from 0.1 seconds
 up to the smaller of ten seconds and the entry's sample limit. Longer
 recordings from files are rejected. Live capture ends at the limit.
+The SDK converts audio to the selected CTC interface's 8–192 kHz rate
+before counting samples or making drafts. A 24 kHz test interface accepts
+exactly 48,960 samples for the bundled 2.04-second recording. Both
+\`testPackageSampleRate\` and \`packageSampleRate\` verify that the synthetic
+graph sees the complete recording via file input and paced replay.
 The prepared model processes each complete prefix again. Each draft
 replaces the preceding text and may change earlier words. A slow device
 can skip drafts while preserving the final audio. For continuous input
@@ -780,6 +785,15 @@ recognizer. Playground uses this lookup for both staged Hub examples and
 installed packages. The app checks audio limits and controls capture,
 playback pacing and display.
 
+To adapt a microphone or sample recording, pass the actual input rate and
+the selected descriptor's rate to Swift `ResampledPCM` or Kotlin
+`resampledPCM`. Use mono float32 blocks up to 65,536 samples at 8–192 kHz.
+Equal rates skip conversion. Otherwise the SDK keeps a Rust resampling
+filter across blocks, ignores empty blocks and drains only at normal EOF.
+After conversion, all sample offsets refer to the output rate. Divide by
+that rate to display seconds. The paired speech packet API also supports
+internal resampling. Choose one conversion point per stream.
+
 ## Stream a transducer
 
 A `pkg.nxrt.speech.transducer@1` interface binds multiple programs to one
@@ -791,11 +805,12 @@ to receive trailing text. Never drop PCM blocks or append the same delta twice.
 ```swift
 let entry = "listen"
 guard let profile = model.transducerCapability(entry: entry),
-      profile.sampleRate == 16000, profile.window <= 32000, profile.flush <= 32000 else {
+      (8000...192000).contains(profile.sampleRate), profile.window <= 32000, profile.flush <= 32000 else {
   return // Offer another interface or audio configuration.
 }
 let recognizer = try await model.prepareTransducer(entry: entry)
-try await recognizer.withSteps(blocks, sampleRate: 16000, maxWindowSamples: 32000,
+let pcm = try ResampledPCM(blocks, from: 16000, to: profile.sampleRate)
+try await recognizer.withSteps(pcm, sampleRate: profile.sampleRate, maxWindowSamples: 32000,
                                lineBreakAfter: 30) { steps in
   for try await step in steps { print(step.delta, terminator: "") }
 }
@@ -805,9 +820,10 @@ try await recognizer.withSteps(blocks, sampleRate: 16000, maxWindowSamples: 3200
 Model.withInspected(path, maxLoadBytes = loadLimit) { model ->
     val entry = "listen"
     val profile = requireNotNull(model.transducerCapability(entry))
-    require(profile.sampleRate == 16000 && profile.window <= 32000 && profile.flush <= 32000)
+    require(profile.sampleRate in 8000..192000 && profile.window <= 32000 && profile.flush <= 32000)
     val recognizer = model.prepareTransducer(entry)
-    recognizer.steps(blocks, 16000, 32000, lineBreakAfter = 30).collect { print(it.delta) }
+    val pcm = blocks.resampledPCM(16000, profile.sampleRate)
+    recognizer.steps(pcm, profile.sampleRate, 32000, lineBreakAfter = 30).collect { print(it.delta) }
 }
 ```
 
@@ -902,7 +918,7 @@ sample. **Choose WAV** accepts mono PCM16 at 8–96 kHz for 0.1–10 seconds.
 The app reads the rate from the file and passes up to one second per send
 to the SDK. At 96 kHz, one float32 block uses 384,000 bytes and fits the
 default 1 MiB input queue. The 10-second limit bounds decoded audio to
-960,000 samples. Fixed-rate tensor and CTC examples still require 16 kHz.
+960,000 samples. The fixed-rate raw tensor editor still requires 16 kHz.
 The language and mode menus use the values advertised by the package.
 Leave them at their defaults to let the SDK select the prompt. **Request
 timestamps** adds each aligned unit returned by the SDK in seconds relative
@@ -1056,17 +1072,21 @@ offering capture. A missing result means the paired recognizer is unavailable.
 The SDK repeats this check before preparing weights.
 
 ```swift
+guard let policy = model.captionInterface(entry: "live")?.utterances else { return }
+let pcm = try ResampledPCM(blocks, from: 16000, to: policy.sampleRate)
 let (speech, stream) = try await model.prepareUtterances(
-  sampleRate: 16000, maxSamples: 960000)
-try await stream.transcribe(blocks, with: speech) { update in
+  entry: "live", sampleRate: policy.sampleRate, maxSamples: 960000)
+try await stream.transcribe(pcm, with: speech) { update in
   display(update.start, update.window.transcript, update.final)
 }
 ```
 
 ```kotlin
 Model.withInspected(path, maxLoadBytes = limit) { model ->
-    model.withUtterances(sampleRate = 16000, maxSamples = 960000) { speech, stream ->
-        stream.transcribe(blocks, speech) { update ->
+    val policy = requireNotNull(model.captionInterface("live")?.utterances)
+    val pcm = blocks.resampledPCM(16000, policy.sampleRate)
+    model.withUtterances("live", sampleRate = policy.sampleRate, maxSamples = 960000) { speech, stream ->
+        stream.transcribe(pcm, speech) { update ->
             display(update.start, update.window.transcript, update.final)
         }
     }
@@ -1090,7 +1110,7 @@ to select values advertised by the recognizer.
 In Playground, open **Inspect model → Live transcription**. **Stream sample**
 replays the bundled recording offline. **Start continuous captions** uses the
 microphone. Both use the same binding as the catalog demo. Playground
-supports 16 kHz and a 60-second window ceiling. A package that declares only
+accepts 8–192 kHz models with windows up to 60 seconds and 960,000 samples. A package that declares only
 the paired recognizer keeps windowed transcription without inferred drafts.
 
 To exercise this path, use the paired UI fixture above with `testLiveEntry`

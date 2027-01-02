@@ -1,43 +1,9 @@
 import PlaygroundKit
-import AVFoundation
+import Foundation
 import NXRT
 import NXRTHub
 import NXRTWorkflow
 import SwiftUI
-
-// Keep the converter's filter history across microphone callbacks.
-final class CaptionResampler {
-  private let converter: AVAudioConverter
-  init(rate: Int) throws {
-    guard let src = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-          let dst = AVAudioFormat(standardFormatWithSampleRate: 16000, channels: 1),
-          let converter = AVAudioConverter(from: src, to: dst) else {
-      throw LabError("Cannot resample this microphone. Try another input.")
-    }
-    self.converter = converter
-  }
-
-  func convert(_ block: [Float]) throws -> [Float] {
-    let capacity = AVAudioFrameCount(Double(block.count) * 16000 / converter.inputFormat.sampleRate + 1024)
-    guard let pcm = AVAudioPCMBuffer(pcmFormat: converter.inputFormat,
-                                     frameCapacity: AVAudioFrameCount(max(1, block.count))),
-          let output = AVAudioPCMBuffer(pcmFormat: converter.outputFormat, frameCapacity: capacity),
-          let src = pcm.floatChannelData?[0], let dst = output.floatChannelData?[0] else {
-      throw LabError("Cannot allocate microphone buffers. Free memory and retry.")
-    }
-    pcm.frameLength = AVAudioFrameCount(block.count)
-    if !block.isEmpty { src.update(from: block, count: block.count) }
-    let input = ConverterInput(pcm)
-    var error: NSError?
-    let result = converter.convert(to: output, error: &error) { _, status in
-      if block.isEmpty { status.pointee = .endOfStream; return nil }
-      return input.take(status, end: .noDataNow)
-    }
-    if let error { throw error }
-    guard result != .error else { throw LabError("Microphone conversion failed. Start again.") }
-    return Array(UnsafeBufferPointer(start: dst, count: Int(output.frameLength)))
-  }
-}
 
 // The overlapping lookahead is read again on the next step. Only the hop advances audio.
 struct CaptionTiming: Sendable {
@@ -64,36 +30,6 @@ struct CaptionTiming: Sendable {
   }
 }
 
-// Create and flush the platform converter on the sole producer task.
-struct CaptionSource: AsyncSequence, Sendable {
-  let blocks: SpeechStream.Blocks
-  let rate: Int
-
-  struct AsyncIterator: AsyncIteratorProtocol {
-    var input: SpeechStream.Blocks.AsyncIterator
-    let rate: Int
-    var converter: CaptionResampler?
-    var finished = false
-
-    mutating func next() async throws -> [Float]? {
-      if finished { return nil }
-      if rate == 16000 { return try await input.next() }
-      if converter == nil { converter = try CaptionResampler(rate: rate) }
-      while let block = try await input.next() {
-        let samples = try converter?.convert(block) ?? []
-        if !samples.isEmpty { return samples }
-      }
-      finished = true
-      let tail = try converter?.convert([]) ?? []
-      return tail.isEmpty ? nil : tail
-    }
-  }
-
-  func makeAsyncIterator() -> AsyncIterator {
-    AsyncIterator(input: blocks.makeAsyncIterator(), rate: rate)
-  }
-}
-
 struct CaptionPlan: Sendable {
   enum Source: Sendable {
     case staged(@Sendable () throws -> URL)
@@ -115,7 +51,7 @@ struct CaptionPlan: Sendable {
                       _ limit: Int, segmented: Bool) -> Self {
     Self(title: "Continuous captions", help: segmented
          ? "Drafts update while you speak. A pause or the package clip limit finalizes the text."
-         : "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples.",
+         : "Streams audio and retains recent text in memory. Finish to process the remaining samples.",
          limit: limit, source: .installed(open, entry),
          sampleAudio: { try Speech.waveform(Speech.resource("brother.wav")).floats() })
   }
@@ -143,7 +79,7 @@ struct CaptionPlan: Sendable {
 }
 
 extension TransducerCapability {
-  var supportsCaptions: Bool { sampleRate == 16000 && (1...32000).contains(window) && (0...32000).contains(flush) && hop > 0 }
+  var supportsCaptions: Bool { (8000...192000).contains(sampleRate) && (1...32000).contains(window) && (0...32000).contains(flush) && hop > 0 }
 }
 
 enum TransducerCaptions {
@@ -152,12 +88,12 @@ enum TransducerCaptions {
   static func run(_ model: Model, entry: String?, profile: TransducerCapability, audio: [Float]?,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
     guard profile.supportsCaptions else {
-      throw LabError("Select a 16 kHz transducer with window and flush up to 32000 samples.")
+      throw LabError("Select an 8–192 kHz transducer with window and flush up to 32000 samples.")
     }
     let recognizer = try await model.prepareTransducer(entry: entry)
     try await SpeechStream.input(audio, ready: ready) { blocks, rate in
-      let source = CaptionSource(blocks: blocks, rate: rate)
-      try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
+      let source = try ResampledPCM(blocks, from: UInt32(rate), to: profile.sampleRate)
+      try await recognizer.withSteps(source, sampleRate: profile.sampleRate, maxWindowSamples: 32000,
                                      lineBreakAfter: 30) { steps in
         var timing = CaptionTiming(hop: .seconds(Double(profile.hop) / Double(profile.sampleRate)))
         var text = ""

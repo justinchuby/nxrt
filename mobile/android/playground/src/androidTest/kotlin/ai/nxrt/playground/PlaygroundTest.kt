@@ -5,6 +5,8 @@ import android.os.Build
 import ai.nxrt.HubArtifact
 import ai.nxrt.Tensor
 import ai.nxrt.withUtterances
+import ai.nxrt.resampledPCM
+import kotlinx.coroutines.flow.flow
 import java.io.File
 import kotlinx.coroutines.CompletableDeferred
 import kotlinx.coroutines.awaitCancellation
@@ -28,6 +30,71 @@ import org.junit.Test
 
 class PlaygroundTest {
     @get:Rule val ui = createAndroidComposeRule<PlaygroundActivity>()
+
+    @Test fun packageSampleRate() = runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val context = runner.targetContext
+        val root = java.nio.file.Files.createTempDirectory("clip-rate").toFile()
+        try {
+            for (name in listOf("clipRate.json", "clipRate.onnx.textproto", "clipRate.txt")) {
+                runner.context.assets.open(name).use {
+                    java.nio.file.Files.copy(it, File(root, if (name.endsWith(".json")) "inference_metadata.json" else name).toPath())
+                }
+            }
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                val source = ai.nxrt.Model.withInspected(root.absolutePath, 1000000, host) { model ->
+                    val descriptor = model.descriptors.single { it.ctc != null }
+                    val clip = requireNotNull(descriptor.ctc)
+                    CTCSource.Package({ root }, descriptor.entry, 1000000, clip.maxSamples.toInt(), clip.sampleRate.toInt())
+                }
+                val result = context.transcribe(null, source, host)
+                assertEquals("complete", result.text)
+                assertEquals(2.04, requireNotNull(result.timing).audioSeconds, 0.00001)
+                var final = ""
+                context.streamSpeech(source, host, true, CompletableDeferred(), {}) { text, count, done ->
+                    if (done) {
+                        assertEquals(48960, count)
+                        final = text
+                    }
+                }
+                assertEquals("complete", final)
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun continuousResampling() = runBlocking {
+        for ((rate, target) in listOf(8000 to 16000, 44100 to 16000, 48000 to 24000, 16000 to 16000, 16000 to 8000)) {
+            val signal = FloatArray(rate) { (it % 301) / 301f }
+            suspend fun convert(block: Int): FloatArray {
+                val output = FloatArray(target)
+                var count = 0
+                flow {
+                    emit(floatArrayOf())
+                    for (start in signal.indices step block) {
+                        emit(signal.copyOfRange(start, minOf(start + block, rate)))
+                    }
+                }.resampledPCM(rate, target).collect {
+                    assertTrue(it.isNotEmpty())
+                    it.copyInto(output, count)
+                    count += it.size
+                }
+                assertEquals(target, count)
+                return output
+            }
+            val split = convert(997)
+            assertArrayEquals(convert(rate), split, 0f)
+            if (rate == target) assertArrayEquals(signal, split, 0f)
+        }
+        try {
+            flow {
+                emit(floatArrayOf(1f))
+                throw kotlinx.coroutines.CancellationException()
+            }.resampledPCM(16000, 24000).collect { fail("Unexpected tail") }
+            fail("Lost cancellation")
+        } catch (_: kotlinx.coroutines.CancellationException) {}
+    }
 
     @Test fun nanoSegments() {
         val policy = checkNotNull(ai.nxrt.Utterances::class.java.getResourceAsStream("/nanoFeatures/paired.json")).use { it.readBytes() }

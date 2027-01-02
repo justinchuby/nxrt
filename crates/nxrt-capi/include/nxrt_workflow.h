@@ -36,6 +36,11 @@ typedef struct NxrtModel NxrtModel;
 
 typedef struct NxrtPreviewLease NxrtPreviewLease;
 
+/*
+ One ordered mono PCM stream. Keep filter history until EOF.
+ */
+typedef struct NxrtResampler NxrtResampler;
+
 typedef struct NxrtSampler NxrtSampler;
 
 typedef struct NxrtStreamRun NxrtStreamRun;
@@ -621,6 +626,33 @@ struct NxrtStatus *nxrt_start_transducer(struct NxrtModel *model,
                                          size_t blank_gap,
                                          const struct NxrtStreamLimits *limits,
                                          struct NxrtStreamRun **out);
+
+/*
+ # Safety
+ Supply a writable handle slot. Serialize use and release.
+ */
+struct NxrtStatus *nxrt_create_resampler(uint32_t source,
+                                         uint32_t target,
+                                         struct NxrtResampler **out);
+
+/*
+ Pass up to 65536 samples. Zero inputs flushes once at normal EOF.
+ Copy the returned block before the next call or release. Discard on error.
+ # Safety
+ Supply a live exclusive stream, distinct writable output slots and count
+ readable aligned floats (null allowed at EOF), all disjoint.
+ */
+struct NxrtStatus *nxrt_resample_pcm(struct NxrtResampler *stream,
+                                     const float *samples,
+                                     size_t count,
+                                     const float **out,
+                                     size_t *length);
+
+/*
+ # Safety
+ Release once after all calls and borrows end. Null is accepted.
+ */
+void nxrt_release_resampler(struct NxrtResampler *stream);
 
 /*
  Finish input once all packets have been sent. Repeated finish is safe.

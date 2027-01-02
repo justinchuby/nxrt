@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import ai.nxrt.HubArtifact
 import ai.nxrt.Model
 import ai.nxrt.CTCModel
+import ai.nxrt.resampledPCM
 import ai.nxrt.Tensor
 import android.content.Context
 import android.media.AudioFormat
@@ -79,9 +80,10 @@ internal class SpeechTiming(
     val inputNs: Long,
     val preparationNs: Long,
     val recognitionNs: Long,
-    val cleanupNs: Long
+    val cleanupNs: Long,
+    rate: Int = 16000
 ) {
-    val audioSeconds = frames / 16_000.0
+    val audioSeconds = frames.toDouble() / rate
     val elapsedNs = inputNs + preparationNs + recognitionNs + cleanupNs
     val realTimeFactor = elapsedNs / 1e9 / audioSeconds
 
@@ -96,11 +98,11 @@ internal class SpeechTiming(
     }
 }
 
-private class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
+internal class Transcript(val text: String, val timing: SpeechTiming? = null, val samples: Int = 0)
 
-internal sealed class CTCSource(val maxSamples: Int) {
-    class Catalog(val pin: HubArtifact, val root: File) : CTCSource(160000)
-    class Package(val resolve: () -> File, val entry: String?, val limit: Long, cap: Int) : CTCSource(cap)
+internal sealed class CTCSource(val maxSamples: Int, val rate: Int) {
+    class Catalog(val pin: HubArtifact, val root: File) : CTCSource(160000, 16000)
+    class Package(val resolve: () -> File, val entry: String?, val limit: Long, cap: Int, rate: Int) : CTCSource(cap, rate)
 
     fun open() = when (this) {
         is Catalog -> pin.open(root)
@@ -120,22 +122,38 @@ internal suspend fun <T> Context.withRecognizer(source: CTCSource, file: File, h
     is CTCSource.Catalog -> withCTC(file, host, block)
 }
 
-private suspend fun Context.transcribe(uri: Uri?, source: CTCSource, host: ai.nxrt.ConcurrencyLimiter): Transcript {
+internal suspend fun Context.transcribe(uri: Uri?, source: CTCSource, host: ai.nxrt.ConcurrencyLimiter): Transcript {
     val start = elapsedRealtimeNanos()
-    val signal = waveform(uri)
-    source.checkClip(signal.shape[1])
+    val clip = recording(uri, null, fixedRate = false)
+    val count = (clip.samples.size.toLong() * source.rate + clip.rate / 2) / clip.rate
+    source.checkClip(count)
+    val pcm = if (source.rate == clip.rate) clip.samples else {
+        val converted = FloatArray(count.toInt())
+        var offset = 0
+        flow {
+            for (start in clip.samples.indices step 16000) {
+                emit(clip.samples.copyOfRange(start, minOf(start + 16000, clip.samples.size)))
+            }
+        }.resampledPCM(clip.rate, source.rate).collect { block ->
+            block.copyInto(converted, offset)
+            offset += block.size
+        }
+        check(offset == converted.size) { "Incomplete audio conversion." }
+        converted
+    }
+    val signal = Tensor.floats(longArrayOf(1, count), pcm)
     val model = source.open()
     val ready = elapsedRealtimeNanos()
     currentCoroutineContext().ensureActive()
     val (text, prepared, recognized) = withRecognizer(source, model, host) { recognizer ->
         val prepared = elapsedRealtimeNanos()
         currentCoroutineContext().ensureActive()
-        val text = recognizer.transcribe(signal, 16000)
+        val text = recognizer.transcribe(signal, source.rate)
         Triple(text, prepared, elapsedRealtimeNanos())
     }
     currentCoroutineContext().ensureActive()
     return Transcript(text, SpeechTiming(signal.shape[1], ready - start, prepared - ready,
-        recognized - prepared, elapsedRealtimeNanos() - recognized))
+        recognized - prepared, elapsedRealtimeNanos() - recognized, source.rate))
 }
 
 internal suspend fun <T> Context.withCTC(graph: File, host: ai.nxrt.ConcurrencyLimiter,
@@ -181,7 +199,7 @@ internal fun SpeechLab(source: CTCSource, lifecycle: Lifecycle, idle: Boolean,
                     draft = if (sample) "Streaming sample…" else "Listening…"
                 }) { text, samples, final ->
                     if (final) transcript = Transcript(text, samples = samples)
-                    else draft = "Draft · ${samples / 16000} s · $text"
+                    else draft = "Draft · ${samples / source.rate} s · $text"
                 }
             } finally {
                 recording = null
@@ -204,10 +222,10 @@ internal fun SpeechLab(source: CTCSource, lifecycle: Lifecycle, idle: Boolean,
         if (uri != null) predict(uri)
     }
     Text(if (source is CTCSource.Catalog) "English transcription · CPU" else "Speech recognition", style = MaterialTheme.typography.titleMedium)
-    Text("Mono 16 kHz PCM16 WAV · 1600–${source.maxSamples} samples. Recordings stay on this device.")
+    Text("Mono 8–96 kHz PCM16 WAV · ${source.rate} Hz model · ${(source.rate + 9) / 10}–${source.maxSamples} samples. Recordings stay on this device.")
     Button({ predict(null) }, enabled = idle) { Text("Transcribe sample") }
     OutlinedButton({ picker.launch(arrayOf("audio/*")) }, enabled = idle) { Text("Choose WAV") }
-    Text("Each draft reprocesses the whole utterance. Recording stops at ${source.maxSamples / 16000.0} seconds.")
+    Text("Each draft reprocesses the whole utterance. Recording stops at ${source.maxSamples.toDouble() / source.rate} seconds.")
     if (recording == null) {
         OutlinedButton({ stream(true) }, enabled = idle) { Text("Stream sample") }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
@@ -238,7 +256,7 @@ internal fun SpeechLab(source: CTCSource, lifecycle: Lifecycle, idle: Boolean,
             Text(it.timing.summary())
             Text("Includes model loading. RTF below 1 means processing took less time than the audio duration.",
                 style = MaterialTheme.typography.bodySmall)
-        } else Text("Final · ${it.samples / 16} ms")
+        } else Text("Final · ${it.samples * 1000L / source.rate} ms")
     }
     TextButton({ credits = !credits }) { Text("Credits") }
     if (credits) {

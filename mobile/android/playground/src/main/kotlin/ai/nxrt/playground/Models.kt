@@ -954,11 +954,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 Text("Live transcription · $name")
                             }
                             if (expanded) {
-                                if (policy.sampleRate == 16000 && policy.requiredSamples(interfaces)?.let { it <= 960000 } == true) {
+                                if (policy.sampleRate in 8000..192000 && policy.requiredSamples(interfaces)?.let { it <= minOf(960000, policy.sampleRate * 60) } == true) {
                                     CaptionLab(CaptionPlan.installed(slot::open, name, modelLimit, segmented = true), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
-                                } else Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
+                                } else Text("Live transcription requires a paired 8–192 kHz recognizer with windows up to 60 seconds and 960,000 samples.")
                             }
                         } else if (speech != null) {
                             var expanded by remember { mutableStateOf(false) }
@@ -982,7 +982,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                     CaptionLab(CaptionPlan.installed(slot::open, name, modelLimit, segmented = false), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
-                                } else Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")
+                                } else Text("Playground needs 8–192 kHz audio and window and flush sizes up to 32000 samples.")
                             }
                         } else if (ctc != null) {
                             var expanded by remember { mutableStateOf(false) }
@@ -990,11 +990,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 Text("CTC transcription · ${item.entry ?: "Default"}")
                             }
                             if (expanded) {
-                                if (ctc.sampleRate == 16000L && ctc.maxSamples >= 1600) {
+                                if (ctc.sampleRate in 8000L..192000L && ctc.maxSamples >= (ctc.sampleRate + 9) / 10) {
                                     val source = CTCSource.Package(slot::open, item.entry, modelLimit,
-                                        minOf(ctc.maxSamples, 160000L).toInt())
+                                        minOf(ctc.maxSamples, ctc.sampleRate * 10).toInt(), ctc.sampleRate.toInt())
                                     SpeechLab(source, lifecycle, idle, openStory, openTicket) { useModel(slot, it) }
-                                } else Text("This entry declares ${ctc.sampleRate} Hz and ${ctc.maxSamples} samples. Playground needs 16 kHz and at least 1600 samples.")
+                                } else Text("This entry declares ${ctc.sampleRate} Hz and ${ctc.maxSamples} samples. Playground needs 8–192 kHz and room for 0.1 seconds.")
                             }
                         } else if (sampler != null) {
                             var expanded by remember { mutableStateOf(false) }

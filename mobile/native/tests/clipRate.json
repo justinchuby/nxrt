@@ -1,0 +1,13 @@
+{
+  "schema_version":"v3",
+  "interfaces":{"listen":{"program":"count","contract":"pkg.nxrt.speech.ctc@1",
+    "parameters":{"pcm":"pcm","sample_rate":24000,"logits":"scores","tokens":"clipRate.txt",
+      "blank_id":0,"classes":2,"max_samples":48960}}},
+  "components":{"probe":{"graph":"clipRate.onnx.textproto"}},
+  "programs":{"count":{
+    "inputs":{"pcm":{"dtype":"float32","shape":[1,"samples"]}},
+    "outputs":{"scores":{"dtype":"float32","shape":[1,1,2]}},
+    "body":[{"invoke":{"component":"probe","inputs":{"pcm":"pcm"},"outputs":{"scores":"result"}}},
+      {"emit":{"output":"scores","value":"result"}}]
+  }}
+}

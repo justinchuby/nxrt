@@ -1159,11 +1159,11 @@ struct Models: View {
         }
         if let policy = item.utterances, let name = item.entry {
           DisclosureGroup("Live transcription · " + name) {
-            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: interfaces), required <= 960000 {
+            if (8000...192000).contains(policy.sampleRate), let required = policy.requiredSamples(in: interfaces), required <= min(960000, Int(policy.sampleRate) * 60) {
               CaptionLab(plan: .package({ try await entry.open() }, name, Int(modelLimit), segmented: true), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
-              Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
+              Text("Live transcription requires a paired 8–192 kHz recognizer with windows up to 60 seconds and 960,000 samples.")
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }
@@ -1173,19 +1173,19 @@ struct Models: View {
               CaptionLab(plan: .package({ try await entry.open() }, name, Int(modelLimit), segmented: false), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
-              Text("Playground needs 16 kHz audio and window and flush sizes up to 32000 samples.")
+              Text("Playground needs 8–192 kHz audio and window and flush sizes up to 32000 samples.")
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }
         if let ctc = item.ctc {
           DisclosureGroup("CTC transcription · " + (item.entry ?? "Default")) {
-            if ctc.sampleRate == 16_000 && ctc.maxSamples >= 1600 {
+            if (8000...192000).contains(ctc.sampleRate) && ctc.maxSamples >= (ctc.sampleRate + 9) / 10 {
               SpeechLab(source: .package({ try await entry.open() }, item.entry, Int(modelLimit),
-                                         Int(min(ctc.maxSamples, 160_000))),
+                                         Int(min(ctc.maxSamples, ctc.sampleRate * 10)), rate: Int(ctc.sampleRate)),
                         admission: admission, openTicket: openTicket, openStory: openStory,
                         start: { useModel(entry, $0) }, control: $speechControl)
             } else {
-              Text("This entry declares \(String(ctc.sampleRate)) Hz and \(String(ctc.maxSamples)) samples. Playground needs 16 kHz and at least 1600 samples.")
+              Text("This entry declares \(String(ctc.sampleRate)) Hz and \(String(ctc.maxSamples)) samples. Playground needs 8–192 kHz and room for 0.1 seconds.")
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }

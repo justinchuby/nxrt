@@ -1,6 +1,7 @@
 import PlaygroundKit
 import AVFoundation
 import NXRT
+import NXRTWorkflow
 import os
 
 /// The clip CTC contract has no cache inputs. Replace the draft with a new prediction over
@@ -11,40 +12,10 @@ struct SpeechWindow: Sendable {
   let final: Bool
 
   func waveform() throws -> Tensor {
-    guard (8000...192000).contains(rate), samples.count <= 10 * rate else { throw LabError("Invalid audio window.") }
-    let length = samples.count * 16_000 / rate
-    guard (1600...160_000).contains(length) else {
+    guard samples.count >= (rate + 9) / 10 else {
       throw LabError("Speak for at least 0.1 seconds before finishing.")
     }
-    if rate == 16_000 { return Tensor(samples, shape: [1, Int64(length)]) }
-    guard let input = AVAudioFormat(standardFormatWithSampleRate: Double(rate), channels: 1),
-          let output = AVAudioFormat(standardFormatWithSampleRate: 16_000, channels: 1),
-          let converter = AVAudioConverter(from: input, to: output),
-          let pcm = AVAudioPCMBuffer(pcmFormat: input, frameCapacity: AVAudioFrameCount(samples.count)),
-          let result = AVAudioPCMBuffer(pcmFormat: output, frameCapacity: AVAudioFrameCount(length)),
-          let src = pcm.floatChannelData?[0], let dst = result.floatChannelData?[0] else {
-      throw LabError("Cannot convert microphone audio. Choose a WAV instead.")
-    }
-    pcm.frameLength = pcm.frameCapacity
-    src.update(from: samples, count: samples.count)
-    let source = ConverterInput(pcm)
-    var error: NSError?
-    let status = converter.convert(to: result, error: &error) { _, state in source.take(state) }
-    if let error { throw error }
-    guard status != .error, result.frameLength == length else { throw LabError("Incomplete microphone audio.") }
-    return Tensor(Array(UnsafeBufferPointer(start: dst, count: length)), shape: [1, Int64(length)])
-  }
-}
-
-// The converter pulls synchronously on one worker. End the finite input
-// explicitly so it can flush its resampling filter at the end of the clip.
-final class ConverterInput: @unchecked Sendable {
-  private var buffer: AVAudioPCMBuffer?
-  init(_ buffer: AVAudioPCMBuffer) { self.buffer = buffer }
-  func take(_ status: UnsafeMutablePointer<AVAudioConverterInputStatus>, end: AVAudioConverterInputStatus = .endOfStream) -> AVAudioBuffer? {
-    status.pointee = buffer == nil ? end : .haveData
-    defer { buffer = nil }
-    return buffer
+    return Tensor(samples, shape: [1, Int64(samples.count)])
   }
 }
 
@@ -96,14 +67,14 @@ enum SpeechStream {
     guard await AVCaptureDevice.requestAccess(for: .audio) else { throw denied }
   }
 
-  static func collect(_ blocks: Blocks, rate: Int, maxSamples: Int = 160_000, into windows: Windows.Continuation) async throws {
-    guard (8000...192000).contains(rate) else { throw LabError("Unsupported microphone sample rate.") }
-    guard (1600...160_000).contains(maxSamples) else { throw LabError("Invalid CTC sample limit.") }
-    let capacity = maxSamples * rate / 16_000
+  static func collect(_ blocks: Blocks, rate inputRate: Int, target rate: Int = 16000, maxSamples: Int = 160_000, into windows: Windows.Continuation) async throws {
+    guard (8000...192000).contains(inputRate), (8000...192000).contains(rate),
+          ((rate + 9) / 10...rate * 10).contains(maxSamples) else { throw LabError("Invalid CTC audio limits.") }
+    let capacity = maxSamples
     var samples: [Float] = []
     samples.reserveCapacity(capacity)
     var next = rate
-    for try await block in blocks {
+    for try await block in try ResampledPCM(blocks, from: UInt32(inputRate), to: UInt32(rate)) {
       try Task.checkCancellation()
       samples.append(contentsOf: block.prefix(capacity - samples.count))
       if samples.count == capacity { break }
@@ -119,9 +90,9 @@ enum SpeechStream {
 
   private static func capture(sample: Bool, source: CTCSource, ready: Ready, into windows: Windows.Continuation) async throws {
     let pcm = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
-    if let pcm { try source.check(pcm.count) }
+    if let pcm { try source.check((pcm.count * source.rate + 8000) / 16000) }
     try await input(pcm, ready: ready) { blocks, rate in
-      try await collect(blocks, rate: rate, maxSamples: source.maxSamples, into: windows)
+      try await collect(blocks, rate: rate, target: source.rate, maxSamples: source.maxSamples, into: windows)
     }
   }
 
@@ -205,7 +176,7 @@ enum SpeechStream {
         for try await window in windows {
           try Task.checkCancellation()
           let signal = try window.waveform()
-          let text = try await recognizer.transcribe(signal, sampleRate: 16_000)
+          let text = try await recognizer.transcribe(signal, sampleRate: window.rate)
           try Task.checkCancellation()
           await update(text, Int(signal.shape[1]), window.final)
         }

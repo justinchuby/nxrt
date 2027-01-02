@@ -454,3 +454,88 @@ pub unsafe extern "C" fn nxrt_start_transducer(
         })
     }
 }
+
+/// One ordered mono PCM stream. Keep filter history until EOF.
+pub struct NxrtResampler {
+    filter: Option<nxrt_engine::pipeline::StreamingResampler>,
+    block: Vec<f32>,
+}
+
+/// # Safety
+/// Supply a writable handle slot. Serialize use and release.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_create_resampler(
+    source: u32,
+    target: u32,
+    out: *mut *mut NxrtResampler,
+) -> *mut OrtStatus {
+    // SAFETY: the caller lends a writable slot.
+    unsafe {
+        create(out, || {
+            let rate = |hz| {
+                std::num::NonZeroU32::new(hz)
+                    .filter(|v| (8000..=192000).contains(&v.get()))
+                    .ok_or_else(|| invalid("supply PCM rates from 8000 to 192000 Hz"))
+            };
+            Ok(NxrtResampler {
+                filter: Some(nxrt_engine::pipeline::StreamingResampler::new(
+                    rate(source)?,
+                    rate(target)?,
+                )),
+                block: Vec::new(),
+            })
+        })
+    }
+}
+
+/// Pass up to 65536 samples. Zero inputs flushes once at normal EOF.
+/// Copy the returned block before the next call or release. Discard on error.
+/// # Safety
+/// Supply a live exclusive stream, distinct writable output slots and count
+/// readable aligned floats (null allowed at EOF), all disjoint.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_resample_pcm(
+    stream: *mut NxrtResampler,
+    samples: *const f32,
+    count: usize,
+    out: *mut *const f32,
+    length: *mut usize,
+) -> *mut OrtStatus {
+    guard(|| {
+        // SAFETY: exclusive disjoint storage per contract.
+        let (Some(stream), Some(out), Some(length)) =
+            (unsafe { (stream.as_mut(), out.as_mut(), length.as_mut()) })
+        else {
+            return Err(invalid("supply a resampler and both output slots"));
+        };
+        let closed = || invalid("start a new PCM stream after EOF");
+        stream.block = if count == 0 {
+            stream.filter.take().ok_or_else(closed)?.finish()
+        } else {
+            if samples.is_null() || count > 65536 {
+                return Err(invalid("supply up to 65536 samples per PCM block"));
+            }
+            // SAFETY: bounded count and caller-provided readable PCM.
+            let pcm = unsafe { std::slice::from_raw_parts(samples, count) };
+            stream.filter.as_mut().ok_or_else(closed)?.push(pcm)
+        }
+        .map_err(failed)?;
+        *length = stream.block.len();
+        *out = if stream.block.is_empty() {
+            ptr::null()
+        } else {
+            stream.block.as_ptr()
+        };
+        Ok(())
+    })
+}
+
+/// # Safety
+/// Release once after all calls and borrows end. Null is accepted.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_release_resampler(stream: *mut NxrtResampler) {
+    if !stream.is_null() {
+        // SAFETY: the caller returns the unique allocation.
+        drop(unsafe { Box::from_raw(stream) });
+    }
+}

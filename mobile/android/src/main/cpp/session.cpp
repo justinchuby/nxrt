@@ -736,6 +736,37 @@ struct StreamRun {
 };
 }
 
+extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_ResamplerNative_open(
+        JNIEnv *env, jobject, jint source, jint target) {
+    return guarded<jlong>(env, [&] {
+        NxrtResampler *stream = nullptr;
+        check(env, nxrt_create_resampler(source, target, &stream));
+        return reinterpret_cast<jlong>(stream);
+    });
+}
+
+extern "C" JNIEXPORT jfloatArray JNICALL Java_ai_nxrt_ResamplerNative_convert(
+        JNIEnv *env, jobject, jlong ptr, jfloatArray pcm) {
+    return guarded<jfloatArray>(env, [&] {
+        const auto n = pcm ? env->GetArrayLength(pcm) : 0;
+        auto data = n ? required(env->GetFloatArrayElements(pcm, nullptr)) : nullptr;
+        const float *out = nullptr;
+        size_t length = 0;
+        auto error = nxrt_resample_pcm(reinterpret_cast<NxrtResampler *>(ptr), data, n, &out, &length);
+        if (data) env->ReleaseFloatArrayElements(pcm, data, JNI_ABORT);
+        check(env, error);
+        const auto size = arraySize(length);
+        auto audio = required(env->NewFloatArray(size));
+        if (size) env->SetFloatArrayRegion(audio, 0, size, out);
+        checked(env);
+        return audio;
+    });
+}
+
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_ResamplerNative_close(JNIEnv *, jobject, jlong ptr) {
+    nxrt_release_resampler(reinterpret_cast<NxrtResampler *>(ptr));
+}
+
 extern "C" JNIEXPORT jlong JNICALL Java_ai_nxrt_UtteranceNative_open(
         JNIEnv *env, jobject, jbyteArray policy, jint rate, jint limit, jintArray packet) {
     return guarded<jlong>(env, [&] {
