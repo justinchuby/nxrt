@@ -1,5 +1,6 @@
 //! Bind selection or verification directly to the forward's terminal score edge.
 use super::super::cpu::NativeCpuSelection;
+use super::verify::Prefix;
 use super::*;
 use crate::native_speculative::dynamic_k::DynamicDraftWidth;
 use nxrt_ir::{Attribute, static_shape};
@@ -49,27 +50,27 @@ pub(in super::super) fn selection_graph(
     policy: Option<Categorical>,
     stops: Option<&[TokenId]>,
 ) -> anyhow::Result<Graph> {
-    window_graph(vocab, policy, stops, 0)
+    window_graph(vocab, policy, stops, Prefix::Disabled)
 }
 
 pub(in super::super) fn window_graph(
     vocab: usize,
     policy: Option<Categorical>,
     stops: Option<&[TokenId]>,
-    presence_slots: usize,
+    prefix_profile: Prefix,
 ) -> anyhow::Result<Graph> {
     let mut b = GraphBuilder::new(Limits {
         max_nodes: 96,
         max_inline_bytes: 4096,
     });
     let x = b.input("scores", DataType::Float32, static_shape([1, 1, vocab]))?;
-    let x = if presence_slots > 0 {
+    let x = if prefix_profile != Prefix::Disabled {
         let recent = b.input(RECENT, DataType::Int64, static_shape([1, 1]))?;
         let scores = b.ops().reshape_to(&x, &[1, vocab as i64])?;
         let plan = super::verify::Plan {
             rows: 1,
             vocab,
-            presence_slots,
+            prefix_profile,
             policy,
         };
         let adjusted = plan.connected_presence(&mut b, &scores, &recent)?;
@@ -276,7 +277,7 @@ fn compile(
     plan: super::verify::Plan,
 ) -> anyhow::Result<InferenceSession> {
     let mut graph = source.graph().clone();
-    let tail = if plan.rows > 1 || plan.presence_slots > 0 {
+    let tail = if plan.rows > 1 || plan.prefix_profile != Prefix::Disabled {
         plan.joined()?
     } else {
         selector(plan.vocab, plan.policy)?
@@ -402,23 +403,19 @@ impl DeviceLogitsSampler {
             .transition
             .get_mut()
             .map_err(|_| anyhow::anyhow!("transition lock poisoned"))?;
-        // Use one sparse shape per verification width. Growing this with
-        // history would evict the other widths from the bounded profile
-        // cache and repeatedly compile the entire decoder. Longer prefixes
-        // take the logits path and apply the same penalty before selection.
-        let mut presence_slots = 0;
+        let mut prefix_profile = Prefix::Disabled;
         if let NativeCpuSelection::Verify(d) = selection
             && let Some(history) = d.history
         {
-            if history.len().saturating_add(d.tokens.len()) > super::verify::Plan::PREFIX_CAPACITY {
+            prefix_profile = Prefix::for_len(*vocab, history.len().saturating_add(d.tokens.len()));
+            if prefix_profile == Prefix::Dense && d.tokens.iter().any(|&id| id as usize >= *vocab) {
                 return Ok(None);
             }
-            presence_slots = super::verify::Plan::PREFIX_CAPACITY.min(*vocab);
         }
         let plan = super::verify::Plan {
             rows,
             vocab: *vocab,
-            presence_slots,
+            prefix_profile,
             policy,
         };
         let Some(s) = cache.get_or_compile(plan, || {
@@ -512,7 +509,7 @@ mod tests {
             let plan = super::super::verify::Plan {
                 rows,
                 vocab,
-                presence_slots: 0,
+                prefix_profile: Prefix::Disabled,
                 policy: None,
             };
             // Declined profiles follow the same cache path without a device.
@@ -585,10 +582,13 @@ mod tests {
             b.output("logits", &scores)?;
             b.output("present", &present)?;
             let mut graph = b.finish()?;
-            if mode.is_some() {
+            for prefix_profile in [Prefix::Sparse(8), Prefix::Dense]
+                .into_iter()
+                .filter(|_| mode.is_some())
+            {
                 let plan = super::super::verify::Plan {
                     rows: 1,
-                    presence_slots: 8,
+                    prefix_profile,
                     vocab: 8,
                     policy: Some(Categorical { top_k: 1, ..policy }),
                 };
@@ -596,7 +596,7 @@ mod tests {
                 append(
                     &mut paired,
                     "logits",
-                    &window_graph(8, plan.policy, Some(&[4]), plan.presence_slots)?,
+                    &window_graph(8, plan.policy, Some(&[4]), plan.prefix_profile)?,
                 )?;
                 crate::native_decode::cpu::window::pair(
                     &mut paired,
@@ -707,39 +707,59 @@ mod tests {
         }
         // Ordinary sampling is a verifier with the bonus row only. A
         // repeated history ID loses exactly once, then wins at a smaller penalty.
-        let single = super::super::verify::Plan {
-            rows: 1,
-            presence_slots: 8,
-            vocab: 32,
-            policy: Some(Categorical { top_k: 1, ..policy }),
-        };
-        let mut session = prepare(single.joined()?)?;
-        let mut values = [0.; 32];
-        values[0] = 3.;
-        values[5] = 2.;
-        let scores = Tensor::from_f32(&[1, 1, 32], &values)?;
-        for (penalty, expected) in [(1.5, 5), (0.75, 0)] {
-            let options = GenerateOptions {
-                greedy: false,
-                temperature: 0.75,
-                top_k: 1,
-                ..Default::default()
+        for prefix_profile in [Prefix::Sparse(8), Prefix::Dense] {
+            let single = super::super::verify::Plan {
+                rows: 1,
+                prefix_profile,
+                vocab: 32,
+                policy: Some(Categorical { top_k: 1, ..policy }),
             };
-            let mut args = single.feeds(&[], &options, &SamplingRng::new(Some(42)))?;
-            args.extend(single.presence_feeds(&[0, 0], &[], penalty)?);
-            let mut feeds = vec![("scores", &scores)];
-            feeds.extend(args.iter().map(|(n, t)| (*n, t)));
-            assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [0, expected]);
+            let mut session = prepare(single.joined()?)?;
+            let mut values = [0.; 32];
+            values[0] = 3.;
+            values[5] = 2.;
+            let scores = Tensor::from_f32(&[1, 1, 32], &values)?;
+            for (penalty, expected) in [(1.5, 5), (0.75, 0)] {
+                let options = GenerateOptions {
+                    greedy: false,
+                    temperature: 0.75,
+                    top_k: 1,
+                    ..Default::default()
+                };
+                let mut args = single.feeds(&[], &options, &SamplingRng::new(Some(42)))?;
+                args.extend(single.presence_feeds(&[0, 0, TokenId::MAX], &[], penalty)?);
+                let mut feeds = vec![("scores", &scores)];
+                feeds.extend(args.iter().map(|(n, t)| (*n, t)));
+                assert_eq!(session.run(&feeds)?[0].to_vec_i64(), [0, expected]);
+            }
         }
-        for (policy, presence_slots, connected) in [
-            (None, 0, false),
-            (Some(policy), 0, false),
-            (Some(Categorical { top_k: 1, ..policy }), 8, false),
-            (Some(Categorical { top_k: 1, ..policy }), 8, true),
+        for (policy, prefix_profile, connected) in [
+            (None, Prefix::Disabled, false),
+            (Some(policy), Prefix::Disabled, false),
+            (
+                Some(Categorical { top_k: 1, ..policy }),
+                Prefix::Sparse(8),
+                false,
+            ),
+            (
+                Some(Categorical { top_k: 1, ..policy }),
+                Prefix::Sparse(8),
+                true,
+            ),
+            (
+                Some(Categorical { top_k: 1, ..policy }),
+                Prefix::for_len(8192, 4096),
+                false,
+            ),
+            (
+                Some(Categorical { top_k: 1, ..policy }),
+                Prefix::Dense,
+                true,
+            ),
         ] {
             let plan = super::super::verify::Plan {
                 rows: 3,
-                presence_slots,
+                prefix_profile,
                 vocab: 8192,
                 policy,
             };
@@ -769,7 +789,7 @@ mod tests {
                 for i in 0..3 {
                     data[i * 8192 + i] = -100.;
                 }
-                if presence_slots > 0 {
+                if prefix_profile != Prefix::Disabled {
                     // A previous draft ID wins unless its penalty was applied.
                     // The current candidate would lose to ID 7 if penalized early.
                     for r in 0..3 {
@@ -783,10 +803,15 @@ mod tests {
                 }
                 let x = Tensor::from_f32(&[1, 3, 8192], &data)?;
                 let mut args = plan.feeds(&draft, &options, &SamplingRng::new(Some(42)))?;
+                let history = if prefix_profile == Prefix::Dense {
+                    vec![6; 4096]
+                } else {
+                    vec![6, 6]
+                };
                 if connected {
-                    args.extend(plan.connected_presence_feeds(&[6, 6], 1.5)?);
-                } else if presence_slots > 0 {
-                    args.extend(plan.presence_feeds(&[6, 6], &draft, 1.5)?);
+                    args.extend(plan.connected_presence_feeds(&history, 1.5)?);
+                } else if prefix_profile != Prefix::Disabled {
+                    args.extend(plan.presence_feeds(&history, &draft, 1.5)?);
                 }
                 let mut feeds = vec![("x", &x)];
                 feeds.extend(args.iter().map(|(n, t)| (*n, t)));

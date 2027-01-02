@@ -2882,3 +2882,55 @@ repeats makes the magnitude of the MTP gain uncertain.
 The two raw-prompt sampling checks (seed 42, two requests per profile)
 also retained tokens, publication sizes and acceptance counters. High
 went from 126.13 to 128.41 tok/s and off from 106.86 to 106.64.
+
+### Keep long presence histories in the verification graph
+
+The control above falls back once the prompt, accepted tokens and
+proposals exceed 256 IDs with a nonzero presence penalty. Retain the
+compact profile for short histories and small vocabularies. For longer
+histories, send one Boolean per vocabulary entry shared by all rows.
+The host rebuilds that mask from the full history at each call.
+Scatter only the recent proposals on device. Row r counts proposals
+before r. A token seen in both places pays one penalty. The two-step
+ordinary graph also counts the feedback token when selecting its
+successor. Profile shapes depend on vocabulary and width, never on the
+exact prompt length.
+
+The [oMLX presence processor](https://github.com/jundot/omlx/blob/df629c8376f72887706afd78763fef109e7a0a40/omlx/utils/sampling.py#L533-L546)
+also uses a vocabulary mask. Its [scheduler](https://github.com/jundot/omlx/blob/df629c8376f72887706afd78763fef109e7a0a40/omlx/scheduler.py#L9498-L9504)
+excludes the prompt. NXRT retains the prompt to match its existing
+processor. Matching penalty values alone does not establish identical
+sampling distributions across engines.
+
+Use the same 4,096-token raw Python prompt, 4,224 context, 128 new
+tokens and M5 Ultra as above. Use the engine after #7311 and the
+same #7317 Drift plugin for both builds. Run one model instance at a
+time with `NXRT_DECODER_BENCH_SEEDS='[42,43,44]'`. Alternate Function
+and Inline for each seed after warmup. Set `NXRT_DEVICE_TOKEN_LOOP=2`
+for ordinary decode or 3 for adaptive BF16 MTP with draft cap 3.
+Use top-k 20 and the off and high sampling parameters from the table
+above. These are raw completions without a chat template. Report
+medians over six requests per cell. First and last measure time from
+request start to the corresponding publication.
+
+| Path | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Ordinary off | 110.77 → 115.32 | 1766 → 1772 | 2906 → 2873 |
+| Adaptive MTP off | 103.92 → 114.74 | 1912 → 1879 | 3135 → 2979 |
+| Adaptive MTP high | 114.82 → 114.49 | 1858 → 1879 | 2963 → 2995 |
+
+Run control first for off, candidate first for high. All three seed
+pairs matched IDs, publication boundaries and speculative counters in
+each comparison. High has zero penalty and bypasses the change. Its
+small difference is within the variation observed between runs.
+
+For the 16-token off diagnostic with seed 42 and Metal timing enabled,
+the two measured dispatches agree. After prefill each request changed
+from 27 to seven graph calls, six connected verifications and a tail
+call. Both accepted eight of 14 proposals. On the last request the
+Metal host input counter fell from 2,868,632 to 427,344 bytes and
+graph downloads from 2,613,828 to 2,351,708 bytes. Graph uploads
+increased from 25,536 to 5,960,896 bytes. Each connected call reports
+993,280 bytes, four bytes per vocabulary entry despite the one-byte
+host mask. These counters measure different layers. The improvement
+comes with more graph upload work and still requires host history.

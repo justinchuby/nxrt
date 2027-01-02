@@ -274,7 +274,7 @@ pub(crate) fn check(
             &ports,
             &peer,
             Plan {
-                presence_slots: 0,
+                prefix_profile: Prefix::Disabled,
                 rows,
                 vocab: 32,
                 policy: None,

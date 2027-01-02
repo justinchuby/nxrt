@@ -13,7 +13,7 @@ use nxrt_session::HostTensorRef;
 pub(in super::super) struct Plan {
     pub(in super::super) rows: usize,
     pub(in super::super) vocab: usize,
-    pub(in super::super) presence_slots: usize,
+    pub(in super::super) prefix_profile: Prefix,
     pub(in super::super) policy: Option<Categorical>,
 }
 
@@ -54,9 +54,35 @@ enum Placement {
     ProposalsAndTarget,
 }
 
-impl Plan {
-    pub(in super::super) const PREFIX_CAPACITY: usize = 256;
+// Bound compilation to two shapes per width. Long histories use a single
+// membership byte per vocabulary entry, shared across all verification rows.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(in super::super) enum Prefix {
+    Disabled,
+    Sparse(usize),
+    Dense,
+}
 
+impl Prefix {
+    pub(in super::super) fn for_len(vocab: usize, len: usize) -> Self {
+        const LIMIT: usize = 256;
+        if len <= LIMIT || vocab <= LIMIT {
+            Self::Sparse(LIMIT.min(vocab))
+        } else {
+            Self::Dense
+        }
+    }
+
+    fn slots(self) -> anyhow::Result<usize> {
+        match self {
+            Self::Disabled => anyhow::bail!("presence profile disabled"),
+            Self::Sparse(n) => Ok(n),
+            Self::Dense => Ok(0),
+        }
+    }
+}
+
+impl Plan {
     // Later rows include exactly the preceding proposals. Testing whether the
     // count is positive collapses repeated IDs across history and proposal steps,
     // including zero padding and the final inactive sentinel.
@@ -67,11 +93,17 @@ impl Plan {
         draft: &Value,
     ) -> anyhow::Result<Value> {
         let rows = self.rows as i64;
-        let total = self.presence_slots + self.rows;
+        let slots = self.prefix_profile.slots()?;
+        let total = slots + self.rows;
+        let dense = self.prefix_profile == Prefix::Dense;
         let history = b.input(
             "__nxrt_selection_seen",
-            DataType::Int64,
-            static_shape([1, self.presence_slots]),
+            if dense {
+                DataType::Bool
+            } else {
+                DataType::Int64
+            },
+            static_shape([1, if dense { self.vocab } else { slots }]),
         )?;
         let updates = b.input(
             "__nxrt_selection_updates",
@@ -85,11 +117,15 @@ impl Plan {
         )?;
         let mut op = b.ops();
         let recent = op.reshape_to(draft, &[1, rows])?;
-        let ids = op.onnx(
-            "Concat",
-            &[(&history).into(), (&recent).into()],
-            &[("axis", Attribute::Int(1))],
-        )?;
+        let ids = if dense {
+            recent
+        } else {
+            op.onnx(
+                "Concat",
+                &[(&history).into(), (&recent).into()],
+                &[("axis", Attribute::Int(1))],
+            )?
+        };
         let indices = op.onnx(
             "Expand",
             &[(&ids).into(), Input::Ints(&[rows, total as i64])],
@@ -114,6 +150,15 @@ impl Plan {
             &[(&seen).into(), (&penalty).into(), Input::F32(0.)],
             &[],
         )?;
+        let adjustment = if dense {
+            op.onnx(
+                "Where",
+                &[(&history).into(), (&penalty).into(), (&adjustment).into()],
+                &[],
+            )?
+        } else {
+            adjustment
+        };
         Ok(op.sub(scores, &adjustment)?)
     }
 
@@ -131,26 +176,36 @@ impl Plan {
         penalty: f32,
         include_current: bool,
     ) -> anyhow::Result<[(&'static str, Tensor); 3]> {
-        let slots = self.presence_slots;
+        let slots = self.prefix_profile.slots()?;
         let total = slots + self.rows;
-        let mut ids = vec![0i64; slots];
         let mut updates = vec![0f32; self.rows * total];
-        visit_prefixes(history, &[], self.vocab, |_, seen| {
-            anyhow::ensure!(seen.len() <= slots, "presence prefix exceeds profile");
-            for (dst, &id) in ids.iter_mut().zip(seen) {
-                *dst = i64::from(id);
+        for (r, flags) in updates.chunks_exact_mut(total).enumerate() {
+            flags[slots..slots + r + usize::from(include_current)].fill(1.);
+        }
+        let prefix = if self.prefix_profile == Prefix::Dense {
+            let mut mask = vec![0u8; self.vocab];
+            for &id in history {
+                if let Some(flag) = mask.get_mut(id as usize) {
+                    *flag = 1;
+                }
             }
-            for (r, flags) in updates.chunks_exact_mut(total).enumerate() {
-                flags[..seen.len()].fill(1.);
-                flags[slots..slots + r + usize::from(include_current)].fill(1.);
-            }
-            Ok(())
-        })?;
+            Tensor::from_raw(DataType::Bool, vec![1, self.vocab], &mask)?
+        } else {
+            let mut ids = vec![0i64; slots];
+            visit_prefixes(history, &[], self.vocab, |_, seen| {
+                anyhow::ensure!(seen.len() <= slots, "presence prefix exceeds profile");
+                for (dst, &id) in ids.iter_mut().zip(seen) {
+                    *dst = i64::from(id);
+                }
+                for flags in updates.chunks_exact_mut(total) {
+                    flags[..seen.len()].fill(1.);
+                }
+                Ok(())
+            })?;
+            Tensor::from_i64(&[1, slots], &ids)?
+        };
         Ok([
-            (
-                "__nxrt_selection_seen",
-                Tensor::from_i64(&[1, slots], &ids)?,
-            ),
+            ("__nxrt_selection_seen", prefix),
             (
                 "__nxrt_selection_updates",
                 Tensor::from_f32(&[self.rows, total], &updates)?,
@@ -193,10 +248,13 @@ impl Plan {
             )?
         };
         let d = b.input("__nxrt_selection_draft", DataType::Int64, shape.clone())?;
-        let x = if placement == Placement::ProposalsAndTarget && self.presence_slots > 0 {
+        let x = if self.prefix_profile == Prefix::Dense
+            || (placement == Placement::ProposalsAndTarget
+                && self.prefix_profile != Prefix::Disabled)
+        {
             self.connected_presence(&mut b, &x, &d)?
-        } else if self.presence_slots > 0 {
-            let slots = static_shape([self.rows, self.presence_slots]);
+        } else if let Prefix::Sparse(n) = self.prefix_profile {
+            let slots = static_shape([self.rows, n]);
             let indices = b.input("__nxrt_selection_seen", DataType::Int64, slots.clone())?;
             let updates = b.input("__nxrt_selection_updates", DataType::Float32, slots)?;
             b.ops().onnx(
@@ -275,8 +333,11 @@ impl Plan {
         history: &[TokenId],
         draft: &[TokenId],
         penalty: f32,
-    ) -> anyhow::Result<[(&'static str, Tensor); 2]> {
-        let slots = self.presence_slots;
+    ) -> anyhow::Result<Vec<(&'static str, Tensor)>> {
+        if self.prefix_profile == Prefix::Dense {
+            return Ok(self.connected_presence_feeds(history, penalty)?.into());
+        }
+        let slots = self.prefix_profile.slots()?;
         let shape = [self.rows, slots];
         anyhow::ensure!(
             slots > 0 && draft.len() + 1 == self.rows,
@@ -293,7 +354,7 @@ impl Plan {
             }
             Ok(())
         })?;
-        Ok([
+        Ok(vec![
             ("__nxrt_selection_seen", Tensor::from_i64(&shape, &ids)?),
             (
                 "__nxrt_selection_updates",
@@ -404,7 +465,7 @@ impl super::super::NativeDecodeSession {
         };
         let plan = Plan {
             rows: rows.len(),
-            presence_slots: 0,
+            prefix_profile: Prefix::Disabled,
             vocab,
             policy,
         };
@@ -468,7 +529,7 @@ mod tests {
             };
             let plan = Plan {
                 rows: 3,
-                presence_slots: 0,
+                prefix_profile: Prefix::Disabled,
                 vocab: 4,
                 policy: (!greedy).then_some(Categorical {
                     temperature: 0.8,

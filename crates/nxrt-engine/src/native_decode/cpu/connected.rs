@@ -5,7 +5,7 @@
 use super::*;
 use crate::native_speculative::dynamic_k::DynamicDraftWidth;
 use crate::{config::GenerateOptions, sampling::SamplingRng};
-use device_sampler::verify::Plan;
+use device_sampler::verify::{Plan, Prefix};
 use nxrt_mobius::nn::sampling::Categorical;
 use nxrt_session::DeviceBindingOutputs;
 mod graph;
@@ -119,13 +119,10 @@ impl Cache {
             return Ok(None);
         };
         let order = crate::processors::verification_presence_order(chain, options);
-        let presence_slots = if order.is_some() {
-            if history.len().saturating_add(k) > Plan::PREFIX_CAPACITY {
-                return Ok(None);
-            }
-            Plan::PREFIX_CAPACITY.min(size)
+        let prefix_profile = if order.is_some() {
+            Prefix::for_len(size, history.len().saturating_add(k))
         } else {
-            0
+            Prefix::Disabled
         };
         let policy = if options.selects_greedily() {
             None
@@ -145,7 +142,7 @@ impl Cache {
         let plan = Plan {
             rows,
             vocab: size,
-            presence_slots,
+            prefix_profile,
             policy,
         };
         let Some(a) = target.device_sampler.as_ref() else {
@@ -259,7 +256,7 @@ impl Cache {
                 owned.push((name.to_owned(), t));
             }
         }
-        if presence_slots > 0 {
+        if prefix_profile != Prefix::Disabled {
             for (name, t) in plan.connected_presence_feeds(history, options.presence_penalty)? {
                 owned.push((name.to_owned(), t));
             }
