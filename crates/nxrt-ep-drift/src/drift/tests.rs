@@ -805,68 +805,83 @@ fn metal_v5_topk_constant_tail_preserves_values_and_indices() -> anyhow::Result<
     use nxrt_ir::{Attribute, Node, NodeId, ValueId};
 
     let device = metal_device()?;
-    let input = [2., f32::NEG_INFINITY, 2., -1., -1.];
-    let k = 9;
-    for largest in [false, true] {
-        for fill in [f32::NEG_INFINITY, -1.] {
-            let mut node = Node::new(
-                NodeId(0),
-                "TopK",
-                vec![Some(ValueId(0)), Some(ValueId(1))],
-                vec![ValueId(2), ValueId(3)],
-            );
-            node.attributes
-                .insert("largest".into(), Attribute::Int(i64::from(largest)));
-            let topk = TopK::parse(&node, 29, 1).expect("valid TopK attributes");
-            let mut builder = device.builder()?;
-            let src = builder.input(Tensor::new([1, 1, 1, 5], Scalar::F32)?)?;
-            let padded = builder.pad(&src, [0; 4], [0, 0, 0, 8], fill.to_bits())?;
-            let (values, indices) = topk.emit_graph(
-                &mut builder,
-                &padded,
-                &[13],
-                Some(k),
-                &[k as usize],
-                Some(input.len()),
-                false,
-            )?;
-            let exe = builder.compile(&[values, indices])?;
-            let bytes = f32_bytes(&input);
-            let mut src = device.allocate(bytes.len(), true)?;
-            let mut result = device.allocate(k as usize * 4, true)?;
-            let mut ranks = device.allocate(k as usize * 8, true)?;
-            src.host_bytes()?.copy_from_slice(&bytes);
-            device.execute(&[Dispatch {
-                executable: &exe,
-                inputs: &[src.span(0..bytes.len())?],
-                outputs: &[
-                    result.span(0..k as usize * 4)?,
-                    ranks.span(0..k as usize * 8)?,
-                ],
-            }])?;
-            let mut reference = input
-                .into_iter()
-                .chain(std::iter::repeat_n(fill, 8))
-                .enumerate()
-                .collect::<Vec<_>>();
-            reference.sort_by(|a, b| {
-                if largest {
-                    b.1.total_cmp(&a.1)
-                } else {
-                    a.1.total_cmp(&b.1)
+    let check = |len: usize, active: usize, k: i64, pad: usize| -> anyhow::Result<()> {
+        for largest in [false, true] {
+            for fill in [f32::NEG_INFINITY, -1.] {
+                let pattern = [2., f32::NEG_INFINITY, 2., -1., -1.];
+                let mut input = vec![fill; len];
+                for (i, value) in input[..active].iter_mut().enumerate() {
+                    *value = pattern[i % pattern.len()];
                 }
-            });
-            for (i, &(index, value)) in reference.iter().take(k as usize).enumerate() {
-                assert_eq!(
-                    result.host_bytes()?[4 * i..4 * (i + 1)],
-                    value.to_ne_bytes()
+                if active > 0 && len >= 64 {
+                    input[active - 1] = 2.0;
+                }
+                let mut node = Node::new(
+                    NodeId(0),
+                    "TopK",
+                    vec![Some(ValueId(0)), Some(ValueId(1))],
+                    vec![ValueId(2), ValueId(3)],
                 );
-                assert_eq!(
-                    ranks.host_bytes()?[8 * i..8 * (i + 1)],
-                    (index as i64).to_ne_bytes()
-                );
+                node.attributes
+                    .insert("largest".into(), Attribute::Int(i64::from(largest)));
+                let topk = TopK::parse(&node, 29, 1).expect("valid TopK attributes");
+                let mut builder = device.builder()?;
+                let src = builder.input(Tensor::new([1, 1, 1, len as i32], Scalar::F32)?)?;
+                let padded = builder.pad(&src, [0; 4], [0, 0, 0, pad as i32], fill.to_bits())?;
+                let (values, indices) = topk.emit_graph(
+                    &mut builder,
+                    &padded,
+                    &[len + pad],
+                    Some(k),
+                    &[k as usize],
+                    Some(input.len()),
+                    len >= 64,
+                )?;
+                let exe = builder.compile(&[values, indices])?;
+                let bytes = f32_bytes(&input);
+                let mut src = device.allocate(bytes.len(), true)?;
+                let mut result = device.allocate(k as usize * 4, true)?;
+                let mut ranks = device.allocate(k as usize * 8, true)?;
+                src.host_bytes()?.copy_from_slice(&bytes);
+                device.execute(&[Dispatch {
+                    executable: &exe,
+                    inputs: &[src.span(0..bytes.len())?],
+                    outputs: &[
+                        result.span(0..k as usize * 4)?,
+                        ranks.span(0..k as usize * 8)?,
+                    ],
+                }])?;
+                let mut reference = input
+                    .into_iter()
+                    .chain(std::iter::repeat_n(fill, pad))
+                    .enumerate()
+                    .collect::<Vec<_>>();
+                reference.sort_by(|a, b| {
+                    if largest {
+                        b.1.total_cmp(&a.1)
+                    } else {
+                        a.1.total_cmp(&b.1)
+                    }
+                });
+                for (i, &(index, value)) in reference.iter().take(k as usize).enumerate() {
+                    assert_eq!(
+                        result.host_bytes()?[4 * i..4 * (i + 1)],
+                        value.to_ne_bytes()
+                    );
+                    assert_eq!(
+                        ranks.host_bytes()?[8 * i..8 * (i + 1)],
+                        (index as i64).to_ne_bytes()
+                    );
+                }
             }
         }
+        Ok(())
+    };
+    check(5, 5, 9, 8)?;
+    // Keep a fixed padded width and vary the live prefix across subgroup
+    // and merge boundaries. The constant tail can also outrank live keys.
+    for active in [0, 1, 31, 32, 33, 257, 511, 512, 513, 2048] {
+        check(2048, active, 512, 1)?;
     }
     Ok(())
 }
