@@ -158,8 +158,11 @@ final class DownloadTests: XCTestCase {
     await invalid.close()
     let model = try await Model.inspect(folder, maxLoadBytes: 300_000_000, admission: ConcurrencyLimiter(limit: 1))
     do {
+      XCTAssertNil(model.transducerCapability(entry: "missing-transducer"))
+      XCTAssertEqual(model.transducerCapability()?.hop, 5120)
+      let profile = try XCTUnwrap(model.transducerCapability(entry: "transducer"))
+      XCTAssertEqual(profile.window, 7440)
       let recognizer = try await model.prepareTransducer()
-      XCTAssertEqual(model.descriptors.compactMap(\.transducer).first?.hop, 5120)
       let samples = try ["zh", "en", "ja"].flatMap {
         try Speech.waveform(root.appendingPathComponent($0 + ".wav"), maxFrames: 240000).floats()
           + [Float](repeating: 0, count: 32000)

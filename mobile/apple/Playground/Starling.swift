@@ -134,8 +134,7 @@ enum TransducerCaptions {
   static func run(_ path: URL, entry: String?, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
     try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
-      let matches = model.descriptors.filter { entry == nil || $0.entry == entry }.compactMap(\.transducer)
-      guard matches.count == 1, let profile = matches.first, profile.supportsCaptions else {
+      guard let profile = model.transducerCapability(entry: entry), profile.supportsCaptions else {
         throw LabError("Select one 16 kHz transducer with window and flush up to 32000 samples.")
       }
       let recognizer = try await model.prepareTransducer(entry: entry)

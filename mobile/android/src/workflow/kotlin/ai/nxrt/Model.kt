@@ -151,7 +151,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     fun speechCapability(entry: String?): SpeechCapability? = descriptors.resolveSpeech(entry)
 
     data class TransducerCapability(val sampleRate: Int, val hop: Int, val window: Int, val flush: Int)
-    val transducer: TransducerCapability?
+    val transducer: TransducerCapability? get() = transducerCapability()
+
+    /** Resolve one available transducer before loading weights. An explicit key never falls back. */
+    fun transducerCapability(entry: String? = null): TransducerCapability? =
+        descriptors.singleOrNull { (entry == null || it.entry == entry) && it.transducer != null }?.transducer
 
     init {
         val entries = JSONArray(descriptorJson)
@@ -228,7 +232,6 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 hasClassLabels = contract == "pkg.nxrt.classification" && version == 1 && status == "needs_preparation" &&
                     availability.optJSONObject("io")?.isNull("labels") == false)
         }
-        transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
     }
 
     companion object {
