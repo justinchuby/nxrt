@@ -153,6 +153,12 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class TransducerCapability(val sampleRate: Int, val hop: Int, val window: Int, val flush: Int)
     val transducer: TransducerCapability? get() = transducerCapability()
 
+    /** Resolve exactly one live caption interface across both streaming contracts.
+     * Pass its entry when preparing the transducer or paired utterances. */
+    fun captionInterface(entry: String? = null): Descriptor? = descriptors.singleOrNull {
+        (entry == null || it.entry == entry) && (it.transducer != null || it.utterances != null)
+    }
+
     /** Resolve one available transducer before loading weights. An explicit key never falls back. */
     fun transducerCapability(entry: String? = null): TransducerCapability? =
         descriptors.singleOrNull { (entry == null || it.entry == entry) && it.transducer != null }?.transducer

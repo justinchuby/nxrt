@@ -5,14 +5,13 @@ import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.CaptionWindow
 import ai.nxrt.Model
-import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.Flow
 import android.content.Context
 import java.io.File
 import ai.nxrt.withUtterances
 import java.util.Locale
 import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
-import kotlin.time.TimeSource
 import kotlinx.coroutines.*
 
 private fun formatCaption(caption: CaptionWindow): Pair<String, List<String>> {
@@ -28,16 +27,15 @@ private fun formatCaption(caption: CaptionWindow): Pair<String, List<String>> {
     }
 }
 
-private suspend fun Context.samples(): List<FloatArray> {
+private suspend fun Context.samples(): List<File> {
     val descriptor = assets.open("starling.json").bufferedReader().use { it.readText() }
     val folder = File(cacheDir, "nxrt-caption-samples")
     val job = currentCoroutineContext().job
     return CatalogFiles("starlingEncoder", HubSelection.restore(descriptor, HubInstaller.ceiling)).samples.map { pin ->
         job.ensureActive()
-        val file = runCatching { pin.open(folder) }.getOrElse {
+        runCatching { pin.open(folder) }.getOrElse {
             pin.download(folder, checkCancelled = { job.ensureActive() })
         }
-        waveform(null, file).toFloatArray() + FloatArray(32000)
     }
 }
 
@@ -48,30 +46,17 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
         val assets = CatalogFiles("nanoFeatures", selection).open(root)
         val audio = if (sample) samples() else null
         Stage.withDocument("nanoFeatures/paired.json", assets, 600_000_000, host) { owner ->
-            utteranceCaptions(owner, null, audio?.reduce { a, b -> a + b }, stop, timeline, ready, update)
+            captions(owner, null, audio, stop, timeline, ready, update)
         }
     }
 }
 
-internal suspend fun Context.utteranceCaptions(owner: Model, entry: String?,
-                                              audio: FloatArray?, stop: Deferred<Unit>, timeline: (String) -> Unit,
-                                              ready: () -> Unit, update: (String, String) -> Unit) {
+internal suspend fun utteranceCaptions(owner: Model, entry: String?, source: Flow<FloatArray>,
+                                       timeline: (String) -> Unit, update: (String, String) -> Unit) {
     owner.withUtterances(entry, sampleRate = 16000, maxSamples = 960000) { model, segment ->
         var stamps = emptyList<String>()
         var committed = ""
         var compute = Duration.ZERO
-        val source = if (audio == null) {
-            microphone(stop, ready, ::captureBlocks).captionQueue(80)
-        } else flow {
-            withContext(Dispatchers.Main.immediate) { ready() }
-            val clock = TimeSource.Monotonic.markNow()
-            for (i in audio.indices step 1600) {
-                if (stop.isCompleted) break
-                val end = minOf(i + 1600, audio.size)
-                delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
-                emit(audio.copyOfRange(i, end))
-            }
-        }
         segment.transcribe(source, model) { event ->
             val (phrase, lines) = formatCaption(event.window)
             if (lines.isNotEmpty()) {

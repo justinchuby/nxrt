@@ -85,22 +85,18 @@ internal suspend fun <T> Context.withTransducer(files: List<Pair<File, String>>,
 internal sealed interface CaptionPlan {
     data class Nano(val selection: HubSelection, val root: File) : CaptionPlan
     data class Starling(val selection: HubSelection, val root: File) : CaptionPlan
-    class Segmented(val open: () -> File, val entry: String, val limit: Long) : CaptionPlan
-    class Installed(val open: () -> File, val entry: String, val limit: Long) : CaptionPlan
+    class Package(val open: () -> File, val entry: String, val limit: Long, val segmented: Boolean) : CaptionPlan
 }
 
 internal fun Model.TransducerCapability.supportsCaptions() =
     sampleRate == 16000 && window in 1..32000 && flush in 0..32000 && hop > 0
 
-private suspend fun Context.captions(model: Model, entry: String?, samples: List<File?>?,
-                                    stop: Deferred<Unit>, ready: () -> Unit, update: (String, String) -> Unit) {
-    val profile = model.transducerCapability(entry)
-    require(profile != null && profile.supportsCaptions()) {
-        "Select one 16 kHz transducer with window and flush up to 32000 samples."
+internal suspend fun Context.captions(model: Model, entry: String?, samples: List<File?>?,
+                                      stop: Deferred<Unit>, timeline: (String) -> Unit,
+                                      ready: () -> Unit, update: (String, String) -> Unit) {
+    val binding = requireNotNull(model.captionInterface(entry)) {
+        "Select one available live caption interface."
     }
-    val recognizer = model.prepareTransducer(entry)
-    val timing = CaptionTiming((profile.hop.toDouble() / profile.sampleRate).seconds)
-    var text = ""
     val source = if (samples != null) flow {
         withContext(Dispatchers.Main.immediate) { ready() }
         val clock = TimeSource.Monotonic.markNow()
@@ -116,7 +112,17 @@ private suspend fun Context.captions(model: Model, entry: String?, samples: List
                 emit(pcm.copyOfRange(start, end))
             }
         }
-    } else microphone(stop, ready, ::captureBlocks).captionQueue()
+    } else microphone(stop, ready, ::captureBlocks).captionQueue(if (binding.utterances != null) 80 else 20)
+    if (binding.utterances != null) {
+        return utteranceCaptions(model, binding.entry, source, timeline, update)
+    }
+    val profile = binding.transducer
+    require(profile != null && profile.supportsCaptions()) {
+        "Select a 16 kHz transducer with window and flush up to 32000 samples."
+    }
+    val recognizer = model.prepareTransducer(binding.entry)
+    val timing = CaptionTiming((profile.hop.toDouble() / profile.sampleRate).seconds)
+    var text = ""
     recognizer.steps(source, 16000, 32000, lineBreakAfter = 30).collect { step ->
         text = (text + step.delta).takeLast(1600)
         if (!step.flushing) timing.record(step.elapsedNs.nanoseconds)
@@ -172,20 +178,14 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                             catalog.open(plan.root) to if (sample) catalog.samples.map { it.open(plan.root) } else null
                         }
                         context.withTransducer(files, host) { model ->
-                            context.captions(model, null, audio, finish, ready, update)
+                            context.captions(model, null, audio, finish, { stamps = it }, ready, update)
                         }
                     }
-                    is CaptionPlan.Segmented -> {
-                        val file = withContext(Dispatchers.IO) { plan.open() }
-                        val pcm = if (sample) withContext(Dispatchers.IO) { context.waveform(null).toFloatArray() } else null
-                        Model.withInspected(file.absolutePath, plan.limit, host) { owner ->
-                            context.utteranceCaptions(owner, plan.entry, pcm, finish, { stamps = it }, ready, update)
-                        }
-                    }
-                    is CaptionPlan.Installed -> {
+                    is CaptionPlan.Package -> {
                         val path = withContext(Dispatchers.IO) { plan.open().absolutePath }
                         Model.withInspected(path, plan.limit, host) { model ->
-                            context.captions(model, plan.entry, if (sample) listOf(null) else null, finish, ready, update)
+                            context.captions(model, plan.entry, if (sample) listOf(null) else null,
+                                finish, { stamps = it }, ready, update)
                         }
                     }
                 }
@@ -207,17 +207,17 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
     Text(when (plan) {
         is CaptionPlan.Nano -> "Continuous captions · Cohere Transcribe 2 Nano"
         is CaptionPlan.Starling -> "Continuous captions · Starling"
-        is CaptionPlan.Installed, is CaptionPlan.Segmented -> "Continuous captions"
+        is CaptionPlan.Package -> "Continuous captions"
     }, style = MaterialTheme.typography.titleMedium)
     if (job == null) {
         Text(when (plan) {
             is CaptionPlan.Nano -> "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
             is CaptionPlan.Starling -> "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
-            is CaptionPlan.Segmented -> "Drafts update while you speak. A pause or the package clip limit finalizes the text."
-            is CaptionPlan.Installed -> "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
+            is CaptionPlan.Package -> if (plan.segmented) "Drafts update while you speak. A pause or the package clip limit finalizes the text."
+            else "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
         })
         Button({ begin(true) }, enabled = idle) {
-            Text(if (plan is CaptionPlan.Installed || plan is CaptionPlan.Segmented) "Stream sample" else "Stream three languages")
+            Text(if (plan is CaptionPlan.Package) "Stream sample" else "Stream three languages")
         }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
             Text("Start continuous captions")

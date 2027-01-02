@@ -131,24 +131,22 @@ extension TransducerCapability {
 enum TransducerCaptions {
   typealias Update = @MainActor @Sendable (String, String) -> Void
 
-  static func run(_ path: URL, entry: String?, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
+  static func run(_ model: Model, entry: String?, profile: TransducerCapability, audio: [Float]?,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
-    try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
-      guard let profile = model.transducerCapability(entry: entry), profile.supportsCaptions else {
-        throw LabError("Select one 16 kHz transducer with window and flush up to 32000 samples.")
-      }
-      let recognizer = try await model.prepareTransducer(entry: entry)
-      try await SpeechStream.input(audio, ready: ready) { blocks, rate in
-        let source = CaptionSource(blocks: blocks, rate: rate)
-        try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
-                                       lineBreakAfter: 30) { steps in
-          var timing = CaptionTiming(hop: .seconds(Double(profile.hop) / Double(profile.sampleRate)))
-          var text = ""
-          for try await step in steps {
-            text = String((text + step.delta).suffix(1600))
-            if !step.flushing { timing.record(step.elapsed) }
-            if !step.flushing || !step.delta.isEmpty { await update(text, timing.summary) }
-          }
+    guard profile.supportsCaptions else {
+      throw LabError("Select a 16 kHz transducer with window and flush up to 32000 samples.")
+    }
+    let recognizer = try await model.prepareTransducer(entry: entry)
+    try await SpeechStream.input(audio, ready: ready) { blocks, rate in
+      let source = CaptionSource(blocks: blocks, rate: rate)
+      try await recognizer.withSteps(source, sampleRate: 16000, maxWindowSamples: 32000,
+                                     lineBreakAfter: 30) { steps in
+        var timing = CaptionTiming(hop: .seconds(Double(profile.hop) / Double(profile.sampleRate)))
+        var text = ""
+        for try await step in steps {
+          text = String((text + step.delta).suffix(1600))
+          if !step.flushing { timing.record(step.elapsed) }
+          if !step.flushing || !step.delta.isEmpty { await update(text, timing.summary) }
         }
       }
     }
@@ -200,8 +198,8 @@ enum Starling {
     } : nil
     let folder = try Starling.stage(files)
     defer { try? FileManager.default.removeItem(at: folder) }
-    try await TransducerCaptions.run(folder, entry: nil, limit: 300_000_000, admission: admission,
-                                    audio: audio, ready: ready, update: update)
+    try await LiveCaptions.run(folder, entry: nil, limit: 300_000_000, admission: admission,
+                                    audio: audio, timeline: { _ in }, ready: ready, update: update)
   }
 
   static func stage(_ files: [(URL, String)]) throws -> URL {
@@ -281,16 +279,12 @@ struct CaptionLab: View {
           }, ready: ready, update: update)
         case .starling(let selection, let root):
           try await Starling.run(selection, root: root, admission: admission, sample: sample, ready: ready, update: update)
-        case .segmented(let resolve, let entry, let limit):
+        case .segmented(let resolve, let entry, let limit), .installed(let resolve, let entry, let limit):
           let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
-          try await UtteranceCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
-                                          audio: audio, timeline: { lines in
+          try await LiveCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
+                                     audio: audio, timeline: { lines in
             if !Task.isCancelled && phase == .active { stamps = lines }
           }, ready: ready, update: update)
-        case .installed(let resolve, let entry, let limit):
-          let audio = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
-          try await TransducerCaptions.run(try await resolve(), entry: entry, limit: limit, admission: admission,
-                                          audio: audio, ready: ready, update: update)
         }
         try Task.checkCancellation()
         status = text.isEmpty ? "No speech detected" : "Captions complete"
