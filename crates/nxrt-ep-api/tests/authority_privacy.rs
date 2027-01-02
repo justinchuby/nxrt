@@ -283,7 +283,7 @@ fn public_api_contains_no_authority_or_finalization_proof_surface() {
         assert!(!source.contains("ExecutorArtifactFinalizationOutcome"));
         assert!(!source.contains("finalize_executor_artifacts"));
     }
-    assert!(provider.contains("This constructs data, not authority"));
+    assert!(provider.contains("The returned value is untrusted policy data"));
     assert!(provider.contains("This method supplies data only"));
     assert!(provider.contains("fn inspect_executor_artifacts("));
     assert!(artifacts.contains("struct ExecutorArtifactConfig"));

@@ -78,6 +78,8 @@ const SLICE: u32 = 16;
 const RMS: u32 = 17;
 const SMALL_ATTENTION: u32 = 18;
 const RECORD_WORDS: usize = 15;
+// Source-only marker, expanded to existing Sigmoid and Mul wire records.
+const SWISH: u32 = u32::MAX;
 
 const FP32_REGION_INPUT: u32 = 0;
 const I64_CAST_REGION_INPUT: u32 = 1;
@@ -133,6 +135,7 @@ pub(super) fn is_region(node: &Node, opset: u64) -> bool {
 struct Instruction {
     op: u32,
     first_operand: usize,
+    bias: bool,
     output: [i32; 4],
     geometry: [i32; 8],
 }
@@ -141,6 +144,8 @@ impl Instruction {
     fn arity(&self) -> usize {
         if self.op == COMPARE_SELECT_CODE {
             4
+        } else if self.op == 42 {
+            2 + usize::from(self.bias)
         } else if self.op <= 3 || matches!(self.op, MATMUL | CONCAT | SUB_CODE) {
             2
         } else {
@@ -198,6 +203,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             return Some(Instruction {
                 op: COMPARE_SELECT_CODE,
                 first_operand: 0,
+                bias: false,
                 output: geometry,
                 geometry: [0; 8],
             });
@@ -218,6 +224,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return (mask == 1 << 3 && physical == input && reduced == output).then_some(Instruction {
             op: MEAN,
             first_operand: 0,
+            bias: false,
             output: geometry,
             geometry: [0; 8],
         });
@@ -233,6 +240,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return (layout.output_shape(&input, &values)? == output).then_some(Instruction {
             op: RESHAPE,
             first_operand: 0,
+            bias: false,
             output: geometry,
             geometry: [0; 8],
         });
@@ -252,6 +260,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             Instruction {
                 op: EXPAND,
                 first_operand: 0,
+                bias: false,
                 output: geometry,
                 geometry: [0; 8],
             },
@@ -295,6 +304,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return Some(Instruction {
             op: SLICE,
             first_operand: 0,
+            bias: false,
             output: geometry,
             geometry: parameters,
         });
@@ -303,6 +313,29 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         .input_values()
         .map(fp32_shape)
         .collect::<Option<Vec<_>>>()?;
+    if super::elementwise::swish_alpha(node, opset) == Some(1.0)
+        && inputs.as_slice() == [output.clone()]
+    {
+        return Some(Instruction {
+            op: SWISH,
+            first_operand: 0,
+            bias: false,
+            output: geometry,
+            geometry: [0; 8],
+        });
+    }
+    // A 2D NCHW convolution already has the region's four physical axes.
+    // Reuse the standalone decoder and emitter, including groups and padding.
+    if node.op_type == "Conv" && inputs.first()?.len() == 4 {
+        let conv = Conv2d::new(node, opset, &inputs)?;
+        return (conv.output == output).then_some(Instruction {
+            op: 42,
+            first_operand: 0,
+            bias: inputs.len() == 3,
+            output: conv.output_bhwc,
+            geometry: conv.geometry,
+        });
+    }
     if matches!(opcode(node, opset)?, Lowering::Concat) {
         let [left, right] = inputs.as_slice() else {
             return None;
@@ -321,6 +354,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
         return Some(Instruction {
             op,
             first_operand,
+            bias: false,
             output: geometry,
             geometry: [concat.axis, 0, 0, 0, 0, 0, 0, 0],
         });
@@ -338,6 +372,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             (output == expected).then_some(Instruction {
                 op: code,
                 first_operand: 0,
+                bias: false,
                 output: geometry,
                 geometry: [0; 8],
             })
@@ -347,6 +382,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             (output == matrix.output).then_some(Instruction {
                 op: MATMUL,
                 first_operand: 0,
+                bias: false,
                 output: geometry,
                 geometry: [
                     matrix.batch,
@@ -380,6 +416,7 @@ fn instruction(graph: &Graph, node: &Node) -> Option<Instruction> {
             (output == layout.output).then_some(Instruction {
                 op: code,
                 first_operand: 0,
+                bias: false,
                 output: geometry,
                 geometry: parameters,
             })
@@ -548,3 +585,6 @@ mod reduction_tests;
 
 #[cfg(test)]
 mod world_model_spatial_tests;
+
+#[cfg(test)]
+mod conv_region_tests;

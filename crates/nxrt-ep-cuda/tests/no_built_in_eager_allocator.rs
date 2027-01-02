@@ -232,8 +232,8 @@ fn the_scan_can_observe_an_eager_call_site_that_is_known_to_exist() {
     let ep = crate_src("nxrt-ep-cuda");
     let allocs = count(&ep, EAGER_ALLOC);
     assert!(
-        allocs.contains_key("runtime.rs"),
-        "the scanner did not find the known eager site in runtime.rs, so nothing it reports \
+        allocs.contains_key("runtime/allocation.rs"),
+        "the scanner did not find the known eager site in runtime/allocation.rs, so nothing it reports \
          about the absence of other sites means anything: {allocs:?}"
     );
     let memory = crate_src("nxrt-cuda-memory");
@@ -513,7 +513,9 @@ fn the_removal_stays_explained_in_prose_and_the_code_scan_can_tell_the_differenc
 fn the_eager_sites_outside_the_allocator_seam_are_exactly_the_two_disclosed_ones() {
     let ep = crate_src("nxrt-ep-cuda");
     let expected_allocs: BTreeMap<String, usize> =
-        [(String::from("runtime.rs"), 2usize)].into_iter().collect();
+        [(String::from("runtime/allocation.rs"), 2usize)]
+            .into_iter()
+            .collect();
     let expected_frees = expected_allocs.clone();
 
     assert_eq!(

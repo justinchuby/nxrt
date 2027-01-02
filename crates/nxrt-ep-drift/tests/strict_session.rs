@@ -12919,6 +12919,14 @@ fn check_stft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyh
     Ok(())
 }
 
+#[test]
+#[ignore = "requires built Drift plugin and native backend libraries"]
+fn strict_cooperative_fourier_graphs() -> anyhow::Result<()> {
+    let build = strict_test_builder()?;
+    check_dft(&build)?;
+    check_stft(&build)
+}
+
 fn check_dft(build: impl Fn(Graph) -> anyhow::Result<InferenceSession>) -> anyhow::Result<()> {
     for (opset, inverse, onesided, shape, runs) in [
         (17, false, false, [2, 4, 3, 1], &[(1, 4), (1, 5)][..]),
@@ -27942,3 +27950,6 @@ fn strict_arg_reduction_split_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[path = "strict_session/metal_rounding.rs"]
+mod metal_rounding;
