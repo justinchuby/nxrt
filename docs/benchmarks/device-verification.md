@@ -2773,3 +2773,45 @@ Treat the small samples as a check on this continuation.
 | --- | ---: | --- | ---: |
 | 1 / 0.95 / 0 | 68 / 128 | 75ff94247e | 114.10 → 123.96 |
 | 0.7 / 0.8 / 1.5 | 61 / 130 | 1d7b582150 | 99.13 → 106.23 |
+
+### Complete short TopK comparisons inside each SIMD group
+
+Use the same M5 Ultra, CLI, backend and 4K Python prompt as the
+[bitmap comparison](#compact-sparse-attention-keys-with-a-bitmap).
+Compare plugin afbbce09f to the new TopK shader. The sparse Attention
+path selects 512 entries from 1,057 scores. The full 2,048-slot
+bitonic network has 66 comparison stages. Only 21 of these stages
+exchange data at distances of 32 or more. Keep these comparisons
+in threadgroup memory. For shorter distances, exchange ordering keys
+and original indices in registers. Retain the original total order
+and merge the constant suffix after sorting the active prefix.
+
+Repeat the eight-token single-step diagnostic. Dispatch 990 in the
+1,028-node graph had 1,057 input elements. Its median isolated GPU
+time across 28 calls was 61 µs originally and 46 µs with subgroup
+comparisons alone. With 512 threads and a subgroup maximum for the
+prefix length it took 23 µs. These diagnostic timings include the
+cost of submitting dispatches separately. The 512-thread variant
+requires support for that workgroup size and an addressable grid.
+The 128-thread path uses the same ordering and subgroup algorithm.
+
+Disable tracing and repeat the greedy comparison with 128 outputs,
+four warm requests per cell, ordinary first and then adaptive MTP.
+Rerun the previous plugin after the new one. All three runs per path
+returned the same IDs, publication boundaries and acceptance counts.
+The table reports median decode tok/s after the first publication.
+
+| Path | Previous | Subgroup | Previous repeat |
+| --- | ---: | ---: | ---: |
+| Ordinary | 108.47 | 113.81 | 108.88 |
+| BF16 MTP | 129.96 | 133.45 | 129.60 |
+
+Median time to last token was 2,883 ms ordinary and 2,816 ms MTP
+with the new shader. The previous plugin took 2,947 and 2,839 ms
+respectively, then 2,948 and 2,834 ms on repeat.
+
+With the two raw-prompt sampling settings above, seed 42 and two warm
+runs per profile, decode moved from 123.96 to 126.13 tok/s (high)
+and from 106.23 to 106.86 (off). Both matched the previous tokens,
+publication sizes and proposal statistics. The off difference is
+small and its time to last token rose from 3,053 to 3,062 ms.

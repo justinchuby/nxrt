@@ -97,10 +97,13 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
     use std::sync::Arc;
 
     let device = metal_device()?;
-    for (channels, count, pad) in [
+    let cases = [
         (256, 9, 0),
+        (512, 512, 0),
         (1030, 65, 0),
         (1030, 65, 37),
+        (1057, 512, 0),
+        (2048, 2048, 0),
         (4099, 5, 0),
         (32768, 31, 0),
         (65_536, 4, 0),
@@ -108,7 +111,15 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         (65_537, 33, 0),
         (66_000, 17, 123),
         (248077, 30, 0),
-    ] {
+    ];
+    // Exercise both sides of the first subgroup boundary and the
+    // transition to a second 1,024-element block with the same graph.
+    let prefixes = [0, 1, 31, 32, 33, 1024, 1025];
+    for ((channels, count, pad), prefix) in cases
+        .into_iter()
+        .map(|case| (case, None))
+        .chain(prefixes.map(|n| ((1056, 512, 1), Some(n))))
+    {
         let mut samples = vec![0_f32; channels];
         if channels > 256 {
             for (index, score) in samples.iter_mut().enumerate() {
@@ -123,7 +134,10 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
         samples[131] = f32::INFINITY;
         samples[159] = f32::from_bits(0x7fc00003);
         samples[channels - 1] = f32::from_bits(u32::MAX);
-        if pad != 0 {
+        if let Some(n) = prefix {
+            samples[..n].fill(1.0);
+            samples[n..].fill(f32::NEG_INFINITY);
+        } else if pad != 0 {
             samples.fill(f32::NEG_INFINITY);
             samples[5] = f32::from_bits(0xffc00003);
             samples[7] = 1.0;
