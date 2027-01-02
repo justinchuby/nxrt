@@ -749,7 +749,9 @@ final class DownloadTests: XCTestCase {
     }
     let pending = try await store.list()
     XCTAssertEqual(pending.count, 1)
-    let first = Task { try await store.install(pin, companions: [], progress: nil) }
+    // A different encoder may serialize an identical pin differently after a restart.
+    let restored = try HubArtifact(descriptor: Data((" " + json).utf8), maxBytes: 3)
+    let first = Task { try await store.install(restored, companions: [], progress: nil) }
     defer { first.cancel() }
     for _ in 0..<500 {
       if await source.calls == 2 { break }
@@ -890,6 +892,15 @@ final class DownloadTests: XCTestCase {
     _ = try await installer.install(pin)
     let roots = try await ModelStore.shared.roots(in: directory)
     let root = try XCTUnwrap(roots.first)
+    let selection = try HubSelection(pin, maxBytes: HubInstaller.limit)
+    let found = try await selection.findInstallation(in: directory)
+    XCTAssertEqual(found, root)
+    for other in [json.replacingOccurrences(of: digest, with: String(repeating: "0", count: 64)),
+                  json.replacingOccurrences(of: String(repeating: "a", count: 40), with: String(repeating: "b", count: 40))] {
+      let different = try HubSelection(descriptor: Data(other.utf8), maxBytes: HubInstaller.limit)
+      let mismatch = try await different.findInstallation(in: directory)
+      XCTAssertNil(mismatch)
+    }
     let ids = try await HubSelection.withInstalled(in: root, maxBytes: HubInstaller.limit) { paths in
       let model = try await Model.inspect(paths[0], maxLoadBytes: Int(HubInstaller.limit))
       do {

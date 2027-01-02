@@ -137,8 +137,10 @@ class DownloadTest {
             check(HubInstaller(directory).list().single().files.single().descriptor == pin.descriptor)
             val started = CompletableDeferred<Unit>()
             val joined = CompletableDeferred<Unit>()
+            // A different encoder can serialize the same pin differently after restart.
+            val restored = HubArtifact(" " + pin.descriptor, 3)
             val first = async {
-                HubInstaller(directory) { source }.install(pin, emptyList()) { n, _ -> if (n == 1L) started.complete(Unit) }
+                HubInstaller(directory) { source }.install(restored, emptyList()) { n, _ -> if (n == 1L) started.complete(Unit) }
             }
             withTimeout(5000) { started.await() }
             val store = HubInstaller(directory) { source }
@@ -218,6 +220,12 @@ class DownloadTest {
             val installer = HubInstaller(directory) { LocalFileSource("chat.nxrtpackage") { bytes.inputStream() } }
             installer.install(pin)
             val root = ModelStore.roots(directory).single()
+            val selection = HubSelection(pin, maxBytes = limit)
+            check(selection.findInstallation(directory) == root)
+            for (other in listOf(pin.descriptor.replace(digest, "0".repeat(64)),
+                pin.descriptor.replace("a".repeat(40), "b".repeat(40)))) {
+                check(HubSelection(HubArtifact(other, limit), maxBytes = limit).findInstallation(directory) == null)
+            }
             val ids = HubSelection.withInstalled(root, limit) { files ->
                 ai.nxrt.Model.withInspected(files.single().absolutePath, limit) { model ->
                     val choice = model.generationChoices.single()

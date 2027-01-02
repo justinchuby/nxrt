@@ -296,6 +296,11 @@ public struct HubArtifact: Sendable {
     return URL(fileURLWithPath: try result { nxrt_hub_install(json, limit, root, path, $0) })
   }
 
+  // Rust derives the content-addressed basename from the pin's digest.
+  func samePin(as other: HubArtifact) -> Bool {
+    url.absoluteString == other.url.absoluteString && bytes == other.bytes && basename == other.basename
+  }
+
   /// For existence checks and deletion only. Call open before use.
   public func file(in directory: URL) -> URL { directory.appendingPathComponent(basename) }
 

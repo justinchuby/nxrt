@@ -1097,7 +1097,9 @@ model and size first, then choose whether to install it.
    before publishing the file. No drawing is sent to the network.
 2. Tap **Recognize**. A three-pixel-wide vertical stroke centered in the
    28 × 28 grid should give 1. Restart in airplane mode and try another digit.
-   Delete the model to return to the download screen.
+   The same installation appears under **Models**. Removing it from either
+   screen removes it from both. The Swift Hub client may still have a cached
+   copy outside the installed library.
 3. **Models** keeps an offline library of trusted ONNX models.
    **Model limit** starts at 64 MiB. Choose 256, 1024 or 4096 MiB to allow
    larger installs for this screen. The limit includes companion files and
@@ -1279,12 +1281,13 @@ versions. These examples use the public SDK and known graph contracts for
 [KVCache](native/history.onnx.textproto). They do not infer a state mapping
 for an arbitrary import or persist state to disk.
 
-The curated handwriting example loads one tiny, self-contained ONNX file. The descriptor
-is trusted application data. It supplies the revision, hash and typed example's
-port names. The optional Hub SDK can resolve an exact public repository file
-with LFS SHA-256 metadata, or use an app-supplied pin. Transport streams to
-disk. Allow space for the transfer plus a second verified copy during install.
-Store the returned descriptor with your app and call open for offline validation.
+The handwriting example installs a single graph through `HubInstaller`.
+The signed [catalog pin](catalog/mnist.json) gives its revision, size and
+digest. The [workflow document](catalog/workflows/mnist/inference_metadata.json)
+binds its classifier ports. The model counts against the shared library quota.
+Earlier pre-release builds kept a standalone digit file outside the library.
+Reinstall once if the shared library has no matching entry.
+
 The digest checks the bytes against the chosen source. It does not establish
 publisher trust, graph safety or runtime compatibility. Use app-private storage
 and serialize deletion with active readers. Single-file installation does not
@@ -1891,6 +1894,37 @@ Omit the liveHub property to skip the network tests. The app and UI runner must
 be signed with the same debug certificate. The library instrumented test checks
 JNI status, tensor ownership and thread safety separately from Compose.
 
+### Check a public download across process restarts
+
+Use an empty, disposable Playground installation. The handwriting test
+downloads the public MNIST pin and deletes its test installation. On iOS
+select `PlaygroundUITests/PlaygroundUITests/testDigitsDownloadAndRelaunch`.
+The test terminates and launches the app, opens Models and returns to Explore
+for a second prediction. It leaves network conditions unchanged.
+
+On Android, install the debug app and its instrumentation APK on an emulator.
+Set `ANDROID_SERIAL` to that emulator. The first phase leaves a marker with
+the installation ID in the app cache. Stop the app, enable airplane mode
+and turn off Wi-Fi in the emulator. Verify there is no active default network
+before the second phase. Restore the emulator's network after testing.
+
+```sh
+check_digits() {
+  adb shell am instrument -w -e liveHub true -e digitPhase "$1" \
+    -e class 'ai.nxrt.playground.PlaygroundTest#downloadAndRecognize' \
+    ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner
+}
+check_digits install
+adb shell am force-stop ai.nxrt.playground
+# Disconnect the emulator here.
+adb shell dumpsys connectivity | grep 'Active default network'
+check_digits reopen
+```
+
+Check for `OK (1 test)` in both runs. Reopen checks the exact installation,
+the Models entry, prediction 1 from the sample stroke and an empty library
+after confirmed deletion.
+
 ### Streaming speech checks
 
 For Cohere Transcribe 2 Nano, select `PlaygroundUITests/PlaygroundUITests/testCohereCaptions`
@@ -2337,6 +2371,15 @@ HubSelection.withInstalled(root, cap) { files ->
     runModel(files.first())
 }
 ```
+
+To rediscover an installation from trusted pins, use
+`try await selection.findInstallation(in: library)` or
+`selection.findInstallation(library)` on a Kotlin I/O worker. Discovery,
+resuming transfers and joining an active download compare ordered pins by
+immutable URL, byte count and digest. JSON formatting can differ. Discovery
+reads declarations only and skips unrelated or unreadable records. Verify
+the payload under a lease before inference. Use a separate private directory
+for each account.
 
 Here `runModel` is application code that opens the entrypoint and finishes all
 inference before returning. The lease covers verification of every file and

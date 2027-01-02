@@ -633,17 +633,32 @@ class PlaygroundTest {
 
     @Test fun downloadAndRecognize() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
-        tap("Recognize digits")
+        val phase = InstrumentationRegistry.getArguments().getString("digitPhase")
+        require(phase == null || phase == "install" || phase == "reopen")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val marker = File(context.cacheDir, "digit-test-root")
+        fun root() = ai.nxrt.ModelStore.roots(context.noBackupFilesDir).single()
         val download = "Download from Hugging Face"
-        ui.waitUntil(10000) {
-            ui.onAllNodesWithText(download).fetchSemanticsNodes().isNotEmpty() ||
-                ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isNotEmpty()
+        if (phase == "reopen") {
+            check(marker.readText() == root().name)
+            ui.onNodeWithText("Models").performClick()
+            waitForText("Library (1)")
+            waitForText("mnist-12.onnx ·", substring = true)
+            ui.onNodeWithText("Explore").performClick()
         }
-        assumeTrue("Preserve an existing installation", ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isEmpty())
-        ui.onNodeWithText(download).performScrollTo().performClick()
-        waitForText("Recognize", 45000)
-        repeat(2) { pass ->
-            if (pass != 0) ui.activityRule.scenario.recreate()
+        tap("Recognize digits")
+        if (phase != "reopen") {
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText(download).fetchSemanticsNodes().isNotEmpty() ||
+                    ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isNotEmpty()
+            }
+            assumeTrue("Preserve an existing installation", ui.onAllNodesWithText("Delete model").fetchSemanticsNodes().isEmpty())
+            ui.onNodeWithText(download).performScrollTo().performClick()
+            waitForText("Recognize", 45000)
+        }
+        for (pass in 0..1) {
+            if (pass == 0 && phase == "reopen") continue
+            if (pass != 0 && phase == null) ui.activityRule.scenario.recreate()
             waitForText("Recognize")
             val canvas = ui.onNodeWithContentDescription("Handwriting area")
             if (pass == 0) {
@@ -657,9 +672,18 @@ class PlaygroundTest {
             ui.onNodeWithText("Recognize").performScrollTo().performClick()
             waitForText("Prediction  1")
             waitForText("Top predictions")
+            if (phase == "install") {
+                marker.writeText(root().name)
+                return
+            }
         }
         ui.onNodeWithText("Delete model").performScrollTo().performClick()
+        ui.onNodeWithText("Remove download").performClick()
         waitForText(download)
+        if (phase == "reopen") {
+            check(ai.nxrt.ModelStore.roots(context.noBackupFilesDir).isEmpty())
+            check(marker.delete())
+        }
     }
 
     private fun removeExample(download: String) {

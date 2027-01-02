@@ -116,6 +116,10 @@ final class PlaygroundUITests: XCTestCase {
       if pass == 1 {
         app.terminate()
         app.launch()
+        app.tabBars.buttons["Models"].tap()
+        let file = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "mnist-12.onnx ·")).firstMatch
+        XCTAssertTrue(file.waitForExistence(timeout: 8), app.debugDescription)
+        app.tabBars.buttons["Explore"].tap()
         openDigits(app)
       }
       let board = app.descendants(matching: .any)["digitCanvas"]

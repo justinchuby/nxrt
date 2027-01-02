@@ -34,7 +34,7 @@ public struct HubInstaller: Sendable {
 
   private typealias Updates = AsyncThrowingStream<Update, Error>
   private struct Install {
-    let descriptor: Data
+    let selection: HubSelection
     let worker: Task<Void, Never>
     var subscribers: [UUID: Updates.Continuation] = [:]
     var completed: Int64 = 0
@@ -112,7 +112,7 @@ public struct HubInstaller: Sendable {
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)
     let key = root.path
     if let job = Self.jobs[key] {
-      guard job.descriptor == selection.descriptor, !job.subscribers.isEmpty else {
+      guard job.selection.samePins(as: selection), !job.subscribers.isEmpty else {
         throw HubError("Another download plan is active or stopping. Wait for it to finish or resume the saved plan.")
       }
     } else {
@@ -137,7 +137,7 @@ public struct HubInstaller: Sendable {
           finish(key, result: .failure(error))
         }
       }
-      Self.jobs[key] = Install(descriptor: selection.descriptor, worker: worker)
+      Self.jobs[key] = Install(selection: selection, worker: worker)
     }
     let id = UUID()
     let (stream, continuation) = Updates.makeStream(bufferingPolicy: .bufferingNewest(1))
@@ -179,12 +179,11 @@ public struct HubInstaller: Sendable {
 
   private func prepare(_ selection: HubSelection, at stage: URL) throws {
     let fm = FileManager.default
-    let files = selection.files
     var root = stage
     if fm.fileExists(atPath: root.path) {
       let flags = try root.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
       guard flags.isDirectory == true, flags.isSymbolicLink != true,
-            let saved = try? read(root), saved.files.map(\.descriptor) == files.map(\.descriptor) else {
+            let saved = try? read(root), saved.samePins(as: selection) else {
         throw HubError("Different or unreadable download plan. Resume or discard the saved download first.")
       }
     } else {

@@ -67,6 +67,22 @@ extension HubSelection {
     return try read(descriptor, maxBytes: maxBytes)
   }
 
+  func samePins(as other: HubSelection) -> Bool {
+    files.elementsEqual(other.files) { $0.samePin(as: $1) }
+  }
+
+  /// Match saved pins without reading weights. Revalidate under a lease before use.
+  /// Pin order matters. The content-addressed filename includes the verified digest.
+  public func findInstallation(in directory: URL) async throws -> URL? {
+    guard FileManager.default.fileExists(atPath: directory.path) else { return nil }
+    for root in try await ModelStore.shared.roots(in: directory) {
+      try Task.checkCancellation()
+      guard let saved = try? Self.installed(in: root, maxBytes: bytes) else { continue }
+      if samePins(as: saved) { return root }
+    }
+    return nil
+  }
+
   /// Verify every file under a store lease. Close readers before returning.
   public static func withInstalled<T: Sendable>(in root: URL, maxBytes: UInt64,
       _ operation: @isolated(any) @Sendable ([URL]) async throws -> T) async throws -> T {

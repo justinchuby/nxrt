@@ -16,15 +16,15 @@ class DigitModelTest {
 
     private fun entry(): DigitModel {
         val json = File("../../catalog/mnist.json").readText()
-        return DigitModel(JSONObject(json), temp.root)
+        return DigitModel(JSONObject(json))
     }
 
     @Test fun invalidLocalFileIsRejected() {
         assumeNotNull(System.getenv("NXRT_MNIST_MODEL"))
         val model = entry()
-        assertThrows(NxrtException::class.java) { model.checkLocal() }
-        model.file.writeBytes(ByteArray(model.bytes))
-        assertThrows(NxrtException::class.java) { model.checkLocal() }
+        assertThrows(NxrtException::class.java) { model.artifact.open(temp.root) }
+        model.artifact.file(temp.root).writeBytes(ByteArray(model.bytes))
+        assertThrows(NxrtException::class.java) { model.artifact.open(temp.root) }
     }
 
     @Test fun classifyOfflineStroke() {
@@ -34,7 +34,7 @@ class DigitModelTest {
         if (source == "download") {
             val resolved = HubArtifact.resolve(model.repository, model.filename, model.bytes.toLong(), model.revision)
             assertEquals(model.artifact.url.toString(), resolved.url.toString())
-            assertEquals(model.file, resolved.file(temp.root))
+            assertEquals(model.artifact.file(temp.root), resolved.file(temp.root))
             val cache = temp.newFolder("resume")
             val installed = resolved.download(temp.root, cache)
             val partial = checkNotNull(cache.listFiles()).single()
@@ -54,7 +54,7 @@ class DigitModelTest {
         } else model.artifact.install(File(requireNotNull(source)), temp.root)
         val pixels = FloatArray(784)
         for (y in 4..23) for (x in 13..15) pixels[28 * y + x] = 1f
-        val ranking = entry().classify(pixels)
+        val ranking = entry().classify(pixels, temp.root)
         assertEquals(1L, ranking.indices.first())
         assertEquals((0L..9L).toSet(), ranking.indices.toSet())
         assertEquals(1f, ranking.probabilities.sum(), 0.00001f)
