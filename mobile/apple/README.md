@@ -302,6 +302,15 @@ The same grant works with `InvocationSession.load`. Omit it for standalone
 use. [Admission and lifetime](../native/README.md#optional-host-admission)
 describe what can still finish after a pause.
 
+## Workflow model lifetime
+
+Use [`Model.withInspected`](../README.md#inspect-a-local-model-and-run-independent-calls)
+for a local workflow directory or package. You can inspect descriptors, prepare
+multiple entries and consume their streams in one scope. The SDK waits for
+native teardown before returning or propagating an error. A retained prepared
+handle is closed when the scope ends. Use `Model.inspect` and await `close()`
+yourself for a longer-lived owner, such as a camera session across UI actions.
+
 ## Optional streaming text generation
 
 Use `./check-swift.sh --workflow` to test the extracted SDK and a separate

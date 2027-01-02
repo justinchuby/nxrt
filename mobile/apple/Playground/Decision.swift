@@ -116,16 +116,10 @@ struct ClaimLab: View {
       let input = premise
       start {
         result = ""
-        let owner = try await Model.inspect(try await open(), maxLoadBytes: limit, admission: admission)
-        let answer: String
-        do {
+        let answer = try await Model.withInspected(open(), maxLoadBytes: limit, admission: admission) { owner in
           let scorer = try await owner.prepareEntailment(entry: entry)
-          answer = try await score(scorer, input, options)
-        } catch {
-          await owner.close()
-          throw error
+          return try await score(scorer, input, options)
         }
-        await owner.close()
         try Task.checkCancellation()
         if phase != .background && input == premise && options == claims { result = answer }
       }

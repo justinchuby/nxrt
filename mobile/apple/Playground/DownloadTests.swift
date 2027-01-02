@@ -274,7 +274,13 @@ final class DownloadTests: XCTestCase {
     let text = try ["input_ids": ids([1, 2, 3]), "attention_mask": ids([1, 1, 1])]
     var pair = text
     pair["token_type_ids"] = try ids([0, 0, 1])
-    let logits = try await run("mnli", pair, "logits")
+    let inputs = pair
+    let logits = try await Stage.withModel("mnli", root.appendingPathComponent("mnli.onnx"), admission: host,
+                                          sidecar: (root.appendingPathComponent("pair.json"), "pair.json")) { model in
+      let output = try await model.prepareTensors().run(inputs, outputs: ["logits"])
+      return try XCTUnwrap(output["logits"])
+    }
+    XCTAssertTrue(try logits.floats().allSatisfy(\.isFinite))
     XCTAssertEqual(logits.shape, [1, 3])
     let voice = root.appendingPathComponent("mms.onnx")
     let vocabulary = root.appendingPathComponent("vocab.json")

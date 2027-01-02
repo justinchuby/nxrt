@@ -49,8 +49,7 @@ enum UtteranceCaptions {
   static func run(_ path: URL, entry: String, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   timeline: @MainActor @Sendable (String) -> Void, ready: SpeechStream.Ready,
                   update: @MainActor @Sendable (String, String) -> Void) async throws {
-    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
-    do {
+    try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
       let (speech, segment) = try await model.prepareUtterances(entry: entry, sampleRate: 16000, maxSamples: 960000)
       try await SpeechStream.input(audio, ready: ready, capacity: 192) { blocks, rate in
         let source = CaptionSource(blocks: blocks, rate: rate)
@@ -70,10 +69,6 @@ enum UtteranceCaptions {
           await update(value, (event.final ? "Final" : "Draft") + " · Compute RTF " + ratio)
         }
       }
-    } catch {
-      await model.close()
-      throw error
     }
-    await model.close()
   }
 }

@@ -57,14 +57,7 @@ extension Model {
     _ body: (Model) async throws -> Value
   ) async throws -> Value {
     let model = try await openDecoder(url)
-    do {
-      let value = try await body(model)
-      await model.close()
-      return value
-    } catch {
-      await model.close()
-      throw error
-    }
+    return try await model.withLifetime(isolation: isolation, body)
   }
 
   /// Cold sequence. Each iterator starts an independent turn at its first next().

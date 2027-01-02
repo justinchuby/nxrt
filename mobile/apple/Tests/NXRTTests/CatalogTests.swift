@@ -69,7 +69,7 @@ func runCatalogStages() async throws {
     let files = try FileManager.default.contentsOfDirectory(at: folder, includingPropertiesForKeys: nil)
     let graph = try #require(files.first { ["onnx", "textproto"].contains($0.pathExtension) })
     return try await Stage.load(name, graph, execution: execution,
-                                externalData: files.first { $0.lastPathComponent.hasSuffix("_data") }.map { ($0, $0.lastPathComponent) },
+                                externalData: files.first { $0.lastPathComponent.hasSuffix("_data") || ["vocab.json", "pair.json"].contains($0.lastPathComponent) }.map { ($0, $0.lastPathComponent) },
                                 metadataRoot: workflowDocuments)
   }
   func run(_ name: String, _ outputs: [String], _ inputs: [String: Tensor], execution: Stage.Execution = .tensors) async throws -> [String: Tensor] {

@@ -133,8 +133,7 @@ enum TransducerCaptions {
 
   static func run(_ path: URL, entry: String?, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   ready: SpeechStream.Ready, update: @escaping Update) async throws {
-    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
-    do {
+    try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in
       let matches = model.descriptors.filter { entry == nil || $0.entry == entry }.compactMap(\.transducer)
       guard matches.count == 1, let profile = matches.first, profile.supportsCaptions else {
         throw LabError("Select one 16 kHz transducer with window and flush up to 32000 samples.")
@@ -153,11 +152,7 @@ enum TransducerCaptions {
           }
         }
       }
-    } catch {
-      await model.close()
-      throw error
     }
-    await model.close()
   }
 
 }
@@ -184,8 +179,8 @@ enum Starling {
 }
 
 struct CaptionLab: View {
-  static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: HubInstaller.ceiling)
-  static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
+  nonisolated static let nano = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("cohere.json")), maxBytes: HubInstaller.ceiling)
+  nonisolated static let pins = try? HubSelection(descriptor: Data(contentsOf: Speech.resource("starling.json")), maxBytes: HubInstaller.ceiling)
   let plan: CaptionPlan
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
