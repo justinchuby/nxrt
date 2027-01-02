@@ -2224,6 +2224,40 @@ switches to the seeded sampling interface and runs again before deletion.
 On iOS, `testStories` exercises both interfaces in one launch with the
 network available.
 
+### Reopen a local generation package after process termination
+
+Playground keeps the installed package. Chat history, drafts and decoder
+state are temporary. Reopening starts a fresh conversation. Applications
+that require continuity must retain and resubmit their own history.
+
+Use an empty simulator or emulator. The test installs the bundled chat
+example, generates a reply, then leaves an unsent draft. After relaunch
+it reopens the installation, checks that there is no previous turn and
+the empty input cannot start generation, repeats the first turn, runs
+raw completion and deletes the example. On iOS run
+`PlaygroundUITests/PlaygroundUITests/testPackagedGeneration`. The test
+terminates the app and waits for it to stop before launching it again.
+
+On Android set `ANDROID_SERIAL` to a disposable emulator. For an offline
+check, disconnect it as above before both phases and restore connectivity
+afterward. The test marker contains only the test process ID and the
+installation directory name. Reopen requires a different process and
+the same installation.
+
+```sh
+check_generation() {
+  adb shell am instrument -w -e generationPhase "$1" \
+    -e class 'ai.nxrt.playground.PlaygroundTest#packagedGeneration' \
+    ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner
+}
+check_generation install
+adb shell am force-stop ai.nxrt.playground
+check_generation reopen
+```
+
+Check that each phase reports `OK (1 test)` without skips. Running without
+`generationPhase` retains the single-process chat and raw completion test.
+
 ### Check companion selection across Models and Explore
 
 On a fresh installation, run iOS `testStoryCompanions` or Android

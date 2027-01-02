@@ -1555,7 +1555,7 @@ private struct PackageGeneration: View {
           clearConversation()
         }))
       }
-      Text(chat ? "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+      Text(chat ? "Each turn sends the full conversation. Switching modes, backgrounding or restarting clears this chat. The model stays installed."
         : "Enter a formatted prompt for this decoder.").font(.footnote)
       if !history.isEmpty {
         Button("Clear conversation") { clearConversation() }

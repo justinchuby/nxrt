@@ -1799,14 +1799,28 @@ class PlaygroundTest {
     }
 
     @Test fun packagedGeneration() {
+        val phase = InstrumentationRegistry.getArguments().getString("generationPhase")
+        require(phase == null || phase == "install" || phase == "reopen")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val marker = File(context.cacheDir, "generation-test-owner")
+        fun installation() = ai.nxrt.ModelStore.roots(context.noBackupFilesDir).single().name
+        val pid = android.os.Process.myPid()
+        if (phase == "reopen") {
+            val saved = marker.readLines()
+            check(saved.size == 2 && saved[0].toInt() != pid && saved[1] == installation()) {
+                "Reopen the same installation in a new process."
+            }
+        }
         ui.onNodeWithText("Models").performClick()
         val add = "Add text generation example"
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
                 ui.onAllNodesWithText(add).fetchSemanticsNodes().isNotEmpty()
         }
-        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
-        ui.onNodeWithText(add).performScrollTo().performClick()
+        if (phase != "reopen") {
+            assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+            ui.onNodeWithText(add).performScrollTo().performClick()
+        }
         waitForText("Inspect model")
         ui.onNodeWithText("Generate up to 128 tokens").assertDoesNotExist()
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
@@ -1841,8 +1855,20 @@ class PlaygroundTest {
             input.assertTextContains(text)
         }
         ui.onNodeWithText("Text generation · reply").assertExists()
+        if (phase == "reopen") {
+            ui.onNodeWithText("Generate up to 128 tokens").assertIsNotEnabled()
+            ui.onNodeWithText("Clear conversation").assertDoesNotExist()
+            ui.onNodeWithTag("turn-1").assertDoesNotExist()
+            ui.onNodeWithTag("generation-status").assertDoesNotExist()
+            ui.onNodeWithText("Logical feedback", substring = true).assertDoesNotExist()
+        }
         setPrompt("hello")
         generate("turn-1", "reply", 2)
+        if (phase == "install") {
+            setPrompt("unsent")
+            marker.writeText("$pid\n${installation()}")
+            return
+        }
         setPrompt("hello hello")
         generate("turn-3", "reply", 2)
         ui.onNodeWithText("Clear conversation").performScrollTo().performClick()
@@ -1856,6 +1882,7 @@ class PlaygroundTest {
         generate("generation-output", "reply", 2)
         ui.onNodeWithText("Logical feedback · 4 rows · 16 B", substring = true).assertExists()
         removeExample(add)
+        if (phase == "reopen") check(marker.delete())
     }
 
     @Test fun resumePackageAfterRecreation() {

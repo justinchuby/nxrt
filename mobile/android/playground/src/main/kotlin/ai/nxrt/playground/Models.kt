@@ -1460,7 +1460,7 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice, limit: Long
         Checkbox(checked = chat, enabled = idle, onCheckedChange = null)
         Text("Use chat template")
     }
-    Text(if (chat) "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+    Text(if (chat) "Each turn sends the full conversation. Switching modes, backgrounding or restarting clears this chat. The model stays installed."
         else "Enter a formatted prompt for this decoder.")
     if (history.isNotEmpty()) {
         TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
