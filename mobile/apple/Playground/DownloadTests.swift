@@ -102,6 +102,10 @@ final class DownloadTests: XCTestCase {
     for (ticket, team) in [(billingTicket, "Billing"), ("My computer crashes when I open the app.", "Technical")] {
       let lines = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer wants a refund.")
       XCTAssertEqual(lines.first, "Suggested team · " + team)
+      XCTAssertTrue(lines[1].hasPrefix(team + " "))
+      XCTAssertEqual(lines[1].components(separatedBy: " · ").count, 3)
+      let changed = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer is happy.")
+      XCTAssertEqual(Array(changed.prefix(2)), Array(lines.prefix(2)))
     }
     do {
       _ = try await decision.analyze(root: root, admission: host, ticket: String(repeating: "word ", count: 128), claim: "test")

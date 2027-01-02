@@ -9,7 +9,6 @@ import androidx.lifecycle.Lifecycle
 import androidx.lifecycle.LifecycleEventObserver
 import java.io.File
 import java.util.Locale
-import kotlin.math.exp
 import kotlinx.coroutines.*
 
 internal const val billingTicket = "I was charged twice. Please refund my money today."
@@ -22,34 +21,25 @@ internal class Decision(context: Context) {
     val model = context.pin("mnli.json")
     val tokenizer = context.pin("mnli_tokenizer.json")
 
-    private fun softmax(values: List<Double>): List<Double> {
-        val max = values.max()
-        val weights = values.map { exp(it - max) }
-        val sum = weights.sum()
-        return weights.map { it / sum }
-    }
-
     suspend fun analyze(root: File, host: ConcurrencyLimiter, ticket: String, claim: String): List<String> =
         withContext(Dispatchers.IO) {
             require(listOf(ticket, claim).all { it.isNotBlank() && it.toByteArray().size <= 1024 }) {
                 "Enter a ticket and a claim, each up to 1024 bytes."
             }
             val hypotheses = listOf("This is about a payment.", "This is about a software problem.",
-                "This is about sales.", claim)
+                "This is about sales.")
             Stage.withModel("mnli", model.open(root), 32_000_000, host, tokenizer.open(root) to "pair.json") { packageModel ->
                 val scorer = packageModel.prepareEntailment()
-                val rows = hypotheses.map { text ->
-                    ensureActive()
-                    scorer.compare(ticket, text)
-                }
+                val routes = scorer.rank(ticket, hypotheses)
+                ensureActive()
+                val support = scorer.compare(ticket, claim)
                 ensureActive()
                 val names = listOf("Billing", "Technical", "Sales")
-                val routes = softmax(rows.take(3).map { it.entailmentLogit.toDouble() })
-                val support = rows.last()
+                val teams = routes.indices.map { names[it.toInt()] }
                 fun pct(p: Double) = String.format(Locale.ROOT, "%.1f%%", p * 100)
                 val score = String.format(Locale.ROOT, "%+.2f", support.entailment - support.contradiction)
-                listOf("Suggested team · " + names[routes.indices.maxBy { routes[it] }],
-                    names.indices.joinToString(" · ") { names[it] + " " + pct(routes[it]) },
+                listOf("Suggested team · " + teams.first(),
+                    teams.indices.joinToString(" · ") { teams[it] + " " + pct(routes.probabilities[it].toDouble()) },
                     "Claim support · $score",
                     "Supports ${pct(support.entailment.toDouble())} · Neutral ${pct(support.neutral.toDouble())} · Contradicts ${pct(support.contradiction.toDouble())}")
             }

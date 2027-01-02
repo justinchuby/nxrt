@@ -129,6 +129,10 @@ class PlaygroundTest {
                 for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
                     val lines = decision.analyze(root, host, ticket, "The customer wants a refund.")
                     assertEquals("Suggested team · $team", lines.first())
+                    assertTrue(lines[1].startsWith("$team "))
+                    assertEquals(3, lines[1].split(" · ").size)
+                    val changed = decision.analyze(root, host, ticket, "The customer is happy.")
+                    assertEquals(lines.take(2), changed.take(2))
                 }
                 val error = runCatching { decision.analyze(root, host, "word ".repeat(128), "test") }.exceptionOrNull()
                 assertTrue(error.toString(), error?.message?.contains("128") == true)

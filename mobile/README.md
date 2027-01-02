@@ -282,6 +282,32 @@ lineage and closed flag. If no decision was available, discard the local
 preview and reopen the model. Journal limits cover the complete transaction
 even when a consumer releases every queue slot immediately.
 
+## Rank alternative hypotheses
+
+For a prepared [entailment program](catalog/workflows/mnli/inference_metadata.json),
+supply one premise and a nonempty list of alternatives. A separate claim can
+be evaluated on the same model without changing the ranking.
+
+```swift
+let scorer = try await model.prepareEntailment()
+let ranking = try await scorer.rank(premise: ticket, hypotheses: alternatives)
+let support = try await scorer.compare(premise: ticket, hypothesis: claim)
+```
+
+```kotlin
+val scorer = model.prepareEntailment()
+val ranking = scorer.rank(ticket, alternatives)
+val support = scorer.compare(ticket, claim)
+```
+
+Both bindings check cancellation between comparisons. Rust applies softmax
+across raw entailment logits and returns aligned class indices and relative
+weights, highest first. Equal scores retain input order. These weights always
+select a best alternative, even when none is supported. Use `compare` for
+the support, neutrality and contradiction of a single claim. Dynamic callers
+can reuse previous pair results by passing `entailment_logits` as one float32
+vector to the entailment driver and requesting `indices` and `probabilities`.
+
 ## Classify one example
 
 [Handwriting](catalog/workflows/mnist/inference_metadata.json) and

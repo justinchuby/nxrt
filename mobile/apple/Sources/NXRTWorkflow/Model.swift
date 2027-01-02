@@ -291,7 +291,7 @@ public struct ClassificationModel: Sendable {
   /// Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels.
   public func classifyImage(_ rgb: Tensor) async throws -> (canvas: Tensor, labels: [String], ranking: Classification) {
     let result = try await tensors.run(["input": rgb], outputs: ["indices", "probabilities", "labels", "canvas"])
-    let ranking = try decode(result)
+    let ranking = try Self.decode(result)
     guard let canvas = result["canvas"], let data = result["labels"]?.bytes,
           let text = String(data: data, encoding: .utf8) else {
       throw NXRTError("Expected an RGB canvas and UTF-8 labels. Check the image classification contract.")
@@ -303,10 +303,10 @@ public struct ClassificationModel: Sendable {
 
   public func classify(_ input: Tensor) async throws -> Classification {
     let result = try await tensors.run(["input": input], outputs: ["indices", "probabilities"])
-    return try decode(result)
+    return try Self.decode(result)
   }
 
-  private func decode(_ result: [String: Tensor]) throws -> Classification {
+  fileprivate static func decode(_ result: [String: Tensor]) throws -> Classification {
     guard let indices = try result["indices"]?.int64s(), let probabilities = try result["probabilities"]?.floats(),
           !indices.isEmpty, indices.count == probabilities.count else {
       throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
@@ -455,6 +455,22 @@ public struct Entailment: Sendable {
 
 public struct EntailmentModel: Sendable {
   fileprivate let tensors: TensorModel
+
+  /// Relative weights across alternatives, in descending order. Indices refer
+  /// to the original hypotheses. Use compare for an independent claim.
+  public func rank(premise: String, hypotheses: [String]) async throws -> Classification {
+    guard !hypotheses.isEmpty else { throw NXRTError("Provide at least one hypothesis to rank.") }
+    var logits: [Float] = []
+    for hypothesis in hypotheses {
+      try Task.checkCancellation()
+      let row = try await compare(premise: premise, hypothesis: hypothesis)
+      logits.append(row.entailmentLogit)
+    }
+    try Task.checkCancellation()
+    let input = Tensor(logits, shape: [Int64(logits.count)])
+    let result = try await tensors.run(["entailment_logits": input], outputs: ["indices", "probabilities"])
+    return try ClassificationModel.decode(result)
+  }
 
   public func compare(premise: String, hypothesis: String) async throws -> Entailment {
     func text(_ value: String) -> Tensor {

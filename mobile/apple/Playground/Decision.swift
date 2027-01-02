@@ -23,36 +23,25 @@ struct Decision: Sendable {
     return try? Decision(model: pin("mnli"), tokenizer: pin("mnli_tokenizer"))
   }()
 
-  private func softmax(_ values: [Double]) -> [Double] {
-    let peak = values.max() ?? 0
-    let weights = values.map { exp($0 - peak) }
-    let sum = weights.reduce(0, +)
-    return weights.map { $0 / sum }
-  }
-
   func analyze(root: URL, admission: ConcurrencyLimiter, ticket: String, claim: String) async throws -> [String] {
     guard [ticket, claim].allSatisfy({ $0.utf8.count <= 1024 && !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     else { throw LabError("Enter a ticket and a claim, each up to 1024 bytes.") }
-    let hypotheses = ["This is about a payment.", "This is about a software problem.", "This is about sales.", claim]
-    let rows = try await Stage.withModel("mnli", model.open(in: root), maxLoadBytes: 32_000_000,
+    let hypotheses = ["This is about a payment.", "This is about a software problem.", "This is about sales."]
+    let (routes, support) = try await Stage.withModel("mnli", model.open(in: root), maxLoadBytes: 32_000_000,
                                          admission: admission, sidecar: (tokenizer.open(in: root), "pair.json")) { package in
       let scorer = try await package.prepareEntailment()
-      var rows: [Entailment] = []
-      for text in hypotheses {
-        try Task.checkCancellation()
-        rows.append(try await scorer.compare(premise: ticket, hypothesis: text))
-      }
-      return rows
+      let routes = try await scorer.rank(premise: ticket, hypotheses: hypotheses)
+      try Task.checkCancellation()
+      let support = try await scorer.compare(premise: ticket, hypothesis: claim)
+      return (routes, support)
     }
     try Task.checkCancellation()
     let names = ["Billing", "Technical", "Sales"]
-    let routes = softmax(rows.prefix(3).map { Double($0.entailmentLogit) })
-    let winner = routes.indices.max { routes[$0] < routes[$1] } ?? 0
-    let support = rows[3]
+    let teams = routes.indices.map { names[Int($0)] }
     func pct(_ p: Double) -> String { String(format: "%.1f%%", p * 100) }
     return [
-      "Suggested team · " + names[winner],
-      names.indices.map { names[$0] + " " + pct(routes[$0]) }.joined(separator: " · "),
+      "Suggested team · " + teams[0],
+      zip(teams, routes.probabilities).map { $0 + " " + pct(Double($1)) }.joined(separator: " · "),
       "Claim support · " + String(format: "%+.2f", Double(support.entailment - support.contradiction)),
       "Supports \(pct(Double(support.entailment))) · Neutral \(pct(Double(support.neutral))) · Contradicts \(pct(Double(support.contradiction)))",
     ]
