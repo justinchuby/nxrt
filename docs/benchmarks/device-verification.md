@@ -1442,3 +1442,35 @@ The measurements use separate processes and a single prompt per mode.
 Ordinary greedy with loop limit two measured 153.20 tok/s before and
 153.12 after, with overlapping interquartile ranges of 152.54–153.29
 and 152.98–153.21. The ordinary runs also matched outputs.
+
+### Combining short mixed projections
+
+For the same M5 Ultra setup, a prototype put the wide Q8_0 and narrow
+half projections into one dispatch for two to four rows. It assigned
+eight subgroups per workgroup, with each subgroup computing one Q8_0
+slice or the entire group reducing one half slice. The three-row
+verification graph dropped from 1,283 to 1,253 dispatches.
+
+| Profile | MTP cap | Function tok/s before → after | Faster seeds |
+| --- | ---: | ---: | ---: |
+| Thinking | 2 | 146.14 → 146.75 | 10/12 |
+| Thinking | 3 | 148.04 → 147.38 | 0/12 |
+| Non-thinking | 2 | 141.52 → 141.23 | 6/12 |
+| Non-thinking | 3 | 132.50 → 131.43 | 0/12 |
+
+All 48 paired chat runs reproduced token IDs, publication boundaries
+and speculative counters. Greedy cap three measured 186.11 versus
+186.47 tok/s with overlapping interquartile ranges. The cap-three
+regressions in both chat modes rule out adopting the fusion on this
+evidence. Each configuration was measured in a separate process.
+
+Repeat the six-token GPU timing check in baseline, fused, fused,
+baseline order. The 48 warm three-row calls per process measured
+9.415, 9.409, 9.377 and 9.413 ms at the median. The first pair
+differed by just six microseconds. The dispatch reduction gave little
+benefit even for that isolated workload.
+
+Two other ordinary greedy variants also stayed out. Removing a
+single-row projection barrier gave 153.26 tok/s versus 153.12 with
+overlapping interquartile ranges. Giving four subgroups the work of
+eight in the expert down projection measured 152.75 tok/s.
