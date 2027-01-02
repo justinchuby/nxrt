@@ -8,6 +8,8 @@ import kotlinx.coroutines.awaitCancellation
 import kotlinx.coroutines.coroutineScope
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.flow
+import kotlinx.coroutines.flow.flowOf
+import kotlinx.coroutines.flow.singleOrNull
 import kotlinx.coroutines.flow.single
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -61,6 +63,16 @@ data class StreamMetrics(
  * the whole context, which can overlap the preceding window.
  */
 class SpeechModel internal constructor(private val live: () -> Long) {
+    /** Re-decode a growing clip on its source clock. Only finals request alignment. */
+    suspend fun caption(event: Utterances.Event, language: String? = null, mode: String? = null): CaptionWindow {
+        val options = SpeechOptions(event.sampleRate, event.maxSamples, origin = event.start,
+            language = language, mode = mode, timing = event.final, queueItems = 1,
+            inputBytes = Math.multiplyExact(event.audio.size, Float.SIZE_BYTES))
+        return checkNotNull(captions(flowOf(event.audio), options).singleOrNull()) {
+            "Expected one caption per utterance. Check the recognizer window and segment limits."
+        }
+    }
+
     fun captions(
         source: Flow<FloatArray>, options: SpeechOptions,
         onMetrics: ((StreamMetrics) -> Unit)? = null

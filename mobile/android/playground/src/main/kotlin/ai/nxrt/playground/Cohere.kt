@@ -6,7 +6,6 @@ import ai.nxrt.Utterances
 import ai.nxrt.CaptionWindow
 import ai.nxrt.Model
 import ai.nxrt.SpeechModel
-import ai.nxrt.SpeechOptions
 import android.content.Context
 import java.io.File
 import java.util.concurrent.Executors
@@ -15,24 +14,21 @@ import kotlin.time.Duration
 import kotlin.time.Duration.Companion.seconds
 import kotlin.time.TimeSource
 import kotlinx.coroutines.*
-import kotlinx.coroutines.flow.flowOf
-import kotlinx.coroutines.flow.single
 
 internal fun captionSegmenter(): Utterances {
-    val policy = checkNotNull(Utterances::class.java.getResourceAsStream("/nanoFeatures/utterances.json")) {
+    val policy = checkNotNull(Utterances::class.java.getResourceAsStream("/nanoFeatures/paired.json")) {
         "Missing bundled utterance policy."
     }.use { it.readBytes() }
     return Utterances(policy, sampleRate = 16000, maxSamples = 240000)
 }
 
 private suspend fun SpeechModel.recognize(event: Utterances.Event): Pair<String, List<String>> {
-    val options = SpeechOptions(16000, 240000, origin = event.start, timing = event.final,
-        queueItems = 1, inputBytes = event.audio.size * Float.SIZE_BYTES)
-    val caption = captions(flowOf(event.audio), options).single()
+    val caption = caption(event)
     check(caption.stop != CaptionWindow.Stop.LENGTH) { "Nano reached its token limit. Try shorter phrases." }
     if (caption.stop == CaptionWindow.Stop.NO_SPEECH) return "" to emptyList()
     fun stamp(sample: Long): String {
-        val cs = sample / 160
+        val rate = caption.sampleRate
+        val cs = sample / rate * 100 + sample % rate * 100 / rate
         return "%02d:%02d.%02d".format(Locale.ROOT, cs/6000, cs/100%60, cs%100)
     }
     return caption.transcript.trim() to caption.units.orEmpty().map {
@@ -82,22 +78,13 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
                         compute += start.elapsedNow()
                         val value = listOf(committed, phrase).filter { it.isNotEmpty() }.joinToString("\n").takeLast(1600)
                         if (event.final) committed = value
-                        val ratio = "%.3f".format(compute / (event.endExclusive / 16000.0).seconds)
+                        val ratio = "%.3f".format(compute / (event.endExclusive.toDouble() / event.sampleRate).seconds)
                         val summary = (if (event.final) "Final" else "Draft") + " · Compute RTF " + ratio
                         withContext(Dispatchers.Main.immediate) { update(value, summary) }
                     }
                     captionSegmenter().use { segment ->
-                        suspend fun push(frame: FloatArray) {
-                            if (frame.size <= segment.packetLimit) {
-                                emit(segment.push(frame))
-                            } else {
-                                for (i in frame.indices step segment.packetLimit) {
-                                    emit(segment.push(frame.copyOfRange(i, minOf(i + segment.packetLimit, frame.size))))
-                                }
-                            }
-                        }
                         if (audio == null) {
-                            microphone(stop, ready, ::captureBlocks).captionQueue(80).collect { push(it) }
+                            microphone(stop, ready, ::captureBlocks).captionQueue(80).collect { segment.consume(it, ::emit) }
                         } else {
                             withContext(Dispatchers.Main.immediate) { ready() }
                             val clock = TimeSource.Monotonic.markNow()
@@ -106,7 +93,7 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
                                 if (stop.isCompleted) break
                                 val end = minOf(i + 1600, pcm.size)
                                 delay(end / 16L - clock.elapsedNow().inWholeMilliseconds)
-                                push(pcm.copyOfRange(i, end))
+                                segment.consume(pcm.copyOfRange(i, end), ::emit)
                             }
                         }
                         emit(segment.finish())

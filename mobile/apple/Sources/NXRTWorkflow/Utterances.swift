@@ -9,11 +9,16 @@ public final class Utterances {
     public let audio: [Float]
     public let start, endExclusive: UInt64
     public let final: Bool
+    public let sampleRate: UInt32
+    fileprivate let maxSamples: Int
   }
 
   private let handle: OpaquePointer
   public let packetLimit: Int
+  public let sampleRate: UInt32
+  private let maxSamples: Int
 
+  /// Accept a standalone policy or the workflow metadata with a paired recognizer.
   public init(policy: Data, sampleRate: UInt32, maxSamples: Int) throws {
     guard maxSamples > 0 else { throw NXRTError("Choose a positive utterance sample limit.") }
     var result: OpaquePointer?
@@ -23,6 +28,8 @@ public final class Utterances {
                                        sampleRate, maxSamples, &limit, &result), "Opening utterance stream")
     }
     guard let result else { throw NXRTError("Missing utterance stream. Check the policy.") }
+    self.sampleRate = sampleRate
+    self.maxSamples = maxSamples
     handle = result
     packetLimit = limit
   }
@@ -30,6 +37,15 @@ public final class Utterances {
   public func push(_ samples: [Float]) throws -> Event? {
     guard !samples.isEmpty else { throw NXRTError("Supply PCM samples or call finish.") }
     return try read(samples)
+  }
+
+  /// Split an arbitrary capture block and await each draft or final before advancing.
+  public func consume(_ samples: [Float], emit: (Event) async throws -> Void) async throws {
+    for i in stride(from: 0, to: samples.count, by: packetLimit) {
+      try Task.checkCancellation()
+      let end = i + min(packetLimit, samples.count - i)
+      if let event = try push(Array(samples[i..<end])) { try await emit(event) }
+    }
   }
 
   public func finish() throws -> Event? { try read([]) }
@@ -40,8 +56,34 @@ public final class Utterances {
     try check(nxrt_push_utterances(handle, samples, samples.count, &event), "Segmenting audio")
     guard let data = event.samples else { return nil }
     let audio = Array(UnsafeBufferPointer(start: data, count: event.count))
-    return Event(audio: audio, start: event.start, endExclusive: event.end, final: event.is_final != 0)
+    return Event(audio: audio, start: event.start, endExclusive: event.end, final: event.is_final != 0,
+                 sampleRate: sampleRate, maxSamples: maxSamples)
   }
 
   deinit { nxrt_release_utterances(handle) }
+}
+
+extension SpeechModel {
+  /// Re-decode a growing clip on its source clock. Only finals request alignment.
+  public func caption(_ event: Utterances.Event, language: String? = nil,
+                      mode: String? = nil) async throws -> CaptionWindow {
+    let source = AsyncStream<[Float]> { stream in
+      stream.yield(event.audio)
+      stream.finish()
+    }
+    var options = Options(sampleRate: event.sampleRate, maxWindowSamples: event.maxSamples)
+    options.language = language
+    options.mode = mode
+    options.origin = event.start
+    options.timing = event.final
+    options.queueItems = 1
+    options.inputBytes = event.audio.count * MemoryLayout<Float>.stride
+    return try await withCaptions(source, options: options) { windows in
+      var reader = windows.makeAsyncIterator()
+      guard let window = try await reader.next(), try await reader.next() == nil else {
+        throw NXRTError("Expected one caption per utterance. Check the recognizer window and segment limits.")
+      }
+      return window
+    }
+  }
 }

@@ -61,8 +61,15 @@ class Catalog(unittest.TestCase):
         view = doc["interfaces"]["encoder_decoder"]
         self.assertEqual(view["contract"], "pkg.nxrt.speech.encoder_decoder@1")
         profile = view["parameters"]
-        self.assertEqual(doc["interfaces"]["captions"]["parameters"]["segments"],
-                         json.loads((root / "nanoFeatures/utterances.json").read_text()))
+        captions = doc["interfaces"]["captions"]
+        self.assertEqual(captions["contract"], "pkg.nxrt.speech.utterances@1")
+        self.assertEqual(captions["programs"], view["programs"])
+        self.assertEqual(captions["parameters"]["recognizer"], "encoder_decoder")
+        segments = captions["parameters"]["segments"]
+        frontend = profile["frontend"]
+        self.assertEqual(segments["sample_rate"], frontend["sampling_rate"])
+        self.assertLessEqual(segments["maximum_samples"],
+                             frontend["sampling_rate"] * frontend["max_audio_clip_s"])
         self.assertEqual(set(doc["components"]), {"nanoEncoder", "nanoDecoder"})
         for name, role, index in [("nanoEncoder", "encode", 0), ("nanoDecoder", "decode", 2)]:
             self.assertEqual(doc["components"][name], {"graph": Path(pins[index]["filename"]).name})

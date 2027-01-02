@@ -16,6 +16,75 @@ struct Policy {
     draft_samples: Vec<usize>,
 }
 
+const CONTRACT: &str = "pkg.nxrt.speech.utterances@1";
+
+#[derive(serde::Deserialize)]
+#[serde(deny_unknown_fields)]
+struct Binding {
+    recognizer: String,
+    segments: Policy,
+}
+
+fn policy(source: &[u8]) -> Result<Policy> {
+    use super::paired::program as speech;
+    use nxrt_metadata::program::{Limits, discover};
+
+    let standalone = match serde_json::from_slice::<Policy>(source) {
+        Ok(policy) => return Ok(policy),
+        Err(error) => error,
+    };
+    let Some(checked) = discover(std::str::from_utf8(source)?, Limits::default())? else {
+        return Err(standalone).context("provide an utterance policy v1 or v3 workflow metadata");
+    };
+    let doc = checked.document();
+    let mut views = doc
+        .interfaces
+        .values()
+        .filter(|v| v.contract.as_deref() == Some(CONTRACT));
+    let view = views
+        .next()
+        .with_context(|| format!("declare a {CONTRACT} interface"))?;
+    ensure!(
+        views.next().is_none()
+            && view.inputs.is_none()
+            && view.outputs.is_none()
+            && view.program.is_none(),
+        "declare exactly one {CONTRACT} interface with encode and decode roles and no tensor aliases"
+    );
+    let binding: Binding = serde_json::from_value(serde_json::to_value(&view.parameters)?)
+        .context("declare recognizer and segments in the utterance interface")?;
+    let target = doc
+        .interfaces
+        .get(&binding.recognizer)
+        .with_context(|| format!("declare speech interface {:?}", binding.recognizer))?;
+    ensure!(
+        target.contract.as_deref() == Some(speech::CONTRACT)
+            && target.programs == view.programs
+            && doc
+                .interfaces
+                .values()
+                .filter(|v| v.contract.as_deref() == Some(speech::CONTRACT))
+                .count()
+                == 1,
+        "bind recognizer {:?} to the sole paired speech interface with matching encode and decode roles",
+        binding.recognizer
+    );
+    let roles = speech::Roles::read(target, &doc.programs)?;
+    roles.slot_root(&checked)?;
+    let frontend = roles.profile.frontend;
+    let window = frontend
+        .max_audio_clip_s
+        .checked_mul(frontend.sampling_rate as usize)
+        .context("speech window exceeds the host sample range")?;
+    let p = binding.segments;
+    ensure!(
+        p.sample_rate == frontend.sampling_rate && p.maximum_samples <= window,
+        "set segments.sample_rate to {} Hz and maximum_samples to at most {window} for one caption per utterance",
+        frontend.sampling_rate
+    );
+    Ok(p)
+}
+
 /// A draft replaces the previous draft with the same start. A final closes
 /// that utterance. The end includes any silence trimmed from the audio.
 #[derive(Debug)]
@@ -38,8 +107,7 @@ pub struct Utterances {
 
 impl Utterances {
     pub fn open(document: &[u8], rate: u32, limit: usize) -> Result<Self> {
-        let policy: Policy =
-            serde_json::from_slice(document).context("read utterance policy v1")?;
+        let policy = policy(document).context("resolve utterance segmentation")?;
         let p = &policy;
         ensure!(
             p.version == 1,
