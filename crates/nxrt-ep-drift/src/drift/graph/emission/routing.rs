@@ -119,9 +119,10 @@ impl Emitter<'_, '_> {
                         .and_then(|v| v.as_int())
                         .unwrap_or_default(),
                 )))
-            || (op.route.is_some()
-                && (!self.plan.subgroup
-                    || !crate::packed_grouped::supports_router(self.device_info)))
+            || op.route.as_ref().is_some_and(|r| {
+                !self.plan.subgroup
+                    || !crate::packed_grouped::supports_router(self.device_info, r.tokens)
+            })
         {
             return Err(unsupported(
                 node,
@@ -146,8 +147,9 @@ impl Emitter<'_, '_> {
             .map(|&vid| logical_shape(graph, vid))
             .collect::<Result<Vec<_>>>()?;
         if let Some(r) = &op.route {
-            shapes[2] = vec![1, r.k];
-            shapes[5] = vec![1, r.k];
+            let tokens = r.tokens;
+            shapes[2] = vec![tokens, r.k];
+            shapes[5] = vec![tokens, r.k];
         }
         let facts = ids
             .iter()

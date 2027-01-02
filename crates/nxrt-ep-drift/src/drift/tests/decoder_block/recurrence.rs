@@ -657,13 +657,26 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
     let mut scores = vec![-1000.0; 1024];
     scores[892..900].fill(0.0);
     scores[1015..].fill(0.0);
-    check_packed_scores(Some(metal_device()?), 16, scores)
+    check_packed_scores(Some(metal_device()?), 16, scores, 1)?;
+    check_packed_scores(Some(metal_device()?), 8, mixed_router_rows(), 3)
 }
 
 #[test]
 fn topk_router_fuses_into_q4k_experts_only_for_private_routes() -> anyhow::Result<()> {
     check_router_packed_grouped(None, 4, false)?;
-    check_router_packed_grouped(None, 16, false)
+    check_router_packed_grouped(None, 16, false)?;
+    check_packed_scores(None, 8, mixed_router_rows(), 3)?;
+    check_packed_scores(None, 8, vec![0.; 128 * 8], 8)?;
+    check_packed_scores(None, 8, vec![0.; 128 * 9], 9)
+}
+
+fn mixed_router_rows() -> Vec<f32> {
+    // Select disjoint experts on either side of a row with tied scores.
+    (0..128)
+        .map(|i| i as f32 * 0.25)
+        .chain([0.; 128])
+        .chain((0..128).map(|i| -((i as f32 - 64.).abs())))
+        .collect()
 }
 
 fn check_router_packed_grouped(
@@ -680,17 +693,22 @@ fn check_router_packed_grouped(
             }
         })
         .collect();
-    check_packed_scores(device, top_k, scores)
+    check_packed_scores(device, top_k, scores, 1)
 }
 
-fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> anyhow::Result<()> {
+fn check_packed_scores(
+    device: Option<Device>,
+    top_k: usize,
+    sv: Vec<f32>,
+    tokens: usize,
+) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         dequantize_packed::Format, static_shape,
     };
     use std::sync::Arc;
 
-    let experts = sv.len();
+    let experts = sv.len() / tokens;
     let hidden = 256usize;
     let inter = 256usize;
     let (q4k_w, q4k_b) = Format::Q4K.block();
@@ -701,8 +719,8 @@ fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> an
         let mut g = ir();
         g.set_opset_import(String::new(), 29);
         g.set_opset_import(RUNTIME_DOMAIN, 1);
-        let x = g.create_value(DataType::Float32, static_shape([1, hidden]));
-        let scores = g.create_value(DataType::Float32, static_shape([1, experts]));
+        let x = g.create_value(DataType::Float32, static_shape([tokens, hidden]));
+        let scores = g.create_value(DataType::Float32, static_shape([tokens, experts]));
         let w_gate = g.create_value(DataType::Uint8, static_shape([gate_bytes]));
         let w_up = g.create_value(DataType::Uint8, static_shape([gate_bytes]));
         let w_down = g.create_value(DataType::Uint8, static_shape([down_bytes]));
@@ -710,13 +728,13 @@ fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> an
             g.add_input(id);
         }
 
-        let probs = g.create_value(DataType::Float32, static_shape([1, experts]));
-        let selected = g.create_value(DataType::Float32, static_shape([1, top_k]));
-        let indices = g.create_value(DataType::Int64, static_shape([1, top_k]));
-        let sum = g.create_value(DataType::Float32, static_shape([1, 1]));
-        let denom = g.create_value(DataType::Float32, static_shape([1, 1]));
-        let weights = g.create_value(DataType::Float32, static_shape([1, top_k]));
-        let out = g.create_value(DataType::Float32, static_shape([1, hidden]));
+        let probs = g.create_value(DataType::Float32, static_shape([tokens, experts]));
+        let selected = g.create_value(DataType::Float32, static_shape([tokens, top_k]));
+        let indices = g.create_value(DataType::Int64, static_shape([tokens, top_k]));
+        let sum = g.create_value(DataType::Float32, static_shape([tokens, 1]));
+        let denom = g.create_value(DataType::Float32, static_shape([tokens, 1]));
+        let weights = g.create_value(DataType::Float32, static_shape([tokens, top_k]));
+        let out = g.create_value(DataType::Float32, static_shape([tokens, hidden]));
 
         let mut constant = |dtype, dims: Vec<usize>, data: Vec<u8>| {
             let v = g.create_value(dtype, static_shape(dims.iter().copied()));
@@ -818,16 +836,29 @@ fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> an
                 Ok(())
             })
         };
+        let separate = [(1, 2), (4, 1), (4, 1)];
+        if tokens > 8 {
+            assert_eq!(ports(&g_fused)?, separate);
+            return Ok(());
+        }
         // The gate/up shader also emits weights and indices for the down mixture.
         assert_eq!(ports(&g_fused)?, [(4, 3), (4, 1)]);
-        // Either public route output must keep the standalone router.
-        let separate = [(1, 2), (4, 1), (4, 1)];
+        if tokens > 1 {
+            // The expert ID fits, but the split banks need a shared vector too.
+            let small = super::super::record_shader_ports_with_limits::<64, 16>(|api| {
+                let device = Device::open_device(api, 0)?;
+                crate::drift::graph::compile(&device, &g_fused)?;
+                Ok(())
+            })?;
+            assert_eq!(small, separate);
+        }
         let limited = super::super::record_shader_ports_with_limits::<128, 0>(|api| {
             let device = Device::open_device(api, 0)?;
             crate::drift::graph::compile(&device, &g_fused)?;
             Ok(())
         })?;
         assert_eq!(limited, separate);
+        // Either public route output must keep the standalone router.
         assert_eq!(ports(&g_ref)?, separate);
         let mut export_indices = g_fused;
         export_indices.add_output(indices);
@@ -836,7 +867,7 @@ fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> an
     };
     let exe_ref = crate::drift::graph::compile(&device, &g_ref)?;
 
-    let xv: Vec<f32> = (0..hidden)
+    let xv: Vec<f32> = (0..tokens * hidden)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
         .collect();
     let make_q4k = |total_bytes: usize, seed: usize| -> Vec<u8> {
@@ -887,30 +918,33 @@ fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> an
     let mut b_wd = device.allocate(down_bytes, true)?;
     b_wd.host_bytes()?.copy_from_slice(&wd_bytes);
 
-    let mut out_fused = device.allocate(hidden * 4, true)?;
-    let mut out_ref = device.allocate(hidden * 4, true)?;
-    let out_w = device.allocate(top_k * 4, true)?;
+    let mut out_fused = device.allocate(tokens * hidden * 4, true)?;
+    let mut out_ref = device.allocate(tokens * hidden * 4, true)?;
+    let out_w = device.allocate(tokens * top_k * 4, true)?;
     device.execute(&[Dispatch {
         executable: &exe_fused,
         inputs: &[
-            b_x.span(0..hidden * 4)?,
-            b_s.span(0..experts * 4)?,
+            b_x.span(0..tokens * hidden * 4)?,
+            b_s.span(0..tokens * experts * 4)?,
             b_wg.span(0..gate_bytes)?,
             b_wu.span(0..gate_bytes)?,
             b_wd.span(0..down_bytes)?,
         ],
-        outputs: &[out_fused.span(0..hidden * 4)?],
+        outputs: &[out_fused.span(0..tokens * hidden * 4)?],
     }])?;
     device.execute(&[Dispatch {
         executable: &exe_ref,
         inputs: &[
-            b_x.span(0..hidden * 4)?,
-            b_s.span(0..experts * 4)?,
+            b_x.span(0..tokens * hidden * 4)?,
+            b_s.span(0..tokens * experts * 4)?,
             b_wg.span(0..gate_bytes)?,
             b_wu.span(0..gate_bytes)?,
             b_wd.span(0..down_bytes)?,
         ],
-        outputs: &[out_ref.span(0..hidden * 4)?, out_w.span(0..top_k * 4)?],
+        outputs: &[
+            out_ref.span(0..tokens * hidden * 4)?,
+            out_w.span(0..tokens * top_k * 4)?,
+        ],
     }])?;
     let ref_vals: Vec<f32> = out_ref
         .host_bytes()?

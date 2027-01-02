@@ -2973,3 +2973,82 @@ All seeds matched token IDs, publication boundaries and speculation
 counters across plugins. The six-request medians show little change in
 throughput. The benefit measured here is smaller input buffers and
 elimination of host widening for these masks.
+
+### Fuse private routing into short multi-row expert projections
+
+Use the same M5 Ultra, Q4_K_M model and BF16 sidecar as in
+[the repeated expert comparison](#pairing-repeated-q4_k-expert-routes).
+Compare the engine at b8ca47ee2 and control plugin at 6f288a1e7
+with the new plugin. Keep the native backend fixed.
+
+First test a change to the down projection alone. On the short capital
+prompt with context 256 and 128 greedy outputs use the ordinary two-step
+loop and eight alternating Function pairs in one process. Each of four
+adjacent lanes decodes the Q4_K header for one output column and shares
+its four FP32 factors with the other lanes via subgroup shuffles. This
+preserved all outputs but won only one pair with a median change of
+−0.37%. Retain the previous down kernel for all subsequent runs.
+
+Use the seven-token fixed-depth timing protocol linked above. Set
+`NXRT_DECODER_BENCH_SEEDS='[42,43,44,45,46,47]'` to select six rounds
+after the warmup pair. Each verification has three rows. On each row
+the first expert's first workgroup publishes the normalized weights
+and indices. All other workgroups stop ranking after identifying
+their own expert. The index table is flat in token-major order and
+the weights have a separate row for each token.
+
+The verification graph shrank from 1,130 to 1,050 nodes. Measure
+the 24 warm verification calls separately from the 36 single-row
+draft calls. The prototypes use the same route selection with
+different workgroup layouts.
+
+| Layout | Verification median ms | Verification p95 ms | Draft median ms |
+| --- | ---: | ---: | ---: |
+| Separate router | 9.039 | 9.220 | 1.303 |
+| Four independent slices per group | 9.104 | 9.251 | 1.305 |
+| Two subgroups per slice, one slice per group | 8.727 | 8.832 | 1.299 |
+| Two subgroups per slice, two slices per group | 8.885 | 8.987 | 1.305 |
+| One slice per group, final build | 8.796 | 8.911 | 1.293 |
+| Separate router, repeat | 9.056 | 9.175 | 1.307 |
+
+The final build requires 64 threads and space for an aligned FP32
+vector and an expert ID when fusing multiple rows. It keeps the two
+banks in different subgroups and restricts fusion to at most eight
+rows. Larger batches retain the separate router. The Metal test
+`metal_v5_whole_graph_router_packed_grouped` includes three distinct
+score rows with a tied middle row and requires exact equality with
+the standalone router. Run the test again with the Cargo
+`fusion-ablation` feature for serialization and replay.
+
+Disable tracing and restore dynamic depth for the end-to-end tests.
+Use `NXRT_DEVICE_TOKEN_LOOP=3`, BF16 MTP cap three and one loaded
+model at a time. Run the 4K greedy Python test with 128 outputs and
+capacity 4,224, candidate first with seeds 42–44 and then control
+first with 42–43. Run the short capital prompt with 96 greedy outputs
+and capacity 128, seeds 42–47. For the cache explanation chat use the
+high and off prompts above with 96 outputs, capacity 4,224, seeds
+42–44 and the corresponding sampling policies. Run the control first
+in each short comparison. Seeds select repeated rounds for greedy.
+Report medians over both dispatch orders after warmup.
+Repeat the short greedy comparison in reverse order. Repeat high
+with the candidate first and seeds `[42,43,44,42,43,44]` so each
+seed appears in both dispatch orders.
+
+| Workload | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| 4K Python | 135.90 → 134.06 | 1835 → 1889 | 2771 → 2841 |
+| 4K Python repeat | 133.72 → 136.34 | 1886 → 1866 | 2849 → 2796 |
+| Chat off | 127.42 → 128.65 | 100 → 100 | 846 → 839 |
+| Chat high | 147.55 → 131.45 | 99 → 102 | 743 → 828 |
+| Short greedy | 175.70 → 197.04 | 48 → 46 | 588 → 528 |
+| Short greedy repeat | 195.87 → 196.34 | 46 → 46 | 531 → 530 |
+| Chat high repeat | 148.45 → 150.36 | 99 → 99 | 739 → 730 |
+
+Every paired comparison preserved IDs, publication sizes and speculation
+counters. The 4K trace with 16 outputs, off sampling and seed 42 also
+removed 80 nodes in each of the six connected calls. The tail stayed
+at 1,100 nodes. Short greedy retained 64 acceptances out of 86 proposals
+across 30 calls. Neither the large first short-prompt gain nor the
+initial chat high slowdown reproduced. The 4K results changed direction
+with process order. The repeatable gain here is in three-row GPU
+verification, with no consistent estimate of overall throughput gain.
