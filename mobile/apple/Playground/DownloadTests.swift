@@ -1180,8 +1180,25 @@ final class DownloadTests: XCTestCase {
     XCTAssertTrue(remaining.isEmpty)
     try FileManager.default.createDirectory(at: item.id, withIntermediateDirectories: true)
     let broken = try await store.list()
-    XCTAssertTrue(try XCTUnwrap(broken.first).files.isEmpty)
-    try await store.discard(item)
+    let unreadable = try XCTUnwrap(broken.first)
+    XCTAssertTrue(unreadable.files.isEmpty)
+    let record = item.id.appendingPathComponent("download.json")
+    let replacement = try HubSelection(model, maxBytes: 5)
+    try replacement.descriptor.write(to: record)
+    for stale in [item, unreadable] {
+      do {
+        try await store.discard(stale)
+        XCTFail("A stale action removed a different download.")
+      } catch is HubError {}
+      let current = try await store.list()
+      XCTAssertEqual(current.first?.selection?.identities, replacement.identities)
+    }
+    try FileManager.default.removeItem(at: record)
+    let nested = item.id.appendingPathComponent(".transfers")
+    try FileManager.default.createDirectory(at: nested, withIntermediateDirectories: false)
+    try FileManager.default.createSymbolicLink(at: nested.appendingPathComponent("installed"), withDestinationURL: result)
+    let refreshed = try await store.list()
+    try await store.discard(XCTUnwrap(refreshed.first))
     XCTAssertFalse(FileManager.default.fileExists(atPath: item.id.path))
     _ = try model.open(in: result)
   }

@@ -2,6 +2,7 @@ package ai.nxrt
 
 import java.io.File
 import java.nio.file.Files
+import java.nio.file.Path
 import java.nio.file.LinkOption.NOFOLLOW_LINKS
 import java.util.UUID
 import java.nio.file.StandardCopyOption.ATOMIC_MOVE
@@ -28,15 +29,19 @@ object ModelStore {
     private fun marker(root: File) = File(root.parentFile, retired + root.name)
     private fun installed(root: File) = valid(root.name) && Files.isDirectory(root.toPath(), NOFOLLOW_LINKS)
 
+    // Never follow links in damaged partial transfers or retired installations.
+    internal fun deleteTree(root: Path) {
+        Files.walk(root).use { paths ->
+            paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
+        }
+    }
+
     private fun reclaim(root: File) {
         val record = marker(root)
         if (root in users || root in reservations || !record.exists()) return
         if (Files.exists(root.toPath(), NOFOLLOW_LINKS)) {
             check(installed(root)) { "Cannot remove an invalid model directory. Check local storage." }
-            // Walk without following symbolic links inside a damaged installation.
-            Files.walk(root.toPath()).use { paths ->
-                paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
-            }
+            deleteTree(root.toPath())
         }
         Files.delete(record.toPath())
     }
