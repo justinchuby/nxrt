@@ -24129,6 +24129,17 @@ fn mixed_shared_boundaries() -> anyhow::Result<()> {
     assert_eq!(calls.len(), 12, "{trace}");
     for (index, call) in calls.iter().enumerate() {
         let has = |field| call.split_ascii_whitespace().any(|value| value == field);
+        let millis = |prefix: &str| {
+            call.split_ascii_whitespace()
+                .find_map(|field| field.strip_prefix(prefix))
+                .and_then(|value| value.parse::<f64>().ok())
+                .filter(|value| value.is_finite() && *value >= 0.0)
+                .unwrap_or_else(|| panic!("missing or invalid {prefix} in {call}"))
+        };
+        let span = millis("gpu_span_ms=");
+        if has("submissions=1") {
+            assert_eq!(span, millis("gpu_ms="), "{call}");
+        }
         if !(3..9).contains(&index) {
             // Unfunded and separately owned Host backing must stage.
             assert!(
