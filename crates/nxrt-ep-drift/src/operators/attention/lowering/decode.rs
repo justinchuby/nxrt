@@ -359,7 +359,16 @@ pub(super) fn split_tile_update(
     v_slices: usize,
     token: &str,
     read_value: &str,
+    upper: Option<&str>,
 ) -> String {
+    let scale_upper = if upper.is_some() {
+        "upper *= scale_old;"
+    } else {
+        ""
+    };
+    let add_upper = upper
+        .map(|read| format!("upper = fma(float4(w), {read}, upper);"))
+        .unwrap_or_default();
     let negative_infinity = literal(f32::NEG_INFINITY);
     format!(
         r#"    // Each SIMD group sees the same tile. Load and exponentiate one
@@ -378,6 +387,7 @@ pub(super) fn split_tile_update(
       bool m_new_inf = ucl::Reinterpret<float, uint>(m_new) == 0x7f800000u;
       float scale_old = any_cur == 0 ? 0.0f : (m_new_inf ? (m_cur == m_new ? 1.0f : 0.0f) : exp(m_cur - m_new));
       acc *= scale_old;
+      {scale_upper}
       float weight = bits == 0xff800000u ? 0.0f : (m_new_inf ? (sc == m_new ? 1.0f : 0.0f) : exp(sc - m_new));
       float tile_sum = 0.0f;
       for (int ti = 0; ti < tile_len; ++ti) {{
@@ -387,6 +397,7 @@ pub(super) fn split_tile_update(
         float w = simd_shuffle(weight, ushort(ti));
         int token = {token};
         if (vl < {v_slices} && w != 0.0f) {{
+          {add_upper}
           acc = fma(float4(w), {read_value}, acc);
         }}
       }}
@@ -545,7 +556,7 @@ pub(crate) fn score_softmax_value_decode_split_k(
             )
         }
     };
-    let update = split_tile_update(v_groups, v_slices, "t0 + ti", &read_value);
+    let update = split_tile_update(v_groups, v_slices, "t0 + ti", &read_value, None);
     let split_source = format!(
         r#"
 MAIN_FUNCTION($0) {{

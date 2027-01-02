@@ -37,6 +37,81 @@ fn metal_v5_grouped_sparse_attention_matches_expanded_indices() -> anyhow::Resul
     Ok(())
 }
 
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
+fn metal_sparse_packed_value_pairs_match_dense_rows() -> anyhow::Result<()> {
+    use crate::attention::{FlatCache, lowering::score_softmax_value_decode_sparse_indexed};
+    use half::f16;
+
+    let device = metal_device()?;
+    for keys in [512, 1056] {
+        let mut b = device.builder()?;
+        let q = b.input(Tensor::new([1, 16, 4, 256], Scalar::F32)?)?;
+        let shape = [1, 2, keys, 256];
+        let k = b.input(Tensor::new(shape, Scalar::F32)?)?;
+        let indices = b.input(Tensor::new([1, 1, 4, keys], Scalar::I32)?)?;
+        let counts = b.input(Tensor::new([1, 1, 4, 4], Scalar::I32)?)?;
+        let dense = b.input(Tensor::new(shape, Scalar::F32)?)?;
+        let packed = b.input(Tensor::new([1, 1, 1, 2 * keys * 128], Scalar::I32)?)?;
+        let mut outputs = Vec::new();
+        for (v, layout) in [(dense, None), (packed, Some((shape, FlatCache::PackedF16)))] {
+            outputs.push(score_softmax_value_decode_sparse_indexed(
+                &mut b,
+                q.clone(),
+                k.clone(),
+                indices.clone(),
+                counts.clone(),
+                0.0625,
+                None,
+                v,
+                layout,
+            )?);
+        }
+        let executable = b.compile(&outputs)?;
+        let keys = keys as usize;
+        let pattern = |len: usize, step: usize| {
+            (0..len)
+                .map(|i| ((i * step % 127) as f32 - 63.) / 64.)
+                .collect::<Vec<_>>()
+        };
+        let q_len = 16 * 4 * 256;
+        let kv_len = 2 * keys * 256;
+        // Distinguish both halves of every vector, the two KV heads and
+        // empty splits. The longest row crosses an online softmax tile.
+        let values = pattern(kv_len, 19);
+        let packed = values
+            .chunks_exact(2)
+            .map(|pair| {
+                let [lo, hi] = [pair[0], pair[1]].map(|x| u32::from(f16::from_f32(x).to_bits()));
+                f32::from_bits(lo | (hi << 16))
+            })
+            .collect();
+        let indices = (0..4 * keys)
+            .map(|i| f32::from_bits((i % keys) as u32))
+            .collect();
+        let counts = [0, 1, 33, keys - 1]
+            .into_iter()
+            .flat_map(|n| [f32::from_bits(n as u32), 0., 0., 0.])
+            .collect();
+        let mut data = vec![
+            pattern(q_len, 13),
+            pattern(kv_len, 11),
+            indices,
+            counts,
+            values,
+            packed,
+            vec![0.; q_len],
+            vec![0.; q_len],
+        ];
+        host_run(&executable, &mut data, &[0, 1, 2, 3, 4, 5], &[6, 7])?;
+        assert!(data[6].iter().any(|&x| x != 0.));
+        for (i, (&a, &b)) in data[6].iter().zip(&data[7]).enumerate() {
+            assert_eq!(a.to_bits(), b.to_bits(), "keys={keys}, index={i}");
+        }
+    }
+    Ok(())
+}
+
 fn check_sparse_indices(
     depth: usize,
     keys: usize,

@@ -38,7 +38,29 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
         v_group_size
     };
     let v_groups = wg_threads / v_group_size;
+    // Keep the two alternating key streams and their final merge. With
+    // enough query rows, one SIMD group per stream can consume both
+    // halves of each packed FP16 vector without changing the sum order.
+    let paired = queries > 1
+        && rows >= 32
+        && v_slices == 64
+        && v_groups == 2
+        && matches!(flat_value, Some((_, super::super::FlatCache::PackedF16)));
+    let slices_per_lane = if paired { 2 } else { 1 };
+    let stream_threads = v_group_size / slices_per_lane;
+    let wg_threads = stream_threads * v_groups;
     let num_sg = wg_threads / 32;
+    let upper = paired.then(|| decode_read("values", "(vl + 1)", width, keys, flat_value));
+    let (init_upper, zero_upper, store_upper, merge_upper) = if paired {
+        (
+            "float4 upper = float4(0.0f);",
+            "args.partial_out.Write(float4(0.0f), split_id, row, vl + 1, 0);",
+            "v_merge[vl + 1] = upper;",
+            "args.partial_out.Write(upper + v_merge[vl + 1], split_id, row, vl + 1, 0);",
+        )
+    } else {
+        ("", "", "", "")
+    };
     // Budget two 16-key tiles per split before doubling the partial buffers.
     // Use capacity, independent of the number of verification rows, so a
     // token has the same reduction tree in decode and verification.
@@ -70,11 +92,15 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     let v_merge_code = if v_groups == 2 {
         format!(
             r#"
-  if (vg == 1 && vl < {v_slices}) v_merge[vl] = acc;
+  if (vg == 1 && vl < {v_slices}) {{
+    v_merge[vl] = acc;
+    {store_upper}
+  }}
   ucl::SyncThreads<WorkGroup, Local>();
   if (vg == 0 && vl < {v_slices}) {{
     float4 merged = acc + v_merge[vl];
     args.partial_out.Write(merged, split_id, row, vl, 0);
+    {merge_upper}
   }}"#
         )
     } else if v_groups > 2 {
@@ -104,6 +130,7 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
         v_slices,
         "simd_shuffle(key_index, ushort(ti))",
         &read_value,
+        upper.as_deref(),
     );
     let split_source = format!(
         r#"
@@ -116,8 +143,8 @@ MAIN_FUNCTION($0) {{
   int slice = ucl::GetLocalId<0>();
   int sg = slice >> 5;
   int lane = slice & 31;
-  int vg = slice / {v_group_size};
-  int vl = slice % {v_group_size};
+  int vg = slice / {stream_threads};
+  int vl = (slice % {stream_threads}) * {slices_per_lane};
   int value_head = y / {head_group};
 
   int n_keys = args.counts.Read(qpos, 0, 0, 0).x;
@@ -128,6 +155,7 @@ MAIN_FUNCTION($0) {{
   if (u_start >= u_end) {{
     if (vg == 0 && vl < {v_slices}) {{
       args.partial_out.Write(ucl::Init<float4>(0.0f), split_id, row, vl, 0);
+      {zero_upper}
     }}
     if (slice == 0) {{
       args.partial_ml.Write(float4({negative_infinity}, 0.0f, 0.0f, 0.0f), split_id, row, 0, 0);
@@ -136,6 +164,7 @@ MAIN_FUNCTION($0) {{
   }}
 
 {q_sh_load}  float4 acc = ucl::Init<float4>(0.0f);
+  {init_upper}
   float m_cur = {negative_infinity};
   float l_cur = 0.0f;
   int any_cur = 0;
