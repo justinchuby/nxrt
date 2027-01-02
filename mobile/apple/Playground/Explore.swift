@@ -30,20 +30,6 @@ enum Scenario: String, CaseIterable, Identifiable {
     }
   }
 
-  var files: [HubArtifact]? {
-    switch self {
-    case .captions: CaptionLab.nano?.files
-    case .art: KolamLab.pin.map { [$0] }
-    case .voice: Synthesis.pins.map { [$0.model, $0.vocab] }
-    case .segment: SegmentLab.pin.map { [$0] }
-    case .classify: PhotoLab.pin.map { [$0] }
-    case .story: Stories.pins.map { [$0.model, $0.tokenizer] }
-    case .decision: Decision.pins.map { [$0.model, $0.tokenizer] }
-    case .audio: SpeechLab.pin.map { [$0] }
-    case .digits: nil
-    }
-  }
-
   var description: String {
     switch self {
     case .captions: "Follow speech in 14 languages with on-device transcription."
@@ -165,5 +151,65 @@ struct Explore: View {
                      with: .color(Color(red: 0.55 + 0.45 * x, green: 0.99 - 0.27 * x, blue: 1)))
       }
     }.accessibilityHidden(true)
+  }
+}
+
+/// Only bundled examples need pins. Package tools come from the SDK workflow report.
+struct Examples: Sendable {
+  private var selections: [Scenario: HubSelection] = [:]
+  private(set) var starling: HubSelection?
+  private(set) var unavailable: [String] = []
+
+  subscript(scene: Scenario) -> HubSelection? { selections[scene] }
+
+  var story: Stories? { self[.story].map { Stories(model: $0.files[0], tokenizer: $0.files[1]) } }
+  var decision: Decision? { self[.decision].map { Decision(model: $0.files[0], tokenizer: $0.files[1]) } }
+  var voice: Synthesis? { self[.voice].map { Synthesis(model: $0.files[0], vocab: $0.files[1]) } }
+
+  init(for scene: Scenario?, read: (String) throws -> Data = { name in
+    guard let file = Bundle.main.url(forResource: name, withExtension: "json") else {
+      throw CocoaError(.fileNoSuchFile)
+    }
+    return try Data(contentsOf: file)
+  }) {
+    func selection(_ model: String, _ cap: UInt64, _ companion: String? = nil) throws -> HubSelection {
+      func pin(_ name: String) throws -> HubArtifact {
+        try HubArtifact(descriptor: read(name), maxBytes: cap)
+      }
+      return try HubSelection(pin(model), companions: companion.map { [try pin($0)] } ?? [],
+                              maxBytes: HubInstaller.ceiling)
+    }
+    func captions(_ name: String, _ folder: String) throws -> HubSelection {
+      let files = try HubSelection(descriptor: read(name), maxBytes: HubInstaller.ceiling)
+      _ = try CatalogFiles(folder, files)
+      return files
+    }
+    // Speech and photo tools can send their output to another installed example.
+    let requested: [Scenario]
+    switch scene {
+    case nil: requested = Scenario.allCases
+    case .audio: requested = [.audio, .story, .decision]
+    case .classify: requested = [.classify, .story]
+    case let scene?: requested = [scene]
+    }
+    for task in requested {
+      do {
+        switch task {
+        case .captions: selections[task] = try captions("cohere", "nanoFeatures")
+        case .art: selections[task] = try selection("kolam", 3_000_000)
+        case .voice: selections[task] = try selection("mms", 120_000_000, "mms_vocab")
+        case .segment: selections[task] = try selection("u2netp", 5_000_000)
+        case .classify: selections[task] = try selection("mobilenet", 16_000_000)
+        case .story: selections[task] = try selection("tiny", 16_000_000, "tiny_tokenizer")
+        case .decision: selections[task] = try selection("mnli", 32_000_000, "mnli_tokenizer")
+        case .audio: selections[task] = try selection("nemo", 30_000_000)
+        case .digits: continue
+        }
+      } catch { unavailable.append(task.rawValue) }
+    }
+    if scene == nil {
+      do { starling = try captions("starling", "starlingEncoder") }
+      catch { unavailable.append("Starling") }
+    }
   }
 }

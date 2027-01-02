@@ -129,18 +129,24 @@ class PlaygroundTest {
     @Test fun storyCompletion() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("catalog") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
-        val root = File(context.cacheDir, "story")
-        val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
-        val stories = Stories(model, tokenizer)
-        ai.nxrt.ConcurrencyLimiter(1).use { host ->
-            var story = ""
-            val choices = runBlocking { stories.inspect(root, host) }.associateBy { it.name }
-            assertEquals(setOf("generate", "sample"), choices.keys)
-            val timing = runBlocking { stories.generate(root, host, "Once upon a time", choices.getValue("generate")) { story = it } }
-            assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
-            assertTrue(timing.summary().contains("32 token events"))
-            assertTrue((timing.prefillRate ?: 0.0) > 0.0)
-            assertEquals("Logical feedback · 35 rows · 143360 B", timing.cacheSummary)
+        // Inspect a leased installation and leave the staged model reusable.
+        val root = ai.nxrt.ModelStore.destination(context.cacheDir)
+        try {
+            check(File(context.cacheDir, "story").copyRecursively(root))
+            val (model, tokenizer) = checkNotNull(context.examples(Scene.Story)[Scene.Story]).files
+            val stories = Stories(model, tokenizer)
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                var story = ""
+                val choices = runBlocking { stories.inspect(root, host) }.associateBy { it.name }
+                assertEquals(setOf("generate", "sample"), choices.keys)
+                val timing = runBlocking { stories.generate(root, host, "Once upon a time", choices.getValue("generate")) { story = it } }
+                assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
+                assertTrue(timing.summary().contains("32 token events"))
+                assertTrue((timing.prefillRate ?: 0.0) > 0.0)
+                assertEquals("Logical feedback · 35 rows · 143360 B", timing.cacheSummary)
+            }
+        } finally {
+            root.deleteRecursively()
         }
     }
 

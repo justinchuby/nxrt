@@ -145,8 +145,6 @@ enum SpeechControl {
 }
 
 struct SpeechLab: View {
-  nonisolated static let pin: HubArtifact? = try? HubArtifact(
-    descriptor: Data(contentsOf: Speech.resource("nemo.json")), maxBytes: 30_000_000)
   let source: CTCSource
   let admission: ConcurrencyLimiter
   let openTicket: ((String) -> Void)?

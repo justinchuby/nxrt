@@ -102,9 +102,13 @@ final class DownloadTests: XCTestCase {
 
   @MainActor
   func testStoryCompletion() async throws {
-    let root = URL.cachesDirectory.appendingPathComponent("story")
-    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned story model and tokenizer in the simulator cache.")
-    let stories = try XCTUnwrap(Stories.pins)
+    let fixture = URL.cachesDirectory.appendingPathComponent("story")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: fixture.path), "Stage the pinned story model and tokenizer in the simulator cache.")
+    // Exercise inspection under a real store lease while keeping the staged files reusable.
+    let root = ModelStore.destination(in: URL.temporaryDirectory)
+    defer { try? FileManager.default.removeItem(at: root) }
+    try FileManager.default.copyItem(at: fixture, to: root)
+    let stories = try XCTUnwrap(Examples(for: .story).story)
     var story = ""
     let host = try ConcurrencyLimiter(limit: 1)
     let choices = try await stories.inspect(root, host)
@@ -123,7 +127,7 @@ final class DownloadTests: XCTestCase {
   func testEntailment() async throws {
     let root = URL.cachesDirectory.appendingPathComponent("decision")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned text pair model and tokenizer in the simulator cache.")
-    let decision = try XCTUnwrap(Decision.pins)
+    let decision = try XCTUnwrap(Examples(for: .decision).decision)
     let host = try ConcurrencyLimiter(limit: 1)
     for (ticket, team) in [(billingTicket, "Billing"), ("My computer crashes when I open the app.", "Technical")] {
       let lines = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer wants a refund.")
@@ -323,6 +327,41 @@ final class DownloadTests: XCTestCase {
     let peak = samples.lazy.map { abs($0) }.max() ?? 0
     XCTAssertFalse(try SpeechClip(waveform.samples, rate: waveform.sampleRate).samples.isEmpty,
                    "Waveform shape \(waveform.samples.shape), count \(samples.count), peak \(peak)")
+  }
+
+  func testOptionalExamples() throws {
+    func read(_ name: String) throws -> Data {
+      try Data(contentsOf: Speech.resource(name + ".json"))
+    }
+    let all = Examples(for: nil)
+    XCTAssertEqual(all.unavailable, [])
+    XCTAssertNotNil(all.starling)
+    XCTAssertNotNil(all.voice)
+    XCTAssertNotNil(all.decision)
+    var reads: [String] = []
+    let story = Examples(for: .story) { name in
+      reads.append(name)
+      return try read(name)
+    }
+    XCTAssertEqual(reads, ["tiny", "tiny_tokenizer"])
+    XCTAssertNotNil(story.story)
+    let incomplete = Examples(for: .audio) { name in
+      if name == "tiny_tokenizer" { throw CocoaError(.fileNoSuchFile) }
+      return try read(name)
+    }
+    XCTAssertEqual(incomplete.unavailable, [Scenario.story.rawValue])
+    XCTAssertNil(incomplete.story)
+    XCTAssertNotNil(incomplete[.audio])
+    XCTAssertNotNil(incomplete.decision)
+    let mixed = Examples(for: .story) { name in
+      let data = try read(name)
+      guard name == "tiny_tokenizer" else { return data }
+      var pin = try XCTUnwrap(JSONSerialization.jsonObject(with: data) as? [String: Any])
+      pin["revision"] = String(repeating: "a", count: 40)
+      return try JSONSerialization.data(withJSONObject: pin)
+    }
+    XCTAssertNil(mixed.story)
+    XCTAssertNil(Examples(for: .captions) { _ in try read("tiny") }[.captions])
   }
 
   @MainActor

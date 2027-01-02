@@ -33,16 +33,6 @@ struct Stories: Sendable {
   let model: HubArtifact
   let tokenizer: HubArtifact
 
-  static let pins: Stories? = {
-    func pin(_ name: String) throws -> HubArtifact {
-      guard let url = Bundle.main.url(forResource: name, withExtension: "json") else {
-        throw LabError("Missing TinyStories descriptor.")
-      }
-      return try HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 16_000_000)
-    }
-    return try? Stories(model: pin("tiny"), tokenizer: pin("tiny_tokenizer"))
-  }()
-
   func generate(root: URL, admission: ConcurrencyLimiter, prompt: String,
                 choice: Model.GenerationChoice,
                 update: @MainActor @Sendable @escaping (String) -> Void) async throws -> StreamTiming {
