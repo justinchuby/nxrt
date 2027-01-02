@@ -176,7 +176,7 @@ pub(super) fn softmax(scores: &[f32]) -> Result<Vec<f32>> {
     Ok(scores.iter().map(|&v| (weight(v) / total) as f32).collect())
 }
 
-fn rank(scores: &[f32]) -> Result<Ranking> {
+pub(super) fn rank(scores: &[f32]) -> Result<Ranking> {
     let probs = softmax(scores)?;
     let mut indices = (0..i64::try_from(scores.len())?).collect::<Vec<_>>();
     indices.sort_unstable_by(|&a, &b| {

@@ -391,7 +391,7 @@ The app makes no routing decisions outside the local example.
 
 One prepared [entailment workflow](workflows/mnli/inference_metadata.json)
 runs four premise/hypothesis pairs, each at most 128 tokens. Swift and Kotlin
-call `prepareEntailment()` and `compare`. The Rust driver calls the pinned
+call `prepareEntailment()`, then `rank` for the team choices and `compare` for the independent claim. The Rust driver calls the pinned
 tokenizer with its pair template enabled. The template emits CLS (101),
 ticket, SEP (102), hypothesis, SEP (102). Segment IDs
 switch from zero to one after the first SEP. All attention-mask entries

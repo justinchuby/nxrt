@@ -3,6 +3,8 @@ package ai.nxrt
 import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -323,7 +325,7 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
     /** Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels. */
     fun classifyImage(rgb: Tensor): ClassifiedImage {
         val result = tensors.run(mapOf("input" to rgb), listOf("indices", "probabilities", "labels", "canvas"))
-        val ranking = decode(result)
+        val ranking = decodeRanking(result)
         val names = result.getValue("labels").data.decodeToString(throwOnInvalidSequence = true).split('\n')
         check(names.size == ranking.indices.size) { "Expected one label per ranked class." }
         return ClassifiedImage(result.getValue("canvas"), names, ranking)
@@ -331,17 +333,17 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
 
     fun classify(input: Tensor): Classification {
         val result = tensors.run(mapOf("input" to input), listOf("indices", "probabilities"))
-        return decode(result)
+        return decodeRanking(result)
     }
+}
 
-    private fun decode(result: Map<String, Tensor>): Classification {
-        val indices = result.getValue("indices").toLongArray()
-        val probabilities = result.getValue("probabilities").toFloatArray()
-        check(indices.isNotEmpty() && indices.size == probabilities.size) {
-            "Incomplete classification ranking. Check the native SDK version."
-        }
-        return Classification(indices, probabilities)
+private fun decodeRanking(result: Map<String, Tensor>): Classification {
+    val indices = result.getValue("indices").toLongArray()
+    val probabilities = result.getValue("probabilities").toFloatArray()
+    check(indices.isNotEmpty() && indices.size == probabilities.size) {
+        "Incomplete classification ranking. Check the native SDK version."
     }
+    return Classification(indices, probabilities)
 }
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
@@ -467,6 +469,20 @@ class PreviewModel internal constructor(private val live: () -> Long) {
 data class Entailment(val entailmentLogit: Float, val entailment: Float, val neutral: Float, val contradiction: Float)
 
 class EntailmentModel internal constructor(private val tensors: TensorModel) {
+    /** Relative weights across alternatives. Indices refer to the original hypotheses. */
+    suspend fun rank(premise: String, hypotheses: List<String>): Classification {
+        require(hypotheses.isNotEmpty()) { "Provide at least one hypothesis to rank." }
+        val context = currentCoroutineContext()
+        val logits = FloatArray(hypotheses.size)
+        for ((i, hypothesis) in hypotheses.withIndex()) {
+            context.ensureActive()
+            logits[i] = compare(premise, hypothesis).entailmentLogit
+        }
+        context.ensureActive()
+        val input = Tensor.floats(longArrayOf(logits.size.toLong()), logits)
+        return decodeRanking(tensors.run(mapOf("entailment_logits" to input), listOf("indices", "probabilities")))
+    }
+
     fun compare(premise: String, hypothesis: String): Entailment {
         fun text(value: String): Tensor {
             val bytes = value.encodeToByteArray(throwOnInvalidSequence = true)

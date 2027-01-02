@@ -1,6 +1,9 @@
 //! Three-way textual entailment. Tokenizer post-processing owns separators,
 //! segment IDs and the attention mask. Class order belongs to the package.
-use super::{ApplicationIo, Input, TensorModel, classification::softmax};
+use super::{
+    ApplicationIo, Input, TensorModel,
+    classification::{Ranking, rank, softmax},
+};
 use anyhow::{Context, Result, ensure};
 use nxrt_metadata::TensorDimension::{Fixed, Symbol};
 use nxrt_model_io::TokenizerProgram;
@@ -144,6 +147,51 @@ pub struct EntailmentModel {
     model: TensorModel,
 }
 
+/// Rank competing hypotheses for a single premise. Pair probabilities are
+/// conditional on different pairs, so use the unnormalized entailment logits.
+pub fn rank_hypotheses(rows: &[Entailment]) -> Result<Ranking> {
+    rank(
+        &rows
+            .iter()
+            .map(|row| row.entailment_logit)
+            .collect::<Vec<_>>(),
+    )
+}
+
+fn rank_outputs(logits: &Tensor, outputs: &[&str]) -> Result<Vec<Tensor>> {
+    ensure!(
+        matches!(
+            outputs,
+            ["indices"]
+                | ["probabilities"]
+                | ["indices", "probabilities"]
+                | ["probabilities", "indices"]
+        ),
+        "request indices or probabilities once each for competing hypotheses"
+    );
+    ensure!(
+        logits.shape.len() == 1 && logits.dtype == nxrt_ir::DataType::Float32,
+        "supply entailment_logits as a float32 vector, got {:?} {:?}",
+        logits.dtype,
+        logits.shape
+    );
+    let result = rank(
+        logits
+            .try_as_slice_f32()
+            .context("provide contiguous entailment_logits on the host")?,
+    )?;
+    outputs
+        .iter()
+        .map(|&key| {
+            Ok(if key == "indices" {
+                Tensor::from_i64(&logits.shape, &result.indices)?
+            } else {
+                Tensor::from_f32(&logits.shape, &result.probabilities)?
+            })
+        })
+        .collect()
+}
+
 impl EntailmentModel {
     pub fn interface(&self) -> &EntailmentInterface {
         &self.io
@@ -202,9 +250,16 @@ impl EntailmentModel {
     }
 
     pub fn run(&mut self, inputs: &[(&str, &Tensor)], outputs: &[&str]) -> Result<Vec<Tensor>> {
+        // Keep individual pair calls as cancellation boundaries. The caller
+        // can reuse completed comparisons without rerunning their tokenizer.
+        if let [("entailment_logits", values)] = inputs {
+            return rank_outputs(values, outputs);
+        }
         let (a, b) = match inputs {
             [("premise", a), ("hypothesis", b)] | [("hypothesis", b), ("premise", a)] => (*a, *b),
-            _ => anyhow::bail!("provide premise and hypothesis exactly once as UTF-8 vectors"),
+            _ => anyhow::bail!(
+                "provide premise and hypothesis exactly once as UTF-8 vectors, or a single entailment_logits vector"
+            ),
         };
         ensure!(
             matches!(
@@ -245,6 +300,34 @@ impl EntailmentModel {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn competing_hypotheses_rank_raw_logits_and_preserve_ties() -> Result<()> {
+        let rows = [999., 1000., 1000.].map(|entailment_logit| Entailment {
+            entailment_logit,
+            entailment: 1.,
+            neutral: 0.,
+            contradiction: 0.,
+        });
+        let ranking = rank_hypotheses(&rows)?;
+        assert_eq!(ranking.indices, [1, 2, 0]);
+        assert!((ranking.probabilities[0] - 0.4223188).abs() < 1e-6);
+        let logits = Tensor::from_f32(&[3], &[999., 1000., 1000.])?;
+        let outputs = rank_outputs(&logits, &["probabilities", "indices"])?;
+        assert_eq!(
+            outputs[0].try_as_slice_f32(),
+            Some(ranking.probabilities.as_slice())
+        );
+        assert_eq!(
+            outputs[1].try_as_host_bytes()?,
+            Tensor::from_i64(&[3], &ranking.indices)?.try_as_host_bytes()?
+        );
+        assert!(rank_hypotheses(&[]).is_err());
+        assert!(rank_outputs(&logits, &["indices", "indices"]).is_err());
+        assert!(rank_outputs(&Tensor::from_f32(&[1], &[f32::NAN])?, &["indices"]).is_err());
+        assert!(rank_outputs(&Tensor::from_f32(&[1, 1], &[0.])?, &["indices"]).is_err());
+        Ok(())
+    }
+
     #[test]
     fn reorder_before_projection_and_reject_invalid_logits() -> Result<()> {
         let io: EntailmentInterface = serde_json::from_value(
