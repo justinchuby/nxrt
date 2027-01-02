@@ -303,7 +303,7 @@ MAIN_FUNCTION($0) {
                 builder,
                 query,
                 port(4)?.storage_view()?,
-                mask,
+                lowering::DecodeVisibility::Mask(mask),
                 f32::from_bits(scale as u32),
                 None,
                 Some(([1, kh, total, depth], FlatCache::Float32)),
@@ -351,7 +351,7 @@ MAIN_FUNCTION($0) {
             && lengths.is_some()
             && mask.is_none()
             && queries <= 4
-            && keys <= 256
+            && qh.checked_mul(queries).is_some()
             && right.is_none_or(|r| r == 0)
             && builder.max_workgroup_bytes()? >= 4096;
         let masked = lengths.is_none()
@@ -446,12 +446,21 @@ MAIN_FUNCTION($0) {
             }
         }
         let mut output = if fuse_scores {
+            let visibility = match lengths {
+                Some(lengths) => lowering::DecodeVisibility::Prefix {
+                    lengths,
+                    causal: right.is_some(),
+                },
+                None => lowering::DecodeVisibility::Mask(
+                    mask.expect("fused decode needs a bool mask").tensor,
+                ),
+            };
             if keys > 256 {
                 lowering::score_softmax_value_decode_split_k(
                     builder,
                     query,
                     key.clone(),
-                    mask.expect("fused decode needs a bool mask").tensor,
+                    visibility,
                     f32::from_bits(scale as u32),
                     mask_limit,
                     key_layout,
@@ -464,15 +473,7 @@ MAIN_FUNCTION($0) {
                     builder,
                     query,
                     key.clone(),
-                    match lengths {
-                        Some(lengths) => lowering::DecodeVisibility::Prefix {
-                            lengths,
-                            causal: right.is_some(),
-                        },
-                        None => lowering::DecodeVisibility::Mask(
-                            mask.expect("fused decode needs a bool mask").tensor,
-                        ),
-                    },
+                    visibility,
                     f32::from_bits(scale as u32),
                     mask_limit,
                     key_layout,

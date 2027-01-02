@@ -2476,3 +2476,53 @@ load may influence these rates.
 One Non-thinking seed (46) differed from the older draft-width
 study. Both builds in this comparison reproduced the same 50
 acceptances from 78 proposals at that seed.
+
+### Split-K decode over live prefixes
+
+The short prompt above slowed down when only the reserved cache grew.
+The length-input Attention path stopped fusing at 256 keys. For longer
+aligned caches, each query row now splits its visible prefix across
+workgroups and merges independent partials. Causal rows end at the
+valid length minus the number of later queries. A partial vector never
+extends visibility. The operation still writes the same state shapes.
+
+Use the release Metal plugin before and after this change with the same
+CLI harness, M5 Ultra (64 GPU cores), Qwen4-35B-A3B Q4_K_M and original
+BF16 MTP sidecar from ggml-org revision
+`3491e7cd686ae33d406931faf76db98fc6cb9c06`. Use raw streaming greedy
+generation. Set `NXRT_DEVICE_TOKEN_LOOP=2` for ordinary decode, 0 for
+single-step checks and 3 with `--spec-type mtp --spec-draft-max 3`
+for connected speculation. Use the first 1,024 tokens of the UTF-8
+string formed by prepending `BENCH-7c44d217fa5a4d2c91bbb146f0f6271b `
+(including the space) to the
+[Python benchmark corpus](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/admin/bench_corpora/code_python.txt).
+Decode those IDs to the raw prompt and verify round-trip tokenization.
+The prompt SHA-256 is
+`e28ffcbd6039c99f9b6015abcc7920b6fdbf48dfee4baf5162961cf44057ff52`.
+
+Median tokens per second after first publication at capacity 1,152,
+one warmup pair excluded. Each measurement alternates the two workflow
+dispatch modes. Control and candidate ran separately.
+
+| Prompt | Output tokens | Mode | Control | Split-K | Requests per build |
+| --- | ---: | --- | ---: | ---: | --- |
+| The capital of France is | 96 | Two-step | 104.85 | 161.07 | 4 each |
+| Python | 128 | Two-step | 76.70 | 149.67 | 6 and 4 |
+| Python | 128 | MTP | 121.13 | 177.04 | 6 and 4 |
+
+At capacity 128 the short control measured 162.09 tok/s with identical
+IDs. On Python, the old two-step loop first differed from single-step
+at output 72. The new single-step (143.14 tok/s), two-step and MTP
+outputs matched all 128 IDs of the original single-step and MTP runs.
+This observation does not isolate the original numerical difference
+or imply bitwise equivalence across reduction schedules. Median Python
+time to last token fell from 2,124 to 1,305 ms for two-step and from
+1,597 to 1,264 ms for MTP. The corpus provides a workload only. No
+external runtime was timed here.
+
+For the CPU-cache chat prompt and both recommended sampling profiles
+above, set capacity 1,152 and alternate plugin order for seeds 42–44.
+The ordinary two-step runs matched IDs and publication boundaries
+across all six pairs of 96-token requests. Median rates rose from
+101.77 to 159.82 tok/s with reasoning high and from 102.26 to 158.94
+with reasoning off. These are short prompts with spare capacity.
