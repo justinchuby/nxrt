@@ -1868,23 +1868,15 @@ pub fn is_float64(t: ort::ONNXTensorElementDataType) -> bool {
 ///    MLX CPU stream; widening `is_mlx_float` (used by ~everything) would admit fp64 into
 ///    GPU-stream subgraphs and hard-error at run time.
 ///
-/// 2. **MLX's CPU float64 support is partial, and silently so.** Several primitives keep the
-///    `float64` dtype on the result while computing in float32 and widening back — the array claims
-///    to be double precision and is not. Measured on MLX 0.32.2 (see the `mlx_float64_primitives`
-///    test, which re-checks this at build time):
+/// 2. A float64 result dtype is not a precision proof. MLX 0.32 computed several CPU
+///    primitives in float32 and widened them back. The pinned MLX 0.33 fixes exp, sin,
+///    cos, sigmoid, softmax and logsumexp; `mlx_float64_primitives` now requires double
+///    precision for scalar/vector inputs and compound reductions.
 ///
-///    | exact in fp64 | silently float32-accurate |
-///    |---|---|
-///    | `log` `sqrt` `rsqrt` `tanh` `expm1` `power` `abs` `neg` `sign` `floor` `ceil` `round` `reciprocal` | `exp` `sin` `cos` `erf` `sigmoid` `logaddexp` |
-///    | `add` `subtract` `multiply` `divide` `maximum` `minimum` | |
-///    | `sum` `prod` `mean` `matmul` | `logsumexp` `softmax` |
-///
-/// So an op opts in only when *every* primitive its handler emits is in the left column. Claiming a
-/// right-column op would make the EP quietly return float32-accurate answers for a float64 model,
-/// which is worse than ORT's honest `NOT_IMPLEMENTED`. That is why `Sigmoid`, `Erf`, `Gelu`, `Exp`,
-/// `Softplus`, `Mish`, `Swish` and the trig family stay fp32-only while `Log`, `Sqrt`, `Tanh`,
-/// `Relu`, `Elu`/`Selu`/`Celu` (expm1), `Clip`, `MatMul`, exact reductions and all data movement do
-/// carry fp64.
+/// Whole-operator admission remains explicit and conservative. Accurate primitives alone
+/// do not validate a handler's constants, casts or composition. Existing fp64-capable
+/// handlers use this predicate; other handlers keep their narrower dtype contract until
+/// their complete CPU-stream lowering is verified. GPU-stream predicates remain limited to fp32/fp16/bf16.
 pub fn is_mlx_cpu_float(t: ort::ONNXTensorElementDataType) -> bool {
     is_mlx_float(t) || is_float64(t)
 }

@@ -57,5 +57,11 @@ to its public C++ layout, so this must match the SDK build.
 mlx_fast_gated_delta_update and mlx_quantized_matmul. MLX 0.33.0 added
 state_at/intermediate_states to the first and global_scale to the second,
 before their stream arguments; the shim supplies their unchanged defaults
-(std::nullopt and false for state collection, std::nullopt for global scale). The installer checks and applies this patch to the
-pinned mlx-c source and records its digest in the SDK identity.
+(std::nullopt and false for state collection, std::nullopt for global scale).
+The installer checks and applies this patch to the pinned mlx-c source and
+records its digest in the SDK identity.
+
+MLX 0.33.0 also improves CPU float64 primitive precision. The regression test
+now requires double accuracy for exp/sin/cos/sigmoid across scalar, SIMD and
+tail lengths, plus softmax/logsumexp reductions. Whole-operator dtype admission
+remains separately validated and conservative.
