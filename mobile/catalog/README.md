@@ -71,8 +71,16 @@ cargo run --locked -p nxrt-metadata --bin validate_metadata -- --metadata-only m
 
 For offline host qualification, populate a directory per stage with the pinned
 graph directly inside it, including any sibling external data. Put bundled
-preprocessing graphs in their stage directories too. Place the tokenizer pinned by
-`tiny_tokenizer.json` at `tiny/text.json` beside the TinyStories graph. Run
+preprocessing graphs in their stage directories too. Stage each pinned companion
+beside its graph under the filename declared by the workflow.
+
+| Pin | Path under the catalog root |
+| --- | --- |
+| `tiny_tokenizer.json` | `tiny/text.json` |
+| `mnli_tokenizer.json` | `mnli/pair.json` |
+| `mms_vocab.json` | `mms/vocab.json` |
+
+Run
 `NXRT_CATALOG_ROOT=/absolute/path swift test --filter CatalogTests` from
 `mobile/apple` with the Workflow SDK staged. This exercises real graphs on synthetic
 inputs and checks second-call feedback. It does not measure output quality.

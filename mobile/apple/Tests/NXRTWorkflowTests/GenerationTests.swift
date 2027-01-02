@@ -173,3 +173,77 @@ func cancelAndWaitAllowsImmediateReuse() async throws {
   }
   await model.close()
 }
+
+@Test(.timeLimit(.minutes(1)))
+@MainActor
+func inspectedScopeDrainsBeforeReturning() async throws {
+  let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../native/chat.nxrtpackage")
+  let prompt = "user hello assistant"
+  let limiter = try ConcurrencyLimiter(limit: 1)
+  enum ConsumerError: Error { case stop }
+  var held: TensorModel?
+
+  func checkReleased() async throws {
+    guard let program = held else {
+      Issue.record("Model was never prepared")
+      return
+    }
+    do {
+      try await program.withTokens(prompt, interface: "reply", maxPromptTokens: 3, maxNewTokens: 2) { _ in }
+      Issue.record("Prepared program survived the model scope")
+    } catch let error as NXRTError {
+      #expect(error.message.contains("closed"))
+    }
+    held = nil
+  }
+
+  do {
+    try await Model.withInspected(package, admission: limiter) { model in
+      held = try await model.prepareTensors()
+      throw ConsumerError.stop
+    }
+    Issue.record("Lost the original consumer error")
+  } catch ConsumerError.stop {}
+  try await checkReleased()
+
+  let cancelled = Task {
+    try await Model.withInspected(package, admission: limiter) { model in
+      let program = try await model.prepareTensors()
+      held = program
+      try await program.withTokens(prompt, interface: "reply", maxPromptTokens: 3, maxNewTokens: 2) { events in
+        for try await _ in events {
+          withUnsafeCurrentTask { $0?.cancel() }
+          try Task.checkCancellation()
+        }
+      }
+    }
+  }
+  await #expect(throws: CancellationError.self) { try await cancelled.value }
+  try await checkReleased()
+
+  let tokens = try await Model.withInspected(package, maxLoadBytes: 1 << 20, admission: limiter) { model in
+    let program = try await model.prepareTensors()
+    held = program
+    return try await program.withTokens(prompt, interface: "reply", maxPromptTokens: 3, maxNewTokens: 2) { events in
+      var ids: [UInt32] = []
+      for try await event in events { ids.append(event.token) }
+      return ids
+    }
+  }
+  #expect(tokens == [4, 5])
+  try await checkReleased()
+}
+
+@Test
+func inspectedScopeHonorsDisabledDrivers() async throws {
+  let package = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+    .appendingPathComponent("../../../native/chat.nxrtpackage")
+  let driver = "pkg.nxrt.text.generate@1"
+  try await Model.withInspected(package, disabledDrivers: [driver]) { model in
+    #expect(model.generationChoices.isEmpty)
+    let view = try #require(model.descriptors.compactMap { $0.generation["reply"] }.first)
+    #expect(view.status == "unavailable")
+    #expect(view.reason?.contains(driver) == true)
+  }
+}

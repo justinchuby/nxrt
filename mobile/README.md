@@ -37,25 +37,25 @@ exposes `pixels` and `scores` independently of the graph's `X` and `Y` ports.
 
 ```swift
 import NXRTWorkflow
-let model = try await Model.inspect(directory)
-do {
+let scores = try await Model.withInspected(directory) { model in
   let prepared = try await model.prepareTensors()
-  let scores = try await prepared.run(["pixels": image], outputs: ["scores"])
-  await model.close()
-  return scores["scores"]
-} catch {
-  await model.close()
-  throw error
+  return try await prepared.run(["pixels": image], outputs: ["scores"])["scores"]
 }
 ```
 
 ```kotlin
 import ai.nxrt.Model
-val scores = Model.inspect(directory.absolutePath).use { model ->
+val scores = Model.withInspected(directory.absolutePath) { model ->
     val prepared = model.prepareTensors()
     prepared.run(mapOf("pixels" to image), listOf("scores")).getValue("scores")
 }
 ```
+
+Keep the package files available until `withInspected` returns. Prepare once
+and run as many calls as needed inside the scope. It closes the model and
+all prepared handles on success, error or cancellation. Return output tensors
+or other detached values. Use `Model.inspect` with explicit `close` when the
+model must live across separate UI actions.
 
 Use `prepareTensors(entry:)` in Swift or `prepareTensors(entry)` in Kotlin
 to select a named program. Omit the key for a compatible default or sole
@@ -214,7 +214,8 @@ against the byte count and SHA-256 in `catalog/<name>.json` and copy it as
 `catalog/<name>.onnx` under the Playground app cache (`Library/Caches` on iOS,
 `cache` on Android). Use `mnist`, `mobilenet`, `u2netp`, `kolam`, `mnli` and
 `mms`. Verify the additional [character vocabulary](catalog/mms_vocab.json)
-and copy it as `catalog/vocab.json`. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
+and [entailment tokenizer](catalog/mnli_tokenizer.json). Copy them as
+`catalog/vocab.json` and `catalog/pair.json` respectively. Run `DownloadTests/testCatalogTensors` on the iOS simulator and
 `-e catalog true -e class ai.nxrt.playground.PlaygroundTest#catalogTensors`
 on the Android emulator. The tests validate waveform samples without playback.
 
@@ -954,8 +955,22 @@ default program is optional. Each request must fit
 `promptTokens + maxNewTokens - 1 <= maxRows`. Lower **Output limit** to
 leave room for a longer prompt. The UI caps output at 128 tokens per turn.
 
-Kotlin callers can use a scoped worker to keep the native model on one
-thread across suspension, stream collection and cancellation.
+Both SDKs own the native worker through inspection, stream collection and
+cleanup. Swift keeps the closure on the caller’s actor. Kotlin runs it on
+the model worker, so switch to the main dispatcher for UI updates.
+
+```swift
+try await Model.withInspected(url, maxLoadBytes: 67_108_864) { model in
+  guard let choice = model.generationChoices.first(where: { $0.name == "reply" }) else { return }
+  let program = try await model.prepareTensors(entry: choice.program)
+  try await program.withTokens("user hello assistant", interface: choice.name,
+                               maxPromptTokens: 3, maxNewTokens: 2, rendering: .generated) { events in
+    for try await event in events where event.changed {
+      if let text = event.text { await show(text) }
+    }
+  }
+}
+```
 
 ```kotlin
 Model.withInspected(path, maxLoadBytes = 67108864L) { model ->

@@ -106,15 +106,9 @@ struct SynthesisLab: View {
 
   nonisolated static func synthesize(_ text: String, path: URL, entry: String?, limit: Int,
                                      admission: ConcurrencyLimiter) async throws -> SpeechClip {
-    let owner = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
-    do {
+    return try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { owner in
       let audio = try await owner.prepareSynthesis(entry: entry).synthesize(text)
-      let clip = try SpeechClip(audio.samples, rate: audio.sampleRate)
-      await owner.close()
-      return clip
-    } catch {
-      await owner.close()
-      throw error
+      return try SpeechClip(audio.samples, rate: audio.sampleRate)
     }
   }
 

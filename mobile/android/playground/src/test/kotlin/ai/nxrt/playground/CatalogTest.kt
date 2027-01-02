@@ -25,7 +25,7 @@ class CatalogTest {
         fun open(name: String, execution: Stage.Execution = Stage.Execution.TENSORS): Stage {
             val files = File(root, name).listFiles()!!
             val graph = files.single { it.extension == "onnx" || it.extension == "textproto" }
-            val data = files.singleOrNull { it.name.endsWith("_data") }
+            val data = files.singleOrNull { it.name.endsWith("_data") || it.name in setOf("vocab.json", "pair.json") }
             val limit = if (name.startsWith("starling") && graph.extension == "onnx") graph.length() else null
             return Stage.open(name, graph.absolutePath, maxLoadBytes = limit, execution = execution,
                 externalData = data?.let { it to it.name })

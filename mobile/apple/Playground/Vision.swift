@@ -114,14 +114,9 @@ struct Photo: Transferable {
       files: [(graph, "model.onnx"), (Speech.resource("synset.txt"), "synset.txt"),
               (Speech.resource("mobilenet_input.onnx.textproto"), "input.onnx.textproto")])
     defer { try? FileManager.default.removeItem(at: directory) }
-    let owner = try await Model.inspect(directory, maxLoadBytes: 16_000_000, admission: admission)
-    do {
+    try await Model.withInspected(directory, maxLoadBytes: 16_000_000, admission: admission) { owner in
       try await run(Classifier(model: owner.prepareClassifier()))
-    } catch {
-      await owner.close()
-      throw error
     }
-    await owner.close()
   }
 
   static func image(_ rgb: Tensor) throws -> CGImage {
@@ -178,14 +173,9 @@ enum VisionSource: Sendable {
     case .catalog(let pin, let root):
       try await Photo.withImageModel(pin.open(in: root), admission: admission, run: run)
     case .package(let open, let entry, let limit):
-      let owner = try await Model.inspect(open(), maxLoadBytes: limit, admission: admission)
-      do {
+      try await Model.withInspected(open(), maxLoadBytes: limit, admission: admission) { owner in
         try await run(Classifier(model: owner.prepareClassifier(entry: entry)))
-      } catch {
-        await owner.close()
-        throw error
       }
-      await owner.close()
     }
   }
 
@@ -196,21 +186,15 @@ enum VisionSource: Sendable {
         try await $0.prepareForeground().segmentAligned(rgb)
       }
     case .package(let open, let entry, let limit):
-      let owner = try await Model.inspect(open(), maxLoadBytes: limit, admission: admission)
-      do {
-        let output = try await owner.prepareForeground(entry: entry).segmentAligned(rgb)
-        await owner.close()
-        return output
-      } catch {
-        await owner.close()
-        throw error
+      return try await Model.withInspected(open(), maxLoadBytes: limit, admission: admission) { owner in
+        return try await owner.prepareForeground(entry: entry).segmentAligned(rgb)
       }
     }
   }
 }
 
 struct PhotoLab: View {
-  static let pin: HubArtifact? = {
+  nonisolated static let pin: HubArtifact? = {
     guard let url = Bundle.main.url(forResource: "mobilenet", withExtension: "json") else { return nil }
     return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 16_000_000)
   }()
@@ -338,7 +322,7 @@ enum SegmentPhoto {
 }
 
 struct SegmentLab: View {
-  static let pin: HubArtifact? = {
+  nonisolated static let pin: HubArtifact? = {
     guard let url = Bundle.main.url(forResource: "u2netp", withExtension: "json") else { return nil }
     return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 5_000_000)
   }()
@@ -380,7 +364,7 @@ struct SegmentLab: View {
 }
 
 struct KolamLab: View {
-  static let pin: HubArtifact? = {
+  nonisolated static let pin: HubArtifact? = {
     guard let url = Bundle.main.url(forResource: "kolam", withExtension: "json") else { return nil }
     return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 3_000_000)
   }()

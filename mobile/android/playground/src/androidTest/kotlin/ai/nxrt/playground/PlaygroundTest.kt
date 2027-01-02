@@ -257,7 +257,11 @@ class PlaygroundTest {
             check(pattern.shape.contentEquals(longArrayOf(1, 64, 64)))
             fun ids(vararg values: Long) = Tensor.longs(longArrayOf(1, values.size.toLong()), values)
             val text = mapOf("input_ids" to ids(1, 2, 3), "attention_mask" to ids(1, 1, 1))
-            val logits = run("mnli", text + ("token_type_ids" to ids(0, 0, 1)), "logits")
+            val logits = Stage.withModel("mnli", File(root, "mnli.onnx"), admission = host,
+                sidecar = File(root, "pair.json") to "pair.json") {
+                it.prepareTensors().run(text + ("token_type_ids" to ids(0, 0, 1)), listOf("logits")).getValue("logits")
+            }
+            check(logits.toFloatArray().all { it.isFinite() })
             check(logits.shape.contentEquals(longArrayOf(1, 3)))
             val waveform = Stage.withModel("mms", File(root, "mms.onnx"), admission = host,
                 sidecar = File(root, "vocab.json") to "vocab.json") {

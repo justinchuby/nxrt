@@ -274,6 +274,34 @@ public final class Model: Sendable {
     try Task.checkCancellation()
   }
 
+  /// Inspect, prepare and run within the caller's isolation. Native teardown
+  /// finishes before the result or error is delivered, including cancellation.
+  /// Return detached results. Prepared handles share the model's lifetime.
+  public static func withInspected<Value: Sendable>(
+    _ root: URL, maxLoadBytes: Int? = nil, admission: ConcurrencyLimiter? = nil,
+    placement: PlacementPolicy = .automatic, disabledDrivers: Set<String> = [],
+    isolation: isolated (any Actor)? = #isolation,
+    _ body: (Model) async throws -> Value
+  ) async throws -> Value {
+    let model = try await inspect(root, maxLoadBytes: maxLoadBytes, admission: admission,
+                                  placement: placement, disabledDrivers: disabledDrivers)
+    return try await model.withLifetime(isolation: isolation, body)
+  }
+
+  func withLifetime<Value: Sendable>(
+    isolation: isolated (any Actor)?, _ body: (Model) async throws -> Value
+  ) async throws -> Value {
+    do {
+      try Task.checkCancellation()
+      let value = try await body(self)
+      await close()
+      return value
+    } catch {
+      await close()
+      throw error
+    }
+  }
+
   /// Omit exact v3 application contracts such as pkg.nxrt.text.generate@1.
   public static func inspect(_ root: URL, maxLoadBytes: Int? = nil,
                              admission: ConcurrencyLimiter? = nil, placement: PlacementPolicy = .automatic,

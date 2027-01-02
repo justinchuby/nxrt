@@ -1149,14 +1149,8 @@ struct Models: View {
         if let sampler = item.seededNormal {
           DisclosureGroup("Seeded sampling · " + (item.entry ?? "Default")) {
             SamplingLab(capability: sampler, sample: { seed in
-              let owner = try await Model.inspect(try await entry.open(), maxLoadBytes: Int(modelLimit), admission: admission)
-              do {
-                let output = try await owner.prepareSeededNormal(entry: item.entry).sample(seed: seed)
-                await owner.close()
-                return output
-              } catch {
-                await owner.close()
-                throw error
+              return try await Model.withInspected(entry.open(), maxLoadBytes: Int(modelLimit), admission: admission) { owner in
+                return try await owner.prepareSeededNormal(entry: item.entry).sample(seed: seed)
               }
             }, start: { useModel(entry, $0) })
           }.id(entry.id.appendingPathComponent(String(i)))
@@ -1332,17 +1326,17 @@ struct Models: View {
         var choices: [Model.GenerationChoice] = []
         var workflows: [Model.Descriptor] = []
         do {
-          let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
-          choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil || $0.utterances != nil }
-          for item in inspected.descriptors {
-            for (name, view) in item.generation where view.reason != nil {
-              details.append("\(name) · \(view.reason ?? view.status)")
+          try await Model.withInspected(path, maxLoadBytes: Int(modelLimit), admission: admission) { inspected in
+            choices = inspected.generationChoices
+            workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil || $0.utterances != nil }
+            for item in inspected.descriptors {
+              for (name, view) in item.generation where view.reason != nil {
+                details.append("\(name) · \(view.reason ?? view.status)")
+              }
+              let status = item.availability.reason ?? "Ready to prepare"
+              details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
             }
-            let status = item.availability.reason ?? "Ready to prepare"
-            details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
           }
-          await inspected.close()
         } catch {
           details.append("Workflow inspection failed. " + error.localizedDescription)
         }
@@ -1603,8 +1597,7 @@ private struct PackageGeneration: View {
   }
 
   @MainActor private func run(_ choice: Model.GenerationChoice, url: URL, started: ContinuousClock.Instant) async throws -> StreamTiming {
-    let owner = try await Model.inspect(url, maxLoadBytes: limit, admission: admission)
-    do {
+    return try await Model.withInspected(url, maxLoadBytes: limit, admission: admission) { owner in
       let program = try await owner.prepareTensors(entry: choice.program)
       try checkAdmission()
       status = "Generating…"
@@ -1621,11 +1614,7 @@ private struct PackageGeneration: View {
           try await consume(events, started: started)
         }
       }
-      await owner.close()
       return result
-    } catch {
-      await owner.close()
-      throw error
     }
   }
 
@@ -1721,8 +1710,7 @@ private struct WorkflowEditor: View {
     result = ""
     let inputs = try form.feeds(edits, sizes)
     let names = form.ports.outputs.keys.sorted()
-    let owner = try await Model.inspect(entry.open(), maxLoadBytes: limit, admission: admission)
-    do {
+    try await Model.withInspected(entry.open(), maxLoadBytes: limit, admission: admission) { owner in
       let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,
                                                  version: descriptor.version)
       let outputs = try await model.run(inputs, outputs: names)
@@ -1732,10 +1720,6 @@ private struct WorkflowEditor: View {
         let preview = EditorType(rawValue: value.dataType)?.preview(value.bytes) ?? "\(value.bytes.count) bytes"
         return "\(name) \(value.shape) · \(preview)"
       }.joined(separator: "\n")
-    } catch {
-      await owner.close()
-      throw error
     }
-    await owner.close()
   }
 }

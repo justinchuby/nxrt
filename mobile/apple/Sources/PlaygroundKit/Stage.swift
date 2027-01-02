@@ -43,15 +43,7 @@ public final class Stage: Sendable {
   ) async throws -> T {
     let directory = try stage(name, graph, metadataRoot, sidecar)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let model = try await Model.inspect(directory, maxLoadBytes: maxLoadBytes, admission: admission)
-    do {
-      let result = try await body(model)
-      await model.close()
-      return result
-    } catch {
-      await model.close()
-      throw error
-    }
+    return try await Model.withInspected(directory, maxLoadBytes: maxLoadBytes, admission: admission, body)
   }
 
   private static func stage(_ name: String, _ graph: URL, _ metadataRoot: URL?,
