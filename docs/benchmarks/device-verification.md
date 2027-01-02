@@ -5011,3 +5011,45 @@ first, alternating Function and Inline in each process. The six-sample
 medians were 140.66 to 184.81 tok/s at high effort and 128.30 to
 169.76 with thinking off. Compare these separate runs cautiously.
 IDs, publication groups and speculative counters matched for every seed.
+
+### Split TopK with a short live prefix
+
+Large reservations can leave entire splits masked. In the first run
+of a split with at least 512 slots, reduce the last non-mask position
+across subgroups during loading. If it fits in the first subgroup,
+sort just those 32 lanes. A prefix of zero or one needs no sort.
+The remaining equal infinities are already ordered by original index,
+followed by padding. A key below the mask in the requested total
+order forces the full sort. Later chunks can still beat the threshold.
+
+Use the same M5 Ultra, comparing Drift at 4cd389dba with this change.
+For an isolated probe, use the repeating 251-value FP32 pattern in
+`metal_v5_topk_rolling_large_channels_matches_reference`, fill the
+suffix with negative infinity and request the largest 512. Compile
+both graphs, reuse buffers and time batches of 32 executions with
+host elapsed time divided by 32. Alternate first graph each pair,
+warm five pairs and measure 30. Check values and INT64 indices
+against the CPU reference. The last column counts faster batches.
+
+| Rows | Width | Live | Before µs | After µs | Wins |
+| ---: | ---: | ---: | ---: | ---: | ---: |
+| 1 | 8,225 | 32 | 26.95 | 23.75 | 30 |
+| 3 | 8,225 | 32 | 31.05 | 26.22 | 30 |
+| 3 | 32,769 | 32 | 34.80 | 31.91 | 30 |
+| 3 | 8,225 | 0 | 31.00 | 26.48 | 30 |
+| 1 | 8,225 | 8,192 | 43.89 | 44.51 | 10 |
+| 3 | 8,225 | 8,192 | 51.62 | 51.52 | 13 |
+| 3 | 32,769 | 32,768 | 67.70 | 68.04 | 8 |
+
+The extra vote can cost time on mostly live rows. For the short France
+prompt above, reserve 32,896 positions, generate 96 greedy tokens with
+loop limit two and alternate plugins in one process with seeds 42–45.
+All four pairs matched output and favored the candidate, with median
+throughput of 116.11 and 116.76 tok/s. This small difference needs
+more runs to establish an end-to-end benefit. The 4,224 reservation
+does not use this split kernel.
+
+For a sampled correctness check, run the CPU-cache chat at capacity
+16,384 with adaptive MTP cap three, loop limit three, seed 42 and 96
+outputs. Load one engine at a time. Both recommended sampling profiles
+matched IDs, publication groups and proposal counters across builds.

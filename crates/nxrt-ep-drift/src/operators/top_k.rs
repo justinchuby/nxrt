@@ -1129,12 +1129,19 @@ MAIN_FUNCTION($0) {{
 // next cross-subgroup pass. Starting at slot_k only merges two runs.
 macro_rules! sort_block {
     ($offset:literal, $direction:literal, $first:literal) => {
+        sort_block!($offset, $direction, $first, "{slot_k}")
+    };
+    ($offset:literal, $direction:literal, $first:literal, $limit:literal) => {
         concat!(
             "    for (int width = ",
             $first,
-            r#"; width <= {slot_k}; width *= 2) {{
+            r#"; width <= "#,
+            $limit,
+            r#"; width *= 2) {{
       for (int stride = width / 2; stride >= 32; stride /= 2) {{
-        for (int pair = local; pair < {slot_k} / 2; pair += {threads}) {{
+        for (int pair = local; pair < "#,
+            $limit,
+            r#" / 2; pair += {threads}) {{
           int pos = pair + (pair / stride) * stride;
           int left = "#,
             $offset,
@@ -1157,7 +1164,9 @@ macro_rules! sort_block {
         }}
         ucl::SyncThreads<WorkGroup, Local>();
       }}
-      for (int pos = local; pos < {slot_k}; pos += {threads}) {{
+      for (int pos = local; pos < "#,
+            $limit,
+            r#"; pos += {threads}) {{
         int slot = "#,
             $offset,
             r#"pos;
@@ -1430,8 +1439,11 @@ MAIN_FUNCTION($0) {{
   int s_end = min(s_start + {slices_per_split}, {total_slices});
   int c_start = s_start * 4;
   int c_end = min(s_end * 4, {channels});
-  int len = max(0, c_end - c_start);
-
+  // After FLOAT_ORDER (and inversion for smallest), -inf for largest
+  // and +inf for smallest have the same key. Equal keys are already
+  // in ascending index order. A worse key (e.g. a NaN) forces a full sort.
+  const uint masked = 0x007fffffu;
+  int prefix_end = 0;
   // Load first slot_k elements from [c_start..c_end) and bitonic-sort descending.
   for (int slice = local; slice < {slot_k} / 4; slice += {threads}) {{
     int idx0 = c_start + slice * 4;
@@ -1444,15 +1456,30 @@ MAIN_FUNCTION($0) {{
       {FLOAT_ORDER}
       {invert}
       int dst = slice * 4 + lane;
+      if ({slot_k} >= 512 && valid && key != masked)
+        prefix_end = max(prefix_end, key < masked ? {slot_k} : dst + 1);
       keys[dst] = valid ? key : 0u;
       indices[dst] = valid ? index : {channels};
     }}
   }}
+  // Only wide blocks amortize the subgroup vote. When the first
+  // subgroup contains every unmasked key, leave the suffix in place.
+  if ({slot_k} >= 512) {{
+    int group_end = simd_max(prefix_end);
+    if (sg_lane == 0) tg_hit[sg] = group_end;
+  }}
   ucl::SyncThreads<WorkGroup, Local>();
-  if (len > 1) {{
+  int prefix = {slot_k} >= 512
+      ? simd_max(sg_lane < {threads} / 32 ? tg_hit[sg_lane] : 0)
+      : c_end - c_start;
+  if (prefix > 1) {{
+    int active = {slot_k} >= 512 && prefix <= 32 ? 32 : {slot_k};
 "#,
-        sort_block!("", "==", "32"),
+        sort_block!("", "==", "32", "active"),
         r#"
+  }} else if ({slot_k} >= 512) {{
+    // Finish reading tg_hit before the next chunk reuses it.
+    ucl::SyncThreads<WorkGroup, Local>();
   }}
 
   // Stream remaining slot_k chunks within [c_start..c_end).
