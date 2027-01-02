@@ -197,7 +197,9 @@ impl Emitter<'_, '_> {
                     } else {
                         gate
                     };
-                    let grouped = self.builder.reshape(&gate, [1, groups, channels, width])?;
+                    let grouped = self
+                        .builder
+                        .reshape(&gate, [input.shape()[1], groups, channels, width])?;
                     let swapped = self.builder.transpose(&grouped, [0, 2, 1, 3])?;
                     self.builder.reshape(&swapped, input.shape())?
                 }
@@ -223,40 +225,41 @@ impl Emitter<'_, '_> {
         } = layout
         {
             let heads = groups * channels;
-            let layout = [1, 1, heads, width];
-            if input.shape() != layout {
-                return Err(unsupported(
-                    node,
-                    "permuted gated RMS requires a single row of heads",
-                ));
-            }
+            let rows = input.shape()[1];
+            let layout = [1, rows, heads, width];
             let gate = gate.storage_view()?;
             let slice_off = offset / 4;
             let (gate, read) = match gate.shape() {
-                [1, 1, 1, words]
-                    if heads
-                        .checked_mul(width)
-                        .and_then(|n| slice_off.checked_mul(4)?.checked_add(n))
-                        .is_some_and(|end| end <= words) =>
+                // Projection storage packs all heads into each token's channels.
+                [1, 1, r, words]
+                    if r == rows
+                        && heads
+                            .checked_mul(width)
+                            .and_then(|n| slice_off.checked_mul(4)?.checked_add(n))
+                            .is_some_and(|end| end <= words) =>
                 {
                     let expr = if slice_off == 0 {
-                        "args.gate.Read(0, 0, source_head * args.output.Slices() + slice)"
+                        "args.gate.Read(y, 0, source_head * args.output.Slices() + slice)"
                             .to_owned()
                     } else {
                         format!(
-                            "args.gate.Read(0, 0, {slice_off} + source_head * args.output.Slices() + slice)"
+                            "args.gate.Read(y, 0, {slice_off} + source_head * args.output.Slices() + slice)"
                         )
                     };
                     (gate, expr)
                 }
-                [1, h, w, c] if slice_off == 0 && [h, w, c] == [groups, channels, width] => (
-                    gate,
-                    "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice)"
-                        .to_owned(),
-                ),
+                [r, h, w, c]
+                    if slice_off == 0 && [r, h, w, c] == [rows, groups, channels, width] =>
+                {
+                    (
+                        gate,
+                        "args.gate.Read(source_head % CHANNELS, source_head / CHANNELS, slice, y)"
+                            .to_owned(),
+                    )
+                }
                 _ if slice_off == 0 => (
                     self.builder.reshape(&gate, layout)?,
-                    "args.gate.Read(source_head, 0, slice)".to_owned(),
+                    "args.gate.Read(source_head, y, slice)".to_owned(),
                 ),
                 _ => {
                     return Err(unsupported(

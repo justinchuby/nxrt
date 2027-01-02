@@ -145,8 +145,8 @@ fn packed_projection_balances_rows_without_extra_weight_reads() {
 fn q8_projection_clamps_partial_columns_and_gates_once() {
     for gate in [false, true] {
         for (source, row) in [
-            (metal_q8_gemm_prefill(5, 7, 17, 4, 2, gate, None), "r"),
-            (metal_q8_gemm_prefill_split(5, 7, 17, 4, gate), "r"),
+            (metal_q8_gemm_prefill(5, 7, 17, 4, 2, gate, None, None), "r"),
+            (metal_q8_gemm_prefill_split(5, 7, 17, 4, gate, None), "r"),
             (metal_q8_4col(7, 17, 2, "READ_PAIR", gate), "row"),
             (metal_q8_4col_split(7, 17, 4, "READ_PAIR", gate), "row"),
         ] {
@@ -160,6 +160,20 @@ fn q8_projection_clamps_partial_columns_and_gates_once() {
     }
 }
 
+// Resolve both vectors separately. For a head with an odd number of
+// float4 slices the second vector can belong to the next logical head.
+fn q8_activation_reads(head_view: Option<[i32; 3]>) -> [String; 2] {
+    ["x_idx", "x_idx + 1"].map(|s| {
+        if let Some([groups, channels, width]) = head_view {
+            let slices = width / 4;
+            format!("args.x.Read(((({s}) / {slices}) % {groups}) * {channels} + (({s}) / {slices}) / {groups}, r, ({s}) % {slices})")
+        } else {
+            format!("args.x.Read(r, 0, {s})")
+        }
+    })
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(super) fn metal_q8_gemm_prefill(
     rows: usize,
     columns: usize,
@@ -168,7 +182,9 @@ pub(super) fn metal_q8_gemm_prefill(
     sg_per_wg: usize,
     has_gate: bool,
     partition: Option<usize>,
+    head_view: Option<[i32; 3]>,
 ) -> String {
+    let [xa, xb] = q8_activation_reads(head_view);
     let (limit, write) = match partition {
         None => (
             "args.output.Slices()".to_owned(),
@@ -185,7 +201,7 @@ pub(super) fn metal_q8_gemm_prefill(
     let last_row = rows - 1;
     let gate_epilogue = q8_gate(has_gate, "r");
     shader_template!(
-        tile_m, sg_per_wg, rows, last_col, blocks, last_row, columns, gate_epilogue, limit, write;
+        xa, xb, tile_m, sg_per_wg, rows, last_col, blocks, last_row, columns, gate_epilogue, limit, write;
         r#"
 MAIN_FUNCTION($0) {{
   struct Q8Block {{ half scale; packed_ushort4 values[4]; }};
@@ -216,7 +232,7 @@ MAIN_FUNCTION($0) {{
       float4 vb = float4(as_type<char4>(u0.zw)) * s0;
       for (int m = 0; m < {tile_m}; ++m) {{
         int r = min(row0 + m, {last_row});
-        t0[m] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t0[m] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -226,7 +242,7 @@ MAIN_FUNCTION($0) {{
       float4 vb = float4(as_type<char4>(u1.zw)) * s1;
       for (int m = 0; m < {tile_m}; ++m) {{
         int r = min(row0 + m, {last_row});
-        t1[m] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t1[m] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -236,7 +252,7 @@ MAIN_FUNCTION($0) {{
       float4 vb = float4(as_type<char4>(u2.zw)) * s2;
       for (int m = 0; m < {tile_m}; ++m) {{
         int r = min(row0 + m, {last_row});
-        t2[m] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t2[m] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -246,7 +262,7 @@ MAIN_FUNCTION($0) {{
       float4 vb = float4(as_type<char4>(u3.zw)) * s3;
       for (int m = 0; m < {tile_m}; ++m) {{
         int r = min(row0 + m, {last_row});
-        t3[m] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t3[m] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
   }}
@@ -277,13 +293,15 @@ pub(super) fn metal_q8_gemm_prefill_split(
     blocks: usize,
     sg_per_slice: usize,
     has_gate: bool,
+    head_view: Option<[i32; 3]>,
 ) -> String {
+    let [xa, xb] = q8_activation_reads(head_view);
     let last_col = columns - 1;
     let block_stride = sg_per_slice * 8;
     let partial_count = sg_per_slice * rows;
     let gate_epilogue = q8_gate(has_gate, "r");
     shader_template!(
-        partial_count, last_col, blocks, rows, block_stride, sg_per_slice, columns,
+        xa, xb, partial_count, last_col, blocks, rows, block_stride, sg_per_slice, columns,
         gate_epilogue;
         r#"
 MAIN_FUNCTION($0) {{
@@ -314,7 +332,7 @@ MAIN_FUNCTION($0) {{
       float4 va = float4(as_type<char4>(u0.xy)) * s0;
       float4 vb = float4(as_type<char4>(u0.zw)) * s0;
       for (int r = 0; r < {rows}; ++r) {{
-        t0[r] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t0[r] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -323,7 +341,7 @@ MAIN_FUNCTION($0) {{
       float4 va = float4(as_type<char4>(u1.xy)) * s1;
       float4 vb = float4(as_type<char4>(u1.zw)) * s1;
       for (int r = 0; r < {rows}; ++r) {{
-        t1[r] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t1[r] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -332,7 +350,7 @@ MAIN_FUNCTION($0) {{
       float4 va = float4(as_type<char4>(u2.xy)) * s2;
       float4 vb = float4(as_type<char4>(u2.zw)) * s2;
       for (int r = 0; r < {rows}; ++r) {{
-        t2[r] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t2[r] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
     {{
@@ -341,7 +359,7 @@ MAIN_FUNCTION($0) {{
       float4 va = float4(as_type<char4>(u3.xy)) * s3;
       float4 vb = float4(as_type<char4>(u3.zw)) * s3;
       for (int r = 0; r < {rows}; ++r) {{
-        t3[r] += dot(args.x.Read(r, 0, x_idx), va) + dot(args.x.Read(r, 0, x_idx + 1), vb);
+        t3[r] += dot({xa}, va) + dot({xb}, vb);
       }}
     }}
   }}

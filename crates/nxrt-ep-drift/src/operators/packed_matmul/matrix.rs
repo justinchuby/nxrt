@@ -191,12 +191,13 @@ pub(crate) fn emit_matrix(
                         .is_some_and(|count| count as usize == depth)
             })
             .ok_or_else(|| invalid("head view geometry does not match the projection width"))?;
-        if rows != 1
+        if !subgroup
+            || !supports_projection_view(rows)
             || matrix.weights != DataType::Uint8
-            || activation.shape() != [1, 1, heads, width]
+            || activation.shape() != [1, rows as i32, heads, width]
         {
             return Err(invalid(
-                "head view requires a single Q8_0 activation row in dense head storage",
+                "head view requires one Q8_0 row tile in dense head storage",
             ));
         }
         (activation.clone(), None)
@@ -740,7 +741,7 @@ pub(crate) fn emit_matrix(
         return builder.reshape(&result[0], output_shape);
     }
     // Smaller or gated prefill shares each weight load across up to four rows.
-    if subgroup && rows >= 2 && head_view.is_none() && input_gate.is_none() {
+    if subgroup && rows >= 2 && input_gate.is_none() {
         let (tile_m, row_tiles) = projection_rows(rows);
         let slices = columns.div_ceil(4);
         let has_gate = scalar_sigmoid_gate.is_some();
@@ -764,14 +765,23 @@ pub(crate) fn emit_matrix(
             (
                 Some([wg_threads, row_tiles as u32, groups_z]),
                 Some([wg_threads, 1, 1]),
-                metal_q8_gemm_prefill(rows, columns, blocks, tile_m, sg_per_wg, has_gate, None),
+                metal_q8_gemm_prefill(
+                    rows, columns, blocks, tile_m, sg_per_wg, has_gate, None, head_view,
+                ),
             )
         } else {
             let wg_threads = (sg_per_slice * 32) as u32;
             (
                 Some([wg_threads, 1, slices as u32]),
                 Some([wg_threads, 1, 1]),
-                metal_q8_gemm_prefill_split(rows, columns, blocks, sg_per_slice, has_gate),
+                metal_q8_gemm_prefill_split(
+                    rows,
+                    columns,
+                    blocks,
+                    sg_per_slice,
+                    has_gate,
+                    head_view,
+                ),
             )
         };
         let gate_wire = scalar_sigmoid_gate
@@ -986,6 +996,7 @@ pub(crate) fn emit_partition(
         groups,
         false,
         Some(cut as usize / 4),
+        None,
     );
     // SAFETY: A subgroup writes one aligned slice in exactly one output for each row.
     let values = unsafe {

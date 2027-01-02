@@ -837,6 +837,12 @@ use half_prefill::*;
 mod q8_prefill;
 use q8_prefill::*;
 
+/// Only a single row tile reads the head permutation without repeating
+/// address calculations across tiles or displacing a larger prefill GEMM.
+pub(crate) fn supports_projection_view(rows: usize) -> bool {
+    rows > 0 && projection_rows(rows).1 == 1
+}
+
 fn metal_half_gemv_4col(dtype: DataType, columns: usize, depth: usize, sg_per_wg: usize) -> String {
     let last_col = columns - 1;
     let vec4 = depth / 4;

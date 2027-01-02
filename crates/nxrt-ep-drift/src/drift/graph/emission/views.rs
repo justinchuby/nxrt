@@ -35,7 +35,7 @@ impl Emitter<'_, '_> {
                     )
                     .is_ok_and(|spec| spec.admits_value_head_view(groups, channels))
             });
-            let packed_projection = rows == 1
+            let packed_projection = crate::packed_matmul::supports_projection_view(rows as usize)
                 && consumers.iter().all(|&(consumer, slot)| {
                     let projection = graph.node(consumer);
                     slot == 0
@@ -83,7 +83,7 @@ impl Emitter<'_, '_> {
                     return Ok(());
                 }
                 if packed_projection
-                    && backing.shape() == [1, 1, heads, width]
+                    && backing.shape() == [1, rows, heads, width]
                     && admit!(
                         DriftProjectionView,
                         api,

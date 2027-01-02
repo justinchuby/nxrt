@@ -1,6 +1,7 @@
 use super::*;
 
 pub(in crate::drift) fn permuted_rms_graph(
+    rows: usize,
     flatten: bool,
     slice: bool,
     prefix: usize,
@@ -13,9 +14,9 @@ pub(in crate::drift) fn permuted_rms_graph(
     let full = prefix + total;
     let mut graph = ir();
     graph.set_opset_import(String::new(), 29);
-    let x = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let x = graph.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
     let scale = graph.create_value(DataType::Float32, static_shape([width]));
-    let packed = graph.create_value(DataType::Float32, static_shape([1, 1, full]));
+    let packed = graph.create_value(DataType::Float32, static_shape([1, rows, full]));
 
     let c_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
         let id = g.create_value(DataType::Int64, static_shape([vals.len()]));
@@ -35,25 +36,25 @@ pub(in crate::drift) fn permuted_rms_graph(
     let s_axis = c_i64(&mut graph, &[-1]);
     let sh_5d = c_i64(
         &mut graph,
-        &[1, 1, groups as i64, channels as i64, width as i64],
+        &[1, rows as i64, groups as i64, channels as i64, width as i64],
     );
-    let sh_flat = c_i64(&mut graph, &[1, 1, total as i64]);
-    let sh_4d = c_i64(&mut graph, &[1, 1, heads as i64, width as i64]);
+    let sh_flat = c_i64(&mut graph, &[1, rows as i64, total as i64]);
+    let sh_4d = c_i64(&mut graph, &[1, rows as i64, heads as i64, width as i64]);
 
-    let sliced = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
+    let sliced = graph.create_value(DataType::Float32, static_shape([1, rows, total]));
     let v5d = graph.create_value(
         DataType::Float32,
-        static_shape([1, 1, groups, channels, width]),
+        static_shape([1, rows, groups, channels, width]),
     );
     let tr = graph.create_value(
         DataType::Float32,
-        static_shape([1, 1, channels, groups, width]),
+        static_shape([1, rows, channels, groups, width]),
     );
-    let flat = graph.create_value(DataType::Float32, static_shape([1, 1, total]));
-    let v4d = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
-    let sig = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
-    let rms = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
-    let out = graph.create_value(DataType::Float32, static_shape([1, 1, heads, width]));
+    let flat = graph.create_value(DataType::Float32, static_shape([1, rows, total]));
+    let v4d = graph.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
+    let sig = graph.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
+    let rms = graph.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
+    let out = graph.create_value(DataType::Float32, static_shape([1, rows, heads, width]));
     graph.add_output(out);
 
     graph.add_input(x);
@@ -119,6 +120,15 @@ pub(in crate::drift) fn permuted_rms_graph(
     graph
 }
 
+#[test]
+fn grouped_gate_preserves_token_rows() -> anyhow::Result<()> {
+    for rows in [2, 3, 4] {
+        let graph = permuted_rms_graph(rows, false, false, 0, 0.03125);
+        super::super::assert_single_shader(&graph)?;
+    }
+    Ok(())
+}
+
 pub(super) fn check_sliced_permuted_gated_rms(
     flatten: bool,
     device: Option<Device>,
@@ -132,7 +142,7 @@ pub(super) fn check_sliced_permuted_gated_rms(
     let full = prefix + total;
     let eps = 0.03125_f32;
 
-    let graph = permuted_rms_graph(flatten, true, prefix, eps);
+    let graph = permuted_rms_graph(1, flatten, true, prefix, eps);
     let Some(device) = device else {
         return super::super::assert_single_shader(&graph);
     };
