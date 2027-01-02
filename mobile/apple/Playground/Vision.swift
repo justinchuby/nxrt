@@ -388,45 +388,93 @@ struct KolamLab: View {
   let root: URL
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
-  @State private var seed = 0
-  @State private var result: (CGImage, Int)?
-
   var body: some View {
     Section("Image generation · CPU") {
       Text("Generate a dot-grid pattern from noise. Replay a seed to compare devices.").font(.footnote)
-      Button(seed == 0 ? "Generate pattern" : "Next pattern") { draw(seed % 9999 + 1) }
-      if let (image, count) = result {
-        Text("Seed \(String(seed)) · \(String(count)) bright pixels").accessibilityIdentifier("patternSummary")
-        Image(image, scale: 1, label: Text("Generated kolam")).resizable().interpolation(.none).scaledToFit()
-        Button("Previous pattern") { draw(seed == 1 ? 9999 : seed - 1) }
+      SamplingLab(capability: nil, sample: { seed in
+        try await Stage.withModel("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission) { owner in
+          try await owner.prepareSeededNormal().sample(seed: seed)
+        }
+      }, start: start)
+    }
+  }
+}
+
+struct SamplingLab: View {
+  let capability: Model.Descriptor.SeededNormalCapability?
+  let sample: (Int64) async throws -> Tensor
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var input = "1"
+  @State private var result: SamplePreview?
+  @State private var grayscale = false
+  private let seeds = Model.Descriptor.SeededNormalCapability.validSeeds
+
+  var body: some View {
+    if let capability {
+      Text("Noise · " + capability.noise.dtype + " → Sample · " + capability.sample.dtype).font(.caption)
+      TextField("Seed", text: $input).keyboardType(.numberPad).accessibilityIdentifier("sampleSeed")
+      Text("Enter a seed from 1 to " + String(seeds.upperBound) + ".").font(.caption)
+      Button("Run sampler") { if let seed = Int64(input) { draw(seed) } }
+        .disabled(!seeds.contains(Int64(input) ?? 0))
+    } else if result == nil {
+      Button("Generate pattern") { draw(1) }
+    }
+    if let result {
+      if capability != nil {
+        Text(result.summary).font(.caption).accessibilityIdentifier("samplePreview")
+        if result.picture != nil {
+          Button(grayscale ? "Hide grayscale" : "View as grayscale") { grayscale.toggle() }
+        }
+      }
+      if let (image, count) = result.picture, capability == nil || grayscale {
+        Text("Seed \(String(result.seed)) · \(String(count)) bright pixels").accessibilityIdentifier("patternSummary")
+        Image(image, scale: 1, label: Text("Generated grayscale image")).resizable().interpolation(.none).scaledToFit()
+      }
+      Button(capability == nil ? "Next pattern" : "Next seed") {
+        draw(result.seed == seeds.upperBound ? 1 : result.seed + 1)
+      }
+      Button(capability == nil ? "Previous pattern" : "Previous seed") {
+        draw(result.seed == 1 ? seeds.upperBound : result.seed - 1)
       }
     }
   }
 
-  private func draw(_ next: Int) {
+  private func draw(_ seed: Int64) {
     start {
-      result = try await Self.generate(next, pin: pin, root: root, admission: admission)
-      seed = next
+      let output = try await sample(seed)
+      try Task.checkCancellation()
+      let preview = await SamplePreview.make(output, seed: seed)
+      try Task.checkCancellation()
+      if capability == nil && preview.picture == nil { throw LabError("Expected a grayscale image.") }
+      input = String(seed)
+      result = preview
     }
   }
+}
 
-  private static func generate(_ seed: Int, pin: HubArtifact, root: URL,
-                               admission: ConcurrencyLimiter) async throws -> (CGImage, Int) {
-    let output = try await Stage.withModel("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission) { owner in
-      let sampler = try await owner.prepareSeededNormal()
-      return try await sampler.sample(seed: Int64(seed))
-    }
-    try Task.checkCancellation()
-    guard output.shape.count == 3, output.shape[0] == 1,
-          let height = Int(exactly: output.shape[1]), height > 0,
-          let width = Int(exactly: output.shape[2]), width > 0,
-          let values = try? output.floats(), values.count / height == width, values.count % height == 0,
+struct SamplePreview: Sendable {
+  let seed: Int64
+  let summary: String
+  let picture: (CGImage, Int)?
+
+  nonisolated static func make(_ output: Tensor, seed: Int64) async -> Self {
+    let text = EditorType(rawValue: output.dataType)?.preview(output.bytes) ?? "\(output.bytes.count) bytes"
+    return Self(seed: seed, summary: "Seed \(seed) · \(output.shape) · \(text)", picture: grayscale(output))
+  }
+
+  private nonisolated static func grayscale(_ output: Tensor) -> (CGImage, Int)? {
+    let shape = output.shape
+    guard output.dataType == 1, shape.count == 2 || (shape.count == 3 && shape[0] == 1),
+          let height = Int(exactly: shape[shape.count - 2]), (1...4096).contains(height),
+          let width = Int(exactly: shape[shape.count - 1]), (1...4096).contains(width),
+          height * width <= 1_000_000, output.bytes.count == height * width * 4,
+          let values = try? output.floats(),
           values.allSatisfy({ (-0.001...1.001).contains($0) }),
           let data = CGDataProvider(data: Data(values.map { UInt8(clamping: Int($0 * 255)) }) as CFData),
           let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
                               bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
                               provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-    else { throw LabError("Expected a grayscale image.") }
-    return (image, values.filter { $0 > 0.5 }.count)
+    else { return nil }
+    return (image, values.lazy.filter { $0 > 0.5 }.count)
   }
 }

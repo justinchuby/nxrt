@@ -630,6 +630,33 @@ class PlaygroundTest {
         removeExample(download)
     }
 
+    @Test fun packageSampling() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("seedUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Seed fixture", substring = true)
+        tap("Inspect model")
+        tap("Seeded sampling · draw")
+        val seed = ui.onNodeWithTag("sampleSeed")
+        val run = ui.onNodeWithText("Run sampler")
+        for (invalid in listOf("0", "2147483647", "-1", "abc")) {
+            seed.performScrollTo().performTextReplacement(invalid)
+            run.assertIsNotEnabled()
+        }
+        seed.performTextReplacement("1")
+        tap("Run sampler")
+        waitForText("Seed 1 · [1, 64, 64]", substring = true)
+        val preview = ui.onNodeWithTag("samplePreview")
+        val first = preview.fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        ui.onNodeWithText("bright pixels", substring = true).assertDoesNotExist()
+        tap("View as grayscale")
+        waitForText("Seed 1 · 1738 bright pixels")
+        tap("Next seed")
+        waitForText("Seed 2 · 1736 bright pixels")
+        tap("Previous seed")
+        waitForText("Seed 1 · 1738 bright pixels")
+        preview.assertTextEquals(first)
+    }
+
     @Test fun packageEntailment() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("claimUI") == "true")
         ui.onNodeWithText("Models").performClick()

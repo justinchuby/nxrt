@@ -5,6 +5,25 @@ import NXRTWorkflow
 import XCTest
 
 final class TensorEditorTests: XCTestCase {
+  func testSamplerPreview() async throws {
+    for tensor in [
+      Tensor([0, 1], shape: [2]),
+      Tensor([.nan], shape: [1, 1]),
+      Tensor([1.1], shape: [1, 1, 1]),
+      Tensor([0], shape: [1, 1, 1, 1]),
+      try Tensor(int32: [1], shape: [1, 1]),
+      Tensor(dataType: 1, shape: [Int64.max, 2], bytes: Data()),
+      Tensor(Array(repeating: 0, count: 1_001_000), shape: [1001, 1000]),
+    ] {
+      let preview = await SamplePreview.make(tensor, seed: 42)
+      XCTAssertTrue(preview.summary.contains("Seed 42 · " + String(describing: tensor.shape)))
+      XCTAssertNil(preview.picture)
+    }
+    let image = await SamplePreview.make(Tensor([0, 0.5, 1], shape: [1, 3]), seed: 1)
+    XCTAssertEqual(image.picture?.0.width, 3)
+    XCTAssertEqual(image.picture?.1, 1)
+  }
+
   func testWorkflowInputs() throws {
     let source = #"""
     {"inputs":{

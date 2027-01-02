@@ -1211,3 +1211,42 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.label.split(separator: "\n").first?.contains("sleeping") == true, result.label)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageSampling() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Seed fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the sampler fixture first.")
+    app.buttons["Inspect model"].tap()
+    let panel = app.buttons["Seeded sampling · draw"]
+    XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+    panel.tap()
+    let run = app.buttons["Run sampler"]
+    if !run.waitForExistence(timeout: 2) { app.swipeUp() }
+    run.tap()
+    let preview = app.staticTexts["samplePreview"]
+    if !preview.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(preview.waitForExistence(timeout: 10), app.debugDescription)
+    let first = preview.label
+    XCTAssertTrue(first.contains("Seed 1 · [1, 64, 64]"))
+    XCTAssertFalse(app.staticTexts["patternSummary"].exists)
+    let toggle = app.buttons["View as grayscale"]
+    if !toggle.isHittable { app.swipeUp() }
+    toggle.tap()
+    let summary = app.staticTexts["patternSummary"]
+    if !summary.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(summary.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertEqual(summary.label, "Seed 1 · 1738 bright pixels")
+    for (name, expected) in [("Next seed", "Seed 2 · 1736 bright pixels"), ("Previous seed", "Seed 1 · 1738 bright pixels")] {
+      let button = app.buttons[name]
+      if !button.isHittable { app.swipeUp() }
+      button.tap()
+      let check = XCTNSPredicateExpectation(predicate: NSPredicate(format: "label == %@", expected), object: summary)
+      XCTAssertEqual(XCTWaiter.wait(for: [check], timeout: 10), .completed, app.debugDescription)
+    }
+    XCTAssertEqual(preview.label, first)
+  }
+}
