@@ -35,6 +35,14 @@ public final class Model: Sendable {
     /// Interfaces accepting source RGB with package-defined geometry.
     public enum ImageTask: Sendable { case classification, foreground }
     public let imageTask: ImageTask?
+    /// The output is a tensor. Its shape alone does not specify a media format.
+    public let seededNormal: SeededNormalCapability?
+
+    public struct SeededNormalCapability: Decodable, Sendable {
+      public let noise, sample: Port
+      public static let validSeeds: ClosedRange<Int64> = 1...2_147_483_646
+    }
+
     public let entailment: EntailmentCapability?
 
     public struct EntailmentCapability: Decodable, Sendable {
@@ -154,6 +162,12 @@ public final class Model: Sendable {
           .decode(TensorPorts.self, forKey: .io)
       } else {
         tensors = nil
+      }
+      if contract == "pkg.nxrt.seeded_normal", version == 1, availability.status == "needs_preparation" {
+        seededNormal = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SeededNormalCapability.self, forKey: .io)
+      } else {
+        seededNormal = nil
       }
       if contract == "pkg.nxrt.text.entailment", version == 1, availability.status == "needs_preparation" {
         entailment = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -315,8 +329,8 @@ public final class Model: Sendable {
     ForegroundModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.foreground"))
   }
 
-  public func prepareSeededNormal() async throws -> SeededNormalModel {
-    SeededNormalModel(tensors: try await prepareTensors(contract: "pkg.nxrt.seeded_normal"))
+  public func prepareSeededNormal(entry: String? = nil) async throws -> SeededNormalModel {
+    SeededNormalModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.seeded_normal"))
   }
 
   public func prepareClassifier(entry: String? = nil) async throws -> ClassificationModel {

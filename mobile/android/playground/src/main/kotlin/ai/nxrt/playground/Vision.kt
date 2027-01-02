@@ -320,42 +320,91 @@ internal fun SegmentLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolea
     }
 }
 
-private data class Pattern(val image: Bitmap, val summary: String)
+private data class Pattern(val image: Bitmap, val bright: Int)
+private data class SamplePreview(val seed: Long, val summary: String, val picture: Pattern?)
 
-private suspend fun generatePattern(seed: Int, model: File, host: ai.nxrt.ConcurrencyLimiter): Pattern {
-    val output = Stage.withModel("kolam", model, maxLoadBytes = 3_000_000, admission = host) {
-        it.prepareSeededNormal().sample(seed.toLong())
-    }
-    currentCoroutineContext().ensureActive()
-    val values = output.toFloatArray()
+internal fun grayscaleValues(output: Tensor): FloatArray? {
     val shape = output.shape
-    require(shape.size == 3 && shape[0] == 1L && shape[1] in 1L..Int.MAX_VALUE.toLong() &&
-        shape[2] in 1L..Int.MAX_VALUE.toLong() && shape[1] * shape[2] == values.size.toLong() &&
-        values.all { it in -0.001f..1.001f }) { "Expected a grayscale image." }
+    if (output.dtype != 1 || !(shape.size == 2 || shape.size == 3 && shape[0] == 1L)) return null
+    val width = shape.last()
+    val height = shape[shape.size - 2]
+    if (width !in 1L..4096 || height !in 1L..4096 || width * height > 1_000_000 ||
+        width * height * 4 != output.data.size.toLong()) return null
+    val values = output.toFloatArray()
+    return values.takeIf { samples -> samples.all { it in -0.001f..1.001f } }
+}
+
+private fun grayscale(output: Tensor): Pattern? {
+    val values = grayscaleValues(output) ?: return null
+    val width = output.shape.last().toInt()
+    val height = values.size / width
     val pixels = IntArray(values.size) {
         val gray = (values[it] * 255).toInt().coerceIn(0, 255)
         Color.rgb(gray, gray, gray)
     }
-    return Pattern(Bitmap.createBitmap(pixels, shape[2].toInt(), shape[1].toInt(), Bitmap.Config.ARGB_8888),
-        "Seed $seed · ${values.count { it > .5f }} bright pixels")
+    return Pattern(Bitmap.createBitmap(pixels, width, height, Bitmap.Config.ARGB_8888),
+        values.count { it > .5f })
 }
 
 @Composable
 internal fun KolamLab(pin: HubArtifact, root: File, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
-    var seed by remember { mutableIntStateOf(0) }
-    var result by remember { mutableStateOf<Pattern?>(null) }
-    fun draw(next: Int) = start {
-        result = withContext(Dispatchers.IO) { generatePattern(next, pin.open(root), host) }
-        seed = next
-    }
     Text("Image generation · CPU", style = MaterialTheme.typography.titleMedium)
     Text("Generate a dot-grid pattern from noise. Replay a seed to compare devices.")
-    Button({ draw(seed % 9999 + 1) }, enabled = idle) { Text(if (seed == 0) "Generate pattern" else "Next pattern") }
-    result?.let {
-        Text(it.summary)
-        Image(it.image.asImageBitmap(), "Generated kolam", Modifier.size(256.dp),
-            filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
-        OutlinedButton({ draw(if (seed == 1) 9999 else seed - 1) }, enabled = idle) { Text("Previous pattern") }
+    SamplingLab(null, idle, { seed ->
+        withContext(Dispatchers.IO) {
+            Stage.withModel("kolam", pin.open(root), maxLoadBytes = 3_000_000, admission = host) {
+                it.prepareSeededNormal().sample(seed)
+            }
+        }
+    }, start)
+}
+
+@Composable
+internal fun SamplingLab(capability: Model.SeededNormalCapability?, idle: Boolean, sample: suspend (Long) -> Tensor,
+                         start: (suspend () -> Unit) -> Unit) {
+    val seeds = Model.SeededNormalCapability.validSeeds
+    var input by remember { mutableStateOf("1") }
+    var result by remember { mutableStateOf<SamplePreview?>(null) }
+    var showImage by remember { mutableStateOf(false) }
+    fun draw(seed: Long) = start {
+        val output = sample(seed)
+        result = withContext(Dispatchers.Default) {
+            val text = EditorType.from(output.dtype)?.preview(output.data) ?: "${output.data.size} bytes"
+            val picture = grayscale(output)
+            require(capability != null || picture != null) { "Expected a grayscale image." }
+            SamplePreview(seed, "Seed $seed · ${output.shape.contentToString()} · $text", picture)
+        }
+        input = seed.toString()
+    }
+    if (capability != null) {
+        Text("Noise · ${capability.noise.dtype} → Sample · ${capability.sample.dtype}", style = MaterialTheme.typography.bodySmall)
+        OutlinedTextField(input, { input = it }, Modifier.testTag("sampleSeed"), enabled = idle,
+            singleLine = true, label = { Text("Seed") })
+        Text("Enter a seed from 1 to ${seeds.last}.", style = MaterialTheme.typography.bodySmall)
+        val seed = input.toLongOrNull()
+        Button({ seed?.let { draw(it) } }, enabled = idle && seed != null && seed in seeds) { Text("Run sampler") }
+    } else if (result == null) {
+        Button({ draw(1) }, enabled = idle) { Text("Generate pattern") }
+    }
+    result?.let { preview ->
+        val picture = preview.picture
+        if (capability != null) {
+            Text(preview.summary, Modifier.testTag("samplePreview"), style = MaterialTheme.typography.bodySmall)
+            if (picture != null) {
+                TextButton({ showImage = !showImage }) { Text(if (showImage) "Hide grayscale" else "View as grayscale") }
+            }
+        }
+        if (picture != null && (capability == null || showImage)) {
+            Text("Seed ${preview.seed} · ${picture.bright} bright pixels")
+            Image(picture.image.asImageBitmap(), "Generated grayscale image", Modifier.size(256.dp),
+                filterQuality = androidx.compose.ui.graphics.FilterQuality.None)
+        }
+        Button({ draw(if (preview.seed == seeds.last) 1 else preview.seed + 1) }, enabled = idle) {
+            Text(if (capability == null) "Next pattern" else "Next seed")
+        }
+        OutlinedButton({ draw(if (preview.seed == 1L) seeds.last else preview.seed - 1) }, enabled = idle) {
+            Text(if (capability == null) "Previous pattern" else "Previous seed")
+        }
     }
 }

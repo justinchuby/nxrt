@@ -1101,6 +1101,21 @@ struct Models: View {
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let sampler = item.seededNormal {
+          DisclosureGroup("Seeded sampling · " + (item.entry ?? "Default")) {
+            SamplingLab(capability: sampler, sample: { seed in
+              let owner = try await Model.inspect(try await entry.open(), maxLoadBytes: Int(modelLimit), admission: admission)
+              do {
+                let output = try await owner.prepareSeededNormal(entry: item.entry).sample(seed: seed)
+                await owner.close()
+                return output
+              } catch {
+                await owner.close()
+                throw error
+              }
+            }, start: { useModel(entry, $0) })
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let capability = item.entailment {
           DisclosureGroup("Text entailment · " + (item.entry ?? "Default")) {
             ClaimLab(capability: capability, open: entry.open, entry: item.entry, limit: Int(modelLimit),
@@ -1284,7 +1299,7 @@ struct Models: View {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")

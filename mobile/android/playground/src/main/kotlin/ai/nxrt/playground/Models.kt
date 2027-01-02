@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -964,7 +964,19 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         val task = item.imageTask
                         val synthesis = item.synthesis
                         val entailment = item.entailment
-                        if (entailment != null) {
+                        val sampler = item.seededNormal
+                        if (sampler != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Seeded sampling · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) SamplingLab(sampler, idle, { seed ->
+                                val file = withContext(Dispatchers.IO) { slot.open() }
+                                ai.nxrt.Model.withInspected(file.absolutePath, modelLimit, host) { owner ->
+                                    owner.prepareSeededNormal(item.entry).sample(seed)
+                                }
+                            }) { useModel(slot, it) }
+                        } else if (entailment != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Text entailment · ${item.entry ?: "Default"}")

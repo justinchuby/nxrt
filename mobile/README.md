@@ -423,11 +423,35 @@ and validates alignment and the probability range on every call.
 
 A [seeded workflow](catalog/workflows/kolam/inference_metadata.json) can
 expose `pkg.nxrt.seeded_normal@1` alongside direct tensor execution.
-Call `let sampler = try await model.prepareSeededNormal()` and
-`let sample = try await sampler.sample(seed: 1)` in Swift. In Kotlin use
-`val sample = model.prepareSeededNormal().sample(1L)`. Reuse the prepared
-sampler for subsequent calls. The result is a tensor whose interpretation
-belongs to the consumer.
+Inspect `descriptor.seededNormal` for the noise and sample ports. Select
+the interface by its public entry even if the package has no default program.
+
+```swift
+let sampler = try await model.prepareSeededNormal(entry: descriptor.entry)
+let sample = try await sampler.sample(seed: 1)
+```
+
+```kotlin
+val sampler = model.prepareSeededNormal(descriptor.entry)
+val sample = sampler.sample(1L)
+```
+
+Reuse the prepared sampler for subsequent calls. The result is a tensor
+whose interpretation belongs to the consumer.
+
+In **Models → Inspect model → Seeded sampling**, enter a seed and tap **Run
+sampler**. The preview shows the actual shape and up to eight values, or a
+byte count. **View as grayscale** interprets a normalized float32 plane
+`[H, W]` or `[1, H, W]` as pixels. The preview accepts up to one million
+pixels, at most 4096 per side and a rounding tolerance of 0.001 at either
+end of [0, 1]. These display limits do not constrain the sampling interface.
+
+Run `python3 mobile/native/seeded_fixture.py MODEL /tmp/seed.nxrtpackage`
+with the pinned Kolam ONNX file. Stage the resulting package like the
+[voice fixture](#synthesize-a-sentence) with title `00 Seed fixture`.
+Run `testPackageSampling` on iOS or `PlaygroundTest#packageSampling` with
+`-e seedUI true` on Android. Both exercise the named `draw` entry without
+a default program, then check the preview for seeds 1, 2 and 1 again.
 
 The dynamic interface maps `seed` (int64[1], 1 through 2147483646) to
 `sample`. Bind `noise` to the program's sole required float32 tensor with

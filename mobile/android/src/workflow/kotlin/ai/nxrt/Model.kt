@@ -43,7 +43,10 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     data class TensorPorts(val inputs: Map<String, Port>, val outputs: Map<String, Port>)
 
     private fun ports(entries: JSONObject): Map<String, Port> = entries.keys().asSequence().associateWith { key ->
-        val port = entries.getJSONObject(key)
+        port(entries.getJSONObject(key), key)
+    }
+
+    private fun port(port: JSONObject, key: String): Port {
         val shape = port.getJSONArray("shape")
         val dimensions = List(shape.length()) { i ->
             when (val dim = shape.get(i)) {
@@ -54,7 +57,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 else -> throw org.json.JSONException("Expected a fixed or symbolic dimension at $key.shape[$i]")
             }
         }
-        Port(port.getString("dtype"), dimensions, if (port.has("required")) port.getBoolean("required") else null)
+        return Port(port.getString("dtype"), dimensions, if (port.has("required")) port.getBoolean("required") else null)
     }
 
     data class GenerationView(val status: String, val reason: String?, val maxRows: Long?,
@@ -80,11 +83,17 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     data class EntailmentCapability(val maxUtf8Bytes: Long, val maxTokens: Long)
 
+    /** The output is a tensor. Its shape alone does not specify a media format. */
+    data class SeededNormalCapability(val noise: Port, val sample: Port) {
+        companion object { val validSeeds = 1L..2_147_483_646L }
+    }
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
                           val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
                           val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null,
-                          val entailment: EntailmentCapability? = null)
+                          val entailment: EntailmentCapability? = null,
+                          val seededNormal: SeededNormalCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -134,6 +143,11 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     else -> null
                 }
             } else null
+            val seededNormal = if (contract == "pkg.nxrt.seeded_normal" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                SeededNormalCapability(port(io.getJSONObject("noise"), "noise"), port(io.getJSONObject("sample"), "sample"))
+            } else null
             val entailment = if (contract == "pkg.nxrt.text.entailment" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -149,7 +163,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -283,7 +297,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     fun prepareForeground(entry: String? = null) = ForegroundModel(prepareTensors(entry = entry, contract = "pkg.nxrt.foreground"))
 
-    fun prepareSeededNormal() = SeededNormalModel(prepareTensors(contract = "pkg.nxrt.seeded_normal"))
+    fun prepareSeededNormal(entry: String? = null) = SeededNormalModel(prepareTensors(entry = entry, contract = "pkg.nxrt.seeded_normal"))
 
     fun prepareClassifier(entry: String? = null) = ClassificationModel(prepareTensors(entry = entry, contract = "pkg.nxrt.classification"))
 
