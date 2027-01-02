@@ -504,8 +504,8 @@ a local `voice.nxrtpackage` with a named `narrate` entry and a 24-byte limit.
 In a clean simulator installation, stage it as `ModelLab-<UUID>/local.nxrtpackage`
 under Application Support (iOS) or no_backup (Android), with sibling file
 `title` containing `00 Voice fixture`. Use a lowercase UUID on Android
-(`uuidgen | tr '[:upper:]' '[:lower:]'` on macOS) so ModelStore lists it. Run `testPackageSynthesis` on iOS or
-`PlaygroundTest#packageSynthesis` with `-e voiceUI true` on Android. The tests
+(`uuidgen | tr '[:upper:]' '[:lower:]'` on macOS) so ModelStore lists it. Run `testPackageSynthesis` and `testExploreSynthesis` on iOS or
+`PlaygroundTest#packageSynthesis` and `PlaygroundTest#exploreSynthesis` with `-e voiceUI true` on Android. The tests
 stop before playback.
 
 ```swift
@@ -707,8 +707,8 @@ For the two-entry UI test, run
 `python3 mobile/native/transducer_fixture.py DIR /tmp/transducer.nxrtpackage`
 with the seven pinned local files used by `mobile/native/stage_transducer.py`.
 Stage the output like the [voice fixture](#synthesize-a-sentence) with title
-`00 Transducer fixture`. Run `testPackageTransducer` on iOS or
-`PlaygroundTest#packageTransducer` with `-e trUI true` on Android. Both
+`00 Transducer fixture`. Run `testPackageTransducer` and `testExploreTransducer` on iOS or
+`PlaygroundTest#packageTransducer` and `PlaygroundTest#exploreTransducer` with `-e trUI true` on Android. Both
 select `listen` from two public interfaces over the same programs without
 a default. The separate multilingual regression replays the three language
 samples with different input block sizes.
@@ -1237,8 +1237,17 @@ To use your own model, install a `.nxrtpackage` from a file or Hugging Face
 in **Models**. Open a scenario under **Explore**, tap **Use installed package**
 and choose the saved copy. The picker lists packages without opening each
 one. Only the selected package is inspected, under a store lease and the
-current load limit. After changing that limit, tap **Inspect package**.
-**Use example** returns to the catalog without removing the package.
+selected load limit. **Use example** returns to the catalog without removing
+the package.
+
+When the archive exceeds the current limit, Explore waits for you to choose
+a limit before opening it. You can keep the current limit or select the
+smallest available preset that covers the file. For example, for a 114 MB
+voice package and a 64 MiB limit, tap **Inspect with 256 MiB limit**.
+An archive can contain multiple workflows, so its size alone does not
+determine the memory needed for a particular run. A larger limit can
+increase memory pressure. Changing the limit clears the prior inspection
+and results. Tap the inspection button to refresh the controls.
 
 | Scenario | Controls from the SDK workflow report |
 |---|---|

@@ -15,6 +15,8 @@ struct LabError: LocalizedError {
   init(_ message: String) { self.message = message }
 }
 
+private let modelLimitsMiB: [UInt64] = [64, 256, 1024, 4096]
+
 private struct Entry: Identifiable, Sendable {
   let id: URL
   let label: String
@@ -26,7 +28,8 @@ private struct Entry: Identifiable, Sendable {
     return identities == files.map(\.identity)
   }
   var assembled = false
-  var packaged = false
+  var packageBytes: UInt64?
+  var packaged: Bool { packageBytes != nil }
 
   func open() async throws -> URL {
     if assembled {
@@ -65,11 +68,11 @@ private enum Library {
         let selection = try Library.selection(in: root)
         let plan = selection?.files.first
         let file = try plan?.file(in: root) ?? ModelStore.localFile(in: root)
+        let bytes = try plan?.bytes ?? UInt64(file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0)
         let size: String
         if let selection, selection.files.count > 1 {
           size = "\(selection.files.count) files · \(selection.bytes) bytes"
         } else {
-          let bytes = try file.resourceValues(forKeys: [.fileSizeKey]).fileSize ?? 0
           size = "\(bytes) bytes"
         }
         let title = plan?.url.lastPathComponent
@@ -82,7 +85,7 @@ private enum Library {
         }
         entries.append(Entry(id: root, label: "\(title) · \(size) · \(suffix)", identities: selection?.identities ?? [],
                              assembled: fm.fileExists(atPath: saved.path),
-                             packaged: ModelFileFormat(filename: file.lastPathComponent) == .package))
+                             packageBytes: ModelFileFormat(filename: file.lastPathComponent) == .package ? bytes : nil))
       } catch {
         entries.append(Entry(id: root, label: "Unreadable model · \(suffix)", identities: []))
       }
@@ -415,16 +418,16 @@ struct Models: View {
                 ForEach(packages) { item in
                   Button(item.label) {
                     select(item)
-                    useModel(item) { try await inspect(item, .source) }
+                    if let bytes = item.packageBytes, bytes <= modelLimit {
+                      useModel(item) { try await inspect(item, .source) }
+                    }
                   }
                 }
               }.disabled(job != nil)
               if let selected, selected.packaged {
                 Text(selected.label).font(.caption)
                 Button("Use example") { select(entries?.first { $0.matches(scenario) }) }.disabled(job != nil)
-                if packageCheck == nil && job == nil {
-                  Button("Inspect package") { useModel(selected) { try await inspect(selected, .source) } }
-                }
+                packageLimitActions(selected)
               }
             }
           }
@@ -595,23 +598,45 @@ struct Models: View {
     }
   }
 
+  // Archive size is a hint only. A workflow may use a subset of the package.
+  @ViewBuilder private func packageLimitActions(_ item: Entry) -> some View {
+    if let bytes = item.packageBytes, bytes > modelLimit {
+      Text("Package size exceeds the current load limit. You can try the current limit. File size does not predict memory use.")
+        .font(.footnote)
+      if let size = modelLimitsMiB.first(where: { bytes <= $0 * 1_048_576 }) {
+        Button("Inspect with \(size) MiB limit") {
+          changeModelLimit(size * 1_048_576)
+          useModel(item) { try await inspect(item, .source) }
+        }.disabled(job != nil)
+      }
+    }
+    if packageCheck == nil && job == nil {
+      Button("Inspect with \(modelLimit / 1_048_576) MiB limit") {
+        useModel(item) { try await inspect(item, .source) }
+      }
+    }
+  }
+
+  private func changeModelLimit(_ bytes: UInt64) {
+    guard bytes != modelLimit else { return }
+    modelLimit = bytes
+    weights = nil
+    declaration = nil
+    media = nil
+    packageCheck = nil
+    report = nil
+    result = nil
+    message = nil
+  }
+
   @ViewBuilder private var storageControls: some View {
-    Picker("Model limit", selection: $modelLimit) {
-      ForEach([64, 256, 1024, 4096], id: \.self) { size in
-        Text(String(size) + " MiB").tag(UInt64(size) * 1_048_576)
+    Picker("Model limit", selection: Binding(get: { modelLimit }, set: changeModelLimit)) {
+      ForEach(modelLimitsMiB, id: \.self) { size in
+        Text(String(size) + " MiB").tag(size * 1_048_576)
       }
     }
     .accessibilityIdentifier("modelLimit")
     .disabled(job != nil)
-    .onChange(of: modelLimit) { _ in
-      weights = nil
-      declaration = nil
-      media = nil
-      packageCheck = nil
-      report = nil
-      result = nil
-      message = nil
-    }
     if modelLimit > HubInstaller.limit {
       Text("Applies to new installs and tensor graph loading. Binary graphs up to 2 GiB. Larger models may exhaust memory.").font(.caption)
     }
@@ -827,7 +852,7 @@ struct Models: View {
   }
 
   private func raiseLimit(_ size: UInt64) -> some View {
-    Button("Set model limit to \(size) MiB") { modelLimit = size * 1_048_576 }
+    Button("Set model limit to \(size) MiB") { changeModelLimit(size * 1_048_576) }
       .accessibilityIdentifier("raiseModelLimit")
       .disabled(job != nil)
   }

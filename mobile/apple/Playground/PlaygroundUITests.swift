@@ -1222,6 +1222,40 @@ extension PlaygroundUITests {
     app.buttons["modelLimit"].tap()
     app.buttons["256 MiB"].tap()
     app.buttons["Inspect model"].tap()
+    try runVoice(app)
+  }
+
+  @MainActor
+  private func exploreLargePackage(_ scenario: String, title: String, limit: Int) throws -> XCUIApplication {
+    continueAfterFailure = false
+    let app = XCUIApplication()
+    app.launch()
+    let task = app.buttons[scenario]
+    if !task.isHittable { app.swipeUp() }
+    task.tap()
+    let menu = app.buttons["Use installed package"]
+    try XCTSkipUnless(menu.waitForExistence(timeout: 5), "Stage the large package fixture first.")
+    menu.tap()
+    let item = app.buttons.matching(NSPredicate(format: "label BEGINSWITH %@", title)).firstMatch
+    try XCTSkipUnless(item.waitForExistence(timeout: 5), "Stage the \(title) fixture first.")
+    item.tap()
+    XCTAssertTrue(app.buttons["Inspect with 64 MiB limit"].waitForExistence(timeout: 5))
+    XCTAssertFalse(app.buttons["Package details"].exists)
+    let action = app.buttons["Inspect with \(limit.formatted()) MiB limit"]
+    XCTAssertTrue(action.isEnabled)
+    action.tap()
+    XCTAssertTrue(app.buttons["Package details"].waitForExistence(timeout: 10), app.debugDescription)
+    return app
+  }
+
+  @MainActor
+  func testExploreSynthesis() throws {
+    let app = try exploreLargePackage("Text to speech", title: "00 Voice fixture", limit: 256)
+    try runVoice(app)
+  }
+
+  @MainActor
+  private func runVoice(_ app: XCUIApplication) throws {
     let voice = app.buttons["Speech synthesis · narrate"]
     XCTAssertTrue(voice.waitForExistence(timeout: 10), app.debugDescription)
     voice.tap()
@@ -1501,6 +1535,17 @@ extension PlaygroundUITests {
     app.buttons["modelLimit"].tap()
     app.buttons["1024 MiB"].tap()
     app.buttons["Inspect model"].tap()
+    try runTransducer(app)
+  }
+
+  @MainActor
+  func testExploreTransducer() throws {
+    let app = try exploreLargePackage("scenario.captions", title: "00 Transducer fixture", limit: 1024)
+    try runTransducer(app)
+  }
+
+  @MainActor
+  private func runTransducer(_ app: XCUIApplication) throws {
     let first = app.buttons["Streaming transducer · first"]
     let panel = app.buttons["Streaming transducer · listen"]
     if !first.waitForExistence(timeout: 5) { app.swipeUp() }
