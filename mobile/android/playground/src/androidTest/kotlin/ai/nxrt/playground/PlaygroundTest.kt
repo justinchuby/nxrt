@@ -341,6 +341,23 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun ambiguousCaptions() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("multiple") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "multiple.nxrtpackage")
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
+            runBlocking {
+                ai.nxrt.Model.withInspected(file.absolutePath, 1024L * 1024 * 1024, host) { model ->
+                    val error = runCatching {
+                        model.withUtterances(sampleRate = 16000, maxSamples = 960000) { _, _ -> }
+                    }.exceptionOrNull()
+                    check(error?.message?.contains("2 utterance interfaces") == true) { "Unexpected result: $error" }
+                    model.withUtterances("alternate", 16000, 960000) { _, _ -> }
+                }
+            }
+        }
+    }
+
     @Test fun namedSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("paired") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -352,6 +369,11 @@ class PlaygroundTest {
                     check(model.speech == null)
                     val policy = checkNotNull(model.descriptors.single { it.entry == "live" }.utterances)
                     assertEquals("listen", policy.recognizer)
+                    assertNull(policy.requiredSamples(model.descriptors.filter { it.entry != "listen" }))
+                    assertEquals(model.descriptors.single { it.entry == "listen" }.speech?.windowSamples,
+                        policy.requiredSamples(model.descriptors))
+                    val missing = runCatching { model.withUtterances("missing", 16000, 960000) { _, _ -> } }.exceptionOrNull()
+                    check(missing?.message?.contains("missing") == true)
                     val limited = runCatching { model.withUtterances("live", 16000, 240000) { _, _ -> } }.exceptionOrNull()
                     check(limited?.message?.contains("maxSamples") == true)
                     check(runCatching { policy.open(16000, 239999).close() }.isFailure)
@@ -376,7 +398,7 @@ class PlaygroundTest {
                     for (i in samples.indices step 417) emit(samples.copyOfRange(i, minOf(i + 417, samples.size)))
                 }
                 ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
-                    model.withUtterances("live", 16000, 960000) { speech, segment ->
+                    model.withUtterances(sampleRate = 16000, maxSamples = 960000) { speech, segment ->
                         val updates = mutableListOf<ai.nxrt.Utterances.Caption>()
                         segment.transcribe(packets, speech, language = "en") { updates.add(it) }
                         val first = updates.first()

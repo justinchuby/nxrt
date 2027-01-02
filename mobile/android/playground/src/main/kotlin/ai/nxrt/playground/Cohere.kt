@@ -48,12 +48,12 @@ internal suspend fun Context.cohereCaptions(selection: HubSelection, root: File,
         val assets = CatalogFiles("nanoFeatures", selection).open(root)
         val audio = if (sample) samples() else null
         Stage.withDocument("nanoFeatures/paired.json", assets, 600_000_000, host) { owner ->
-            utteranceCaptions(owner, "captions", audio?.reduce { a, b -> a + b }, stop, timeline, ready, update)
+            utteranceCaptions(owner, null, audio?.reduce { a, b -> a + b }, stop, timeline, ready, update)
         }
     }
 }
 
-internal suspend fun Context.utteranceCaptions(owner: Model, entry: String,
+internal suspend fun Context.utteranceCaptions(owner: Model, entry: String?,
                                               audio: FloatArray?, stop: Deferred<Unit>, timeline: (String) -> Unit,
                                               ready: () -> Unit, update: (String, String) -> Unit) {
     owner.withUtterances(entry, sampleRate = 16000, maxSamples = 960000) { model, segment ->

@@ -979,11 +979,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 Text("Live transcription · $name")
                             }
                             if (expanded) {
-                                if (policy.sampleRate == 16000 && policy.maximumSamples <= 960000) {
+                                if (policy.sampleRate == 16000 && policy.requiredSamples(workflows)?.let { it <= 960000 } == true) {
                                     CaptionLab(CaptionPlan.Segmented(slot::open, name, modelLimit), lifecycle, idle) {
                                         useModel(slot, it)
                                     }
-                                } else Text("Live transcription requires 16 kHz audio and clips up to 60 seconds.")
+                                } else Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
                             }
                         } else if (speech != null) {
                             var expanded by remember { mutableStateOf(false) }

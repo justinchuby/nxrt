@@ -17,22 +17,34 @@ public struct UtteranceCapability: Decodable, Sendable {
     let draft_samples: [Int]
   }
 
+  /// Minimum sample budget for both the segmenter and its paired recognizer.
+  /// Pass descriptors from the same inspection. A missing recognizer disables this binding.
+  public func requiredSamples(in descriptors: [Model.Descriptor]) -> Int? {
+    let matches = descriptors.filter { $0.entry == recognizer && $0.speech != nil }
+    guard matches.count == 1, let profile = matches.first?.speech, profile.sampleRate == sampleRate else { return nil }
+    return max(maximumSamples, profile.windowSamples)
+  }
+
   public func open(sampleRate: UInt32, maxSamples: Int) throws -> Utterances {
     try Utterances(policy: JSONEncoder().encode(segments), sampleRate: sampleRate, maxSamples: maxSamples)
   }
 }
 
 extension Model {
-  /// Resolve the recognizer from this inspection before consuming the model.
-  public func prepareUtterances(entry: String, sampleRate: UInt32, maxSamples: Int) async throws -> (SpeechModel, Utterances) {
-    guard let binding = descriptors.first(where: { $0.entry == entry && $0.utterances != nil })?.utterances else {
-      throw NXRTError("Utterance interface \(entry) is unavailable. Inspect the package and choose a supported entry.")
+  /// Omit entry only when inspection exposes exactly one utterance binding.
+  public func prepareUtterances(entry: String? = nil, sampleRate: UInt32, maxSamples: Int) async throws -> (SpeechModel, Utterances) {
+    let candidates = descriptors.filter { $0.utterances != nil && (entry == nil || $0.entry == entry) }
+    guard candidates.count == 1, let binding = candidates.first?.utterances else {
+      if let entry {
+        throw NXRTError("Utterance interface \(entry) is unavailable or ambiguous. Inspect the package and choose a supported entry.")
+      }
+      throw NXRTError("Found \(candidates.count) utterance interfaces. Inspect the package and specify one supported entry.")
     }
-    guard let profile = descriptors.first(where: { $0.entry == binding.recognizer && $0.speech != nil })?.speech else {
-      throw NXRTError("Inspect the package and enable the speech recognizer for \(entry).")
+    guard let required = binding.requiredSamples(in: descriptors) else {
+      throw NXRTError("Enable the paired speech recognizer \(binding.recognizer) at \(binding.sampleRate) Hz.")
     }
-    guard profile.windowSamples <= maxSamples else {
-      throw NXRTError("Speech window requires \(profile.windowSamples) samples. Raise maxSamples or choose a shorter window.")
+    guard required <= maxSamples else {
+      throw NXRTError("Speech and utterance windows require \(required) samples. Raise maxSamples or choose a shorter window.")
     }
     let segmenter = try binding.open(sampleRate: sampleRate, maxSamples: maxSamples)
     return (try await prepareSpeech(entry: binding.recognizer), segmenter)

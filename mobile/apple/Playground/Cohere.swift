@@ -23,7 +23,7 @@ struct Cohere {
     let metadata = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
     let directory = try Stage.assemble(metadata, files: assets)
     defer { try? FileManager.default.removeItem(at: directory) }
-    try await UtteranceCaptions.run(directory, entry: "captions", limit: 600_000_000, admission: admission,
+    try await UtteranceCaptions.run(directory, limit: 600_000_000, admission: admission,
                                     audio: sample ? audio : nil, timeline: timeline, ready: ready, update: update)
   }
 }
@@ -43,7 +43,7 @@ enum UtteranceCaptions {
     return (caption.transcript.trimmingCharacters(in: .whitespacesAndNewlines), lines)
   }
 
-  static func run(_ path: URL, entry: String, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
+  static func run(_ path: URL, entry: String? = nil, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
                   timeline: @MainActor @Sendable (String) -> Void, ready: SpeechStream.Ready,
                   update: @MainActor @Sendable (String, String) -> Void) async throws {
     try await Model.withInspected(path, maxLoadBytes: limit, admission: admission) { model in

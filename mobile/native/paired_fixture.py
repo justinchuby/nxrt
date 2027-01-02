@@ -1,14 +1,14 @@
 """Give a local Transcribe 2 Nano test package two distinct speech profiles."""
 
+import argparse
 import copy
 import json
 import shutil
-import sys
 import zipfile
 from pathlib import Path
 
 
-def build(source: Path, output: Path):
+def build(source: Path, output: Path, *, multiple=False):
     with zipfile.ZipFile(source) as package:
         metadata = json.loads(package.read("inference_metadata.json"))
         view = metadata["interfaces"]["speech"]
@@ -38,6 +38,10 @@ def build(source: Path, output: Path):
                 },
             },
         }
+        if multiple:
+            alternate = copy.deepcopy(metadata["interfaces"]["live"])
+            alternate["parameters"]["recognizer"] = "first"
+            metadata["interfaces"]["alternate"] = alternate
         with zipfile.ZipFile(output, "x") as fixture:
             fixture.writestr("inference_metadata.json", json.dumps(metadata))
             for name in package.namelist():
@@ -47,4 +51,9 @@ def build(source: Path, output: Path):
 
 
 if __name__ == "__main__":
-    build(Path(sys.argv[1]), Path(sys.argv[2]))
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("source", type=Path)
+    parser.add_argument("output", type=Path)
+    parser.add_argument("--multiple", action="store_true", help="Expose two utterance bindings.")
+    args = parser.parse_args()
+    build(args.source, args.output, multiple=args.multiple)
