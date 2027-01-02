@@ -118,7 +118,7 @@ class PlaygroundTest {
             assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
             assertTrue(timing.summary().contains("32 token events"))
             assertTrue((timing.prefillRate ?: 0.0) > 0.0)
-            assertEquals("Retained KV · 35 rows · 143360 B", timing.cacheSummary)
+            assertEquals("Logical feedback · 35 rows · 143360 B", timing.cacheSummary)
         }
     }
 
@@ -689,7 +689,10 @@ class PlaygroundTest {
     private fun removeExample(download: String) {
         val action = hasText("Delete from Models") and isEnabled()
         ui.waitUntil(10000) { ui.onAllNodes(action).fetchSemanticsNodes().isNotEmpty() }
-        ui.onNode(action).performScrollTo().assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
+        val remove = ui.onNode(action)
+        // The result summary can reflow while Compose finishes the first scroll.
+        ui.waitUntil(10000) { remove.performScrollTo().isDisplayed() }
+        remove.assertIsDisplayed().performSemanticsAction(SemanticsActions.OnClick)
         waitForText(download)
     }
 
@@ -1001,7 +1004,7 @@ class PlaygroundTest {
             ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
         }
         ui.onNodeWithText("Token gap median", substring = true).assertExists()
-        ui.onNodeWithText("Retained KV · 35 rows · 143360 B", substring = true).assertExists()
+        ui.onNodeWithText("Logical feedback · 35 rows · 143360 B", substring = true).assertExists()
         removeExample("Download TinyStories")
     }
 
@@ -1089,6 +1092,7 @@ class PlaygroundTest {
             waitForText("Generate story")
             ui.onNode(hasSetTextAction() and hasText(expected)).assertExists()
             ui.onNodeWithText("Prefill run", substring = true).assertDoesNotExist()
+            ui.onNodeWithText("Logical feedback", substring = true).assertDoesNotExist()
             tap("Generate story")
             ui.waitUntil(45000) {
                 ui.onAllNodesWithText("Prefill run", substring = true).fetchSemanticsNodes().isNotEmpty()
@@ -1399,7 +1403,8 @@ class PlaygroundTest {
             ui.waitUntil(10000) {
                 ui.onAllNodesWithText("$tokens token events", substring = true).fetchSemanticsNodes().isNotEmpty()
             }
-            ui.onNodeWithText("Prefill run", substring = true).assertDoesNotExist()
+            ui.onNodeWithText("Prefill run", substring = true).assertExists()
+            ui.onNodeWithText("Logical feedback", substring = true).assertExists()
             ui.waitUntil(10000) { ui.onAllNodes(hasTestTag("generation-input") and isEnabled()).fetchSemanticsNodes().size == 1 }
         }
         val input = ui.onNodeWithTag("generation-input")
@@ -1419,6 +1424,7 @@ class PlaygroundTest {
         ui.onNodeWithTag("turn-1").assertDoesNotExist()
         input.performScrollTo().performTextReplacement("user hello assistant")
         generate("generation-output", "reply", 2)
+        ui.onNodeWithText("Logical feedback · 4 rows · 16 B", substring = true).assertExists()
         removeExample(add)
     }
 

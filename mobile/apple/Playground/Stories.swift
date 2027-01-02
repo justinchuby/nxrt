@@ -34,17 +34,7 @@ struct Stories: Sendable {
       return try await decoder.withTokens(prompt, interface: "generate", maxPromptTokens: Self.promptLimit,
                                           maxNewTokens: Self.generationLimit, outputBytes: 1 << 20,
                                           rendering: .withPrompt) { snapshots in
-        var timing = StreamTiming()
-        for try await step in snapshots {
-          try Task.checkCancellation()
-          if timing.arrivals.isEmpty, step.elapsed > .zero {
-            timing.prefillRate = Double(step.consumed) / (step.elapsed / .seconds(1))
-          }
-          timing.cacheSummary = "Retained KV · \(step.consumed) rows · \(step.feedbackBytes) B"
-          timing.record(at: (ContinuousClock.now - start) / .seconds(1), hasText: step.changed)
-          if !step.stopped, let text = step.text { await update(text) }
-        }
-        return timing
+        try await StreamTiming.consume(snapshots, started: start, admission: admission, update: update)
       }
     }
   }

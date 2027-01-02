@@ -2,7 +2,7 @@ package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
 import ai.nxrt.TokenRendering
-import java.util.concurrent.Executors
+import ai.nxrt.Model
 import android.content.Context
 import android.os.SystemClock.elapsedRealtimeNanos
 import androidx.compose.material3.Button
@@ -31,20 +31,12 @@ internal class Stories(context: Context) {
         val start = elapsedRealtimeNanos()
         val timing = StreamTiming()
         require(prompt.isNotBlank() && prompt.toByteArray().size <= 1024) { "Enter 1–1024 bytes of text." }
-        Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
-            withContext(worker) {
-                Stage.withModel("tiny", model.open(root), 16_000_000, host, tokenizer.open(root) to "text.json") { packageModel ->
-                    val decoder = packageModel.prepareTensors()
-                    var first = true
-                    decoder.tokens(prompt, "generate", promptLimit, generationLimit,
-                        outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT).collect { step ->
-                        ensureActive()
-                        if (first && step.elapsedNs > 0) timing.prefillRate = step.consumed / (step.elapsedNs / 1e9)
-                        first = false
-                        timing.cacheSummary = "Retained KV · ${step.consumed} rows · ${step.feedbackBytes} B"
-                        timing.record((elapsedRealtimeNanos() - start) / 1e9, step.changed)
-                        if (!step.stopped) withContext(Dispatchers.Main.immediate) { update(checkNotNull(step.text)) }
-                    }
+        withContext(Dispatchers.IO) {
+            Stage.withFolder("tiny", model.open(root), tokenizer.open(root) to "text.json") { folder ->
+                Model.withInspected(folder.absolutePath, 16_000_000, host) { owner ->
+                    val stream = owner.prepareTensors().tokens(prompt, "generate", promptLimit, generationLimit,
+                        outputBytes = 1 shl 20, rendering = TokenRendering.WITH_PROMPT)
+                    timing.consume(stream, start, host, update)
                 }
             }
         }

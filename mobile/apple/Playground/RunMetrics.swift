@@ -1,4 +1,5 @@
 import NXRT
+import NXRTWorkflow
 import Foundation
 import Darwin
 
@@ -105,8 +106,29 @@ struct WarmLatency: Encodable {
 struct StreamTiming {
   private(set) var arrivals: [Double] = []
   private(set) var firstText: Double?
-  var prefillRate: Double?
-  var cacheSummary: String?
+  private(set) var prefillRate: Double?
+  private(set) var cacheSummary: String?
+  private(set) var stopped = false
+
+  static func consume(_ events: StreamEvents<TokenEvent>, started: ContinuousClock.Instant,
+                      admission: ConcurrencyLimiter,
+                      update: @MainActor @Sendable (String) -> Void) async throws -> Self {
+    var timing = Self()
+    for try await event in events {
+      try Task.checkCancellation()
+      guard try admission.snapshot().limit > 0 else {
+        throw LabError("Generation paused. Return to the foreground and retry.")
+      }
+      if timing.arrivals.isEmpty, event.elapsed > .zero {
+        timing.prefillRate = Double(event.consumed) / (event.elapsed / .seconds(1))
+      }
+      timing.cacheSummary = "Logical feedback · \(event.consumed) rows · \(event.feedbackBytes) B"
+      timing.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: event.changed)
+      timing.stopped = event.stopped
+      if event.changed, let text = event.text { await update(text) }
+    }
+    return timing
+  }
 
   mutating func record(at seconds: Double, hasText: Bool) {
     arrivals.append(seconds)

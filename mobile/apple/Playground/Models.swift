@@ -1595,15 +1595,10 @@ private struct PackageGeneration: View {
   }
 
   @MainActor private func consume(_ events: StreamEvents<TokenEvent>, started: ContinuousClock.Instant) async throws -> StreamTiming {
-    var result = StreamTiming()
-    var stopped = false
-    for try await event in events {
-      try checkAdmission()
-      if let text = event.text { response = text }
-      result.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !response.isEmpty)
-      stopped = event.stopped
+    let result = try await StreamTiming.consume(events, started: started, admission: admission) { text in
+      if !Task.isCancelled { response = text }
     }
-    status = stopped ? "Finished · EOS" : "Finished · token limit"
+    status = result.stopped ? "Finished · EOS" : "Finished · token limit"
     return result
   }
 

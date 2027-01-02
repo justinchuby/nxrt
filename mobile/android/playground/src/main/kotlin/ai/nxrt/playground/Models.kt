@@ -1529,16 +1529,7 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice?, limit: Lon
                             val stream = if (messages != null) program.chat(messages, choice.name,
                                 ChatOptions(65536, 1000000), 8192, outputLimit, outputBytes = 1 shl 20)
                             else program.tokens(input, choice.name, 8192, outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
-                            var ended = false
-                            stream.collect { event ->
-                                check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                                withContext(Dispatchers.Main.immediate) {
-                                    event.text?.let { snapshot -> response = snapshot }
-                                    measured.record((elapsedRealtimeNanos() - started) / 1e9, response.isNotEmpty())
-                                }
-                                ended = event.stopped
-                            }
-                            ended
+                            measured.consume(stream, started, host) { response = it }
                         }
                         status = if (stopped) "Finished · EOS" else "Finished · token limit"
                     } else ai.nxrt.Model.withDecoder(file) { model ->

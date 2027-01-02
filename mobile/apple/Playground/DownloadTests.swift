@@ -90,7 +90,7 @@ final class DownloadTests: XCTestCase {
     XCTAssertTrue(story.hasPrefix("Once upon a time, there was a little girl"), story)
     XCTAssertEqual(timing.arrivals.count, 32)
     XCTAssertGreaterThan(timing.prefillRate ?? 0, 0)
-    XCTAssertEqual(timing.cacheSummary, "Retained KV · 35 rows · 143360 B")
+    XCTAssertEqual(timing.cacheSummary, "Logical feedback · 35 rows · 143360 B")
   }
 
   @MainActor
