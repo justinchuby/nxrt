@@ -2,7 +2,9 @@
 //! program set through one source and one external-weight mapping scope.
 use super::{ModelFormat, WeightExport, publish};
 use anyhow::{Context, Result, bail, ensure};
-use nxrt_loader::{Model, OnnxLoadLimits, PackageGraphs, PackageMembers, PackageRoot, WeightStore};
+use nxrt_loader::{
+    KeyedWeightFile, Model, OnnxLoadLimits, PackageGraphs, PackageMembers, PackageRoot, WeightStore,
+};
 use nxrt_metadata::program::{
     resolve::{EmptyEnvironment, Environment, ResolvedPackage},
     *,
@@ -447,6 +449,33 @@ impl Inspection {
         &self.0.doc.as_ref().expect("discovery requires a sidecar").1
     }
 
+    /// Supply all keyed containers for a graph by component identity.
+    /// Paths must resolve inside the selected directory. They are opened
+    /// during preparation under the same admission as ONNX external data.
+    pub fn bind_weights(&mut self, component: &str, files: Vec<KeyedWeightFile>) -> Result<()> {
+        ensure!(
+            self.0.archive.is_none(),
+            "components.{component}: keyed weights require a directory, use ONNX external data in archives"
+        );
+        ensure!(
+            matches!(
+                self.declaration().document().components.get(component),
+                Some(Component::Graph { .. })
+            ),
+            "components.{component}: select a declared graph component for keyed weights"
+        );
+        ensure!(
+            !files.is_empty(),
+            "components.{component}: supply at least one keyed weight file"
+        );
+        ensure!(
+            !self.0.weights.contains_key(component),
+            "components.{component}: duplicate weight binding, supply all files together"
+        );
+        self.0.weights.insert(component.to_owned(), files);
+        Ok(())
+    }
+
     /// Use the same selected files, limits and declaration. Admit physical
     /// mappings through the caller's resource owner before opening any graph.
     pub fn prepare(
@@ -495,6 +524,7 @@ impl Inspection {
 }
 
 struct Source {
+    weights: Names<Vec<KeyedWeightFile>>,
     root: PathBuf,
     archive: Option<Arc<nxrt_loader::archive::Members>>,
     selected: Option<PathBuf>,
@@ -557,6 +587,7 @@ impl Source {
             )?;
             if discover && index.inference_metadata_path()?.is_none() {
                 return Ok(Self {
+                    weights: Names::new(),
                     root: path,
                     archive,
                     selected,
@@ -629,6 +660,7 @@ impl Source {
             );
         }
         Ok(Self {
+            weights: Names::new(),
             root,
             archive,
             selected,
@@ -647,6 +679,7 @@ impl Source {
         environment: &dyn Environment,
     ) -> Result<Product> {
         let Self {
+            weights,
             root,
             archive,
             mut selected,
@@ -708,9 +741,10 @@ impl Source {
         };
         let mut load = |key: &str, name: &str| -> Result<_> {
             let file = root.join(name);
+            let files = weights.get(key).map_or(&[][..], Vec::as_slice);
             let mut props = vec![];
             let graph = graphs
-                .source_with_properties(&file, &[], onnx, PROPERTY, &mut props)
+                .source_with_properties(&file, files, onnx, PROPERTY, &mut props)
                 .with_context(|| format!("components.{key}: load {name}"))?;
             if let Some(other) = embedded(&props, &file, limits)? {
                 compare(
@@ -969,7 +1003,11 @@ mod tests {
         )?;
         let inspect =
             |path: &Path| Inspection::discover(path, Limits::default(), &OnnxLoadLimits::default());
-        let pinned = inspect(&archive)?.unwrap();
+        let mut pinned = inspect(&archive)?.unwrap();
+        let error = pinned
+            .bind_weights("z", vec![KeyedWeightFile::safetensors("unbound")])
+            .unwrap_err();
+        assert!(error.to_string().contains("require a directory"));
         fs::rename(&archive, tmp.path().join("moved.nxrtpackage"))?;
         assert!(
             pinned

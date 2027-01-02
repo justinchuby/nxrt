@@ -88,7 +88,15 @@ declaring field. Current resource projections cover text generation, entailment,
 speech alignment, token policy and adapter overlays. Assembly requires a
 binding for each name. Contract implementations still validate decoded content
 and model-specific constraints before using an asset.
-An export with external bindings by name needs those bindings separately.
+For a directory exported with `WeightExport::ByName`, use
+`program::Inspection::discover` and call `bind_weights` once per graph
+component with its full list of `KeyedWeightFile` values before `prepare`
+or `ApplicationModel::prepare_program`. Supply paths inside the selected
+variant directory. Relative paths use the caller's working directory.
+Two components can bind the same file with different initializer names.
+Mappings share admission across the package. The caller supplies the
+bindings separately from the portable declaration. Use ONNX external
+data for archive members.
 Use `ProgramRuntime::from_product` for both in-memory and reopened products.
 Supply the peer program names needed together. Preparation takes the union
 of their resolved components, including functions, possible branches and
