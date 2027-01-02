@@ -33,7 +33,31 @@ use super::{
 };
 
 const MAX_BATCH_BYTES: usize = 64 << 20;
-const MAX_BATCH_ROUTES: usize = 8;
+const DEFAULT_BATCH_ROUTES: usize = 8;
+const MAX_MIXTURE_ROUTES: usize = 16;
+
+// A mixture must stage a complete token. Widen the usual batch only
+// for a single larger selection, keeping the same byte budget.
+fn batch_routes(staging_per_route: usize, mixture: Option<usize>) -> Option<usize> {
+    let count = mixture.unwrap_or(1);
+    if !(1..=MAX_MIXTURE_ROUTES).contains(&count) {
+        return None;
+    }
+    let capacity = (MAX_BATCH_BYTES / staging_per_route).min(DEFAULT_BATCH_ROUTES.max(count));
+    (capacity >= count).then_some(capacity / count * count)
+}
+
+#[test]
+fn mixture_batch_keeps_complete_tokens_within_budget() {
+    assert_eq!(batch_routes(1, None), Some(8));
+    assert_eq!(batch_routes(1, Some(3)), Some(6));
+    assert_eq!(batch_routes(1, Some(12)), Some(12));
+    assert_eq!(batch_routes(MAX_BATCH_BYTES / 16, Some(16)), Some(16));
+    assert_eq!(batch_routes(MAX_BATCH_BYTES / 16 + 1, Some(16)), None);
+    assert_eq!(batch_routes(1, Some(17)), None);
+    assert_eq!(batch_routes(1, Some(0)), None);
+}
+
 const FILL_UNSUPPORTED: i32 = 2;
 const OP: Op = Op::GroupedMatMul { transposed: true };
 
@@ -171,9 +195,8 @@ fn projection_metadata(node: &Node) -> Result<ProjectionMetadata> {
                 .and_then(|count| usize::try_from(count).ok())
                 .filter(|&count| {
                     down.is_some()
-                        && count > 0
-                        && count <= MAX_BATCH_ROUTES
-                        && count <= MAX_BATCH_BYTES / weight_bytes.max(gate.shape()[2] * 4)
+                        && batch_routes(weight_bytes.max(gate.shape()[2] * 4), Some(count))
+                            .is_some()
                 })
                 .ok_or_else(|| {
                     invalid("expert mixture selections must fit one GPU batch per token")
@@ -295,7 +318,7 @@ pub(crate) fn can_fuse_router(
         || tokens != 1
         || !(128..=1024).contains(&channels)
         || !channels.is_multiple_of(128)
-        || !(4..=16).contains(&k)
+        || !(4..=MAX_MIXTURE_ROUTES).contains(&k)
         || !k.is_multiple_of(4)
     {
         return false;
@@ -687,7 +710,7 @@ pub(crate) fn emit_graph(
             || fr.channels > layout.groups
             || !(128..=1024).contains(&fr.channels)
             || !fr.channels.is_multiple_of(128)
-            || !(4..=16).contains(&fr.k)
+            || !(4..=MAX_MIXTURE_ROUTES).contains(&fr.k)
             || !fr.k.is_multiple_of(4)
             || fr.scores.shape() != [1, 1, 1, fr.channels as i32]
             || down.is_none()
@@ -782,10 +805,7 @@ pub(crate) fn emit_graph(
         let bytes = expert_bytes(&down);
         // Distribute the selected experts over subgroups and write the
         // weighted mixture directly, one workgroup per token and slice.
-        if subgroup
-            && layout.selections <= 8
-            && let Some(coefficients) = &coefficients
-        {
+        if subgroup && let Some(coefficients) = &coefficients {
             let fast_down = down.format() == Format::Q4K
                 && bytes.is_multiple_of(4)
                 && layout.n.is_multiple_of(Format::Q4K.block().0);
@@ -1370,12 +1390,8 @@ impl Kernel for PackedGrouped {
             return Err(invalid("output must be dense and Host-accessible"));
         }
         let staging_per_route = self.expert_bytes.max(layout.k * 4);
-        let batch_routes = (MAX_BATCH_BYTES / staging_per_route).min(MAX_BATCH_ROUTES);
-        // The mixture shader consumes all selections for each output row.
-        // Admission guarantees that at least one complete token fits.
-        let batch_routes = self
-            .mixture
-            .map_or(batch_routes, |count| batch_routes / count * count);
+        let batch_routes = batch_routes(staging_per_route, self.mixture)
+            .ok_or_else(|| invalid("expert routes exceed the GPU staging budget"))?;
         let mut compiled = self
             .compiled
             .lock()
