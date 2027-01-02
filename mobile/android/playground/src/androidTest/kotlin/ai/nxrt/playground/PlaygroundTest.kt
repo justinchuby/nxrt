@@ -1067,6 +1067,57 @@ class PlaygroundTest {
         removeExample(add)
     }
 
+    @Test fun scopedGenerationCancellation() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("scoped", ".nxrtpackage", context.cacheDir)
+        try {
+            context.assets.open("chat.nxrtpackage").use { input -> file.outputStream().use { input.copyTo(it) } }
+            lateinit var cancelled: ai.nxrt.Model
+            var received = false
+            val job = launch {
+                ai.nxrt.Model.withInspected(file.absolutePath) { model ->
+                    cancelled = model
+                    val choice = model.generationChoices.single()
+                    val program = model.prepareTensors(entry = choice.program)
+                    program.tokens("user hello assistant", choice.name, 3, 2).collect {
+                        received = true
+                        cancel()
+                        kotlinx.coroutines.yield()
+                    }
+                }
+            }
+            job.join()
+            assertTrue(received && job.isCancelled)
+            cancelled.awaitClosed()
+            ai.nxrt.Model.withInspected(file.absolutePath) { model ->
+                val choice = model.generationChoices.single()
+                val program = model.prepareTensors(entry = choice.program)
+                val ids = mutableListOf<Long>()
+                program.tokens("user hello assistant", choice.name, 3, 2).collect { ids += it.token }
+                assertEquals(listOf(4L, 5L), ids)
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun multipleGenerationViews() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("multiText") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Multiple views", substring = true)
+        tap("Inspect model")
+        waitForText("Text generation · complete")
+        ui.onNodeWithText("Text generation · reply").assertExists()
+        ui.onNodeWithText("Use chat template").assertIsOn()
+        ui.onNodeWithText("Generate up to 6 tokens").assertIsNotEnabled()
+        tap("Output limit · 6 tokens")
+        ui.onNodeWithText("2").performClick()
+        ui.onAllNodesWithTag("generation-input")[0].performScrollTo().performTextReplacement("user hello assistant")
+        tap("Generate up to 2 tokens")
+        waitForText("Finished · EOS")
+        ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+    }
+
     @Test fun packagedGeneration() {
         ui.onNodeWithText("Models").performClick()
         val add = "Add text generation example"
@@ -1086,7 +1137,11 @@ class PlaygroundTest {
             val ready = hasText("Generate up to 128 tokens") and isEnabled()
             ui.waitUntil(10000) { ui.onAllNodes(ready).fetchSemanticsNodes().size == 1 }
             ui.onNode(ready).performScrollTo().performClick()
-            waitForText("Finished · EOS")
+            ui.waitUntil(30000) {
+                ui.onAllNodes(hasTestTag("generation-status") and !hasText("Loading decoder…") and
+                    !hasText("Generating…")).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithTag("generation-status").assertTextEquals("Finished · EOS")
             ui.onNodeWithTag(tag).assertTextEquals(expected)
             ui.waitUntil(10000) {
                 ui.onAllNodesWithText("$tokens token events", substring = true).fetchSemanticsNodes().isNotEmpty()
@@ -1095,6 +1150,8 @@ class PlaygroundTest {
             ui.waitUntil(10000) { ui.onAllNodes(hasTestTag("generation-input") and isEnabled()).fetchSemanticsNodes().size == 1 }
         }
         val input = ui.onNodeWithTag("generation-input")
+        ui.onNodeWithText("Text generation · reply").assertExists()
+        input.performScrollTo().performTextReplacement("hello")
         generate("turn-1", "reply", 2)
         input.performScrollTo().performTextReplacement("hello hello")
         input.assertTextContains("hello hello")
@@ -1107,7 +1164,7 @@ class PlaygroundTest {
         chat.performScrollTo().performClick()
         chat.assertIsOff()
         ui.onNodeWithTag("turn-1").assertDoesNotExist()
-        ui.onNodeWithText("user hello assistant").assertExists()
+        input.performScrollTo().performTextReplacement("user hello assistant")
         generate("generation-output", "reply", 2)
         removeExample(add)
     }

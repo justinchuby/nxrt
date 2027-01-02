@@ -740,6 +740,40 @@ Simulator timings and resident memory do not establish device performance.
 ## Run a workflow
 
 In either Playground, open **Models → Add text generation example → Inspect model**.
+Each named v3 text interface gets its own prompt, output limit and history.
+The SDK exposes `model.generationChoices` with the owning program, interface
+name, context rows and chat availability. Bind `choice.program` with
+`prepareTensors`, then pass `choice.name` to the token or chat stream. A
+default program is optional. Each request must fit
+`promptTokens + maxNewTokens - 1 <= maxRows`. Lower **Output limit** to
+leave room for a longer prompt. The UI caps output at 128 tokens per turn.
+
+Kotlin callers can use a scoped worker to keep the native model on one
+thread across suspension, stream collection and cancellation.
+
+```kotlin
+Model.withInspected(path, maxLoadBytes = 67108864L) { model ->
+    val choice = model.generationChoices.single { it.name == "reply" }
+    val program = model.prepareTensors(entry = choice.program)
+    program.tokens("user hello assistant", choice.name, 3, 2,
+        rendering = TokenRendering.GENERATED).collect { event ->
+        event.text?.let { text -> withContext(Dispatchers.Main) { show(text) } }
+    }
+}
+```
+
+For a no-default regression package, run this in `mobile/native`.
+
+```sh
+python3 -c 'from chat_fixture import build, Path; Path("multi.nxrtpackage").write_bytes(build(4096, multiple=True))'
+```
+
+Stage the result like the [voice fixture](#synthesize-a-sentence) with title
+`00 Multiple views`. Run `testMultipleGenerationViews` on iOS or
+`PlaygroundTest#multipleGenerationViews` with `-e multiText true` on Android.
+The raw `complete` interface has six rows. The `reply` interface supports chat.
+
+To test the lower-level tensor editor, return to the bundled text example.
 Expand **Tensor workflow · step · nxrt.tensor** and choose **Run tensor workflow**.
 With the default sizes, the result includes `history [1, 2, 1]` and
 `logits [1, 1, 6]`. These names come from the package's public program ports.
@@ -1009,12 +1043,12 @@ model and size first, then choose whether to install it.
    and has no access to pixels or audio. It cannot verify a caption or
    answer a spoken question reliably. No generation runs on selection,
    and no prompt is saved to the library.
-8. In **Models**, choose **Add text generation example**, **Inspect model**, then
+8. In **Models**, choose **Add text generation example**, **Inspect model**, enter `hello`, then tap
    **Generate up to 128 tokens**. The [synthetic decoder](native/chat.nxrtpackage)
    replies `reply` to `hello`. Send `hello hello` next and it replies `reply`
    again. Tap **Clear conversation** and repeat `hello hello` to get
    `reply reply`. The previous assistant message changes the model's logits.
-   For other text workflows, choose **Try text generation** after inspection.
+   For managed workflows without named views, choose **Try text generation**.
    Enable **Use chat template** for packages declaring a template, or enter a
    fully formatted raw prompt. Each request opens a fresh decoder and streams
    locally. Chat resends the complete conversation kept in memory. Clear it
@@ -2161,7 +2195,8 @@ components without a standalone default graph. Tap the text workflow status
 for details, including a missing default graph or invalid metadata.
 
 - Use `Session.inspect` to read the default graph declarations.
-- With the Workflow SDK, call `try await Model.checkTextGeneration(url)`
+- Use `Model.inspect` and `generationChoices` to find all declared v3 generation entries.
+  To check the default separately, call `try await Model.checkTextGeneration(url)`
   in Swift or `Model.checkTextGeneration(file)` from a Kotlin coroutine.
   For v3, this checks the default program's generation interfaces, graph
   signatures, tokenizer and declared chat template. The check may map weights

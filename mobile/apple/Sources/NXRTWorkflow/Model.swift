@@ -173,6 +173,25 @@ public final class Model: Sendable {
     }
   }
 
+  /// A declared interface and its owning program. Preparation still validates the assets.
+  public struct GenerationChoice: Sendable, Hashable {
+    public let program: String?
+    public let name: String
+    public let chat: Bool
+    public let maxRows: Int
+  }
+
+  public var generationChoices: [GenerationChoice] {
+    descriptors.flatMap { descriptor -> [GenerationChoice] in
+      guard descriptor.contract == "nxrt.tensor", descriptor.tensors != nil else { return [] }
+      return descriptor.generation.keys.sorted().compactMap { key in
+        guard let view = descriptor.generation[key], view.status == "needs_preparation",
+              let rows = view.maxRows, rows > 0 else { return nil }
+        return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows)
+      }
+    }
+  }
+
   public let descriptors: [Descriptor]
   /// Declaration only. Successful preparation still depends on weights and memory.
   public let speech: SpeechCapability?

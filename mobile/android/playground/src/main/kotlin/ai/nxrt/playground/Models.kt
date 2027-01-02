@@ -2,7 +2,10 @@ package ai.nxrt.playground
 
 import ai.nxrt.ModelStore
 import ai.nxrt.PackagePreview
+import ai.nxrt.Model.GenerationChoice
 import ai.nxrt.ChatMessage
+import ai.nxrt.ChatOptions
+import ai.nxrt.TokenRendering
 import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
@@ -56,7 +59,7 @@ import org.json.JSONObject
 
 private data class PackageCheck(
     val available: Boolean, val details: String, val speech: ai.nxrt.SpeechCapability?,
-    val workflows: List<ai.nxrt.Model.Descriptor>
+    val workflows: List<ai.nxrt.Model.Descriptor>, val choices: List<GenerationChoice>
 )
 
 private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare, Activations }
@@ -675,20 +678,15 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 null
             }
             if (slot.packaged) {
-                val available = try {
-                    ai.nxrt.Model.checkTextGeneration(path)
-                    details += "The default text workflow passed declaration checks. Device support and weights are checked at load."
-                    true
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    details += error.message ?: "Text workflow check failed"
-                    false
-                }
-                currentCoroutineContext().ensureActive()
+                val choices = mutableListOf<GenerationChoice>()
                 val capabilities = try {
                     withContext(Dispatchers.IO) {
                         ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
+                            choices += inspected.generationChoices
                             for (item in inspected.descriptors) {
+                                for ((name, view) in item.generation) {
+                                    view.reason?.let { details += "$name · $it" }
+                                }
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
@@ -700,7 +698,17 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     details += "Workflow inspection failed. ${error.message}"
                     null
                 }
-                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities?.first, capabilities?.second.orEmpty())
+                val available = choices.isNotEmpty() || try {
+                    ai.nxrt.Model.checkTextGeneration(path)
+                    details += "The default text workflow passed declaration checks. Device support and weights are checked at load."
+                    true
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    details += error.message ?: "Text workflow check failed"
+                    false
+                }
+                currentCoroutineContext().ensureActive()
+                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities?.first, capabilities?.second.orEmpty(), choices)
             }
             media = null
             declaration = graph
@@ -941,7 +949,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details, speech, workflows) ->
+            packageCheck?.let { (available, details, speech, workflows, choices) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(when {
@@ -992,7 +1000,11 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     }
                 }
                 if (available) {
-                    key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
+                    for (choice in choices.ifEmpty { listOf(null) }) {
+                        key(slot.root, choice) {
+                            PackageGeneration(slot, choice, modelLimit, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() }
+                        }
+                    }
                 }
             }
             val external = declaration?.externalInitializerTensors ?: 0L
@@ -1353,13 +1365,12 @@ private fun PublisherNotice(notice: HubNotice) {
 }
 
 @Composable
-private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
+private fun PackageGeneration(slot: Entry, choice: GenerationChoice?, limit: Long, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
     val host = LocalAdmission.current
-    val demo = File(slot.root, generationExample).isFile
-    var expanded by remember { mutableStateOf(demo) }
-    var chat by remember { mutableStateOf(demo) }
+    var expanded by remember { mutableStateOf(choice != null) }
+    var chat by remember { mutableStateOf(choice?.chat == true) }
     var history by remember { mutableStateOf(emptyList<ChatMessage>()) }
-    var prompt by remember { mutableStateOf(if (demo) "hello" else "") }
+    var prompt by remember { mutableStateOf("") }
     var response by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
@@ -1384,19 +1395,18 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
         OutlinedButton({ expanded = true }, enabled = idle) { Text("Try text generation") }
         return
     }
-    Row(
+    if (choice != null) Text("Text generation · ${choice.name}", style = MaterialTheme.typography.titleMedium)
+    if (choice?.chat != false) Row(
         Modifier.toggleable(value = chat, enabled = idle, role = Role.Checkbox) { value ->
             chat = value
             clearConversation()
-            if (demo) prompt = if (value) "hello" else "user hello assistant"
         },
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
     ) {
         Checkbox(checked = chat, enabled = idle, onCheckedChange = null)
         Text("Use chat template")
     }
-    Text(if (demo) "Synthetic decoder · send “hello”, then “hello hello”. Clear the conversation and repeat the second message to see how history changes the reply."
-        else if (chat) "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+    Text(if (chat) "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
         else "Enter a formatted prompt for this decoder.")
     if (history.isNotEmpty()) {
         TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
@@ -1408,6 +1418,21 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
     }
     OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
         modifier = Modifier.testTag("generation-input"), enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
+    var requested by remember { mutableStateOf(128) }
+    val outputLimit = minOf(requested.toLong(), choice?.maxRows ?: 128L).toInt()
+    if (choice != null) {
+        var choosing by remember { mutableStateOf(false) }
+        Box {
+            TextButton({ choosing = true }, enabled = idle) { Text("Output limit · $outputLimit tokens") }
+            DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                for (count in listOf(1, 2, 4, 8, 16, 32, 64, 128).filter { it <= choice.maxRows }) {
+                    DropdownMenuItem(text = { Text(count.toString()) }, onClick = { requested = count; choosing = false })
+                }
+            }
+        }
+        Text("Prompt and output share ${choice.maxRows} rows. Reduce the limit for longer prompts.",
+            style = MaterialTheme.typography.bodySmall)
+    }
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -1422,7 +1447,28 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                    ai.nxrt.Model.withDecoder(file) { model ->
+                    if (choice != null) {
+                        val messages = if (chat) history + ChatMessage(ChatMessage.Role.USER, prompt) else null
+                        val input = prompt
+                        val stopped = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { owner ->
+                            val program = owner.prepareTensors(entry = choice.program)
+                            withContext(Dispatchers.Main.immediate) { status = "Generating…" }
+                            val stream = if (messages != null) program.chat(messages, choice.name,
+                                ChatOptions(65536, 1000000), 8192, outputLimit, outputBytes = 1 shl 20)
+                            else program.tokens(input, choice.name, 8192, outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
+                            var ended = false
+                            stream.collect { event ->
+                                check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
+                                withContext(Dispatchers.Main.immediate) {
+                                    event.text?.let { snapshot -> response = snapshot }
+                                    measured.record((elapsedRealtimeNanos() - started) / 1e9, response.isNotEmpty())
+                                }
+                                ended = event.stopped
+                            }
+                            ended
+                        }
+                        status = if (stopped) "Finished · EOS" else "Finished · token limit"
+                    } else ai.nxrt.Model.withDecoder(file) { model ->
                         currentCoroutineContext().ensureActive()
                         status = "Generating…"
                         val stream = if (chat) model.chat(history + ChatMessage(ChatMessage.Role.USER, prompt), maxNewTokens = 128)
@@ -1455,10 +1501,10 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                     running = false
                 }
             }
-        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to 128 tokens") }
+        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to $outputLimit tokens") }
     }
     if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
-    if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    if (status.isNotEmpty()) Text(status, Modifier.testTag("generation-status"), style = MaterialTheme.typography.bodySmall)
     timing?.let { Text(it.summary(), style = MaterialTheme.typography.bodySmall) }
 }
 

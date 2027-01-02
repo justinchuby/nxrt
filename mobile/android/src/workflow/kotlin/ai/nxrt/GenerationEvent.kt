@@ -21,10 +21,12 @@ sealed interface GenerationEvent {
 
 // Keep model access on its owner thread. Rust owns the stream and its output
 // credit. A suspended collector can be cancelled without blocking that thread.
+internal fun workflowExecutor() = Executors.newSingleThreadExecutor { task ->
+    Thread(null, task, "NXRT Workflow", 8L * 1024 * 1024)
+}
+
 internal class DecoderOwner {
-    private val executor = Executors.newSingleThreadExecutor { task ->
-        Thread(null, task, "NXRT Workflow", 8L * 1024 * 1024)
-    }
+    private val executor = workflowExecutor()
     val dispatcher = executor.asCoroutineDispatcher()
     private val closed = CompletableDeferred<Unit>()
     private var release: (() -> Unit)? = null
