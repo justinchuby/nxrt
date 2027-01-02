@@ -193,10 +193,6 @@ enum VisionSource: Sendable {
 }
 
 struct PhotoLab: View {
-  nonisolated static let pin: HubArtifact? = {
-    guard let url = Bundle.main.url(forResource: "mobilenet", withExtension: "json") else { return nil }
-    return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 16_000_000)
-  }()
   let source: VisionSource
   let admission: ConcurrencyLimiter
   let openStory: ((String) -> Void)?
@@ -323,10 +319,6 @@ enum SegmentPhoto {
 }
 
 struct SegmentLab: View {
-  nonisolated static let pin: HubArtifact? = {
-    guard let url = Bundle.main.url(forResource: "u2netp", withExtension: "json") else { return nil }
-    return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 5_000_000)
-  }()
   let source: VisionSource
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
@@ -365,10 +357,6 @@ struct SegmentLab: View {
 }
 
 struct KolamLab: View {
-  nonisolated static let pin: HubArtifact? = {
-    guard let url = Bundle.main.url(forResource: "kolam", withExtension: "json") else { return nil }
-    return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 3_000_000)
-  }()
   let pin: HubArtifact
   let root: URL
   let admission: ConcurrencyLimiter

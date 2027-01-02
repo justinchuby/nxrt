@@ -23,9 +23,9 @@ private struct Entry: Identifiable, Sendable {
   let identities: [HubArtifact.Identity]
   var source: URL? { identities.first?.url }
 
-  func matches(_ scenario: Scenario) -> Bool {
-    guard let files = scenario.files else { return false }
-    return identities == files.map(\.identity)
+  func matches(_ selection: HubSelection?) -> Bool {
+    guard !packaged, let selection else { return false }
+    return identities == selection.identities
   }
   var assembled = false
   var packageBytes: UInt64?
@@ -381,6 +381,7 @@ struct Models: View {
   @State private var budgetRequest = UUID()
   @State private var diskBytes: UInt64?
   @State private var plan: HubArtifact?
+  @State private var examples: Examples?
   @State private var entries: [Entry]?
   @State private var selected: Entry?
   @State private var ticket = billingTicket
@@ -406,7 +407,7 @@ struct Models: View {
       Form {
         if let scenario {
           let current = selected.flatMap { item in
-            Scenario.allCases.first(where: item.matches)
+            Scenario.allCases.first { item.matches(examples?[$0]) }
           } ?? scenario
           Section {
             Label(current.rawValue, systemImage: current.symbol)
@@ -426,7 +427,7 @@ struct Models: View {
               }.disabled(job != nil)
               if let selected, selected.packaged {
                 Text(selected.label).font(.caption)
-                Button("Use example") { select(entries?.first { $0.matches(scenario) }) }.disabled(job != nil)
+                Button("Use example") { select(entries?.first { $0.matches(examples?[scenario]) }) }.disabled(job != nil)
                 packageLimitActions(selected)
               }
             }
@@ -471,8 +472,10 @@ struct Models: View {
             if let selected {
               library(selected)
             } else if let scenario {
-              if scenario.files == nil {
-                Text("This model is unavailable in this build.")
+              if examples == nil {
+                ProgressView()
+              } else if examples?[scenario] == nil {
+                Text("Example unavailable in this build. Use an installed package or add one in Models.")
               } else {
                 catalog
               }
@@ -575,27 +578,34 @@ struct Models: View {
       .task(id: phase) {
         if phase == .active && entries != nil { await updateBudget() }
       }
-      .task {
-        guard job == nil else { return }
-        do {
-          if entries == nil {
-            try await refresh()
-          } else {
-            // A scenario and the Models tab share the same on-disk store.
-            let items = try await Library.entries()
-            entries = items
-            pending = try await playgroundDownloads.list()
-            if let selected, !items.contains(where: { $0.id == selected.id }) {
-              select(nil)
-            }
-            if selected == nil, let scenario {
-              select(items.first { $0.matches(scenario) })
-            }
-          }
-          await updateBudget()
-        } catch { message = error.localizedDescription }
-      }
+      .task { await loadLibrary() }
     }
+  }
+
+  private func loadLibrary() async {
+    guard job == nil else { return }
+    do {
+      if examples == nil {
+        examples = await Task.detached(priority: .userInitiated) { [scenario] in
+          Examples(for: scenario)
+        }.value
+      }
+      if entries == nil {
+        try await refresh()
+      } else {
+        // A scenario and the Models tab share the same on-disk store.
+        let items = try await Library.entries()
+        entries = items
+        pending = try await playgroundDownloads.list()
+        if let selected, !items.contains(where: { $0.id == selected.id }) {
+          select(nil)
+        }
+        if selected == nil, let scenario {
+          select(items.first { $0.matches(examples?[scenario]) })
+        }
+      }
+      await updateBudget()
+    } catch { message = error.localizedDescription }
   }
 
   // Archive size is a hint only. A workflow may use a subset of the package.
@@ -858,7 +868,10 @@ struct Models: View {
   }
 
   @ViewBuilder private var catalog: some View {
-    if scenario == nil || scenario == .classify, let pin = PhotoLab.pin {
+    if scenario == nil, let examples, !examples.unavailable.isEmpty {
+      Text("Unavailable examples: " + examples.unavailable.joined(separator: ", ") + ". Check the app installation.")
+    }
+    if scenario == nil || scenario == .classify, let pin = examples?[.classify]?.files.first {
       Section("Photo classification") {
         Text("onnxmodelzoo/mobilenetv2-12 · 14 MB · Apache-2.0")
         Button("Download MobileNetV2") {
@@ -868,19 +881,19 @@ struct Models: View {
         }
       }
     }
-    if scenario == nil || scenario == .art, let pin = KolamLab.pin {
+    if scenario == nil || scenario == .art, let pin = examples?[.art]?.files.first {
       Section("Image generation") {
         Text("ai-journey-india/kolam-kala-dcgan · 2.2 MB · MIT")
         Button("Download Kolam Kala") { start { try await download(pin) } }
       }
     }
-    if scenario == nil || scenario == .segment, let pin = SegmentLab.pin {
+    if scenario == nil || scenario == .segment, let pin = examples?[.segment]?.files.first {
       Section("Foreground segmentation") {
         Text("nfa04/u2netp-onnx · 4.6 MB · Apache-2.0")
         Button("Download U²-Net") { start { try await download(pin) } }
       }
     }
-    if scenario == nil || scenario == .audio, let pin = SpeechLab.pin {
+    if scenario == nil || scenario == .audio, let pin = examples?[.audio]?.files.first {
       Section("English transcription") {
         Text("branchkit/nemo-ctc-en-conformer-small-onnx · 27 MB · CC BY 4.0")
         Button("Download NeMo") {
@@ -890,7 +903,7 @@ struct Models: View {
         }
       }
     }
-    if scenario == nil || scenario == .captions, let nano = CaptionLab.nano {
+    if scenario == nil || scenario == .captions, let nano = examples?[.captions] {
       Section("Continuous multilingual captions") {
         Text("Cohere Transcribe 2 Nano · Q4 · 548 MB · 14 languages · Apache 2.0")
         Link("Review Nano model", destination: URL(string: "https://huggingface.co/onnx-community/cohere-transcribe-2.0-nano-ONNX")!)
@@ -902,7 +915,7 @@ struct Models: View {
         }.disabled(modelLimit < nano.bytes)
       }
     }
-    if scenario == nil, let starling = CaptionLab.pins {
+    if scenario == nil, let starling = examples?.starling {
       Section("Streaming with encoder cache") {
         Text("PengChengStarling · 340 MB · 8 languages · License unspecified")
         Link("Review Starling model and samples", destination: URL(string: "https://huggingface.co/csukuangfj/sherpa-onnx-streaming-zipformer-ar_en_id_ja_ru_th_vi_zh-2025-02-10")!)
@@ -914,7 +927,7 @@ struct Models: View {
         }.disabled(modelLimit < starling.bytes)
       }
     }
-    if scenario == nil || scenario == .voice, let files = Scenario.voice.files {
+    if scenario == nil || scenario == .voice, let files = examples?[.voice]?.files {
       let bytes = files.reduce(UInt64(0)) { $0 + $1.bytes }
       Section("Text to speech · English") {
         Text("Xenova/mms-tts-eng · 115 MB · Base model CC BY-NC 4.0 · Noncommercial use only")
@@ -927,7 +940,7 @@ struct Models: View {
         }.disabled(modelLimit < bytes)
       }
     }
-    if scenario == nil || scenario == .decision, let files = Scenario.decision.files {
+    if scenario == nil || scenario == .decision, let files = examples?[.decision]?.files {
       Section("Decision · English") {
         Text("Xenova/mobilebert-uncased-mnli · 28 MB including tokenizer · License unspecified")
         Link("Review MobileBERT model card", destination: URL(string: "https://huggingface.co/Xenova/mobilebert-uncased-mnli")!)
@@ -936,7 +949,7 @@ struct Models: View {
         }
       }
     }
-    if scenario == nil || scenario == .story, let files = Scenario.story.files {
+    if scenario == nil || scenario == .story, let files = examples?[.story]?.files {
       Section("Story completion") {
         Text("onnx-community/TinyStories-1M-ONNX · 16 MB including tokenizer · License unspecified")
         Link("Review model card", destination: URL(string: "https://huggingface.co/onnx-community/TinyStories-1M-ONNX")!)
@@ -994,7 +1007,7 @@ struct Models: View {
     pending = try await playgroundDownloads.list()
     entries = items
     if let scenario {
-      select(items.first { $0.matches(scenario) })
+      select(items.first { $0.matches(examples?[scenario]) })
     } else {
       select(items.first { $0.id == preferred } ?? items.first)
     }
@@ -1042,7 +1055,7 @@ struct Models: View {
   }
 
   private var openTicket: ((String) -> Void)? {
-    guard let destination = entries?.first(where: { $0.matches(.decision) }) else { return nil }
+    guard let destination = entries?.first(where: { $0.matches(examples?[.decision]) }) else { return nil }
     return { text in
       select(destination)
       ticket = text
@@ -1050,25 +1063,25 @@ struct Models: View {
   }
 
   private var openStory: ((String) -> Void)? {
-    guard let destination = entries?.first(where: { $0.matches(.story) }) else { return nil }
+    guard let destination = entries?.first(where: { $0.matches(examples?[.story]) }) else { return nil }
     return { text in
       select(destination)
       storyPrompt = text
     }
   }
 
-  @ViewBuilder private func library(_ entry: Entry) -> some View {
-    if let captions = [CaptionLab.nano, CaptionLab.pins].compactMap({ $0 }).first(where: { entry.identities == $0.identities }) {
+  @ViewBuilder private func exampleTools(_ entry: Entry, _ examples: Examples) -> some View {
+    if let captions = [examples[.captions], examples.starling].compactMap({ $0 }).first(where: { entry.matches($0) }) {
       if modelLimit < captions.bytes {
         raiseLimit(1024)
       } else {
-        let plan: CaptionPlan = entry.matches(.captions)
+        let plan: CaptionPlan = entry.matches(examples[.captions])
           ? .nano(captions, entry.id) : .starling(captions, entry.id)
         CaptionLab(plan: plan, admission: admission,
                     start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
       }
     }
-    if let voice = Synthesis.pins, entry.matches(.voice) {
+    if let voice = examples.voice, entry.matches(examples[.voice]) {
       if modelLimit < voice.model.bytes + voice.vocab.bytes {
         raiseLimit(256)
       } else {
@@ -1078,14 +1091,34 @@ struct Models: View {
           .id(entry.id)
       }
     }
-    if let decision = Decision.pins, entry.matches(.decision) {
+    if let decision = examples.decision, entry.matches(examples[.decision]) {
       DecisionLab(decision: decision, root: entry.id, admission: admission, start: { useModel(entry, $0) }, ticket: $ticket)
         .id(entry.id)
     }
-    if let stories = Stories.pins, entry.matches(.story) {
+    if let stories = examples.story, entry.matches(examples[.story]) {
       StoryLab(stories: stories, root: entry.id, admission: admission, start: { useModel(entry, $0) }, prompt: $storyPrompt)
         .id(entry.id)
     }
+    if entry.matches(examples[.audio]), let pin = examples[.audio]?.files.first {
+      SpeechLab(source: .catalog(pin, entry.id), admission: admission, openTicket: openTicket, openStory: openStory,
+                start: { useModel(entry, $0) }, control: $speechControl)
+    }
+    if entry.matches(examples[.art]), let pin = examples[.art]?.files.first {
+      KolamLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        .id(entry.id)
+    }
+    if entry.matches(examples[.segment]), let pin = examples[.segment]?.files.first {
+      SegmentLab(source: .catalog(pin, entry.id), admission: admission, start: { useModel(entry, $0) })
+        .id(entry.id)
+    }
+    if entry.matches(examples[.classify]), let pin = examples[.classify]?.files.first {
+      PhotoLab(source: .catalog(pin, entry.id), admission: admission, openStory: openStory,
+               start: { useModel(entry, $0) }, capturing: $capturing)
+    }
+  }
+
+  @ViewBuilder private func library(_ entry: Entry) -> some View {
+    if !entry.packaged, let examples { exampleTools(entry, examples) }
     if scenario == nil {
       Section("On this device") {
         Text(entry.label)
@@ -1206,22 +1239,6 @@ struct Models: View {
         PackageGeneration(entry: entry, choice: choice, limit: Int(modelLimit), admission: admission,
                           start: { useModel(entry, $0) })
       }.id(entry.id)
-    }
-    if let pin = SpeechLab.pin, entry.identities == [pin.identity] {
-      SpeechLab(source: .catalog(pin, entry.id), admission: admission, openTicket: openTicket, openStory: openStory,
-                start: { useModel(entry, $0) }, control: $speechControl)
-    }
-    if let pin = KolamLab.pin, entry.identities == [pin.identity] {
-      KolamLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
-        .id(entry.id)
-    }
-    if let pin = SegmentLab.pin, entry.identities == [pin.identity] {
-      SegmentLab(source: .catalog(pin, entry.id), admission: admission, start: { useModel(entry, $0) })
-        .id(entry.id)
-    }
-    if let pin = PhotoLab.pin, entry.identities == [pin.identity] {
-      PhotoLab(source: .catalog(pin, entry.id), admission: admission, openStory: openStory,
-               start: { useModel(entry, $0) }, capturing: $capturing)
     }
     if let declaration {
       Section("Source declarations") {

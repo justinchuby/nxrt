@@ -11,16 +11,6 @@ struct Synthesis: Sendable {
   let model: HubArtifact
   let vocab: HubArtifact
 
-  static let pins: Synthesis? = {
-    func pin(_ name: String) throws -> HubArtifact {
-      guard let url = Bundle.main.url(forResource: name, withExtension: "json") else {
-        throw LabError("Missing MMS voice descriptor. Reinstall Playground.")
-      }
-      return try HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 120_000_000)
-    }
-    return try? Synthesis(model: pin("mms"), vocab: pin("mms_vocab"))
-  }()
-
   func render(root: URL, admission: ConcurrencyLimiter, text: String) async throws -> SpeechClip {
     try Task.checkCancellation()
     let waveform = try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,

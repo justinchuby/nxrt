@@ -1233,10 +1233,12 @@ decision making, audio transcription and handwriting recognition each have
 a dedicated entry. Choosing a task does not start a download. Review the
 model and size first, then choose whether to install it.
 
-On Android, Explore reads the selected scenario’s example configuration in
-the background. If a file is missing or the selection is invalid, the example
-is unavailable. You can still choose an installed package. **Models** lists
-unavailable examples separately.
+Explore loads example configurations in the background. Android reads the
+selected example. On iOS, photo and speech tools also check the examples
+they can send results to. Both apps validate each model and its companions
+as one Hub snapshot. If a file is missing or revisions differ, you can
+still choose an installed package. **Models** lists unavailable examples
+separately.
 
 To use your own model, install a `.nxrtpackage` from a file or Hugging Face
 in **Models**. Open a scenario under **Explore**, tap **Use installed package**

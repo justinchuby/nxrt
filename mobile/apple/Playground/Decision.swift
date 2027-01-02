@@ -13,16 +13,6 @@ struct Decision: Sendable {
   let model: HubArtifact
   let tokenizer: HubArtifact
 
-  static let pins: Decision? = {
-    func pin(_ name: String) throws -> HubArtifact {
-      guard let url = Bundle.main.url(forResource: name, withExtension: "json") else {
-        throw LabError("Missing MobileBERT descriptor. Reinstall Playground.")
-      }
-      return try HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 32_000_000)
-    }
-    return try? Decision(model: pin("mnli"), tokenizer: pin("mnli_tokenizer"))
-  }()
-
   func analyze(root: URL, admission: ConcurrencyLimiter, ticket: String, claim: String) async throws -> [String] {
     guard [ticket, claim].allSatisfy({ !$0.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty })
     else { throw LabError("Enter a ticket and a claim.") }
