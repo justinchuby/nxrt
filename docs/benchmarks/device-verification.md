@@ -4267,3 +4267,93 @@ in deterministic proposals can change how a fixed draw maps to a
 verified token. These three seeds cannot establish distributional
 equivalence. The CPU and Metal sampler tests independently compare
 deterministic proposal verification with a scalar reference.
+
+### Where historical drafts can help
+
+The [oMLX session](https://omlx.ai/benchmarks/performance/2nywvmta)
+used Python code, oQ8e weights, INT8 activation prefill and Lightning
+MTP on a 64-core M5 Ultra. Its [benchmark driver](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/admin/benchmark.py#L1058-L1067)
+requests temperature zero even though the model recipe lists one.
+The [throughput calculation](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/admin/benchmark.py#L1128-L1152)
+prefers the engine's generation rate when available. The public record
+does not give the random prompt prefix, generated IDs or per-step
+proposal source. Its length sweep changes the continuation as well as
+the attention length.
+
+Repeat the strided experiment above on the same host. Keep the fixed
+prefix from the 1K Python experiment, truncate the encoded corpus at each
+length, check the round trip and set capacity to prompt length plus 128.
+Use one warmup pair, then one Function and one Inline sample with seed
+42 for each new length. The 4K row reuses the six measurements above.
+NXRT reports 127 tokens divided by elapsed time from first to last
+publication. Compare workload trends only, given the different weights,
+draft policy, prompt prefix and timing conventions.
+
+| Input | oMLX tok/s | NXRT tok/s | NXRT first ms | Accepted | Eligible / steps | Unique positions | Saved steps at 7 / 15 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 4096 | 155.5 | 169.73 | 1833 | 72/109 | 0/55 | 0 | 0 / 0 |
+| 8192 | 201.3 | 187.90 | 3727 | 80/93 | 4/47 | 9 | 1 / 2 |
+| 16384 | 218.3 | 186.85 | 7615 | 81/91 | 17/46 | 46 | 7 / 11 |
+| 32768 | 233.6 | 116.25 | 16712 | 80/92 | 28/47 | 81 | 14 / 21 |
+
+Only the first five columns describe model runs. The last three are
+offline estimates on NXRT greedy output. At 32K the final single token
+adds one plain step to 46 speculative verifications.
+
+Save a JSON object with integer arrays `prompt` (input IDs), `output`
+and `chunks` (the first and second lists in the decoder benchmark's
+baseline tuple). Run from the project root.
+
+```sh
+python3 scripts/test_measure_draft_lookup.py
+python3 scripts/measure_draft_lookup.py trace.json
+python3 scripts/measure_draft_lookup.py trace.json --width 15
+```
+
+At each recorded boundary, consider the latest 32 occurrences of the
+last three tokens including the current one. Pick the longest earlier
+suffix match of 12–64 tokens, preferring the most recent tie. Take
+2–7 subsequent committed IDs and reserve one output for verification.
+Count each matching output position once across overlapping probes.
+The saved-step oracle uses hindsight to shorten a proposal and rejoin
+the recorded trace at a later boundary. Dynamic programming selects
+disjoint replacements. Repeat with a cap of 15 to measure sensitivity.
+The [oMLX proposer](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/context_copy.py)
+also gates wider windows on prior success and pauses after misses.
+The oracle ignores these gates, cache repair and the cost of verifying
+more rows. It cannot predict throughput or attribute the external score.
+
+For repeated code, test a historical proposal before paying for the MTP
+head. Charge the verifier and draft history repair to the same cycle.
+For 4K, focus on [direct selected-row rescoring](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/batch_generator.py#L1874-L1918)
+and [weight reuse across verification rows](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/row_exact_qmv.py).
+Preserve reduction order when comparing greedy IDs. The
+[baseRT API](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/include/baseRT/baseRT.h#L890-L922)
+separates hidden row capture from GPU token selection and documents
+fallbacks for unsupported output stages. Measure both transfers when
+evaluating speculative execution. Its public interface alone cannot
+establish which kernels ran on this model.
+
+A second 32K pair reached 162.20 tok/s with first publication at
+15,711 ms. Both runs returned identical IDs, groups and counters.
+At a fixed 16K prompt, increasing capacity from 16,512 to 32,896
+gave 170.83 tok/s with identical output and counters. These separate
+runs show enough variation to require interleaving before attributing a
+slowdown to capacity. Check active lengths in the indexer as well as
+attention. The [oMLX verification path](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_vlm_qwen4_exp_compat/vendor/mlx_vlm/models/qwen4_exp/language.py#L2290-L2339)
+shares index scores across short windows, then restricts each row to
+complete causal blocks.
+
+### Check the capture point before tuning DFlash2
+
+The Q8_0 draft used above identifies itself as RadixArk Dflash2. The
+[baseRT converter](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/base-convert/crates/base-convert/src/main.rs#L249-L255)
+distinguishes a learned attention input mix for RadixArk from a stream
+mean for a different checkpoint. NXRT's [hybrid trunk](../../crates/nxrt-mobius/src/models/hybrid.rs)
+takes a mean at layer entry. The [RadixArk configuration](https://huggingface.co/RadixArk/Qwen4-35B-A3B-DFlash2/blob/main/config.json)
+lists layers 19, 23, 27, 31 and 35. Validate layer numbering and capture
+values against reference rows before changing the graph. Compare
+proposal acceptance on identical target IDs. Equal final greedy IDs
+alone cannot detect a mismatched draft feature. Carry the feature
+semantics explicitly when exporting a sidecar. A model name cannot
+establish this contract.
