@@ -17,6 +17,13 @@ pub(in crate::drift::graph) struct Geometry {
     pub width: i32,
     pub norm: crate::layer_normalization::Spec,
 }
+impl Geometry {
+    // One FP32 partial for each of the four 32-lane subgroups.
+    pub(in crate::drift::graph) fn supports_group(info: &ffi::NxrtDriftDeviceInfo) -> bool {
+        crate::drift::builder::supports_x(info, 128) && info.max_workgroup_bytes >= 16
+    }
+}
+
 impl Flat {
     pub(in crate::drift::graph) fn from_match(g: &Graph, m: &FlatStreamRms) -> Option<Self> {
         // A shared expansion stays in the graph. Use its actual output at the

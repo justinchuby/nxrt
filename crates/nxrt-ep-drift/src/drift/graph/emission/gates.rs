@@ -287,6 +287,30 @@ impl Emitter<'_, '_> {
         Ok(())
     }
 
+    pub(super) fn checked_max(&mut self, op: finite::CheckedMax, selected: bool) -> Result<()> {
+        let graph = self.revision.graph();
+        let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.x)?;
+        #[cfg(feature = "fusion-ablation")]
+        let api = self.api;
+        let combined = finite::supports_pair(self.device_info, self.plan.subgroup)
+            && (selected || dispatch!(DriftArgMaxWithNonFinite, api));
+        let flag = tensor(graph, op.output)?;
+        let (flags, indices) = crate::arg_reduce::checked_row_max(
+            &mut self.builder,
+            &x,
+            flag,
+            tensor(graph, op.index)?,
+            combined,
+        )?;
+        let flags = match flags {
+            Some(v) => v,
+            None => finite::emit(&mut self.builder, &x, flag, false)?,
+        };
+        self.inputs.values.insert(op.output, flags);
+        self.inputs.values.insert(op.index, indices);
+        Ok(())
+    }
+
     pub(super) fn non_finite(&mut self, op: finite::AnyNonFinite, selected: bool) -> Result<()> {
         let graph = self.revision.graph();
         let x = bind_value(graph, &mut self.builder, &mut self.inputs.values, op.x)?;

@@ -653,8 +653,27 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
     let mut options = args.text_options();
     backend.resolve_sampling(&mut options, &args.sampling)?;
     options.cold_start = true;
+    // For provider experiments hold the workflow dispatch fixed. Load both
+    // plugins before warming either engine and alternate which runs first.
+    let mut candidate = if let Some(path) = std::env::var_os("NXRT_DECODER_BENCH_CANDIDATE") {
+        let mut config = super::generate::load_config(&args)?;
+        let Some(nxrt_engine::NativeDecodeDevice::Plugin { library, .. }) =
+            &mut config.native_device
+        else {
+            anyhow::bail!("a candidate requires a native decoder plugin as control")
+        };
+        let path = std::fs::canonicalize(path)?;
+        anyhow::ensure!(
+            library.canonicalize()? != path,
+            "supply two distinct plugin paths"
+        );
+        *library = path;
+        Some(Backend::load(&args.model, None, config)?)
+    } else {
+        None
+    };
     let mut expected = None;
-    let cases = [Inline, Function];
+    let cases = [(Inline, "Inline"), (Function, "Function")];
     for round in 0..=rounds {
         if let Some(seeds) = &seeds
             && round > 0
@@ -665,7 +684,12 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
             eprintln!("SEED,{round},{seed}");
         }
         for j in 0..cases.len() {
-            let dispatch = cases[(round + j) % cases.len()];
+            let index = (round + j) % cases.len();
+            let (backend, dispatch, label) = match (&mut candidate, index) {
+                (Some(other), 1) => (other, Function, "Candidate"),
+                (Some(_), _) => (&mut backend, Function, "Control"),
+                (None, _) => (&mut backend, cases[index].0, cases[index].1),
+            };
             let request = GenerateRequest {
                 prompt: GeneratePrompt::Text(prompt.clone()),
                 options: options.clone(),
@@ -702,7 +726,7 @@ fn compare_decoder_dispatch() -> anyhow::Result<()> {
             }
             if round > 0 {
                 eprintln!(
-                    "SAMPLE,{round},{dispatch:?},{},{},{},{},{}",
+                    "SAMPLE,{round},{label},{},{},{},{},{}",
                     result.token_ids.len(),
                     n,
                     first.as_nanos(),

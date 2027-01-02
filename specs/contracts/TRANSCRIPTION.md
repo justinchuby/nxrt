@@ -70,6 +70,24 @@ Feature and logit tensors may use float32, float16 or bfloat16.
 At an epoch boundary retire dependent decoder feedback. A segmentation
 driver may refresh drafts and finalize once per utterance.
 
+### Re-decoding utterances
+
+For a clip recognizer, `pkg.nxrt.speech.utterances@1` adds endpointing
+without changing the encoder or decoder graphs. Its `programs` must match
+the paired interface named by `parameters.recognizer`. Version 1 of the
+mobile segmenter selects one utterance interface and one paired recognizer
+per document. Reject ambiguous bindings, tensor aliases and indirect references.
+
+The `segments` policy shares the recognizer's sample clock. A clip must fit
+one encoder window and the caller's sample limit. Reblock arbitrary PCM into
+fixed frames before measuring silence. Draft offsets are strictly increasing
+whole-frame boundaries between the minimum (inclusive) and maximum (exclusive).
+Re-decode each draft from the original utterance start, replacing the previous
+hypothesis. On silence, the duration limit or EOF, finalize an eligible clip
+once. Request aligned units for the final clip on the source clock. Trimming
+trailing silence shortens the audio but preserves the elapsed end position.
+Closing a stream without finishing discards pending audio.
+
 **Checks.** Cover padded frames with high invalid logits, silence,
 repeated labels across a chunk boundary, failed join followed by retry,
 drain versus cancel, epoch reset and two interleaved streams.

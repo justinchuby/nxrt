@@ -903,13 +903,13 @@ fn subgroup_tree(
     debug_assert!(splits.is_multiple_of(mid) && (1..=32).contains(&k));
     let invert = if largest { "" } else { "key = ~key;" };
     let span = (channels as u32).div_ceil(splits * 32) * 32;
-    let first = format!(
+    // Sort three candidates per lane and retain the best excluded pair.
+    // If any excluded pair can enter the first k ranks, revisit the input
+    // without the three already merged. No assumption about score skew.
+    let read = format!(
         r#"
-  int start = group * {span};
-  int end = min(start + {span}, {channels});
-  for (int base = start; base < end; base += 32) {{
-    int idx = base + lane;
-    uint key = 0u;
+    idx = base + lane;
+    key = 0u;
     if (idx < {channels}) {{
       float val = args.src.Read(x, 0, idx / 4)[lane % 4];
       uint order_bits = ucl::Reinterpret<float, uint>(val);
@@ -917,9 +917,48 @@ fn subgroup_tree(
       {invert}
     }} else {{
       idx = {channels};
+    }}"#
+    );
+    let first = format!(
+        r#"
+  int start = group * {span};
+  int end = min(start + {span}, {channels});
+  uint4 ranks = uint4(0u);
+  int4 positions = int4({channels});
+  for (int base = start; base < end; base += 32) {{
+    uint key;
+    int idx;
+    {read}
+    for (int i = 0; i < 4; ++i) {{
+      if (key > ranks[i] || (key == ranks[i] && idx < positions[i])) {{
+        uint prev = ranks[i];
+        int old = positions[i];
+        ranks[i] = key;
+        positions[i] = idx;
+        key = prev;
+        idx = old;
+      }}
     }}
-    // Equal keys in this later block lose the tie to earlier indices.
-    if (base > start && simd_max(key) <= simd_broadcast(best, {k} - 1)) continue;
+  }}
+  for (int pass = 0; pass < 3 + {span} / 32; ++pass) {{
+    uint threshold = simd_broadcast(best, {k} - 1);
+    int last = simd_broadcast(winner, {k} - 1);
+    int rank = min(pass, 3);
+    uint key = ranks[rank];
+    int idx = positions[rank];
+    // The kth threshold only improves. Later ranks cannot win if this
+    // one loses everywhere, including on a tie with an earlier index.
+    if (!simd_any(key > threshold || (key == threshold && idx < last))) break;
+    if (pass >= 3) {{
+      int base = start + (pass - 3) * 32;
+      if (base >= end) break;
+      {read}
+      if (any(positions.xyz == int3(idx))) {{
+        idx = {channels};
+        key = 0u;
+      }}
+      if (!simd_any(key > threshold || (key == threshold && idx < last))) continue;
+    }}
     {SORT_BLOCK}
 "#
     );

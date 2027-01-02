@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.Model
 import ai.nxrt.ModelSignature
 import ai.nxrt.TensorPayload
 import ai.nxrt.tensorPayload
@@ -162,4 +163,55 @@ internal fun editorPayload(signature: ModelSignature, dimensions: Map<Long, Stri
     }
     return EditorPayload(estimate + if (blocked) "\nReduce input sizes to at most one million elements total or use the SDK."
         else "\nDense data only. Peak memory unknown.", blocked)
+}
+
+// Named dimensions share a single value across inputs. Anonymous dimensions
+// remain independent even when their labels resemble a named dimension.
+internal class WorkflowForm(val ports: Model.TensorPorts) {
+    data class Axis(val name: String, val index: Int? = null) {
+        val label get() = if (index == null) name else "$name[$index]"
+    }
+
+    private fun axis(name: String, i: Int, dim: Model.Dimension) = when (dim) {
+        is Model.Dimension.Symbol -> Axis(dim.name)
+        Model.Dimension.Any -> Axis(name, i)
+        is Model.Dimension.Fixed -> null
+    }
+
+    val axes = ports.inputs.toSortedMap().flatMap { (name, port) ->
+        port.shape.mapIndexedNotNull { i, dim -> axis(name, i, dim) }
+    }.distinct()
+
+    fun label(name: String, port: Model.Port): String {
+        val shape = port.shape.mapIndexed { i, dim ->
+            if (dim is Model.Dimension.Fixed) dim.size.toString() else checkNotNull(axis(name, i, dim)).label
+        }
+        return "$name · ${port.dtype} $shape" + if (port.required == false) " · optional" else ""
+    }
+
+    fun feeds(edits: Map<String, String>, sizes: Map<Axis, String>): Map<String, Tensor> {
+        var remaining = editorLimit
+        val result = mutableMapOf<String, Tensor>()
+        for ((name, port) in ports.inputs.toSortedMap()) {
+            val text = edits[name].orEmpty()
+            if (port.required == false && text.isBlank()) continue
+            val type = EditorType.entries.firstOrNull { it.name.lowercase() == port.dtype }
+                ?: error("The editor cannot supply $name as ${port.dtype}. Choose another workflow or use the SDK.")
+            var count = 1L
+            val shape = LongArray(port.shape.size) { i ->
+                val dim = port.shape[i]
+                val n = if (dim is Model.Dimension.Fixed) dim.size
+                    else (sizes[checkNotNull(axis(name, i, dim))] ?: "1").toLongOrNull()
+                require(n != null && n in 0..editorLimit && (n == 0L || count <= editorLimit / n)) {
+                    "Check $name axis $i. Use nonnegative sizes up to one million elements."
+                }
+                count *= n
+                n
+            }
+            require(count <= remaining) { "Reduce workflow inputs to one million elements in total." }
+            remaining -= count
+            result[name] = Tensor(type.dtype, shape, type.parse(text, count.toInt(), name))
+        }
+        return result
+    }
 }

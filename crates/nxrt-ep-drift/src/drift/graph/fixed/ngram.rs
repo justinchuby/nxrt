@@ -11,6 +11,12 @@ nxrt_ir::define_operator!(pub(in crate::drift) Gate,crate::drift::DRIFT_DOMAIN,"
  divisor:f32="divisor"=>0.0,floor_eps:f32="floor_eps"=>0.0]);
 
 impl Gate {
+    pub(in crate::drift::graph) fn supports_group(&self, info: &ffi::NxrtDriftDeviceInfo) -> bool {
+        // Key RMS, dot product, output RMS and optionally query RMS.
+        StreamGeometry::supports_group(info)
+            && info.max_workgroup_bytes >= if self.scale_q.is_some() { 64 } else { 48 }
+    }
+
     pub(in crate::drift::graph) fn call(mut self, raw: bool) -> Node {
         if !raw {
             self.raw_out = None;

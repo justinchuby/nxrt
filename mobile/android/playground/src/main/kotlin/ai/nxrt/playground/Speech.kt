@@ -21,6 +21,8 @@ import java.nio.ByteBuffer
 import java.nio.ByteOrder
 import kotlin.math.roundToInt
 import kotlinx.coroutines.*
+import kotlinx.coroutines.flow.Flow
+import kotlinx.coroutines.flow.flow
 
 private const val formatHelp = "Choose a mono 16 kHz PCM16 WAV recording from 0.1 to 10 seconds."
 
@@ -220,43 +222,135 @@ internal fun SpeechLab(pin: HubArtifact, root: File, lifecycle: Lifecycle, idle:
     }
 }
 
-// The WAV reader accepts 16 kHz. Limit the model context to one minute.
-internal const val packageWindowLimit = 60 * 16_000
+// Keep both a duration limit and the original PCM allocation ceiling.
+internal fun ai.nxrt.SpeechCapability.supportedWindow() =
+    sampleRate in 8000..192000 && windowSamples in 1..minOf(960000, 60 * sampleRate)
 
 internal suspend fun Context.transcribePackage(
-    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long
+    file: File, uri: Uri?, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
+    language: String? = null, mode: String? = null, timing: Boolean = false
+): String = recognizePackage(file, host, limit, language, mode, timing,
+    flow { emit(waveform(uri).toFloatArray()) })
+
+internal suspend fun recognizePackage(
+    file: File, host: ai.nxrt.ConcurrencyLimiter, limit: Long,
+    language: String?, mode: String?, timing: Boolean, packets: Flow<FloatArray>,
+    update: (suspend (String) -> Unit)? = null
 ): String = java.util.concurrent.Executors.newSingleThreadExecutor().asCoroutineDispatcher().use { worker ->
     withContext(worker) {
-        val samples = waveform(uri).toFloatArray()
         ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val capability = model.speech
+            require(capability != null && capability.supportedWindow()) {
+                "Unsupported speech rate or window. Inspect the package again."
+            }
             val speech = model.prepareSpeech()
-            val lines = mutableListOf<String>()
-            val options = ai.nxrt.SpeechOptions(16000, packageWindowLimit)
-            speech.captions(kotlinx.coroutines.flow.flowOf(samples), options).collect { window ->
+            var transcript = ""
+            val options = ai.nxrt.SpeechOptions(16000, capability.windowSamples,
+                language = language, mode = mode, timing = timing, resample = capability.sampleRate != 16000)
+            speech.captions(packets, options).collect { window ->
+                val lines = mutableListOf<String>()
                 val suffix = if (window.stop == ai.nxrt.CaptionWindow.Stop.LENGTH) " [length limit]" else ""
                 lines.add(window.transcript + suffix)
+                if (timing) for (unit in window.units.orEmpty()) {
+                    val rate = window.sampleRate.toDouble()
+                    lines.add(String.format(java.util.Locale.ROOT, "[%.3f–%.3f s] %s",
+                        unit.start / rate, unit.endExclusive / rate, unit.text))
+                }
+                val line = lines.filter { it.isNotEmpty() }.joinToString("\n")
+                if (line.isNotEmpty()) {
+                    if (transcript.isNotEmpty()) transcript += "\n"
+                    transcript += line
+                    if (update != null) {
+                        transcript = transcript.takeLast(4096).dropWhile { it.isLowSurrogate() }
+                        update(transcript)
+                    }
+                }
             }
-            lines.filter { it.isNotEmpty() }.joinToString("\n").ifEmpty { "No speech detected" }
+            transcript.ifEmpty { "No speech detected" }
         }
     }
 }
 
 @Composable
-internal fun PackageSpeech(open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
+private fun SpeechChoice(label: String, choices: List<String>, selected: String?, default: String,
+                         idle: Boolean, select: (String?) -> Unit) {
+    if (choices.isEmpty()) return
+    var expanded by remember { mutableStateOf(false) }
+    androidx.compose.foundation.layout.Box {
+        OutlinedButton({ expanded = true }, enabled = idle) { Text("$label · ${selected ?: default}") }
+        DropdownMenu(expanded, { expanded = false }) {
+            DropdownMenuItem({ Text(default) }, { expanded = false; select(null) })
+            for (value in choices) {
+                DropdownMenuItem({ Text(value) }, { expanded = false; select(value) })
+            }
+        }
+    }
+}
+
+@Composable
+internal fun PackageSpeech(capability: ai.nxrt.SpeechCapability, lifecycle: Lifecycle,
+                           open: () -> File, limit: Long, idle: Boolean, start: (suspend () -> Unit) -> Unit) {
     val context = LocalContext.current.applicationContext
     val host = LocalAdmission.current
     var captions by remember { mutableStateOf<String?>(null) }
+    var language by remember { mutableStateOf<String?>(null) }
+    var mode by remember { mutableStateOf<String?>(null) }
+    var timing by remember { mutableStateOf(false) }
+    var active by remember { mutableStateOf<Job?>(null) }
+    var finish by remember { mutableStateOf<CompletableDeferred<Unit>?>(null) }
+    DisposableEffect(lifecycle) {
+        val observer = LifecycleEventObserver { _, event ->
+            if (event == Lifecycle.Event.ON_PAUSE) active?.cancel()
+            if (event == Lifecycle.Event.ON_STOP) captions = null
+        }
+        lifecycle.addObserver(observer)
+        onDispose { lifecycle.removeObserver(observer); active?.cancel() }
+    }
+    val permission = rememberLauncherForActivityResult(ActivityResultContracts.RequestPermission()) { granted ->
+        if (!granted) captions = "Allow microphone access in Settings or choose a WAV."
+        else if (lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)) start {
+            active = currentCoroutineContext().job
+            captions = null
+            try {
+                lifecycle.withResumed { Unit }
+                val file = withContext(Dispatchers.IO) { open() }
+                val stop = CompletableDeferred<Unit>()
+                val packets = context.microphone(stop, { finish = stop }, ::captureBlocks).captionQueue()
+                captions = recognizePackage(file, host, limit, language, mode, timing, packets) { text ->
+                    withContext(Dispatchers.Main.immediate) { captions = text }
+                }
+            } finally {
+                finish = null
+                active = null
+            }
+        }
+    }
     fun run(uri: Uri?) = start {
         captions = null
         val file = withContext(Dispatchers.IO) { open() }
-        captions = context.transcribePackage(file, uri, host, limit)
+        captions = context.transcribePackage(file, uri, host, limit, language, mode, timing)
     }
     val picker = rememberLauncherForActivityResult(ActivityResultContracts.OpenDocument()) { uri ->
         if (uri != null) run(uri)
     }
     Text("Package transcription", style = MaterialTheme.typography.titleMedium)
     Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.")
+    Text("Model · ${capability.sampleRate} Hz · ${capability.windowSamples} samples per window")
+    SpeechChoice("Language", capability.languages, language, "Package default", idle) { language = it }
+    SpeechChoice("Mode", capability.modes, mode, "Default · ${capability.defaultMode}", idle) { mode = it }
+    FilterChip(timing, { timing = !timing }, { Text("Request timestamps") }, enabled = idle)
     Button({ run(null) }, enabled = idle) { Text("Transcribe bundled WAV") }
     OutlinedButton({ picker.launch(arrayOf("audio/wav", "audio/x-wav")) }, enabled = idle) { Text("Choose WAV") }
+    val seconds = "%.1f".format(capability.windowSamples.toDouble() / capability.sampleRate)
+    Text("Microphone · first result after $seconds s of audio or when you finish. Only recent captions are kept.")
+    if (active == null) {
+        OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
+            Text("Start package microphone")
+        }
+    } else {
+        finish?.let { signal ->
+            Button({ signal.complete(Unit); finish = null }) { Text("Finish captions") }
+        }
+    }
     captions?.let { Text(it) }
 }

@@ -1,10 +1,10 @@
 """Build both mobile text packages from a V3 logits program with growing feedback."""
 
-from io import BytesIO
 import json
-from pathlib import Path
 import struct
 import zipfile
+from io import BytesIO
+from pathlib import Path
 
 TEMPLATE = (
     "{% for message in messages %}{{ message.role }} {{ message.content }} {% endfor %}"
@@ -15,11 +15,26 @@ TOKENIZER = {
     "version": "1.0",
     "pre_tokenizer": {"type": "WhitespaceSplit"},
     "added_tokens": [
-        dict(id=5, content="[EOS]", special=True, normalized=False, single_word=False, lstrip=False, rstrip=False)
+        {
+            "id": 5,
+            "content": "[EOS]",
+            "special": True,
+            "normalized": False,
+            "single_word": False,
+            "lstrip": False,
+            "rstrip": False,
+        }
     ],
     "model": {
         "type": "WordLevel",
-        "vocab": {"[UNK]": 0, "user": 1, "hello": 2, "assistant": 3, "reply": 4, "[EOS]": 5},
+        "vocab": {
+            "[UNK]": 0,
+            "user": 1,
+            "hello": 2,
+            "assistant": 3,
+            "reply": 4,
+            "[EOS]": 5,
+        },
         "unk_token": "[UNK]",
     },
 }
@@ -45,7 +60,7 @@ graph {
 """
 
 
-def build(max_rows: int) -> bytes:
+def build(max_rows: int, *, multiple: bool = False) -> bytes:
     step = {
         "inputs": {
             "ids": {"dtype": "int64", "shape": [1, "seq"]},
@@ -56,18 +71,24 @@ def build(max_rows: int) -> bytes:
             "history": {"dtype": "float32", "shape": [1, "total", 1]},
         },
         "body": [
-            {"invoke": {
-                "component": "decoder",
-                "inputs": {"tokens": "ids", "past": "history"},
-                "outputs": {"present": "next", "scores": "row"},
-            }},
+            {
+                "invoke": {
+                    "component": "decoder",
+                    "inputs": {"tokens": "ids", "past": "history"},
+                    "outputs": {"present": "next", "scores": "row"},
+                }
+            },
             {"emit": {"value": "next", "output": "history"}},
             {"emit": {"value": "row", "output": "logits"}},
         ],
     }
     parameters = {
         "tokenizer": "tokenizer.json",
-        "chat": {"template": "chat.jinja", "add_special": False, "parse_special": False},
+        "chat": {
+            "template": "chat.jinja",
+            "add_special": False,
+            "parse_special": False,
+        },
         "add_special": False,
         "parse_special": False,
         "ids": "ids",
@@ -84,9 +105,21 @@ def build(max_rows: int) -> bytes:
         "components": {"decoder": {"graph": "step.onnx.textproto"}},
         "programs": {"step": step},
         "interfaces": {
-            "reply": {"program": "step", "contract": "pkg.nxrt.text.generate@1", "parameters": parameters}
+            "reply": {
+                "program": "step",
+                "contract": "pkg.nxrt.text.generate@1",
+                "parameters": parameters,
+            }
         },
     }
+    if multiple:
+        del metadata["default"]
+        raw = {**parameters, "max_rows": 6}
+        del raw["chat"]
+        metadata["interfaces"]["complete"] = {
+            **metadata["interfaces"]["reply"],
+            "parameters": raw,
+        }
     entries = {
         "chat.jinja": TEMPLATE.encode(),
         "step.onnx.textproto": GRAPH,

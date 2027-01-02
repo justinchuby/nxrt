@@ -2,7 +2,10 @@ package ai.nxrt.playground
 
 import ai.nxrt.ModelStore
 import ai.nxrt.PackagePreview
+import ai.nxrt.Model.GenerationChoice
 import ai.nxrt.ChatMessage
+import ai.nxrt.ChatOptions
+import ai.nxrt.TokenRendering
 import ai.nxrt.GenerationEvent
 import ai.nxrt.ExecutionDevice
 import ai.nxrt.PlacementPolicy
@@ -53,6 +56,11 @@ import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
+
+private data class PackageCheck(
+    val available: Boolean, val details: String, val speech: ai.nxrt.SpeechCapability?,
+    val workflows: List<ai.nxrt.Model.Descriptor>, val choices: List<GenerationChoice>
+)
 
 private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare, Activations }
 
@@ -559,7 +567,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
     val dimensions = remember { mutableStateMapOf<Long, String>() }
-    var packageCheck by remember { mutableStateOf<Triple<Boolean, String, ai.nxrt.SpeechCapability?>?>(null) }
+    var packageCheck by remember { mutableStateOf<PackageCheck?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -670,7 +678,27 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 null
             }
             if (slot.packaged) {
-                val available = try {
+                val choices = mutableListOf<GenerationChoice>()
+                val capabilities = try {
+                    withContext(Dispatchers.IO) {
+                        ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
+                            choices += inspected.generationChoices
+                            for (item in inspected.descriptors) {
+                                for ((name, view) in item.generation) {
+                                    view.reason?.let { details += "$name · $it" }
+                                }
+                                val status = item.reason ?: "Ready to prepare"
+                                details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
+                            }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null }
+                        }
+                    }
+                } catch (error: Exception) {
+                    if (error is CancellationException) throw error
+                    details += "Workflow inspection failed. ${error.message}"
+                    null
+                }
+                val available = choices.isNotEmpty() || try {
                     ai.nxrt.Model.checkTextGeneration(path)
                     details += "The default text workflow passed declaration checks. Device support and weights are checked at load."
                     true
@@ -680,22 +708,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     false
                 }
                 currentCoroutineContext().ensureActive()
-                val speech = try {
-                    withContext(Dispatchers.IO) {
-                        ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
-                            for (item in inspected.descriptors) {
-                                val status = item.reason ?: "Ready to prepare"
-                                details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
-                            }
-                            inspected.speech
-                        }
-                    }
-                } catch (error: Exception) {
-                    if (error is CancellationException) throw error
-                    details += "Workflow inspection failed. ${error.message}"
-                    null
-                }
-                packageCheck = Triple(available, details.joinToString("\n"), speech)
+                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities?.first, capabilities?.second.orEmpty(), choices)
             }
             media = null
             declaration = graph
@@ -889,7 +902,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 if (modelLimit < voice.model.bytes) {
                     Text("Choose 256 MiB or higher under Model limit to load the installed voice.")
                 } else {
-                    key(slot.root) { SynthesisLab(voice, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                    key(slot.root) { SynthesisLab(null, lifecycle, idle, { voice.render(slot.root, host, it) }) { useModel(slot, it) } }
                 }
             }
             if (slot.source == decision.model.url.toString()) {
@@ -920,10 +933,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 key(slot.root) { KolamLab(kolam, slot.root, idle) { useModel(slot, it) } }
             }
             if (slot.source == segment.url.toString()) {
-                key(slot.root) { SegmentLab(segment, slot.root, lifecycle, idle) { useModel(slot, it) } }
+                key(slot.root) { SegmentLab(VisionSource.Catalog(segment, slot.root), lifecycle, idle) { useModel(slot, it) } }
             }
             if (slot.source == vision.url.toString()) {
-                key(slot.root) { PhotoLab(vision, slot.root, lifecycle, idle, openStory, { useModel(slot, it) }) }
+                key(slot.root) { PhotoLab(VisionSource.Catalog(vision, slot.root), lifecycle, idle, openStory, { useModel(slot, it) }) }
             }
             if (requested != null) return@Column
             Text(slot.label)
@@ -936,21 +949,71 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details, speech) ->
+            packageCheck?.let { (available, details, speech, workflows, choices) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
-                    Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
+                    Text(when {
+                        available -> "Text workflow declared · execution untested"
+                        speech != null || workflows.isNotEmpty() -> "Package details"
+                        else -> "Text workflow unavailable"
+                    })
                 }
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
+                workflows.forEach { item ->
+                    key(slot.root, item.contract, item.entry) {
+                        val task = item.imageTask
+                        val synthesis = item.synthesis
+                        val entailment = item.entailment
+                        if (entailment != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Text entailment · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) ClaimLab(entailment, slot::open, item.entry, modelLimit, lifecycle, idle) {
+                                useModel(slot, it)
+                            }
+                        } else if (synthesis != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Speech synthesis · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) {
+                                if (synthesis.sampleRate in 8000L..192000L) {
+                                    SynthesisLab(synthesis, lifecycle, idle, { text ->
+                                        synthesizePackage(text, slot::open, item.entry, modelLimit, host)
+                                    }) { useModel(slot, it) }
+                                } else Text("Playback requires a sample rate between 8 and 192 kHz.")
+                            }
+                        } else if (task == null) {
+                            WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
+                        } else {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Photo workflow · ${item.entry ?: "Default"} · ${item.contract}")
+                            }
+                            val source = VisionSource.Package(slot::open, item.entry, modelLimit)
+                            if (expanded) when (task) {
+                                ai.nxrt.Model.ImageTask.CLASSIFICATION ->
+                                    PhotoLab(source, lifecycle, idle, openStory) { useModel(slot, it) }
+                                ai.nxrt.Model.ImageTask.FOREGROUND ->
+                                    SegmentLab(source, lifecycle, idle) { useModel(slot, it) }
+                            }
+                        }
+                    }
+                }
                 if (speech != null) {
-                    if (speech.sampleRate == 16000 && speech.windowSamples <= packageWindowLimit) {
-                        key(slot.root) { PackageSpeech(slot::open, modelLimit, idle) { useModel(slot, it) } }
+                    if (speech.supportedWindow()) {
+                        key(slot.root) { PackageSpeech(speech, lifecycle, slot::open, modelLimit, idle) { useModel(slot, it) } }
                     } else {
-                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
                     }
                 }
                 if (available) {
-                    key(slot.root) { PackageGeneration(slot, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() } }
+                    for (choice in choices.ifEmpty { listOf(null) }) {
+                        key(slot.root, choice) {
+                            PackageGeneration(slot, choice, modelLimit, lifecycle, idle, { useModel(slot, it) }) { job?.cancel() }
+                        }
+                    }
                 }
             }
             val external = declaration?.externalInitializerTensors ?: 0L
@@ -1311,13 +1374,12 @@ private fun PublisherNotice(notice: HubNotice) {
 }
 
 @Composable
-private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
+private fun PackageGeneration(slot: Entry, choice: GenerationChoice?, limit: Long, lifecycle: Lifecycle, idle: Boolean, start: (suspend () -> Unit) -> Unit, stop: () -> Unit) {
     val host = LocalAdmission.current
-    val demo = File(slot.root, generationExample).isFile
-    var expanded by remember { mutableStateOf(demo) }
-    var chat by remember { mutableStateOf(demo) }
+    var expanded by remember { mutableStateOf(choice != null) }
+    var chat by remember { mutableStateOf(choice?.chat == true) }
     var history by remember { mutableStateOf(emptyList<ChatMessage>()) }
-    var prompt by remember { mutableStateOf(if (demo) "hello" else "") }
+    var prompt by remember { mutableStateOf("") }
     var response by remember { mutableStateOf("") }
     var status by remember { mutableStateOf("") }
     var running by remember { mutableStateOf(false) }
@@ -1342,19 +1404,18 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
         OutlinedButton({ expanded = true }, enabled = idle) { Text("Try text generation") }
         return
     }
-    Row(
+    if (choice != null) Text("Text generation · ${choice.name}", style = MaterialTheme.typography.titleMedium)
+    if (choice?.chat != false) Row(
         Modifier.toggleable(value = chat, enabled = idle, role = Role.Checkbox) { value ->
             chat = value
             clearConversation()
-            if (demo) prompt = if (value) "hello" else "user hello assistant"
         },
         verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
     ) {
         Checkbox(checked = chat, enabled = idle, onCheckedChange = null)
         Text("Use chat template")
     }
-    Text(if (demo) "Synthetic decoder · send “hello”, then “hello hello”. Clear the conversation and repeat the second message to see how history changes the reply."
-        else if (chat) "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+    Text(if (chat) "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
         else "Enter a formatted prompt for this decoder.")
     if (history.isNotEmpty()) {
         TextButton({ clearConversation() }, enabled = idle) { Text("Clear conversation") }
@@ -1366,6 +1427,21 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
     }
     OutlinedTextField(prompt, { prompt = it; response = ""; status = ""; timing = null },
         modifier = Modifier.testTag("generation-input"), enabled = idle, label = { Text(if (chat) "Message" else "Raw prompt") })
+    var requested by remember { mutableStateOf(128) }
+    val outputLimit = minOf(requested.toLong(), choice?.maxRows ?: 128L).toInt()
+    if (choice != null) {
+        var choosing by remember { mutableStateOf(false) }
+        Box {
+            TextButton({ choosing = true }, enabled = idle) { Text("Output limit · $outputLimit tokens") }
+            DropdownMenu(expanded = choosing, onDismissRequest = { choosing = false }) {
+                for (count in listOf(1, 2, 4, 8, 16, 32, 64, 128).filter { it <= choice.maxRows }) {
+                    DropdownMenuItem(text = { Text(count.toString()) }, onClick = { requested = count; choosing = false })
+                }
+            }
+        }
+        Text("Prompt and output share ${choice.maxRows} rows. Reduce the limit for longer prompts.",
+            style = MaterialTheme.typography.bodySmall)
+    }
     if (running) {
         OutlinedButton(stop) { Text("Stop generation") }
     } else {
@@ -1380,7 +1456,28 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                 try {
                     val file = withContext(Dispatchers.IO) { slot.open() }
                     check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
-                    ai.nxrt.Model.withDecoder(file) { model ->
+                    if (choice != null) {
+                        val messages = if (chat) history + ChatMessage(ChatMessage.Role.USER, prompt) else null
+                        val input = prompt
+                        val stopped = ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { owner ->
+                            val program = owner.prepareTensors(entry = choice.program)
+                            withContext(Dispatchers.Main.immediate) { status = "Generating…" }
+                            val stream = if (messages != null) program.chat(messages, choice.name,
+                                ChatOptions(65536, 1000000), 8192, outputLimit, outputBytes = 1 shl 20)
+                            else program.tokens(input, choice.name, 8192, outputLimit, outputBytes = 1 shl 20, rendering = TokenRendering.GENERATED)
+                            var ended = false
+                            stream.collect { event ->
+                                check(host.snapshot().limit > 0) { "Generation paused. Return to the foreground and retry." }
+                                withContext(Dispatchers.Main.immediate) {
+                                    event.text?.let { snapshot -> response = snapshot }
+                                    measured.record((elapsedRealtimeNanos() - started) / 1e9, response.isNotEmpty())
+                                }
+                                ended = event.stopped
+                            }
+                            ended
+                        }
+                        status = if (stopped) "Finished · EOS" else "Finished · token limit"
+                    } else ai.nxrt.Model.withDecoder(file) { model ->
                         currentCoroutineContext().ensureActive()
                         status = "Generating…"
                         val stream = if (chat) model.chat(history + ChatMessage(ChatMessage.Role.USER, prompt), maxNewTokens = 128)
@@ -1413,9 +1510,59 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
                     running = false
                 }
             }
-        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to 128 tokens") }
+        }, enabled = idle && prompt.isNotBlank()) { Text("Generate up to $outputLimit tokens") }
     }
     if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
-    if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
+    if (status.isNotEmpty()) Text(status, Modifier.testTag("generation-status"), style = MaterialTheme.typography.bodySmall)
     timing?.let { Text(it.summary(), style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, limit: Long, idle: Boolean,
+                           start: (suspend () -> Unit) -> Unit) {
+    val host = LocalAdmission.current
+    val form = remember(item) { WorkflowForm(checkNotNull(item.tensors)) }
+    val edits = remember(form) { mutableStateMapOf<String, String>() }
+    val sizes = remember(form) { mutableStateMapOf<WorkflowForm.Axis, String>() }
+    var expanded by remember { mutableStateOf(false) }
+    var result by remember(form) { mutableStateOf("") }
+    OutlinedButton({ expanded = !expanded }) {
+        Text("Tensor workflow · ${item.entry ?: "Default"} · ${item.contract}")
+    }
+    if (!expanded) return
+    Text("Enter comma-separated values. Blank required inputs use zeros. Blank optional inputs use package defaults.",
+        style = MaterialTheme.typography.bodySmall)
+    for (axis in form.axes) {
+        OutlinedTextField(sizes[axis] ?: "1", { sizes[axis] = it; result = "" },
+            label = { Text("Size ${axis.label}") }, enabled = idle)
+    }
+    for ((name, port) in form.ports.inputs.toSortedMap()) {
+        Text(form.label(name, port))
+        OutlinedTextField(edits[name].orEmpty(), { edits[name] = it; result = "" },
+            label = { Text("Values for $name") }, enabled = idle)
+    }
+    for ((name, port) in form.ports.outputs.toSortedMap()) {
+        Text("Output · " + form.label(name, port), style = MaterialTheme.typography.bodySmall)
+    }
+    Button({
+        result = ""
+        val values = edits.toMap()
+        val dims = sizes.toMap()
+        start {
+            result = withContext(Dispatchers.IO) {
+                val inputs = form.feeds(values, dims)
+                val names = form.ports.outputs.keys.sorted()
+                ai.nxrt.Model.inspect(slot.open().absolutePath, limit, host).use { owner ->
+                    val model = owner.prepareTensors(item.entry, item.contract, item.version)
+                    val outputs = model.run(inputs, names)
+                    names.joinToString("\n") { name ->
+                        val value = outputs.getValue(name)
+                        val preview = EditorType.from(value.dtype)?.preview(value.data) ?: "${value.data.size} bytes"
+                        "$name ${value.shape.contentToString()} · $preview"
+                    }
+                }
+            }
+        }
+    }, enabled = idle && form.ports.outputs.isNotEmpty()) { Text("Run tensor workflow") }
+    if (result.isNotEmpty()) Text(result, Modifier.testTag("workflowResult"))
 }

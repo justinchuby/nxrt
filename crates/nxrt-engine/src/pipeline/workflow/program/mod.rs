@@ -529,6 +529,30 @@ impl ProgramRuntime {
             .context("no state slots bound, supply a stateful component")?
             .get(slot)?)
     }
+    /// Stream eager CPU temporaries for a variable-size phase. Preserve the
+    /// resident buffers of repeated steps, even when two component names
+    /// resolve to the same graph session. Device paths may capture addresses.
+    pub(crate) fn stream_phase_activations(&mut self, phase: &str, repeated: &str) -> Result<()> {
+        let sessions = |entry: &str| -> Result<std::collections::BTreeSet<usize>> {
+            Ok(self
+                .resolved
+                .program(entry)?
+                .components
+                .iter()
+                .filter_map(|id| match self.bindings.get(id.0)?.as_ref()?.target {
+                    Target::Tensor(index) => Some(index),
+                    _ => None,
+                })
+                .collect())
+        };
+        let once = sessions(phase)?;
+        let resident = sessions(repeated)?;
+        for &index in once.difference(&resident) {
+            crate::pipeline::stream_cpu_activations(&mut self.sessions[index]);
+        }
+        Ok(())
+    }
+
     pub fn set_strategy(&mut self, strategy: Strategy) {
         self.strategy = strategy;
     }

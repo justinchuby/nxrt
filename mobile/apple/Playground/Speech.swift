@@ -218,22 +218,74 @@ struct SpeechLab: View {
 }
 
 struct PackageSpeech: View {
-  // The WAV reader accepts 16 kHz. Limit the model context to one minute.
-  static let windowLimit = 60 * 16_000
+  // Keep both a duration limit and the original PCM allocation ceiling.
+  nonisolated static func supports(_ capability: SpeechCapability) -> Bool {
+    (8000...192000).contains(capability.sampleRate)
+      && (1...min(960000, 60 * Int(capability.sampleRate))).contains(capability.windowSamples)
+  }
+
+  let capability: SpeechCapability
+  @State private var language: String?
+  @State private var mode: String?
+  @State private var timing = false
   let open: () async throws -> URL
   let admission: ConcurrencyLimiter
   let limit: Int
   let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @Binding var control: SpeechControl?
+  @Environment(\.scenePhase) private var phase
   @State private var captions: String?
   @State private var picker = false
 
   var body: some View {
     Section("Package transcription") {
       Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Each line covers one model window and may overlap.").font(.footnote)
+      Text("Model · \(capability.sampleRate) Hz · \(capability.windowSamples) samples per window").font(.caption)
+      if !capability.languages.isEmpty {
+        Picker("Language", selection: $language) {
+          Text("Package default").tag(String?.none)
+          ForEach(capability.languages, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+      }
+      if !capability.modes.isEmpty {
+        Picker("Mode", selection: $mode) {
+          Text("Default · " + capability.defaultMode).tag(String?.none)
+          ForEach(capability.modes, id: \.self) { Text($0).tag(Optional($0)) }
+        }
+      }
+      Toggle("Request timestamps", isOn: $timing)
       Button("Transcribe bundled WAV") { run(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { run($0) }
+      Text("Microphone · first result after \(Double(capability.windowSamples) / Double(capability.sampleRate), specifier: "%.1f") s of audio or when you finish. Only recent captions are kept.")
+        .font(.footnote)
+      Button("Start package microphone") { listen() }
       if let captions { Text(captions).textSelection(.enabled) }
+    }
+    .onChange(of: phase) { if $0 == .background { captions = nil } }
+  }
+
+  private func listen() {
+    start {
+      captions = nil
+      try await SpeechStream.authorize()
+      while phase == .inactive { try await Task.sleep(for: .milliseconds(50)) }
+      try Task.checkCancellation()
+      guard phase == .active else { return }
+      control = .preparing
+      defer { control = nil }
+      let path = try await open()
+      try await Self.stream(path, admission: admission, limit: limit, language: language, mode: mode,
+                            timing: timing, sample: nil) { finish in
+        guard !Task.isCancelled && phase == .active else { finish(); return }
+        control = .active("Finish captions", finish, captions: "Listening…")
+      } update: { text in
+        guard !Task.isCancelled && phase == .active else { return }
+        captions = text
+        if case .active(let label, let finish, _, _) = control {
+          control = .active(label, finish, captions: String(text.suffix(240)))
+        }
+      }
     }
   }
 
@@ -241,29 +293,88 @@ struct PackageSpeech: View {
     start {
       captions = nil
       let audio = try file?.get() ?? Speech.resource("brother.wav")
-      captions = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit)
+      let result = try await Self.transcribe(open(), audio: audio, admission: admission, limit: limit,
+                                             language: language, mode: mode, timing: timing)
+      try Task.checkCancellation()
+      if phase != .background { captions = result }
     }
   }
 
-  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int) async throws -> String {
+  static func transcribe(_ path: URL, audio: URL, admission: ConcurrencyLimiter, limit: Int,
+                         language: String? = nil, mode: String? = nil, timing: Bool = false) async throws -> String {
     let pcm = try Speech.waveform(audio).floats()
+    let packets = SpeechStream.Blocks { sink in sink.yield(pcm); sink.finish() }
+    return try await withRecognizer(path, admission: admission, limit: limit) { speech, capability in
+      let text = try await recognize(speech, capability, packets, rate: 16000, language: language,
+                                     mode: mode, timing: timing, update: nil)
+      return text.isEmpty ? "No speech detected" : text
+    }
+  }
+
+  typealias Publish = @MainActor @Sendable (String) -> Void
+
+  nonisolated static func stream(_ path: URL, admission: ConcurrencyLimiter, limit: Int, language: String?,
+                                 mode: String?, timing: Bool, sample: [Float]?, ready: SpeechStream.Ready,
+                                 update: @escaping Publish) async throws {
+    try await withRecognizer(path, admission: admission, limit: limit) { speech, capability in
+      try await SpeechStream.input(sample, ready: ready) { packets, rate in
+        let text = try await recognize(speech, capability, packets, rate: UInt32(rate), language: language,
+                                       mode: mode, timing: timing, update: update)
+        if text.isEmpty { await update("No speech detected") }
+      }
+    }
+  }
+
+  nonisolated private static func withRecognizer<T: Sendable>(
+    _ path: URL, admission: ConcurrencyLimiter, limit: Int,
+    run: @Sendable (SpeechModel, SpeechCapability) async throws -> T
+  ) async throws -> T {
     let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
-      let speech = try await model.prepareSpeech()
-      let packets = AsyncStream<[Float]> { sink in sink.yield(pcm); sink.finish() }
-      let options = SpeechModel.Options(sampleRate: 16000, maxWindowSamples: windowLimit)
-      let text = try await speech.withCaptions(packets, options: options) { captions in
-        var lines = [String]()
-        for try await caption in captions {
-          lines.append(caption.transcript + (caption.stop == .length ? " [length limit]" : ""))
-        }
-        return lines.filter { !$0.isEmpty }.joined(separator: "\n")
+      guard let capability = model.speech, supports(capability) else {
+        throw LabError("Unsupported speech rate or window. Inspect the package again.")
       }
+      let result = try await run(model.prepareSpeech(), capability)
       await model.close()
-      return text.isEmpty ? "No speech detected" : text
+      return result
     } catch {
       await model.close()
       throw error
+    }
+  }
+
+  nonisolated static func recognize(
+    _ speech: SpeechModel, _ capability: SpeechCapability, _ packets: SpeechStream.Blocks,
+    rate: UInt32, language: String?, mode: String?, timing: Bool, update: Publish?
+  ) async throws -> String {
+    var options = SpeechModel.Options(sampleRate: rate, maxWindowSamples: capability.windowSamples)
+    options.resample = capability.sampleRate != options.sampleRate
+    options.language = language
+    options.mode = mode
+    options.timing = timing
+    return try await speech.withCaptions(packets, options: options) { captions in
+      var transcript = ""
+      for try await caption in captions {
+        var lines = [String]()
+        lines.append(caption.transcript + (caption.stop == .length ? " [length limit]" : ""))
+        if timing {
+          for unit in caption.units ?? [] {
+            let rate = Double(caption.sampleRate)
+            let interval = String(format: "%.3f–%.3f s", locale: Locale(identifier: "en_US_POSIX"),
+                                  Double(unit.samples.lowerBound) / rate, Double(unit.samples.upperBound) / rate)
+            lines.append("[\(interval)] \(unit.text)")
+          }
+        }
+        let line = lines.filter { !$0.isEmpty }.joined(separator: "\n")
+        guard !line.isEmpty else { continue }
+        if !transcript.isEmpty { transcript += "\n" }
+        transcript += line
+        if let update {
+          transcript = String(transcript.suffix(4096))
+          await update(transcript)
+        }
+      }
+      return transcript
     }
   }
 }

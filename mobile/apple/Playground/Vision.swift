@@ -12,7 +12,7 @@ private enum PhotoError: LocalizedError {
   var errorDescription: String? {
     switch self {
     case .image: "Choose a readable image up to 32 MiB and 50 megapixels."
-    case .scores: "Expected 1,000 finite MobileNetV2 scores and matching labels."
+    case .scores: "Expected image scores and matching labels."
     }
   }
 }
@@ -108,11 +108,6 @@ struct Photo: Transferable {
 
   typealias Prediction = (preview: CGImage, labels: String, subject: String)
 
-  static func withClassifier(pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
-                             run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
-    try await withImageModel(pin.open(in: root), admission: admission, run: run)
-  }
-
   static func withImageModel(_ graph: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
     let directory = try Stage.assemble(Speech.resource("workflows").appendingPathComponent("mobilenet/rgb.json"),
@@ -130,6 +125,9 @@ struct Photo: Transferable {
   }
 
   static func image(_ rgb: Tensor) throws -> CGImage {
+    guard rgb.dataType == 2, rgb.shape.count == 4, rgb.shape[0] == 1, rgb.shape[3] == 3,
+          (1...4096).contains(rgb.shape[1]), (1...4096).contains(rgb.shape[2]),
+          rgb.shape[1] * rgb.shape[2] * 3 == rgb.bytes.count else { throw PhotoError.image }
     let w = Int(rgb.shape[2]), h = Int(rgb.shape[1])
     guard let data = CGDataProvider(data: rgb.bytes as CFData),
           let space = CGColorSpace(name: CGColorSpace.sRGB),
@@ -170,13 +168,53 @@ private struct CameraViewport: UIViewRepresentable {
   }
 }
 
+enum VisionSource: Sendable {
+  case catalog(HubArtifact, URL)
+  case package(@Sendable () async throws -> URL, entry: String?, limit: Int)
+
+  @MainActor func withClassifier(admission: ConcurrencyLimiter,
+                                 run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
+    switch self {
+    case .catalog(let pin, let root):
+      try await Photo.withImageModel(pin.open(in: root), admission: admission, run: run)
+    case .package(let open, let entry, let limit):
+      let owner = try await Model.inspect(open(), maxLoadBytes: limit, admission: admission)
+      do {
+        try await run(Classifier(model: owner.prepareClassifier(entry: entry)))
+      } catch {
+        await owner.close()
+        throw error
+      }
+      await owner.close()
+    }
+  }
+
+  func segment(_ rgb: Tensor, admission: ConcurrencyLimiter) async throws -> (canvas: Tensor, mask: Tensor) {
+    switch self {
+    case .catalog(let pin, let root):
+      return try await Stage.withModel("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission) {
+        try await $0.prepareForeground().segmentAligned(rgb)
+      }
+    case .package(let open, let entry, let limit):
+      let owner = try await Model.inspect(open(), maxLoadBytes: limit, admission: admission)
+      do {
+        let output = try await owner.prepareForeground(entry: entry).segmentAligned(rgb)
+        await owner.close()
+        return output
+      } catch {
+        await owner.close()
+        throw error
+      }
+    }
+  }
+}
+
 struct PhotoLab: View {
   static let pin: HubArtifact? = {
     guard let url = Bundle.main.url(forResource: "mobilenet", withExtension: "json") else { return nil }
     return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 16_000_000)
   }()
-  let pin: HubArtifact
-  let root: URL
+  let source: VisionSource
   let admission: ConcurrencyLimiter
   let openStory: ((String) -> Void)?
   let start: (@escaping @MainActor () async throws -> Void) -> Void
@@ -190,7 +228,7 @@ struct PhotoLab: View {
 
   var body: some View {
     Section("Classify a photo · CPU") {
-      Text("Only the center square is classified. Photos stay on this device.").font(.footnote)
+      Text("The workflow sets the image crop and scale. Photos stay on this device.").font(.footnote)
         .background(viewport)
       Button("Try sample photo") { predict(nil) }
       PhotosPicker("Choose photo", selection: $item, matching: .images)
@@ -219,7 +257,7 @@ struct PhotoLab: View {
     cameraError = nil
     start {
       let photo = try await Photo.source(selected)
-      try await Photo.withClassifier(pin: pin, root: root, admission: admission) { classifier in
+      try await source.withClassifier(admission: admission) { classifier in
         let prediction = try await classifier.classify(photo)
         try Task.checkCancellation()
         result = prediction
@@ -240,7 +278,7 @@ struct PhotoLab: View {
         guard phase == .active else { return }
         capturing = true
         defer { capturing = false; result = nil }
-        try await Photo.withClassifier(pin: pin, root: root, admission: admission) { classifier in
+        try await source.withClassifier(admission: admission) { classifier in
           let camera = LiveCamera()
           do {
             while true {
@@ -263,23 +301,23 @@ struct PhotoLab: View {
   }
 }
 
-private enum SegmentPhoto {
+enum SegmentPhoto {
   struct Result {
     let images: [CGImage]
     let percent: Int
   }
 
-  static func predict(_ item: PhotosPickerItem?, pin: HubArtifact, root: URL,
+  static func predict(_ item: PhotosPickerItem?, source: VisionSource,
                       admission: ConcurrencyLimiter) async throws -> Result {
     let photo = try await Photo.source(item)
-    let rgb = photo.rgb
-    let output = try await Stage.withModel("u2netp", pin.open(in: root), maxLoadBytes: 5_000_000, admission: admission) { owner in
-      let model = try await owner.prepareForeground()
-      return try await model.segmentAligned(rgb)
-    }
+    let output = try await source.segment(photo.rgb, admission: admission)
     try Task.checkCancellation()
     let scores = try output.mask.floats()
     let count = scores.count
+    let original = try Photo.image(output.canvas)
+    guard count == original.width * original.height, scores.allSatisfy({ (0...1).contains($0) }) else {
+      throw LabError("Expected one foreground probability per pixel.")
+    }
     var pixels = [UInt8](output.canvas.bytes)
     var selected = 0
     var mask = [UInt8](repeating: 0, count: count * 3)
@@ -295,7 +333,7 @@ private enum SegmentPhoto {
     func image(_ bytes: [UInt8]) throws -> CGImage {
       try Photo.image(Tensor(dataType: 2, shape: output.canvas.shape, bytes: Data(bytes)))
     }
-    return try Result(images: [image(pixels), image(mask), Photo.image(output.canvas)], percent: selected * 100 / count)
+    return try Result(images: [image(pixels), image(mask), original], percent: selected * 100 / count)
   }
 }
 
@@ -304,8 +342,7 @@ struct SegmentLab: View {
     guard let url = Bundle.main.url(forResource: "u2netp", withExtension: "json") else { return nil }
     return try? HubArtifact(descriptor: Data(contentsOf: url), maxBytes: 5_000_000)
   }()
-  let pin: HubArtifact
-  let root: URL
+  let source: VisionSource
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @State private var item: PhotosPickerItem?
@@ -323,7 +360,7 @@ struct SegmentLab: View {
           if let selected { item = nil; run(selected) }
         }
       if let result {
-        Text("Foreground · \(result.percent)% of padded frame").accessibilityIdentifier("foreground")
+        Text("Foreground · \(result.percent)% of model canvas").accessibilityIdentifier("foreground")
         Image(result.images[mode], scale: 1, label: Text(labels[mode])).resizable().scaledToFit()
         Button("Show " + labels[(mode + 1) % 3].lowercased()) { mode = (mode + 1) % 3 }
       }
@@ -335,7 +372,7 @@ struct SegmentLab: View {
     start {
       result = nil
       mode = 0
-      let prediction = try await SegmentPhoto.predict(selected, pin: pin, root: root, admission: admission)
+      let prediction = try await SegmentPhoto.predict(selected, source: source, admission: admission)
       try Task.checkCancellation()
       if phase != .background { result = prediction }
     }
@@ -356,7 +393,7 @@ struct KolamLab: View {
 
   var body: some View {
     Section("Image generation · CPU") {
-      Text("Generate a 64 × 64 dot-grid pattern from noise. Replay a seed to compare devices.").font(.footnote)
+      Text("Generate a dot-grid pattern from noise. Replay a seed to compare devices.").font(.footnote)
       Button(seed == 0 ? "Generate pattern" : "Next pattern") { draw(seed % 9999 + 1) }
       if let (image, count) = result {
         Text("Seed \(String(seed)) · \(String(count)) bright pixels").accessibilityIdentifier("patternSummary")
@@ -375,31 +412,21 @@ struct KolamLab: View {
 
   private static func generate(_ seed: Int, pin: HubArtifact, root: URL,
                                admission: ConcurrencyLimiter) async throws -> (CGImage, Int) {
-    // Park–Miller followed by Box–Muller, shared with the Compose demo.
-    var state = Int64(seed)
-    func uniform() -> Double {
-      state = state * 48271 % 2147483647
-      return Double(state) / 2147483647
+    let output = try await Stage.withModel("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission) { owner in
+      let sampler = try await owner.prepareSeededNormal()
+      return try await sampler.sample(seed: Int64(seed))
     }
-    let z = (0..<100).map { _ in Float(sqrt(-2 * log(uniform())) * cos(2 * Double.pi * uniform())) }
-    let model = try await Stage.load("kolam", pin.open(in: root), maxLoadBytes: 3_000_000, admission: admission)
-    let outputs: [String: Tensor]
-    do {
-      outputs = try await model.run(["noise": Tensor(z, shape: [1, 100])], outputs: ["picture"])
-    } catch {
-      await model.close()
-      throw error
-    }
-    await model.close()
     try Task.checkCancellation()
-    guard let output = outputs["picture"], output.shape == [1, 64, 64],
-          let values = try? output.floats(), values.count == 4096,
+    guard output.shape.count == 3, output.shape[0] == 1,
+          let height = Int(exactly: output.shape[1]), height > 0,
+          let width = Int(exactly: output.shape[2]), width > 0,
+          let values = try? output.floats(), values.count / height == width, values.count % height == 0,
           values.allSatisfy({ (-0.001...1.001).contains($0) }),
           let data = CGDataProvider(data: Data(values.map { UInt8(clamping: Int($0 * 255)) }) as CFData),
-          let image = CGImage(width: 64, height: 64, bitsPerComponent: 8, bitsPerPixel: 8,
-                              bytesPerRow: 64, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
+          let image = CGImage(width: width, height: height, bitsPerComponent: 8, bitsPerPixel: 8,
+                              bytesPerRow: width, space: CGColorSpaceCreateDeviceGray(), bitmapInfo: [],
                               provider: data, decode: nil, shouldInterpolate: false, intent: .defaultIntent)
-    else { throw LabError("Expected a 64 × 64 grayscale image.") }
+    else { throw LabError("Expected a grayscale image.") }
     return (image, values.filter { $0 > 0.5 }.count)
   }
 }

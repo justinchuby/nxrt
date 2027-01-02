@@ -30,7 +30,10 @@ In the Workflow distribution, inspect the package before loading its graphs.
 A descriptor with status `needs_preparation` still needs graph, placement
 and memory checks. Inspect the full UTF-8 descriptor document through Swift
 `descriptorData` or Kotlin `descriptorJson` for input and output contracts.
-The following examples use a package with logical ports `pixels` and `scores`.
+Try the following examples offline with the [v3 classifier](native/tests/classifier.json)
+saved as `inference_metadata.json` and the [ReLU graph](native/relu.onnx.textproto)
+saved as `model.onnx.textproto` in the same directory. The tensor program
+exposes `pixels` and `scores` independently of the graph's `X` and `Y` ports.
 
 ```swift
 import NXRTWorkflow
@@ -279,6 +282,47 @@ lineage and closed flag. If no decision was available, discard the local
 preview and reopen the model. Journal limits cover the complete transaction
 even when a consumer releases every queue slot immediately.
 
+## Rank alternative hypotheses
+
+Under **Models → Inspect model**, select **Text entailment** for the desired
+entry. Enter a premise and one claim to see support, neutrality and contradiction
+probabilities. Enter two to sixteen claims, one per line, to rank alternatives.
+The Playground limits the number of comparisons in a run. The package
+declares the UTF-8 limit for each text and the token limit for each pair in
+`descriptor.entailment`. Rust checks the encoded pair, including special tokens.
+
+To test an installed package with a non-default entry, run
+`python3 mobile/native/entailment_fixture.py DIR /tmp/claim.nxrtpackage`
+with the pinned MobileBERT `model_quantized.onnx` and `tokenizer.json`
+in DIR. Stage it like the [voice fixture](#synthesize-a-sentence), with title
+`00 Claim fixture`. Run `testPackageEntailment` on iOS or
+`PlaygroundTest#packageEntailment` with `-e claimUI true` on Android.
+The `verify` entry accepts 64 bytes per text and 48 tokens per pair.
+
+For a prepared [entailment program](catalog/workflows/mnli/inference_metadata.json),
+supply one premise and a nonempty list of alternatives. A separate claim can
+be evaluated on the same model without changing the ranking.
+
+```swift
+let scorer = try await model.prepareEntailment(entry: descriptor.entry)
+let ranking = try await scorer.rank(premise: ticket, hypotheses: alternatives)
+let support = try await scorer.compare(premise: ticket, hypothesis: claim)
+```
+
+```kotlin
+val scorer = model.prepareEntailment(descriptor.entry)
+val ranking = scorer.rank(ticket, alternatives)
+val support = scorer.compare(ticket, claim)
+```
+
+Both bindings check cancellation between comparisons. Rust applies softmax
+across raw entailment logits and returns aligned class indices and relative
+weights, highest first. Equal scores retain input order. These weights always
+select a best alternative, even when none is supported. Use `compare` for
+the support, neutrality and contradiction of a single claim. Dynamic callers
+can reuse previous pair results by passing `entailment_logits` as one float32
+vector to the entailment driver and requesting `indices` and `probabilities`.
+
 ## Classify one example
 
 [Handwriting](catalog/workflows/mnist/inference_metadata.json) and
@@ -316,6 +360,46 @@ For [oriented RGB images](catalog/workflows/mobilenet/rgb.json), call
 rank order. Dynamic callers can also request `canvas` and `labels` when
 declared. See the [label and geometry rules](catalog/README.md#two-stage-image-inference).
 
+## Use a packaged photo workflow
+
+Under **Models**, install a local or Hub `.nxrtpackage`, choose **Inspect model**
+and expand **Photo workflow** for the desired entry. Try the sample or choose
+a photo. Classification also supports the camera. The package defines canvas
+geometry and preprocessing. Playground displays RGB canvases up to 4096 pixels
+per side. The foreground view switches between overlay, mask and aligned image.
+
+Both SDKs expose `descriptor.imageTask` after inspection. A classifier must
+declare both canvas geometry and label data. A foreground interface needs
+canvas geometry. A classifier that takes an already prepared tensor stays
+available through `classify`. A matching declaration still requires successful
+preparation. Pass the selected entry explicitly when a package has multiple
+interfaces of the same type.
+
+```swift
+let classifier = try await model.prepareClassifier(entry: descriptor.entry)
+let prediction = try await classifier.classifyImage(rgb)
+```
+
+```kotlin
+val classifier = model.prepareClassifier(entry = descriptor.entry)
+val prediction = classifier.classifyImage(rgb)
+```
+
+For foreground segmentation, select the entry with `prepareForeground` and
+call `segmentAligned(rgb)`. Each preparation uses a fresh inspection.
+
+To exercise these paths offline, place the pinned MobileNet and U²-NetP
+graphs in a temporary directory as `mobilenet.onnx` and `u2netp.onnx`.
+Run `python3 mobile/native/vision_fixture.py "$work"` with that directory.
+Copy both generated packages into `vision-fixtures` in the Playground cache.
+Run `DownloadTests/testPackageVision` on iOS Simulator or
+`PlaygroundTest#packageVision` with `-e vision true` on Android.
+For the optional photo UI test, use a clean simulator and stage the generated
+MobileNet package as `local.nxrtpackage` in a new `ModelLab-<uuid>` folder
+under Application Support or Android no_backup. Set its `title` file to
+`00 Vision fixture`. Run `PlaygroundUITests/testPackagePhoto` or
+`PlaygroundTest#packagePhoto` with `-e visionUI true` on Android.
+
 ## Segment a foreground
 
 The [foreground workflow](catalog/workflows/u2netp/inference_metadata.json)
@@ -335,13 +419,45 @@ The dynamic contract `pkg.nxrt.foreground` version 1 takes `rgb` of shape
 `[1, 1, canvasHeight, canvasWidth]` with optional `canvas`. Rust checks the declared dimensions during inspection
 and validates alignment and the probability range on every call.
 
+## Generate a sample from a seed
+
+A [seeded workflow](catalog/workflows/kolam/inference_metadata.json) can
+expose `pkg.nxrt.seeded_normal@1` alongside direct tensor execution.
+Call `let sampler = try await model.prepareSeededNormal()` and
+`let sample = try await sampler.sample(seed: 1)` in Swift. In Kotlin use
+`val sample = model.prepareSeededNormal().sample(1L)`. Reuse the prepared
+sampler for subsequent calls. The result is a tensor whose interpretation
+belongs to the consumer.
+
+The dynamic interface maps `seed` (int64[1], 1 through 2147483646) to
+`sample`. Bind `noise` to the program's sole required float32 tensor with
+fixed positive dimensions (up to 64 MiB), and `output` to a program output.
+Set `algorithm` to `park_miller_48271_box_muller_cos`. Rust starts a fresh
+sequence per call. This reproduces the noise sequence without requiring
+bit-identical model execution across execution providers.
+
 ## Synthesize a sentence
 
 The [character synthesis contract](catalog/workflows/mms/inference_metadata.json)
 binds a UTF-8 phrase to a JSON vocabulary, interleaved blanks, a validity
 mask and a mono waveform. Include `vocab.json` and the pinned ONNX model
 in the directory. Inspect the declared alphabet, separators, byte limit
-and sample rate before offering the voice.
+and sample rate before offering the voice. Both Playgrounds list each supported
+`descriptor.synthesis` under **Models → Inspect model**. Pass the selected
+`descriptor.entry` to `model.prepareSynthesis(entry: descriptor.entry)` in
+Swift or `model.prepareSynthesis(descriptor.entry)` in Kotlin. Omitting the
+entry selects the default voice when unambiguous. Rust handles character
+normalization and vocabulary lookup.
+
+To reproduce the package UI tests, run
+`python3 mobile/native/synthesis_fixture.py DIR` with the catalog MMS
+`model.onnx` and `vocab.json` in DIR. This checks the pinned hashes and writes
+a local `voice.nxrtpackage` with a named `narrate` entry and a 24-byte limit.
+In a clean simulator installation, stage it as `ModelLab-<UUID>/local.nxrtpackage`
+under Application Support (iOS) or no_backup (Android), with sibling file
+`title` containing `00 Voice fixture`. Run `testPackageSynthesis` on iOS or
+`PlaygroundTest#packageSynthesis` with `-e voiceUI true` on Android. The tests
+stop before playback.
 
 ```swift
 let voice = try await model.prepareSynthesis()
@@ -468,8 +584,24 @@ are nil or null. Neither interval measures display latency.
 In Playground, install an imported paired speech package under **Models**
 and choose **Inspect model**. **Transcribe bundled WAV** runs the local
 sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
-The app caps model context at one minute. Choose an adequate model limit
-before installing. The catalog Q4 download stages the pinned files with a
+The language and mode menus use the values advertised by the package.
+Leave them at their defaults to let the SDK select the prompt. **Request
+timestamps** adds each aligned unit returned by the SDK in seconds relative
+to the original recording. Windows can overlap.
+The SDK resamples the input when the frontend rate differs. Playground accepts
+frontend rates from 8 to 192 kHz and windows up to both 60 seconds and 960,000
+samples. Choose an adequate model limit before installing.
+
+Choose **Start package microphone** to stream local audio to the same prepared
+speech interface. The first caption needs one full model window plus inference
+time. **Finish captions** flushes shorter recordings and the remaining tail.
+**Cancel** stops the run. Windows may repeat words in their overlap. The view
+retains recent text and clears it in the background. An overrun stops capture
+so the SDK never treats a gap as continuous audio. A package with a long
+window can take tens of seconds to produce its first caption. This path does
+not assume a pause detector or draft policy.
+
+The catalog Q4 download stages the pinned files with a
 [paired contract](catalog/workflows/nanoFeatures/paired.json). Both paths use
 `prepareSpeech`. Rust manages the Q4 decoder feedback tensors.
 
@@ -477,14 +609,35 @@ For opt-in simulator tests, stage the paired Nano test package as
 `speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
 speech run fixtures (16 kHz mono signed 16-bit samples divided by 32768,
 stored as little-endian float32). Set `NXRT_SPEECH_FIXTURES` to this directory
-for Swift's `speechWindows`. For Android use the instrumentation target's
-`cache/speech` directory and pass `-e speech true -e class ai.nxrt.SpeechTest`.
+for Swift's `speechWindows`. On Android, select the target emulator with `ANDROID_SERIAL`.
+Build and install the Workflow test APK from the repository root.
+
+```sh
+mobile/android/build-aar.sh --workflow :assembleWorkflowDebugAndroidTest
+adb -s "$ANDROID_SERIAL" install -r mobile/android/build/outputs/apk/androidTest/workflow/debug/nxrt-workflow-debug-androidTest.apk
+```
+
+Stage those four files under `cache/speech` in the `ai.nxrt.test` sandbox, then run
+
+```sh
+adb -s "$ANDROID_SERIAL" shell am instrument -w -e speech true -e class ai.nxrt.SpeechTest \
+  ai.nxrt.test/androidx.test.runner.AndroidJUnitRunner
+```
+
+With the 874 MiB paired test package, this three-language check passed on a
+3 GiB arm64 Android emulator under the default host budget. It also checks
+cancellation, bounded queues, source offsets and 48 kHz resampling.
+The separate Q4 catalog test below exercises repeated growing clips.
+
 For the Playground tests, stage the
 package directly in the app cache as `speech.nxrtpackage` and run
 `DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
-`-e speech true` on Android. Both use the bundled WAV.
-The Android test passed with an 8 GiB emulator. The default host admission
-limit on a 3 GiB emulator rejected the encoder activation allocation.
+`-e speech true` on Android. Both check default transcription and compare text and
+timestamps between a single submission and chunked replay. They also hold a
+full window open until a caption arrives, then send a final short clip.
+Replay exercises the SDK stream without opening a microphone. The Android Playground test passed on the 3 GiB emulator
+with the 874 MiB paired package. The managed encoder recycles CPU tensor
+intermediates at last use while the decoder keeps its own sessions.
 
 ### Compare distributed speech consumers to Rust
 
@@ -538,7 +691,13 @@ tests use capacity one in both directions.
 ### Segment audio for a clip recognizer
 
 For a recognizer that re-encodes a growing clip, both apps use `Utterances`
-with a shared [JSON policy](catalog/workflows/nanoFeatures/utterances.json).
+with the same [v3 document](catalog/workflows/nanoFeatures/paired.json) used to prepare speech.
+Rust resolves one `pkg.nxrt.speech.utterances@1` binding to the paired recognizer,
+checks program roles and clock, and bounds each clip to a single recognition window.
+Standalone JSON segmentation policies are also supported.
+Use `consume` to split a capture block, awaiting each event before reading more audio.
+Call `speech.caption(event)` to decode one such event at its original sample offset.
+Drafts skip alignment. Finals request timed units.
 Open with the PCM sample rate and a host maximum in samples. Feed ordered
 nonempty mono float packets of at most `packetLimit` samples. Rust reblocks
 short packets, skips leading silence, and retains at most one utterance
@@ -564,6 +723,17 @@ or `.bin` for the external weight files). The tests open and verify local
 files before starting. They run the same samples and caption pipeline
 as **Stream three languages** without opening a microphone.
 
+The Q4 replay passed on the iOS simulator and 3 and 6 GiB arm64 Android
+emulators. Previously the 3 GiB configuration rejected an encoder allocation
+at 1,415 frames. The paired driver now releases CPU intermediates after their
+last use in encoder-only tensor sessions. Decoder sessions, including graphs
+shared by both phases, keep their existing reuse policy.
+
+On the 6 GiB emulator, process RSS at the third final caption went from
+1,778 and 1,777 MiB to 1,175 and 1,176 MiB across two replays of the same
+recordings. These are callback samples. They do not establish peak memory
+or a device minimum.
+
 The tests reload and replay in one process (three times on iOS, twice on Android),
 checking the full transcript and timeline digests on each pass. They report
 `readyToDraftMs` and `readyToFinalMs` from source readiness to the first
@@ -584,7 +754,57 @@ Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
 
-The optional Workflow distributions expose `Workflow` in Swift and Kotlin.
+In either Playground, open **Models → Add text generation example → Inspect model**.
+Each named v3 text interface gets its own prompt, output limit and history.
+The SDK exposes `model.generationChoices` with the owning program, interface
+name, context rows and chat availability. Bind `choice.program` with
+`prepareTensors`, then pass `choice.name` to the token or chat stream. A
+default program is optional. Each request must fit
+`promptTokens + maxNewTokens - 1 <= maxRows`. Lower **Output limit** to
+leave room for a longer prompt. The UI caps output at 128 tokens per turn.
+
+Kotlin callers can use a scoped worker to keep the native model on one
+thread across suspension, stream collection and cancellation.
+
+```kotlin
+Model.withInspected(path, maxLoadBytes = 67108864L) { model ->
+    val choice = model.generationChoices.single { it.name == "reply" }
+    val program = model.prepareTensors(entry = choice.program)
+    program.tokens("user hello assistant", choice.name, 3, 2,
+        rendering = TokenRendering.GENERATED).collect { event ->
+        event.text?.let { text -> withContext(Dispatchers.Main) { show(text) } }
+    }
+}
+```
+
+For a no-default regression package, run this in `mobile/native`.
+
+```sh
+python3 -c 'from chat_fixture import build, Path; Path("multi.nxrtpackage").write_bytes(build(4096, multiple=True))'
+```
+
+Stage the result like the [voice fixture](#synthesize-a-sentence) with title
+`00 Multiple views`. Run `testMultipleGenerationViews` on iOS or
+`PlaygroundTest#multipleGenerationViews` with `-e multiText true` on Android.
+The raw `complete` interface has six rows. The `reply` interface supports chat.
+
+To test the lower-level tensor editor, return to the bundled text example.
+Expand **Tensor workflow · step · nxrt.tensor** and choose **Run tensor workflow**.
+With the default sizes, the result includes `history [1, 2, 1]` and
+`logits [1, 1, 6]`. These names come from the package's public program ports.
+The graph editor separately exposes the default graph's own ports.
+
+For other installed packages, inspection lists the tensor entries exposed by
+the SDK. Named dimensions share a size across inputs. Unnamed dimensions
+can be set independently. Sizes start at one. Enter comma-separated values
+or leave a required input blank for zeros. Blank optional inputs are omitted.
+The editor accepts float32, uint8, int8, int32, int64 and bool inputs with a
+combined limit of one million elements. Output previews show a sample or a
+byte count. Inspection alone does not guarantee that the device can run a program.
+
+For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
+The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
+below use a v2 workflow directory.
 The Rust engine loads a directory containing inference metadata and local
 artifacts, or a managed `.nxrtpackage`. Application code uses logical input
 and output names. The same API works after graph ports are renamed in metadata.
@@ -838,12 +1058,12 @@ model and size first, then choose whether to install it.
    and has no access to pixels or audio. It cannot verify a caption or
    answer a spoken question reliably. No generation runs on selection,
    and no prompt is saved to the library.
-8. In **Models**, choose **Add text generation example**, **Inspect model**, then
+8. In **Models**, choose **Add text generation example**, **Inspect model**, enter `hello`, then tap
    **Generate up to 128 tokens**. The [synthetic decoder](native/chat.nxrtpackage)
    replies `reply` to `hello`. Send `hello hello` next and it replies `reply`
    again. Tap **Clear conversation** and repeat `hello hello` to get
    `reply reply`. The previous assistant message changes the model's logits.
-   For other text workflows, choose **Try text generation** after inspection.
+   For managed workflows without named views, choose **Try text generation**.
    Enable **Use chat template** for packages declaring a template, or enter a
    fully formatted raw prompt. Each request opens a fresh decoder and streams
    locally. Chat resends the complete conversation kept in memory. Clear it
@@ -1990,7 +2210,8 @@ components without a standalone default graph. Tap the text workflow status
 for details, including a missing default graph or invalid metadata.
 
 - Use `Session.inspect` to read the default graph declarations.
-- With the Workflow SDK, call `try await Model.checkTextGeneration(url)`
+- Use `Model.inspect` and `generationChoices` to find all declared v3 generation entries.
+  To check the default separately, call `try await Model.checkTextGeneration(url)`
   in Swift or `Model.checkTextGeneration(file)` from a Kotlin coroutine.
   For v3, this checks the default program's generation interfaces, graph
   signatures, tokenizer and declared chat template. The check may map weights

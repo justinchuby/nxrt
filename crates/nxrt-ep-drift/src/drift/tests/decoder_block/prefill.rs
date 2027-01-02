@@ -226,6 +226,12 @@ fn metal_v5_half_prefill_gemm_matches_reference() -> anyhow::Result<()> {
     };
 
     let device = metal_device()?;
+    if std::env::var_os("NXRT_DRIFT_METAL_DISABLE_TENSOR").is_some() {
+        assert!(
+            !device.supports_tensor_ops()?,
+            "tensor override was ignored"
+        );
+    }
     for dtype in [DataType::BFloat16, DataType::Float16] {
         // Short rows exercise unsplit and 2/4/8-way reduction with a tail slice.
         for (rows, cols, depth) in [
@@ -460,8 +466,6 @@ fn metal_v5_linear_attention_prefill_tiled_matches_reference() -> anyhow::Result
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
-
     let device = metal_device()?;
     for (rows, channels, k, masked_from) in [
         (1usize, 4096usize, 512usize, 2600usize),
@@ -471,34 +475,6 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
         (3, 65_537, 19, 64_000),
         (4, 131_075, 20, 131_075),
     ] {
-        let mut graph = ir();
-        graph.set_opset_import(String::new(), 23);
-        let src_id = graph.create_value(DataType::Float32, static_shape([1, rows, channels]));
-        let k_id = graph.create_value(DataType::Int64, static_shape([1]));
-        graph.set_initializer(
-            k_id,
-            WeightRef::Inline(
-                TensorData::from_raw(DataType::Int64, vec![1], (k as i64).to_le_bytes().to_vec())
-                    .into(),
-            ),
-        );
-        let val_id = graph.create_value(DataType::Float32, static_shape([1, rows, k]));
-        let idx_id = graph.create_value(DataType::Int64, static_shape([1, rows, k]));
-        graph.add_input(src_id);
-        graph.add_output(val_id);
-        graph.add_output(idx_id);
-        let mut topk = Node::new(
-            NodeId(0),
-            "TopK",
-            vec![Some(src_id), Some(k_id)],
-            vec![val_id, idx_id],
-        );
-        topk.attributes.insert("axis".into(), Attribute::Int(-1));
-        topk.attributes.insert("largest".into(), Attribute::Int(1));
-        topk.attributes.insert("sorted".into(), Attribute::Int(1));
-        graph.insert_node(topk);
-
-        let executable = crate::drift::graph::compile(&device, &graph)?;
         // Include exact ties and a masked -inf suffix to exercise tie-breaking
         // and multi-chunk bitonic rolling merges.
         let scores: Vec<f32> = (0..rows * channels)
@@ -510,38 +486,107 @@ fn metal_v5_topk_rolling_large_channels_matches_reference() -> anyhow::Result<()
                 }
             })
             .collect();
-        let mut expected_vals = Vec::new();
-        let mut expected_idx = Vec::new();
-        for row in scores.chunks_exact(channels) {
-            let mut order: Vec<usize> = (0..channels).collect();
-            order.sort_by(|&a, &b| row[b].total_cmp(&row[a]).then_with(|| a.cmp(&b)));
-            expected_vals.extend(order[..k].iter().map(|&i| row[i]));
-            expected_idx.extend(order[..k].iter().map(|&i| i as i64));
-        }
-        let count = rows * k;
-        let bsrc = shared(&device, &scores)?;
-        let mut bval = device.allocate(count * 4, true)?;
-        let mut bidx = device.allocate(count * 8, true)?;
-        device.execute(&[Dispatch {
-            executable: &executable,
-            inputs: &[bsrc.span(0..scores.len() * 4)?],
-            outputs: &[bval.span(0..count * 4)?, bidx.span(0..count * 8)?],
-        }])?;
-        assert_eq!(
-            max_abs_difference(bval.host_bytes()?, &expected_vals),
-            0.0,
-            "rolling TopK values mismatch for channels={channels}, k={k}"
-        );
-        let got_idx: Vec<i64> = bidx
-            .host_bytes()?
-            .chunks_exact(8)
-            .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
-            .collect();
-        assert_eq!(
-            got_idx, expected_idx,
-            "rolling TopK indices mismatch for channels={channels}, k={k}"
-        );
+        check_topk(&device, &scores, channels, k, true)?;
     }
+    // The first split spans more than 32 visits per lane. Concentrate
+    // all winners in one lane, then make the fourth candidate win by
+    // index alone against later equal scores. Also cover the final tail
+    // and a fully masked row.
+    let channels = 262_145;
+    for largest in [true, false] {
+        let sign = if largest { 1.0 } else { -1.0 };
+        let mut scores = vec![0.0; channels * 4];
+        for i in 0..32 {
+            scores[32 * i + 7] = sign * (i + 1) as f32;
+        }
+        for i in [0, 32, 64, 96] {
+            scores[channels + i] = sign;
+        }
+        scores[channels + 128..channels + 160].fill(sign);
+        scores[3 * channels - 1] = sign;
+        scores[3 * channels..].fill(-sign * f32::INFINITY);
+        for k in [4, 20, 32] {
+            check_topk(&device, &scores, channels, k, largest)?;
+        }
+    }
+    Ok(())
+}
+
+fn check_topk(
+    device: &Device,
+    scores: &[f32],
+    channels: usize,
+    k: usize,
+    largest: bool,
+) -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    let rows = scores.len() / channels;
+    let mut graph = ir();
+    graph.set_opset_import(String::new(), 23);
+    let src_id = graph.create_value(DataType::Float32, static_shape([1, rows, channels]));
+    let k_id = graph.create_value(DataType::Int64, static_shape([1]));
+    graph.set_initializer(
+        k_id,
+        WeightRef::Inline(
+            TensorData::from_raw(DataType::Int64, vec![1], (k as i64).to_le_bytes().to_vec())
+                .into(),
+        ),
+    );
+    let val_id = graph.create_value(DataType::Float32, static_shape([1, rows, k]));
+    let idx_id = graph.create_value(DataType::Int64, static_shape([1, rows, k]));
+    graph.add_input(src_id);
+    graph.add_output(val_id);
+    graph.add_output(idx_id);
+    let mut topk = Node::new(
+        NodeId(0),
+        "TopK",
+        vec![Some(src_id), Some(k_id)],
+        vec![val_id, idx_id],
+    );
+    topk.attributes.insert("axis".into(), Attribute::Int(-1));
+    topk.attributes
+        .insert("largest".into(), Attribute::Int(largest.into()));
+    topk.attributes.insert("sorted".into(), Attribute::Int(1));
+    graph.insert_node(topk);
+
+    let executable = crate::drift::graph::compile(device, &graph)?;
+    let mut expected_vals = Vec::new();
+    let mut expected_idx = Vec::new();
+    for row in scores.chunks_exact(channels) {
+        let mut order: Vec<usize> = (0..channels).collect();
+        order.sort_by(|&a, &b| {
+            let cmp = row[a].total_cmp(&row[b]);
+            (if largest { cmp.reverse() } else { cmp }).then_with(|| a.cmp(&b))
+        });
+        expected_vals.extend(order[..k].iter().map(|&i| row[i]));
+        expected_idx.extend(order[..k].iter().map(|&i| i as i64));
+    }
+    let count = rows * k;
+    let bsrc = shared(device, scores)?;
+    let mut bval = device.allocate(count * 4, true)?;
+    let mut bidx = device.allocate(count * 8, true)?;
+    device.execute(&[Dispatch {
+        executable: &executable,
+        inputs: &[bsrc.span(0..scores.len() * 4)?],
+        outputs: &[bval.span(0..count * 4)?, bidx.span(0..count * 8)?],
+    }])?;
+    assert_eq!(
+        bval.host_bytes()?,
+        expected_vals
+            .iter()
+            .flat_map(|v| v.to_le_bytes())
+            .collect::<Vec<_>>(),
+        "rolling TopK values mismatch for channels={channels}, k={k}, largest={largest}"
+    );
+    let got_idx: Vec<i64> = bidx
+        .host_bytes()?
+        .chunks_exact(8)
+        .map(|b| i64::from_le_bytes(b.try_into().unwrap()))
+        .collect();
+    assert_eq!(
+        got_idx, expected_idx,
+        "rolling TopK indices mismatch for channels={channels}, k={k}"
+    );
     Ok(())
 }
 

@@ -360,9 +360,10 @@ is an optional [pinned](kolam.json) MIT-licensed generator. It draws
 dot-grid patterns from noise. Generated images may break traditional
 drawing rules. No prompt, tokenizer or weights are bundled.
 
-Both apps start from the same positive seed. For each of 100 samples draw
+Both apps pass a positive seed to the [seeded sampling interface](workflows/kolam/inference_metadata.json).
+The Rust SDK reads the noise shape from the program. For each of 100 samples it draws
 two uniforms by advancing the Park–Miller state with multiplier 48271 and
-modulus 2147483647, then take the cosine branch of Box–Muller. Feed Float32
+modulus 2147483647, then takes the cosine branch of Box–Muller. Feed Float32
 `z` [1,100]. This ONNX export already rescales the final tanh to [0,1].
 Clamp small floating point excursions before rendering `picture` [1,64,64].
 An independent ONNX Runtime CPU run counted 1738 and 1736 pixels above 0.5
@@ -391,7 +392,7 @@ The app makes no routing decisions outside the local example.
 
 One prepared [entailment workflow](workflows/mnli/inference_metadata.json)
 runs four premise/hypothesis pairs, each at most 128 tokens. Swift and Kotlin
-call `prepareEntailment()` and `compare`. The Rust driver calls the pinned
+call `prepareEntailment()`, then `rank` for the team choices and `compare` for the independent claim. The Rust driver calls the pinned
 tokenizer with its pair template enabled. The template emits CLS (101),
 ticket, SEP (102), hypothesis, SEP (102). Segment IDs
 switch from zero to one after the first SEP. All attention-mask entries

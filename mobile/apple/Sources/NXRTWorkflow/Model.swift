@@ -32,6 +32,34 @@ public final class Model: Sendable {
     public let execution: Execution
     /// Declared ports of a finite tensor program or direct projection.
     public let tensors: TensorPorts?
+    /// Interfaces accepting source RGB with package-defined geometry.
+    public enum ImageTask: Sendable { case classification, foreground }
+    public let imageTask: ImageTask?
+    public let entailment: EntailmentCapability?
+
+    public struct EntailmentCapability: Decodable, Sendable {
+      public let maxUTF8Bytes, maxTokens: UInt64
+
+      private enum CodingKeys: String, CodingKey {
+        case maxUTF8Bytes = "max_utf8_bytes", maxTokens = "max_tokens"
+      }
+    }
+
+    public let synthesis: SynthesisCapability?
+
+    /// Character rules are descriptive. The runtime validates and encodes text.
+    public struct SynthesisCapability: Decodable, Sendable {
+      public let alphabet, separators: String
+      public let lowercaseASCII: Bool
+      public let maxUTF8Bytes, sampleRate: UInt64
+
+      private enum CodingKeys: String, CodingKey {
+        case alphabet, separators
+        case lowercaseASCII = "lowercase_ascii"
+        case maxUTF8Bytes = "max_utf8_bytes"
+        case sampleRate = "sample_rate"
+      }
+    }
     public let generation: [String: GenerationView]
 
     public struct GenerationView: Decodable, Sendable {
@@ -95,6 +123,8 @@ public final class Model: Sendable {
     private enum Key: String, CodingKey { case entry, contract, version, availability, execution, generation }
     private enum Field: String, CodingKey { case io }
 
+    private enum ImageField: String, CodingKey { case canvas, labels, geometry }
+
     public init(from decoder: Decoder) throws {
       let data = try decoder.container(keyedBy: Key.self)
       generation = try data.decodeIfPresent([String: GenerationView].self, forKey: .generation) ?? [:]
@@ -103,12 +133,39 @@ public final class Model: Sendable {
       version = try data.decode(UInt32.self, forKey: .version)
       execution = try data.decode(Execution.self, forKey: .execution)
       availability = try data.decode(Availability.self, forKey: .availability)
+      if version == 1, availability.status == "needs_preparation",
+         contract == "pkg.nxrt.classification" || contract == "pkg.nxrt.foreground" {
+        let io = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .nestedContainer(keyedBy: ImageField.self, forKey: .io)
+        func declared(_ field: ImageField) throws -> Bool {
+          try io.contains(field) && !io.decodeNil(forKey: field)
+        }
+        if contract == "pkg.nxrt.classification" {
+          imageTask = try declared(.canvas) && declared(.labels) ? .classification : nil
+        } else {
+          imageTask = try declared(.geometry) ? .foreground : nil
+        }
+      } else {
+        imageTask = nil
+      }
       if (contract == "nxrt.tensor" || contract == "nxrt.projection"),
          version == 1, availability.status == "needs_preparation" {
         tensors = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
           .decode(TensorPorts.self, forKey: .io)
       } else {
         tensors = nil
+      }
+      if contract == "pkg.nxrt.text.entailment", version == 1, availability.status == "needs_preparation" {
+        entailment = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(EntailmentCapability.self, forKey: .io)
+      } else {
+        entailment = nil
+      }
+      if contract == "pkg.nxrt.synthesis.characters", version == 1, availability.status == "needs_preparation" {
+        synthesis = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(SynthesisCapability.self, forKey: .io)
+      } else {
+        synthesis = nil
       }
       if contract == "pkg.nxrt.speech.transducer", version == 1, availability.status == "needs_preparation" {
         transducer = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -129,6 +186,25 @@ public final class Model: Sendable {
       public let status: String
       public let field: String?
       public let reason: String?
+    }
+  }
+
+  /// A declared interface and its owning program. Preparation still validates the assets.
+  public struct GenerationChoice: Sendable, Hashable {
+    public let program: String?
+    public let name: String
+    public let chat: Bool
+    public let maxRows: Int
+  }
+
+  public var generationChoices: [GenerationChoice] {
+    descriptors.flatMap { descriptor -> [GenerationChoice] in
+      guard descriptor.contract == "nxrt.tensor", descriptor.tensors != nil else { return [] }
+      return descriptor.generation.keys.sorted().compactMap { key in
+        guard let view = descriptor.generation[key], view.status == "needs_preparation",
+              let rows = view.maxRows, rows > 0 else { return nil }
+        return GenerationChoice(program: descriptor.entry, name: key, chat: view.chat == true, maxRows: rows)
+      }
     }
   }
 
@@ -223,24 +299,28 @@ public final class Model: Sendable {
     return PublicationModel(model: self)
   }
 
-  public func prepareEntailment() async throws -> EntailmentModel {
-    EntailmentModel(tensors: try await prepareTensors(contract: "pkg.nxrt.text.entailment"))
+  public func prepareEntailment(entry: String? = nil) async throws -> EntailmentModel {
+    EntailmentModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.text.entailment"))
   }
 
   public func prepareCTC() async throws -> CTCModel {
     CTCModel(tensors: try await prepareTensors(contract: "pkg.nxrt.speech.ctc"))
   }
 
-  public func prepareSynthesis() async throws -> Synthesizer {
-    Synthesizer(tensors: try await prepareTensors(contract: "pkg.nxrt.synthesis.characters"))
+  public func prepareSynthesis(entry: String? = nil) async throws -> Synthesizer {
+    Synthesizer(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.synthesis.characters"))
   }
 
-  public func prepareForeground() async throws -> ForegroundModel {
-    ForegroundModel(tensors: try await prepareTensors(contract: "pkg.nxrt.foreground"))
+  public func prepareForeground(entry: String? = nil) async throws -> ForegroundModel {
+    ForegroundModel(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.foreground"))
   }
 
-  public func prepareClassifier() async throws -> ClassificationModel {
-    let model = try await prepareTensors(contract: "pkg.nxrt.classification")
+  public func prepareSeededNormal() async throws -> SeededNormalModel {
+    SeededNormalModel(tensors: try await prepareTensors(contract: "pkg.nxrt.seeded_normal"))
+  }
+
+  public func prepareClassifier(entry: String? = nil) async throws -> ClassificationModel {
+    let model = try await prepareTensors(entry: entry, contract: "pkg.nxrt.classification")
     return ClassificationModel(tensors: model)
   }
 
@@ -285,13 +365,27 @@ public struct Classification: Sendable {
   public let probabilities: [Float]
 }
 
+public struct SeededNormalModel: Sendable {
+  fileprivate let tensors: TensorModel
+
+  /// Replay a sample using a seed in 1..<2147483647.
+  public func sample(seed: Int64) async throws -> Tensor {
+    let input = try Tensor(int64: [seed], shape: [1])
+    let result = try await tensors.run(["seed": input], outputs: ["sample"])
+    guard let sample = result["sample"] else { throw NXRTError("Missing generated sample.") }
+    return sample
+  }
+
+  public func close() async { await tensors.close() }
+}
+
 public struct ClassificationModel: Sendable {
   fileprivate let tensors: TensorModel
 
   /// Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels.
   public func classifyImage(_ rgb: Tensor) async throws -> (canvas: Tensor, labels: [String], ranking: Classification) {
     let result = try await tensors.run(["input": rgb], outputs: ["indices", "probabilities", "labels", "canvas"])
-    let ranking = try decode(result)
+    let ranking = try Self.decode(result)
     guard let canvas = result["canvas"], let data = result["labels"]?.bytes,
           let text = String(data: data, encoding: .utf8) else {
       throw NXRTError("Expected an RGB canvas and UTF-8 labels. Check the image classification contract.")
@@ -303,10 +397,10 @@ public struct ClassificationModel: Sendable {
 
   public func classify(_ input: Tensor) async throws -> Classification {
     let result = try await tensors.run(["input": input], outputs: ["indices", "probabilities"])
-    return try decode(result)
+    return try Self.decode(result)
   }
 
-  private func decode(_ result: [String: Tensor]) throws -> Classification {
+  fileprivate static func decode(_ result: [String: Tensor]) throws -> Classification {
     guard let indices = try result["indices"]?.int64s(), let probabilities = try result["probabilities"]?.floats(),
           !indices.isEmpty, indices.count == probabilities.count else {
       throw NXRTError("Incomplete classification ranking. Check the native SDK version.")
@@ -455,6 +549,22 @@ public struct Entailment: Sendable {
 
 public struct EntailmentModel: Sendable {
   fileprivate let tensors: TensorModel
+
+  /// Relative weights across alternatives, in descending order. Indices refer
+  /// to the original hypotheses. Use compare for an independent claim.
+  public func rank(premise: String, hypotheses: [String]) async throws -> Classification {
+    guard !hypotheses.isEmpty else { throw NXRTError("Provide at least one hypothesis to rank.") }
+    var logits: [Float] = []
+    for hypothesis in hypotheses {
+      try Task.checkCancellation()
+      let row = try await compare(premise: premise, hypothesis: hypothesis)
+      logits.append(row.entailmentLogit)
+    }
+    try Task.checkCancellation()
+    let input = Tensor(logits, shape: [Int64(logits.count)])
+    let result = try await tensors.run(["entailment_logits": input], outputs: ["indices", "probabilities"])
+    return try ClassificationModel.decode(result)
+  }
 
   public func compare(premise: String, hypothesis: String) async throws -> Entailment {
     func text(_ value: String) -> Tensor {

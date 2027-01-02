@@ -427,7 +427,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (canGenerate: Bool, speech: SpeechCapability?, details: String)?
+  @State private var packageCheck: (choices: [Model.GenerationChoice], canGenerate: Bool, speech: SpeechCapability?, details: String, workflows: [Model.Descriptor])?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -1065,7 +1065,9 @@ struct Models: View {
       if modelLimit < voice.model.bytes {
         raiseLimit(256)
       } else {
-        SynthesisLab(voice: voice, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+        SynthesisLab(capability: nil, render: { text in
+          try await voice.render(root: entry.id, admission: admission, text: text)
+        }, start: { useModel(entry, $0) })
           .id(entry.id)
       }
     }
@@ -1093,19 +1095,65 @@ struct Models: View {
       }
     }
     if entry.packaged, let check = packageCheck {
-      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : "Text workflow unavailable") {
+      let details = check.speech != nil || !check.workflows.isEmpty ? "Package details" : "Text workflow unavailable"
+      DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : details) {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
+      ForEach(check.workflows.indices, id: \.self) { i in
+        let item = check.workflows[i]
+        if let capability = item.entailment {
+          DisclosureGroup("Text entailment · " + (item.entry ?? "Default")) {
+            ClaimLab(capability: capability, open: entry.open, entry: item.entry, limit: Int(modelLimit),
+                     admission: admission, start: { useModel(entry, $0) })
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
+        if let voice = item.synthesis {
+          DisclosureGroup("Speech synthesis · " + (item.entry ?? "Default")) {
+            if (8000...192000).contains(voice.sampleRate) {
+              SynthesisLab(capability: voice, render: { text in
+                try await SynthesisLab.synthesize(text, path: entry.open(), entry: item.entry,
+                                                  limit: Int(modelLimit), admission: admission)
+              }, start: { useModel(entry, $0) })
+            } else {
+              Text("Playback requires a sample rate between 8 and 192 kHz.")
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
+        if let task = item.imageTask {
+          let source = VisionSource.package(entry.open, entry: item.entry, limit: Int(modelLimit))
+          DisclosureGroup("Photo workflow · " + (item.entry ?? "Default") + " · " + item.contract) {
+            switch task {
+            case .classification:
+              PhotoLab(source: source, admission: admission, openStory: openStory,
+                       start: { useModel(entry, $0) }, capturing: $capturing)
+            case .foreground:
+              SegmentLab(source: source, admission: admission, start: { useModel(entry, $0) })
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
+        if let ports = item.tensors {
+          WorkflowEditor(entry: entry, descriptor: item, form: WorkflowForm(ports: ports),
+                         admission: admission, limit: Int(modelLimit), start: { useModel(entry, $0) })
+            .id(entry.id.appendingPathComponent(String(i)))
+        }
+      }
       if let speech = check.speech {
-        if speech.sampleRate == 16000 && speech.windowSamples <= PackageSpeech.windowLimit {
-          PackageSpeech(open: entry.open, admission: admission, limit: Int(modelLimit),
-                        start: { useModel(entry, $0) }).id(entry.id)
+        if PackageSpeech.supports(speech) {
+          PackageSpeech(capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
+                        start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
         } else {
-          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. The WAV reader supports 16 kHz and up to one minute per model window.")
+          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
         }
       }
       if check.canGenerate {
-        PackageGeneration(entry: entry, admission: admission, start: { useModel(entry, $0) })
+        if check.choices.isEmpty {
+          PackageGeneration(entry: entry, choice: nil, limit: Int(modelLimit), admission: admission, start: { useModel(entry, $0) })
+        } else {
+          ForEach(check.choices, id: \.self) { choice in
+            PackageGeneration(entry: entry, choice: choice, limit: Int(modelLimit), admission: admission,
+                              start: { useModel(entry, $0) })
+          }.id(entry.id)
+        }
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
@@ -1117,11 +1165,11 @@ struct Models: View {
         .id(entry.id)
     }
     if let pin = SegmentLab.pin, entry.source == pin.url {
-      SegmentLab(pin: pin, root: entry.id, admission: admission, start: { useModel(entry, $0) })
+      SegmentLab(source: .catalog(pin, entry.id), admission: admission, start: { useModel(entry, $0) })
         .id(entry.id)
     }
     if let pin = PhotoLab.pin, entry.source == pin.url {
-      PhotoLab(pin: pin, root: entry.id, admission: admission, openStory: openStory,
+      PhotoLab(source: .catalog(pin, entry.id), admission: admission, openStory: openStory,
                start: { useModel(entry, $0) }, capturing: $capturing)
     }
     if let declaration {
@@ -1229,21 +1277,18 @@ struct Models: View {
       }
       if selected.packaged {
         try Task.checkCancellation()
-        let available: Bool
-        do {
-          try await Model.checkTextGeneration(path)
-          available = true
-          details.append("The default text workflow passed declaration checks. Device support and weights are checked at load.")
-        } catch {
-          available = false
-          details.append(error.localizedDescription)
-        }
-        try Task.checkCancellation()
         var speech: SpeechCapability?
+        var choices: [Model.GenerationChoice] = []
+        var workflows: [Model.Descriptor] = []
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
+          choices = inspected.generationChoices
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil }
           for item in inspected.descriptors {
+            for (name, view) in item.generation where view.reason != nil {
+              details.append("\(name) · \(view.reason ?? view.status)")
+            }
             let status = item.availability.reason ?? "Ready to prepare"
             details.append("\(item.entry ?? "Default") · \(item.contract) v\(item.version) · \(status)")
           }
@@ -1252,7 +1297,15 @@ struct Models: View {
           details.append("Workflow inspection failed. " + error.localizedDescription)
         }
         try Task.checkCancellation()
-        packageCheck = (available, speech, details.joined(separator: "\n"))
+        var available = !choices.isEmpty
+        if choices.isEmpty {
+          do {
+            try await Model.checkTextGeneration(path)
+            available = true
+          } catch { details.append(error.localizedDescription) }
+        }
+        try Task.checkCancellation()
+        packageCheck = (choices, available, speech, details.joined(separator: "\n"), workflows)
       }
       media = nil
       declaration = graph
@@ -1418,8 +1471,12 @@ private struct MediaPicker: View {
 
 private struct PackageGeneration: View {
   let entry: Entry
+  let choice: Model.GenerationChoice?
+  let limit: Int
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var requested = 128
+  private var outputLimit: Int { min(requested, choice?.maxRows ?? 128) }
   @State private var expanded = false
   @State private var chat = false
   @State private var history: [ChatMessage] = []
@@ -1430,15 +1487,15 @@ private struct PackageGeneration: View {
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
-    Section("Text generation") {
+    Section(choice.map { "Text generation · " + $0.name } ?? "Text generation") {
       if expanded {
-        Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
-          chat = value
-          clearConversation()
-          if demo { prompt = value ? "hello" : "user hello assistant" }
-        }))
-        Text(demo ? "Synthetic decoder · send “hello”, then “hello hello”. Clear the conversation and repeat the second message to see how history changes the reply."
-          : chat ? "Requires a package chat template. Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
+        if choice?.chat != false {
+          Toggle("Use chat template", isOn: Binding(get: { chat }, set: { value in
+            chat = value
+            clearConversation()
+          }))
+        }
+        Text(chat ? "Each turn sends the full conversation. Switching modes or leaving the foreground clears it."
           : "Enter a formatted prompt for this decoder.").font(.footnote)
         if !history.isEmpty {
           Button("Clear conversation") { clearConversation() }
@@ -1451,9 +1508,17 @@ private struct PackageGeneration: View {
         }
         TextField(chat ? "Message" : "Raw prompt", text: Binding(get: { prompt }, set: {
           prompt = $0; response = ""; status = ""; timing = nil
-        }), axis: .vertical)
-          .textInputAutocapitalization(.never).autocorrectionDisabled()
-        Button("Generate up to 128 tokens") { start { try await generate() } }
+        }))
+          .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("generationInput")
+        if let choice {
+          Menu("Output limit · \(outputLimit) tokens") {
+            ForEach([1, 2, 4, 8, 16, 32, 64, 128].filter { $0 <= choice.maxRows }, id: \.self) { count in
+              Button(String(count)) { requested = count }
+            }
+          }
+          Text("Prompt and output share \(choice.maxRows) rows. Reduce the limit for longer prompts.").font(.caption)
+        }
+        Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
           .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
         if !response.isEmpty { Text(response).textSelection(.enabled) }
         if !status.isEmpty { Text(status).font(.caption) }
@@ -1464,10 +1529,9 @@ private struct PackageGeneration: View {
     }.onChange(of: phase) {
       if $0 == .background { clearConversation() }
     }.onAppear {
-      if demo && !expanded {
+      if let choice, !expanded {
         expanded = true
-        chat = true
-        prompt = "hello"
+        chat = choice.chat
       }
     }
   }
@@ -1480,7 +1544,45 @@ private struct PackageGeneration: View {
     timing = nil
   }
 
-  private var demo: Bool { Library.localFile(in: entry.id).lastPathComponent == Library.generation }
+  @MainActor private func consume(_ events: StreamEvents<TokenEvent>, started: ContinuousClock.Instant) async throws -> StreamTiming {
+    var result = StreamTiming()
+    var stopped = false
+    for try await event in events {
+      try checkAdmission()
+      if let text = event.text { response = text }
+      result.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !response.isEmpty)
+      stopped = event.stopped
+    }
+    status = stopped ? "Finished · EOS" : "Finished · token limit"
+    return result
+  }
+
+  @MainActor private func run(_ choice: Model.GenerationChoice, url: URL, started: ContinuousClock.Instant) async throws -> StreamTiming {
+    let owner = try await Model.inspect(url, maxLoadBytes: limit, admission: admission)
+    do {
+      let program = try await owner.prepareTensors(entry: choice.program)
+      try checkAdmission()
+      status = "Generating…"
+      let result: StreamTiming
+      if chat {
+        let options = ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000)
+        result = try await program.withChat(history + [.init(.user, prompt)], interface: choice.name,
+          options: options, maxPromptTokens: 8192, maxNewTokens: outputLimit, outputBytes: 1 << 20) { events in
+          try await consume(events, started: started)
+        }
+      } else {
+        result = try await program.withTokens(prompt, interface: choice.name, maxPromptTokens: 8192,
+          maxNewTokens: outputLimit, outputBytes: 1 << 20, rendering: .generated) { events in
+          try await consume(events, started: started)
+        }
+      }
+      await owner.close()
+      return result
+    } catch {
+      await owner.close()
+      throw error
+    }
+  }
 
   private func checkAdmission() throws {
     try Task.checkCancellation()
@@ -1498,18 +1600,22 @@ private struct PackageGeneration: View {
     do {
       let url = try await entry.open()
       try checkAdmission()
-      try await Model.withDecoder(url) { model in
-        try checkAdmission()
-        status = "Generating…"
-        let stream = chat ? model.chat(history + [.init(.user, prompt)], maxNewTokens: 128)
-          : model.generate(prompt, maxNewTokens: 128)
-        for try await event in stream {
+      if let choice {
+        measured = try await run(choice, url: url, started: started)
+      } else {
+        try await Model.withDecoder(url) { model in
           try checkAdmission()
-          switch event {
-          case .token(_, let text):
-            measured.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !text.isEmpty)
-            response += text
-          case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
+          status = "Generating…"
+          let stream = chat ? model.chat(history + [.init(.user, prompt)], maxNewTokens: 128)
+            : model.generate(prompt, maxNewTokens: 128)
+          for try await event in stream {
+            try checkAdmission()
+            switch event {
+            case .token(_, let text):
+              measured.record(at: (ContinuousClock.now - started) / .seconds(1), hasText: !text.isEmpty)
+              response += text
+            case .finished(let reason): status = "Finished · " + (reason == .eos ? "EOS" : String(describing: reason))
+            }
           }
         }
       }
@@ -1523,5 +1629,68 @@ private struct PackageGeneration: View {
     } catch {
       status = Task.isCancelled ? "Stopped" : error.localizedDescription
     }
+  }
+}
+
+private struct WorkflowEditor: View {
+  let entry: Entry
+  let descriptor: Model.Descriptor
+  let form: WorkflowForm
+  let admission: ConcurrencyLimiter
+  let limit: Int
+  let start: (@escaping @MainActor () async throws -> Void) -> Void
+  @State private var sizes: [WorkflowForm.Axis: String] = [:]
+  @State private var edits: [String: String] = [:]
+  @State private var result = ""
+
+  var body: some View {
+    DisclosureGroup("Tensor workflow · \(descriptor.entry ?? "Default") · \(descriptor.contract)") {
+      Text("Enter comma-separated values. Blank required inputs use zeros. Blank optional inputs use package defaults.")
+        .font(.footnote)
+      ForEach(form.axes, id: \.self) { axis in
+        HStack {
+          Text("Size \(axis.label)")
+          TextField("Size \(axis.label)", text: Binding(
+            get: { sizes[axis] ?? "1" }, set: { sizes[axis] = $0; result = "" }))
+            .keyboardType(.numberPad)
+        }
+      }
+      ForEach(form.ports.inputs.keys.sorted(), id: \.self) { name in
+        Text(form.label(name, form.ports.inputs[name]!))
+        TextField("Values for \(name)", text: Binding(
+          get: { edits[name] ?? "" }, set: { edits[name] = $0; result = "" }))
+      }
+      ForEach(form.ports.outputs.keys.sorted(), id: \.self) { name in
+        Text("Output · " + form.label(name, form.ports.outputs[name]!)).font(.caption)
+      }
+      Button("Run tensor workflow") { start { try await run() } }
+        .disabled(form.ports.outputs.isEmpty)
+      if !result.isEmpty {
+        Text(result).font(.system(.footnote, design: .monospaced))
+          .textSelection(.enabled).accessibilityIdentifier("workflowResult")
+      }
+    }
+  }
+
+  @MainActor private func run() async throws {
+    result = ""
+    let inputs = try form.feeds(edits, sizes)
+    let names = form.ports.outputs.keys.sorted()
+    let owner = try await Model.inspect(entry.open(), maxLoadBytes: limit, admission: admission)
+    do {
+      let model = try await owner.prepareTensors(entry: descriptor.entry, contract: descriptor.contract,
+                                                 version: descriptor.version)
+      let outputs = try await model.run(inputs, outputs: names)
+      try Task.checkCancellation()
+      result = try names.map { name in
+        guard let value = outputs[name] else { throw LabError("Missing workflow output \(name). Inspect the package again.") }
+        let preview = EditorType(rawValue: value.dataType)?.preview(value.bytes) ?? "\(value.bytes.count) bytes"
+        return "\(name) \(value.shape) · \(preview)"
+      }.joined(separator: "\n")
+    } catch {
+      await owner.close()
+      throw error
+    }
+    await owner.close()
   }
 }

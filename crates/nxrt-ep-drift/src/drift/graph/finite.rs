@@ -47,6 +47,81 @@ impl KernelSpec for Rows {
     }
 }
 
+nxrt_ir::define_operator!(pub(super) CheckedMax,crate::drift::DRIFT_DOMAIN,"ArgMaxWithNonFinite",1,
+    inputs [x], optional [], outputs [output,index], optional [], attributes []);
+
+// The final subgroup reads one partial buffer and writes two outputs.
+pub(super) fn supports_pair(info: &ffi::NxrtDriftDeviceInfo, subgroup: bool) -> bool {
+    subgroup && crate::drift::builder::supports_x(info, 32) && info.max_buffer_arguments >= 3
+}
+
+#[test]
+fn paired_reduction_requires_one_full_subgroup_and_three_buffers() {
+    let mut info = ffi::NxrtDriftDeviceInfo {
+        capabilities: u64::from(ffi::NXRT_DRIFT_FFI_SUBGROUP_32),
+        subgroup_width: 32,
+        max_threads_per_group: 32,
+        max_group_size: [32, 1, 1],
+        max_workgroup_bytes: 0,
+        max_buffer_arguments: 3,
+    };
+    assert!(supports_pair(&info, true));
+    assert!(!supports_pair(&info, false));
+    info.max_group_size[0] = 31;
+    assert!(!supports_pair(&info, true));
+    info.max_group_size[0] = 32;
+    info.max_threads_per_group = 31;
+    assert!(!supports_pair(&info, true));
+    info.max_threads_per_group = 32;
+    info.max_buffer_arguments = 2;
+    assert!(!supports_pair(&info, true));
+}
+
+pub(super) struct CheckedRows;
+impl KernelSpec for CheckedRows {
+    type Op<'g> = CheckedMax;
+    type Context = Graph;
+    const PORT_LAYOUT: &'static [nxrt_ir::LayoutConstraint] = Rows::PORT_LAYOUT;
+    fn admits(&self, op: &CheckedMax, g: &Graph) -> bool {
+        cfg!(target_endian = "little")
+            && Rows.admits(
+                &AnyNonFinite {
+                    x: op.x,
+                    output: op.output,
+                },
+                g,
+            )
+            && g.try_value(op.index).is_some_and(|v| {
+                v.dtype() == DataType::Int64 && v.shape() == g.value(op.output).shape()
+            })
+            && tensor(g, op.index).is_ok_and(|t| t.shape()[2] <= 256)
+    }
+}
+
+pub(super) fn paired(g: &Graph, check: &AnyNonFinite) -> Option<(NodeId, CheckedMax)> {
+    let x = check.x;
+    g.consumers(x).iter().find_map(|&id| {
+        let node = g.node(id);
+        if node.op_type != "ArgMax" || !node.overload.is_empty() || node.has_runtime_artifact() {
+            return None;
+        }
+        let reduction = crate::arg_reduce::ArgReduction::parse(
+            node,
+            g.effective_opset(node)?,
+            &[logical_shape(g, x).ok()?],
+        )?;
+        let op = CheckedMax {
+            x,
+            output: check.output,
+            index: node.outputs()[0]?,
+        };
+        (reduction.first_row_max(&logical_shape(g, op.index).ok()?)
+            && CheckedRows.admits(&op, g)
+            && nxrt_ir::LayoutConstraint::Contiguous.accepts_ports(g, &op.into_node()))
+        .then_some((id, op))
+    })
+}
+
 pub(super) fn recognize(
     g: &Graph,
     m: &nxrt_ir::pattern::Match<'_>,

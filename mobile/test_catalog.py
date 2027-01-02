@@ -61,8 +61,15 @@ class Catalog(unittest.TestCase):
         view = doc["interfaces"]["encoder_decoder"]
         self.assertEqual(view["contract"], "pkg.nxrt.speech.encoder_decoder@1")
         profile = view["parameters"]
-        self.assertEqual(doc["interfaces"]["captions"]["parameters"]["segments"],
-                         json.loads((root / "nanoFeatures/utterances.json").read_text()))
+        captions = doc["interfaces"]["captions"]
+        self.assertEqual(captions["contract"], "pkg.nxrt.speech.utterances@1")
+        self.assertEqual(captions["programs"], view["programs"])
+        self.assertEqual(captions["parameters"]["recognizer"], "encoder_decoder")
+        segments = captions["parameters"]["segments"]
+        frontend = profile["frontend"]
+        self.assertEqual(segments["sample_rate"], frontend["sampling_rate"])
+        self.assertLessEqual(segments["maximum_samples"],
+                             frontend["sampling_rate"] * frontend["max_audio_clip_s"])
         self.assertEqual(set(doc["components"]), {"nanoEncoder", "nanoDecoder"})
         for name, role, index in [("nanoEncoder", "encode", 0), ("nanoDecoder", "decode", 2)]:
             self.assertEqual(doc["components"][name], {"graph": Path(pins[index]["filename"]).name})
@@ -108,25 +115,15 @@ class Catalog(unittest.TestCase):
         for path in CATALOG.glob("workflows/*/inference_metadata.json"):
             name = path.parent.name
             doc = json.loads(path.read_text())
-            if doc["schema_version"] == "v3":
-                program = doc["programs"][doc["default"]]
-                components = {key: value["graph"] for key, value in doc["components"].items()}
-                inputs, outputs = program["inputs"], program["outputs"]
-                for view in doc.get("interfaces", {}).values():
-                    if view.get("contract") == "pkg.nxrt.text.generate@1":
-                        params = view["parameters"]
-                        logits = doc["programs"][view["program"]]["outputs"][params["logits"]]
-                        self.assertEqual(params["vocab_size"], logits["shape"][-1], name)
-            else:
-                self.assertEqual(doc["schema_version"], "v2")
-                workflow = doc["pipeline"]["workflow"]
-                components = {key: value["implementation"]["artifact"]
-                              for key, value in workflow["components"].items()}
-                inputs = {key: port["contract"] for key, port in workflow["inputs"].items()}
-                outputs = {key: port["contract"] for key, port in workflow["outputs"].items()}
-                if "tokenizer" in doc.get("package", {}):
-                    vocab = doc["package"]["tokenizer"]["vocab_size"]
-                    self.assertEqual(vocab, outputs["logits"]["shape"][-1], name)
+            self.assertEqual(doc["schema_version"], "v3", path)
+            program = doc["programs"][doc["default"]]
+            components = {key: value["graph"] for key, value in doc["components"].items()}
+            inputs, outputs = program["inputs"], program["outputs"]
+            for view in doc.get("interfaces", {}).values():
+                if view.get("contract") == "pkg.nxrt.text.generate@1":
+                    params = view["parameters"]
+                    logits = doc["programs"][view["program"]]["outputs"][params["logits"]]
+                    self.assertEqual(params["vocab_size"], logits["shape"][-1], name)
             bundled = path.with_name("input.onnx.textproto")
             if bundled.exists():
                 self.assertEqual(components.pop("normalize"), bundled.name)

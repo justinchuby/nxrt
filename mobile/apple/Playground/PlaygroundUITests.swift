@@ -133,6 +133,7 @@ final class PlaygroundUITests: XCTestCase {
       let prediction = app.staticTexts["prediction"]
       XCTAssertTrue(prediction.waitForExistence(timeout: 8))
       XCTAssertEqual(prediction.label, "Prediction  1")
+      XCTAssertTrue(app.staticTexts["Top predictions"].exists)
     }
     app.buttons["digitDetails"].tap()
     app.buttons["Delete model"].tap()
@@ -749,6 +750,9 @@ extension PlaygroundUITests {
         chat.coordinate(withNormalizedOffset: CGVector(dx: 0.92, dy: 0.5)).tap()
         XCTAssertEqual(chat.value as? String, "0")
       }
+      let input = app.textFields["generationInput"]
+      input.tap()
+      input.typeText(run == 0 ? "hello" : "user hello assistant")
       if !generate.isHittable { app.swipeUp() }
       generate.tap()
       let output = app.staticTexts[run == 0 ? "turn-1" : "reply"]
@@ -1041,5 +1045,169 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 10), app.debugDescription)
     app.swipeDown()
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 10), app.debugDescription)
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testTensorWorkflow() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
+      return XCTFail(app.debugDescription)
+    }
+    func tap(_ label: String, up: Bool = true) throws {
+      let button = app.buttons[label]
+      for _ in 0..<7 {
+        if button.exists && button.isEnabled && button.isHittable { button.tap(); return }
+        if up { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
+      }
+      throw NSError(domain: "PlaygroundUITests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing " + label])
+    }
+    try tap("Add text generation example")
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 5))
+    app.buttons["Inspect model"].tap()
+    let label = "Tensor workflow · step · nxrt.tensor"
+    XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 6), app.debugDescription)
+    try tap(label)
+    try tap("Run tensor workflow")
+    let result = app.staticTexts["workflowResult"]
+    XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
+    XCTAssertTrue(result.label.contains("history [1, 2, 1]"))
+    XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
+    guard result.label.contains("logits [1, 1, 6]") else { return }
+    app.swipeDown()
+    try tap("Delete from Models", up: false)
+    XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 8))
+    app.swipeDown()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5), app.debugDescription)
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackagePhoto() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Vision fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the vision UI fixture first.")
+    func tap(_ name: String) {
+      let button = app.buttons[name]
+      for _ in 0..<6 {
+        if button.exists && button.isHittable && button.isEnabled { button.tap(); return }
+        app.swipeUp(velocity: .slow)
+      }
+      XCTFail("Missing " + name)
+    }
+    tap("Inspect model")
+    tap("Photo workflow · photo · pkg.nxrt.classification")
+    XCTAssertFalse(app.buttons["Photo workflow · tensor_only · pkg.nxrt.classification"].exists)
+    tap("Try sample photo")
+    let prediction = app.staticTexts["photoLabels"]
+    XCTAssertTrue(prediction.waitForExistence(timeout: 10))
+    XCTAssertTrue(prediction.label.contains("cat") || prediction.label.contains("tabby"), prediction.label)
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageSynthesis() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Voice fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the voice UI fixture first.")
+    app.buttons["modelLimit"].tap()
+    app.buttons["256 MiB"].tap()
+    app.buttons["Inspect model"].tap()
+    let voice = app.buttons["Speech synthesis · narrate"]
+    XCTAssertTrue(voice.waitForExistence(timeout: 10), app.debugDescription)
+    voice.tap()
+    let input = app.textFields["synthesisInput"]
+    XCTAssertTrue(input.waitForExistence(timeout: 5))
+    let run = app.buttons["Synthesize speech"]
+    if !run.exists { app.swipeUp() }
+    XCTAssertFalse(run.isEnabled)
+    input.tap()
+    input.typeText("Hello world")
+    XCTAssertTrue(app.staticTexts["synthesisLimit"].label.contains("11 / 24 UTF-8 bytes"))
+    run.tap()
+    let status = app.staticTexts["speechReady"]
+    XCTAssertTrue(status.waitForExistence(timeout: 45), app.debugDescription)
+    XCTAssertTrue(status.label.contains("16 kHz mono"))
+    XCTAssertTrue(app.buttons["Play speech"].exists)
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testMultipleGenerationViews() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Multiple views")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the multiple generation views fixture first.")
+    app.buttons["Inspect model"].tap()
+    let limit = app.buttons["Output limit · 6 tokens"]
+    if !limit.waitForExistence(timeout: 3) { app.swipeUp() }
+    XCTAssertTrue(limit.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertFalse(app.buttons["Generate up to 6 tokens"].isEnabled)
+    limit.tap()
+    app.buttons["2"].tap()
+    let input = app.textFields.matching(identifier: "generationInput").firstMatch
+    input.tap()
+    input.typeText("user hello assistant")
+    let run = app.buttons["Generate up to 2 tokens"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let output = app.staticTexts["reply"]
+    if !output.waitForExistence(timeout: 2) { app.swipeUp() }
+    XCTAssertTrue(output.waitForExistence(timeout: 5), app.debugDescription)
+    XCTAssertTrue(app.staticTexts["Finished · EOS"].exists)
+    let chat = app.switches["Use chat template"]
+    if !chat.exists { app.swipeUp() }
+    XCTAssertEqual(chat.value as? String, "1")
+  }
+}
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageEntailment() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Claim fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the claim fixture first.")
+    app.buttons["Inspect model"].tap()
+    let panel = app.buttons["Text entailment · verify"]
+    XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+    panel.tap()
+    let input = app.textFields["claimPremise"]
+    XCTAssertTrue(input.waitForExistence(timeout: 5))
+    if !app.buttons["Check claim"].exists { app.swipeUp() }
+    XCTAssertFalse(app.buttons["Check claim"].isEnabled)
+    XCTAssertTrue(app.staticTexts["claimLimits"].label.contains("64 UTF-8 bytes per text · 48 tokens"))
+    input.tap()
+    input.typeText("The dog is asleep.")
+    let claims = app.descendants(matching: .any)["claimCandidates"]
+    claims.tap()
+    claims.typeText("The dog is sleeping.")
+    let check = app.buttons["Check claim"]
+    if !check.isHittable { app.swipeUp() }
+    check.tap()
+    let result = app.staticTexts["claimResult"]
+    XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+    XCTAssertTrue(result.label.contains("Contradicts"))
+    claims.tap()
+    claims.typeText("\nThe dog is awake.")
+    let rank = app.buttons["Rank claims"]
+    XCTAssertTrue(rank.waitForExistence(timeout: 4))
+    if !rank.isHittable { app.swipeUp() }
+    rank.tap()
+    XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+    XCTAssertTrue(result.label.split(separator: "\n").first?.contains("sleeping") == true, result.label)
   }
 }

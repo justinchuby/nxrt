@@ -282,10 +282,10 @@ impl Discovery<'_> {
         }
 
         if subgroup && crate::drift::builder::supports_x(device_info, 32) {
-            let supports_128 = crate::drift::builder::supports_x(device_info, 128);
+            let grouped = fixed::StreamGeometry::supports_group(device_info);
             for node in graph.nodes().values() {
                 if let Some(fusion) = match_flat_stream_rms(graph, &self.layout.matcher, node)
-                    && (fusion.tokens == 1 || supports_128)
+                    && (fusion.tokens == 1 || grouped)
                     && !self.layout.skipped_views.contains(&node.id())
                     && !self.layout.skipped_views.contains(&fusion.norm)
                 {
@@ -304,7 +304,7 @@ impl Discovery<'_> {
             }
             // Fuse `StreamWriteback` with an immediately following `flat_grouped_rms`
             // consuming its updated 4-stream residual (`[1, 1, tokens, 4 * width]`, `width <= 2048`).
-            if supports_128 {
+            if grouped {
                 let mut matched_flats = Vec::new();
                 for (&flat_id, fusion) in &self.terminal.flat_norms {
                     if fusion.streams != 4 || fusion.width % 4 != 0 || fusion.width > 2048 {

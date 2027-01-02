@@ -57,6 +57,8 @@ Run from the repository root on macOS or Linux.
 mobile/android/build-aar.sh
 # With an attached arm64 device, also exercise the real JNI library.
 mobile/android/build-aar.sh :connectedCoreDebugAndroidTest
+# Verify v3 inspection and execution in the Workflow flavor.
+mobile/android/build-aar.sh --workflow :connectedWorkflowDebugAndroidTest
 ```
 
 The script builds the Native Rust static archive and then links it into

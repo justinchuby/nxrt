@@ -65,9 +65,8 @@ def check(args, root, rule, feeds, mid, output, nodes, init, dtype=T.FLOAT):
     if args.resize_matrix:
         suffix = f"-{T.DataType.Name(dtype)}-{output[-1]}-bias{int('b' in feeds)}"
     model = root / f"{rule}-{nodes[-1].op_type}{suffix}.onnx"
-    # export-precision: synthetic convolution probes pin the selected spatial dtype
     proto = h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
-    # export-precision: Synthetic operator checks preserve the explicitly selected test dtype.
+    # export-precision: synthetic convolution probes pin the selected spatial dtype
     save(proto, model)
     arrays = {}
     for name, shape in feeds.items():
@@ -130,11 +129,10 @@ def check_channels(args, root, rule, width, prefix, parts):
             return [h.make_tensor_value_info(k, T.FLOAT, v) for k, v in items.items()]
 
         graph = h.make_graph(ops, rule, ports(feeds), ports(outputs), init, value_info=ports(facts))
-        # export-precision: synthetic stateful convolution probes pin FP32
         return h.make_model(graph, opset_imports=[h.make_opsetid("", 29)], ir_version=10)
 
     path = root / f"{rule}-{width}-{int(prefix)}-{int(parts)}.onnx"
-    # export-precision: Synthetic operator checks preserve the explicitly selected test dtype.
+    # export-precision: synthetic stateful convolution probes pin FP32
     save(model(nodes), path)
     # Evaluate the recurrence independently with ordinary ONNX operations.
     init.extend(h.make_tensor(k, T.INT64, [1], [v]) for k, v in

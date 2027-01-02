@@ -66,7 +66,15 @@ pub(in super::super) fn compile_with_pages(
             == Some(std::ffi::OsStr::new("1"));
         let use_m4_flash = allow_m4_dense_f32
             && gbuilder.supports_tensor_ops()?
-            && M4KvSource::DenseF32.supports_prefill(queries, total_keys, depth, value_depth);
+            && M4KvSource::DenseF32
+                .prefill_slab(
+                    queries,
+                    total_keys,
+                    depth,
+                    value_depth,
+                    gbuilder.max_workgroup_bytes()?,
+                )
+                .is_some();
         let use_long_seq_flash = i64::from(queries) * i64::from(total_keys) >= 2_000_000;
         if (use_m4_flash || use_long_seq_flash) && gbuilder.supports_x_workgroup(128)? {
             let bind_g = |b: &mut crate::drift::builder::Builder, heads, seq, channels| {

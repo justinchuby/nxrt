@@ -3,6 +3,9 @@ package ai.nxrt
 import java.io.Closeable
 import java.io.File
 import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.asCoroutineDispatcher
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.withContext
 import org.json.JSONArray
@@ -68,9 +71,33 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (view.isNull("chat")) null else view.getBoolean("chat"))
         }
 
+    /** Interfaces accepting source RGB with package-defined geometry. */
+    enum class ImageTask { CLASSIFICATION, FOREGROUND }
+
+    /** Character rules are descriptive. The runtime validates and encodes text. */
+    data class SynthesisCapability(val alphabet: String, val separators: String, val lowercaseAscii: Boolean,
+                                   val maxUtf8Bytes: Long, val sampleRate: Long)
+
+    data class EntailmentCapability(val maxUtf8Bytes: Long, val maxTokens: Long)
+
     data class Descriptor(val entry: String?, val contract: String, val version: Int,
                           val status: String, val field: String?, val reason: String?, val execution: Execution,
-                          val tensors: TensorPorts?, val generation: Map<String, GenerationView>)
+                          val tensors: TensorPorts?, val generation: Map<String, GenerationView>,
+                          val imageTask: ImageTask? = null, val synthesis: SynthesisCapability? = null,
+                          val entailment: EntailmentCapability? = null)
+
+    /** A declared interface and its owning program. Preparation still validates the assets. */
+    data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
+
+    val generationChoices: List<GenerationChoice> get() = descriptors.flatMap { descriptor ->
+        if (descriptor.contract != "nxrt.tensor" || descriptor.tensors == null) emptyList()
+        else descriptor.generation.toSortedMap().mapNotNull { (name, view) ->
+            val rows = view.maxRows ?: return@mapNotNull null
+            if (view.status == "needs_preparation" && rows > 0)
+                GenerationChoice(descriptor.entry, name, view.chat == true, rows)
+            else null
+        }
+    }
 
     val descriptors: List<Descriptor>
     /** Declaration only. Prepare to verify weights and memory. */
@@ -97,11 +124,32 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 TensorPorts(ports(io.getJSONObject("inputs")), ports(io.getJSONObject("outputs")))
             } else null
+            val imageTask = if (version == 1 && status == "needs_preparation") {
+                val io = availability.optJSONObject("io")
+                when {
+                    contract == "pkg.nxrt.classification" && io != null &&
+                        !io.isNull("canvas") && !io.isNull("labels") -> ImageTask.CLASSIFICATION
+                    contract == "pkg.nxrt.foreground" && io != null &&
+                        !io.isNull("geometry") -> ImageTask.FOREGROUND
+                    else -> null
+                }
+            } else null
+            val entailment = if (contract == "pkg.nxrt.text.entailment" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                EntailmentCapability(io.getLong("max_utf8_bytes"), io.getLong("max_tokens"))
+            } else null
+            val synthesis = if (contract == "pkg.nxrt.synthesis.characters" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                SynthesisCapability(io.getString("alphabet"), io.getString("separators"),
+                    io.getBoolean("lowercase_ascii"), io.getLong("max_utf8_bytes"), io.getLong("sample_rate"))
+            } else null
             Descriptor(if (d.isNull("entry")) null else d.getString("entry"),
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty())
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment)
         }
         transducer = descriptors.indexOfFirst {
             it.contract == "pkg.nxrt.speech.transducer" && it.version == 1 && it.status == "needs_preparation"
@@ -124,6 +172,22 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         suspend fun checkTextGeneration(file: File) = withContext(kotlinx.coroutines.Dispatchers.IO) {
             nativeBinding(ModelNative).checkTextGeneration(file.absolutePath.utf8("Model path"))
         }
+
+        /**
+         * Inspect, prepare, collect streams and close on a dedicated worker, including cancellation.
+         * Keep model calls in this block on its dispatcher. Only pass detached values to the UI.
+         */
+        suspend fun <T> withInspected(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
+                                      placement: PlacementPolicy = PlacementPolicy.Automatic,
+                                      disabledDrivers: Set<String> = emptySet(), block: suspend (Model) -> T): T =
+            workflowExecutor().asCoroutineDispatcher().use { worker ->
+                withContext(worker) {
+                    inspect(path, maxLoadBytes, admission, placement, disabledDrivers).use { model ->
+                        ensureActive()
+                        block(model)
+                    }
+                }
+            }
 
         fun inspect(path: String, maxLoadBytes: Long? = null, admission: ConcurrencyLimiter? = null,
                     placement: PlacementPolicy = PlacementPolicy.Automatic,
@@ -211,15 +275,17 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return PublicationModel(::live)
     }
 
-    fun prepareEntailment() = EntailmentModel(prepareTensors(contract = "pkg.nxrt.text.entailment"))
+    fun prepareEntailment(entry: String? = null) = EntailmentModel(prepareTensors(entry = entry, contract = "pkg.nxrt.text.entailment"))
 
     fun prepareCTC() = CTCModel(prepareTensors(contract = "pkg.nxrt.speech.ctc"))
 
-    fun prepareSynthesis() = Synthesizer(prepareTensors(contract = "pkg.nxrt.synthesis.characters"))
+    fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
 
-    fun prepareForeground() = ForegroundModel(prepareTensors(contract = "pkg.nxrt.foreground"))
+    fun prepareForeground(entry: String? = null) = ForegroundModel(prepareTensors(entry = entry, contract = "pkg.nxrt.foreground"))
 
-    fun prepareClassifier() = ClassificationModel(prepareTensors(contract = "pkg.nxrt.classification"))
+    fun prepareSeededNormal() = SeededNormalModel(prepareTensors(contract = "pkg.nxrt.seeded_normal"))
+
+    fun prepareClassifier(entry: String? = null) = ClassificationModel(prepareTensors(entry = entry, contract = "pkg.nxrt.classification"))
 
     fun prepareTensors(entry: String? = null, contract: String = "nxrt.tensor", version: Int = 1): TensorModel {
         require(version > 0 && contract.isNotEmpty()) { "Provide a contract ID and positive version." }
@@ -319,11 +385,19 @@ class Classification internal constructor(val indices: LongArray, val probabilit
 
 class ClassifiedImage internal constructor(val canvas: Tensor, val labels: List<String>, val ranking: Classification)
 
+class SeededNormalModel internal constructor(private val tensors: TensorModel) {
+    /** Replay a sample using a seed in 1..2147483646. */
+    fun sample(seed: Long): Tensor {
+        val input = Tensor.longs(longArrayOf(1), longArrayOf(seed))
+        return tensors.run(mapOf("seed" to input), listOf("sample")).getValue("sample")
+    }
+}
+
 class ClassificationModel internal constructor(private val tensors: TensorModel) {
     /** Classify packed sRGB8 [1,H,W,3] with declared geometry and display labels. */
     fun classifyImage(rgb: Tensor): ClassifiedImage {
         val result = tensors.run(mapOf("input" to rgb), listOf("indices", "probabilities", "labels", "canvas"))
-        val ranking = decode(result)
+        val ranking = decodeRanking(result)
         val names = result.getValue("labels").data.decodeToString(throwOnInvalidSequence = true).split('\n')
         check(names.size == ranking.indices.size) { "Expected one label per ranked class." }
         return ClassifiedImage(result.getValue("canvas"), names, ranking)
@@ -331,17 +405,17 @@ class ClassificationModel internal constructor(private val tensors: TensorModel)
 
     fun classify(input: Tensor): Classification {
         val result = tensors.run(mapOf("input" to input), listOf("indices", "probabilities"))
-        return decode(result)
+        return decodeRanking(result)
     }
+}
 
-    private fun decode(result: Map<String, Tensor>): Classification {
-        val indices = result.getValue("indices").toLongArray()
-        val probabilities = result.getValue("probabilities").toFloatArray()
-        check(indices.isNotEmpty() && indices.size == probabilities.size) {
-            "Incomplete classification ranking. Check the native SDK version."
-        }
-        return Classification(indices, probabilities)
+private fun decodeRanking(result: Map<String, Tensor>): Classification {
+    val indices = result.getValue("indices").toLongArray()
+    val probabilities = result.getValue("probabilities").toFloatArray()
+    check(indices.isNotEmpty() && indices.size == probabilities.size) {
+        "Incomplete classification ranking. Check the native SDK version."
     }
+    return Classification(indices, probabilities)
 }
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
@@ -467,6 +541,20 @@ class PreviewModel internal constructor(private val live: () -> Long) {
 data class Entailment(val entailmentLogit: Float, val entailment: Float, val neutral: Float, val contradiction: Float)
 
 class EntailmentModel internal constructor(private val tensors: TensorModel) {
+    /** Relative weights across alternatives. Indices refer to the original hypotheses. */
+    suspend fun rank(premise: String, hypotheses: List<String>): Classification {
+        require(hypotheses.isNotEmpty()) { "Provide at least one hypothesis to rank." }
+        val context = currentCoroutineContext()
+        val logits = FloatArray(hypotheses.size)
+        for ((i, hypothesis) in hypotheses.withIndex()) {
+            context.ensureActive()
+            logits[i] = compare(premise, hypothesis).entailmentLogit
+        }
+        context.ensureActive()
+        val input = Tensor.floats(longArrayOf(logits.size.toLong()), logits)
+        return decodeRanking(tensors.run(mapOf("entailment_logits" to input), listOf("indices", "probabilities")))
+    }
+
     fun compare(premise: String, hypothesis: String): Entailment {
         fun text(value: String): Tensor {
             val bytes = value.encodeToByteArray(throwOnInvalidSequence = true)

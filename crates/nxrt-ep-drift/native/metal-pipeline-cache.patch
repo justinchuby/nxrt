@@ -662,12 +662,25 @@
    if (@available(macOS 15.0, iOS 18.0, tvOS 18.0, *)) {
      if (version == MTLLanguageVersion3_2) {
        return MetalLanguageVersion::kMetal3_2;
-@@ -268,9 +301,951 @@
-     }
-   }
- #endif
-+  if (std::getenv("NXRT_DRIFT_METAL_DISABLE_TENSOR") == nullptr &&
-+      static_cast<NSUInteger>(max_supported_version) < (4u << 16)) {
+@@ -258,19 +291,951 @@
+-#if __MAC_OS_X_VERSION_MAX_ALLOWED >= 260000 || __IPHONE_OS_VERSION_MAX_ALLOWED >= 260000 || \
+-    __TV_OS_VERSION_MAX_ALLOWED >= 260000
+-  if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
+-    // MTLGPUFamilyMetal4 is not available sometimes? Fails to build with this options:
+-    // --config=ios_sim_arm64 --config=apple_xcode_compile --compilation_mode=opt
+-    // --xcode_version=26.0.1
+-    // MTLGPUFamilyMetal4 API_AVAILABLE(macos(26.0), ios(26.0)) = 5002,
+-    MTLGPUFamily family_v4 = static_cast<MTLGPUFamily>(5002);
+-    if ([device supportsFamily:family_v4]) {
+-      max_supported_version = MTLLanguageVersion4_0;
+-    }
+-  }
+-#endif
++  // Drift advertises tensor operations from this version. Require a real
++  // pipeline on every SDK and retain the best earlier version on failure.
++  if (std::getenv("NXRT_DRIFT_METAL_DISABLE_TENSOR") != nullptr)
++    return max_supported_version;
++  if (@available(macOS 26.0, iOS 26.0, tvOS 26.0, *)) {
 +    static std::mutex probe_mutex;
 +    static std::unordered_map<uint64_t, bool> probe_cache;
 +    const uint64_t dev_id = device.registryID;

@@ -129,6 +129,10 @@ class PlaygroundTest {
                 for ((ticket, team) in listOf(billingTicket to "Billing", "My computer crashes when I open the app." to "Technical")) {
                     val lines = decision.analyze(root, host, ticket, "The customer wants a refund.")
                     assertEquals("Suggested team · $team", lines.first())
+                    assertTrue(lines[1].startsWith("$team "))
+                    assertEquals(3, lines[1].split(" · ").size)
+                    val changed = decision.analyze(root, host, ticket, "The customer is happy.")
+                    assertEquals(lines.take(2), changed.take(2))
                 }
                 val error = runCatching { decision.analyze(root, host, "word ".repeat(128), "test") }.exceptionOrNull()
                 assertTrue(error.toString(), error?.message?.contains("128") == true)
@@ -259,16 +263,107 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun packagePhoto() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("visionUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Vision fixture", substring = true)
+        tap("Inspect model")
+        tap("Photo workflow · photo · pkg.nxrt.classification")
+        ui.onNodeWithText("Photo workflow · tensor_only · pkg.nxrt.classification").assertDoesNotExist()
+        tap("Try sample photo")
+        ui.waitUntil(10000) {
+            val cat = hasText("cat", substring = true) or hasText("tabby", substring = true)
+            ui.onAllNodes(hasTestTag("photoLabels") and cat).fetchSemanticsNodes().isNotEmpty()
+        }
+    }
+
+    @Test fun packageVision() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("vision") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "vision-fixtures")
+        val photo = runBlocking { context.photo(null, lab = false) }
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
+            for (name in listOf("mobilenet", "u2netp")) {
+                val path = File(root, "$name.nxrtpackage")
+                val item = ai.nxrt.Model.inspect(path.absolutePath, 20000000L, host).use { model ->
+                    if (name == "mobilenet") {
+                        val raw = model.descriptors.single { it.entry == "tensor_only" }
+                        assertEquals("needs_preparation", raw.status)
+                        assertNull(raw.imageTask)
+                    }
+                    model.descriptors.single { it.imageTask != null }
+                }
+                assertEquals("photo", item.entry)
+                val source = VisionSource.Package({ path }, item.entry, 20000000L)
+                when (checkNotNull(item.imageTask)) {
+                    ai.nxrt.Model.ImageTask.CLASSIFICATION -> context.withClassifier(source, host) {
+                        assertEquals("mobilenet", name)
+                        val (preview, prediction) = it.predict(photo)
+                        assertEquals(224, preview.width)
+                        check("cat" in prediction.subject || prediction.subject == "tabby") { prediction.labels }
+                    }
+                    ai.nxrt.Model.ImageTask.FOREGROUND -> {
+                        assertEquals("u2netp", name)
+                        val result = runBlocking { segment(photo, source, host) }
+                        assertEquals(320, result.mask.width)
+                        assertTrue(result.percent in 1..99)
+                    }
+                }
+            }
+        }
+    }
+
     @Test fun packageSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
         val file = File(context.cacheDir, "speech.nxrtpackage")
         val limit = 1024L * 1024 * 1024
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
-            ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
+            val capability = ai.nxrt.Model.inspect(file.absolutePath, limit, host).use { model ->
                 check(model.speech?.sampleRate == 16000)
+                checkNotNull(model.speech)
             }
-            val text = runBlocking { context.transcribePackage(file, null, host, limit) }
+            val plain = runBlocking { context.transcribePackage(file, null, host, limit) }
+            check(plain.contains("brother", ignoreCase = true) && " s]" !in plain) { plain }
+            val text = runBlocking {
+                context.transcribePackage(file, null, host, limit, language = "en", mode = capability.defaultMode, timing = true)
+            }
+            check(" s]" in text) { text }
+            runBlocking {
+                val samples = context.waveform(null).toFloatArray()
+                var cursor = 0
+                val packets = captureBlocks { buffer, offset, size ->
+                    val n = minOf(size, 417, samples.size - cursor)
+                    samples.copyInto(buffer, offset, cursor, cursor + n)
+                    cursor += n
+                    n
+                }.captionQueue(128)
+                var recent = ""
+                val result = recognizePackage(file, host, limit, "en", null, true, packets) { recent = it }
+                assertEquals(text, recent)
+                assertEquals(text, result)
+
+                // Hold the source open until a complete window has reached the UI.
+                val published = kotlinx.coroutines.CompletableDeferred<Unit>()
+                val live = kotlinx.coroutines.flow.flow {
+                    emit(samples)
+                    var remaining = capability.windowSamples - samples.size
+                    while (remaining > 0) {
+                        val n = minOf(1600, remaining)
+                        emit(FloatArray(n))
+                        remaining -= n
+                    }
+                    kotlinx.coroutines.withTimeout(60000) { published.await() }
+                    emit(samples)
+                }
+                var windows = 0
+                recognizePackage(file, host, limit, "en", null, false, live) {
+                    assertTrue(it.contains("brother", ignoreCase = true))
+                    windows++
+                    published.complete(Unit)
+                }
+                assertEquals(2, windows)
+            }
             check(text.contains("brother", ignoreCase = true)) { text }
         }
     }
@@ -480,6 +575,7 @@ class PlaygroundTest {
             canvas.assert(SemanticsMatcher.expectValue(SemanticsProperties.StateDescription, "Drawing present"))
             ui.onNodeWithText("Recognize").performScrollTo().performClick()
             waitForText("Prediction  1")
+            waitForText("Top predictions")
         }
         ui.onNodeWithText("Delete model").performScrollTo().performClick()
         waitForText(download)
@@ -532,6 +628,52 @@ class PlaygroundTest {
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
         if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
         removeExample(download)
+    }
+
+    @Test fun packageEntailment() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("claimUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Claim fixture", substring = true)
+        tap("Inspect model")
+        tap("Text entailment · verify")
+        waitForText("64 UTF-8 bytes per text · 48 tokens", substring = true)
+        val input = ui.onNodeWithTag("claimPremise")
+        val claims = ui.onNodeWithTag("claimCandidates")
+        val check = ui.onNodeWithText("Check claim")
+        check.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("语".repeat(22))
+        claims.performScrollTo().performTextReplacement("The dog is sleeping.")
+        check.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("The dog is asleep.")
+        tap("Check claim")
+        waitForText("Contradicts", 30000, substring = true)
+        claims.performScrollTo().performTextReplacement("The dog is sleeping.\nThe dog is awake.")
+        ui.onNodeWithTag("claimResult").assertDoesNotExist()
+        tap("Rank claims")
+        ui.waitUntil(30000) { ui.onAllNodesWithTag("claimResult").fetchSemanticsNodes().isNotEmpty() }
+        val result = ui.onNodeWithTag("claimResult").fetchSemanticsNode().config[SemanticsProperties.Text].single().text
+        assertTrue(result, result.lines().first().contains("sleeping") && result.lines().last().contains("awake"))
+    }
+
+    @Test fun packageSynthesis() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("voiceUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Voice fixture", substring = true)
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("256 MiB").performClick()
+        tap("Inspect model")
+        tap("Speech synthesis · narrate")
+        val input = ui.onNodeWithTag("synthesisInput")
+        val run = ui.onNodeWithText("Synthesize speech")
+        run.assertIsNotEnabled()
+        input.performScrollTo().performTextReplacement("语".repeat(9))
+        waitForText("27 / 24 UTF-8 bytes", substring = true)
+        run.assertIsNotEnabled()
+        input.performTextReplacement("Hello world")
+        waitForText("11 / 24 UTF-8 bytes", substring = true)
+        tap("Synthesize speech")
+        waitForText("16 kHz mono", 45000, substring = true)
+        ui.onNodeWithText("Play speech").assertExists()
     }
 
     @Test fun synthesis() {
@@ -930,6 +1072,77 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun tensorWorkflow() {
+        ui.onNodeWithText("Models").performClick()
+        val add = "Add text generation example"
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText(add).fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText(add).performScrollTo().performClick()
+        waitForText("Inspect model")
+        ui.onNodeWithText("Generate up to 128 tokens").assertDoesNotExist()
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Text workflow declared · execution untested")
+        tap("Tensor workflow · step · nxrt.tensor")
+        tap("Run tensor workflow")
+        waitForText("history [1, 2, 1]", substring = true)
+        ui.onNodeWithTag("workflowResult").assertTextContains("logits [1, 1, 6]", substring = true)
+        removeExample(add)
+    }
+
+    @Test fun scopedGenerationCancellation() = runBlocking {
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File.createTempFile("scoped", ".nxrtpackage", context.cacheDir)
+        try {
+            context.assets.open("chat.nxrtpackage").use { input -> file.outputStream().use { input.copyTo(it) } }
+            lateinit var cancelled: ai.nxrt.Model
+            var received = false
+            val job = launch {
+                ai.nxrt.Model.withInspected(file.absolutePath) { model ->
+                    cancelled = model
+                    val choice = model.generationChoices.single()
+                    val program = model.prepareTensors(entry = choice.program)
+                    program.tokens("user hello assistant", choice.name, 3, 2).collect {
+                        received = true
+                        cancel()
+                        kotlinx.coroutines.yield()
+                    }
+                }
+            }
+            job.join()
+            assertTrue(received && job.isCancelled)
+            cancelled.awaitClosed()
+            ai.nxrt.Model.withInspected(file.absolutePath) { model ->
+                val choice = model.generationChoices.single()
+                val program = model.prepareTensors(entry = choice.program)
+                val ids = mutableListOf<Long>()
+                program.tokens("user hello assistant", choice.name, 3, 2).collect { ids += it.token }
+                assertEquals(listOf(4L, 5L), ids)
+            }
+        } finally {
+            file.delete()
+        }
+    }
+
+    @Test fun multipleGenerationViews() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("multiText") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Multiple views", substring = true)
+        tap("Inspect model")
+        waitForText("Text generation · complete")
+        ui.onNodeWithText("Text generation · reply").assertExists()
+        ui.onNodeWithText("Use chat template").assertIsOn()
+        ui.onNodeWithText("Generate up to 6 tokens").assertIsNotEnabled()
+        tap("Output limit · 6 tokens")
+        ui.onNodeWithText("2").performClick()
+        ui.onAllNodesWithTag("generation-input")[0].performScrollTo().performTextReplacement("user hello assistant")
+        tap("Generate up to 2 tokens")
+        waitForText("Finished · EOS")
+        ui.onNodeWithTag("generation-output").assertTextEquals("reply")
+    }
+
     @Test fun packagedGeneration() {
         ui.onNodeWithText("Models").performClick()
         val add = "Add text generation example"
@@ -949,7 +1162,11 @@ class PlaygroundTest {
             val ready = hasText("Generate up to 128 tokens") and isEnabled()
             ui.waitUntil(10000) { ui.onAllNodes(ready).fetchSemanticsNodes().size == 1 }
             ui.onNode(ready).performScrollTo().performClick()
-            waitForText("Finished · EOS")
+            ui.waitUntil(30000) {
+                ui.onAllNodes(hasTestTag("generation-status") and !hasText("Loading decoder…") and
+                    !hasText("Generating…")).fetchSemanticsNodes().isNotEmpty()
+            }
+            ui.onNodeWithTag("generation-status").assertTextEquals("Finished · EOS")
             ui.onNodeWithTag(tag).assertTextEquals(expected)
             ui.waitUntil(10000) {
                 ui.onAllNodesWithText("$tokens token events", substring = true).fetchSemanticsNodes().isNotEmpty()
@@ -958,6 +1175,8 @@ class PlaygroundTest {
             ui.waitUntil(10000) { ui.onAllNodes(hasTestTag("generation-input") and isEnabled()).fetchSemanticsNodes().size == 1 }
         }
         val input = ui.onNodeWithTag("generation-input")
+        ui.onNodeWithText("Text generation · reply").assertExists()
+        input.performScrollTo().performTextReplacement("hello")
         generate("turn-1", "reply", 2)
         input.performScrollTo().performTextReplacement("hello hello")
         input.assertTextContains("hello hello")
@@ -970,7 +1189,7 @@ class PlaygroundTest {
         chat.performScrollTo().performClick()
         chat.assertIsOff()
         ui.onNodeWithTag("turn-1").assertDoesNotExist()
-        ui.onNodeWithText("user hello assistant").assertExists()
+        input.performScrollTo().performTextReplacement("user hello assistant")
         generate("generation-output", "reply", 2)
         removeExample(add)
     }

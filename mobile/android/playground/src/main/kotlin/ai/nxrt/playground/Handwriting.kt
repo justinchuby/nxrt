@@ -22,7 +22,7 @@ import androidx.compose.ui.semantics.*
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
-import kotlin.math.abs
+import ai.nxrt.Classification
 import kotlin.math.ceil
 import kotlin.math.floor
 import kotlinx.coroutines.*
@@ -38,7 +38,7 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
     var model by remember { mutableStateOf<DigitModel?>(null) }
     var ready by remember { mutableStateOf(false) }
     var message by remember { mutableStateOf<String?>(null) }
-    var prediction by remember { mutableStateOf<DigitResult?>(null) }
+    var prediction by remember { mutableStateOf<Classification?>(null) }
     var task by remember { mutableStateOf<Job?>(null) }
 
     StopWork(lifecycle) { task?.cancel() }
@@ -181,30 +181,23 @@ internal fun Handwriting(lifecycle: androidx.lifecycle.Lifecycle) {
 }
 
 @Composable
-private fun ResultCard(result: DigitResult) {
+private fun ResultCard(result: Classification) {
     val colors = MaterialTheme.colorScheme
-    val peak = result.scores.maxOf { abs(it) }.coerceAtLeast(Float.MIN_VALUE)
     Surface(shape = RoundedCornerShape(20.dp), color = colors.primaryContainer) {
         Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-            Text("Prediction  ${result.winner}", Modifier.semantics {
+            Text("Prediction  ${result.indices.first()}", Modifier.semantics {
                 liveRegion = LiveRegionMode.Polite
                 heading()
             }, style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
-            Text("Top model scores", style = MaterialTheme.typography.labelMedium)
-            for (index in result.scores.indices.sortedByDescending { result.scores[it] }.take(3)) {
-                val score = result.scores[index]
+            Text("Top predictions", style = MaterialTheme.typography.labelMedium)
+            for (rank in result.indices.indices.take(3)) {
+                val probability = result.probabilities[rank]
                 Row(Modifier.fillMaxWidth().semantics(mergeDescendants = true) {},
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                    Text(index.toString(), fontWeight = FontWeight.Bold)
-                    Canvas(Modifier.weight(1f).height(16.dp)) {
-                        val x = center.x * (1 + score / peak)
-                        drawLine(colors.onPrimaryContainer.copy(alpha = 0.15f), Offset(0f, center.y),
-                            Offset(size.width, center.y), 6.dp.toPx(), StrokeCap.Round)
-                        drawLine(colors.primary, center, Offset(x, center.y), 6.dp.toPx(), StrokeCap.Round)
-                        drawLine(colors.onPrimaryContainer, Offset(center.x, 0f), Offset(center.x, size.height), 1.dp.toPx())
-                    }
-                    Text("%.2f".format(score), Modifier.widthIn(min = 54.dp), textAlign = TextAlign.End)
+                    Text(result.indices[rank].toString(), fontWeight = FontWeight.Bold)
+                    LinearProgressIndicator(progress = { probability }, modifier = Modifier.weight(1f))
+                    Text("%.1f%%".format(probability * 100), Modifier.widthIn(min = 54.dp), textAlign = TextAlign.End)
                 }
             }
         }

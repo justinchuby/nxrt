@@ -102,6 +102,10 @@ final class DownloadTests: XCTestCase {
     for (ticket, team) in [(billingTicket, "Billing"), ("My computer crashes when I open the app.", "Technical")] {
       let lines = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer wants a refund.")
       XCTAssertEqual(lines.first, "Suggested team · " + team)
+      XCTAssertTrue(lines[1].hasPrefix(team + " "))
+      XCTAssertEqual(lines[1].components(separatedBy: " · ").count, 3)
+      let changed = try await decision.analyze(root: root, admission: host, ticket: ticket, claim: "The customer is happy.")
+      XCTAssertEqual(Array(changed.prefix(2)), Array(lines.prefix(2)))
     }
     do {
       _ = try await decision.analyze(root: root, admission: host, ticket: String(repeating: "word ", count: 128), claim: "test")
@@ -278,6 +282,60 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testPackageVision() async throws {
+    let root = URL.cachesDirectory.appendingPathComponent("vision-fixtures")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path))
+    let photo = try await Photo.source(nil)
+    let host = try ConcurrencyLimiter(limit: 1)
+    for name in ["mobilenet", "u2netp"] {
+      let path = root.appendingPathComponent(name + ".nxrtpackage")
+      let owner = try await Model.inspect(path, maxLoadBytes: 20000000, admission: host)
+      let images = owner.descriptors.filter { $0.imageTask != nil }
+      await owner.close()
+      if name == "mobilenet" {
+        let raw = try XCTUnwrap(owner.descriptors.first { $0.entry == "tensor_only" })
+        XCTAssertEqual(raw.availability.status, "needs_preparation")
+        XCTAssertNil(raw.imageTask)
+      }
+      XCTAssertEqual(images.count, 1)
+      let item = try XCTUnwrap(images.first)
+      XCTAssertEqual(item.entry, "photo")
+      let source = VisionSource.package({ path }, entry: item.entry, limit: 20000000)
+      switch try XCTUnwrap(item.imageTask) {
+      case .classification:
+        XCTAssertEqual(name, "mobilenet")
+        try await source.withClassifier(admission: host) { classifier in
+          let result = try await classifier.classify(photo)
+          XCTAssertEqual(result.preview.width, 224)
+          XCTAssertTrue(result.subject.contains("cat") || result.subject == "tabby", result.labels)
+        }
+      case .foreground:
+        XCTAssertEqual(name, "u2netp")
+        let result = try await SegmentPhoto.predict(nil, source: source, admission: host)
+        XCTAssertEqual(result.images.map { $0.width }, [320, 320, 320])
+        XCTAssertTrue((1...99).contains(result.percent))
+      }
+    }
+  }
+
+  @MainActor
+  func testPackageSpeechWindows() throws {
+    func accepted(_ rate: Int, _ window: Int) throws -> Bool {
+      let json = """
+      {"sample_rate":\(rate),"window_samples":\(window),"overlap_samples":0,
+       "languages":[],"modes":[],"default_mode":"default"}
+      """
+      return PackageSpeech.supports(try JSONDecoder().decode(SpeechCapability.self, from: Data(json.utf8)))
+    }
+    XCTAssertTrue(try accepted(8000, 480000))
+    XCTAssertFalse(try accepted(8000, 480001))
+    XCTAssertTrue(try accepted(48000, 960000))
+    XCTAssertFalse(try accepted(48000, 960001))
+    XCTAssertFalse(try accepted(192001, 64000))
+    XCTAssertFalse(try accepted(16000, 0))
+  }
+
+  @MainActor
   func testPackageSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
@@ -287,8 +345,51 @@ final class DownloadTests: XCTestCase {
     let capability = inspected.speech
     await inspected.close()
     XCTAssertEqual(capability?.sampleRate, 16000)
-    let text = try await PackageSpeech.transcribe(path, audio: Speech.resource("brother.wav"), admission: host, limit: limit)
+    let audio = try Speech.resource("brother.wav")
+    let plain = try await PackageSpeech.transcribe(path, audio: audio, admission: host, limit: limit)
+    XCTAssertTrue(plain.localizedCaseInsensitiveContains("brother"), plain)
+    XCTAssertFalse(plain.contains(" s]"))
+    let text = try await PackageSpeech.transcribe(path, audio: audio, admission: host, limit: limit,
+                                                   language: "en", mode: capability?.defaultMode, timing: true)
+    XCTAssertTrue(text.contains(" s]"), text)
+    var recent = ""
+    try await PackageSpeech.stream(path, admission: host, limit: limit, language: "en", mode: nil,
+                                   timing: true, sample: Speech.waveform(audio).floats(),
+                                   ready: { _ in }, update: { recent = $0 })
+    XCTAssertEqual(recent, text)
     XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
+
+    // Keep input open until the first complete window is published.
+    let samples = try Speech.waveform(audio).floats()
+    let profile = try XCTUnwrap(capability)
+    let (packets, writer) = SpeechStream.Blocks.makeStream()
+    writer.yield(samples)
+    for start in stride(from: samples.count, to: profile.windowSamples, by: 1600) {
+      writer.yield(Array(repeating: 0, count: min(1600, profile.windowSamples - start)))
+    }
+    let timeout = Task {
+      try await Task.sleep(for: .seconds(60))
+      writer.finish(throwing: LabError("No caption while the input was open."))
+    }
+    defer { timeout.cancel(); writer.finish() }
+    let owner = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    var windows = 0
+    do {
+      _ = try await PackageSpeech.recognize(owner.prepareSpeech(), profile, packets, rate: 16000,
+                                            language: "en", mode: nil, timing: false) { value in
+        XCTAssertTrue(value.localizedCaseInsensitiveContains("brother"), value)
+        windows += 1
+        if windows == 1 {
+          writer.yield(samples)
+          writer.finish()
+        }
+      }
+    } catch {
+      await owner.close()
+      throw error
+    }
+    await owner.close()
+    XCTAssertEqual(windows, 2)
   }
   #endif
 

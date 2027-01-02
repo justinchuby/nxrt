@@ -2104,3 +2104,375 @@ With the original BF16 draft on the final build, greedy measured
 535.14 ms total. That prompt produced the same tokens, publication
 sizes and acceptance counts as the Q8_0 head. This comparison does
 not establish equivalence for other prompts.
+
+### Where the BF16 draft spends GPU time
+
+On M5 Ultra with Drift Metal at `ed4f8edbf`, repeat the
+[separate GPU timing check](qwen4-sampling.md#separate-gpu-timing-check)
+with the original BF16 sidecar and Q4_K_M target. For attribution only,
+set `NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=1` and take the median
+of each zero-based dispatch in the 77-node graph across all 104 calls,
+including warmup. The diagnostic backend also logged kernel input
+extents. Individual command buffers change scheduling and introduce
+overhead. Use the adaptive run below for whole-call timing.
+
+| Dispatch | Operation | Isolated median µs |
+| --- | --- | ---: |
+| 69 | Vocabulary projection | 888 |
+| 23 | Projection with 8,388,608 packed words | 35 |
+| 49, 51, 58 | Routed expert projections | 20, 19, 19 |
+
+The vocabulary matrix spans 248,320 × 2,048 × 2 bytes, or 254,279,680
+32-bit words. This matches BF16 storage. Reading the matrix once per
+call implies 1.15 TB/s of logical weight traffic at the measured time.
+This calculation does not measure DRAM traffic. The
+[Q8_0 head experiment](qwen4-sampling.md#quantize-only-the-draft-output-projection)
+changes the draft weights and can change acceptance.
+
+Unset the range override. Each row changes one part of the control.
+Use 96 warm single-token draft calls per build.
+
+| Build | Dispatches | Median ms | p95 ms |
+| --- | ---: | ---: | ---: |
+| Control | 77 | 1.313 | 1.349 |
+| Reuse local TopK bounds across reshapes for dense experts | 73 | 1.320 | 1.376 |
+| Two independent subgroups per routed BF16 workgroup | 77 | 1.312 | 1.340 |
+| Two instead of four subgroups per wide unsplit half GEMV | 77 | 1.311 | 1.345 |
+
+The bounds experiment let dense projections read the low INT64 word
+directly when a local TopK proved every ID in range. Dispatches 48,
+50 and 55 in the control all read the same routes. With timing off,
+repeat the preceding 96-token greedy MTP protocol in control, prototype,
+control order. Median rates were 194.04, 179.15 and 192.04 tok/s with
+BF16 and 211.89, 214.43 and 214.56 tok/s with the Q8_0 head. Within
+each triple, tokens, publication sizes and counters matched. The BF16
+slowdown in one process needs replication before attributing it to the
+change. None of the three experiments established a consistent gain.
+Keep the existing kernels and route validation.
+
+### Stream projection scratch and replay
+
+Use the M5 Ultra, Q4_K_M target and
+[96-token ordinary protocol](qwen4-sampling.md#reproduce-the-comparison)
+with a two-token device loop and the Metal backend from `8f5ef8133`.
+A four-stream projection with 256 inputs can cache 64 transformed FP32
+vectors alongside four stream sums. The cache costs 1,024 bytes and
+one workgroup barrier. The sums occupy another 64 bytes. Recomputing
+the input pair in registers removes that first barrier but repeats
+the activation in each subgroup.
+
+| Greedy experiment in run order | Median tok/s | Interquartile range |
+| --- | ---: | ---: |
+| Control | 160.51 | 160.20–160.73 |
+| Unroll the mixed projection Q8_0 loop by two | 159.69 | 159.18–160.38 |
+| Recompute the half projection inputs | 161.93 | 161.40–162.09 |
+| Control | 160.97 | 160.89–161.02 |
+| Recompute the half projection inputs | 155.70 | 155.08–157.18 |
+| Control | 159.91 | 156.65–161.05 |
+
+Keep caching where it fits. With resource checks in place, the
+ordinary greedy run measured 161.12 tok/s (IQR 160.46–161.47).
+Thinking and non-thinking measured 153.54 and 151.23 tok/s over
+seeds 42–53. All 24 sampled outputs matched the earlier two-subgroup
+mixed projection run on token IDs, publication sizes and counters.
+These measurements preceded the separate replay fallback and used
+the full device budget. They do not establish a speedup.
+
+To exercise smaller budgets, run the Metal replay suite with
+`fusion-ablation`. The stream fixtures constrain the advertised
+threadgroup storage on a real GPU. They compare the cached and
+uncached paths with an exposed gate and reload the same graph with
+zero available scratch. This tests resource selection independently
+of chip generation.
+
+### Paired routing workgroup experiment
+
+On M5 Ultra at `eeff6b3cf` use the
+[paired plugin comparison](qwen4-sampling.md#reproduce-the-comparison)
+for ordinary decoding with a device loop limit of two, Q4_K_M and 96
+output tokens. Use 12 greedy rounds and seeds 42–53 for each chat
+profile. Keep both engines loaded. The first run used an experimental
+test option that replaced the Metal path before building the engine
+configuration. The reverse run used the general candidate option to
+replace the native plugin path in that configuration.
+
+For the candidate, group eight independent output slices per fused
+Q4_K router workgroup where 256 threads fit and the bank has at least
+eight slices. Each subgroup still owns four columns. The first subgroup
+selects the expert once for the workgroup. For a 512-column bank this
+reduces selections per routed expert from 32 to 16. Keep the original
+four subgroups for standalone projections.
+
+The table reports the median of 12 per-request throughput changes,
+always eight relative to four, and the number of faster requests.
+Reverse the ratio when the eight-subgroup plugin loads first.
+
+| Profile | Four loaded first | Eight loaded first |
+| --- | ---: | ---: |
+| Greedy | −0.52% (5/12) | +0.30% (7/12) |
+| Thinking | +0.54% (9/12) | +0.08% (10/12) |
+| Non-thinking | +0.68% (9/12) | −0.01% (6/12) |
+
+All 72 pairs agreed on IDs, publication sizes and counters. Background
+compilation varied during the experiments. Treat sub-percent
+differences cautiously. In a separate diagnostic using the
+[isolated dispatch window](#two-subgroups-per-single-row-mixed-projection),
+the 504 warm gate and up dispatches measured 21 µs median in both
+builds, with p95 of 21 and 22 µs respectively. Keep the original
+workgroup size. A separate four-subgroup down projection prototype
+measured 160.41 tok/s against 160.82 for the control in independent
+greedy processes. The two runs had identical outputs.
+
+### Ordinary Q4_K loop and shared port reuse
+
+On M5 Ultra repeat the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+with the CLI at `a68408e16`, Q4_K_M, 96 tokens, context 128 and a
+two-token loop. Use the release Drift plugin with the dense prefill
+storage check from #7285 and the native backend from #7278. Rebuild
+the candidate from `cbf32df4d` and compare adjacent Function requests
+using [the paired benchmark](qwen4-sampling.md#reproduce-the-comparison). Neither experiment
+changes the order of FP32 dot products. All 24 pairs matched token IDs,
+publication sizes and counters.
+
+| Q4_K gate experiment | Control tok/s | Candidate tok/s | Median paired change | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Separate gate and up passes within one subgroup | 154.20 | 154.69 | +0.14% | 9/12 |
+| Fully unroll the eight-word loop | 153.72 | 144.00 | −6.04% | 0/12 |
+
+For the first experiment loop twice over four columns with loop
+unrolling disabled, accumulating into separate halves of the same
+eight outputs. Each pass reads the activations again. For the second,
+use the original kernel with `#pragma clang loop unroll(full)` on
+the inner word loop. Keep the compiler's default.
+
+In separate processes, submitting the first 16 dispatches early when
+the adaptive range reached 64 or more measured 154.19 tok/s against
+155.03 for the control. A 12-token timing run showed ten submissions
+instead of nine for the 1,141-node graph. Across 120 warm two-step
+calls per configuration, median GPU time went from 11.04 to 11.37 ms.
+Keep the existing scheduler.
+
+To check shared port reuse, count active hits, alternate hits, slot
+replacements and initial attachments inside `BindSharedPortLocked`.
+Reset after input binding. Compare two and three slots with cyclic
+replacement, keeping the active slot until the new binding succeeds.
+Enable `NXRT_DRIFT_METAL_TIMING=1`. Exclude cold requests and count
+both Inline and Function for the 1,141-node graph only. Both builds
+gave the following distribution over 24 × 47 calls. The third slot
+saved no binding work.
+
+| Calls | Active hits | Alternate hits | Replacements | New attachments |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,056 | 83 | 162 | 0 | 0 |
+| 24 | 83 | 40 | 0 | 122 |
+| 24 | 22 | 40 | 122 | 61 |
+| 24 | 83 | 101 | 61 | 0 |
+
+For the two-slot trace, sum the 47 two-step calls and the final
+562-node single step for each warm Function request. Exclude the
+1,626-node prefill. Median time for 95 tokens was 593.56 ms,
+including 543.29 ms of GPU execution and 4.66 ms of port binding.
+At 180 tok/s the entire budget is 527.78 ms. Even with all non-GPU
+time removed, GPU work would need to fall by 15.52 ms in this trace.
+
+### Compare stop IDs in parallel
+
+For a two-step window, the first selected ID determines whether to
+publish one or two tokens. Multiple stop IDs used to add Equal, Not
+and And for each entry. Compare the INT64 ID to the full list once,
+then reduce the cast boolean mask along the last axis. The original
+finite-score predicate still gates publication. Single stops retain
+a scalar comparison and empty lists use just the validity check.
+
+Repeat the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+on M5 Ultra with the plugin used for the preceding loop experiment.
+Compare the CLI at `a68408e16` with the updated CLI based on
+`b45a561d9`. Use 12 tokens and Metal timing. Exclude both warmups.
+Over 120 warm two-step invocations, dispatches fell from 1,141 to
+1,130. The final single step stayed at 562. GPU medians were 11.040
+and 11.063 ms per window. The trace shows less submitted work without
+an established throughput gain.
+
+With timing off, repeat the 96-token [chat profiles](qwen4-sampling.md#reproduce-the-comparison)
+with seeds 42–53. Each cell is the median Function rate in tok/s
+over 12 warm requests in its own process. Both updated runs matched
+the control on IDs, publication sizes and speculative counters for
+every seed.
+
+| Profile | Updated | Control | Updated repeat |
+| --- | ---: | ---: | ---: |
+| Thinking | 145.81 | 152.48 | 151.64 |
+| Non-thinking | 145.46 | 150.88 | 151.51 |
+
+Separate greedy processes returned identical outputs at 160.87
+(updated) and 146.90 tok/s (control). The variation between runs
+limits conclusions about speed. The benefit here is a fixed number
+of predicate nodes for any admitted list of two or more IDs.
+
+## Share a row scan between ArgMax and the non-finite check
+
+Use the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+on M5 Ultra with the CLI at `ea4eb65d6`. Compare the preceding control
+plugin and the updated plugin with the same Metal backend. The two
+reductions read the same 248,320 FP32 scores. Saving a flag in a spare
+word of each partial index result removes one logical read of 993,280
+bytes per step. This count excludes cache effects.
+
+Drift checks for a 32-lane subgroup, room for 32 threads along X and
+three buffer arguments at both compilation and reload. The kernel uses
+no threadgroup scratch or tensor operations. A device outside those
+limits can evaluate the two outputs separately. Tests cover reduced
+limits and disabled fusion. The performance measurements cover only
+the M5 Ultra.
+
+With Metal timing enabled, generate 12 tokens. Exclude the warmup
+pair. Token IDs, publication sizes and speculative counters matched.
+
+| Graph | Dispatches before → after | Median GPU ms before → after | p95 GPU ms before → after |
+| --- | ---: | ---: | ---: |
+| Two steps, 120 calls | 1,130 → 1,126 | 11.063 → 10.991 | 11.149 → 11.199 |
+| Final step, 24 calls | 562 → 560 | 5.453 → 5.446 | 5.550 → 5.576 |
+
+With timing off, alternate 12 pairs of 96-token greedy requests in
+each plugin order, then repeat the [chat profiles](qwen4-sampling.md#reproduce-the-comparison)
+in separate processes with seeds 42–53. All IDs, publication sizes
+and speculative counters matched. The stochastic comparison checks
+correctness outside the greedy pattern.
+
+| Run | Previous tok/s | Updated tok/s | Previous / updated time to first token, ms |
+| --- | ---: | ---: | ---: |
+| Greedy, previous plugin loaded first | 160.62 | 160.60 | 49.11 / 49.78 |
+| Greedy, updated plugin loaded first | 152.42 | 152.98 | 51.37 / 51.01 |
+| Thinking | 151.64 | 152.57 | 94.91 / 95.15 |
+| Non-thinking | 151.51 | 146.10 | 95.50 / 96.74 |
+
+The median paired greedy changes were +0.17% and +0.19%, with
+7 wins in 12 pairs each way. Variation exceeds the effect. These
+measurements do not establish an end-to-end speedup.
+
+To isolate the bandwidth effect, resize the `metal_checked_max` fixture
+to 64 × 248,320. Fill with −1 and set column i of row i to i.
+Allocate shared inputs and both outputs once per device handle. Use
+`Device::execute` with one dispatch, alternating the order of enabled
+and exact-disabled `DriftArgMaxWithNonFinite` for each pair. Verify
+every index and flag after each call. Enable Metal timing, discard 10
+pairs and measure 100 more. The separate path had five graph nodes
+including a reshape, the joint path two. Median GPU time fell from
+0.290 to 0.232 ms and p95 from 0.323 to 0.248 ms. The synchronous
+median fell from 0.464 to 0.414 ms. This larger batch exercises the
+same reduction with 64 times the input of single-row decoding.
+
+Run the 12-token case in a fresh process with
+`NXRT_DRIFT_METAL_DISABLE_TENSOR=1`. The fallback returned the same
+IDs, publication sizes and counters. This exercises the feature switch
+on the same device. Repeat on each target GPU for performance claims.
+
+### Q4_K activation sharing and command scheduling
+
+Repeat the [paired ordinary comparison](#ordinary-q4_k-loop-and-shared-port-reuse)
+using CLI `ea4eb65d6`, control plugin `7f8dd679a` and the native
+backend from #7278 on M5 Ultra. Use 96 greedy tokens and 12 warm
+pairs for each experiment. All pairs matched IDs, publication
+boundaries and counters.
+
+| Prototype | Median paired change | Wins |
+| --- | ---: | ---: |
+| Convert unpacked integers through half before FP32 | +0.08% | 6/12 |
+| Share activation sums during route selection | −0.11% | 3/12 |
+| Also share the activation vector | +0.49% | 6/12 |
+| Shared vector, plugin order reversed | −0.08% | 6/12 |
+
+For the first experiment convert codes from 0 to 15 to half exactly
+before widening to float in gate, up and down. Keep FP32 projections.
+For the next experiment retain the first subgroup for routing, and
+use two of the waiting subgroups to sum the low and high halves of
+each 64-element activation segment. Broadcast the 64 FP32 sums through
+threadgroup memory at the existing barrier. The last variant also
+stages the 2,048 FP32 activation elements. Require four subgroups
+and enough threadgroup memory. A compile diagnostic confirmed that
+the 2,048 × 512 projections used the shared vector. Keep the original
+kernels.
+
+In the 12-token [greedy trace](#share-a-row-scan-between-argmax-and-the-non-finite-check)
+force `NXRT_DRIFT_METAL_CONCURRENT_GRAPH=1` in a fresh process.
+Dependency analysis grouped 1,126 dispatches into 1,078 batches,
+only 40 with parallel work. The median of 120 warm two-step calls
+went from 11.000 to 11.157 ms and p95 from 11.059 to 11.302 ms.
+The default scheduling threshold keeps this graph serial.
+
+### Prune wide TopK blocks with a per-lane bound
+
+On M5 Ultra use the CLI at `ea4eb65d6`, Metal backend from #7278 and
+release plugin at `7f8dd679a` as control. Rebuild the plugin with the
+updated first stage. For FP32 rows with at least 65,536 effective
+columns, one to four rows and K from 4 through 32, the subgroup
+path splits a row into 256 spans. Each lane retains four key/index
+pairs from its span. Merge up to three ranks per lane. If the
+fourth pair in any lane can beat the current kth pair, scan the span
+again, omitting the three candidates already merged from each lane.
+In particular, one lane can supply all K winners. Equal keys favor
+earlier indices even when the earlier index arrives in the second pass.
+
+For an isolated test adapt
+`metal_v5_topk_rolling_large_channels_matches_reference` to use
+248,320 columns, K = 20 and the row counts below. For each flat index
+`i`, compute `v = (i as u32).wrapping_mul(0x9e3779b9)` and use
+`(v ^ (v >> 16)).wrapping_mul(0x85ebca6b) as i32 as f32` as the
+score. Set columns past the live prefix to negative infinity. In a local
+test build compile both shader
+variants in the same process. Use identical shared buffers, alternate
+which executable goes first for 110 pairs per case, and enable
+`NXRT_DRIFT_METAL_TIMING=1`. Discard ten pairs. Compare the final
+values byte for byte and the INT64 indices against a host sort.
+
+| Input | Previous median / p95 µs | Updated median / p95 µs | Faster pairs |
+| --- | ---: | ---: | ---: |
+| One row | 119 / 121 | 86 / 88 | 100/100 |
+| Three rows | 136.5 / 142.1 | 80.5 / 82 | 100/100 |
+| 64,000 live columns | 51 / 95 | 39 / 71 | 100/100 |
+| Fully masked | 33 / 33 | 33 / 33 | 40/100 |
+| Ascending index as score | 53 / 54 | 32 / 32 | 100/100 |
+| Negated index as score | 57 / 70 | 57.5 / 69 | 25/100 |
+| Index at multiples of 32, zero elsewhere | 57 / 124 | 63 / 136 | 0/100 |
+
+Use a single row unless indicated. Compare within each row since GPU
+timings varied across runs. Concentrating all winners in one lane
+forces a second scan, which can cost more than the earlier rolling
+merge. The new selection uses the same three dispatches and scratch
+buffers as before.
+
+With tracing off, alternate the two plugins for the
+[recommended chat profiles](qwen4-sampling.md#reproduce-the-comparison).
+Use the same 96-token limit, seeds 42–53 and a device loop depth of
+two. Repeat with plugin load order reversed. Each row shows median
+rates over 12 warm Function requests and the median of 12 paired
+rate changes, always updated relative to previous. All 48 pairs
+matched token IDs, publication sizes and counters.
+
+| Profile | Loaded first | Previous tok/s | Updated tok/s | Median paired change | Wins |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Thinking | Previous | 147.88 | 148.00 | +0.93% | 8/12 |
+| Thinking | Updated | 151.68 | 151.25 | −0.41% | 5/12 |
+| Non-thinking | Previous | 145.17 | 145.70 | +0.35% | 8/12 |
+| Non-thinking | Updated | 141.22 | 143.60 | +0.06% | 7/12 |
+
+The paired changes across both orders were +0.22% for Thinking
+and +0.10% for Non-thinking. Variation in the full decoder leaves
+the end-to-end benefit uncertain. Greedy sampling uses ArgMax.
+
+For connected MTP repeat both chat profiles with the
+[Q8_0 draft head](qwen4-sampling.md#quantize-only-the-draft-output-projection).
+Use adaptive widths and set the loop limit to the cap. Run the updated
+plugin first in Thinking then Non-thinking order and the previous
+plugin in reverse order. All 24 pairs agreed on IDs, boundaries and
+counters. The table uses separate processes, so changes in system
+load may influence these rates.
+
+| Profile | Cap | Accepted / proposed | Calls | Previous tok/s | Updated tok/s | Updated first / total ms |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 3 | 658 / 1,127 | 459 | 162.78 | 164.63 | 107.17 / 684.47 |
+| Non-thinking | 2 | 573 / 932 | 542 | 148.37 | 157.41 | 108.45 / 712.31 |
+
+One Non-thinking seed (46) differed from the older draft-width
+study. Both builds in this comparison reproduced the same 50
+acceptances from 78 proposals at that seed.

@@ -838,6 +838,14 @@ fn tile_weights(dtype: DataType, depth: usize) -> (String, String) {
     (weights, load)
 }
 
+#[derive(Clone, Copy, PartialEq)]
+enum TailKernel {
+    Tiled,
+    HalfPair,
+    Q8,
+    Partial,
+}
+
 impl ProjectionTail {
     pub(super) fn from_ports(
         g: &Graph,
@@ -896,10 +904,44 @@ impl ProjectionTail {
     }
 
     pub(super) fn supports(&self, device: &mldrift_sys::v5::NxrtDriftDeviceInfo) -> bool {
-        // The tiled path exchanges one float4 per stream per row.
-        super::builder::supports_x(device, self.threads())
-            && (self.rows == 1
-                || device.max_workgroup_bytes >= (self.rows * self.streams * 16) as u32)
+        self.kernel(device).is_some()
+    }
+
+    fn kernel(&self, device: &mldrift_sys::v5::NxrtDriftDeviceInfo) -> Option<TailKernel> {
+        use TailKernel::*;
+        let fits = |threads, bytes| {
+            super::builder::supports_x(device, threads) && device.max_workgroup_bytes >= bytes
+        };
+        let half = self.dtype != DataType::Uint8;
+        let threads = self.threads();
+        // A tile exchanges one float4 per stream and row. Single-row
+        // partials exchange one scalar per half partial or Q8 column.
+        nxrt_ep_api::registry::select_kernel(&[Tiled, HalfPair, Q8, Partial], |kernel| match kernel
+        {
+            Tiled => {
+                self.streams == 4
+                    && self.depth <= 256
+                    && self.depth.is_multiple_of(8)
+                    && (half || self.rows > 1)
+                    && fits(128, self.rows as u32 * 64)
+            }
+            HalfPair => {
+                self.rows == 1 && half && self.streams == 4 && self.partials() == 2 && fits(32, 0)
+            }
+            Q8 => self.rows == 1 && !half && self.streams == 4 && fits(128, 64),
+            Partial => {
+                self.rows == 1
+                    && fits(
+                        threads,
+                        if half {
+                            threads * 4
+                        } else {
+                            self.streams as u32 * 16
+                        },
+                    )
+            }
+        })
+        .map(|choice| *choice.implementation)
     }
 
     fn threads(&self) -> u32 {
@@ -912,6 +954,7 @@ impl ProjectionTail {
     pub fn emit(
         &self,
         builder: &mut Builder,
+        device: &mldrift_sys::v5::NxrtDriftDeviceInfo,
         x: &Value,
         weights: &Value,
         residual: &Value,
@@ -959,6 +1002,63 @@ impl ProjectionTail {
     }}"#
             ),
         };
+        let Some(kernel) = self.kernel(device) else {
+            // A saved call can be replayed with a smaller workgroup budget
+            // than the device that fused it. Rebuild the separate operations.
+            let normalized;
+            let activation = if self.input_epilogue.is_some() {
+                let read = read_row("row", "slice");
+                let source = format!(
+                    r#"
+MAIN_FUNCTION($0) {{
+  int slice = ucl::GetGlobalId<0>();
+  int row = ucl::GetGlobalId<1>();
+  if (slice >= {vectors} || row >= {rows}) return;
+  {read}
+  args.output.Write(x_val, row, 0, slice);
+}}
+"#
+                );
+                let shape =
+                    Tensor::new([1, 1, rows, self.depth as i32], super::builder::Scalar::F32)?;
+                // SAFETY: each invocation reads one checked prefix vector
+                // and writes that same position in the shorter output row.
+                normalized = unsafe {
+                    builder.shader(
+                        &source,
+                        &[(c"x", x)],
+                        &[(c"output", shape)],
+                        Some([vectors as u32, rows as u32, 1]),
+                        Some([32, 1, 1]),
+                    )?
+                };
+                &normalized[0]
+            } else {
+                x
+            };
+            let columns = flat as usize;
+            let matrix = crate::packed_matmul::Matrix::new(columns, self.depth, self.dtype)?;
+            let shape: &[usize] = if self.dtype == DataType::Uint8 {
+                &[words as usize * 4]
+            } else {
+                &[columns, self.depth]
+            };
+            let projection = crate::packed_matmul::emit_matrix(
+                builder,
+                &matrix,
+                activation,
+                weights,
+                &[self.rows, self.depth],
+                (self.dtype, shape),
+                &[self.rows, columns],
+                true,
+                false,
+                None,
+                None,
+                None,
+            )?;
+            return emit_mix(builder, &projection, residual, output, self.gate_first);
+        };
         let read_x_expr = |idx: &str| read_row("0", idx);
         let product = if self.gate_first {
             "gate * residual"
@@ -966,30 +1066,13 @@ impl ProjectionTail {
             "residual * gate"
         };
         let multiplier = (1.0_f32 / streams as f32).to_bits();
-        // Coalesced 4-simdgroup (128-thread, 1 simdgroup per stream) half-precision
-        // projection: all 32 lanes read contiguous 16-byte (8-element) weight
-        // chunks along K for 4 consecutive columns while reusing x0/x1 4x.
-        let half_coalesced = self.dtype != DataType::Uint8
-            && streams == 4
-            && self.depth.is_multiple_of(8)
-            && vectors <= 64
-            && builder.supports_x_workgroup(128)?;
-        let (launch_threads, source) = if half_coalesced || rows > 1 {
-            let vec8 = self.depth / 8;
-            let (weights, load) = tile_weights(self.dtype, self.depth);
-            let (epilogue_cache, read_x_pair) = if rows > 1 && self.input_epilogue.is_some() {
-                let first = read_row("row", "idx2");
-                let second = read_row("row", "idx2 + 1");
-                (
-                    String::new(),
-                    format!(
-                        r#"
-      float4 x0, x1;
-      {{ {first} x0 = x_val; }}
-      {{ {second} x1 = x_val; }}"#
-                    ),
-                )
-            } else if self.input_epilogue.is_some() {
+        // Four subgroups share a transformed row when it fits alongside
+        // their four stream sums. Otherwise compute each pair in registers.
+        let read_pair = |row: &str| {
+            if self.rows == 1
+                && self.input_epilogue.is_some()
+                && device.max_workgroup_bytes >= 64 + (vectors * 16) as u32
+            {
                 let compute_i = read_x_expr("i");
                 (
                     format!(
@@ -1005,12 +1088,22 @@ impl ProjectionTail {
                     "float4 x0 = x_sh[idx2]; float4 x1 = x_sh[idx2 + 1];".to_owned(),
                 )
             } else {
+                let first = read_row(row, "idx2");
+                let second = read_row(row, "idx2 + 1");
                 (
                     String::new(),
-                    "float4 x0 = args.x.Read(row, 0, idx2); float4 x1 = args.x.Read(row, 0, idx2 + 1);"
-                        .to_owned(),
+                    format!(
+                        r#"float4 x0, x1;
+      {{ {first} x0 = x_val; }}
+      {{ {second} x1 = x_val; }}"#
+                    ),
                 )
-            };
+            }
+        };
+        let (launch_threads, source) = if kernel == TailKernel::Tiled {
+            let (epilogue_cache, read_x_pair) = read_pair("row");
+            let vec8 = self.depth / 8;
+            let (weights, load) = tile_weights(self.dtype, self.depth);
             let src = format!(
                 r#"
 MAIN_FUNCTION($0) {{
@@ -1057,13 +1150,16 @@ MAIN_FUNCTION($0) {{
 "#
             );
             (128u32, src)
-        } else if self.dtype != DataType::Uint8 && threads == 32 && partials == 2 && streams == 4 {
+        } else if kernel == TailKernel::HalfPair {
             let read_weight = crate::packed_matmul::read_half_weight_vector(
                 self.dtype,
                 &format!("column * {vectors} + index"),
                 true,
             );
-            let (epilogue_cache, read_x) = if self.input_epilogue.is_some() && vectors <= 64 {
+            let (epilogue_cache, read_x) = if self.input_epilogue.is_some()
+                && vectors <= 64
+                && device.max_workgroup_bytes >= (vectors * 16) as u32
+            {
                 let compute_i = read_x_expr("i");
                 (
                     format!(
@@ -1123,40 +1219,9 @@ MAIN_FUNCTION($0) {{
 "#
                 ),
             )
-        } else if self.dtype == DataType::Uint8
-            && streams == 4
-            && partials == 8
-            && threads == 128
-            && vectors <= 64
-        {
-            // 4 simdgroups (1 per stream): each simdgroup covers 4 channels x 8
-            // Q8_0 blocks, caches epilogue-transformed x once in threadgroup SRAM
-            // (16x fewer exp()s), gathers all 4 channel logits via intra-simdgroup
-            // shuffles, and evaluates all 4 stream gates + residual reads in parallel.
+        } else if kernel == TailKernel::Q8 {
+            let (epilogue_cache, read_x_pair) = read_pair("0");
             let blocks = self.depth / 32;
-            let (x_cache, read_x_pair) = if self.input_epilogue.is_some() {
-                let compute_i = read_x_expr("i");
-                (
-                    format!(
-                        r#"
-  threadgroup float4 x_sh[{vectors}];
-  if (local < {vectors}) {{
-    int i = local;
-    {compute_i}
-    x_sh[i] = x_val;
-  }}
-  ucl::SyncThreads<WorkGroup, Local>();"#
-                    ),
-                    "int s0 = block * 8 + w_lane * 2; float4 x0 = x_sh[s0]; float4 x1 = x_sh[s0 + 1];"
-                        .to_owned(),
-                )
-            } else {
-                (
-                    String::new(),
-                    "int s0 = block * 8 + w_lane * 2; float4 x0 = args.x.Read(0, 0, s0); float4 x1 = args.x.Read(0, 0, s0 + 1);"
-                        .to_owned(),
-                )
-            };
             (
                 threads,
                 format!(
@@ -1164,7 +1229,7 @@ MAIN_FUNCTION($0) {{
 MAIN_FUNCTION($0) {{
   threadgroup float4 stream_sum[4];
   int local = ucl::GetLocalId<0>();
-  {x_cache}
+  {epilogue_cache}
   int lane = local & 31;
   int b_lane = lane >> 2;
   int w_lane = lane & 3;
@@ -1180,6 +1245,7 @@ MAIN_FUNCTION($0) {{
   device const Q8Block* w3 = weights + (base_col + 3) * {blocks};
   float t0 = 0.0f, t1 = 0.0f, t2 = 0.0f, t3 = 0.0f;
   for (int block = b_lane; block < {blocks}; block += 8) {{
+    int idx2 = block * 8 + w_lane * 2;
     {read_x_pair}
     device const Q8Block& b0 = w0[block];
     ushort4 u0 = ushort4(b0.values[w_lane]);

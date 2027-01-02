@@ -94,7 +94,7 @@ def check(args, root, weights, images, labels):
     if rows == 320 and correct < 288:
         raise ValueError(f"only {correct}/320 correct on held-out data, check training")
     path = root / "digits.onnx"
-    # export-precision: Synthetic operator checks preserve the explicitly selected test dtype.
+    # export-precision: compare the same FP32 graph and locally trained weights as ReferenceEvaluator.
     onnx.save(graph, path)
     images.tofile(root / "images")
     cmd = [

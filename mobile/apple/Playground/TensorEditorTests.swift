@@ -1,9 +1,30 @@
 #if DEBUG
 import NXRT
+import NXRTWorkflow
 @testable import Playground
 import XCTest
 
 final class TensorEditorTests: XCTestCase {
+  func testWorkflowInputs() throws {
+    let source = #"""
+    {"inputs":{
+      "a":{"dtype":"int64","shape":["batch","Any"],"required":true},
+      "b":{"dtype":"float32","shape":["batch","Any"],"required":true},
+      "c":{"dtype":"bool","shape":[],"required":false}
+    },"outputs":{}}
+    """#
+    let form = WorkflowForm(ports: try JSONDecoder().decode(Model.Descriptor.TensorPorts.self, from: Data(source.utf8)))
+    XCTAssertEqual(form.axes, [.symbol("batch"), .independent("a", 1), .independent("b", 1)])
+    let inputs = try form.feeds(["a": "1,2"], [.symbol("batch"): "2", .independent("b", 1): "3"])
+    XCTAssertEqual(inputs["a"]?.shape, [2, 1])
+    XCTAssertEqual(inputs["b"]?.shape, [2, 3])
+    XCTAssertNil(inputs["c"])
+    XCTAssertEqual(try form.feeds(["c": "true"], [:])["c"]?.bytes, Data([1]))
+    XCTAssertThrowsError(try form.feeds(["a": "1,2"], [:]))
+    XCTAssertThrowsError(try form.feeds([:], [.symbol("batch"): "-2"]))
+    XCTAssertThrowsError(try form.feeds([:], [.symbol("batch"): "500001"]))
+  }
+
   func testContextGrowth() async throws {
     let url = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "attention", withExtension: "onnx.textproto"))
     let signature = try await Session.inspect(url).signature

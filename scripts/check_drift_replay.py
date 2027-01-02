@@ -15,20 +15,22 @@ CONTROLS = {
     "ConvChannelParts": (2, {"DriftConvChannelParts"}),
     "Filter": (4, {"DriftChannelsLastFilter"}),
     "ResizeConv": (2, {"DriftResizeConv"}),
-    "TokenMajorConv": (1, {"DriftTokenMajorConv"}),
+    "TokenMajorConv": (6, {"DriftTokenMajorConv"}),
     "PackedRhsScores": (1, {"DriftPackedRhsMatMul"}),
     "SparseAttention": (2, {"DriftSparseIndices", "IndexVisibility"}),
-    "StreamTail": (3, {"DriftStreamTail"}),
+    # Five shapes and two limited replays per format plus four sliced
+    # activation cases for each of four row counts.
+    "StreamTail": (7 * 3 + 4 * 4, {"DriftStreamTail"}),
     "ConvInputPrefix": (1, {"DriftConvInputPrefix"}),
     "LinearAttention": (
         2,
         {"DriftConvLa", "DriftConvNorm", "DriftL2Square", "DriftLaGatedRms"},
     ),
     "SharedDown": (1, {"DriftGroupedSharedDown"}),
-    "StreamProjectionSlices": (1, {"StreamProjectionSlices"}),
-    "RoutedExpert": (1, {"DriftRouterGrouped"}),
+    "StreamProjectionSlices": (4, {"StreamProjectionSlices"}),
+    "RoutedExpert": (6, {"DriftRouterGrouped"}),
     "NormalizedRouter": (4, {"DriftRouter"}),
-    "Writeback": (1, {"DriftWritebackRms"}),
+    "Writeback": (4, {"DriftWritebackRms"}),
 }
 SHAPES = {
     "embedding": ("-1",),

@@ -120,7 +120,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Slices(op) => self.projection_slices(op),
                     fixed::Kernel::Mix(op) => self.stream_mix(op),
                     fixed::Kernel::Visibility(op) => self.visibility(op),
-                    fixed::Kernel::Write(op) => self.writeback(op),
+                    fixed::Kernel::Write(op) => self.writeback(op, selected),
                     fixed::Kernel::Glu(op) => self.split_gate(call, op, selected),
                     fixed::Kernel::Rotary(op) => self.rotary(
                         call,
@@ -154,6 +154,7 @@ impl<'g> Emitter<'g, '_> {
                     fixed::Kernel::Routed(op) => self.swi_glu_router(call, op, selected),
                     fixed::Kernel::Gated(op) => self.gated_norm(call, op, selected),
                     fixed::Kernel::Permuted(op) => self.permuted_gate(op, selected),
+                    fixed::Kernel::CheckedMax(op) => self.checked_max(op, selected),
                     fixed::Kernel::NonFinite(op) => self.non_finite(op, selected),
                     fixed::Kernel::Snake(op) => self.snake(op, selected),
                     fixed::Kernel::SumSquares(op) => self.sum_squares(op, selected),
