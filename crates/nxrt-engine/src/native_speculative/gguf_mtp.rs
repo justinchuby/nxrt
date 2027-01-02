@@ -37,8 +37,8 @@ pub(crate) struct GgufMtpRunner {
     /// forward that computes only the final row's logits.
     pending_refresh_tokens: Vec<TokenId>,
     pending_refresh_hidden: Vec<f32>,
-    /// Pre-draft snapshot for sparse QSA (`ctx > 8192`) when `pooled`/`tail`
-    /// exist alongside fixed KV; unused for dense fixed QSA (`ctx <= 8192`).
+    /// Exact anchor checkpoint for separate proposals with destructive
+    /// replacements. Connected proposals keep tentative state private.
     sparse_snapshot: Option<RecurrentStateSnapshot>,
     /// Keep admitted GGUF source mmap alive for the lifetime of `session`.
     _sources: Vec<nxrt_loader::AdmittedWeightSource>,
@@ -324,8 +324,9 @@ impl GgufMtpRunner {
         chain: &crate::ProcessorChain,
         rng: &crate::sampling::SamplingRng,
     ) -> anyhow::Result<Option<(Vec<TokenId>, crate::native_decode::connected::Candidate)>> {
-        if !crate::native_decode::connected::enabled(k) || self.session.has_non_kv_recurrent_state()
-        {
+        // Connected proposals publish only the exact anchor. Later replacements
+        // are private graph values and never need a host rewind or snapshot.
+        if !crate::native_decode::connected::enabled(k) {
             return Ok(None);
         }
         let mut tokens = self.pending_refresh_tokens.clone();
