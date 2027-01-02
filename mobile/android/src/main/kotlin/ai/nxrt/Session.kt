@@ -89,6 +89,9 @@ internal fun String.utf8(field: String): ByteArray {
  * Equal negative extents denote one symbol within this session. Bind concrete values before run.
  */
 class ModelPort internal constructor(utf8: ByteArray, val dtype: Int, dimensions: LongArray?, initializer: Int = -1) {
+    /** Describe a logical tensor for payload estimation. Negative extents are symbol IDs. */
+    constructor(name: String, dtype: Int, shape: LongArray?) : this(name.encodeToByteArray(), dtype, shape)
+
     /** Only reported by inspect. Session ports describe the prepared graph. */
     val hasInitializer: Boolean? = if (initializer < 0) null else initializer != 0
     val name = utf8.decodeToString()

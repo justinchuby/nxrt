@@ -1186,11 +1186,14 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
     XCTAssertTrue(result.label.contains("history [1, 2, 1]"))
     XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
+    let payload = app.staticTexts["workflowPayload"]
+    XCTAssertTrue(payload.label.contains("inputs 12 B · outputs unknown"), payload.label)
     let history = app.switches["workflowOutput.history"].firstMatch
     let logits = app.switches["workflowOutput.logits"].firstMatch
     let control = CGVector(dx: 0.92, dy: 0.5)
     history.coordinate(withNormalizedOffset: control).tap()
     XCTAssertTrue(result.waitForNonExistence(timeout: 3))
+    XCTAssertTrue(payload.label.contains("inputs 12 B · outputs 24 B"), payload.label)
     logits.coordinate(withNormalizedOffset: control).tap()
     XCTAssertFalse(app.buttons["Run tensor workflow"].isEnabled)
     logits.coordinate(withNormalizedOffset: control).tap()

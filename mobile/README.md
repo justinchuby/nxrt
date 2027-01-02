@@ -1149,6 +1149,16 @@ Selecting fewer outputs limits the tensors returned to the app. The program
 may still compute intermediate values or update state. Select at least one
 output to run. The graph editor separately exposes the default graph's own ports.
 
+The workflow editor estimates dense bytes for the inputs you supply and the
+outputs you request before allocating input buffers. It omits blank optional
+inputs, counts attached media and binds named dimensions from supplied inputs.
+An anonymous output extent or a symbol with no input binding stays unresolved.
+Unsupported types and arithmetic overflow also leave the byte total unknown.
+For the text example, the default inputs occupy 12 bytes. The output total is
+unknown until you deselect the dynamically sized history, leaving 24 bytes of
+logits. These figures exclude model weights, state, intermediates, runtime
+copies and allocator overhead. They do not predict peak memory or device fit.
+
 For other installed packages, inspection lists the tensor entries exposed by
 the SDK. Named dimensions share a size across inputs. Unnamed dimensions
 can be set independently. Sizes start at one. Enter comma-separated values

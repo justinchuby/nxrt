@@ -227,17 +227,24 @@ struct EditorPayload {
     var sizes: [Int64: Int64] = [:]
     for id in editorSymbols(signature) {
       guard let size = Int64(dimensions[id] ?? "1"), (0...editorLimit).contains(size) else {
-        summary = "Enter an integer from 0 to 1000000 for size s\(-id)."
-        blocked = true
+        self = EditorPayload(error: "Enter an integer from 0 to 1000000 for size s\(-id).")
         return
       }
       sizes[id] = size
     }
     guard let payload = try? signature.tensorPayload(sizes: sizes) else {
-      summary = "Check input sizes against this model's dimensions."
-      blocked = true
+      self = EditorPayload(error: "Check input sizes against this model's dimensions.")
       return
     }
+    self = EditorPayload(payload: payload)
+  }
+
+  init(error: String) {
+    summary = error
+    blocked = true
+  }
+
+  init(payload: TensorPayload) {
     func display(_ bytes: Int64?) -> String { bytes.map { "\($0) B" } ?? "unknown" }
     let estimate = "Estimated tensors · inputs \(display(payload.inputBytes)) · outputs \(display(payload.outputBytes))"
     var remaining = editorLimit
@@ -318,9 +325,16 @@ struct WorkflowForm {
     return sizes
   }
 
-  func feeds(_ edits: [String: String], _ sizes: [Axis: String], media: [String: Tensor] = [:]) throws -> [String: Tensor] {
+  private struct Input {
+    let name: String
+    let type: EditorType
+    let shape: [Int64]
+    let count: Int
+  }
+
+  private func plan(_ edits: [String: String], _ sizes: [Axis: String], _ media: [String: Tensor]) throws -> [Input] {
     var remaining = editorLimit
-    var result: [String: Tensor] = [:]
+    var result: [Input] = []
     for (name, port) in ports.inputs.sorted(by: { $0.key < $1.key }) {
       let text = edits[name] ?? ""
       let attached = media[name]
@@ -345,11 +359,44 @@ struct WorkflowForm {
         guard attached.shape == shape, attached.dataType == type.rawValue else {
           throw LabError("Sizes changed for \(name). Restore the attached shape or remove media.")
         }
-        result[name] = attached
-        continue
       }
-      result[name] = Tensor(dataType: type.rawValue, shape: shape,
-                            bytes: try type.parse(text, count: Int(count), port: name))
+      result.append(Input(name: name, type: type, shape: shape, count: Int(count)))
+    }
+    return result
+  }
+
+  func payload(_ edits: [String: String], _ sizes: [Axis: String], media: [String: Tensor],
+               outputs: [String]) throws -> TensorPayload {
+    let inputs = try plan(edits, sizes, media)
+    var symbols: [String: Int64] = [:]
+    for input in inputs {
+      for (dim, n) in zip(ports.inputs[input.name]!.shape, input.shape) {
+        if case .symbol(let name) = dim { symbols[name] = n }
+      }
+    }
+    // Output-only extents have no binding. Never apply the editor's input default to them.
+    let selected = try outputs.map { name in
+      guard let port = ports.outputs[name] else { throw LabError("Choose an output declared by this workflow.") }
+      let shape = port.shape.map { dim -> Int64 in
+        switch dim {
+        case .fixed(let n): return n
+        case .symbol(let key): return symbols[key] ?? -1
+        case .any: return -1
+        }
+      }
+      let type = EditorType.allCases.first { $0.name.lowercased() == port.dtype }
+      return ModelPort(name: name, dataType: type?.rawValue ?? 0, shape: shape)
+    }
+    let feeds = inputs.map { ModelPort(name: $0.name, dataType: $0.type.rawValue, shape: $0.shape) }
+    return try ModelSignature(inputs: feeds, outputs: selected).tensorPayload()
+  }
+
+  func feeds(_ edits: [String: String], _ sizes: [Axis: String], media: [String: Tensor] = [:]) throws -> [String: Tensor] {
+    var result: [String: Tensor] = [:]
+    for input in try plan(edits, sizes, media) {
+      if let attached = media[input.name] { result[input.name] = attached; continue }
+      let bytes = try input.type.parse(edits[input.name] ?? "", count: input.count, port: input.name)
+      result[input.name] = Tensor(dataType: input.type.rawValue, shape: input.shape, bytes: bytes)
     }
     return result
   }

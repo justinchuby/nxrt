@@ -29,11 +29,24 @@ public struct ModelPort: Sendable, Equatable {
   public let name: String
   public let dataType: Int32  // ONNX tensor type, 0 if unavailable.
   public let shape: [Int64]?
+
+  /// Describe a logical tensor for payload estimation. Negative extents are symbol IDs.
+  public init(hasInitializer: Bool? = nil, name: String, dataType: Int32, shape: [Int64]?) {
+    self.hasInitializer = hasInitializer
+    self.name = name
+    self.dataType = dataType
+    self.shape = shape
+  }
 }
 
 public struct ModelSignature: Sendable {
   public let inputs: [ModelPort]
   public let outputs: [ModelPort]
+
+  public init(inputs: [ModelPort], outputs: [ModelPort]) {
+    self.inputs = inputs
+    self.outputs = outputs
+  }
 }
 
 private func ports(_ session: OpaquePointer, output: Int32) throws -> [ModelPort] {

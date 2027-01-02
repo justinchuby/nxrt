@@ -1617,6 +1617,12 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
         }
     }
     val names = form.ports.outputs.keys.filterNot { it in excluded }.sorted()
+    val payload = try {
+        editorPayload(form.payload(edits, sizes, media, names))
+    } catch (error: IllegalArgumentException) {
+        EditorPayload(error.message ?: "Check workflow input sizes.", true)
+    }
+    Text(payload.summary, Modifier.testTag("workflowPayload"), style = MaterialTheme.typography.bodySmall)
     if (names.isEmpty()) Text("Select at least one output.", style = MaterialTheme.typography.bodySmall)
     Button({
         result = ""
@@ -1637,6 +1643,6 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
                 }
             }
         }
-    }, enabled = idle && names.isNotEmpty()) { Text("Run tensor workflow") }
+    }, enabled = idle && names.isNotEmpty() && !payload.blocked) { Text("Run tensor workflow") }
     if (result.isNotEmpty()) Text(result, Modifier.testTag("workflowResult"))
 }
