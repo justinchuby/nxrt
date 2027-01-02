@@ -708,12 +708,21 @@ fn metal_v5_packed_expert_mixture_preserves_token_routes() -> anyhow::Result<()>
 fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
     let device = metal_device()?;
-    for (rows, causal) in [(1usize, true), (3, true), (3, false)] {
+    // Exercise both the single-workgroup and split-K paths with the
+    // same executable replayed across empty, partial and full prefixes.
+    for (rows, causal, capacity) in [
+        (1usize, true, 8usize),
+        (3, true, 8),
+        (3, false, 8),
+        (1, true, 260),
+        (4, true, 1152),
+        (3, false, 260),
+    ] {
         let mut graph = ir();
         graph.set_opset_import("", 29);
         let q = graph.create_value(DataType::Float32, static_shape([1, 2, rows, 8]));
-        let k = graph.create_value(DataType::Float32, static_shape([1, 1, 8, 8]));
-        let v = graph.create_value(DataType::Float32, static_shape([1, 1, 8, 4]));
+        let k = graph.create_value(DataType::Float32, static_shape([1, 1, capacity, 8]));
+        let v = graph.create_value(DataType::Float32, static_shape([1, 1, capacity, 4]));
         let length = graph.create_value(DataType::Int64, static_shape([1]));
         let y = graph.create_value(DataType::Float32, static_shape([1, 2, rows, 4]));
         graph.set_inputs(vec![q, k, v, length]);
@@ -729,7 +738,7 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
         node.attributes.insert("scale".into(), Attribute::Float(1.));
         graph.insert_node(node);
         let executable = crate::drift::graph::compile(&device, &graph)?;
-        for valid in [5usize, 0, 1, 8] {
+        for valid in [5usize, 0, 1, capacity - 1, capacity] {
             let mut data = vec![
                 (0..16 * rows)
                     .map(|i| {
@@ -740,13 +749,13 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
                         }
                     })
                     .collect(),
-                (0..64)
-                    .map(|i| if i % 8 == 0 { (i / 8) as f32 } else { 0. })
+                (0..8 * capacity)
+                    .map(|i| if i % 8 == 0 { (i / 8 % 13) as f32 } else { 0. })
                     .collect(),
-                (0..32)
+                (0..4 * capacity)
                     .map(|i| {
                         if i / 4 < valid {
-                            (i / 4 + 1) as f32
+                            (i / 4 % 7 + 1) as f32
                         } else {
                             f32::NAN
                         }
@@ -769,15 +778,15 @@ fn metal_attention_prefix_replays_causal_and_full_rows() -> anyhow::Result<()> {
                     let mut sum = 0.;
                     let mut total = 0.;
                     for token in 0..visible {
-                        let weight = (q * token as f64).exp();
-                        sum += weight * (token + 1) as f64;
+                        let weight = (q * (token % 13) as f64).exp();
+                        sum += weight * (token % 7 + 1) as f64;
                         total += weight;
                     }
                     (sum / total) as f32
                 };
                 assert!(
                     (value - expected).abs() < 1e-5,
-                    "{rows} rows, causal={causal}, valid={valid}, i={i}: {value} vs {expected}"
+                    "{capacity} keys, {rows} rows, causal={causal}, valid={valid}, i={i}: {value} vs {expected}"
                 );
             }
         }

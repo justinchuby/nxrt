@@ -353,15 +353,14 @@ MAIN_FUNCTION($0) {{
 }
 
 /// 2-dispatch Split-K FlashDecoding with online softmax for long-context
-/// single-query attention (`keys > 256`). Uses O(1) threadgroup SRAM
-/// regardless of context length and fans out across `(heads * splits)`
-/// workgroups to saturate wide GPUs while skipping masked 16-token tiles.
+/// decode (`keys > 256`). Each query row has independent partials for
+/// every head and split. Threadgroup storage stays constant as K grows.
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn score_softmax_value_decode_split_k(
     builder: &mut crate::drift::builder::Builder,
     query: crate::drift::builder::Value,
     key: crate::drift::builder::Value,
-    mask: crate::drift::builder::Value,
+    visibility: DecodeVisibility,
     scale: f32,
     mask_limit: Option<crate::drift::builder::Value>,
     flat_key: Option<([i32; 4], super::super::FlatCache)>,
@@ -371,7 +370,12 @@ pub(crate) fn score_softmax_value_decode_split_k(
 ) -> Result<crate::drift::builder::Value> {
     use crate::drift::builder::{Scalar, Tensor};
     let [b, heads, q, depth] = query.shape();
-    let (query_port, read_query) = decode_query(query)?;
+    let rows = heads * q;
+    let (query_port, read_query) = if q == 1 {
+        decode_query(query)?
+    } else {
+        (query, "args.query.Read(qpos, y, d, 0)")
+    };
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
@@ -460,23 +464,48 @@ pub(crate) fn score_softmax_value_decode_split_k(
   ucl::SyncThreads<WorkGroup, Local>();
   if (vg == 0 && vl < {v_slices}) {{
     for (int g = 1; g < {v_groups}; ++g) acc += v_merge[(g - 1) * {v_slices} + vl];
-    args.partial_out.Write(acc, split_id, y, vl, 0);
+    args.partial_out.Write(acc, split_id, row, vl, 0);
   }}"#
         )
     } else {
         format!(
             r#"
   if (vl < {v_slices}) {{
-    args.partial_out.Write(acc, split_id, y, vl, 0);
+    args.partial_out.Write(acc, split_id, row, vl, 0);
   }}"#
         )
     };
 
+    // A length bounds reads directly. Split the live prefix rather than
+    // the reserved capacity, including the partial final vector.
+    let (port, bounds, visible) = match &visibility {
+        DecodeVisibility::Mask(mask) => (
+            (c"mask", mask),
+            format!("int active_blocks = {active_expr}; int valid = active_blocks * 4;"),
+            "args.mask.Read(0, 0, token >> 2, 0)[token & 3] != 0",
+        ),
+        DecodeVisibility::Prefix { lengths, causal } => {
+            let offset = if *causal {
+                format!(" - {q} + qpos + 1")
+            } else {
+                String::new()
+            };
+            (
+                (c"lengths", lengths),
+                format!(
+                    "int valid = max(0, clamp(args.lengths.Read(0, 0, 0, 0).x, 0, {keys}){offset}); int active_blocks = (valid + 3) / 4;"
+                ),
+                "true",
+            )
+        }
+    };
     let split_source = format!(
         r#"
 MAIN_FUNCTION($0) {{
 {q_sh_decl}{v_merge_decl}  threadgroup float tile_scores[16];
-  int y = ucl::GetGlobalId<1>();
+  int row = ucl::GetGlobalId<1>();
+  int y = row / {q};
+  int qpos = row % {q};
   int split_id = ucl::GetGroupId<0>();
   int slice = ucl::GetLocalId<0>();
   int sg = slice >> 5;
@@ -485,21 +514,21 @@ MAIN_FUNCTION($0) {{
   int vl = slice % {v_group_size};
   int value_head = y / {head_group};
 
-  int active_blocks = {active_expr};
+  {bounds}
   int blocks_per_split = (active_blocks + {splits} - 1) / {splits};
   int b_start = split_id * blocks_per_split;
   int b_end = min(b_start + blocks_per_split, active_blocks);
   int t_start = b_start * 4;
-  int t_end = b_end * 4;
+  int t_end = min(valid, b_end * 4);
 
   if (t_start >= t_end) {{
     if (vg == 0 && vl < {v_slices}) {{
       float4 zero_v = ucl::Init<float4>(0.0f);
-      args.partial_out.Write(zero_v, split_id, y, vl, 0);
+      args.partial_out.Write(zero_v, split_id, row, vl, 0);
     }}
     if (slice == 0) {{
       float4 empty_ml = float4({negative_infinity}, 0.0f, 0.0f, 0.0f);
-      args.partial_ml.Write(empty_ml, split_id, y, 0, 0);
+      args.partial_ml.Write(empty_ml, split_id, row, 0, 0);
     }}
     return;
   }}
@@ -515,8 +544,7 @@ MAIN_FUNCTION($0) {{
     int tile_len = min(16, t_end - t0);
     for (int ti = sg; ti < tile_len; ti += {num_sg}) {{
       int token = t0 + ti;
-      int4 visible = args.mask.Read(0, 0, token >> 2, 0);
-      if (visible[token & 3] != 0) {{
+      if ({visible}) {{
         float partial = 0.0f;
         for (int d = lane; d < {d_slices}; d += 32) {{
           float4 qv = {load_q};
@@ -568,18 +596,18 @@ MAIN_FUNCTION($0) {{
 {v_merge_code}
   if (slice == 0) {{
     float4 ml = float4(m_cur, l_cur, has_nan != 0 ? nan_val : (any_cur != 0 ? 1.0f : 0.0f), has_nan != 0 ? 1.0f : 0.0f);
-    args.partial_ml.Write(ml, split_id, y, 0, 0);
+    args.partial_ml.Write(ml, split_id, row, 0, 0);
   }}
 }}
 "#
     );
 
-    let partial_out_desc = Tensor::new([1, heads, splits as i32, width], Scalar::F32)?;
-    let partial_ml_desc = Tensor::new([1, heads, splits as i32, 4], Scalar::F32)?;
+    let partial_out_desc = Tensor::new([1, rows, splits as i32, width], Scalar::F32)?;
+    let partial_ml_desc = Tensor::new([1, rows, splits as i32, 4], Scalar::F32)?;
     let mut split_inputs = vec![
         (c"query", &query_port),
         (c"key", &key),
-        (c"mask", &mask),
+        port,
         (c"values", &value),
     ];
     if let Some((k, v)) = &tail {
@@ -597,7 +625,7 @@ MAIN_FUNCTION($0) {{
                 (c"partial_out", partial_out_desc),
                 (c"partial_ml", partial_ml_desc),
             ],
-            Some([(wg_threads * splits) as u32, heads as u32, 1]),
+            Some([(wg_threads * splits) as u32, rows as u32, 1]),
             Some([wg_threads as u32, 1, 1]),
         )?
     };
@@ -608,7 +636,9 @@ MAIN_FUNCTION($0) {{
         r#"
 MAIN_FUNCTION($0) {{
   int vl = ucl::GetLocalId<0>();
-  int y = ucl::GetGlobalId<1>();
+  int row = ucl::GetGlobalId<1>();
+  int y = row / {q};
+  int qpos = row % {q};
   if (vl >= {v_slices}) return;
 
   float m_global = {negative_infinity};
@@ -616,7 +646,7 @@ MAIN_FUNCTION($0) {{
   int any_nan = 0;
   float nan_val = 0.0f;
   for (int sp = 0; sp < {splits}; ++sp) {{
-    float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+    float4 ml = args.partial_ml.Read(sp, row, 0, 0);
     if (ml.w != 0.0f) {{
       any_nan = 1;
       nan_val = ml.z;
@@ -629,29 +659,29 @@ MAIN_FUNCTION($0) {{
   }}
   if (any_nan != 0) {{
     float4 nan_out = float4(nan_val);
-    args.output.Write(nan_out, 0, y, vl, 0);
+    args.output.Write(nan_out, qpos, y, vl, 0);
     return;
   }}
   if (any_valid == 0) {{
     float4 zero_out = ucl::Init<float4>(0.0f);
-    args.output.Write(zero_out, 0, y, vl, 0);
+    args.output.Write(zero_out, qpos, y, vl, 0);
     return;
   }}
   bool m_inf = ucl::Reinterpret<float, uint>(m_global) == 0x7f800000u;
   float l_tot = 0.0f;
   float4 sum = ucl::Init<float4>(0.0f);
   for (int sp = 0; sp < {splits}; ++sp) {{
-    float4 ml = args.partial_ml.Read(sp, y, 0, 0);
+    float4 ml = args.partial_ml.Read(sp, row, 0, 0);
     if (ml.z != 0.0f) {{
       float sc = m_inf ? (ml.x == m_global ? 1.0f : 0.0f) : exp(ml.x - m_global);
       l_tot += ml.y * sc;
       if (sc != 0.0f) {{
-        sum = fma(float4(sc), args.partial_out.Read(sp, y, vl, 0), sum);
+        sum = fma(float4(sc), args.partial_out.Read(sp, row, vl, 0), sum);
       }}
     }}
   }}
   float4 out = l_tot > 0.0f ? (sum / l_tot) : ucl::Init<float4>(0.0f);
-  args.output.Write(out, 0, y, vl, 0);
+  args.output.Write(out, qpos, y, vl, 0);
 }}
 "#
     );
@@ -661,7 +691,7 @@ MAIN_FUNCTION($0) {{
             &reduce_source,
             &[(c"partial_out", partial_out), (c"partial_ml", partial_ml)],
             &[(c"output", output)],
-            Some([v_group_size as u32, heads as u32, 1]),
+            Some([v_group_size as u32, rows as u32, 1]),
             Some([v_group_size as u32, 1, 1]),
         )?
     };
