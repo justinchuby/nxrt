@@ -26,8 +26,6 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     let [_, kh, keys, width] = flat_value.map_or_else(|| value.shape(), |(shape, _)| shape);
     let root_scale = literal(scale.sqrt());
     let negative_infinity = literal(f32::NEG_INFINITY);
-    let read_key = decode_read("key", "d", depth, keys, flat_key);
-    let read_value = decode_read("values", "vl", width, keys, flat_value);
     let head_group = heads / kh;
     let d_slices = (depth / 4) as usize;
     let v_slices = (width / 4) as usize;
@@ -50,7 +48,28 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     let stream_threads = v_group_size / slices_per_lane;
     let wg_threads = stream_threads * v_groups;
     let num_sg = wg_threads / 32;
-    let upper = paired.then(|| decode_read("values", "(vl + 1)", width, keys, flat_value));
+    // Flat FP16 rows contain two half4 slices per int4. Address the
+    // requested slice directly so adjacent lanes need no half selection.
+    let read = |tensor: &str, lane: &str, channels: i32, flat| {
+        if paired
+            && channels % 8 == 0
+            && kh
+                .checked_mul(keys)
+                .and_then(|rows| rows.checked_mul(channels / 4))
+                .is_some()
+            && matches!(flat, Some((_, super::super::FlatCache::PackedF16)))
+        {
+            let slices = channels / 4;
+            format!(
+                "float4(reinterpret_cast<device const half4*>(args.{tensor}.GetHandle())[(value_head * {keys} + token) * {slices} + {lane}])"
+            )
+        } else {
+            decode_read(tensor, lane, channels, keys, flat)
+        }
+    };
+    let read_key = read("key", "d", depth, flat_key);
+    let read_value = read("values", "vl", width, flat_value);
+    let upper = paired.then(|| read("values", "(vl + 1)", width, flat_value));
     let (init_upper, zero_upper, store_upper, merge_upper) = if paired {
         (
             "float4 upper = float4(0.0f);",
