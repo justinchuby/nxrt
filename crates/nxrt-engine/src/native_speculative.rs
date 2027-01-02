@@ -2577,8 +2577,8 @@ impl<'a> NativeSpeculativeDriver<'a> {
             }
         };
         self.execution.dynamic_k.observe(k, accepted);
-        stats.accepted_tokens += accepted;
-        crate::execution_metrics::speculative_accepted(accepted);
+        // The anchor was already published. Only draft matches enter this count.
+        self.record_acceptance(ProposalPrefix::Speculative, accepted, stats)?;
         state.clock.record_speculative(*stats);
 
         // Snapshot the exact target `mtp_hidden_state` rows `[0..=accepted]`
