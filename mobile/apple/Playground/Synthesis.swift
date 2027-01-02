@@ -9,14 +9,12 @@ import SwiftUI
 private let sampleText = "Welcome to the playground."
 
 struct Synthesis: Sendable {
-  let model: HubArtifact
-  let vocab: HubArtifact
+  let files: CatalogFiles
 
   private func withVoice<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
       _ body: @Sendable (Model, Model.Descriptor) async throws -> T) async throws -> T {
     try Task.checkCancellation()
-    return try await Stage.withModel("mms", model.open(in: root), maxLoadBytes: 128_000_000,
-                                     admission: admission, sidecar: (vocab.open(in: root), "vocab.json")) { owner in
+    return try await files.withModel(root, maxLoadBytes: 128_000_000, admission: admission) { owner in
       let voices = owner.descriptors.filter { $0.synthesis != nil }
       guard voices.count == 1, let voice = voices.first else {
         throw LabError("Expected one speech synthesis interface in the example.")

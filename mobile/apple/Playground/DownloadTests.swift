@@ -35,6 +35,23 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testExampleBindings() throws {
+    let examples = Examples(for: nil)
+    for (scene, folder, alias) in [(Scenario.story, "tiny", "text.json"),
+                                   (.decision, "mnli", "pair.json"), (.voice, "mms", "vocab.json")] {
+      let pins = try XCTUnwrap(examples[scene]).files
+      let reversed = try HubSelection(pins[1], companions: [pins[0]], maxBytes: HubInstaller.ceiling)
+      let files = try CatalogFiles(folder, reversed)
+      XCTAssertEqual(files.aliases["model.onnx"]?.descriptor, pins[0].descriptor)
+      XCTAssertEqual(files.aliases[alias]?.descriptor, pins[1].descriptor)
+      let partial = try HubSelection(pins[0], companions: [], maxBytes: HubInstaller.ceiling)
+      XCTAssertThrowsError(try CatalogFiles(folder, partial))
+    }
+    let story = try XCTUnwrap(examples[.story])
+    XCTAssertThrowsError(try CatalogFiles("mnli", story))
+  }
+
+  @MainActor
   func testCaptionBindings() throws {
     func pins(_ name: String) throws -> [HubArtifact] {
       try HubSelection(descriptor: Data(contentsOf: Speech.resource(name)), maxBytes: HubInstaller.ceiling).files
@@ -152,8 +169,7 @@ final class DownloadTests: XCTestCase {
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the story model and tokenizer.")
     let stories = try XCTUnwrap(Examples(for: .story).story)
     let host = try ConcurrencyLimiter(limit: 1)
-    try await Stage.withModel("tiny", stories.model.open(in: root), maxLoadBytes: 16_000_000, admission: host,
-                              sidecar: (stories.tokenizer.open(in: root), "text.json")) { model in
+    try await stories.files.withModel(root, maxLoadBytes: 16_000_000, admission: host) { model in
       let choice = try XCTUnwrap(model.generationChoices.first { $0.name == "generate" })
       XCTAssertEqual(choice.feedbackBytesPerRow, 4096)
       XCTAssertEqual(choice.feedbackBytes(consumedRows: 0), 0)
@@ -495,8 +511,8 @@ final class DownloadTests: XCTestCase {
     let pins = ModelStore.destination(in: URL.temporaryDirectory)
     try FileManager.default.createDirectory(at: pins, withIntermediateDirectories: false)
     defer { try? FileManager.default.removeItem(at: pins) }
-    try FileManager.default.linkItem(at: graph, to: voice.model.file(in: pins))
-    try FileManager.default.linkItem(at: root.appendingPathComponent("vocab.json"), to: voice.vocab.file(in: pins))
+    try FileManager.default.linkItem(at: graph, to: XCTUnwrap(voice.files.aliases["model.onnx"]).file(in: pins))
+    try FileManager.default.linkItem(at: root.appendingPathComponent("vocab.json"), to: XCTUnwrap(voice.files.aliases["vocab.json"]).file(in: pins))
     let host = try ConcurrencyLimiter(limit: 1)
     let descriptor = try await voice.inspect(root: pins, admission: host)
     let capability = try XCTUnwrap(descriptor.synthesis)

@@ -1,0 +1,8 @@
+{
+  "repository": "Xenova/mms-tts-eng",
+  "files": {
+    "model.onnx": "onnx/model.onnx",
+    "vocab.json": "vocab.json"
+  },
+  "samples": []
+}

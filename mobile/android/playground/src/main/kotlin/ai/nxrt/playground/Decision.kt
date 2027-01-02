@@ -1,7 +1,6 @@
 package ai.nxrt.playground
 
 import ai.nxrt.ConcurrencyLimiter
-import ai.nxrt.HubArtifact
 import ai.nxrt.Model
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.platform.testTag
@@ -17,7 +16,7 @@ internal const val billingTicket = "I was charged twice. Please refund my money 
 private const val technical = "My computer crashes when I open the app."
 private const val refund = "The customer wants a refund."
 
-internal class Decision(private val model: HubArtifact, private val tokenizer: HubArtifact) {
+internal class Decision(private val files: CatalogFiles) {
 
     suspend fun analyze(root: File, host: ConcurrencyLimiter, ticket: String, claim: String): List<String> =
         withContext(Dispatchers.IO) {
@@ -26,7 +25,7 @@ internal class Decision(private val model: HubArtifact, private val tokenizer: H
             }
             val hypotheses = listOf("This is about a payment.", "This is about a software problem.",
                 "This is about sales.")
-            Stage.withModel("mnli", model.open(root), 32_000_000, host, tokenizer.open(root) to "pair.json") { packageModel ->
+            files.withModel(root, 32_000_000, host) { packageModel ->
                 val scorer = packageModel.prepareEntailment()
                 val routes = scorer.rank(ticket, hypotheses)
                 ensureActive()

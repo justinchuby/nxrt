@@ -172,40 +172,6 @@ enum TransducerCaptions {
 
 }
 
-/// Bind bundled workflow aliases to exact Hub paths. Only pins open local files.
-struct CatalogFiles {
-  let aliases: [String: HubArtifact]
-  let samples: [HubArtifact]
-
-  init(_ folder: String, _ selection: HubSelection) throws {
-    struct Manifest: Decodable {
-      let files: [String: String]
-      let samples: [String]
-    }
-    let decoder = JSONDecoder()
-    let url = try Speech.resource("workflows").appendingPathComponent(folder).appendingPathComponent("hub.json")
-    let manifest = try decoder.decode(Manifest.self, from: Data(contentsOf: url))
-    var pins = [String: HubArtifact]()
-    for pin in selection.files {
-      let path = try decoder.decode(HubFileLink.self, from: pin.descriptor).filename
-      pins[path] = pin
-    }
-    func bind(_ path: String) throws -> HubArtifact {
-      guard let pin = pins.removeValue(forKey: path) else {
-        throw LabError("Missing or repeated Hub path: \(path)")
-      }
-      return pin
-    }
-    aliases = try manifest.files.mapValues(bind)
-    samples = try manifest.samples.map(bind)
-    guard pins.isEmpty else { throw LabError("Unexpected files in the installed example.") }
-  }
-
-  func open(in root: URL) throws -> [(URL, String)] {
-    try aliases.map { (try $0.value.open(in: root), $0.key) }
-  }
-}
-
 extension CaptionPlan {
   static func starling(_ selection: HubSelection, _ root: URL) -> Self {
     Self(title: "Continuous captions · Starling",

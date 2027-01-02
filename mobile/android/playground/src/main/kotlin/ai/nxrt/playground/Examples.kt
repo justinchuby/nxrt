@@ -14,7 +14,8 @@ internal class Demo(
     val description: String,
     val selection: HubSelection,
     val linkLabel: String? = null,
-    val link: String? = null
+    val link: String? = null,
+    val workflow: CatalogFiles? = null
 ) {
     val identities = selection.identities
     val files = selection.files
@@ -40,10 +41,12 @@ internal fun readExamples(scene: Scene?, read: (String) -> String): Examples {
         return HubSelection(model, listOfNotNull(extra), HubInstaller.ceiling)
     }
     fun example(task: Scene?, name: String, description: String, linkLabel: String? = null,
-                link: String? = null, pins: () -> HubSelection) {
+                link: String? = null, folder: String? = null, pins: () -> HubSelection) {
         if (scene != null && scene != task) return
         try {
-            demos += Demo(task, name, description, pins(), linkLabel, link)
+            val selection = pins()
+            demos += Demo(task, name, description, selection, linkLabel, link,
+                folder?.let { CatalogFiles(it, selection) })
         } catch (error: CancellationException) {
             throw error
         } catch (_: Exception) {
@@ -58,7 +61,7 @@ internal fun readExamples(scene: Scene?, read: (String) -> String): Examples {
         selection("kolam", 3_000_000)
     }
     example(Scene.Voice, "MMS voice", "Xenova/mms-tts-eng · Base model CC BY-NC 4.0 · Noncommercial use only",
-        "Review MMS voice license", "https://huggingface.co/facebook/mms-tts-eng") {
+        "Review MMS voice license", "https://huggingface.co/facebook/mms-tts-eng", folder = "mms") {
         selection("mms", 120_000_000, "mms_vocab")
     }
     example(Scene.Segment, "U²-Net", "nfa04/u2netp-onnx · Apache-2.0") {
@@ -68,11 +71,11 @@ internal fun readExamples(scene: Scene?, read: (String) -> String): Examples {
         selection("mobilenet", 16_000_000)
     }
     example(Scene.Story, "TinyStories", "onnx-community/TinyStories-1M-ONNX · License unspecified",
-        "Review model card", "https://huggingface.co/onnx-community/TinyStories-1M-ONNX") {
+        "Review model card", "https://huggingface.co/onnx-community/TinyStories-1M-ONNX", folder = "tiny") {
         selection("tiny", 16_000_000, "tiny_tokenizer")
     }
     example(Scene.Decision, "MobileBERT", "Xenova/mobilebert-uncased-mnli · License unspecified",
-        "Review MobileBERT model card", "https://huggingface.co/Xenova/mobilebert-uncased-mnli") {
+        "Review MobileBERT model card", "https://huggingface.co/Xenova/mobilebert-uncased-mnli", folder = "mnli") {
         selection("mnli", 32_000_000, "mnli_tokenizer")
     }
     example(Scene.Transcribe, "NeMo", "branchkit/nemo-ctc-en-conformer-small-onnx · CC BY 4.0") {
