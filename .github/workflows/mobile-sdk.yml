@@ -124,7 +124,8 @@ jobs:
           python3 mobile/test_drift_attention.py
           python3 mobile/test_sdk_inventory.py
           version=$(python3 -c 'import tomllib; print(tomllib.load(open("Cargo.toml", "rb"))["workspace"]["package"]["version"])')
-          python3 mobile/sdk_inventory.py android mobile/android/build/maven "$version" --symbols mobile/android/build/symbols
+          python3 mobile/sdk_inventory.py android mobile/android/build/maven "$version" --symbols mobile/android/build/symbols --snapshot-checksums
+          (cd mobile/android/build/symbols && sha256sum -c SHA256SUMS)
           mobile/android/check-maven.sh
       - name: Record Android snapshot toolchain
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots
@@ -137,10 +138,7 @@ jobs:
             cat "$ANDROID_HOME/ndk/28.2.13676358/source.properties"
             sha256sum Cargo.lock mobile/android/build.gradle.kts
           } > mobile/android/build/maven/build-info.txt
-          cd mobile/android/build/symbols
-          find . -name libnxrt_jni.so -type f -print0 | sort -z | xargs -0 sha256sum > SHA256SUMS
-          test "$(wc -l < SHA256SUMS)" -eq 5
-          sha256sum -c SHA256SUMS
+          cp mobile/android/build/consumer/sdk-dependencies.txt mobile/android/build/maven/
       - name: Retain checked Android Maven snapshot
         if: github.event_name == 'workflow_dispatch' && inputs.snapshots
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7

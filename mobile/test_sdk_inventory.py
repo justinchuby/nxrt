@@ -8,7 +8,7 @@ import unittest
 from pathlib import Path
 from unittest.mock import patch
 
-from sdk_inventory import VARIANTS, symbol_pairs, verify_pairs
+from sdk_inventory import VARIANTS, snapshot_checksums, symbol_pairs, verify_pairs
 
 
 class AndroidSymbolTests(unittest.TestCase):
@@ -50,6 +50,24 @@ class AndroidSymbolTests(unittest.TestCase):
             verify_pairs(expected, actual)
         self.assertEqual(output.getvalue().count("Build ID aabbccdd"), len(VARIANTS))
         self.assertIn("1/hubText/arm64-v8a", output.getvalue())
+
+    def test_snapshot_matches_coordinates(self):
+        pairs = self.stage()
+        snapshot_checksums(self.root, pairs)
+        manifest = self.root / "SHA256SUMS"
+        expected = sorted((p["path"], p["sha256"]) for p in pairs.values())
+        self.assertEqual(
+            manifest.read_text(), "".join(f"{sha}  {path}\n" for path, sha in expected)
+        )
+        snapshot_checksums(self.root, pairs)
+        # A stale library replacing a missing one preserves the file count.
+        original = self.root / expected[0][0]
+        original.rename(self.root / "stale.so")
+        with self.assertRaisesRegex(ValueError, "stale.so"):
+            snapshot_checksums(self.root, pairs)
+        original.symlink_to(self.root / "stale.so")
+        with self.assertRaisesRegex(ValueError, "symlink"):
+            snapshot_checksums(self.root, pairs)
 
     def test_wrong_build_or_variant(self):
         expected = self.stage()
