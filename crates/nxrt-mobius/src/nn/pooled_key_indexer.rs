@@ -447,30 +447,24 @@ impl PooledKeyIndexer {
         )?;
         let mean = op.cast(&mean, self.config.dtype)?;
         let mean = self.key_norm.forward(op, mean)?;
-        let cos = slice(
-            op,
-            &grouped.groups,
-            self.config.head_width as i64,
-            (self.config.head_width + self.config.rotary_width) as i64,
-            -1,
-        )?;
-        let sin = slice(
-            op,
-            &grouped.groups,
-            (self.config.head_width + self.config.rotary_width) as i64,
-            self.raw_width as i64,
-            -1,
-        )?;
-        let cos = op.onnx(
-            "Gather",
-            &[(&cos).into(), Input::I64(0)],
-            &[("axis", Attribute::Int(2))],
-        )?;
-        let sin = op.onnx(
-            "Gather",
-            &[(&sin).into(), Input::I64(0)],
-            &[("axis", Attribute::Int(2))],
-        )?;
+        // Each pooled key uses the position of its first group member.
+        // Select that row and the requested channels in the same Slice.
+        let mut position = |start: usize, end: usize| -> Result<Value> {
+            let first = op.onnx(
+                "Slice",
+                &[
+                    (&grouped.groups).into(),
+                    Input::Ints(&[0, start as i64]),
+                    Input::Ints(&[1, end as i64]),
+                    Input::Ints(&[2, 3]),
+                ],
+                &[],
+            )?;
+            op.onnx("Squeeze", &[(&first).into(), Input::Ints(&[2])], &[])
+        };
+        let split = self.config.head_width + self.config.rotary_width;
+        let cos = position(self.config.head_width, split)?;
+        let sin = position(split, self.raw_width)?;
         let keys = unsqueeze(op, &mean, 2)?;
         let keys = self.rotary(op, &keys, &cos, &sin)?;
         let keys = op.onnx("Squeeze", &[(&keys).into(), Input::Ints(&[2])], &[])?;
