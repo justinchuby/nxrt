@@ -165,7 +165,10 @@ pub(super) fn check_replay_with_aliases(
         api.ablation = policy.observed();
         let device = Device::open_device(api, 0)?;
         let before = plan::DISCOVERIES.with(|v| v.get());
-        let exe = if matches!(name, "TensorScatterPair" | "ScatterElementsPair") {
+        let exe = if matches!(
+            name,
+            "TensorScatterPair" | "ScatterElementsPair" | "SelectedRowDot"
+        ) {
             let (exe, status, _, _) = compile_graph(
                 &|_| false,
                 &device,
@@ -174,7 +177,10 @@ pub(super) fn check_replay_with_aliases(
                 &[],
                 None,
             )?;
-            assert_eq!(status.checked, graph.inputs().len() == 5);
+            assert_eq!(
+                status.checked,
+                graph.inputs().len() == 5 || name == "SelectedRowDot"
+            );
             exe
         } else {
             compile(&device, &graph)?
@@ -1043,5 +1049,57 @@ fn metal_private_activation_with_packed_head() -> anyhow::Result<()> {
         assert_eq!(scores, std::array::from_fn(|i| raw[i] + bias[i]));
     }
     assert_eq!(plan::DISCOVERIES.with(|v| v.get()), before);
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the Metal backend"]
+fn metal_reloaded_selected_row_dot_checks_signed_indices() -> anyhow::Result<()> {
+    let g = selected_dot::fixture(-1, false);
+    check_replay(
+        g,
+        crate::fusion::Rules::DriftSelectedRowDot,
+        "SelectedRowDot",
+        |exe| {
+            let weight = |r: usize, k: usize| ((r + 1) as f32) * ((k % 9) as f32 - 4.);
+            let table = (0..7 * 132)
+                .map(|i| {
+                    let bits = |k| weight(i / 132, k).to_bits() >> 16;
+                    f32::from_bits(bits(i % 132 * 2) | (bits(i % 132 * 2 + 1) << 16))
+                })
+                .collect();
+            let x: Vec<_> = (0..264).map(|i| ((i % 13) as f32 - 6.) / 8.).collect();
+            let ids = [-7i64, 0, 6, -1, 3, 3, 1, -3];
+            let mut v = vec![table, vec![], x, vec![0.; 8], vec![0.]];
+            for bad in [
+                None,
+                Some(7),
+                Some(-8),
+                Some(1i64 << 32),
+                Some(-(1i64 << 32)),
+                None,
+            ] {
+                let mut input = ids;
+                if let Some(b) = bad {
+                    input[6] = b;
+                }
+                v[1] = input
+                    .into_iter()
+                    .flat_map(|id| [f32::from_bits(id as u32), f32::from_bits((id >> 32) as u32)])
+                    .collect();
+                host_run(exe, &mut v, &[0, 1, 2], &[3, 4])?;
+                assert_eq!(v[4][0] != 0., bad.is_some());
+                if bad.is_none() {
+                    for (i, id) in ids.into_iter().enumerate() {
+                        let expected: f32 = (0..264)
+                            .map(|k| weight(id.rem_euclid(7) as usize, k) * v[2][k])
+                            .sum();
+                        assert_eq!(v[3][i], expected);
+                    }
+                }
+            }
+            Ok(())
+        },
+    )?;
     Ok(())
 }

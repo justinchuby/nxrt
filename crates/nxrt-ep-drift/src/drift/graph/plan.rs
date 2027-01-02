@@ -870,6 +870,9 @@ impl<'g> Discovery<'g> {
                 .ok_or_else(|| invalid("gated RMS lost its admitted layout"))?;
             schedule.fixed(&mut signatures, id, op.into_node());
         }
+        for (id, op) in self.projection.selected_dots.drain() {
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
         for (id, op) in self.projection.finite_checks.drain() {
             schedule.fixed(&mut signatures, id, op);
         }

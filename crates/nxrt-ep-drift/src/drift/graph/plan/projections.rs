@@ -3,6 +3,7 @@ use super::*;
 pub(super) struct Candidates {
     pub(super) direct_filters: HashMap<NodeId, ValueId>,
 
+    pub(super) selected_dots: HashMap<NodeId, selected_dot::SelectedRowDot>,
     pub(super) finite_checks: HashMap<NodeId, Node>,
     pub(super) snakes: HashMap<NodeId, snake::Snake>,
     pub(super) l2_normalizations: HashMap<NodeId, fixed::SumSquares>,
@@ -27,6 +28,30 @@ impl Discovery<'_> {
     ) -> Result<()> {
         let graph = self.layout.graph;
         let subgroup = self.layout.subgroup;
+        if selected_dot::supports(device_info, subgroup)
+            && graph.nodes().values().any(|n| n.op_type == "Gather")
+        {
+            for matched in self
+                .layout
+                .matcher
+                .find_matches(&selected_dot::PATTERN, closed_options())
+                .map_err(|e| invalid(format!("matching selected row dot: {e}")))?
+            {
+                let Some((root, op)) = selected_dot::recognize(graph, &matched) else {
+                    continue;
+                };
+                if admit!(
+                    DriftSelectedRowDot,
+                    api,
+                    self.layout.selection,
+                    self.layout.skipped_views,
+                    root,
+                    matched.nodes().iter().copied().filter(|&id| id != root)
+                ) {
+                    self.projection.selected_dots.insert(root, op);
+                }
+            }
+        }
         if subgroup
             && crate::drift::builder::supports_x(device_info, 32)
             && graph.nodes().values().any(|n| n.op_type == "ReduceMax")

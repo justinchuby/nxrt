@@ -354,6 +354,7 @@ jobs:
             drift::graph::fixed::view_tests::metal_reloaded_snake_with_static_views
             drift::graph::fixed::terminal_tests::metal_reloaded_snake_with_terminal_math
             drift::graph::tests_fixed_cache::metal_fp32_tensor_scatter_alias_with_external_attention_lengths
+            drift::graph::fixed::tests::metal_reloaded_selected_row_dot_checks_signed_indices
             drift::graph::fixed::tests::metal_reloaded_sum_squares_preserves_normalization
           )
           NXRT_DRIFT_REPLAY_RUNS=5 cargo test --locked --release -p nxrt-ep-drift --lib --features fusion-ablation -- \

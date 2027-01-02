@@ -98,6 +98,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
     }
     if source.is_default_domain() {
         match call.op_type.as_str() {
+            "SelectedRowDot" => return source.op_type == "ReduceSum" && slot == 1,
             "AnyNonFinite" | "ArgMaxWithNonFinite" => {
                 return matches!(source.op_type.as_str(), "LessOrEqual" | "ReduceMax") && slot == 1;
             }
@@ -259,6 +260,7 @@ register_kernels! {
     Product(TransposedProduct) { crate::fused_matmul::OP => typed(DenseProduct) }
     Pair(ProjectionPair) { "ProjectionPair" => typed(PairedProduct) }
     CheckedMax(finite::CheckedMax) { "ArgMaxWithNonFinite" => typed(finite::CheckedRows) }
+    SelectedDot(selected_dot::SelectedRowDot) { "SelectedRowDot" => typed(selected_dot::Rows) }
     NonFinite(finite::AnyNonFinite) { "AnyNonFinite" => typed(finite::Rows) }
     Snake(snake::Snake) { "Snake" => typed(snake::Broadcast) }
     SumSquares(SumSquares) { "SumSquares" => typed(HeadReduction) }

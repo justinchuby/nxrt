@@ -70,6 +70,7 @@ pub(crate) use math29::split::wire::FuseSplitGlu;
 mod finite;
 pub(crate) mod prefix;
 mod row_layer;
+mod selected_dot;
 mod snake;
 mod standalone;
 mod transfer;
