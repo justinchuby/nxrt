@@ -10,9 +10,9 @@ if [[ ( "$window" != 0 || -n "${NXRT_REPLAY_REPORT:-}" ) && -z "${ANDROID_SERIAL
     echo "Select a target for Lab replay." >&2
     exit 2
 fi
-if [[ "${NXRT_CHECK_SPEECH:-}" == 1 ]]; then
+if [[ "${NXRT_CHECK_SPEECH:-}" == 1 || "${NXRT_CHECK_PLAYGROUND:-}" == 1 ]]; then
     if [[ "${ANDROID_SERIAL:-}" != emulator-* || "$(adb -s "$ANDROID_SERIAL" shell getprop ro.kernel.qemu)" != 1 ]]; then
-        echo "Select a running Android emulator for the optional speech fixture." >&2
+        echo "Select a running Android emulator for optional speech or Playground checks." >&2
         exit 2
     fi
 fi
@@ -28,11 +28,11 @@ fi
 cp ../native/{relu,history,accumulator,integers,image_mean}.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../catalog/mobilenet_input.onnx.textproto "$work/src/sdkChecks/assets/"
 cp ../native/{external,history}.nxrtpackage "$work/src/sdkChecks/assets/"
-cp ../native/external.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
+cp ../native/{external,chat,generation,completion}.pin.json ../native/external.onnx.textproto ../catalog/mnist.json "$work/src/hub/assets/"
 mkdir -p "$work/src/workflowChecks/assets/tiny-llm" "$work/src/workflowChecks/assets/workflow"
 cp ../native/tests/workflow/inference_metadata.json "$work/src/workflowChecks/assets/workflow/"
 cp ../native/relu.onnx.textproto "$work/src/workflowChecks/assets/workflow/model.onnx.textproto"
-cp ../native/chat.nxrtpackage "$work/src/workflowChecks/assets/"
+cp ../native/{chat,completion}.nxrtpackage "$work/src/workflowChecks/assets/"
 cp ../../tests/fixtures/tiny-llm/{model.onnx.textproto,tokenizer.json,inference_metadata.yaml} "$work/src/workflowChecks/assets/tiny-llm/"
 mkdir -p "$work/src/workflowChecks/assets"
 cp ../native/generation.nxrtpackage "$work/src/workflowChecks/assets/"
@@ -69,6 +69,10 @@ apk, manifest, version = sys.argv[1:]
 inventory = json.loads(Path(manifest).read_bytes())
 expected = inventory["packages"][f"ai.nxrt:nxrt-hub-text-workflow:{version}"]["jniSha256"]
 with zipfile.ZipFile(apk) as archive:
+    for fixture in ("external", "chat"):
+        name = f"{fixture}.nxrtpackage"
+        if archive.read(f"assets/{name}") != (Path("../native") / name).read_bytes():
+            sys.exit(f"Playground asset {name} differs from the standalone consumer fixture")
     libs = [name for name in archive.namelist() if name.endswith(".so")]
     bridge = "lib/arm64-v8a/libnxrt_jni.so"
     if libs.count(bridge) != 1 or len(libs) != len(set(libs)):
@@ -80,6 +84,19 @@ with zipfile.ZipFile(apk) as archive:
             sys.exit(f"{apk}: Playground JNI differs from the selected Hub + Text + Workflow AAR. Refresh Gradle dependencies.")
     print(f"Standalone Playground verified {len(libs)} ARM64 libraries including the Hub + Text + Workflow JNI bridge")
 PYTHON
+if [[ "${NXRT_CHECK_PLAYGROUND:-}" == 1 ]]; then
+    adb -s "$ANDROID_SERIAL" install -r "$app"
+    adb -s "$ANDROID_SERIAL" install -r "$demo/sample/android/playground/build/outputs/apk/androidTest/debug/Playground-debug-androidTest.apk"
+    for test in packagedGraph packagedGeneration; do
+        result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -r \
+            -e class "ai.nxrt.playground.PlaygroundTest#$test" ai.nxrt.playground.test/androidx.test.runner.AndroidJUnitRunner)
+        echo "$result"
+        grep -q '^INSTRUMENTATION_STATUS_CODE: 0' <<<"$result" || {
+            echo "Playground $test did not pass. Use an emulator with an empty Playground library." >&2
+            exit 1
+        }
+    done
+fi
 baseline=build/consumer/empty.apk
 cp "$work/build/outputs/apk/empty/release/consumer-empty-release.apk" "$baseline"
 missing=build/consumer/missingJni.apk
@@ -111,7 +128,7 @@ for variant in core hub text hubText workflow hubTextWorkflow; do
     if [[ "$variant" == workflow ]]; then
         grep -Fq '.SpeechCheck"' <<<"$manifest" || { echo "Missing SpeechCheck runner" >&2; exit 1; }
     fi
-    if [[ "$variant" == hub ]]; then
+    if [[ "$variant" == hub || "$variant" == hubTextWorkflow ]]; then
         grep -Fq '.PackageCheck"' <<<"$manifest" || { echo "Missing PackageCheck runner" >&2; exit 1; }
     fi
     if [[ -n "${ANDROID_SERIAL:-}" ]]; then
@@ -137,13 +154,24 @@ for variant in core hub text hubText workflow hubTextWorkflow; do
             grep -q 'nxrtReplay=passed' <<<"$result"
             python3 ../check-sustained.py "$window" "$replay" <<<"$result"
         fi
-        if [[ "$variant" == hub ]]; then
-            for phase in install reopen; do
-                adb -s "$ANDROID_SERIAL" shell am force-stop ai.nxrt.consumer
-                result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e phase "$phase" ai.nxrt.consumer/.PackageCheck)
-                echo "$result"
-                grep -q "nxrtPackage=$phase" <<<"$result"
-            done
-        fi
+        case "$variant" in
+            hub) fixtures=(external) ;;
+            hubTextWorkflow) fixtures=(chat generation completion) ;;
+            *) continue ;;
+        esac
+        for fixture in "${fixtures[@]}"; do
+            mode=$fixture
+            if [[ "$fixture" == generation ]]; then mode=chat; fi
+            adb -s "$ANDROID_SERIAL" shell am force-stop ai.nxrt.consumer
+            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e phase install -e fixture "$fixture" ai.nxrt.consumer/.PackageCheck)
+            echo "$fixture $result"
+            grep -q "nxrtPackage=install" <<<"$result"
+            grep -q "nxrtMode=$mode" <<<"$result"
+            adb -s "$ANDROID_SERIAL" shell am force-stop ai.nxrt.consumer
+            result=$(adb -s "$ANDROID_SERIAL" shell am instrument -w -e phase reopen ai.nxrt.consumer/.PackageCheck)
+            echo "$fixture $result"
+            grep -q "nxrtPackage=reopen" <<<"$result"
+            grep -q "nxrtMode=$mode" <<<"$result"
+        done
     fi
 done

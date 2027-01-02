@@ -1,5 +1,8 @@
 import Foundation
 import NXRT
+#if CHECK_WORKFLOW
+import NXRTWorkflow
+#endif
 #if CHECK_HUB
 import NXRTHub
 import NXRTModelSource
@@ -120,28 +123,60 @@ if arguments.count == 6 && arguments[1] == "--replay" {
 // The second process receives only the installation directory.
 if arguments.count >= 3 && arguments[1] == "--package" {
   let directory = URL(fileURLWithPath: arguments[2], isDirectory: true)
-  if arguments.count == 4 {
+  let budget: UInt64 = 65536
+  let installing = arguments.count == 5
+  if installing {
     let fixtures = URL(fileURLWithPath: arguments[3], isDirectory: true)
+    let name = arguments[4]
+    precondition(["external", "chat", "generation", "completion"].contains(name))
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: false)
-    let data = try Data(contentsOf: fixtures.appendingPathComponent("external.pin.json"))
-    let pin = try HubArtifact(descriptor: data, maxBytes: 4096)
-    let source = LocalFileSource(fixtures.appendingPathComponent("external.nxrtpackage"))
+    let data = try Data(contentsOf: fixtures.appendingPathComponent(name + ".pin.json"))
+    let pin = try HubArtifact(descriptor: data, maxBytes: budget)
+    let source = LocalFileSource(fixtures.appendingPathComponent(name + ".nxrtpackage"))
     let installer = HubInstaller(directory: directory) { _ in source }
-    _ = try await installer.install(pin, budget: 4096)
+    _ = try await installer.install(pin, budget: budget)
   } else {
     precondition(arguments.count == 3)
   }
   let roots = try await ModelStore.shared.roots(in: directory)
   precondition(roots.count == 1)
-  try await HubSelection.withInstalled(in: roots[0], maxBytes: 4096) { files in
+  let mode = try await HubSelection.withInstalled(in: roots[0], maxBytes: budget) { files in
+    precondition(files.count == 1)
+    #if CHECK_WORKFLOW
+    return try await Model.withInspected(files[0]) { owner in
+      let choices = owner.generationChoices.filter(\.chat)
+      if choices.isEmpty {
+        precondition(owner.generationChoices.count == 1, "Expected a usable raw completion interface")
+        return "completion"
+      }
+      precondition(choices.count == 1, "Expected one installed chat interface")
+      let choice = choices[0]
+      let program = try await owner.prepareTensors(entry: choice.program)
+      try await program.withChat([.init(.user, "hello")], interface: choice.name,
+          options: ChatOptions(maxRenderedBytes: 65536, maxOperations: 1000000),
+          maxPromptTokens: 8192, maxNewTokens: 3, queueItems: 1) { events in
+        var reply = [TokenEvent]()
+        for try await event in events { reply.append(event) }
+        precondition(reply.map(\.token) == [4, 5] && reply.last?.stopped == true &&
+                     reply.last?.text == "reply", "Unexpected installed chat response")
+      }
+      return "chat"
+    }
+    #else
     let session = try await Session.load(files[0])
     let outputs = try await session.run(["X": Tensor([0], shape: [1])], outputs: ["Y"])
     let values = try outputs["Y"]?.floats()
     precondition(values == [2])
     await session.close()
+    return "external"
+    #endif
   }
-  if arguments.count == 3 { try await ModelStore.shared.remove(roots[0]) }
-  print(arguments.count == 4 ? "NXRT package installed" : "NXRT package reopened")
+  print("NXRT mode " + mode)
+  if !installing {
+    try await ModelStore.shared.remove(roots[0])
+    precondition(!FileManager.default.fileExists(atPath: roots[0].path))
+  }
+  print(installing ? "NXRT package installed" : "NXRT package reopened")
   exit(0)
 }
 #endif
@@ -416,7 +451,6 @@ for (source, destination) in [(direct, packaged), (packaged, direct), (packaged,
 print("NXRT state handoff passed")
 
 #if CHECK_WORKFLOW
-import NXRTWorkflow
 
 // Run the same graph through the public metadata contract of the packaged SDK.
 do {

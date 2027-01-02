@@ -1,4 +1,5 @@
 """Check the bundled catalog inventory without compiling workflow documents."""
+import hashlib
 import json
 from pathlib import Path
 import unittest
@@ -7,6 +8,16 @@ CATALOG = Path(__file__).parent / "catalog"
 
 
 class Catalog(unittest.TestCase):
+    def test_offline_install_pins(self):
+        native = CATALOG.parent / "native"
+        for fixture in ("external", "chat", "generation", "completion"):
+            with self.subTest(fixture=fixture):
+                pin = json.loads((native / f"{fixture}.pin.json").read_bytes())
+                data = (native / f"{fixture}.nxrtpackage").read_bytes()
+                self.assertEqual(pin["bytes"], len(data))
+                self.assertEqual(pin["sha256"], hashlib.sha256(data).hexdigest())
+                self.assertEqual(pin["filename"], "nested/model.nxrtpackage")
+
     def test_caption_files(self):
         for folder, snapshot in [("starlingEncoder", "starling"), ("nanoFeatures", "cohere")]:
             manifest = json.loads((CATALOG / "workflows" / folder / "hub.json").read_text())

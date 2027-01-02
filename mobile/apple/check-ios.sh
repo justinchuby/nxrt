@@ -28,7 +28,10 @@ if [[ -n "${NXRT_SWIFT_DISTRIBUTION:-}" ]]; then
     python3 mobile/sdk_inventory.py "apple-$flavor" "$NXRT_SWIFT_DISTRIBUTION" "$version"
     ditto -x -k "$NXRT_SWIFT_DISTRIBUTION/nxrt-swift-$flavor-$version.zip" "$work"
     distribution="$work/sdk"
-    cmp mobile/native/external.nxrtpackage "$distribution/native/external.nxrtpackage"
+    for fixture in external chat generation completion; do
+        cmp "mobile/native/$fixture.nxrtpackage" "$distribution/native/$fixture.nxrtpackage"
+        cmp "mobile/native/$fixture.pin.json" "$distribution/native/$fixture.pin.json"
+    done
 fi
 model="$distribution/native/external.nxrtpackage"
 if [[ -f "$work/replay.onnx" ]]; then model="$work/replay.onnx"; fi
@@ -79,7 +82,7 @@ for platform in iphoneos iphonesimulator; do
            -Xlinker -dead_strip -Xlinker -S -Xlinker -x
            -I "$native/Headers" -I "$dir" -package-name nxrt)
     modules=(NXRT NXRTWorkflow NXRTText NXRTModelSource NXRTHub)
-    variants=(core hub text workflow)
+    variants=(core hub text workflow hubWorkflow)
     for module in "${modules[@]}"; do
         "${swift[@]}" -module-name "$module" -emit-module -emit-library -static \
             -o "$dir/lib$module.a" "$distribution/apple/Sources/$module"/*.swift
@@ -92,6 +95,7 @@ for platform in iphoneos iphonesimulator; do
         case "$variant" in
             hub) flags+=(-DCHECK_HUB -lNXRTHub -lNXRTModelSource) ;;
             text) flags+=(-DCHECK_TEXT -lNXRTText) ;;
+            hubWorkflow) flags+=(-DCHECK_HUB -DCHECK_WORKFLOW -lNXRTHub -lNXRTModelSource -lNXRTWorkflow) ;;
             workflow) flags+=(-DCHECK_WORKFLOW -lNXRTWorkflow) ;;
         esac
         "${swift[@]}" mobile/apple/consumer/Sources/Check/main.swift \
@@ -99,7 +103,7 @@ for platform in iphoneos iphonesimulator; do
         size=$(stat -f %z "$binary")
         # Leave toolchain headroom over the measured release deltas in README.md.
         limit=36
-        if [[ $variant == workflow ]]; then limit=80; fi
+        if [[ $variant == workflow || $variant == hubWorkflow ]]; then limit=80; fi
         delta=$((size - baseline))
         echo "$platform $variant executable=$size empty=$baseline delta=$delta bytes limit=$limit MiB"
         if ((delta > limit * 1024 * 1024)); then
@@ -146,11 +150,20 @@ for platform in iphoneos iphonesimulator; do
                 grep -qx 'NXRT replay passed' "$dir/replay"
                 python3 mobile/check-sustained.py "$window" "$replay" < "$dir/replay"
             fi
-            if [[ "$variant" == hub ]]; then
-                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" "$distribution/native" | tee "$dir/install"
-                grep -qx 'NXRT package installed' "$dir/install"
-                xcrun simctl spawn "$simulator" "$binary" --package "$dir/store" | tee "$dir/reopen"
-                grep -qx 'NXRT package reopened' "$dir/reopen"
+            if [[ "$variant" == hub || "$variant" == hubWorkflow ]]; then
+                fixtures=(external)
+                if [[ "$variant" == hubWorkflow ]]; then fixtures=(chat generation completion); fi
+                for fixture in "${fixtures[@]}"; do
+                    mode=$fixture
+                    if [[ "$fixture" == generation ]]; then mode=chat; fi
+                    store="$dir/store-$fixture"
+                    xcrun simctl spawn "$simulator" "$binary" --package "$store" "$distribution/native" "$fixture" | tee "$dir/install"
+                    grep -qx 'NXRT package installed' "$dir/install"
+                    xcrun simctl spawn "$simulator" "$binary" --package "$store" | tee "$dir/reopen"
+                    grep -qx 'NXRT package reopened' "$dir/reopen"
+                    grep -qx "NXRT mode $mode" "$dir/install"
+                    grep -qx "NXRT mode $mode" "$dir/reopen"
+                done
             fi
         fi
     done
@@ -169,6 +182,7 @@ if [[ "${2:-}" == --playground ]]; then
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMemoryWarning \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testStateLab \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testMediaInputs \
+        -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGeneration \
         -only-testing:PlaygroundUITests/PlaygroundUITests/testPackagedGraph test | tee "$work/tests.log"
     # An existing library makes the UI test skip to protect the caller's data.
     required=(
@@ -176,7 +190,7 @@ if [[ "${2:-}" == --playground ]]; then
         testHostConditionsCoverBothSessions testUnavailablePlanIsDistinctFromZero testResumeOffline testFailedUpdatePreservesInstalledRevision
         testStorageCandidates testSharedDownload testDeletionDrainsWriter
         testPackageDirectoryHints testMixedFeeds testImageInput testContextGrowth
-        testExploreScenarios testBundledGraph testLargeTensorControls testMemoryWarning testStateLab testMediaInputs testPackagedGraph
+        testExploreScenarios testBundledGraph testLargeTensorControls testMemoryWarning testStateLab testMediaInputs testPackagedGraph testPackagedGeneration
     )
     for name in "${required[@]}"; do
         grep -Eq "Test Case .* $name\\]' passed" "$work/tests.log" || {

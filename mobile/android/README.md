@@ -276,9 +276,17 @@ JNI type still need runtime tests. Set
 `ANDROID_SERIAL` to an arm64 test emulator to also install and run each APK.
 Repeat with both 4 KB and 16 KB images. Without a serial it skips installation.
 
+The Hub and combined Hub + Text + Workflow clients also
+[reopen installed packages in fresh processes](../README.md#reopen-a-package-in-a-new-process).
+To run the packaged graph and chat UI checks in the standalone Playground,
+set `NXRT_CHECK_PLAYGROUND=1` alongside `ANDROID_SERIAL`. Use an emulator
+with an empty Playground library. This installs the demo and test APKs.
+A skipped UI test fails the check. No models are downloaded.
+
 ### Android release size
 
-Local arm64-v8a measurements for 0.1.0-dev.9 with AGP 8.10.1. The APK delta
+Local arm64-v8a measurements from the `cc0828a38` runtime with the independent
+consumer checks in this tree, SDK 0.1.0-dev.9, JDK 21 and AGP 8.10.1. The APK delta
 subtracts a 19,584-byte empty instrumentation APK with the same manifest.
 It includes the test code, tiny model fixtures, dependencies and aligned
 native library. The compressed AAR size describes the build dependency.
@@ -286,12 +294,12 @@ Play Store downloads and installed storage can differ from both columns.
 
 | Maven suffix | AAR (bytes) | APK delta (bytes) | CI ceiling on delta |
 | --- | ---: | ---: | ---: |
-| core | 12,140,352 | 30,052,287 | 38 MiB |
-| hub | 12,339,901 | 30,427,775 | 38 MiB |
-| text | 12,805,414 | 31,627,818 | 38 MiB |
-| hub-text | 12,998,584 | 31,985,991 | 38 MiB |
-| workflow | 29,496,418 | 73,076,750 | 84 MiB |
-| hub-text-workflow | 29,697,419 | 73,424,911 | 84 MiB |
+| core | 12,139,670 | 30,069,743 | 38 MiB |
+| hub | 12,376,641 | 30,513,722 | 38 MiB |
+| text | 12,807,159 | 31,645,466 | 38 MiB |
+| hub-text | 13,036,080 | 32,006,534 | 38 MiB |
+| workflow | 30,208,428 | 74,732,296 | 84 MiB |
+| hub-text-workflow | 30,439,182 | 75,097,611 | 84 MiB |
 
 The ceilings leave room for toolchain variance while catching an accidental
 generation dependency in a smaller variant. Run `./check-maven.sh` to refresh
