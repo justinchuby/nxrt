@@ -370,8 +370,18 @@ class DownloadTest {
             check(!File(result, ".transfers").exists())
             check(store.list().isEmpty())
             check(item.root.mkdir())
-            check(store.list().single().files.isEmpty())
-            store.discard(item)
+            val broken = store.list().single()
+            check(broken.files.isEmpty())
+            val record = File(item.root, "download.json")
+            record.writeText(HubSelection(model, maxBytes = 5).descriptor)
+            for (stale in listOf(item, broken)) {
+                check(runCatching { store.discard(stale) }.exceptionOrNull() is IllegalStateException)
+                check(store.list().single().files.single().identity == model.identity)
+            }
+            check(record.delete())
+            val nested = File(item.root, ".transfers").apply { mkdir() }
+            Files.createSymbolicLink(File(nested, "installed").toPath(), result.toPath())
+            store.discard(store.list().single())
             check(!item.root.exists() && model.open(result).readText() == "abc")
         } finally {
             directory.deleteRecursively()

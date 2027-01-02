@@ -71,9 +71,12 @@ class HubInstaller(private val directory: File, private val source: (HubArtifact
 
     fun discard(item: Item) = synchronized(jobs) {
         check(item.root.canonicalFile !in jobs) { "This download is active." }
-        check(list().any { it.root == item.root } && item.root.deleteRecursively()) {
-            "Could not remove this download."
+        // The stage is keyed by entrypoint. A later plan can use different companions.
+        val current = list().singleOrNull { it.root == item.root }
+        check(current != null && current.selection?.identities == item.selection?.identities) {
+            "This download changed or was removed. Refresh the list and try again."
         }
+        ModelStore.deleteTree(current.root.toPath())
     }
 
     /** Return the committed store root. The last caller cancelling pauses the transfer. */
@@ -191,9 +194,7 @@ class HubInstaller(private val directory: File, private val source: (HubArtifact
         // Keep the journal through cancellation, never in the published model.
         val journal = File(root, ".transfers").toPath()
         if (Files.exists(journal, java.nio.file.LinkOption.NOFOLLOW_LINKS)) {
-            Files.walk(journal).use { paths ->
-                paths.sorted(Comparator.reverseOrder()).forEach { Files.delete(it) }
-            }
+            ModelStore.deleteTree(journal)
         }
         check(checkNotNull(root.list()).all { it in payloads || it == record || it == "hub.json" }) {
             "Unexpected staging files. Discard the download and retry."

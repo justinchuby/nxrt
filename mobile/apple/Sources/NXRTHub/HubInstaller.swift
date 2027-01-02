@@ -87,10 +87,13 @@ public struct HubInstaller: Sendable {
   public func discard(_ item: Item) async throws { try await remove(item) }
 
   @HubTransfers private func remove(_ item: Item) throws {
-    guard Self.jobs[item.id.path] == nil, try pending().contains(where: { $0.id == item.id }) else {
-      throw HubError("This download is busy or already removed.")
+    // The stage is keyed by entrypoint. A later plan can use different companions.
+    guard Self.jobs[item.id.path] == nil,
+          let current = try pending().first(where: { $0.id == item.id }),
+          current.selection?.identities == item.selection?.identities else {
+      throw HubError("This download is active, changed or removed. Refresh the list and try again.")
     }
-    try FileManager.default.removeItem(at: item.id)
+    try FileManager.default.removeItem(at: current.id)
   }
 
   /// Return a committed installation root. Cancelling the last caller pauses the transfer.

@@ -2590,8 +2590,13 @@ explicit budget up to 4 GiB, subject to the library quota and the 2 GiB
 binary ONNX limit. Matching requests in one process share a transfer.
 Cancelling the last subscriber pauses it. Use `list()` to find unfinished
 items, recheck consent and budget, then install the saved selection again or
-call `discard`. Unreadable journals from older Playground builds may need to
-be discarded and downloaded again. Installed descriptors are unchanged.
+call `discard`. The SDK rechecks the ordered file identities before deleting
+a pending download. If the same entrypoint now has a different selection,
+or the journal changed between readable and unreadable, refresh the list
+and let the user review the current item. Cleanup removes links inside
+the staging directory without following them into installed models.
+Unreadable journals from older Playground builds may need to be discarded
+and downloaded again. Installed descriptors are unchanged.
 
 A custom source factory can supply an authenticated transport, a cache adapter
 or a LocalFileSource. It must stage a regular file directly in the supplied
