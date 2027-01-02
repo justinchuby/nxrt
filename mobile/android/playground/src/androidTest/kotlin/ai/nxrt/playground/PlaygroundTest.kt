@@ -935,6 +935,26 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun tensorWorkflow() {
+        ui.onNodeWithText("Models").performClick()
+        val add = "Add text generation example"
+        ui.waitUntil(10000) {
+            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                ui.onAllNodesWithText(add).fetchSemanticsNodes().isNotEmpty()
+        }
+        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+        ui.onNodeWithText(add).performScrollTo().performClick()
+        waitForText("Inspect model")
+        ui.onNodeWithText("Generate up to 128 tokens").assertDoesNotExist()
+        ui.onNodeWithText("Inspect model").performScrollTo().performClick()
+        waitForText("Text workflow declared · execution untested")
+        tap("Tensor workflow · step · nxrt.tensor")
+        tap("Run tensor workflow")
+        waitForText("history [1, 2, 1]", substring = true)
+        ui.onNodeWithTag("workflowResult").assertTextContains("logits [1, 1, 6]", substring = true)
+        removeExample(add)
+    }
+
     @Test fun packagedGeneration() {
         ui.onNodeWithText("Models").performClick()
         val add = "Add text generation example"

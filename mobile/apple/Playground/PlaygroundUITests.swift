@@ -1044,3 +1044,41 @@ extension PlaygroundUITests {
     XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 10), app.debugDescription)
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testTensorWorkflow() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    if !app.buttons["Add bundled ReLU"].waitForExistence(timeout: 5) {
+      try XCTSkipIf(app.buttons["Inspect model"].exists, "Preserve existing installations.")
+      return XCTFail(app.debugDescription)
+    }
+    func tap(_ label: String, up: Bool = true) throws {
+      let button = app.buttons[label]
+      for _ in 0..<7 {
+        if button.exists && button.isEnabled && button.isHittable { button.tap(); return }
+        if up { app.swipeUp(velocity: .slow) } else { app.swipeDown(velocity: .slow) }
+      }
+      throw NSError(domain: "PlaygroundUITests", code: 1, userInfo: [NSLocalizedDescriptionKey: "Missing " + label])
+    }
+    try tap("Add text generation example")
+    XCTAssertTrue(app.buttons["Inspect model"].waitForExistence(timeout: 5))
+    app.buttons["Inspect model"].tap()
+    let label = "Tensor workflow · step · nxrt.tensor"
+    XCTAssertTrue(app.buttons[label].waitForExistence(timeout: 6), app.debugDescription)
+    try tap(label)
+    try tap("Run tensor workflow")
+    let result = app.staticTexts["workflowResult"]
+    XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
+    XCTAssertTrue(result.label.contains("history [1, 2, 1]"))
+    XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
+    guard result.label.contains("logits [1, 1, 6]") else { return }
+    app.swipeDown()
+    try tap("Delete from Models", up: false)
+    XCTAssertTrue(app.buttons["Delete from Models"].waitForNonExistence(timeout: 8))
+    app.swipeDown()
+    XCTAssertTrue(app.buttons["Check Hub file"].waitForExistence(timeout: 5), app.debugDescription)
+  }
+}

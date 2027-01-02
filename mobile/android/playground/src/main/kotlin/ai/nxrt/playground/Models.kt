@@ -54,6 +54,11 @@ import kotlinx.coroutines.flow.MutableStateFlow
 import org.json.JSONArray
 import org.json.JSONObject
 
+private data class PackageCheck(
+    val available: Boolean, val details: String, val speech: ai.nxrt.SpeechCapability?,
+    val workflows: List<ai.nxrt.Model.Descriptor>
+)
+
 private enum class Inspection { Source, Placement, Run, Measure, Extended, Compare, Activations }
 
 private val devicePolicies = listOf(
@@ -559,7 +564,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     var message by remember { mutableStateOf<String?>(null) }
     var weights by remember { mutableStateOf<HubGroup?>(null) }
     val dimensions = remember { mutableStateMapOf<Long, String>() }
-    var packageCheck by remember { mutableStateOf<Triple<Boolean, String, ai.nxrt.SpeechCapability?>?>(null) }
+    var packageCheck by remember { mutableStateOf<PackageCheck?>(null) }
     var declaration by remember { mutableStateOf<ModelDeclaration?>(null) }
     var result by remember { mutableStateOf<String?>(null) }
     var report by remember { mutableStateOf<Measurement?>(null) }
@@ -680,14 +685,14 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     false
                 }
                 currentCoroutineContext().ensureActive()
-                val speech = try {
+                val capabilities = try {
                     withContext(Dispatchers.IO) {
                         ai.nxrt.Model.inspect(path.absolutePath, modelLimit, host).use { inspected ->
                             for (item in inspected.descriptors) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -695,7 +700,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     details += "Workflow inspection failed. ${error.message}"
                     null
                 }
-                packageCheck = Triple(available, details.joinToString("\n"), speech)
+                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities?.first, capabilities?.second.orEmpty())
             }
             media = null
             declaration = graph
@@ -936,12 +941,17 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details, speech) ->
+            packageCheck?.let { (available, details, speech, workflows) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(if (available) "Text workflow declared · execution untested" else "Text workflow unavailable")
                 }
                 if (showDetails) Text(details, style = MaterialTheme.typography.bodySmall)
+                workflows.forEach { item ->
+                    key(slot.root, item.contract, item.entry) {
+                        WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
+                    }
+                }
                 if (speech != null) {
                     if (speech.sampleRate == 16000 && speech.windowSamples <= packageWindowLimit) {
                         key(slot.root) { PackageSpeech(slot::open, modelLimit, idle) { useModel(slot, it) } }
@@ -1418,4 +1428,54 @@ private fun PackageGeneration(slot: Entry, lifecycle: Lifecycle, idle: Boolean, 
     if (response.isNotEmpty()) Text(response, Modifier.testTag("generation-output"))
     if (status.isNotEmpty()) Text(status, style = MaterialTheme.typography.bodySmall)
     timing?.let { Text(it.summary(), style = MaterialTheme.typography.bodySmall) }
+}
+
+@Composable
+private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, limit: Long, idle: Boolean,
+                           start: (suspend () -> Unit) -> Unit) {
+    val host = LocalAdmission.current
+    val form = remember(item) { WorkflowForm(checkNotNull(item.tensors)) }
+    val edits = remember(form) { mutableStateMapOf<String, String>() }
+    val sizes = remember(form) { mutableStateMapOf<WorkflowForm.Axis, String>() }
+    var expanded by remember { mutableStateOf(false) }
+    var result by remember(form) { mutableStateOf("") }
+    OutlinedButton({ expanded = !expanded }) {
+        Text("Tensor workflow · ${item.entry ?: "Default"} · ${item.contract}")
+    }
+    if (!expanded) return
+    Text("Enter comma-separated values. Blank required inputs use zeros. Blank optional inputs use package defaults.",
+        style = MaterialTheme.typography.bodySmall)
+    for (axis in form.axes) {
+        OutlinedTextField(sizes[axis] ?: "1", { sizes[axis] = it; result = "" },
+            label = { Text("Size ${axis.label}") }, enabled = idle)
+    }
+    for ((name, port) in form.ports.inputs.toSortedMap()) {
+        Text(form.label(name, port))
+        OutlinedTextField(edits[name].orEmpty(), { edits[name] = it; result = "" },
+            label = { Text("Values for $name") }, enabled = idle)
+    }
+    for ((name, port) in form.ports.outputs.toSortedMap()) {
+        Text("Output · " + form.label(name, port), style = MaterialTheme.typography.bodySmall)
+    }
+    Button({
+        result = ""
+        val values = edits.toMap()
+        val dims = sizes.toMap()
+        start {
+            result = withContext(Dispatchers.IO) {
+                val inputs = form.feeds(values, dims)
+                val names = form.ports.outputs.keys.sorted()
+                ai.nxrt.Model.inspect(slot.open().absolutePath, limit, host).use { owner ->
+                    val model = owner.prepareTensors(item.entry, item.contract, item.version)
+                    val outputs = model.run(inputs, names)
+                    names.joinToString("\n") { name ->
+                        val value = outputs.getValue(name)
+                        val preview = EditorType.from(value.dtype)?.preview(value.data) ?: "${value.data.size} bytes"
+                        "$name ${value.shape.contentToString()} · $preview"
+                    }
+                }
+            }
+        }
+    }, enabled = idle && form.ports.outputs.isNotEmpty()) { Text("Run tensor workflow") }
+    if (result.isNotEmpty()) Text(result, Modifier.testTag("workflowResult"))
 }

@@ -664,6 +664,20 @@ Simulator timings and resident memory do not establish device performance.
 
 ## Run a workflow
 
+In either Playground, open **Models → Add text generation example → Inspect model**.
+Expand **Tensor workflow · step · nxrt.tensor** and choose **Run tensor workflow**.
+With the default sizes, the result includes `history [1, 2, 1]` and
+`logits [1, 1, 6]`. These names come from the package's public program ports.
+The graph editor separately exposes the default graph's own ports.
+
+For other installed packages, inspection lists the tensor entries exposed by
+the SDK. Named dimensions share a size across inputs. Unnamed dimensions
+can be set independently. Sizes start at one. Enter comma-separated values
+or leave a required input blank for zeros. Blank optional inputs are omitted.
+The editor accepts float32, uint8, int8, int32, int64 and bool inputs with a
+combined limit of one million elements. Output previews show a sample or a
+byte count. Inspection alone does not guarantee that the device can run a program.
+
 For v3 programs, use [Model.inspect and prepareTensors](#inspect-a-local-model-and-run-independent-calls).
 The lower-level `Workflow.load` (Swift) and `Workflow.open` (Kotlin) examples
 below use a v2 workflow directory.
