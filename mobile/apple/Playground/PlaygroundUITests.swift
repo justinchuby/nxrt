@@ -1186,6 +1186,8 @@ extension PlaygroundUITests {
     XCTAssertTrue(result.waitForExistence(timeout: 8), app.debugDescription)
     XCTAssertTrue(result.label.contains("history [1, 2, 1]"))
     XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
+    XCTAssertTrue(result.label.contains("Actual tensors · inputs 12 B · outputs 32 B"), result.label)
+    XCTAssertFalse(result.label.contains("Process RSS"))
     let payload = app.staticTexts["workflowPayload"]
     XCTAssertTrue(payload.label.contains("inputs 12 B · outputs unknown"), payload.label)
     let history = app.switches["workflowOutput.history"].firstMatch
@@ -1197,8 +1199,13 @@ extension PlaygroundUITests {
     logits.coordinate(withNormalizedOffset: control).tap()
     XCTAssertFalse(app.buttons["Run tensor workflow"].isEnabled)
     logits.coordinate(withNormalizedOffset: control).tap()
-    try tap("Run tensor workflow")
+    try tap("Run with memory checks")
     XCTAssertTrue(result.waitForExistence(timeout: 8))
+    XCTAssertTrue(result.label.contains("Actual tensors · inputs 12 B · outputs 24 B"), result.label)
+    XCTAssertTrue(result.label.contains("Process RSS · before "), result.label)
+    XCTAssertTrue(result.label.contains(" · closed "), result.label)
+    XCTAssertTrue(result.label.contains("Physical footprint"), result.label)
+    XCTAssertTrue(result.label.contains("Process lifetime peak RSS"), result.label)
     XCTAssertTrue(result.label.contains("logits [1, 1, 6]"))
     XCTAssertFalse(result.label.contains("history ["))
     app.swipeDown()

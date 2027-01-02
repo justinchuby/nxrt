@@ -65,6 +65,12 @@ internal class RunMemory(val beforeLoad: ProcessMemory, val afterLoad: ProcessMe
             "Excludes weights, persistent state and workspace. RSS covers the whole process.\n" + summary()
     }
 
+    fun workflowSummary(afterClose: ProcessMemory) =
+        "Process RSS · before ${size(beforeLoad.residentBytes)} · prepared ${size(afterLoad.residentBytes)}" +
+            " · returned ${size(afterRuns.lastOrNull()?.residentBytes)} · closed ${size(afterClose.residentBytes)}" +
+            "\nProcess lifetime peak RSS · ${size(beforeLoad.lifetimePeakResidentBytes)} → " +
+            size(afterClose.lifetimePeakResidentBytes)
+
     fun loadSummary() = "Process RSS · before ${size(beforeLoad.residentBytes)} · loaded ${size(afterLoad.residentBytes)}"
 
     fun summary(): String {

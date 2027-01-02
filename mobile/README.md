@@ -1159,6 +1159,16 @@ unknown until you deselect the dynamically sized history, leaving 24 bytes of
 logits. These figures exclude model weights, state, intermediates, runtime
 copies and allocator overhead. They do not predict peak memory or device fit.
 
+After a successful run, **Actual tensors** shows the input buffers supplied and
+the selected buffers returned by the SDK. For example, the default step returns
+8 bytes of history plus 24 bytes of logits. **Run with memory checks** also
+samples the process after assembling inputs but before opening the model, after
+preparation, after the SDK returns outputs and after closing the model. Ordinary
+runs skip these four samples. The last checkpoint can still include input data,
+allocator caches and unrelated work. The lifetime RSS high-water mark can
+predate the run. Missing readings remain unavailable. These local results
+replace the previous preview and are not exported.
+
 For other installed packages, inspection lists the tensor entries exposed by
 the SDK. Named dimensions share a size across inputs. Unnamed dimensions
 can be set independently. Sizes start at one. Enter comma-separated values
