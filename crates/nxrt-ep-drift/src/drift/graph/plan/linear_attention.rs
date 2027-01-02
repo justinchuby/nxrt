@@ -77,7 +77,7 @@ impl Discovery<'_> {
                 if !ready(fusion.scale) || !ready(fusion.gate) {
                     continue;
                 }
-                // Check single-step decode geometry compatible with 256-thread tiled shader.
+                // Check single-step decode geometry compatible with tiled readout shader.
                 let Ok(gn_shape) = logical_shape(graph, fusion.input) else {
                     continue;
                 };
@@ -133,9 +133,7 @@ impl Discovery<'_> {
                 if sh != heads as usize
                     || dv != value_width
                     || dv < 32
-                    || dk < 64
-                    || !dk.is_multiple_of(8)
-                    || dk / 8 > 16
+                    || crate::linear_attention::gated_key_tiles(dk).is_none()
                     || q_heads == 0
                     || !sh.is_multiple_of(q_heads)
                 {

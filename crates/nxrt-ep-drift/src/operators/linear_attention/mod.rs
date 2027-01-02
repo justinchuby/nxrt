@@ -1,4 +1,5 @@
 mod shader;
+pub(crate) use shader::gated_key_tiles;
 
 use std::{
     ffi::c_void,

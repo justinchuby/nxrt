@@ -13,6 +13,24 @@ pub(super) fn observe_fusions(device: &Device) -> anyhow::Result<Device> {
 }
 
 pub(super) fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
+    for (dk, dv, fused) in [
+        (64, 128, true),
+        (72, 128, false),
+        (128, 124, true),
+        (256, 128, true),
+        (272, 128, false),
+    ] {
+        check_readout_width(device.as_ref(), dk, dv, fused)?;
+    }
+    Ok(())
+}
+
+fn check_readout_width(
+    device: Option<&Device>,
+    dk: usize,
+    dv: usize,
+    fused: bool,
+) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, WeightRef, static_shape};
 
     let add_i64 = |g: &mut nxrt_ir::Graph, vals: &[i64]| {
@@ -29,13 +47,9 @@ pub(super) fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
         id
     };
 
-    // Test LinearAttention fused with GatedRms (single-step inverse-GQA decode:
-    // q_heads=2, k_heads=2, state_heads=4, d_k=64, d_v=128).
     let qh = 2usize;
     let kh = 2usize;
     let sh = 4usize;
-    let dk = 64usize;
-    let dv = 128usize;
     let eps = 1e-5_f32;
     let scale_val = 1.0f32 / (dk as f32).sqrt();
 
@@ -129,13 +143,24 @@ pub(super) fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     assert_eq!(candidate.num_nodes(), g.num_nodes());
 
     let Some(device) = device else {
-        return super::super::assert_single_shader(&g);
+        if fused {
+            return super::super::assert_single_shader(&g);
+        }
+        let ports = super::super::record_shader_ports(|api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &g)?;
+            Ok(())
+        })?;
+        assert!(ports.len() > 1);
+        return Ok(());
     };
     #[cfg(feature = "fusion-ablation")]
-    let device = observe_fusions(&device)?;
-    let exec = crate::drift::graph::compile(&device, &g)?;
+    let observed = observe_fusions(device)?;
     #[cfg(feature = "fusion-ablation")]
-    {
+    let device = &observed;
+    let exec = crate::drift::graph::compile(device, &g)?;
+    #[cfg(feature = "fusion-ablation")]
+    if fused {
         use crate::fusion::Rules;
         let counts = device.api().ablation.snapshot();
         let rms = &counts[&Rules::DriftGatedRms];
@@ -160,14 +185,14 @@ pub(super) fn check_la_gated_rms(device: Option<Device>) -> anyhow::Result<()> {
     let gv: Vec<f32> = (0..sh * dv)
         .map(|i| ((i * 13 % 23) as f32 - 11.0) * 0.2)
         .collect();
-    let bq = shared(&device, &qv)?;
-    let bk = shared(&device, &kv)?;
-    let bv = shared(&device, &vv)?;
-    let bp = shared(&device, &pv)?;
-    let bd = shared(&device, &decv)?;
-    let bb = shared(&device, &betv)?;
-    let br = shared(&device, &rscv)?;
-    let bg = shared(&device, &gv)?;
+    let bq = shared(device, &qv)?;
+    let bk = shared(device, &kv)?;
+    let bv = shared(device, &vv)?;
+    let bp = shared(device, &pv)?;
+    let bd = shared(device, &decv)?;
+    let bb = shared(device, &betv)?;
+    let br = shared(device, &rscv)?;
+    let bg = shared(device, &gv)?;
     let mut o_out = device.allocate(sh * dv * 4, true)?;
     let mut o_pres = device.allocate(sh * dk * dv * 4, true)?;
     device.execute(&[Dispatch {

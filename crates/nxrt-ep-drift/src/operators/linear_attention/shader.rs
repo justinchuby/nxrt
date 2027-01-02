@@ -199,6 +199,14 @@ pub(super) fn compile(
 
 const TILED_VALUE_SLICES: i32 = 8;
 const TILED_KEY_PARTS: i32 = 16;
+
+/// Each lane owns one key element per tile and keeps at most 16 tiles live.
+pub(crate) fn gated_key_tiles(width: usize) -> Option<usize> {
+    let parts = TILED_KEY_PARTS as usize;
+    let tiles = width / parts;
+    (width.is_multiple_of(parts) && (4..=16).contains(&tiles)).then_some(tiles)
+}
+
 pub(super) const TILED_STATE_WORKGROUP: u32 = (TILED_VALUE_SLICES * TILED_KEY_PARTS) as u32;
 
 pub(super) struct RecurrentProgram {
@@ -573,12 +581,12 @@ MAIN_FUNCTION($0) {{
             let parts = TILED_KEY_PARTS;
             let value_slices = 32 / parts;
             let tiles = (slices + value_slices - 1) / value_slices;
-            if key_width % parts != 0 || key_width / parts > 16 || tiles > 16 {
+            let Some(key_tiles) = gated_key_tiles(key_width as usize).filter(|_| tiles <= 16)
+            else {
                 return Err(error(
                     "fused GatedRms requires key_width % 16 == 0, key_width <= 256, and slices <= 32",
                 ));
-            }
-            let key_tiles = key_width / parts;
+            };
             let wg_threads = (tiles * 32) as u32;
             let eps_bits = gr.epsilon.to_bits();
             let gate_read = gr.gate_read;
@@ -708,18 +716,21 @@ MAIN_FUNCTION($0) {{
   int head = row % {state_heads};
   int key_head = head / {k_repeat};
   int query_head = head / {query_repeat};
-{conv_prelude}
+  // Start independent state reads before the optional convolution barrier.
   float4 state[{key_tiles}];
+  #pragma unroll
+  for (int tile = 0; tile < {key_tiles}; ++tile) {{
+    int dim = part + tile * {parts};
+    int offset = (row * {key_width} + dim) * {slices} + slice;
+    state[tile] = slice < {slices} ? args.past.Read(0, 0, offset) : float4(0.0f);
+  }}
+{conv_prelude}
   {factor_stmt}
   float4 retrieved = float4(0.0f);
   #pragma unroll
   for (int tile = 0; tile < {key_tiles}; ++tile) {{
     int dim = part + tile * {parts};
-    float4 prior = float4(0.0f);
-    if (slice < {slices}) {{
-      int offset = (row * {key_width} + dim) * {slices} + slice;
-      prior = args.past.Read(0, 0, offset) * factor;
-    }}
+    float4 prior = state[tile] * factor;
     state[tile] = prior;
     float key = {k_read};
     retrieved = fma(prior, float4(key), retrieved);
