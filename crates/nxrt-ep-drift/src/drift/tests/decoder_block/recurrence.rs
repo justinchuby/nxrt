@@ -651,7 +651,13 @@ fn metal_v5_whole_graph_router_packed_grouped() -> anyhow::Result<()> {
     check_router_packed_grouped(Some(metal_device()?), 8, false)?;
     check_router_packed_grouped(Some(metal_device()?), 8, true)?;
     check_router_packed_grouped(Some(metal_device()?), 16, false)?;
-    check_router_packed_grouped(Some(metal_device()?), 16, true)
+    check_router_packed_grouped(Some(metal_device()?), 16, true)?;
+    // Seventeen candidates tie for sixteen positions across a 128-channel
+    // boundary. Include the last slot of a lane and zero probabilities.
+    let mut scores = vec![-1000.0; 1024];
+    scores[892..900].fill(0.0);
+    scores[1015..].fill(0.0);
+    check_packed_scores(Some(metal_device()?), 16, scores)
 }
 
 #[test]
@@ -665,13 +671,26 @@ fn check_router_packed_grouped(
     top_k: usize,
     tied: bool,
 ) -> anyhow::Result<()> {
+    let scores = (0..128)
+        .map(|i| {
+            if tied {
+                0.0
+            } else {
+                (((i * 37) % 101) as f32 - 50.0) * 0.04
+            }
+        })
+        .collect();
+    check_packed_scores(device, top_k, scores)
+}
+
+fn check_packed_scores(device: Option<Device>, top_k: usize, sv: Vec<f32>) -> anyhow::Result<()> {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         dequantize_packed::Format, static_shape,
     };
     use std::sync::Arc;
 
-    let experts = 128usize;
+    let experts = sv.len();
     let hidden = 256usize;
     let inter = 256usize;
     let (q4k_w, q4k_b) = Format::Q4K.block();
@@ -819,15 +838,6 @@ fn check_router_packed_grouped(
 
     let xv: Vec<f32> = (0..hidden)
         .map(|i| ((i % 19) as f32 - 9.0) * 0.05)
-        .collect();
-    let sv: Vec<f32> = (0..experts)
-        .map(|i| {
-            if tied {
-                0.0
-            } else {
-                (((i * 37) % 101) as f32 - 50.0) * 0.04
-            }
-        })
         .collect();
     let make_q4k = |total_bytes: usize, seed: usize| -> Vec<u8> {
         let mut buf = vec![0u8; total_bytes];
