@@ -380,6 +380,13 @@ impl<'a> Builder<'a> {
         right: Value,
         output: Shape,
     ) -> Result<Value> {
+        if matches!(operation, ElementwiseOperation::Div) && self.is_metal() {
+            return self.named_shader(
+                [(c"lhs", left), (c"rhs", right)],
+                output,
+                crate::drift::rounded_div::SOURCE,
+            );
+        }
         let code = match operation {
             ElementwiseOperation::Add => ffi::NXRT_DRIFT_FFI_ADD,
             ElementwiseOperation::Mul => ffi::NXRT_DRIFT_FFI_MUL,

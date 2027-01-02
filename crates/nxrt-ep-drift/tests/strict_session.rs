@@ -27950,3 +27950,6 @@ fn strict_arg_reduction_split_rows() -> anyhow::Result<()> {
     }
     Ok(())
 }
+
+#[path = "strict_session/metal_rounding.rs"]
+mod metal_rounding;

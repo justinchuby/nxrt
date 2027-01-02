@@ -411,7 +411,7 @@ pub(super) fn make_node(
         return None;
     }
     let mut program = Vec::with_capacity(members.len() * RECORD_WORDS);
-    for (index, &id) in members.iter().enumerate() {
+    for &id in members {
         let node = graph.node(id);
         let op = &instructions[&id];
         let mut operands = node
@@ -431,7 +431,28 @@ pub(super) fn make_node(
             geometry[1] = operands.next()?;
         }
         program.extend(geometry);
-        slots.insert(node.output_values().next()?, boundary.len() + index);
+        if op.bias {
+            let conv = boundary.len() + program.len() / RECORD_WORDS - 1;
+            let bias = operands.next()?;
+            let channels = boundary.len() + program.len() / RECORD_WORDS;
+            program.extend([
+                i64::from(RESHAPE),
+                bias,
+                0,
+                1,
+                i64::from(op.output[1]),
+                1,
+                1,
+            ]);
+            program.extend([0; 8]);
+            program.extend([i64::from(ADD_CODE), conv as i64, channels as i64]);
+            program.extend(op.output.map(i64::from));
+            program.extend([0; 8]);
+        }
+        slots.insert(
+            node.output_values().next()?,
+            boundary.len() + program.len() / RECORD_WORDS - 1,
+        );
     }
     let mut outputs = Vec::new();
     let mut output_slots = Vec::new();

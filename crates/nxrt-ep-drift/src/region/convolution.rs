@@ -80,6 +80,57 @@ impl Kernel for SpatialKernel {
     }
 }
 
+/// ONNX automatic padding is resolved from concrete spatial extents, never
+/// from a model identity or an assumed symmetric kernel.
+fn auto_pad_mode(node: &Node) -> Option<&str> {
+    let mode = match node.attr("auto_pad") {
+        Some(value) => value.as_str()?,
+        None => "NOTSET",
+    };
+    if !matches!(mode, "NOTSET" | "VALID" | "SAME_UPPER" | "SAME_LOWER")
+        || (mode != "NOTSET" && node.attr("pads").is_some())
+    {
+        return None;
+    }
+    Some(mode)
+}
+
+fn resolve_auto_pads(
+    node: &Node,
+    input: &[usize],
+    kernel: &[usize],
+    strides: &[i32],
+    dilations: &[i32],
+    pads: &mut [i32],
+) -> Option<()> {
+    let mode = auto_pad_mode(node)?;
+    if mode == "NOTSET" {
+        return Some(());
+    }
+    pads.fill(0);
+    if mode == "VALID" {
+        return Some(());
+    }
+    for axis in 0..input.len() {
+        let extent = input[axis];
+        let stride = usize::try_from(strides[axis]).ok()?;
+        let effective = kernel[axis]
+            .checked_sub(1)?
+            .checked_mul(usize::try_from(dilations[axis]).ok()?)?
+            .checked_add(1)?;
+        let output = extent.checked_add(stride.checked_sub(1)?)? / stride;
+        let covered = output
+            .checked_sub(1)?
+            .checked_mul(stride)?
+            .checked_add(effective)?;
+        let total = covered.saturating_sub(extent);
+        let before = total / 2 + usize::from(mode == "SAME_LOWER" && !total.is_multiple_of(2));
+        pads[axis] = i32::try_from(before).ok()?;
+        pads[axis + input.len()] = i32::try_from(total - before).ok()?;
+    }
+    Some(())
+}
+
 pub(in super::super) fn supports_conv(
     node: &Node,
     opset: u64,
@@ -121,11 +172,14 @@ pub(in super::super) fn supports_conv(
     {
         return false;
     }
+    if auto_pad_mode(node).is_none() {
+        return false;
+    }
     let spatial = rank - 2;
     let mut groups = 1usize;
     for (key, value) in &node.attributes {
         match key.as_str() {
-            "auto_pad" if value.as_str() == Some("NOTSET") => {}
+            "auto_pad" => {}
             "group" => {
                 let Some(g) = value.as_int().and_then(|v| usize::try_from(v).ok()) else {
                     return false;
@@ -224,7 +278,7 @@ impl Conv2d {
         let mut groups = 1;
         for (key, value) in &node.attributes {
             match key.as_str() {
-                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "auto_pad" => {}
                 "group" => groups = usize::try_from(value.as_int()?).ok()?,
                 "kernel_shape" if is_1d && value.as_ints()? == [kernel_w as i64] => {}
                 "kernel_shape"
@@ -247,6 +301,14 @@ impl Conv2d {
                 _ => return None,
             }
         }
+        resolve_auto_pads(
+            node,
+            &[height, width],
+            &[kernel_h, kernel_w],
+            &strides,
+            &dilations,
+            &mut pads,
+        )?;
         if groups == 0 || filter_channels.checked_mul(groups)? != channels || filters % groups != 0
         {
             return None;
@@ -375,7 +437,7 @@ impl Conv3d {
         let mut groups = 1usize;
         for (key, value) in &node.attributes {
             match key.as_str() {
-                "auto_pad" if value.as_str() == Some("NOTSET") => {}
+                "auto_pad" => {}
                 "group" => groups = usize::try_from(value.as_int()?).ok()?,
                 "kernel_shape" if value.as_ints()? == [*kd as i64, *kh as i64, *kw as i64] => {}
                 "strides" => strides = conv_attr(value, 1)?,
@@ -384,6 +446,14 @@ impl Conv3d {
                 _ => return None,
             }
         }
+        resolve_auto_pads(
+            node,
+            &[*id, *ih, *iw],
+            &[*kd, *kh, *kw],
+            &strides,
+            &dilations,
+            &mut pads,
+        )?;
         if groups == 0 || filter_channels.checked_mul(groups)? != *channels || filters % groups != 0
         {
             return None;
@@ -609,4 +679,69 @@ pub(super) fn conv_attr<const N: usize>(value: &Attribute, minimum: i32) -> Opti
         *result = value;
     }
     Some(output)
+}
+
+#[cfg(test)]
+mod auto_pad_tests {
+    use super::*;
+
+    fn node(mode: &str) -> Node {
+        let mut node = Node::new(NodeId(0), "Conv", vec![], vec![]);
+        node.attributes
+            .insert("auto_pad".into(), Attribute::String(mode.into()));
+        node
+    }
+
+    #[test]
+    fn automatic_pads_keep_odd_taps_on_the_declared_side() {
+        for (mode, expected) in [
+            ("SAME_UPPER", [1, 3, 1, 4]),
+            ("SAME_LOWER", [1, 4, 1, 3]),
+            ("VALID", [0; 4]),
+        ] {
+            let mut pads = [99; 4];
+            resolve_auto_pads(&node(mode), &[8, 9], &[4, 8], &[2, 2], &[1, 1], &mut pads).unwrap();
+            assert_eq!(pads, expected);
+        }
+        let mut one = [99; 2];
+        resolve_auto_pads(&node("SAME_UPPER"), &[9], &[4], &[2], &[1], &mut one).unwrap();
+        assert_eq!(one, [1, 2]);
+        let mut three = [99; 6];
+        resolve_auto_pads(
+            &node("SAME_LOWER"),
+            &[5, 6, 7],
+            &[2, 3, 4],
+            &[2, 2, 2],
+            &[2, 1, 1],
+            &mut three,
+        )
+        .unwrap();
+        assert_eq!(three, [1, 1, 2, 1, 0, 1]);
+    }
+
+    #[test]
+    fn automatic_pads_reject_conflicts_unknown_modes_and_overflow() {
+        let mut pads = [0; 2];
+        let mut conflict = node("SAME_UPPER");
+        conflict
+            .attributes
+            .insert("pads".into(), Attribute::Ints(vec![0, 0]));
+        assert!(resolve_auto_pads(&conflict, &[9], &[3], &[2], &[1], &mut pads).is_none());
+        for bad in ["same_upper", "UNKNOWN"] {
+            assert!(resolve_auto_pads(&node(bad), &[9], &[3], &[2], &[1], &mut pads).is_none());
+        }
+        for (extent, stride) in [(0, 2), (9, 0), (usize::MAX, 2)] {
+            assert!(
+                resolve_auto_pads(
+                    &node("SAME_UPPER"),
+                    &[extent],
+                    &[3],
+                    &[stride],
+                    &[1],
+                    &mut pads
+                )
+                .is_none()
+            );
+        }
+    }
 }

@@ -613,6 +613,10 @@ MAIN_FUNCTION($0) {
                 "binary expects equal storage and a right operand that broadcasts to the left",
             ));
         }
+        if matches!(op, Binary::Div) && self.is_metal() && matches!(left.tensor.scalar, Scalar::F32)
+        {
+            return super::rounded_div::emit(self, left, right);
+        }
         if matches!(op, Binary::Mul)
             && matches!(left.tensor.scalar, Scalar::F32)
             && left.shape() == right.shape()

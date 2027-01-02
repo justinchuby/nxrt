@@ -808,3 +808,5 @@ impl Dispatch<'_> {
 
 #[cfg(all(test, unix))]
 mod tests;
+
+pub(crate) mod rounded_div;
