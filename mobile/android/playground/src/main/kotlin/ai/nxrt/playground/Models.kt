@@ -15,6 +15,9 @@ import ai.nxrt.HubStorageCandidate
 import ai.nxrt.HubStorageEstimate
 import ai.nxrt.HubSelection
 import ai.nxrt.LocalFileSource
+import ai.nxrt.ModelFileFormat
+import ai.nxrt.resolutionLimit
+import ai.nxrt.selectModel
 import ai.nxrt.ModelSource
 import ai.nxrt.StagingPolicy
 import ai.nxrt.HubGroup
@@ -85,10 +88,13 @@ private val mediaGraphs = mapOf(
 
 private const val generationExample = "chat.nxrtpackage"
 private const val packagedExample = "external.nxrtpackage"
-// Installation checks the current budget separately from metadata resolution.
-private fun selectionLimit(name: String) = if (name.endsWith(".nxrtpackage", true)) Long.MAX_VALUE / 2 else HubInstaller.graphCeiling
+internal fun localModelName(filename: String): String {
+    val format = requireNotNull(ModelFileFormat.fromFilename(filename)) {
+        "Choose a .nxrtpackage or self-contained binary .onnx file."
+    }
+    return "local." + format.extension
+}
 
-private fun supported(name: String) = name.endsWith(".onnx", true) || name.endsWith(".nxrtpackage", true)
 private fun localFile(root: File) = (mediaGraphs.keys + listOf(example, packagedExample, generationExample, "generation.nxrtpackage", "local.nxrtpackage"))
     .firstOrNull { File(root, it).isFile }?.let { File(root, it) } ?: File(root, "local.onnx")
 
@@ -132,7 +138,7 @@ private class Library(private val context: Context) {
                 val size = if (selection != null && selection.files.size > 1)
                     "${selection.files.size} files · ${selection.bytes} bytes" else "${payload.length()} bytes"
                 Entry(root, "$name · $size · ${root.name.takeLast(6)}", selection?.identities.orEmpty(), saved.isFile,
-                    payload.extension.equals("nxrtpackage", true))
+                    ModelFileFormat.fromFilename(payload.name) == ModelFileFormat.Package)
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
         }.sortedBy { it.label }
     }
@@ -213,13 +219,13 @@ private class Library(private val context: Context) {
                         if (cursor.moveToFirst()) cursor.getString(0) else null
                     }
                 }.getOrNull()
-                LocalFileSource(title ?: "Local ONNX") {
+                LocalFileSource(requireNotNull(title) { "Missing filename. Select a named .nxrtpackage or .onnx file." }) {
                     context.contentResolver.openInputStream(selected)
                         ?: error("Cannot open the selected file. Check your read permission.")
                 }
             }
-            val name = bundled ?: if (source.filename.endsWith(".nxrtpackage", true)) "local.nxrtpackage" else "local.onnx"
-            val cap = minOf(budget, selectionLimit(name), HubInstaller.ceiling)
+            val name = bundled ?: localModelName(source.filename)
+            val cap = minOf(budget, ModelFileFormat.fromFilename(name)?.resolutionLimit ?: HubInstaller.ceiling, HubInstaller.ceiling)
             val file = source.stage(stage, StagingPolicy(cap, availableBytes())) { task.ensureActive() }
             Files.move(file.toPath(), File(stage, name).toPath())
             File(stage, "title").writeText(source.filename.take(128))
@@ -1211,10 +1217,10 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 if (source != Source.Search) Button({
                     start {
                         val file = if (source == Source.Link) HubFileLink.parse(link) else HubFileLink(repo, revision, filename)
-                        require(supported(file.filename)) { "Select a .nxrtpackage or binary .onnx file." }
+                        val format = requireNotNull(ModelFileFormat.fromFilename(file.filename)) { "Select a .nxrtpackage or binary .onnx file." }
                         plan = withContext(Dispatchers.IO) {
                             val task = currentCoroutineContext()
-                            HubArtifact.resolve(file.repository, file.filename, selectionLimit(file.filename), file.revision) { task.ensureActive() }
+                            HubArtifact.resolve(file.repository, file.filename, format.resolutionLimit, file.revision) { task.ensureActive() }
                         }
                     }
                 }, enabled = idle) { Text("Check Hub file") }
@@ -1223,7 +1229,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 Text(HubStorageEstimate(selected, modelLimit, diskBytes, budget).explanation)
                 selected.notice?.let { PublisherNotice(it) }
                 Text("Execution unknown. Inspect after installation to check inputs and dependencies.")
-                if (selected.notice?.restricted != true && selected.url.path.endsWith(".nxrtpackage", ignoreCase = true)) {
+                if (selected.notice?.restricted != true && ModelFileFormat.fromFilename(selected.filename) == ModelFileFormat.Package) {
                     var preview by remember(selected.descriptor) { mutableStateOf<PackagePreview?>(null) }
                     OutlinedButton({
                         start {
@@ -1357,8 +1363,8 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, diskBytes: Long?, budget:
     TextButton({ browser = null }, enabled = idle) { Text("Back to results") }
     OutlinedTextField(filter, { filter = it }, label = { Text("Filter ONNX files and packages") }, enabled = idle, singleLine = true)
     val files = remember(snapshot, filter, modelLimit, diskBytes, budget) {
-        val matches = snapshot.files.filter { supported(it.name) && it.name.contains(filter, true) }
-        HubStorageCandidate.rank(matches, modelLimit, diskBytes, budget) { selectionLimit(it.name) }
+        val matches = snapshot.files.filter { it.name.contains(filter, true) }
+        HubStorageCandidate.rankModels(matches, modelLimit, diskBytes, budget)
     }
     Text("Fresh install estimates · smallest fitting files first. Extra assets and runtime memory unknown.",
         style = MaterialTheme.typography.bodySmall)
@@ -1367,7 +1373,7 @@ private fun HubSearch(idle: Boolean, modelLimit: Long, diskBytes: Long?, budget:
     files.take(20).forEach { candidate ->
         val file = candidate.file
         TextButton({
-            start { choose(withContext(Dispatchers.Default) { snapshot.select(file.name, selectionLimit(file.name)) }) }
+            start { choose(withContext(Dispatchers.Default) { snapshot.selectModel(file.name) }) }
         }, modifier = Modifier.testTag("file-${file.name}"), enabled = idle && candidate.restriction == null) {
             Column {
                 Text(file.name)

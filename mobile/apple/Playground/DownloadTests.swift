@@ -886,6 +886,26 @@ final class DownloadTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
   }
 
+  func testModelEntrypoints() throws {
+    let digest = String(repeating: "b", count: 64)
+    let listing = """
+      [{"name":"assets/tokenizer.json","bytes":1,"sha256":"\(digest)"},
+       {"name":"nested/model.ONNX","bytes":7,"sha256":"\(digest)"},
+       {"name":"model.onnx.data","bytes":2,"sha256":"\(digest)"},
+       {"name":"pkg.NxRtPackage","bytes":4,"sha256":"\(digest)"},
+       {"name":"large.onnx","bytes":2147483649,"sha256":"\(digest)"},
+       {"name":"other.nxrtpackage","bytes":1}]
+      """
+    let files = try JSONDecoder().decode([HubFile].self, from: Data(listing.utf8))
+    let models = HubStorageCandidate.rankModels(files, modelLimit: HubInstaller.ceiling, availableBytes: 100, library: nil)
+    XCTAssertEqual(models.map { $0.file.name }, ["pkg.NxRtPackage", "nested/model.ONNX", "other.nxrtpackage", "large.onnx"])
+    XCTAssertEqual(models[2].restriction, .missingDigest)
+    XCTAssertEqual(models[3].restriction, .formatLimit)
+    for invalid in ["config.json", "model.onnx.data", "weights.zip", "model.onnx/", ".onnx"] {
+      XCTAssertNil(ModelFileFormat(filename: invalid))
+    }
+  }
+
   func testStorageCandidates() async throws {
     let directory = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString, isDirectory: true)
     try FileManager.default.createDirectory(at: directory, withIntermediateDirectories: true)

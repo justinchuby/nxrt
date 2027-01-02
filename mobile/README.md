@@ -1573,7 +1573,7 @@ The Swift example checks for an exact public result
 let matches = try await HubSnapshot.search("onnxmodelzoo/mnist-12")
 if let hit = matches.first(where: { !$0.restricted && $0.repository == "onnxmodelzoo/mnist-12" }) {
   let snapshot = try await HubSnapshot.browse(repository: hit.repository, revision: hit.revision)
-  let plan = try snapshot.select(filename: "mnist-12.onnx", maxBytes: 64 * 1024 * 1024)
+  let plan = try snapshot.selectModel(filename: "mnist-12.onnx")
   print(plan.bytes)
 }
 ```
@@ -1581,10 +1581,12 @@ if let hit = matches.first(where: { !$0.restricted && $0.repository == "onnxmode
 In Kotlin on a worker thread
 
 ```kotlin
+import ai.nxrt.selectModel
+
 val matches = HubSnapshot.search("onnxmodelzoo/mnist-12")
 matches.firstOrNull { !it.restricted && it.repository == "onnxmodelzoo/mnist-12" }?.let { hit ->
     val snapshot = HubSnapshot.browse(hit.repository, hit.revision)
-    val plan = snapshot.select("mnist-12.onnx", 64L * 1024 * 1024)
+    val plan = snapshot.selectModel("mnist-12.onnx")
     println(plan.bytes)
 }
 ```
@@ -2606,9 +2608,16 @@ publishing the directory atomically. Scope private downloads by account.
 ## Inspect an installation before downloading
 
 Before picking a file, call Swift
-`HubStorageCandidate.rank(files, modelLimit: cap, availableBytes: free, library: budget)`
-or Kotlin `HubStorageCandidate.rank(files, cap, free, budget)` on a single
-snapshot. Playground ranks matching files before limiting the list. Estimated
+`HubStorageCandidate.rankModels(files, modelLimit: cap, availableBytes: free, library: budget)`
+or Kotlin `HubStorageCandidate.rankModels(files, cap, free, budget)` on a single
+snapshot. Both use the same filename rules as local import. The SDK recognizes
+`.onnx` and `.nxrtpackage` case-insensitively and applies the binary graph
+size limit. A filename alone cannot establish compatibility. Inspect the model
+before execution. For companion files, use `rank` and `snapshot.select`
+with an explicit size limit. Selecting a model resolves metadata only.
+Installation still enforces the current host budget.
+
+Playground ranks matching files before limiting the list. Estimated
 fits come first, followed by unknown budgets, known shortfalls and unavailable
 files. Smaller files come first within each group and ties keep listing order.
 
