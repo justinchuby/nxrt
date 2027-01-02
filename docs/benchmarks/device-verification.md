@@ -1971,3 +1971,31 @@ ordinary throughput measured 159.98 → 160.34 tok/s and Q8_0 draft-head
 MTP measured 212.01 → 213.44 tok/s. Both pairs preserved IDs, boundaries
 and counters, with 64 of 86 proposals accepted for MTP. Greedy uses
 a different graph, so its rate changes do not isolate this fusion.
+
+### Q4_K expert loads and route selection
+
+Use the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+without tracing, with plugin `c49d9251d` as control. Keep FP32 activation
+and dot accumulation. Rebuild only the release plugin for each isolated
+change. Each row below is a separate process with 12 warm Function
+requests, shown in execution order. All runs preserved token IDs,
+publication sizes and counters.
+
+| Change | Median tok/s | Interquartile range |
+| --- | ---: | ---: |
+| Load four packed gate/up words together | 159.02 | 158.86–159.07 |
+| Control | 160.29 | 160.13–160.44 |
+| Load two packed down words together | 160.62 | 160.53–160.68 |
+| Shift high nibbles in individual bytes | 159.60 | 159.46–159.70 |
+| Repeat down pair | 160.61 | 160.34–160.75 |
+| Track live router candidates in a bit mask per lane | 160.93 | 160.89–160.99 |
+| Control | 160.52 | 160.41–160.63 |
+| Extract scales and minima together in a 32-bit word | 159.72 | 159.68–159.81 |
+| Repeat router mask | 160.62 | 160.53–160.66 |
+| Control | 160.65 | 160.59–160.72 |
+
+The down pair and router mask both overlapped control ranges on
+repetition. Keep the original kernels. To check future router changes,
+run `metal_v5_whole_graph_router_packed_grouped` on Metal. The widest
+case compares fused and standalone routing through the expert output
+with 17 equal candidates competing for 16 positions among 1,024 experts.
