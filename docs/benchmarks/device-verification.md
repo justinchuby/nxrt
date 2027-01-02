@@ -4466,3 +4466,66 @@ High effort rose from 165.61 to 178.13 tok/s. Thinking off fell from
 147.81 to 143.14 tok/s. The six fused off samples ranged from 103.47
 to 180.52 tok/s across seeds and dispatches. This run does not
 establish a consistent speedup in sampled chat.
+
+### Price the next proposal before increasing depth
+
+The [oMLX controller](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/batch_generator.py#L3059-L3092)
+tracks conditional acceptance by position. For two proposals its
+expected progress is `1 + p1 + p1*p2` tokens. A third adds only
+`p1*p2*p3`. Divide progress by full cycle time at each depth, including
+draft, verification and state repair. Include ordinary decode in the
+comparison. When measuring asynchronous work, use elapsed time across
+completed blocks. Charging only submission time rewards a deeper queue.
+
+At `caf376d2c`, [NXRT's controller](../../crates/nxrt-engine/src/native_speculative/dynamic_k.rs)
+tracks aggregate acceptance and changes among prewarmed widths.
+With a draft cap of three the available positive widths are one and
+three. Raising the cap from two replaces the two-proposal option.
+The [baseRT rollback contract](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/include/baseRT/baseRT.h#L779-L795)
+also illustrates why width matters for arithmetic. It documents
+row-dependent small matrix kernels and a separate bit-exact mode.
+A cost model should distinguish the actual row counts and validate
+both full acceptance and partial rollback.
+
+Repeat the preceding strided CPU-cache chat on the same 64-core M5
+Ultra. Hold `NXRT_SPEC_DYNAMIC_K=1`, device loop limit two, capacity
+4,224, 96 outputs, top-k 20 and seeds 42–44 fixed. Run high then off
+at cap two, then high and off at cap three. Use temperature, top-p and
+presence penalty (1, 0.95, 0) for high and (0.7, 0.8, 1.5) for off.
+Measure the median across both dispatches for each seed together
+(six samples per cell). Count proposals and accepted tokens once
+per seed, excluding warmup.
+
+| Mode | Draft cap | Median tok/s | Range | Accepted / proposed | Verifications |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| High | 2 | 183.39 | 140.26–188.00 | 162 / 218 | 119 |
+| High | 3 | 144.10 | 93.06–170.39 | 166 / 286 | 114 |
+| Off | 2 | 162.05 | 119.41–167.06 | 154 / 231 | 131 |
+| Off | 3 | 111.80 | 68.30–147.99 | 160 / 301 | 119 |
+
+At high effort the larger cap proposed 68 extra tokens and saved five
+verifications. With thinking off it proposed 70 extra and saved 12.
+Both dispatches matched IDs, publication groups and counters within
+every seed and configuration. All six cross-cap ID comparisons
+differed. [Verification draws](../../crates/nxrt-engine/src/sampling.rs)
+depend on the accepted prefix and whether it reached the end of the
+draft. Changing width can change the sampled continuation. Run order,
+timing spread and different continuations preclude a causal speedup
+claim. Keep the width policy deterministic for seeded comparisons.
+Evaluate a calibrated cost table on held-out prompts with frozen costs
+and compare greedy IDs separately before adopting a new policy.
+
+### Check activation reuse with alternating plugin order
+
+On the same build, use the 4K Python prefix, 128 greedy outputs,
+capacity 4,224, ordinary decode and loop limit two. In the mixed Q8
+and half projection, try computing eight Q8 columns per subgroup in
+place of four. Reuse both activation vectors and preserve each dot's
+reduction order. Separate processes measured 123.36 tok/s for control
+and 126.26 for the candidate. With both plugins loaded, alternate the
+first plugin each round after warmup, using Function for both and
+seeds 42–46. Control won all five pairs with median 126.61 versus
+125.11 tok/s. A second version using compiler-unrolled arrays gave
+118.49 versus 121.91, with control ranging from 105.34 to 127.08.
+Both comparisons preserved output IDs. Neither experiment justified
+changing the kernel default.
