@@ -783,8 +783,6 @@ impl DecodeLoopBackend for NativeLoopAdapter<'_> {
             || session.has_resident_plan()
             || session.route_prefill(1)
             || session.fixed_pipeline.is_some()
-            || self.prompt_tokens.len().saturating_add(generated.len())
-                > device_sampler::verify::Plan::PREFIX_CAPACITY
         {
             return Ok(None);
         }

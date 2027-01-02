@@ -2,7 +2,7 @@
 //! current. The second is leased to the continuation until its next policy call.
 use super::*;
 use device_sampler::transition::{DRAW, RECENT, TOKEN, append, window_graph};
-use device_sampler::verify::Plan;
+use device_sampler::verify::{Plan, Prefix};
 use nxrt_ir::{Graph, ValueId, sample_logits::DeviceSampleParams};
 use nxrt_mobius::nn::sampling::Categorical;
 use nxrt_session::DeviceBindingOutputs;
@@ -24,7 +24,7 @@ pub(in super::super) struct Cache {
 
 struct Profile {
     policy: Option<Categorical>,
-    presence_slots: usize,
+    prefix_profile: Prefix,
     stops: Vec<TokenId>,
     session: Option<InferenceSession>,
 }
@@ -234,17 +234,13 @@ impl NativeLoopAdapter<'_> {
             return Ok(None);
         };
         let vocab = *vocab;
-        let presence_slots = if let Some(ids) = history {
-            if ids.last() != Some(&seed)
-                || seed as usize >= vocab
-                || ids.len() >= Plan::PREFIX_CAPACITY
-                || options.top_k >= vocab
-            {
+        let prefix_profile = if let Some(ids) = history {
+            if ids.last() != Some(&seed) || seed as usize >= vocab || options.top_k >= vocab {
                 return Ok(None);
             }
-            vocab.min(Plan::PREFIX_CAPACITY)
+            Prefix::for_len(vocab, ids.len().saturating_add(1))
         } else {
-            0
+            Prefix::Disabled
         };
         let policy = params.map(|p| Categorical {
             temperature: p.temperature,
@@ -289,14 +285,14 @@ impl NativeLoopAdapter<'_> {
             stops.extend(options.eos_token_ids.iter().copied());
         }
         if !cache.profile.as_ref().is_some_and(|p| {
-            p.policy == policy && p.stops == stops && p.presence_slots == presence_slots
+            p.policy == policy && p.stops == stops && p.prefix_profile == prefix_profile
         }) {
             let build = || -> anyhow::Result<InferenceSession> {
                 let mut g = source.graph().clone();
                 append(
                     &mut g,
                     &s.logits,
-                    &window_graph(vocab, policy, Some(&stops), presence_slots)?,
+                    &window_graph(vocab, policy, Some(&stops), prefix_profile)?,
                 )?;
                 pair(
                     &mut g,
@@ -343,7 +339,7 @@ impl NativeLoopAdapter<'_> {
                 .ok();
             cache.profile = Some(Profile {
                 policy,
-                presence_slots,
+                prefix_profile,
                 stops,
                 session,
             });
@@ -387,7 +383,7 @@ impl NativeLoopAdapter<'_> {
             let plan = Plan {
                 rows: 1,
                 vocab,
-                presence_slots,
+                prefix_profile,
                 policy,
             };
             for (name, t) in plan.prefix_feeds(ids, options.presence_penalty, true)? {
