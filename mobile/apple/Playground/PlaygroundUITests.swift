@@ -916,7 +916,7 @@ extension PlaygroundUITests {
       XCTAssertTrue(timing.label.contains(finalMetric), timing.label)
       if download == "Download Nano" {
         try tap("Word & token timestamps", true)
-        let timeline = app.staticTexts["nanoTimeline"]
+        let timeline = app.staticTexts["captionTimeline"]
         XCTAssertTrue(timeline.waitForExistence(timeout: 5), app.debugDescription)
         XCTAssertTrue(timeline.label.contains("lamps") && timeline.label.contains("00:"), timeline.label)
         try tap("Word & token timestamps", false)
@@ -1284,6 +1284,33 @@ extension PlaygroundUITests {
 }
 
 extension PlaygroundUITests {
+  @MainActor
+  func testLiveEntry() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Paired fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the paired UI fixture first.")
+    app.buttons["modelLimit"].tap()
+    app.buttons["1024 MiB"].tap()
+    app.buttons["Inspect model"].tap()
+    let panel = app.buttons["Live transcription · live"]
+    if !panel.waitForExistence(timeout: 3) || !panel.isHittable { app.swipeUp() }
+    XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+    panel.tap()
+    let run = app.buttons["Stream sample"]
+    if !run.isHittable { app.swipeUp() }
+    run.tap()
+    let complete = app.staticTexts["Captions complete"]
+    if !complete.waitForExistence(timeout: 6) { app.swipeUp() }
+    XCTAssertTrue(complete.waitForExistence(timeout: 40), app.debugDescription)
+    if !app.staticTexts["captions"].exists { app.swipeUp() }
+    XCTAssertTrue(app.staticTexts["captions"].label.localizedCaseInsensitiveContains("brother"))
+    XCTAssertTrue(app.staticTexts["captionTiming"].label.contains("Final · Compute RTF"))
+    app.buttons["Word & token timestamps"].tap()
+    XCTAssertTrue(app.staticTexts["captionTimeline"].label.contains("00:00."))
+  }
+
   @MainActor
   func testPairedEntry() throws {
     let app = XCUIApplication()

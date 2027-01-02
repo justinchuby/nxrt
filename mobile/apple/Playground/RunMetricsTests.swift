@@ -2,11 +2,13 @@
 @testable import Playground
 import AVFoundation
 import NXRT
+import NXRTWorkflow
 import XCTest
 
 final class RunMetricsTests: XCTestCase {
   func testNanoSegments() throws {
-    let segment = try Cohere.segmenter()
+    let policy = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
+    let segment = try Utterances(policy: Data(contentsOf: policy), sampleRate: 16000, maxSamples: 240000)
     let silence = [Float](repeating: 0, count: 1600)
     let speech = [Float](repeating: 0.2, count: 1600)
     for _ in 0..<25 { XCTAssertNil(try segment.push(silence)) }

@@ -4,6 +4,31 @@ import java.io.Closeable
 import kotlinx.coroutines.currentCoroutineContext
 import kotlinx.coroutines.ensureActive
 
+/** An inspected endpointing policy and the paired speech interface it targets. */
+class UtteranceCapability internal constructor(val recognizer: String, segments: org.json.JSONObject) {
+    val sampleRate = segments.getInt("sample_rate")
+    val maximumSamples = segments.getInt("maximum_samples")
+    private val policy = segments.toString().toByteArray()
+    fun open(sampleRate: Int, maxSamples: Int) = Utterances(policy, sampleRate, maxSamples)
+}
+
+/** Prepare the declared recognizer on this model worker and scope the segmenter to the call. */
+suspend fun <T> Model.withUtterances(entry: String, sampleRate: Int, maxSamples: Int,
+                                     block: suspend (SpeechModel, Utterances) -> T): T {
+    val binding = requireNotNull(descriptors.singleOrNull { it.entry == entry && it.utterances != null }?.utterances) {
+        "Utterance interface $entry is unavailable. Inspect the package and choose a supported entry."
+    }
+    val profile = requireNotNull(descriptors.singleOrNull { it.entry == binding.recognizer && it.speech != null }?.speech) {
+        "Inspect the package and enable the speech recognizer for $entry."
+    }
+    require(profile.windowSamples <= maxSamples) {
+        "Speech window requires ${profile.windowSamples} samples. Raise maxSamples or choose a shorter window."
+    }
+    return binding.open(sampleRate, maxSamples).use { segmenter ->
+        block(prepareSpeech(binding.recognizer), segmenter)
+    }
+}
+
 /** Open a standalone policy or workflow metadata with a paired recognizer.
  * Feed contiguous mono samples in order. Drafts replace earlier audio
  * with the same start. End includes any trimmed silence. */

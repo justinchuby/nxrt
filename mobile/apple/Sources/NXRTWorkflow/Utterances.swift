@@ -2,6 +2,43 @@ import CNXRT
 import Foundation
 import NXRT
 
+/// An inspected endpointing policy and the paired speech interface it targets.
+public struct UtteranceCapability: Decodable, Sendable {
+  public let recognizer: String
+  public var sampleRate: UInt32 { segments.sample_rate }
+  public var maximumSamples: Int { segments.maximum_samples }
+  private let segments: Segments
+
+  private struct Segments: Codable, Sendable {
+    let version: Int
+    let sample_rate: UInt32
+    let frame_samples, silence_samples, keep_silence_samples, minimum_samples, maximum_samples: Int
+    let silence_mean_square: Float
+    let draft_samples: [Int]
+  }
+
+  public func open(sampleRate: UInt32, maxSamples: Int) throws -> Utterances {
+    try Utterances(policy: JSONEncoder().encode(segments), sampleRate: sampleRate, maxSamples: maxSamples)
+  }
+}
+
+extension Model {
+  /// Resolve the recognizer from this inspection before consuming the model.
+  public func prepareUtterances(entry: String, sampleRate: UInt32, maxSamples: Int) async throws -> (SpeechModel, Utterances) {
+    guard let binding = descriptors.first(where: { $0.entry == entry && $0.utterances != nil })?.utterances else {
+      throw NXRTError("Utterance interface \(entry) is unavailable. Inspect the package and choose a supported entry.")
+    }
+    guard let profile = descriptors.first(where: { $0.entry == binding.recognizer && $0.speech != nil })?.speech else {
+      throw NXRTError("Inspect the package and enable the speech recognizer for \(entry).")
+    }
+    guard profile.windowSamples <= maxSamples else {
+      throw NXRTError("Speech window requires \(profile.windowSamples) samples. Raise maxSamples or choose a shorter window.")
+    }
+    let segmenter = try binding.open(sampleRate: sampleRate, maxSamples: maxSamples)
+    return (try await prepareSpeech(entry: binding.recognizer), segmenter)
+  }
+}
+
 /// Feed contiguous mono samples in order. Drafts replace earlier audio
 /// with the same start. The exclusive end includes any trimmed silence.
 public final class Utterances {

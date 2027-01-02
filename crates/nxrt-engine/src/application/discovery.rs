@@ -12,6 +12,7 @@ use super::{ApplicationIo, ApplicationModel, EngineConfig, PreparedWorkflowPacka
 use crate::transcription::acoustic::{self, AcousticInterface, AcousticModel};
 use crate::transcription::paired::{SpeechContract, SpeechModel, program as speech};
 use crate::transcription::transducer::{self, Profile, Transducer};
+use crate::transcription::utterances;
 use anyhow::{Context, Result, bail, ensure};
 use nxrt_metadata::{SlotInitializer, WorkflowOutputFamily};
 use nxrt_metadata::{program::feedback, transcription::paired};
@@ -42,6 +43,7 @@ pub enum Interface {
         delivery: &'static str,
     },
     Speech(SpeechInterface),
+    Utterances(utterances::Binding),
     Tools(nxrt_metadata::program::ToolBinding),
     DecisionSet(Box<nxrt_metadata::program::DecisionSetBinding>),
     Decision(Box<nxrt_metadata::program::text_decision::TextDecision>),
@@ -405,6 +407,8 @@ impl InspectedModel {
                 (name, revision, None)
             } else if id == speech::CONTRACT {
                 (paired::ID, 1, None)
+            } else if id == utterances::CONTRACT {
+                (utterances::ID, 1, None)
             } else if id == nxrt_metadata::program::SPECULATION {
                 (speculation::ID, 1, None)
             } else if id == feedback::CONTRACT {
@@ -457,6 +461,15 @@ impl InspectedModel {
                 );
                 if super::finite_driver_id(id).is_some() {
                     return super::finite_interface(id, view, &doc.programs);
+                }
+                if id == utterances::CONTRACT {
+                    ensure!(
+                        !config.disabled_workflow_drivers.contains(speech::CONTRACT),
+                        "enable application driver {} in EngineConfig",
+                        speech::CONTRACT
+                    );
+                    return utterances::binding(inspection.declaration(), view)
+                        .map(Interface::Utterances);
                 }
                 if id == speech::CONTRACT {
                     let roles = speech::Roles::read(view, &doc.programs)?;

@@ -92,6 +92,7 @@ internal suspend fun <T> Context.withTransducer(files: List<File>, host: Concurr
 internal sealed interface CaptionPlan {
     data class Nano(val selection: HubSelection, val root: File) : CaptionPlan
     data class Starling(val selection: HubSelection, val root: File) : CaptionPlan
+    class Segmented(val open: () -> File, val entry: String, val limit: Long) : CaptionPlan
     class Installed(val open: () -> File, val entry: String, val limit: Long) : CaptionPlan
 }
 
@@ -179,6 +180,11 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
                             context.captions(model, null, if (sample) files.drop(4) else null, finish, ready, update)
                         }
                     }
+                    is CaptionPlan.Segmented -> {
+                        val file = withContext(Dispatchers.IO) { plan.open() }
+                        val pcm = if (sample) withContext(Dispatchers.IO) { context.waveform(null).toFloatArray() } else null
+                        context.utteranceCaptions(file, plan.entry, plan.limit, host, pcm, finish, { stamps = it }, ready, update)
+                    }
                     is CaptionPlan.Installed -> {
                         val path = withContext(Dispatchers.IO) { plan.open().absolutePath }
                         Model.withInspected(path, plan.limit, host) { model ->
@@ -204,16 +210,17 @@ internal fun CaptionLab(plan: CaptionPlan, lifecycle: Lifecycle, idle: Boolean,
     Text(when (plan) {
         is CaptionPlan.Nano -> "Continuous captions · Cohere Transcribe 2 Nano"
         is CaptionPlan.Starling -> "Continuous captions · Starling"
-        is CaptionPlan.Installed -> "Continuous captions"
+        is CaptionPlan.Installed, is CaptionPlan.Segmented -> "Continuous captions"
     }, style = MaterialTheme.typography.titleMedium)
     if (job == null) {
         Text(when (plan) {
             is CaptionPlan.Nano -> "Auto-detects 14 languages. Drafts refresh as you speak and finalize after a pause or 15 seconds. Sample downloads three WAVs on first use (license unspecified)."
             is CaptionPlan.Starling -> "Chinese, English, Japanese, Arabic, Indonesian, Russian, Thai and Vietnamese. Keeps listening through pauses. Recent text stays in memory."
+            is CaptionPlan.Segmented -> "Drafts update while you speak. A pause or the package clip limit finalizes the text."
             is CaptionPlan.Installed -> "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples."
         })
         Button({ begin(true) }, enabled = idle) {
-            Text(if (plan is CaptionPlan.Installed) "Stream sample" else "Stream three languages")
+            Text(if (plan is CaptionPlan.Installed || plan is CaptionPlan.Segmented) "Stream sample" else "Stream three languages")
         }
         OutlinedButton({ permission.launch(android.Manifest.permission.RECORD_AUDIO) }, enabled = idle) {
             Text("Start continuous captions")

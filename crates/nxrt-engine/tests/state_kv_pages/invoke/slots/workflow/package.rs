@@ -3341,6 +3341,26 @@ fn paired_speech_checks_roles_axes_and_driver_requirements_before_loading() -> a
     };
     doc["default"] = json!("decode");
     inspect(&doc, false)?.resolve(None, Some((ID, 1)))?;
+    let captions = Some((nxrt_engine::transcription::utterances::ID, 1));
+    let mut named = doc.clone();
+    named["interfaces"]["second"] = doc["interfaces"]["encoder_decoder"].clone();
+    named["interfaces"]["captions"]["parameters"]["recognizer"] = json!("second");
+    let choice = inspect(&named, false)?.resolve(Some("captions"), captions)?;
+    let descriptor = serde_json::to_value(choice.descriptor())?;
+    assert_eq!(descriptor["availability"]["io"]["recognizer"], "second");
+    assert!(
+        inspect(&named, true)?
+            .resolve(Some("captions"), captions)
+            .is_err()
+    );
+    named["interfaces"]["captions"]["parameters"]["segments"]["draft_samples"] = json!([1]);
+    assert!(
+        inspect(&named, false)?
+            .resolve(Some("captions"), captions)
+            .is_err()
+    );
+    inspect(&named, false)?.resolve(Some("second"), Some((ID, 1)))?;
+
     for (field, replacement) in [
         (
             "/interfaces/encoder_decoder/programs/decode",

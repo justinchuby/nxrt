@@ -20,6 +20,24 @@ def build(source: Path, output: Path):
         }
         metadata["interfaces"]["first"]["parameters"]["default_mode"] = "clean"
         metadata["interfaces"]["listen"]["parameters"]["default_mode"] = "verbatim"
+        metadata["interfaces"]["live"] = {
+            "contract": "pkg.nxrt.speech.utterances@1",
+            "programs": view["programs"],
+            "parameters": {
+                "recognizer": "listen",
+                "segments": {
+                    "version": 1,
+                    "sample_rate": 16000,
+                    "frame_samples": 800,
+                    "silence_mean_square": 0.00000625,
+                    "silence_samples": 12800,
+                    "keep_silence_samples": 2400,
+                    "minimum_samples": 4800,
+                    "maximum_samples": 240000,
+                    "draft_samples": [16000],
+                },
+            },
+        }
         with zipfile.ZipFile(output, "x") as fixture:
             fixture.writestr("inference_metadata.json", json.dumps(metadata))
             for name in package.namelist():

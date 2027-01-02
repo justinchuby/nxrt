@@ -5,26 +5,6 @@ import NXRTWorkflow
 import NXRTHub
 
 struct Cohere {
-  static func segmenter() throws -> Utterances {
-    let policy = try Speech.resource("workflows").appendingPathComponent("nanoFeatures/paired.json")
-    return try Utterances(policy: Data(contentsOf: policy), sampleRate: 16000, maxSamples: 240000)
-  }
-
-  private static func recognize(_ event: Utterances.Event, with speech: SpeechModel) async throws -> (String, [String]) {
-    let caption = try await speech.caption(event)
-    guard caption.stop != .length else { throw LabError("Nano reached its token limit. Try shorter phrases.") }
-    if caption.stop == .noSpeech { return ("", []) }
-    func stamp(_ sample: UInt64) -> String {
-      let rate = UInt64(caption.sampleRate)
-      let cs = Int(sample / rate * 100 + sample % rate * 100 / rate)
-      return String(format: "%02d:%02d.%02d", cs/6000, cs/100%60, cs%100)
-    }
-    let lines = (caption.units ?? []).map {
-      "\(stamp($0.samples.lowerBound))–\(stamp($0.samples.upperBound))  \($0.text)"
-    }
-    return (caption.transcript.trimmingCharacters(in: .whitespacesAndNewlines), lines)
-  }
-
   static func run(_ selection: HubSelection, root: URL, admission: ConcurrencyLimiter, sample: Bool,
                   timeline: @MainActor @Sendable (String) -> Void,
                   ready: SpeechStream.Ready, update: @MainActor @Sendable (String, String) -> Void) async throws {
@@ -46,12 +26,35 @@ struct Cohere {
     assets += [(files[4], "tokenizer.json"), (files[5], "alignment_tokenizer.json")]
     let directory = try Stage.assemble(metadata, files: assets)
     defer { try? FileManager.default.removeItem(at: directory) }
-    let model = try await Model.inspect(directory, maxLoadBytes: 600_000_000, admission: admission)
+    try await UtteranceCaptions.run(directory, entry: "captions", limit: 600_000_000, admission: admission,
+                                    audio: sample ? audio : nil, timeline: timeline, ready: ready, update: update)
+  }
+}
+
+enum UtteranceCaptions {
+  private static func recognize(_ event: Utterances.Event, with speech: SpeechModel) async throws -> (String, [String]) {
+    let caption = try await speech.caption(event)
+    guard caption.stop != .length else { throw LabError("Speech recognition reached its token limit. Try shorter phrases.") }
+    if caption.stop == .noSpeech { return ("", []) }
+    func stamp(_ sample: UInt64) -> String {
+      let rate = UInt64(caption.sampleRate)
+      let cs = Int(sample / rate * 100 + sample % rate * 100 / rate)
+      return String(format: "%02d:%02d.%02d", cs/6000, cs/100%60, cs%100)
+    }
+    let lines = (caption.units ?? []).map {
+      "\(stamp($0.samples.lowerBound))–\(stamp($0.samples.upperBound))  \($0.text)"
+    }
+    return (caption.transcript.trimmingCharacters(in: .whitespacesAndNewlines), lines)
+  }
+
+  static func run(_ path: URL, entry: String, limit: Int, admission: ConcurrencyLimiter, audio: [Float]?,
+                  timeline: @MainActor @Sendable (String) -> Void, ready: SpeechStream.Ready,
+                  update: @MainActor @Sendable (String, String) -> Void) async throws {
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
-      let speech = try await model.prepareSpeech()
-      try await SpeechStream.input(sample ? audio : nil, ready: ready, capacity: 192) { blocks, rate in
+      let (speech, segment) = try await model.prepareUtterances(entry: entry, sampleRate: 16000, maxSamples: 960000)
+      try await SpeechStream.input(audio, ready: ready, capacity: 192) { blocks, rate in
         let converter = rate == 16000 ? nil : try CaptionResampler(rate: rate)
-        let segment = try segmenter()
         var committed = ""
         var stamps: [String] = []
         var compute = Duration.zero
