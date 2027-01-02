@@ -41,7 +41,9 @@ fn original_config(context: usize) -> anyhow::Result<EngineConfig> {
 #[test]
 #[ignore = "requires paired original GGUFs and four explicitly selected JSON sources"]
 fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow::Result<()> {
-    let config = original_config(128)?;
+    // The retained audio turns and their closing wrappers already take the
+    // final text question past position 128 on the original GGUF.
+    let config = original_config(256)?;
     let prepared = Engine::prepare_model_source(
         &source_path("LFM3_OMNI_GGUF")?,
         &config,
@@ -193,11 +195,15 @@ fn original_realtime_source_admits_all_native_graphs_and_commits_pcm() -> anyhow
         cancelled.done && cancelled.audio.is_empty(),
         "cancellation must not publish the abandoned codec tail"
     );
-    session.step(
+    let resumed = session.step(
         RealtimeInput::Audio(&audio[..frame / 2]),
         RealtimeTokenBudget::Unlimited,
         GenerationControl::default(),
     )?;
+    assert!(
+        resumed.audio.is_empty(),
+        "the next microphone input must not flush cancelled speech"
+    );
     let cancelled_input = session.step(
         RealtimeInput::Cancel,
         RealtimeTokenBudget::Unlimited,
@@ -559,4 +565,67 @@ fn original_realtime_retains_backbone_context_and_prefills_only_the_new_turn() -
         "fresh-session control must not know the prior session's secret"
     );
     Ok(())
+}
+
+#[test]
+#[ignore = "requires original LFM3-Omni sources and 16 kHz mono LFM3_OMNI_PCM16"]
+fn voice_application_interrupts_and_recovers() -> anyhow::Result<()> {
+    use nxrt_engine::application::{
+        TemplateLimits,
+        voice::{VoiceOptions, VoiceSession},
+    };
+    let bytes = std::fs::read(source_path("LFM3_OMNI_PCM16")?)?;
+    assert!(!bytes.is_empty() && bytes.len() % 2 == 0);
+    let pcm: Vec<_> = bytes
+        .chunks_exact(2)
+        .map(|x| f32::from(i16::from_le_bytes([x[0], x[1]])) / 32768.)
+        .collect();
+    let config = original_config(512)?;
+    let prepared = Engine::prepare_model_source(
+        &source_path("LFM3_OMNI_GGUF")?,
+        &config,
+        None,
+        ModelLoadControl::uncancelled(),
+    )?;
+    let mut engine = Engine::from_prepared(prepared, config)?;
+    let mut voice = VoiceSession::open(
+        &mut engine,
+        VoiceOptions {
+            rendering: TemplateLimits {
+                max_output_bytes: 4096usize.try_into()?,
+                max_operations: 10000u64.try_into()?,
+            },
+            max_prompt_tokens: 128usize.try_into()?,
+            max_output_tokens: 2u32.try_into()?,
+        },
+        Default::default(),
+    )?;
+    let format = voice.format();
+    assert_eq!(format.input_hz, 16000);
+    let submit = |voice: &mut VoiceSession<'_>| -> anyhow::Result<()> {
+        for chunk in pcm.chunks(format.max_input_samples) {
+            voice.push(chunk, Default::default())?;
+        }
+        voice.commit(Default::default())
+    };
+    submit(&mut voice)?;
+    let first = voice.poll(Default::default())?;
+    assert!(!first.done && first.samples().is_some_and(|x| !x.is_empty()));
+    voice.playback().discard();
+    assert!(first.samples().is_none());
+    voice.interrupt()?;
+    submit(&mut voice)?;
+    let mut count = 0;
+    for _ in 0..8 {
+        let packet = voice.poll(Default::default())?;
+        let samples = packet.samples().context("lost active voice turn")?;
+        assert!(samples.iter().all(|x| x.is_finite()));
+        count += samples.len();
+        if packet.done {
+            assert!(count > 0 && first.samples().is_none());
+            eprintln!("recovered {count} samples at {} Hz", format.output_hz);
+            return Ok(());
+        }
+    }
+    anyhow::bail!("second turn did not terminate")
 }

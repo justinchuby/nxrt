@@ -13,8 +13,9 @@ separately from the installed demos. Both apps should use the same packaged
 programs. Capture, permissions, playback and rendering belong to the apps.
 
 - **Grounded chat and voice conversation.** Use [LFM3-Omni-2B](https://huggingface.co/LiquidAI/LFM3-Omni-2B)
-  as a reference. First exercise the [native audio path](../docs/genai/BARE_GGUF_IMPORT.md#realtime-audio-companion)
-  with explicit turn commits, interruption and replay. Test image grounding
+  as a reference. Rust exposes the [native audio path](../docs/genai/BARE_GGUF_IMPORT.md#realtime-audio-companion)
+  through `VoiceSession` with explicit turn commits and interruption. Native
+  mobile bindings and playback validation remain open. Test image grounding
   independently with a follow-up turn and a changed image.
   Both Playgrounds support [single-photo chat](README.md#chat-with-a-photo)
   on V3 generation packages declaring an RGB input. The synthetic UI test

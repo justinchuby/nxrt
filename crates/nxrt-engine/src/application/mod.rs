@@ -14,6 +14,7 @@ pub mod promptable_segmentation;
 pub mod seeded_normal;
 pub mod semantic_segmentation;
 pub mod video_caption;
+pub mod voice;
 pub use discovery::{
     Availability, Descriptor, FiniteModel, InspectedModel, Interface, PreviewModel,
     PublicationModel, Selection, SpeechInterface, TensorModel,
