@@ -536,6 +536,25 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun how2SignFrontend() = runBlocking {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("how2sign") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val root = File(context.cacheDir, "how2sign-fixtures")
+        val rgb = Tensor(2, longArrayOf(8, 128, 128, 3), File(root, "frames.rgb").readBytes())
+        val shape = longArrayOf(1, 3, 1024)
+        val expected = Tensor(1, shape, File(root, "expected.f32").readBytes()).toFloatArray()
+        ai.nxrt.Model.withInspected(File(root, "workflow").absolutePath, maxLoadBytes = 100_000_000) { owner ->
+            val model = owner.prepareTensors(entry = "encode")
+            val result = model.run(mapOf("rgb" to rgb), listOf("embeddings")).getValue("embeddings")
+            assertTrue(result.shape.contentEquals(shape))
+            val actual = result.toFloatArray()
+            assertEquals(expected.size, actual.size)
+            val maximum = actual.indices.maxOf { kotlin.math.abs(actual[it] - expected[it]) }
+            android.util.Log.i("NXRTTest", "How2Sign maximum absolute error $maximum")
+            assertTrue("Maximum absolute error $maximum", maximum < 0.001f)
+        }
+    }
+
     @Test fun semanticPackage() = runBlocking {
         assumeTrue(InstrumentationRegistry.getArguments().getString("semantic") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
