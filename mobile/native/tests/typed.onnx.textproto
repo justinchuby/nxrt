@@ -8,16 +8,37 @@ graph {
   node { input: "image" output: "out_image" op_type: "Identity" }
   node { input: "delta" output: "out_delta" op_type: "Identity" }
   node { input: "gain" output: "out_gain" op_type: "Identity" }
+  node { input: "u64" output: "out_u64" op_type: "Identity" }
+  node { input: "u32" output: "out_u32" op_type: "Identity" }
+  node { input: "u16" output: "out_u16" op_type: "Identity" }
+  node { input: "i16" output: "out_i16" op_type: "Identity" }
+  node { input: "double" output: "out_double" op_type: "Identity" }
+  node { input: "bf" output: "out_bf" op_type: "Identity" }
+  node { input: "half" output: "out_half" op_type: "Identity" }
   input { name: "ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
   input { name: "mask" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
   input { name: "lengths" type { tensor_type { elem_type: 6 shape { dim { dim_param: "batch" } } } } }
   input { name: "image" type { tensor_type { elem_type: 2 shape { dim { dim_param: "height" } dim { dim_value: 2 } } } } }
   input { name: "delta" type { tensor_type { elem_type: 3 shape {  } } } }
   input { name: "gain" type { tensor_type { elem_type: 1 shape {  } } } }
+  input { name: "u64" type { tensor_type { elem_type: 13 shape {  } } } }
+  input { name: "u32" type { tensor_type { elem_type: 12 shape {  } } } }
+  input { name: "u16" type { tensor_type { elem_type: 4 shape {  } } } }
+  input { name: "i16" type { tensor_type { elem_type: 5 shape {  } } } }
+  input { name: "double" type { tensor_type { elem_type: 11 shape {  } } } }
+  input { name: "bf" type { tensor_type { elem_type: 16 shape { dim { dim_value: 2 } } } } }
+  input { name: "half" type { tensor_type { elem_type: 10 shape { dim { dim_value: 2 } } } } }
   output { name: "out_ids" type { tensor_type { elem_type: 7 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
   output { name: "out_mask" type { tensor_type { elem_type: 9 shape { dim { dim_param: "batch" } dim { dim_param: "seq" } } } } }
   output { name: "out_lengths" type { tensor_type { elem_type: 6 shape { dim { dim_param: "batch" } } } } }
   output { name: "out_image" type { tensor_type { elem_type: 2 shape { dim { dim_param: "height" } dim { dim_value: 2 } } } } }
   output { name: "out_delta" type { tensor_type { elem_type: 3 shape {  } } } }
   output { name: "out_gain" type { tensor_type { elem_type: 1 shape {  } } } }
+  output { name: "out_u64" type { tensor_type { elem_type: 13 shape {  } } } }
+  output { name: "out_u32" type { tensor_type { elem_type: 12 shape {  } } } }
+  output { name: "out_u16" type { tensor_type { elem_type: 4 shape {  } } } }
+  output { name: "out_i16" type { tensor_type { elem_type: 5 shape {  } } } }
+  output { name: "out_double" type { tensor_type { elem_type: 11 shape {  } } } }
+  output { name: "out_bf" type { tensor_type { elem_type: 16 shape { dim { dim_value: 2 } } } } }
+  output { name: "out_half" type { tensor_type { elem_type: 10 shape { dim { dim_value: 2 } } } } }
 }

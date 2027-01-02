@@ -5,10 +5,18 @@ import NXRTWorkflow
 private let editorLimit: Int64 = 1_000_000
 
 enum EditorType: Int32, CaseIterable {
-  case float32 = 1, uint8 = 2, int8 = 3, int32 = 6, int64 = 7, bool = 9
+  case float32 = 1, uint8 = 2, int8 = 3, uint16 = 4, int16 = 5, int32 = 6, int64 = 7, bool = 9
+  case float16 = 10, float64 = 11, uint32 = 12, uint64 = 13, bfloat16 = 16
 
   var name: String {
     switch self {
+    case .float16: "Float16"
+    case .bfloat16: "BFloat16"
+    case .float64: "Float64"
+    case .int16: "Int16"
+    case .uint16: "UInt16"
+    case .uint32: "UInt32"
+    case .uint64: "UInt64"
     case .float32: "Float32"
     case .uint8: "UInt8"
     case .int8: "Int8"
@@ -20,9 +28,10 @@ enum EditorType: Int32, CaseIterable {
 
   private var width: Int {
     switch self {
-    case .int64: 8
-    case .float32, .int32: 4
-    default: 1
+    case .int64, .uint64, .float64: 8
+    case .float32, .int32, .uint32: 4
+    case .float16, .bfloat16, .int16, .uint16: 2
+    case .bool, .int8, .uint8: 1
     }
   }
 
@@ -32,25 +41,38 @@ enum EditorType: Int32, CaseIterable {
     let parts = trimmed.split(separator: ",", maxSplits: count, omittingEmptySubsequences: false)
     guard parts.count == count else { throw LabError("Enter \(count) values for \(port).") }
     var data = Data(capacity: count * width)
+    func append<T: FixedWidthInteger>(_ value: T?) throws {
+      guard let value else { throw LabError("Enter valid \(name) values for \(port).") }
+      withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) }
+    }
     for part in parts {
       let value = part.trimmingCharacters(in: .whitespacesAndNewlines)
       let error = LabError("Enter valid \(name) values for \(port).")
       switch self {
+      case .float16:
+        guard let f = Float(value).map({ Float16($0) }), f.isFinite else { throw error }
+        try append(f.bitPattern)
+      case .bfloat16:
+        guard let f = Float(value), f.isFinite else { throw error }
+        // Keep the upper half of binary32, rounding ties to even.
+        let bits = f.bitPattern
+        let upper = (bits + 0x7fff + ((bits >> 16) & 1)) >> 16
+        guard upper & 0x7f80 != 0x7f80 else { throw error }
+        try append(UInt16(upper))
       case .float32:
         guard let f = Float(value), f.isFinite else { throw error }
-        withUnsafeBytes(of: f.bitPattern.littleEndian) { data.append(contentsOf: $0) }
-      case .int32:
-        guard let n = Int32(value) else { throw error }
-        withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }
-      case .int64:
-        guard let n = Int64(value) else { throw error }
-        withUnsafeBytes(of: n.littleEndian) { data.append(contentsOf: $0) }
-      case .int8:
-        guard let n = Int8(value) else { throw error }
-        data.append(UInt8(bitPattern: n))
-      case .uint8:
-        guard let n = UInt8(value) else { throw error }
-        data.append(n)
+        try append(f.bitPattern)
+      case .float64:
+        guard let f = Double(value), f.isFinite else { throw error }
+        try append(f.bitPattern)
+      case .int8: try append(Int8(value))
+      case .uint8: try append(UInt8(value))
+      case .int16: try append(Int16(value))
+      case .uint16: try append(UInt16(value))
+      case .int32: try append(Int32(value))
+      case .uint32: try append(UInt32(value))
+      case .int64: try append(Int64(value))
+      case .uint64: try append(UInt64(value))
       case .bool:
         switch value {
         case "true", "1": data.append(1)
@@ -66,12 +88,22 @@ enum EditorType: Int32, CaseIterable {
     data.withUnsafeBytes { (bytes: UnsafeRawBufferPointer) in
       (0..<min(8, data.count / width)).map { index -> String in
         let offset = index * width
+        func read<T: FixedWidthInteger>(_ type: T.Type) -> T {
+          T(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: type))
+        }
         switch self {
-        case .float32: return String(Float(bitPattern: UInt32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: UInt32.self))))
-        case .int32: return String(Int32(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int32.self)))
-        case .int64: return String(Int64(littleEndian: bytes.loadUnaligned(fromByteOffset: offset, as: Int64.self)))
-        case .int8: return String(Int8(bitPattern: bytes[offset]))
-        case .uint8: return String(bytes[offset])
+        case .float16: return String(Float(Float16(bitPattern: read(UInt16.self))))
+        case .bfloat16: return String(Float(bitPattern: UInt32(read(UInt16.self)) << 16))
+        case .float32: return String(Float(bitPattern: read(UInt32.self)))
+        case .float64: return String(Double(bitPattern: read(UInt64.self)))
+        case .int8: return String(read(Int8.self))
+        case .uint8: return String(read(UInt8.self))
+        case .int16: return String(read(Int16.self))
+        case .uint16: return String(read(UInt16.self))
+        case .int32: return String(read(Int32.self))
+        case .uint32: return String(read(UInt32.self))
+        case .int64: return String(read(Int64.self))
+        case .uint64: return String(read(UInt64.self))
         case .bool: return String(bytes[offset] != 0)
         }
       }.joined(separator: ", ")

@@ -70,6 +70,37 @@ class TensorEditorTest {
         }
     }
 
+    @Test fun typedWorkflow() = kotlinx.coroutines.runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("typed-workflow").toFile()
+        try {
+            runner.context.assets.open("typed.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            runner.context.assets.open("typed.onnx.textproto").use {
+                java.nio.file.Files.copy(it, File(root, "typed.onnx.textproto").toPath())
+            }
+            ai.nxrt.Model.withInspected(root.absolutePath) { owner ->
+                val descriptor = owner.descriptors.single { it.tensors != null }
+                val form = WorkflowForm(checkNotNull(descriptor.tensors))
+                val feeds = form.feeds(mapOf("half" to "1.5, -2", "bf" to "1.00390625, 1.01171875",
+                    "i16" to "-32768", "u16" to "65535", "u32" to "4294967295",
+                    "u64" to "18446744073709551615"), emptyMap())
+                check(feeds.getValue("half").data.contentEquals(byteArrayOf(0, 0x3e, 0, -64)))
+                check(feeds.getValue("bf").data.contentEquals(byteArrayOf(-128, 0x3f, -126, 0x3f)))
+                val model = owner.prepareTensors(entry = descriptor.entry)
+                val outputs = model.run(feeds, form.ports.outputs.keys.sorted())
+                check(outputs.size == 13)
+                for ((name, input) in feeds) {
+                    val output = outputs.getValue("out_$name")
+                    check(output.dtype == input.dtype && output.data.contentEquals(input.data))
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
     @Test fun mixedFeeds() {
         val runner = InstrumentationRegistry.getInstrumentation()
         val file = File.createTempFile("typed", ".onnx.textproto", runner.targetContext.cacheDir)
@@ -83,7 +114,9 @@ class TensorEditorTest {
                 val plan = session.signature()
                 val sizes = mapOf(-1L to "1", -2L to "2", -3L to "3")
                 val edits = mapOf("ids" to "9007199254740993, -2", "mask" to "true, 0", "lengths" to "2",
-                    "image" to "255, 1, 2, 3, 4, 5", "delta" to "-128", "gain" to "1.25")
+                    "image" to "255, 1, 2, 3, 4, 5", "delta" to "-128", "gain" to "1.25",
+                    "half" to "-1.5, 2.0", "bf" to "1.25, 0.5", "double" to "1.0000000000000002",
+                    "i16" to "-32768", "u16" to "65535", "u32" to "4294967295", "u64" to "18446744073709551615")
                 val estimate = source.tensorPayload(sizes.mapValues { it.value.toLong() })
                 check(source.tensorPayload().inputBytes == null)
                 check(source.tensorPayload(mapOf(-1L to Long.MAX_VALUE, -2L to 2L)).inputBytes == null)
@@ -92,7 +125,7 @@ class TensorEditorTest {
                 check(!editorPayload(source, sizes).blocked)
                 check(editorPayload(source, mapOf(-1L to "1000000")).blocked)
                 check(editorPayload(source, mapOf(-1L to "")).blocked)
-                check(source.tensorPayload(mapOf(-1L to 1L, -2L to 0L, -3L to 3L)).inputBytes == 15L)
+                check(source.tensorPayload(mapOf(-1L to 1L, -2L to 0L, -3L to 3L)).inputBytes == 47L)
                 val inputs = feeds(source, plan, edits, sizes)
                 check(estimate.inputBytes == inputs.values.sumOf { it.data.size.toLong() })
                 check(inputs.getValue("ids").shape.contentEquals(longArrayOf(1, 2)))
@@ -117,7 +150,9 @@ class TensorEditorTest {
                     check(EditorType.from(output.dtype)?.preview(output.data) == expected)
                 }
                 for ((name, bad) in mapOf("ids" to "1", "mask" to "1, 2", "lengths" to "2147483648",
-                    "image" to "-1, 0, 1, 2, 3, 4", "delta" to "128", "gain" to "nan")) {
+                    "image" to "-1, 0, 1, 2, 3, 4", "delta" to "128", "gain" to "nan",
+                    "half" to "65536, 1", "bf" to "3.4028235e38, 1", "double" to "Infinity",
+                    "i16" to "32768", "u16" to "-1", "u32" to "4294967296", "u64" to "18446744073709551616")) {
                     check(runCatching { feeds(source, plan, mapOf(name to bad), sizes) }.isFailure)
                 }
                 check(runCatching { feeds(source, plan, emptyMap(), mapOf(-1L to "1000000")) }.isFailure)
