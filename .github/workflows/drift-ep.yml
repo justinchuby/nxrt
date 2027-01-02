@@ -233,6 +233,7 @@ jobs:
             drift::tests::decoder_block::convolution::metal_v5_attention_prefill_m4_packed_f16_matches_reference
             drift::tests::decoder_block::convolution::metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference
             drift::tests::decoder_block::half_precision::metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference
+            drift::tests::decoder_block::half_precision::metal_v5_grouped_sparse_attention_matches_expanded_indices
             drift::tests::decoder_block::prefill::metal_v5_half_prefill_gemm_matches_reference
             drift::tests::decoder_block::prefill::metal_v5_q8_prefill_gemm_matches_reference
             drift::tests::decoder_block::prefill::metal_v5_q4k_grouped_prefill_matches_single_token_decode
@@ -329,6 +330,7 @@ jobs:
             drift::tests::decoder_block::convolution::metal_v5_causal_conv_token_major_prefill_matches_reference
             drift::tests::decoder_block::convolution::metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference
             drift::tests::decoder_block::half_precision::metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference
+            drift::tests::decoder_block::half_precision::metal_v5_grouped_sparse_attention_matches_expanded_indices
             drift::tests::decoder_block::stream::metal_v5_stream_tail_preserves_shared_projection
             drift::tests::decoder_block::stream::metal_stream_slices_follow_each_projection_row
             drift::tests::decoder_block::packed_rows::metal_v5_whole_graph_causal_conv_state_stays_on_device

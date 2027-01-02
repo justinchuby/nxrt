@@ -3530,3 +3530,74 @@ from 1,841 to 1,838 ms. The three-row verification graph retained
 calls with each build. The original single draft median span was
 1.526 ms over 12 warm calls. Tokens, publication boundaries and
 proposal counts matched. This trial does not justify the graph change.
+
+### Comparing decode engines and grouped sparse keys
+
+The [oMLX record](https://omlx.ai/benchmarks/performance/2nywvmta)
+links a 4K result in its length sweep. Use the 155.5 tokens/s row for
+the 4K comparison. The headline 138.6 tokens/s is at 128K. Keep the
+oQ8e weights and Lightning MTP label with those numbers. For cross-engine
+runs, record the cache precision independently of weight precision, as in
+[baseRT's benchmark script](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/benchmarks/scripts/three_way_benchmark.sh#L48-L60).
+The [public baseRT tree](https://github.com/basecompute/baseRT/blob/327354fea49085aace8b169ff7390a230b9003c3/README.md#L233-L249)
+distributes its engine separately. The comparison scripts cannot establish
+how its Metal kernels schedule expert reads.
+
+A separate experiment worth running is to score each warmed draft width
+by expected committed tokens per millisecond. The
+[oMLX MTP controller](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/batch_generator.py#L2749-L2775)
+times whole cycles on the host, periodically probes stale depths and
+[compares against plain decode](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/patches/mlx_lm_mtp/batch_generator.py#L3064-L3087).
+The [oMLX DFlash controller](https://github.com/jundot/omlx/blob/df629c8376f72887706afd78763fef109e7a0a40/omlx/speculative/dflash/depth.py#L261-L346)
+uses conditional acceptance at each position and measured costs. For
+example, the expected yield at depth two is 1 + p₁ + p₁p₂ where p₂
+is conditional on accepting the first proposal. For sequential MTP the
+cost must include both draft steps and any cache repair. Compare against
+the existing NXRT acceptance ladder with identical seeds, prompts and
+warmed shapes. The measurements below retain that ladder.
+
+In Drift the sparse key list sometimes comes from a closed expansion
+of group IDs followed by a tail of individual keys. For aligned groups
+of 2, 4, 8, 16 or 32 consecutive keys one atomic OR sets all visible bits
+in the group. Clip the last group to the physical key count and merge
+the tail into the same bitmap. A shared expansion, a different offset
+sequence or a bitmap beyond the scan budget keeps the original path.
+This uses the existing 128-thread, 32-lane subgroup capability check.
+
+Repeat the preceding seven-token experiment with the backend at
+`eb0e143c8` and change only the Drift plugin. On the 64-core M5 Ultra,
+the initial prototype reduced the two prefill graphs from 2,509 to
+2,449 dispatches each, three-row verification from 1,457 to 1,397,
+and one-row drafts from 139 to 133. Median verification GPU span fell
+from 10.252 to 10.184 ms and draft span from 1.526 to 1.516 ms.
+After replay validation changes the same dispatch counts measured
+10.218 and 1.518 ms. This remains above the 10 ms verification goal.
+
+For throughput turn off timing, enable adaptive width and use 128 greedy
+outputs, loop limit two, MTP cap two, seeds 42 and 43. Each cell is the
+median of four warm requests alternating Inline and Function. Measure
+decode after the first token. The second run reverses plugin order and
+includes the final replay checks in the candidate build.
+
+| Run | Path | Control tok/s | Grouped tok/s | First ms, control → grouped | Last ms, control → grouped |
+| --- | --- | ---: | ---: | ---: | ---: |
+| Candidate first | Ordinary | 118.47 | 126.33 | 1,769 → 1,752 | 2,842 → 2,756 |
+| Candidate first | MTP | 147.17 | 151.96 | 1,848 → 1,842 | 2,707 → 2,682 |
+| Control first | MTP | 147.33 | 152.23 | 1,858 → 1,827 | 2,717 → 2,662 |
+| Control first | Ordinary | 123.34 | 126.60 | 1,758 → 1,751 | 2,789 → 2,755 |
+
+All four runs emitted the same 128 tokens, including across ordinary
+and MTP generation. MTP accepted 69 of 104 proposals in 58 verification
+steps. Publication sizes matched each path's control. MTP gained about
+3.3% in each order. Ordinary control runs varied by nearly five tokens/s,
+so use the smaller 2.6% gain for planning until more runs are available.
+The short GPU spans alone do not explain the whole throughput difference.
+
+As a separate correctness check, repeat the short CPU-cache chat with
+96 outputs, MTP cap and device loop limit three, top-k 20 and seeds
+42, 43 and 44. Set high to temperature 1, top-p 0.95 and presence
+penalty 0. Set off to 0.7, 0.80 and 1.5. All seeds matched the saved
+pre-change tokens, boundaries and counters for each mode. Medians over
+six warm requests were 149.85 tokens/s for high and 130.14 for off,
+with first publication at 99.25 and 101.53 ms respectively. The saved
+controls used an earlier backend build, so use these as absolute rates.

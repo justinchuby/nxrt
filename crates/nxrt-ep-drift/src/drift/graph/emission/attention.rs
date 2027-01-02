@@ -4,7 +4,7 @@ impl Emitter<'_, '_> {
         &mut self,
         id: NodeId,
         attention: crate::attention::AttentionSpec,
-        sparse: Option<(ValueId, usize)>,
+        sparse: Option<fixed::compound::SparseSource>,
     ) -> Result<()> {
         let graph = if sparse.is_some() {
             self.revision.graph()
@@ -21,7 +21,9 @@ impl Emitter<'_, '_> {
                     .map(|shape| shape.unwrap_or_default())
             })
             .collect::<Result<Vec<_>>>()?;
-        if let Some((_, width)) = sparse {
+        if let Some(source) = sparse {
+            let width = source.width;
+            shapes.truncate(4);
             if !self.plan.subgroup || !crate::drift::builder::supports_x(self.device_info, 128) {
                 return Err(unsupported(
                     node,
@@ -81,7 +83,7 @@ impl Emitter<'_, '_> {
         if node.inputs().iter().enumerate().any(|(slot, id)| {
             id.is_some_and(|id| {
                 graph.value(id).dtype() != DataType::Float32
-                    && !(slot == 3 && (bool_mask || sparse.is_some()))
+                    && !(slot == 3 && bool_mask || slot >= 3 && sparse.is_some())
                     && !(slot == 6 && graph.value(id).dtype() == DataType::Int64)
             })
         }) || node
@@ -107,7 +109,16 @@ impl Emitter<'_, '_> {
                     .then_some(crate::attention::FlatCache::Float32)
             }
         });
-        let results = if let Some((src_indices_id, width)) = sparse_source {
+        let results = if let Some(source) = sparse_source {
+            let src_indices_id = source.indices;
+            let width = source.width;
+            let tail = source
+                .grouped
+                .map(|(id, size)| {
+                    bind_value(graph, &mut self.builder, &mut self.inputs.values, id)
+                        .map(|v| (v, size))
+                })
+                .transpose()?;
             let src_indices = bind_value(
                 graph,
                 &mut self.builder,
@@ -118,6 +129,7 @@ impl Emitter<'_, '_> {
                 &mut self.builder,
                 &src_indices,
                 width,
+                tail.as_ref().map(|(v, size)| (v, *size)),
             )?;
             attention
                 .emit_graph_sparse_indexed(

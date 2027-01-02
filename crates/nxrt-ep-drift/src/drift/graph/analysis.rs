@@ -502,7 +502,9 @@ fn attention_reader(graph: &Graph, node: &Node) -> bool {
 
 fn flat_attention_port(graph: &Graph, node: &Node, slot: u32) -> bool {
     matches!(slot, 1 | 2)
-        && node.inputs().iter().skip(4).take(2).all(Option::is_none)
+        // The private fifth input is the tail of the sparse key list,
+        // whereas ONNX Attention uses this position for the past cache.
+        && (!node.is_default_domain() || node.inputs().iter().skip(4).take(2).all(Option::is_none))
         && matches!(node.outputs(), [Some(_)])
         && attention_reader(graph, node)
 }
