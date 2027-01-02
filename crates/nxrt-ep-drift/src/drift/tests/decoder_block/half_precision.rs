@@ -16,9 +16,9 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         CastAttributes::defaults(19).resolve("Cast", DataType::Float32, DataType::Float8E4M3FN)?;
     let cpu = DeviceId::cpu();
 
-    // Test both single-query decode (S=1) and multi-query prefill (S=6, including
+    // Cover decode, short verification windows and prefill, including
     // an all-invalid row, duplicate indices, negative & OOB indices, and Qwen4's
-    // exact W=2052, D=256 geometry exercising slot_w=4096 and multi-item chunks).
+    // exact W=2052, D=256 geometry exercising slot_w=4096 and multi-item chunks.
     let (heads, kv_heads, keys, depth, count) = (16usize, 2usize, 16_384usize, 256usize, 2052usize);
     let scale = 1.0f32 / (depth as f32).sqrt();
 
@@ -29,7 +29,8 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
         .map(|i| Float8::E4M3FN.encode((((i * 17 + 3) % 21) as f64 - 10.0) * 0.06, opts))
         .collect();
 
-    for queries in [1usize, 6usize] {
+    let mut first_row = Vec::new();
+    for queries in [1usize, 2, 3, 4, 6] {
         let mut graph = Graph::new();
         graph.set_opset_import(String::new(), 23);
         let q_id = graph.create_value(DataType::Float32, static_shape([1, heads, queries, depth]));
@@ -329,7 +330,20 @@ fn metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference() -> a
                 }
             }
         }
-        let tol = if queries > 1 && tensor_ops {
+        // Head zero, row zero has identical inputs in each graph. Check
+        // that the verifier preserves the single-row reduction bit for bit.
+        if queries == 1 {
+            first_row.extend(actual[..depth].iter().map(|x| x.to_bits()));
+        } else if queries <= 4 {
+            assert!(
+                actual[..depth]
+                    .iter()
+                    .map(|x| x.to_bits())
+                    .eq(first_row.iter().copied()),
+                "first sparse row changed with {queries} queries"
+            );
+        }
+        let tol = if queries > 4 && tensor_ops {
             2e-3
         } else {
             1e-4
