@@ -148,7 +148,8 @@ impl Write {
             4
         } else {
             divisor(self.divisor_bits)?;
-            if [b, h, t] != [1, 1, 1]
+            if [b, h] != [1, 1]
+                || !(1..=4).contains(&t)
                 || self.gate_offset < 0
                 || self.gate_offset % 4 != 0
                 || !f32::from_bits(self.multiplier_bits.try_into().ok()?).is_finite()
