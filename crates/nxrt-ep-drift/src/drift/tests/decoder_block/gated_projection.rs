@@ -714,10 +714,16 @@ fn q8_fuses_vector_input_gate_after_head_views() -> anyhow::Result<()> {
 }
 
 fn check_writeback_grouped_rms(device: Option<&Device>) -> anyhow::Result<()> {
+    for width in [16, 516, 2044, 2048] {
+        check_writeback_width(device, width)?;
+    }
+    Ok(())
+}
+
+fn check_writeback_width(device: Option<&Device>, width: usize) -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
 
     let streams = 4usize;
-    let width = 16usize;
     let flat = streams * width;
     let eps = 1e-5_f32;
 
