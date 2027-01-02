@@ -1781,3 +1781,48 @@ does not use this presence penalty. Treat that difference as evidence
 of run variability. The end-to-end effect is small and Non-thinking
 still favors ordinary decoding. All matched comparisons reproduced
 IDs, publication boundaries and acceptance statistics.
+
+### Ordinary decode time budget on M5 Ultra
+
+Use the [sampling comparison](qwen4-sampling.md#reproduce-the-comparison)
+with CLI 9a45ce233, plugin a95e77316 and the Qwen4-35B-A3B Q4_K_M target.
+Select only ordinary greedy with 96 tokens, context 128 and the raw
+capital prompt. Override the script's ordinary loop setting with
+`NXRT_DEVICE_TOKEN_LOOP=2` and enable `NXRT_DRIFT_METAL_TIMING=1`.
+Keep adaptive command buffer sizing. See the [12 warm Function
+samples](qwen4-ordinary-timing.csv).
+
+For each Function record, take the 47 two-step invocations (1,153 graph
+nodes) and the final single step (568) since the preceding prefill
+(1,626). Exclude the prefill. Compute wall time between first and last
+publication. Sum `gpu_ms` across those 48 calls. For each call, subtract
+`gpu_ms` from `encode_ms + wait_ms + read_ms` to estimate the remaining
+Metal time. Subtract the entire timed Metal interval from wall time to
+estimate the outside residual. GPU duration sums command buffer timings.
+Encoding overlaps execution, so adding encoding directly to GPU time
+would double count work. Residuals include tracing and scheduling costs.
+
+| Interval | Median ms for 95 tokens |
+| --- | ---: |
+| First to last publication | 613.83 |
+| GPU command buffers | 564.63 |
+| Remaining Metal time | 20.02 |
+| Outside timed Metal calls | 29.19 |
+
+Medians are independent. The traced rate was 154.77 tok/s. Dividing 95
+by the GPU time alone gives 168.25 tok/s with this dispatch schedule.
+At 180 tok/s the same interval allows 527.78 ms. Even if all residual
+time disappeared, the GPU portion would need to shrink by 36.85 ms.
+With residuals unchanged the required saving is about 86 ms.
+
+With tracing off, a Q4_K down projection prototype decoded one column's
+scale and minimum per lane and exchanged four FP32 coefficients among
+four neighboring lanes via `simd_shuffle`. It measured 154.84 tok/s
+against 155.34 for the control. In the [separate timing check](qwen4-sampling.md#separate-gpu-timing-check)
+with the Q8_0 draft head, 48 three-row verification calls measured
+9.441 vs 9.399 ms median. A second experiment omitted column clamps
+in aligned gate and down projections. Its ordinary greedy rates were
+155.78, 156.07, 155.01 and 155.09 tok/s in control, prototype,
+prototype, control order. Both experiments matched their controls on
+greedy IDs, publication sizes and counters. Neither showed a repeatable
+gain. Keep the original kernels.
