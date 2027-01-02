@@ -4631,3 +4631,77 @@ both modes reproduced the previous control IDs, publication groups
 and counters for all three seeds. The new plugin measured 178.82
 tok/s at high effort and 148.84 with thinking off. The previous
 control measured 164.35 and 150.57 in separate runs.
+
+### Extract Q4_K codes before converting to byte vectors
+
+For a packed word `q`, mask with `0x0f0f0f0f` to keep the low four
+bits of each byte. For the high codes shift the word right four bits
+before applying the same mask. This clears all bits imported from
+neighboring bytes. Reinterpret each result as four unsigned bytes
+and convert directly to FP32. Keep scale and minimum decoding,
+dot accumulation order, routing and shared-expert handling unchanged.
+
+To isolate the arithmetic on the 64-core M5 Ultra, build a Drift
+graph with 24 copies of the same shader and distinct outputs,
+sharing immutable Q4_K banks across copies. Time a batch of four
+synchronous graph executions and divide elapsed time by 96. This
+includes amortized binding and dispatch time and uses warm weights.
+Use 256 experts, eight selected per token, input and output widths
+2,048 and intermediate width 512. Compare the fused normalized router
+and gate/up separately from the down mixture. For the latter use
+even expert IDs in ascending order without shared experts. Compare
+all outputs byte for byte, including route IDs and coefficients.
+
+Rotate six versions, discarding the first round and measuring 25.
+Compare byte masks, word masks before or after shifting with signed
+and unsigned conversion, and a word mask on the low codes alone.
+The table compares the original and unsigned post-shift word mask.
+Each entry is median microseconds followed by the number of rounds
+where the word mask was faster. All output bytes matched.
+
+| Rows | Gate/up before → after | Wins | Down before → after | Wins |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 21.19 → 21.13 | 16 | 15.65 → 15.02 | 15 |
+| 2 | 27.60 → 27.58 | 13 | 20.48 → 19.13 | 17 |
+| 3 | 34.71 → 34.05 | 20 | 24.08 → 23.57 | 17 |
+| 4 | 42.49 → 41.23 | 22 | 30.15 → 29.73 | 17 |
+| 8 | 72.57 → 70.27 | 22 | 44.99 → 44.73 | 19 |
+
+Use the preceding seven-token 4K experiment with the strided sidecar
+and fixed depth two. Run the word mask first, then the byte mask
+at `f0ec9b175`. With no connected loop, read the GPU span of each
+graph after the warmup pair. The 12 three-row verifications moved
+from 9.964 to 9.907 ms at median and 10.057 to 10.022 ms at p95.
+The 18 one-row draft calls moved from 0.810 to 0.804 ms at median.
+These deltas are small relative to run-to-run variation. Seven tokens
+gave only two full-accept cycles per request.
+
+Use the Metal test
+`metal_v5_q4k_grouped_prefill_matches_single_token_decode` for the
+scalar FP64 comparison. Each block includes a rotating word with
+bytes F0, 0F, FF and 00. Repeat with tensor operations disabled.
+
+For throughput use the 4K Python prefix, capacity 4,224, 128 greedy
+outputs, loop limit two and timing off. In separate processes the
+six-sample ordinary median fell from 127.16 to 124.35 tok/s. Repeat
+with both plugins in one process and
+`NXRT_DECODER_BENCH_CANDIDATE` pointing to the word-mask plugin.
+Use seeds 42–49, alternate which plugin runs first and keep Function
+dispatch fixed. The new version won six of eight pairs with median
+125.74 versus 125.58 tok/s. Both produced the same IDs throughout.
+The median of the eight paired percentage changes was +0.73%.
+
+The short CPU-cache chat with adaptive depth and loop limit three
+preserved token IDs, publication groups and acceptance statistics for
+seeds 42–44 in both sampling modes. High effort measured 179.78 tok/s
+versus 178.82 previously and thinking off measured 153.79 versus
+148.84. These are separate runs on one prompt.
+
+For 128 greedy outputs at fixed MTP depth two the first word-mask
+run measured 155.97 tok/s versus the earlier control at 170.87.
+Repeat both builds under one host lock in separate processes,
+control first. Median throughput rose from 175.48 to 176.68 tok/s,
+first publication moved from 1,828 to 1,829 ms and last publication
+from 2,551 to 2,548 ms. All runs preserved the greedy IDs, groups
+and 72/109 acceptances in 55 calls. The isolated arithmetic benefit
+is clearer than the end-to-end change.

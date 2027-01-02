@@ -847,9 +847,10 @@ MAIN_FUNCTION($0) {{
       sl += xl;
       sh += xh;
       for (int j = 0; j < {dots}; ++j) {{
+        // Mask the four nibbles together before widening individual bytes.
         uint q = reinterpret_cast<device const uint*>(ptrs[j] + q_off)[w];
-        dls[j] += dot(xl, float4(as_type<uchar4>(q) & uchar4(15)));
-        dhs[j] += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+        dls[j] += dot(xl, float4(as_type<uchar4>(q & 0x0f0f0f0fu)));
+        dhs[j] += dot(xh, float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)));
       }}
     }}
     float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
@@ -1002,10 +1003,10 @@ MAIN_FUNCTION($0) {{
         sl += xl;
         sh += xh;
         uint q;
-        q = q0[w]; dl0 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh0 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-        q = q1[w]; dl1 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh1 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-        q = q2[w]; dl2 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh2 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
-        q = q3[w]; dl3 += dot(xl, float4(as_type<uchar4>(q) & uchar4(15))); dh3 += dot(xh, float4(as_type<uchar4>(q >> 4u) & uchar4(15)));
+        q = q0[w]; dl0 += dot(xl, float4(as_type<uchar4>(q & 0x0f0f0f0fu))); dh0 += dot(xh, float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)));
+        q = q1[w]; dl1 += dot(xl, float4(as_type<uchar4>(q & 0x0f0f0f0fu))); dh1 += dot(xh, float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)));
+        q = q2[w]; dl2 += dot(xl, float4(as_type<uchar4>(q & 0x0f0f0f0fu))); dh2 += dot(xh, float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)));
+        q = q3[w]; dl3 += dot(xl, float4(as_type<uchar4>(q & 0x0f0f0f0fu))); dh3 += dot(xh, float4(as_type<uchar4>((q >> 4u) & 0x0f0f0f0fu)));
       }}
       float sum_lo = (sl.x + sl.y) + (sl.z + sl.w);
       float sum_hi = (sh.x + sh.y) + (sh.z + sh.w);

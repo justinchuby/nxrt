@@ -629,6 +629,12 @@ fn check_grouped_prefill(run_metal: bool, inter: usize) -> anyhow::Result<()> {
             for (j, slot) in blk[16..144].iter_mut().enumerate() {
                 *slot = (((i * 11 + (j + 13) * 9 + seed) % 251) & 0xff) as u8;
             }
+            // Put opposite nibbles next to all-ones and all-zero bytes.
+            // Rotate their positions to expose shifts across byte boundaries.
+            let word = [0xf0_u8, 0x0f, 0xff, 0x00];
+            let start = 16 + 4 * ((i + seed) % 32);
+            blk[start..start + 4].copy_from_slice(&word);
+            blk[start..start + 4].rotate_left((i + seed) % 4);
         }
         out
     };
