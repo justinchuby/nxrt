@@ -1553,6 +1553,7 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
     val host = LocalAdmission.current
     val edits = remember(form) { mutableStateMapOf<String, String>() }
     val sizes = remember(form) { mutableStateMapOf<WorkflowForm.Axis, String>() }
+    val excluded = remember(form) { mutableStateMapOf<String, Boolean>() }
     var expanded by remember { mutableStateOf(false) }
     var result by remember(form) { mutableStateOf("") }
     var media by remember(form) { mutableStateOf<Map<String, Tensor>>(emptyMap()) }
@@ -1599,8 +1600,24 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
         }
     }
     for ((name, port) in form.ports.outputs.toSortedMap()) {
-        Text("Output · " + form.label(name, port), style = MaterialTheme.typography.bodySmall)
+        if (form.ports.outputs.size > 1) {
+            val selected = name !in excluded
+            Row(
+                Modifier.testTag("workflowOutput.$name").toggleable(selected, enabled = idle, role = Role.Checkbox) {
+                    if (it) excluded.remove(name) else excluded[name] = true
+                    result = ""
+                },
+                verticalAlignment = androidx.compose.ui.Alignment.CenterVertically
+            ) {
+                Checkbox(checked = selected, enabled = idle, onCheckedChange = null)
+                Text("Return " + form.label(name, port))
+            }
+        } else {
+            Text("Output · " + form.label(name, port), style = MaterialTheme.typography.bodySmall)
+        }
     }
+    val names = form.ports.outputs.keys.filterNot { it in excluded }.sorted()
+    if (names.isEmpty()) Text("Select at least one output.", style = MaterialTheme.typography.bodySmall)
     Button({
         result = ""
         val values = edits.toMap()
@@ -1609,7 +1626,6 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
         start {
             result = withContext(Dispatchers.IO) {
                 val inputs = form.feeds(values, dims, attached)
-                val names = form.ports.outputs.keys.sorted()
                 ai.nxrt.Model.withInspected(slot.open().absolutePath, limit, host) { owner ->
                     val model = owner.prepareTensors(item.entry, item.contract, item.version)
                     val outputs = model.run(inputs, names)
@@ -1621,6 +1637,6 @@ private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: Wo
                 }
             }
         }
-    }, enabled = idle && form.ports.outputs.isNotEmpty()) { Text("Run tensor workflow") }
+    }, enabled = idle && names.isNotEmpty()) { Text("Run tensor workflow") }
     if (result.isNotEmpty()) Text(result, Modifier.testTag("workflowResult"))
 }

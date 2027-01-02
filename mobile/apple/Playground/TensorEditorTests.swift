@@ -91,6 +91,10 @@ final class TensorEditorTests: XCTestCase {
       let model = try await owner.prepareTensors(entry: descriptor.entry)
       let outputs = try await model.run(feeds, outputs: form.ports.outputs.keys.sorted())
       XCTAssertEqual(outputs.count, 13)
+      let subset = try await model.run(feeds, outputs: ["out_u64", "out_half"])
+      XCTAssertEqual(Set(subset.keys), ["out_half", "out_u64"])
+      XCTAssertEqual(subset["out_u64"]?.bytes, feeds["u64"]?.bytes)
+      XCTAssertEqual(subset["out_half"]?.bytes, feeds["half"]?.bytes)
       for (name, input) in feeds {
         let output = try XCTUnwrap(outputs["out_" + name])
         XCTAssertEqual(output.dataType, input.dataType)
