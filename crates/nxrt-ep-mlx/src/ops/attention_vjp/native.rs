@@ -203,6 +203,7 @@ fn forward(inputs: mlx::mlx_vector_array, p: &Payload) -> Result<VectorArray, Ml
             owned[1].as_raw(),
             owned[2].as_raw(),
             p.scale,
+            -1,
             mode.as_ptr(),
             mask.as_ref().map_or(empty, |a| a.as_raw()),
             empty,

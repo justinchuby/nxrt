@@ -485,6 +485,7 @@ fn fp16_local_window_vector_preserves_partition_alignment_and_occupancy() {
                         k_ref,
                         v_ref,
                         scale,
+                        -1,
                         c"".as_ptr(),
                         mask_arr,
                         mlx::mlx_array {

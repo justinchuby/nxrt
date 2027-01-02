@@ -266,6 +266,7 @@ fn sdpa(
             k,
             v,
             scale,
+            -1,
             mode,
             mask,
             empty_array(),
