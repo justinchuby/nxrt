@@ -93,10 +93,8 @@ impl Module for GroupedRmsNorm {
         let (dtype, rank) = layout(op, &input, self.width)?;
         let groups = (self.width / self.group_width) as i64;
         let width = self.group_width as i64;
-        let mut grouped_shape = vec![0; rank - 1];
-        grouped_shape.extend([groups, width]);
         let float = op.cast(&input, DataType::Float32)?;
-        let grouped = op.reshape_to(&float, &grouped_shape)?;
+        let grouped = op.grouped_view(&float, rank, groups, width)?;
         let scale = read_parameter(op, &self.scale, DataType::Float32)?;
         let scale = op.reshape_to(&scale, &[groups, width])?;
         let scale = match self.convention {

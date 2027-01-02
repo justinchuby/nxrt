@@ -1344,7 +1344,12 @@ impl Engine {
         } else {
             Vec::new()
         };
+        let tap_source = prepared
+            .import()
+            .map(|imp| imp.tap_source)
+            .unwrap_or_default();
         let sidecar_load_context = Some(super::super::model::SidecarLoadContext {
+            tap_source,
             device: native_device.clone(),
             context_limit: config.context_limit,
             gguf_import: config.gguf_import.clone(),
@@ -1357,7 +1362,7 @@ impl Engine {
             &config,
             &native_device,
             &trunk_gguf_sources,
-            &trunk_tap_layers,
+            (&trunk_tap_layers, tap_source),
             trunk_supports_mtp,
             trunk_supports_dflash2,
             &governor,

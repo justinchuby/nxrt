@@ -320,7 +320,10 @@ impl DFlash2Runner {
     pub(crate) fn load_from_gguf(
         path: &Path,
         trunk_sources: &[AdmittedWeightSource],
-        trunk_tap_layers: &[usize],
+        (trunk_tap_layers, tap_source): (
+            &[usize],
+            onnx_gguf_importer::speculative::HiddenTapSource,
+        ),
         device: crate::NativeDecodeDevice,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
@@ -347,6 +350,12 @@ impl DFlash2Runner {
         )
         .with_context(|| format!("index DFlash2 sidecar GGUF '{}'", path.display()))?;
 
+        let requested =
+            onnx_gguf_importer::speculative::dflash_tap_source(&dflash_group.index().index)?;
+        anyhow::ensure!(
+            requested == tap_source,
+            "DFlash2 requires {requested:?} features but the target exports {tap_source:?}, reload the target with this sidecar"
+        );
         let needs_trunk = !dflash_group
             .index()
             .index

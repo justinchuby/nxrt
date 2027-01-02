@@ -5,6 +5,20 @@ use super::{
     Result,
 };
 
+pub use crate::models::hybrid::HiddenTapSource;
+
+/// The draft declares its training feature. Layer IDs alone cannot distinguish
+/// equal-width residuals and learned mixtures from the same block.
+pub fn dflash_tap_source(index: &GgufIndex<'_>) -> Result<HiddenTapSource> {
+    match index.metadata.get("dflash.tap_reduce") {
+        None | Some(Meta::String("hc_mean")) => Ok(HiddenTapSource::LayerInput),
+        Some(Meta::String("hc_mix")) => Ok(HiddenTapSource::AttentionInput),
+        _ => Err(MobiusError::InvalidArgument(
+            "dflash.tap_reduce must be a string, hc_mean or hc_mix".into(),
+        )),
+    }
+}
+
 /// Shared tap layout for hybrid trunks with the default sidecar contract.
 pub const DEFAULT_TAPS: &[usize] = &[20, 24, 28, 32, 36];
 
@@ -106,6 +120,31 @@ pub fn build_mtp_sidecar(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn draft_features_are_explicit_and_typed() {
+        let mut index = GgufIndex {
+            tensors: Default::default(),
+            metadata: Default::default(),
+        };
+        assert_eq!(
+            dflash_tap_source(&index).unwrap(),
+            HiddenTapSource::LayerInput
+        );
+        for (value, source) in [
+            ("hc_mix", HiddenTapSource::AttentionInput),
+            ("hc_mean", HiddenTapSource::LayerInput),
+        ] {
+            index
+                .metadata
+                .insert("dflash.tap_reduce", Meta::String(value));
+            assert_eq!(dflash_tap_source(&index).unwrap(), source);
+        }
+        for bad in [Meta::String("other"), Meta::Int32(1)] {
+            index.metadata.insert("dflash.tap_reduce", bad);
+            assert!(dflash_tap_source(&index).is_err());
+        }
+    }
+
     #[test]
     fn default_taps_are_all_or_nothing() {
         assert!(default_taps(36).is_empty());

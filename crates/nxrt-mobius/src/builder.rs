@@ -607,6 +607,30 @@ impl OpBuilder<'_> {
         self.memo_value(x, b"cast/f32".to_vec(), |op| op.cast(x, DataType::Float32))
     }
 
+    /// Reuse a leading-dimension-preserving view across a residual tap and
+    /// grouped normalization. The source SSA value fixes the rank and dtype.
+    pub(crate) fn grouped_view(
+        &mut self,
+        x: &Value,
+        rank: usize,
+        groups: i64,
+        width: i64,
+    ) -> Result<Value> {
+        self.memo_value(
+            x,
+            format!("grouped/{rank}/{groups}/{width}").into_bytes(),
+            |op| {
+                let mut shape = vec![
+                    0;
+                    rank.checked_sub(1)
+                        .ok_or_else(|| invalid("cannot group a scalar"))?
+                ];
+                shape.extend([groups, width]);
+                op.reshape_to(x, &shape)
+            },
+        )
+    }
+
     /// Single-output form of memo_pair. The key uses the same namespace.
     pub(crate) fn memo_value(
         &mut self,

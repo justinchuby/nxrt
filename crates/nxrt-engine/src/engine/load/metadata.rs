@@ -5,7 +5,7 @@ pub(super) fn build_sidecar_proposer_pool(
     config: &EngineConfig,
     native_device: &crate::native_decode::NativeDecodeDevice,
     trunk_gguf_sources: &[nxrt_loader::AdmittedWeightSource],
-    trunk_tap_layers: &[usize],
+    (trunk_tap_layers, tap_source): (&[usize], onnx_gguf_importer::speculative::HiddenTapSource),
     trunk_supports_mtp: bool,
     trunk_supports_dflash2: bool,
     governor: &Arc<EngineResources>,
@@ -39,7 +39,7 @@ pub(super) fn build_sidecar_proposer_pool(
         let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
             dflash_path,
             trunk_gguf_sources,
-            trunk_tap_layers,
+            (trunk_tap_layers, tap_source),
             native_device.clone(),
             &config.gguf_import,
             &config.onnx_load_limits,
@@ -57,7 +57,7 @@ pub(super) fn build_sidecar_proposer_pool(
         let runner = crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
             eagle3_path,
             trunk_gguf_sources,
-            trunk_tap_layers,
+            (trunk_tap_layers, tap_source),
             native_device.clone(),
             config.context_limit,
             &config.gguf_import,

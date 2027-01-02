@@ -828,6 +828,13 @@ impl ResolvedDecoder {
         prefer_fixed_sparse_qsa: bool,
         extras: HybridExportExtras<'_>,
     ) -> Result<BuiltModel> {
+        if extras.hidden_tap_source == speculative::HiddenTapSource::AttentionInput
+            && !matches!(self.model, ResolvedKind::Hybrid { .. })
+        {
+            return Err(MobiusError::InvalidArgument(
+                "attention input taps require a hybrid stream backbone".into(),
+            ));
+        }
         let attention_mask_input = history.mask_input();
         if logits_indices_input.is_some() && !self.supports_logits_indices() {
             return Err(MobiusError::InvalidArgument(

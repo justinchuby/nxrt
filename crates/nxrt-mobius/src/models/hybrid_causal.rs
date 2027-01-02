@@ -324,10 +324,12 @@ pub struct HybridExportExtras<'a> {
     /// Export the pre-head multi-stream residual (`[1, S, streams * hidden]`)
     /// as `"mtp_hidden_state"` for Qwen4 Native MTP and DMTP.
     pub export_mtp_hidden: bool,
-    /// Layer indices whose input stream-mean (`hc_stream_mean`, `[1, S, hidden]`)
+    /// Layer indices whose selected features (`[1, S, hidden]`)
     /// are concatenated along the last axis as `"hidden_tap_features"` for
     /// DFlash2 / DMTP / EAGLE-3.
     pub hidden_tap_layers: &'a [usize],
+    /// All consumers of the shared feature port must agree on the source.
+    pub hidden_tap_source: HiddenTapSource,
     /// Export bounded step-state trajectories (`verify_gdn_trajectory.*`,
     /// `verify_gdn_conv_in.*`, `verify_ple_conv_in.*`, `verify_qsa_tail_in.*`)
     /// for zero-replay speculative verify rollback on `2 <= S <= 12`.
@@ -553,6 +555,7 @@ impl HybridCausalLMTask {
             valid_tokens.as_ref(),
             valid_prefix,
             extras.hidden_tap_layers,
+            extras.hidden_tap_source,
             extras.export_verify_trajectories,
         )?;
         let logits_hidden = if let Some(indices) = &logits_indices {

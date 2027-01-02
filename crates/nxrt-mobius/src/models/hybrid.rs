@@ -584,7 +584,7 @@ pub struct HybridOutputs<I = IndexedState> {
     pub hidden: Value,
     /// Pre-head multi-stream residual `[B, S, streams * hidden]` (consumed by Qwen4 Native MTP).
     pub stream_hidden: Value,
-    /// Per-layer stream-mean `[B, S, hidden]` taps captured at each requested layer's input.
+    /// Per-layer features selected by the task's hidden tap source.
     pub tap_hiddens: Vec<(usize, Value)>,
     pub states: Vec<HybridLayerState<I>>,
     pub diagnostics: Vec<HybridDiagnostics>,
@@ -894,6 +894,16 @@ impl HybridBackbone {
         Ok(())
     }
 }
+/// Feature exported for each requested block, in the order declared by the task.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum HiddenTapSource {
+    /// Residual at block entry, averaged over parallel streams.
+    #[default]
+    LayerInput,
+    /// Learned mix after any per-layer embedding, before the attention or recurrent operation.
+    AttentionInput,
+}
+
 impl Module for HybridBackbone {
     type Inputs = HybridInputs;
     type Outputs = HybridOutputs;
@@ -923,6 +933,7 @@ impl Module for HybridBackbone {
             None,
             None,
             &[],
+            HiddenTapSource::LayerInput,
             false,
         )?;
         Ok(HybridOutputs {
@@ -974,6 +985,7 @@ impl HybridBackbone {
         valid_tokens: Option<&Value>,
         valid_prefix: Option<crate::nn::GatedDeltaValidPrefix<'_>>,
         tap_layers: &[usize],
+        tap_source: HiddenTapSource,
         record_verify_trajectories: bool,
     ) -> Result<HybridOutputs<IndexedLayerState>> {
         self.validate(op, &input, fixed_positions.is_some())?;
@@ -996,17 +1008,13 @@ impl HybridBackbone {
         let mut verify_traces = Vec::with_capacity(self.layers.len());
         let mut fixed = fixed_positions.map(FixedRows::new);
         for (layer_idx, (layer, state)) in self.layers.iter().zip(input.states).enumerate() {
-            if tap_layers.contains(&layer_idx) {
-                // DFlash2 / EAGLE-3 target taps collapse the parallel residual
-                // streams at layer input via stream mean (`hc_stream_mean`).
-                let split = op.reshape_to(
+            let capture = tap_layers.contains(&layer_idx);
+            if capture && tap_source == HiddenTapSource::LayerInput {
+                let split = op.grouped_view(
                     &hyper,
-                    &[
-                        0,
-                        0,
-                        self.geometry.streams() as i64,
-                        self.geometry.hidden() as i64,
-                    ],
+                    3,
+                    self.geometry.streams() as i64,
+                    self.geometry.hidden() as i64,
                 )?;
                 let collapsed = op.onnx(
                     "ReduceMean",
@@ -1047,6 +1055,9 @@ impl HybridBackbone {
                 let residual = op.with_scope("input_layernorm", |op| {
                     layer.attention_residual.forward(op, hyper)
                 })?;
+                if capture && tap_source == HiddenTapSource::AttentionInput {
+                    tap_hiddens.push((layer_idx, residual.mixed.clone()));
+                }
                 let (mixed, mixer, diagnostic, gdn_trajectory, gdn_conv_in, qsa_tail_in) =
                     match (&layer.mixer.inner, state.mixer) {
                         (Mixer::GatedDelta { module, .. }, MixerState::GatedDelta(state)) => {
