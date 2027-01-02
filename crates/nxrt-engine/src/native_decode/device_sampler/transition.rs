@@ -90,12 +90,22 @@ pub(in super::super) fn window_graph(
         &[],
     )?;
     let control = if let Some(stops) = stops {
-        let mut active = valid;
-        for &stop in stops {
-            let end = op.onnx("Equal", &[(&id).into(), Input::I64(i64::from(stop))], &[])?;
-            let continuing = op.unary("Not", &end)?;
-            active = op.onnx("And", &[(&active).into(), (&continuing).into()], &[])?;
-        }
+        // Compare integer IDs before casting the boolean mask. The last
+        // axis is singleton for both greedy and categorical selection.
+        let active = match stops {
+            [] => valid,
+            [stop] => {
+                let end = op.onnx("Equal", &[(&id).into(), Input::I64(i64::from(*stop))], &[])?;
+                let continuing = op.unary("Not", &end)?;
+                op.onnx("And", &[(&valid).into(), (&continuing).into()], &[])?
+            }
+            stops => {
+                let ids: Vec<_> = stops.iter().copied().map(i64::from).collect();
+                let hits = op.onnx("Equal", &[(&id).into(), Input::Ints(&ids)], &[])?;
+                let continuing = none_in_row(&mut op, &hits)?;
+                op.onnx("And", &[(&valid).into(), (&continuing).into()], &[])?
+            }
+        };
         // Inactive work still executes in a statically expanded graph. Feed
         // a valid index, never an invalid score sentinel or an EOS-only id.
         let safe = op.onnx(
@@ -128,10 +138,17 @@ pub(super) fn finite(
     let mag = op.unary("Abs", x)?;
     let finite = op.onnx("LessOrEqual", &[(&mag).into(), Input::F32(f32::MAX)], &[])?;
     let invalid = op.unary("Not", &finite)?;
-    let invalid = op.cast(&invalid, DataType::Float32)?;
+    none_in_row(op, &invalid)
+}
+
+fn none_in_row(
+    op: &mut nxrt_mobius::builder::OpBuilder<'_>,
+    mask: &nxrt_mobius::builder::Value,
+) -> anyhow::Result<nxrt_mobius::builder::Value> {
+    let flags = op.cast(mask, DataType::Float32)?;
     let any = op.onnx(
         "ReduceMax",
-        &[(&invalid).into(), Input::Ints(&[-1])],
+        &[(&flags).into(), Input::Ints(&[-1])],
         &[("keepdims", Attribute::Int(1))],
     )?;
     let valid = op.onnx("Equal", &[(&any).into(), Input::F32(0.)], &[])?;
@@ -467,6 +484,29 @@ mod tests {
             temperature_last: true,
         };
         crate::native_decode::connected::check(&prepare)?;
+        for mode in [None, Some(Categorical { top_k: 1, ..policy })] {
+            let stops = [5, 0, 5, 6, 1, 4];
+            let mut session = prepare(selection_graph(8, mode, Some(&stops))?)?;
+            let draw = Tensor::from_f32(&[1, 1, 1], &[0.5])?;
+            for (winner, invalid) in [(5, false), (0, false), (4, false), (7, false), (7, true)] {
+                let mut scores = [0.; 8];
+                scores[winner] = 10.;
+                if invalid {
+                    scores[2] = f32::INFINITY;
+                }
+                let x = Tensor::from_f32(&[1, 1, 8], &scores)?;
+                let mut feeds = vec![("scores", &x)];
+                if mode.is_some() {
+                    feeds.push((DRAW, &draw));
+                }
+                let result = session.run(&feeds)?;
+                let id = winner as i64;
+                let stopped = invalid || stops.contains(&(winner as TokenId));
+                assert_eq!(result[0].to_vec_i64(), [if invalid { -1 } else { id }]);
+                assert_eq!(result[1].to_vec_i64(), [if stopped { 0 } else { id }]);
+                assert_eq!(result[2].to_vec_i64(), [if stopped { 1 } else { 2 }]);
+            }
+        }
         for mode in [None, Some(policy)] {
             let mut b = GraphBuilder::new(Limits {
                 max_nodes: 12,
@@ -715,6 +755,14 @@ mod tests {
         }
         Ok(())
     }
+    #[test]
+    fn stop_list_uses_one_comparison_regardless_of_length() -> anyhow::Result<()> {
+        let pair = selection_graph(32, None, Some(&[2, 3]))?;
+        let many = selection_graph(32, None, Some(&[7; 16]))?;
+        assert_eq!(pair.nodes().len(), many.nodes().len());
+        Ok(())
+    }
+
     #[test]
     fn checked_terminal_selection() -> anyhow::Result<()> {
         check(|g| Ok(InferenceSession::from_graph(g)?))
