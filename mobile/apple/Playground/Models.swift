@@ -1563,12 +1563,17 @@ private struct PackageGeneration: View {
             Text(message.role == .user ? "You" : "Assistant").font(.caption.bold())
             Text(message.content).textSelection(.enabled).accessibilityIdentifier("turn-\(index)")
           }
+          if index == history.count - 1 && message.role == .assistant {
+            KeepText(text: message.content)
+          }
         }
       }
-      TextField(chat ? "Message" : "Raw prompt", text: Binding(get: { prompt }, set: {
+      let input = Binding(get: { prompt }, set: {
         prompt = $0; response = ""; status = ""; timing = nil
-      }))
+      })
+      TextField(chat ? "Message" : "Raw prompt", text: input)
         .textInputAutocapitalization(.never).autocorrectionDisabled().accessibilityIdentifier("generationInput")
+      InsertText(field: chat ? "message" : "raw prompt", value: input)
       Menu("Output limit · \(outputLimit) tokens") {
         ForEach([1, 2, 4, 8, 16, 32, 64, 128].filter { $0 <= choice.maxRows }, id: \.self) { count in
           Button(String(count)) { requested = count }
@@ -1577,7 +1582,10 @@ private struct PackageGeneration: View {
       Text("Prompt and output share \(choice.maxRows) rows. Reduce the limit for longer prompts.").font(.caption)
       Button("Generate up to \(outputLimit) tokens") { start { try await generate() } }
         .disabled(prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-      if !response.isEmpty { Text(response).textSelection(.enabled) }
+      if !response.isEmpty {
+        Text(response).textSelection(.enabled)
+        KeepText(text: response)
+      }
       if !status.isEmpty { Text(status).font(.caption) }
       if let timing { Text(timing.summary).font(.caption).accessibilityIdentifier("packageTiming") }
     }.onChange(of: phase) {

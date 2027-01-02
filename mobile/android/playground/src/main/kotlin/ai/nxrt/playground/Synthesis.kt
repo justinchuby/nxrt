@@ -124,6 +124,7 @@ internal fun SynthesisLab(capability: Model.SynthesisCapability?, lifecycle: Lif
     if (capability == null) Text("Text to speech · MMS English · CPU", style = MaterialTheme.typography.titleMedium)
     OutlinedTextField(text, { text = it; pcm = null }, Modifier.testTag("synthesisInput"), enabled = idle,
         label = { Text(if (capability == null) "English sentence" else "Text to speak") })
+    InsertText("speech input", text, idle) { text = it; pcm = null }
     val bytes = text.toByteArray().size
     if (capability == null) {
         Text("Noncommercial use only", style = MaterialTheme.typography.bodySmall)

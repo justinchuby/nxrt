@@ -178,14 +178,11 @@ struct SpeechLab: View {
         if !transcript.text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
           if let openTicket {
             Button("Use transcript as ticket") { openTicket(transcript.text) }
-          } else {
-            Text("Install MobileBERT to review this transcript as a ticket.").font(.footnote)
           }
           if let openStory {
             Button("Use transcript in story") { openStory(transcript.text) }
-          } else {
-            Text("Install TinyStories first to continue the transcript as fiction.").font(.footnote)
           }
+          KeepText(text: transcript.text)
         }
         if let timing = transcript.timing {
           Text(timing.summary).monospacedDigit().accessibilityIdentifier("speechTiming")

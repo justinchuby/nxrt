@@ -106,6 +106,7 @@ struct SynthesisLab: View {
     Section(capability == nil ? "Text to speech · MMS English · CPU" : "Text to speech") {
       TextField(capability == nil ? "English sentence" : "Text to speak", text: $text)
         .accessibilityIdentifier("synthesisInput")
+      InsertText(field: "speech input", value: $text)
       if let capability {
         Text("\(text.utf8.count) / \(String(capability.maxUTF8Bytes)) UTF-8 bytes · \(String(capability.sampleRate)) Hz")
           .font(.footnote).accessibilityIdentifier("synthesisLimit")

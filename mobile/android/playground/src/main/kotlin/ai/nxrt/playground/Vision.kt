@@ -242,12 +242,13 @@ internal fun PhotoLab(source: VisionSource, lifecycle: Lifecycle, idle: Boolean,
             Text("Frames stay on this device and are discarded when you stop.")
         } else if (prediction.subject == null) {
             Text("This model provides class IDs without labels.")
-        } else if (openStory != null) {
-            Button({ openStory("Once upon a time, there was a ${prediction.subject}") }, enabled = idle) {
-                Text("Use top label in story")
-            }
         } else {
-            Text("Install TinyStories first to write a story from the top label.")
+            if (openStory != null) {
+                Button({ openStory("Once upon a time, there was a ${prediction.subject}") }, enabled = idle) {
+                    Text("Use top label in story")
+                }
+            }
+            KeepText(prediction.subject, idle)
         }
         Image(preview.asImageBitmap(), "Center crop", Modifier.size(224.dp))
     }

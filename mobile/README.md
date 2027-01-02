@@ -1247,6 +1247,19 @@ one. Only the selected package is inspected, under a store lease and the
 selected load limit. **Use example** returns to the catalog without removing
 the package.
 
+To pass a result between tools, tap **Keep text for another tool** under
+a transcript, a still photo’s top label, a story, a completion or the
+latest assistant reply. Choose the destination yourself. For example,
+open **Text to speech**, select an installed voice package, and tap
+**Use kept text as speech input**. Review or edit the text before tapping
+**Synthesize speech**. You can also use the text as a prompt, chat message,
+ticket or premise. A populated field offers an explicit replacement action.
+
+Each Playground window holds one result of up to 64 KiB of UTF-8 in memory.
+Inserting the result consumes it. **Discard text**, backgrounding the app
+or a memory-pressure reset clears the pending transfer. This feature
+does not use the system clipboard. Destination input limits still apply.
+
 When the archive exceeds the current limit, Explore waits for you to choose
 a limit before opening it. You can keep the current limit or select the
 smallest available preset that covers the file. For example, for a 114 MB
