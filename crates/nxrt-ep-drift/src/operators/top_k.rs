@@ -134,6 +134,55 @@ impl TopK {
         })
     }
 
+    /// Re-rank one row of nonnegative, 32-bit-bounded TopK indices.
+    /// The caller proves that each high word is zero.
+    pub(crate) fn emit_index_row(
+        &self,
+        builder: &mut crate::drift::builder::Builder,
+        input: &crate::drift::builder::Value,
+        channels: i32,
+        k: i32,
+    ) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+        use crate::drift::builder::{Scalar, Tensor};
+        let output = Tensor::new([1, 1, 1, 2 * k], Scalar::I32)?;
+        let invert = if self.largest { "" } else { "key = ~key;" };
+        let source = format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int idx = lane;
+  uint key = 0u;
+  if (lane < {channels}) {{
+    key = uint(args.src.Read(0, 0, lane / 2)[2 * (lane % 2)]);
+    {invert}
+  }}
+  {SORT_BLOCK}
+  int slice = lane % 16;
+  int a = simd_shuffle(idx, ushort(31 - slice * 2));
+  int b = simd_shuffle(idx, ushort(30 - slice * 2));
+  if (lane * 2 >= {k}) return;
+  if (lane * 2 + 1 >= {k}) b = 0;
+  int va = args.src.Read(0, 0, a / 2)[2 * (a % 2)];
+  int vb = args.src.Read(0, 0, b / 2)[2 * (b % 2)];
+  args.values.Write(int4(va, 0, vb, 0), 0, 0, lane);
+  args.indices.Write(int4(a, 0, b, 0), 0, 0, lane);
+}}
+"#
+        );
+        // SAFETY: each lane writes a disjoint pair of packed INT64s.
+        // Valid indices precede padding under the key/index order.
+        let pair = unsafe {
+            builder.shader(
+                &source,
+                &[(c"src", input)],
+                &[(c"values", output), (c"indices", output)],
+                Some([32, 1, 1]),
+                Some([32, 1, 1]),
+            )
+        }?;
+        Ok((pair[0].clone(), pair[1].clone()))
+    }
+
     #[allow(clippy::too_many_arguments)]
     pub(crate) fn emit_graph(
         &self,
@@ -826,6 +875,22 @@ fn payloads(
     builder.named_word_shader([(c"src", input)], [1, 1, 1, lanes], Some(grid), &source)
 }
 
+// Ascending by key, descending by index. Padding loses even to a real
+// zero key because it has the largest index.
+const SORT_BLOCK: &str = r#"
+    for (int width = 2; width <= 32; width *= 2) {
+      for (int stride = width / 2; stride > 0; stride /= 2) {
+        uint other = simd_shuffle(key, ushort(lane ^ stride));
+        int id = simd_shuffle(idx, ushort(lane ^ stride));
+        bool prefer_max = ((lane & stride) != 0) != ((lane & width) != 0);
+        if ((other > key || (other == key && id < idx)) == prefer_max) {
+          key = other;
+          idx = id;
+        }
+      }
+    }
+"#;
+
 // One candidate per lane. Each block contributes an ascending sequence
 // against the descending running winners, forming a bitonic merge.
 fn subgroup_tree(
@@ -855,17 +920,7 @@ fn subgroup_tree(
     }}
     // Equal keys in this later block lose the tie to earlier indices.
     if (base > start && simd_max(key) <= simd_broadcast(best, {k} - 1)) continue;
-    for (int width = 2; width <= 32; width *= 2) {{
-      for (int stride = width / 2; stride > 0; stride /= 2) {{
-        uint other = simd_shuffle(key, ushort(lane ^ stride));
-        int id = simd_shuffle(idx, ushort(lane ^ stride));
-        bool prefer_max = ((lane & stride) != 0) != ((lane & width) != 0);
-        if ((other > key || (other == key && id < idx)) == prefer_max) {{
-          key = other;
-          idx = id;
-        }}
-      }}
-    }}
+    {SORT_BLOCK}
 "#
     );
     // Subsequent stages read the sorted runs in reverse order. The compare

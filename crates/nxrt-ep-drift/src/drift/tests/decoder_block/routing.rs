@@ -228,6 +228,75 @@ fn metal_v5_whole_graph_parallel_topk_preserves_payloads_and_ties() -> anyhow::R
 
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
+fn metal_v5_topk_reorders_local_indices() -> anyhow::Result<()> {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    use std::sync::Arc;
+    let device = metal_device()?;
+    // Descending scores pick [255, 254, ...]. Reorder that row and
+    // verify both the original IDs and their positions in the first TopK.
+    let samples: Vec<_> = (0..256).map(|i| i as f32).collect();
+    let input = shared(&device, &samples)?;
+    for (count, n) in [(1, 1), (9, 5), (20, 20), (31, 31), (32, 32), (33, 17)] {
+        for largest in [true, false] {
+            let mut graph = ir();
+            let scores = graph.create_value(DataType::Float32, static_shape([1, 256]));
+            graph.add_input(scores);
+            let mut select = |id, source, dtype, k: usize, largest: bool| {
+                let take = graph.create_value(DataType::Int64, static_shape([1]));
+                graph.set_initializer(
+                    take,
+                    WeightRef::Inline(Arc::new(TensorData::from_raw(
+                        DataType::Int64,
+                        vec![1],
+                        (k as i64).to_le_bytes().to_vec(),
+                    ))),
+                );
+                let values = graph.create_value(dtype, static_shape([1, k]));
+                let positions = graph.create_value(DataType::Int64, static_shape([1, k]));
+                let mut order = Node::new(
+                    NodeId(id),
+                    "TopK",
+                    vec![Some(source), Some(take)],
+                    vec![values, positions],
+                );
+                order
+                    .attributes
+                    .insert("largest".into(), Attribute::Int(i64::from(largest)));
+                graph.insert_node(order);
+                (values, positions)
+            };
+            let (_, ids) = select(0, scores, DataType::Float32, count, true);
+            let (ranked, positions) = select(1, ids, DataType::Int64, n, largest);
+            graph.add_output(ranked);
+            graph.add_output(positions);
+            let executable = crate::drift::graph::compile(&device, &graph)?;
+            let mut ranked = device.allocate(n * 8, true)?;
+            let mut positions = device.allocate(n * 8, true)?;
+            device.execute(&[Dispatch {
+                executable: &executable,
+                inputs: &[input.span(0..256 * 4)?],
+                outputs: &[ranked.span(0..n * 8)?, positions.span(0..n * 8)?],
+            }])?;
+            for (i, (value, position)) in ranked
+                .host_bytes()?
+                .chunks_exact(8)
+                .zip(positions.host_bytes()?.chunks_exact(8))
+                .enumerate()
+            {
+                let expected = if largest { i } else { count - 1 - i } as i64;
+                assert_eq!(i64::from_le_bytes(position.try_into().unwrap()), expected);
+                assert_eq!(
+                    i64::from_le_bytes(value.try_into().unwrap()),
+                    255 - expected
+                );
+            }
+        }
+    }
+    Ok(())
+}
+
+#[test]
+#[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_whole_graph_int64_extrema() -> anyhow::Result<()> {
     use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;

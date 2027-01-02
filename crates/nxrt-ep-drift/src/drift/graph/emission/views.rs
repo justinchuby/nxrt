@@ -288,6 +288,26 @@ impl Emitter<'_, '_> {
             };
             let constant_tail_start = constant_pad_tail(graph, *scores, &shape);
             let scores = bind_value(graph, &mut self.builder, &mut self.inputs.values, *scores)?;
+            // A single subgroup can rank bounded indices in their native
+            // two-word layout without casting both sides of the sort.
+            if index_keys
+                && self.plan.subgroup
+                && spec.last_axis()
+                && let Some(k @ 1..=32) = k
+                && let Some((&channels, prefix)) = shape.split_last()
+                && prefix.iter().all(|&d| d == 1)
+                && (k as usize..=32).contains(&channels)
+                && expected.split_last() == Some((&(k as usize), prefix))
+                && scores.shape() == [1, 1, 1, 2 * channels as i32]
+                && self.builder.supports_x_workgroup(32)?
+            {
+                let (values, positions) =
+                    spec.emit_index_row(&mut self.builder, &scores, channels as i32, k as i32)?;
+                self.inputs.values.insert(*selected, values);
+                self.inputs.values.insert(*indices, positions);
+                self.scratch.topk_index_limits.insert(*indices, channels);
+                return Ok(());
+            }
             let scores = if index_keys {
                 let wire = wire_shape(&shape)
                     .ok_or_else(|| unsupported(node, "TopK key shape exceeds BHWC limits"))?;

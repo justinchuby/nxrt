@@ -1557,3 +1557,27 @@ compare 120 calls at recurrent dispatches 144, 156, 168, 195, 207 and
 219. Their median GPU times went from 13 µs each to 12, 11, 11, 12,
 11 and 11 µs respectively. Separate submissions change scheduling,
 so these timings only diagnose the kernel.
+
+### Rank a short row of local indices directly
+
+In ordinary sampled decoding the second TopK restores token order
+before the inverse CDF. A single thread scanned 20 candidates for
+each of 20 ranks. The surrounding INT64 to FP32 round trip was exact
+under the existing bound, but cost two dispatches. Reuse the subgroup
+sort on the low words of proven local indices and emit both INT64
+outputs directly. Rows above 32 retain the previous implementation.
+
+On M5 Ultra, repeat the preceding 96-token chat comparison against
+the early-load control. The 12 Thinking seeds went from 146.60 to
+147.23 tok/s (first 95.18 → 95.20 ms, total 743.42 → 740.55 ms).
+Non-thinking went from 145.01 to 145.43 (first 95.80 → 95.87 ms,
+total 751.32 → 749.27 ms). Throughput improved in 22 of 24 paired
+Function runs. Tokens and publication boundaries matched throughout.
+
+With individual dispatch timing on a separate six-token run, the
+Thinking cast, sort and cast medians were 5, 16 and 5 µs and the
+Non-thinking medians were 6, 17 and 5 µs. The integer sort took 6 µs
+in both runs (130 observations each). Forward dispatch counts fell
+from 591 to 589 and 612 to 610. A prototype parallelizing only the
+FP32 sort took 8 and 7 µs for that operation and achieved 146.78 and
+144.92 tok/s end to end. Keep the integer path only.
