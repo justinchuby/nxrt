@@ -234,9 +234,41 @@ impl Discovery<'_> {
             } else {
                 None
             };
+            // Short tiles save three dispatches. On larger prefill tiles
+            // the extra destination selection lost to separate copies.
+            // Count the optional valid length and live history ports.
+            let state_output = valid_pair.is_some()
+                || node
+                    .outputs()
+                    .get(1)
+                    .copied()
+                    .flatten()
+                    .is_some_and(|v| graph.outputs().contains(&v) || !graph.uses(v).is_empty());
+            let ports = node.input_values().count()
+                + usize::from(valid_pair.is_some())
+                + 3
+                + usize::from(state_output);
+            let parts = if *length <= 4
+                && ports <= device_info.max_buffer_arguments as usize
+                && !self.layout.selection.exposed(*out_val)
+                && let Some(slots) = token_channel_parts(graph, *out_val, *length, *channels)
+                && upgrade!(
+                    DriftConvChannelParts,
+                    api,
+                    self.layout.selection,
+                    self.layout.skipped_views,
+                    node.id(),
+                    slots.map(|s| s.0),
+                    slots.map(|s| s.1)
+                ) {
+                Some(slots.map(|s| s.1))
+            } else {
+                None
+            };
             self.sequence.token_major_convs.insert(
                 node.id(),
                 TokenMajorConv {
+                    parts,
                     src: *src_val,
                     out: *out_val,
                     valid_present: valid_pair,

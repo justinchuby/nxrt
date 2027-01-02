@@ -77,6 +77,15 @@ impl Emitter<'_, '_> {
             let full = tensor(g, n.inputs()[0].unwrap())?.shape();
             inputs[0] = Some(self.builder.reshape(inputs[0].as_ref().unwrap(), full)?);
         }
+        if op.token_parts.is_some()
+            && n.input_values().count() + n.output_values().count()
+                > self.device_info.max_buffer_arguments as usize
+        {
+            return Err(unsupported(
+                n,
+                "partitioned token-major convolution exceeds the device buffer argument limit. Recompile the source graph for this device",
+            ));
+        }
         if op.parts.is_some() && self.device_info.max_buffer_arguments < 8 {
             return Err(unsupported(
                 n,
@@ -93,6 +102,7 @@ impl Emitter<'_, '_> {
                 inputs.get(3).and_then(Option::as_ref),
                 valid.as_ref(),
                 &op.shapes,
+                op.token_parts,
             )
         } else {
             op.spec.emit_graph(

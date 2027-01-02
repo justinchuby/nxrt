@@ -14,6 +14,7 @@ pub(super) struct FusedConvLa {
     pub(super) value_view: Option<([i32; 3], bool)>,
 }
 pub(super) struct TokenMajorConv {
+    pub(super) parts: Option<[ValueId; 3]>,
     pub(super) src: ValueId,
     pub(super) out: ValueId,
     pub(super) valid_present: Option<(ValueId, ValueId)>,
