@@ -70,7 +70,7 @@ impl Discovery<'_> {
                     graph,
                     &self.layout.matcher,
                     node,
-                ) && crate::drift::builder::supports_x(device_info, tail.threads())
+                ) && tail.supports(device_info)
                 {
                     if !admit!(
                         DriftStreamTail,

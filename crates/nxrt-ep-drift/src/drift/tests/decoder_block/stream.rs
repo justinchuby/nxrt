@@ -3,6 +3,18 @@ use super::*;
 #[test]
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
+    let device = metal_device()?;
+    for (rows, count) in [(1, 2), (2, 4), (3, 4), (4, 4), (5, 4)] {
+        check_stream_projection(&device, rows, count)?;
+    }
+    Ok(())
+}
+
+fn stream_projection_graph(
+    rows: usize,
+    count: usize,
+    dtype: nxrt_ir::DataType,
+) -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
     use nxrt_ir::{
         Attribute, DataType, Node, NodeId, RUNTIME_DOMAIN, TensorData, WeightRef,
         dequantize_packed::Format,
@@ -10,90 +22,125 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
         static_shape,
     };
 
-    let device = metal_device()?;
-    let x = shared(&device, &[1.0; 256])?;
-    let residual = shared(&device, &[1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0])?;
-    for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
-        let mut graph = ir();
-        graph.set_opset_import(RUNTIME_DOMAIN, 1);
-        let activation = graph.create_value(DataType::Float32, static_shape([1, 256]));
-        let q8 = dtype == DataType::Uint8;
-        let weight_dims = if q8 { vec![8 * 8 * 34] } else { vec![8, 256] };
-        let weights = graph.create_value(dtype, static_shape(weight_dims));
-        let streams = graph.create_value(DataType::Float32, static_shape([1, 8]));
-        for input in [activation, weights, streams] {
-            graph.add_input(input);
-        }
-        let projected = graph.create_value(DataType::Float32, static_shape([1, 8]));
-        let gate = graph.create_value(DataType::Float32, static_shape([1, 8]));
-        let product = graph.create_value(DataType::Float32, static_shape([1, 8]));
-        let grouped = graph.create_value(DataType::Float32, static_shape([1, 2, 4]));
-        let output = graph.create_value(DataType::Float32, static_shape([1, 4]));
-        let mut constant = |data: &[i64]| {
-            let shape = vec![data.len()];
-            let id = graph.create_value(DataType::Int64, static_shape(shape.iter().copied()));
-            let bytes = data.iter().copied().flat_map(i64::to_le_bytes).collect();
-            graph.set_initializer(
-                id,
-                WeightRef::Inline(TensorData::from_raw(DataType::Int64, shape, bytes).into()),
-            );
-            id
-        };
-        let reshape = constant(&[0, 2, 4]);
-        let axes = constant(&[-2]);
-        let mut node = Node::new(
-            NodeId(0),
-            if q8 { OP } else { HALF_OP },
-            vec![Some(activation), Some(weights)],
-            vec![projected],
+    let columns = count * 4;
+    let mut graph = ir();
+    graph.set_opset_import(RUNTIME_DOMAIN, 1);
+    let activation = graph.create_value(DataType::Float32, static_shape([rows, 256]));
+    let q8 = dtype == DataType::Uint8;
+    let weight_dims = if q8 {
+        vec![columns * 8 * 34]
+    } else {
+        vec![columns, 256]
+    };
+    let weights = graph.create_value(dtype, static_shape(weight_dims));
+    let streams = graph.create_value(DataType::Float32, static_shape([rows, columns]));
+    for input in [activation, weights, streams] {
+        graph.add_input(input);
+    }
+    let projected = graph.create_value(DataType::Float32, static_shape([rows, columns]));
+    let gate = graph.create_value(DataType::Float32, static_shape([rows, columns]));
+    let product = graph.create_value(DataType::Float32, static_shape([rows, columns]));
+    let grouped = graph.create_value(DataType::Float32, static_shape([rows, count, 4]));
+    let output = graph.create_value(DataType::Float32, static_shape([rows, 4]));
+    let mut constant = |data: &[i64]| {
+        let shape = vec![data.len()];
+        let id = graph.create_value(DataType::Int64, static_shape(shape.iter().copied()));
+        let bytes = data.iter().copied().flat_map(i64::to_le_bytes).collect();
+        graph.set_initializer(
+            id,
+            WeightRef::Inline(TensorData::from_raw(DataType::Int64, shape, bytes).into()),
         );
-        node.set_domain(RUNTIME_DOMAIN);
-        node.version = Some(1);
+        id
+    };
+    let reshape = constant(&[0, count as i64, 4]);
+    let axes = constant(&[-2]);
+    let mut node = Node::new(
+        NodeId(0),
+        if q8 { OP } else { HALF_OP },
+        vec![Some(activation), Some(weights)],
+        vec![projected],
+    );
+    node.set_domain(RUNTIME_DOMAIN);
+    node.version = Some(1);
+    node.attributes
+        .insert("shape".into(), Attribute::Ints(vec![columns as i64, 256]));
+    if q8 {
+        node.attributes.insert(
+            "format".into(),
+            Attribute::String(Format::Q8_0.name().into()),
+        );
+    } else {
         node.attributes
-            .insert("shape".into(), Attribute::Ints(vec![8, 256]));
-        if q8 {
-            node.attributes.insert(
-                "format".into(),
-                Attribute::String(Format::Q8_0.name().into()),
-            );
-        } else {
-            node.attributes
-                .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
-        }
-        graph.insert_node(node);
-        graph.insert_node(Node::new(
-            NodeId(1),
-            "Sigmoid",
-            vec![Some(projected)],
-            vec![gate],
-        ));
-        graph.insert_node(Node::new(
-            NodeId(2),
-            "Mul",
-            vec![Some(gate), Some(streams)],
-            vec![product],
-        ));
-        graph.insert_node(Node::new(
-            NodeId(3),
-            "Reshape",
-            vec![Some(product), Some(reshape)],
-            vec![grouped],
-        ));
-        let mut mean = Node::new(
-            NodeId(4),
-            "ReduceMean",
-            vec![Some(grouped), Some(axes)],
-            vec![output],
-        );
-        mean.attributes.insert("keepdims".into(), Attribute::Int(0));
-        graph.insert_node(mean);
-        graph.add_output(output);
+            .insert("weight_dtype".into(), Attribute::Int(dtype as i64));
+    }
+    graph.insert_node(node);
+    graph.insert_node(Node::new(
+        NodeId(1),
+        "Sigmoid",
+        vec![Some(projected)],
+        vec![gate],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(2),
+        "Mul",
+        vec![Some(gate), Some(streams)],
+        vec![product],
+    ));
+    graph.insert_node(Node::new(
+        NodeId(3),
+        "Reshape",
+        vec![Some(product), Some(reshape)],
+        vec![grouped],
+    ));
+    let mut mean = Node::new(
+        NodeId(4),
+        "ReduceMean",
+        vec![Some(grouped), Some(axes)],
+        vec![output],
+    );
+    mean.attributes.insert("keepdims".into(), Attribute::Int(0));
+    graph.insert_node(mean);
+    graph.add_output(output);
 
-        let weights_bytes: Vec<u8> = (0..8)
+    (graph, projected)
+}
+
+#[test]
+fn tiled_projection_checks_workgroup_limits() -> anyhow::Result<()> {
+    use nxrt_ir::DataType;
+    for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
+        let (graph, _) = stream_projection_graph(4, 4, dtype);
+        let compile = |api| {
+            let device = Device::open_device(api, 0)?;
+            crate::drift::graph::compile(&device, &graph)?;
+            Ok(())
+        };
+        use super::super::record_shader_ports_with_limits as ports;
+        assert_eq!(ports::<128, 256>(compile)?, [(3, 1)]);
+        for separate in [ports::<128, 255>(compile)?, ports::<64, 256>(compile)?] {
+            assert_eq!(separate, [(2, 1), (2, 1)]);
+        }
+    }
+    Ok(())
+}
+
+fn check_stream_projection(device: &Device, rows: usize, count: usize) -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, NodeId};
+    let columns = count * 4;
+    let activation_values: Vec<_> = (0..rows * 256)
+        .map(|i| (i / 256 + 1) as f32 * 0.25)
+        .collect();
+    let stream_values: Vec<_> = (0..rows * columns).map(|i| (i % 13) as f32 - 6.).collect();
+    let x = shared(device, &activation_values)?;
+    let residual = shared(device, &stream_values)?;
+    for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
+        let (mut graph, projected) = stream_projection_graph(rows, count, dtype);
+        let q8 = dtype == DataType::Uint8;
+        let weights_bytes: Vec<u8> = (0..columns)
             .flat_map(|column| {
                 let w = (column as f32 - 3.0) / 256.0;
                 if q8 {
-                    let mut block = [((column - 3) as i8) as u8; 34];
+                    let mut block = [(column as i8 - 3) as u8; 34];
                     block[..2]
                         .copy_from_slice(&half::f16::from_f32(1.0 / 256.0).to_bits().to_le_bytes());
                     return block.repeat(8);
@@ -108,12 +155,21 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             .collect();
         let mut weights = device.allocate(weights_bytes.len(), true)?;
         weights.host_bytes()?.copy_from_slice(&weights_bytes);
-        let mut y = device.allocate(16, true)?;
-        let mut projection = device.allocate(32, true)?;
-        let stream_values = [1.0, 2.0, 3.0, 4.0, 0.5, -2.0, 1.0, -4.0];
-        let sigmoid = |column: usize| 1.0 / (1.0 + (3.0 - column as f32).exp());
-        let expected: Vec<_> = (0..4)
-            .map(|i| (stream_values[i] * sigmoid(i) + stream_values[i + 4] * sigmoid(i + 4)) / 2.0)
+        let mut y = device.allocate(16 * rows, true)?;
+        let mut projection = device.allocate(4 * rows * columns, true)?;
+        let expected_projection: Vec<_> = (0..rows * columns)
+            .map(|i| ((i % columns) as f32 - 3.0) * activation_values[(i / columns) * 256])
+            .collect();
+        let expected: Vec<_> = (0..rows * 4)
+            .map(|i| {
+                (0..count)
+                    .map(|s| {
+                        let index = (i / 4 * count + s) * 4 + i % 4;
+                        stream_values[index] / (1.0 + (-expected_projection[index]).exp())
+                    })
+                    .sum::<f32>()
+                    / count as f32
+            })
             .collect();
 
         for shared in [false, true] {
@@ -127,14 +183,17 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
                 graph.node(NodeId(4)),
             )
             .is_some();
-            assert_eq!(matches, !shared);
+            assert_eq!(matches, !shared && rows <= 4);
+            if matches {
+                super::super::assert_single_shader(&graph)?;
+            }
             #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-            let graph = if !shared {
+            let graph = if matches {
                 crate::drift::graph::replay::planned_with_inputs(
                     graph.clone(),
                     "StreamTail",
                     &[
-                        &float_bytes(&[1.; 256]),
+                        &float_bytes(&activation_values),
                         &weights_bytes,
                         &float_bytes(&stream_values),
                     ],
@@ -142,23 +201,22 @@ fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
             } else {
                 graph.clone()
             };
-            let executable = crate::drift::graph::compile(&device, &graph)?;
-            let mut outputs = vec![y.span(0..16)?];
+            let executable = crate::drift::graph::compile(device, &graph)?;
+            let mut outputs = vec![y.span(0..16 * rows)?];
             if shared {
-                outputs.push(projection.span(0..32)?);
+                outputs.push(projection.span(0..4 * rows * columns)?);
             }
             device.execute(&[Dispatch {
                 executable: &executable,
                 inputs: &[
-                    x.span(0..1024)?,
+                    x.span(0..1024 * rows)?,
                     weights.span(0..weights_bytes.len())?,
-                    residual.span(0..32)?,
+                    residual.span(0..4 * rows * columns)?,
                 ],
                 outputs: &outputs,
             }])?;
             assert!(max_abs_difference(y.host_bytes()?, &expected) < 1e-5);
             if shared {
-                let expected_projection: Vec<_> = (0..8).map(|i| i as f32 - 3.0).collect();
                 assert_eq!(
                     max_abs_difference(projection.host_bytes()?, &expected_projection),
                     0.0

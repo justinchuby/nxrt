@@ -1370,3 +1370,44 @@ The two 12-request runs matched IDs, publication sizes and counters.
 Despite repeating route selection across workgroups, the fused path
 was 4.0% faster in this run. Keep it for eligible single-row projections.
 This experiment does not cover multi-row verification.
+
+### Tile projection and gated stream mean across short rows
+
+Compare the release plugin at eeae6ab0f with the fused version using
+the same M5 Ultra, CLI and native Metal backend. For private projections
+into four streams with aligned depth up to 256, one 128-thread workgroup
+now loads four columns per stream for up to four rows and reduces the
+gated residuals directly. The intermediate FP32 projection no longer
+needs a separate output. Four rows use 256 bytes of shared memory for
+stream contributions. Observable projections stay separate.
+
+Repeat the [six-token GPU check](qwen4-sampling.md#separate-gpu-timing-check).
+Exclude the first two requests per configuration. Across 48 three-row
+verification calls the dispatch count fell from 1,444 to 1,363 per call.
+GPU median and p95 went from 9.781 and 9.891 ms to 9.629 and 9.798 ms.
+An intermediate build fusing only half projections measured 9.743 ms
+at 1,403 dispatches. The final single-row draft median was 1.342 ms
+across 96 calls, unchanged to three decimal places.
+
+For untraced runs use the [sampling workloads](qwen4-sampling.md#draft-width-after-transient-buffer-reuse).
+Greedy uses 12 warm repetitions at cap three and a loop limit of three.
+For each chat profile compare 12 seeds with the corresponding cap and
+loop limit. Report Function medians and count throughput wins against
+the same seed.
+
+| Profile | Cap | tok/s before → after | Total ms before → after | Wins |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 3 | 183.27 → 184.54 | 567.46 → 563.83 | — |
+| Thinking | 2 | 143.39 → 143.46 | 771.15 → 770.74 | 11/12 |
+| Thinking | 3 | 144.86 → 146.33 | 764.64 → 757.63 | 11/12 |
+| Non-thinking | 2 | 139.37 → 140.31 | 791.79 → 787.12 | 12/12 |
+| Non-thinking | 3 | 129.75 → 130.97 | 842.14 → 835.37 | 11/12 |
+
+Each configuration preserved IDs, publication sizes and speculation
+counts. The chat baseline comes from the earlier width sweep, so
+process-to-process variation can affect small differences. The greedy
+interquartile ranges overlapped. These measurements preceded the final
+workgroup admission check, which leaves the shader unchanged.
+A repeat with that check enabled retained 1,363 dispatches and matched
+the baseline outputs. Verification median and p95 were 9.624 and
+9.728 ms, with a draft median of 1.343 ms.

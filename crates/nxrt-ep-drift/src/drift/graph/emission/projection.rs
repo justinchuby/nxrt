@@ -91,9 +91,7 @@ impl Emitter<'_, '_> {
         tail: crate::drift::stream_writeback::ProjectionTail,
     ) -> Result<()> {
         let graph = self.revision.graph();
-        if !self.plan.subgroup
-            || !crate::drift::builder::supports_x(self.device_info, tail.threads())
-        {
+        if !self.plan.subgroup || !tail.supports(self.device_info) {
             return Err(unsupported(
                 graph.node(id),
                 "unsupported stream projection geometry",
