@@ -1323,3 +1323,32 @@ to 145.17 tok/s with seven wins, too close to infer a stable improvement.
 Non-thinking went from 129.20 to 129.74 tok/s with twelve wins. Median
 paired total savings were 1.15 ms and 4.08 ms respectively. These rates
 include verification calls with different row counts.
+
+### Reuse all prewarmed verification widths
+
+On M5 Ultra, compare 88c7b4c5e with a change to the Engine transient
+output pool. Use the [chat sampling workloads](qwen4-sampling.md#workloads)
+with the same release Drift Metal plugin, BF16 MTP, draft cap four and
+`NXRT_DEVICE_TOKEN_LOOP=4`. Adaptive proposals of one, three and four
+require two, four and five verification rows. Two spare sizes per
+port can repeatedly displace the third. Keeping up to the width ladder
+limit costs up to one extra idle backing per transient port. These
+backings remain charged to the memory budget and reclaimable under
+pressure. Persistent state and caller-owned outputs keep a single spare.
+
+Run the baseline first with seed 42. Medians over 12 warm Function
+requests of 96 tokens each include 95 tokens after first publication.
+
+| Profile | Accepted/proposed | tok/s before → after | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Thinking | 54/110 | 110.88 → 128.01 | 108.26 → 108.30 | 964.81 → 850.34 |
+| Non-thinking | 49/118 | 102.85 → 116.59 | 109.91 → 109.98 | 1033.67 → 925.05 |
+
+Run the updated engine first for the [12-seed sweep](qwen4-sampling.md#sensitivity-to-the-sampling-seed).
+Function medians rose from 117.73 to 128.92 tok/s for Thinking and
+108.72 to 120.50 for Non-thinking. All 24 pairs improved, with median
+paired request savings of 83.77 and 86.59 ms respectively. IDs,
+publication sizes and speculation counts matched in both experiments.
+Cap four still trailed the cap-three medians above. The extra spare
+targets three distinct sizes and offers no expected gain when the
+same two sizes alternate.

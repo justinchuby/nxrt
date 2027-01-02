@@ -5,6 +5,7 @@ use nxrt_ep_api::{ExternalDeviceAllocation, abi::shared_tensor::PluginSharedTens
 use nxrt_memory_api::{MemoryError, Tier};
 use nxrt_memory_governor::{PressureRegistration, PressureResponder};
 
+use crate::native_speculative::dynamic_k::DynamicDraftWidth;
 use crate::{ProcessorAllocationScope, ProcessorExternalAdmission};
 
 /// The decoder owns the enrollment. Outputs and the registry only hold
@@ -109,7 +110,7 @@ pub(super) struct PoolStats {
 #[derive(Clone, Copy, Debug, Hash, PartialEq, Eq)]
 enum Spare {
     Current(usize),
-    PreviousWidth(usize),
+    PreviousWidth(usize, usize),
 }
 
 struct Slots<A: PooledBacking> {
@@ -208,21 +209,23 @@ impl<A: PooledBacking> PooledBuffer<A> {
         let reusable = pool.and_then(|pool| {
             let mut guard = pool.recycler.slots.lock().ok()?;
             let mut candidate = guard.spare.remove(&Spare::Current(slot));
-            // Alternating verification widths need exact backing sizes for
-            // direct device binding. Rotate at most one older width per
-            // transient slot, only when idle storage is pressure-reclaimable.
-            // Drop returns the active width to Current after its last loan.
-            if lifetime == SlotLifetime::StepTransient
-                && pool.registration.is_some()
-                && candidate
-                    .as_ref()
-                    .is_none_or(|b| b.backing().byte_len() != bytes)
-            {
-                let older = guard.spare.remove(&Spare::PreviousWidth(slot));
-                if let Some(current) = candidate {
-                    guard.spare.insert(Spare::PreviousWidth(slot), current);
+            // Only reclaimable transient outputs can keep one exact backing
+            // per adaptive width. Move newer widths down until a match or
+            // eviction. Pressure can leave holes at any depth.
+            if lifetime == SlotLifetime::StepTransient && pool.registration.is_some() {
+                for age in 1..DynamicDraftWidth::MAX_RUNGS {
+                    if candidate
+                        .as_ref()
+                        .is_some_and(|b| b.backing().byte_len() == bytes)
+                    {
+                        break;
+                    }
+                    let key = Spare::PreviousWidth(slot, age);
+                    candidate = match candidate {
+                        Some(newer) => guard.spare.insert(key, newer),
+                        None => guard.spare.remove(&key),
+                    };
                 }
-                candidate = older;
             }
             if let Some(mut buffer) = candidate {
                 if buffer.backing().byte_len() == bytes {
@@ -471,8 +474,7 @@ mod tests {
     }
 
     #[test]
-    fn alternating_transient_widths_keep_two_exact_backings_and_reclaim_both() -> anyhow::Result<()>
-    {
+    fn transient_widths_reuse_the_ladder_and_evict_the_oldest() -> anyhow::Result<()> {
         let scope = ProcessorAllocationScope::standalone(4096);
         let pool = Pool::new(&scope)?;
         let next = AtomicUsize::new(0);
@@ -498,7 +500,9 @@ mod tests {
             (768, 1),
             (1024, 2),
             (768, 1),
-            (512, 3),
+            (512, 0),
+            (1280, 3),
+            (1024, 4),
         ] {
             let buffer = take(bytes)?;
             assert_eq!(buffer.backing().id, expected);
@@ -506,9 +510,12 @@ mod tests {
             drop(buffer);
             verify_transient_buffers_released(Some(&pool))?;
         }
-        assert_eq!(stats(&pool).hits, 3);
-        assert_eq!(pool.recycler.on_pressure(Tier::Host, u64::MAX)?, 768 + 512);
-        assert_eq!(take(512)?.backing().id, 4);
+        assert_eq!(stats(&pool).hits, 4);
+        assert_eq!(
+            pool.recycler.on_pressure(Tier::Host, u64::MAX)?,
+            512 + 1280 + 1024
+        );
+        assert_eq!(take(512)?.backing().id, 5);
         Ok(())
     }
 
