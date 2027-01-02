@@ -3052,3 +3052,72 @@ across 30 calls. Neither the large first short-prompt gain nor the
 initial chat high slowdown reproduced. The 4K results changed direction
 with process order. The repeatable gain here is in three-row GPU
 verification, with no consistent estimate of overall throughput gain.
+
+### Sparse attention split count and merge
+
+The [oMLX result](https://omlx.ai/benchmarks/performance/2nywvmta)
+reports 155.5 tok/s for 4K Python and 138.6 for 128K on a 64-core M5
+Ultra with oQ8e, Lightning MTP and INT8 activation prefill. The saved
+model recipe has temperature 1. The [0.8.6rc1 benchmark driver](https://github.com/jundot/omlx/blob/9f86abb63f5c23066933cc9a96e0f35e4b3c40c7/omlx/admin/benchmark.py#L1058-L1065)
+requests temperature zero and ignores EOS. Use greedy as the closest
+reference here. Different weights, prompt prefixes and acceptance rates
+preclude attributing the throughput difference to one kernel.
+
+For the NXRT ablation use the M5 Ultra (64 GPU cores), Drift Metal,
+Q4_K_M, raw 4K Python and capacity 4,224 as above. Start from
+`2d11d4a9c`. Set `NXRT_DEVICE_TOKEN_LOOP=0`, eight greedy outputs,
+seed 42, one warmup pair and one measured pair. With the diagnostic
+Metal backend set `NXRT_DRIFT_METAL_TIMING=1` and
+`NXRT_DRIFT_METAL_DISPATCHES_PER_RANGE=1`. Take medians over all
+28 single-token calls including warmup, at the last sparse attention
+pair in the 1,028-dispatch graph (zero-based 1,006 and 1,007).
+Timing each dispatch separately perturbs scheduling.
+
+| Variant | Split µs | Merge µs |
+| --- | ---: | ---: |
+| 16 splits | 60 | 8 |
+| 32 splits | 36 | 12 |
+| 64 splits | 29 | 20 |
+| 32 splits, SIMD merge | 36 | 8 |
+
+Alternating score buffers, keeping the query in registers, direct
+half-vector reads and unrolling by four gave split medians of 59, 60,
+58 and 60 µs respectively. The selected variant keeps the original
+cache reads. It budgets two 16-key tiles per split before doubling
+from 16 to 32, using the smaller of padded index capacity and physical
+key count. The partial buffers grow by 16 × (value width + 4) floats
+per head per query in that case. Each SIMD group computes one weight
+per split and shares it across value channels. The accumulator visits
+splits in ascending order. The new partition can change FP32 rounding
+relative to the old one. Decode and short verification use the same
+partition for a given capacity.
+
+Restore the normal backend and disable timing. Generate 128 tokens
+with the same prompt and capacity. Use `compare_decoder_dispatch`
+with `NXRT_DEVICE_TOKEN_LOOP=2` for ordinary greedy decode and set
+`NXRT_DECODER_BENCH_CANDIDATE` to the new plugin. Alternate the two
+plugins in the same process with seeds 42–45 after warmup. Each uses
+Function dispatch. For MTP set the loop to 3, unset the candidate,
+use BF16 drafts with adaptive cap three and run one plugin at a time.
+Compare to the preceding 4K greedy repeat with seeds 42–43. Rerun
+both plugins with seeds 42–44 for high (temperature 1, top-k 20,
+top-p 0.95, presence 0) and off (0.7, 20, 0.80, 1.5). These are
+sampling policies applied to the raw corpus without chat formatting.
+Report medians after warmup across both dispatch orders.
+
+| 4K Python | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Ordinary greedy | 115.24 → 117.80 | 1776 → 1774 | 2879 → 2853 |
+| MTP greedy | 136.34 → 137.71 | 1866 → 1839 | 2796 → 2761 |
+| MTP high | 119.04 → 119.13 | 1849 → 1845 | 2916 → 2914 |
+| MTP off | 117.11 → 120.10 | 1871 → 1855 | 2949 → 2909 |
+
+Ordinary decode won four of four pairs with median paired gain 2.17%.
+MTP comparisons across processes are descriptive, especially the
+near-zero high difference. Every comparison preserved IDs, publication
+sizes and speculation counters. Greedy MTP accepted 74 of 133 proposals
+in 53 verification calls and matched all 128 ordinary IDs. The Metal
+reference test covers both split counts, including a 132-channel value
+with only one active lane in the last SIMD group for value writes.
+Disabling tensor acceleration on this machine exercises fallback
+coverage but gives no measurement on earlier Apple GPUs.

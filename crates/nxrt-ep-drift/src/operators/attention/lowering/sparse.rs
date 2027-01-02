@@ -39,7 +39,11 @@ pub(crate) fn score_softmax_value_decode_sparse_indexed(
     };
     let v_groups = wg_threads / v_group_size;
     let num_sg = wg_threads / 32;
-    let splits: usize = 16;
+    // Budget two 16-key tiles per split before doubling the partial buffers.
+    // Use capacity, independent of the number of verification rows, so a
+    // token has the same reduction tree in decode and verification.
+    let capacity = unique_keys.shape()[3].min(keys);
+    let splits: usize = if capacity >= 32 * 2 * 16 { 32 } else { 16 };
     let use_q_sh = d_slices <= 128;
     let q_sh_decl = if use_q_sh {
         format!("  threadgroup float4 q_sh[{d_slices}];\n")
@@ -197,42 +201,31 @@ MAIN_FUNCTION($0) {{
   int row = ucl::GetGlobalId<1>();
   int y = row / {queries};
   int qpos = row % {queries};
-  if (vl >= {v_slices}) return;
-
-  float m_global = {negative_infinity};
-  int any_valid = 0;
-  int any_nan = 0;
-  float nan_val = 0.0f;
-  for (int sp = 0; sp < {splits}; ++sp) {{
-    float4 ml = args.partial_ml.Read(sp, row, 0, 0);
-    if (ml.w != 0.0f) {{
-      any_nan = 1;
-      nan_val = ml.z;
-      break;
-    }}
-    if (ml.z != 0.0f) {{
-      if (!any_valid || ml.x > m_global) m_global = ml.x;
-      any_valid = 1;
-    }}
-  }}
+  // Each SIMD group loads the split statistics together. For 16 splits
+  // the upper lanes repeat the lower half, preserving min/max and any.
+  // Keep padded value lanes active through the last shuffle.
+  int lane = vl % {splits};
+  float4 ml = args.partial_ml.Read(lane, row, 0, 0);
+  int first_nan = simd_min(ml.w != 0.0f ? lane : {splits});
   float4 out_val = ucl::Init<float4>(0.0f);
-  if (any_nan != 0) {{
-    out_val = ucl::Init<float4>(nan_val);
-  }} else if (any_valid != 0) {{
+  if (first_nan < {splits}) {{
+    out_val = float4(simd_shuffle(ml.z, ushort(first_nan)));
+  }} else if (simd_any(ml.z != 0.0f)) {{
+    float m_global = simd_max(ml.x);
     bool m_global_inf = ucl::Reinterpret<float, uint>(m_global) == 0x7f800000u;
+    float weight = ml.z == 0.0f ? 0.0f :
+        (m_global_inf ? (ml.x == m_global ? 1.0f : 0.0f) : exp(ml.x - m_global));
     float l_global = 0.0f;
     for (int sp = 0; sp < {splits}; ++sp) {{
-      float4 ml = args.partial_ml.Read(sp, row, 0, 0);
-      if (ml.z != 0.0f) {{
-        float w = m_global_inf ? (ml.x == m_global ? 1.0f : 0.0f) : exp(ml.x - m_global);
-        l_global += ml.y * w;
-        if (w != 0.0f) {{
-          out_val = fma(float4(w), args.partial_out.Read(sp, row, vl, 0), out_val);
-        }}
+      float w = simd_shuffle(weight, ushort(sp));
+      l_global += simd_shuffle(ml.y, ushort(sp)) * w;
+      if (w != 0.0f && vl < {v_slices}) {{
+        out_val = fma(float4(w), args.partial_out.Read(sp, row, vl, 0), out_val);
       }}
     }}
     out_val /= l_global;
   }}
+  if (vl >= {v_slices}) return;
   args.output.Write(out_val, qpos, y, vl, 0);
 }}
 "#
