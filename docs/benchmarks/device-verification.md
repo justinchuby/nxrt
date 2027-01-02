@@ -3883,3 +3883,92 @@ with adaptive cap four and seeds 42–44, high went from 116.49 to
 97.06 and 98.96 ms respectively. All tokens, boundaries and counters
 matched each control. The chat differences are within the variation
 of separate runs. These measurements cover only the M5 Ultra.
+
+### Pair FP16 value slices in sparse verification
+
+On `4caf8ba6b` a three-row sparse attention workgroup used four SIMD
+groups. Each of its two alternating key streams assigned two groups to
+64 float4 value slices. With packed FP16 storage, consecutive lanes
+selected opposite halves of the same 16-byte vector. Assign one group
+per stream and let each lane accumulate both halves independently.
+Keep the split boundaries, 16-key softmax tiles, lane reduction and
+final stream addition in the same order. Apply this only to multiple
+queries with at least 32 head/query pairs and two full groups of slices
+per stream on the original path. The final reduction keeps 64 threads.
+
+To isolate the scheduling decision, compile the sparse split and merge
+with 16 query heads, two KV heads, width 256, scale 0.0625 and 4,224
+packed FP16 positions. For row i, take the first 2,051 − 17i even
+indices in a capacity of 2,052. Use fixed finite inputs, compare output
+bytes and time a synchronous batch of 24 dispatches with resident
+buffers. Rotate the control, a trial staging two 16-score tiles per
+barrier, and the paired values variant. Discard one round, then take
+the median per call in microseconds over nine rounds on M5 Ultra (64
+GPU cores). These are elapsed batch timings with submission overhead.
+
+| Queries | Original | Two score tiles | Paired values |
+| ---: | ---: | ---: | ---: |
+| 1 | 74.76 | 74.88 | 82.47 |
+| 3 | 115.27 | 117.45 | 93.03 |
+
+Paired values won all nine three-row comparisons and lost all nine
+single-row comparisons. In a separate sweep they won all nine rounds
+each at 2, 3, 4, 8 and 16 queries. All outputs matched byte for byte.
+Keep single-query decode on the original path. The paired shader also
+matches the dense FP32 reference in
+`metal_sparse_packed_value_pairs_match_dense_rows`, including empty
+splits, short tails and both split counts.
+
+For the full model, keep the Q4_K_M target, BF16 MTP and 4K Python
+protocol with fixed depth and device loop limit two. Use separate
+processes with one plugin resident and collect both Inline and Function
+samples after warmup. The first control used seeds 42 and 43. Add 44
+for the candidate and second control. All runs produced the same 128
+greedy IDs as ordinary decode, with 72 of 109 proposals accepted over
+55 verification calls. Ordinary decode measured 126.84 tok/s on the
+first control. Its one-query path is unchanged.
+
+| Run order | Decode tok/s (range) | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Control | 154.80 (154.23–155.34) | 1,831 | 2,652 |
+| Paired | 156.41 (155.05–156.92) | 1,830 | 2,642 |
+| Control | 151.85 (151.49–152.08) | 1,840 | 2,675 |
+
+The candidate beat the two control medians by 1.0% and 3.0%. The
+spread across controls makes the size of the gain uncertain. In a
+separate two-plugin trace with a prototype, verification GPU spans
+ranged from 9.934 to 62.318 ms. Avoid using this run to estimate
+steady-state latency.
+
+Repeat the short CPU-cache chat with adaptive BF16 MTP cap three,
+loop limit three and 96 tokens. Use top-k 20 and seeds 42–44. Set
+temperature, top-p and presence penalty to (1, 0.95, 0) for high and
+(0.7, 0.80, 1.5) for off. All IDs, publication sizes and counters
+matched each profile's control. The six warm samples include both
+dispatch modes. The paired version ran first in both comparisons.
+
+| Mode | Control tok/s (range) | Paired tok/s (range) | First ms | Last ms |
+| --- | ---: | ---: | ---: | ---: |
+| High | 144.82 (79.16–148.63) | 155.85 (86.66–163.31) | 100.56 → 98.43 | 755.90 → 707.56 |
+| Off | 127.87 (94.21–160.02) | 132.32 (93.70–161.74) | 100.89 → 100.09 | 844.40 → 817.99 |
+
+These ranges reflect different sampled continuations and run conditions.
+Use them for correctness and workload context. The measured rates apply
+only to this 64-core M5 Ultra.
+
+For the final latency trace use one plugin per process, control first,
+16 greedy tokens on the 4K Python prefix, fixed depth two, seeds 42
+and 43, `NXRT_DEVICE_TOKEN_LOOP=0` and `NXRT_DRIFT_METAL_TIMING=1`.
+Discard one warmup pair and collect `gpu_span_ms` across four requests.
+Use the 1,397-node graph for three-row verification and the 133-node
+graph for one-row drafts. The p95 uses linear interpolation between
+ordered samples at index 0.95 × (count − 1).
+
+| Phase | Samples per build | Control median ms | Paired median ms | Paired p95 ms | Paired max ms |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Three-row verification | 24 | 10.228 | 9.954 | 10.060 | 10.088 |
+| One-row draft | 32 | 1.518 | 1.507 | 1.583 | 1.612 |
+
+All 24 control verifications exceeded 10 ms, compared with five in the
+paired build. This meets 10 ms at the median only. Treat the smaller
+draft difference as noise since the one-row path did not change.

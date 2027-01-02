@@ -234,6 +234,7 @@ jobs:
             drift::tests::decoder_block::finite::metal_finite_check
             drift::tests::decoder_block::convolution::metal_v5_attention_prefill_m4_packed_f16_matches_reference
             drift::tests::decoder_block::convolution::metal_v5_fp8_e4m3fn_cast_and_attention_prefill_matches_reference
+            drift::tests::decoder_block::half_precision::metal_sparse_packed_value_pairs_match_dense_rows
             drift::tests::decoder_block::half_precision::metal_v5_sparse_indexed_attention_decode_and_prefill_matches_reference
             drift::tests::decoder_block::half_precision::metal_v5_grouped_sparse_attention_matches_expanded_indices
             drift::tests::decoder_block::prefill::metal_v5_half_prefill_gemm_matches_reference
