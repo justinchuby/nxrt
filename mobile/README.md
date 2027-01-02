@@ -284,18 +284,33 @@ even when a consumer releases every queue slot immediately.
 
 ## Rank alternative hypotheses
 
+Under **Models → Inspect model**, select **Text entailment** for the desired
+entry. Enter a premise and one claim to see support, neutrality and contradiction
+probabilities. Enter two to sixteen claims, one per line, to rank alternatives.
+The Playground limits the number of comparisons in a run. The package
+declares the UTF-8 limit for each text and the token limit for each pair in
+`descriptor.entailment`. Rust checks the encoded pair, including special tokens.
+
+To test an installed package with a non-default entry, run
+`python3 mobile/native/entailment_fixture.py DIR /tmp/claim.nxrtpackage`
+with the pinned MobileBERT `model_quantized.onnx` and `tokenizer.json`
+in DIR. Stage it like the [voice fixture](#synthesize-a-sentence), with title
+`00 Claim fixture`. Run `testPackageEntailment` on iOS or
+`PlaygroundTest#packageEntailment` with `-e claimUI true` on Android.
+The `verify` entry accepts 64 bytes per text and 48 tokens per pair.
+
 For a prepared [entailment program](catalog/workflows/mnli/inference_metadata.json),
 supply one premise and a nonempty list of alternatives. A separate claim can
 be evaluated on the same model without changing the ranking.
 
 ```swift
-let scorer = try await model.prepareEntailment()
+let scorer = try await model.prepareEntailment(entry: descriptor.entry)
 let ranking = try await scorer.rank(premise: ticket, hypotheses: alternatives)
 let support = try await scorer.compare(premise: ticket, hypothesis: claim)
 ```
 
 ```kotlin
-val scorer = model.prepareEntailment()
+val scorer = model.prepareEntailment(descriptor.entry)
 val ranking = scorer.rank(ticket, alternatives)
 val support = scorer.compare(ticket, claim)
 ```

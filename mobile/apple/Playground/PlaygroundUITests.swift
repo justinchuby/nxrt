@@ -1172,3 +1172,42 @@ extension PlaygroundUITests {
     XCTAssertEqual(chat.value as? String, "1")
   }
 }
+
+extension PlaygroundUITests {
+  @MainActor
+  func testPackageEntailment() throws {
+    let app = XCUIApplication()
+    app.launch()
+    app.tabBars.buttons["Models"].tap()
+    let fixture = app.staticTexts.matching(NSPredicate(format: "label BEGINSWITH %@", "00 Claim fixture")).firstMatch
+    try XCTSkipUnless(fixture.waitForExistence(timeout: 5), "Stage the claim fixture first.")
+    app.buttons["Inspect model"].tap()
+    let panel = app.buttons["Text entailment · verify"]
+    XCTAssertTrue(panel.waitForExistence(timeout: 10), app.debugDescription)
+    panel.tap()
+    let input = app.textFields["claimPremise"]
+    XCTAssertTrue(input.waitForExistence(timeout: 5))
+    if !app.buttons["Check claim"].exists { app.swipeUp() }
+    XCTAssertFalse(app.buttons["Check claim"].isEnabled)
+    XCTAssertTrue(app.staticTexts["claimLimits"].label.contains("64 UTF-8 bytes per text · 48 tokens"))
+    input.tap()
+    input.typeText("The dog is asleep.")
+    let claims = app.descendants(matching: .any)["claimCandidates"]
+    claims.tap()
+    claims.typeText("The dog is sleeping.")
+    let check = app.buttons["Check claim"]
+    if !check.isHittable { app.swipeUp() }
+    check.tap()
+    let result = app.staticTexts["claimResult"]
+    XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+    XCTAssertTrue(result.label.contains("Contradicts"))
+    claims.tap()
+    claims.typeText("\nThe dog is awake.")
+    let rank = app.buttons["Rank claims"]
+    XCTAssertTrue(rank.waitForExistence(timeout: 4))
+    if !rank.isHittable { app.swipeUp() }
+    rank.tap()
+    XCTAssertTrue(result.waitForExistence(timeout: 30), app.debugDescription)
+    XCTAssertTrue(result.label.split(separator: "\n").first?.contains("sleeping") == true, result.label)
+  }
+}

@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null }
+                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -963,7 +963,16 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     key(slot.root, item.contract, item.entry) {
                         val task = item.imageTask
                         val synthesis = item.synthesis
-                        if (synthesis != null) {
+                        val entailment = item.entailment
+                        if (entailment != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Text entailment · ${item.entry ?: "Default"}")
+                            }
+                            if (expanded) ClaimLab(entailment, slot::open, item.entry, modelLimit, lifecycle, idle) {
+                                useModel(slot, it)
+                            }
+                        } else if (synthesis != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Speech synthesis · ${item.entry ?: "Default"}")
