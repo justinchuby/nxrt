@@ -50,6 +50,7 @@ nxrt_optimizer::fusion_rules! {
     DriftParallelPacked, "DriftParallelPacked", "compiler", ("shared", "ParallelPackedMatMulFusion");
     DriftGatedRms, "DriftGatedRms", "compiler";
     DriftRecurrentGates, "DriftRecurrentGates", "compiler";
+    DriftQ8Partition, "DriftQ8Partition", "compiler";
     DriftQ8SplitGate, "DriftQ8SplitGate", "compiler";
     DriftQ8ScalarGate, "DriftQ8ScalarGate", "compiler";
     DriftQ8VectorGate, "DriftQ8VectorGate", "compiler";

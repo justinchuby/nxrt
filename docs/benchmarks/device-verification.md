@@ -2051,3 +2051,56 @@ publication boundaries. These small changes come from separate runs.
 | --- | ---: | ---: | ---: |
 | Thinking | 152.27 → 153.71 | 719.31 → 713.75 | 12/12 |
 | Non-thinking | 151.21 → 151.53 | 724.52 → 724.26 | 11/12 |
+
+### Write complementary Q8_0 projection slices directly
+
+A three-row verifier exposes the first slice of a wide projection
+for state publication. Reading the prefix in the convolution alone
+left both slice dispatches in place. Instead, when two aligned slices
+cover all columns and no reader observes the full projection, write
+each four-column result directly to the corresponding output. Preserve
+both bindings even when the graph lists the tail first. Use the
+existing FP32 dot order for two to four rows with more than 512
+four-column slices. Other projections keep their original lowering.
+
+Compare the M5 Ultra release plugin at `03e017032` with the new build
+using the [separate GPU timing check](qwen4-sampling.md#separate-gpu-timing-check)
+and Q8_0 draft head. Use adaptive command buffer sizing and exclude
+the first two requests. Thirty eligible projections remove two
+dispatches each. The median number of submissions per verification
+fell from ten to nine. All 48 warm verification calls stayed below
+10 ms in each trace.
+
+| Three-row verification | Dispatches | Median GPU ms | p95 GPU ms | Maximum ms |
+| --- | ---: | ---: | ---: | ---: |
+| Separate slices | 1,188 | 9.174 | 9.255 | 9.288 |
+| Direct writes | 1,128 | 9.077 | 9.142 | 9.214 |
+
+The 96 warm draft calls measured 0.866 ms median in both runs.
+The 16-row prefill stayed at 1,664 dispatches and measured 41.257
+and 41.240 ms respectively. These intervals exclude host work.
+
+Disable timing and use the [96-token comparison](qwen4-sampling.md#reproduce-the-comparison)
+with adaptive MTP cap three and device loop limit three. Use the same
+Q8_0 draft head. Each cell gives the median of 12 warm Function
+requests. The two chat profiles use seeds 42–53.
+
+| MTP | tok/s before → after | First ms before → after | Total ms before → after | Faster seeds |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 213.75 → 215.61 | 48.03 → 48.14 | 492.51 → 488.95 | — |
+| Thinking | 167.59 → 167.89 | 106.83 → 106.87 | 673.78 → 672.71 | 9/12 |
+| Non-thinking | 154.16 → 156.11 | 108.18 → 108.16 | 724.74 → 716.45 | 12/12 |
+
+All 24 chat pairs and the greedy comparison matched token IDs,
+publication sizes and counters. Greedy accepted 64 of 86 proposals
+in 30 verification calls. An earlier build also used a static slice
+limit for ordinary unsplit Q8_0 projections. It measured 215.52,
+168.46 and 155.68 tok/s respectively. The final change preserves the
+original shader for those projections. Small changes, especially for
+Thinking, are within the variation between runs.
+
+With the original BF16 draft on the final build, greedy measured
+195.45 tok/s (IQR 194.77–195.84), 49.12 ms first publication and
+535.14 ms total. That prompt produced the same tokens, publication
+sizes and acceptance counts as the Q8_0 head. This comparison does
+not establish equivalence for other prompts.

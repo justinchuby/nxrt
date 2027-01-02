@@ -517,6 +517,7 @@ pub(super) fn discover<'g>(
     )?;
     if subgroup && crate::drift::builder::supports_x(device_info, 32) {
         plan.pair_quantized(
+            device_info,
             #[cfg(feature = "fusion-ablation")]
             api,
         )?;
@@ -810,6 +811,9 @@ impl<'g> Discovery<'g> {
         for (id, spec) in self.terminal.flat_norms.drain() {
             let op = fixed::Flat::from_match(self.layout.graph, &spec)
                 .ok_or_else(|| invalid("lost grouped RMS geometry"))?;
+            schedule.fixed(&mut signatures, id, op.into_node());
+        }
+        for (id, op) in self.quantized.partitions.drain() {
             schedule.fixed(&mut signatures, id, op.into_node());
         }
         for (id, sg) in self.quantized.q8_split_gates.drain() {

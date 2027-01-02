@@ -32,6 +32,7 @@ pub(in crate::drift) use ngram::Gate as Ngram;
 mod stream_rms;
 pub(crate) use stream_rms::FuseStreamRms;
 pub(super) use stream_rms::{Flat, Geometry as StreamGeometry, Residual};
+pub(super) mod partition;
 mod qkv;
 pub(crate) use qkv::{FuseJoint, FuseSplit};
 pub(super) use qkv::{Qkv, Split};
@@ -86,7 +87,10 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
                 ("Slice", 1..=4) | ("Unsqueeze" | "Reshape", 1)
             );
     }
-    if matches!(call.op_type.as_str(), "SplitGLU" | "ProjectedGLU") {
+    if matches!(
+        call.op_type.as_str(),
+        "SplitGLU" | "ProjectedGLU" | "Q8Partition"
+    ) {
         return source.is_default_domain() && source.op_type == "Slice" && (1..=4).contains(&slot);
     }
     if call.op_type == "ScatterElementsPair" {
@@ -236,6 +240,7 @@ register_kernels! {
     Ngram(Ngram) { "ConditionedNgramGate" => typed(ngram::Kernel) }
     Flat(Flat) { "FlatStreamRMS" => typed(stream_rms::Normalize) }
     Residual(Residual) { "ResidualAddRMS" => typed(stream_rms::AddNormalize) }
+    Partition(partition::Partition) { "Q8Partition" => typed(partition::Kernel) }
     Split(Split) { "Q8SplitGate" => typed(qkv::SplitKernel) }
     Qkv(Qkv) { "Q8QKVGatedProjection" => typed(qkv::JointKernel) }
     Mixed(Mixed) { "Q8HalfPair" => custom(mixed_pair) }

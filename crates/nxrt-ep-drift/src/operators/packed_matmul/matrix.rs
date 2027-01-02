@@ -764,7 +764,7 @@ pub(crate) fn emit_matrix(
             (
                 Some([wg_threads, row_tiles as u32, groups_z]),
                 Some([wg_threads, 1, 1]),
-                metal_q8_gemm_prefill(rows, columns, blocks, tile_m, sg_per_wg, has_gate),
+                metal_q8_gemm_prefill(rows, columns, blocks, tile_m, sg_per_wg, has_gate, None),
             )
         } else {
             let wg_threads = (sg_per_slice * 32) as u32;
@@ -944,4 +944,61 @@ pub(crate) fn emit_matrix(
         )
     }?;
     builder.reshape(&result[0], output_shape)
+}
+
+pub(crate) fn emit_partition(
+    builder: &mut crate::drift::builder::Builder,
+    matrix: &Matrix,
+    x: &crate::drift::builder::Value,
+    weights: &crate::drift::builder::Value,
+    left: crate::drift::builder::Tensor,
+    right: crate::drift::builder::Tensor,
+) -> Result<(crate::drift::builder::Value, crate::drift::builder::Value)> {
+    let [1, 1, rows, cut] = left.shape() else {
+        return Err(invalid("invalid projection partition"));
+    };
+    let columns = matrix.n;
+    let slices = columns / 4;
+    if weights.shape() != [1, 1, 1, (matrix.row_bytes * columns / 4) as i32]
+        || !matches!(rows, 2..=4)
+        || cut <= 0
+        || cut % 4 != 0
+        || cut >= columns as i32
+        || right.shape() != [1, 1, rows, columns as i32 - cut]
+        || matrix.format != Some(Format::Q8_0)
+        || !columns.is_multiple_of(4)
+        || q8_split(rows as usize, slices, matrix.k / 32) != 1
+    {
+        return Err(invalid("invalid Q8 partition layout"));
+    }
+    let x = builder.reshape(x, [1, 1, rows, matrix.k as i32])?;
+    let groups = if builder.supports_x_workgroup(128)? {
+        4
+    } else {
+        1
+    };
+    let threads = (groups * 32) as u32;
+    let source = metal_q8_gemm_prefill(
+        rows as usize,
+        columns,
+        matrix.k / 32,
+        rows as usize,
+        groups,
+        false,
+        Some(cut as usize / 4),
+    );
+    // SAFETY: A subgroup writes one aligned slice in exactly one output for each row.
+    let values = unsafe {
+        builder.shader(
+            &source,
+            &[(c"x", &x), (c"weights", weights)],
+            &[(c"left", left), (c"right", right)],
+            Some([threads, 1, slices.div_ceil(groups) as u32]),
+            Some([threads, 1, 1]),
+        )?
+    };
+    let [a, b] = values
+        .try_into()
+        .map_err(|_| invalid("expected two partition outputs"))?;
+    Ok((a, b))
 }
