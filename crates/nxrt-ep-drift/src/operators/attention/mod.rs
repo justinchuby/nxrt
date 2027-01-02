@@ -713,7 +713,7 @@ MAIN_FUNCTION($0) {
         let scale_f32 = f32::from_bits(scale as u32);
         // Use the same per-row reduction for short verification windows
         // as for standalone decode. Each split addresses one (head, row).
-        let mut output = if queries <= 4 && qh.checked_mul(queries).is_some() {
+        let mut output = if queries <= 16 && qh.checked_mul(queries).is_some() {
             lowering::score_softmax_value_decode_sparse_indexed(
                 builder,
                 query,
