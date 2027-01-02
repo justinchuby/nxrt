@@ -106,7 +106,11 @@ final class DownloadTests: XCTestCase {
     try XCTSkipUnless(FileManager.default.fileExists(atPath: root.path), "Stage the pinned story model and tokenizer in the simulator cache.")
     let stories = try XCTUnwrap(Stories.pins)
     var story = ""
-    let timing = try await stories.generate(root: root, admission: ConcurrencyLimiter(limit: 1), prompt: "Once upon a time") {
+    let host = try ConcurrencyLimiter(limit: 1)
+    let choices = try await stories.inspect(root, host)
+    XCTAssertEqual(Set(choices.map(\.name)), ["generate", "sample"])
+    let choice = try XCTUnwrap(choices.first { $0.name == "generate" })
+    let timing = try await stories.generate(root: root, admission: host, prompt: "Once upon a time", choice: choice) {
       story = $0
     }
     XCTAssertTrue(story.hasPrefix("Once upon a time, there was a little girl"), story)

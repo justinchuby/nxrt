@@ -133,7 +133,9 @@ class PlaygroundTest {
         val stories = Stories(context)
         ai.nxrt.ConcurrencyLimiter(1).use { host ->
             var story = ""
-            val timing = runBlocking { stories.generate(root, host, "Once upon a time") { story = it } }
+            val choices = runBlocking { stories.inspect(root, host) }.associateBy { it.name }
+            assertEquals(setOf("generate", "sample"), choices.keys)
+            val timing = runBlocking { stories.generate(root, host, "Once upon a time", choices.getValue("generate")) { story = it } }
             assertTrue(story, story.startsWith("Once upon a time, there was a little girl"))
             assertTrue(timing.summary().contains("32 token events"))
             assertTrue((timing.prefillRate ?: 0.0) > 0.0)
@@ -1028,14 +1030,28 @@ class PlaygroundTest {
 
     @Test fun stories() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("liveHub") == "true")
+        val phase = InstrumentationRegistry.getArguments().getString("storyPhase")
+        require(phase == null || phase == "install" || phase == "reopen")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val marker = File(context.cacheDir, "story-test-root")
+        fun root() = ai.nxrt.ModelStore.roots(context.noBackupFilesDir).single()
         ui.onNodeWithText("Models").performClick()
-        ui.waitUntil(10000) {
-            ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
-                ui.onAllNodesWithText("Download TinyStories").fetchSemanticsNodes().isNotEmpty()
+        if (phase == "reopen") {
+            check(marker.readText() == root().name)
+            waitForText("Library (1)")
+        } else {
+            ui.waitUntil(10000) {
+                ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isNotEmpty() ||
+                    ui.onAllNodesWithText("Download TinyStories").fetchSemanticsNodes().isNotEmpty()
+            }
+            assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
+            tap("Download TinyStories")
+            waitForText("Generate story", 90000)
+            if (phase == "install") {
+                marker.writeText(root().name)
+                return
+            }
         }
-        assumeTrue(ui.onAllNodesWithText("Inspect model").fetchSemanticsNodes().isEmpty())
-        ui.onNodeWithText("Download TinyStories").performScrollTo().performClick()
-        waitForText("Generate story", 90000)
         ui.onNodeWithText("Inspect model").performScrollTo().performClick()
         ui.waitUntil(10000) {
             ui.onAllNodesWithText("Story limit · 95 rows", substring = true).fetchSemanticsNodes().isNotEmpty()
@@ -1050,7 +1066,13 @@ class PlaygroundTest {
         }
         ui.onNodeWithText("Token gap median", substring = true).assertExists()
         ui.onNodeWithText("Logical feedback · 35 rows · 143360 B", substring = true).assertExists()
+        tap("sample")
+        ui.onNodeWithText("Token gap median", substring = true).assertDoesNotExist()
+        tap("Generate story")
+        waitForText("Token gap median", 45000, substring = true)
+        ui.onNodeWithText("✓ sample").assertExists()
         removeExample("Download TinyStories")
+        if (phase == "reopen") check(marker.delete())
     }
 
     @Test fun recoveredSpeech() {

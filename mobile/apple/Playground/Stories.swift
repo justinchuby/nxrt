@@ -14,22 +14,19 @@ struct Stories: Sendable {
     var prompt: Int { choice.maxRows - output + 1 }
   }
 
-  private func withPlan<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
-                                     _ body: @Sendable (Model, Plan) async throws -> T) async throws -> T {
+  private func withChoices<T: Sendable>(_ root: URL, _ admission: ConcurrencyLimiter,
+                                     _ body: @Sendable (Model, [Model.GenerationChoice]) async throws -> T) async throws -> T {
     try await Stage.withModel("tiny", model.open(in: root), maxLoadBytes: 16_000_000,
                               admission: admission, sidecar: (tokenizer.open(in: root), "text.json")) { package in
-      // This demo requests greedy completion. A catalog can also offer sampling.
-      let choices = package.generationChoices.filter { $0.name == "generate" }
-      guard choices.count == 1, let choice = choices.first else {
-        throw LabError("Expected one available generate interface.")
-      }
-      return try await body(package, Plan(choice: choice))
+      let choices = package.generationChoices.filter { !$0.chat }
+      guard !choices.isEmpty else { throw LabError("No raw completion interface available.") }
+      return try await body(package, choices)
     }
   }
 
-  func inspect(_ root: URL, _ admission: ConcurrencyLimiter) async throws -> Plan {
+  func inspect(_ root: URL, _ admission: ConcurrencyLimiter) async throws -> [Model.GenerationChoice] {
     try await ModelStore.shared.withLease(root) {
-      try await withPlan(root, admission) { _, plan in plan }
+      try await withChoices(root, admission) { _, choices in choices }
     }
   }
 
@@ -47,12 +44,15 @@ struct Stories: Sendable {
   }()
 
   func generate(root: URL, admission: ConcurrencyLimiter, prompt: String,
+                choice: Model.GenerationChoice,
                 update: @MainActor @Sendable @escaping (String) -> Void) async throws -> StreamTiming {
     let start = ContinuousClock.now
     guard !prompt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty, prompt.utf8.count <= 1024 else {
       throw LabError("Enter 1–1024 bytes of text.")
     }
-    return try await withPlan(root, admission) { package, plan in
+    return try await withChoices(root, admission) { package, choices in
+      guard choices.contains(choice) else { throw LabError("Generation interface changed. Reopen the model.") }
+      let plan = Plan(choice: choice)
       let decoder = try await package.prepareTensors(entry: plan.choice.program)
       return try await decoder.withTokens(prompt, interface: plan.choice.name, maxPromptTokens: plan.prompt,
                                           maxNewTokens: plan.output, outputBytes: 1 << 20,
@@ -69,7 +69,8 @@ struct StoryLab: View {
   let admission: ConcurrencyLimiter
   let start: (@escaping @MainActor () async throws -> Void) -> Void
   @Binding var prompt: String
-  @State private var plan: Stories.Plan?
+  @State private var choices = [Model.GenerationChoice]()
+  @State private var selected: Model.GenerationChoice?
   @State private var failure: String?
   @State private var story = ""
   @State private var timing: StreamTiming?
@@ -79,7 +80,19 @@ struct StoryLab: View {
     Section("TinyStories") {
       if !FileManager.default.fileExists(atPath: stories.tokenizer.file(in: root).path) {
         Text("Missing tokenizer. Remove this entry and choose Download TinyStories.")
-      } else if let plan {
+      } else if let choice = selected ?? choices.first {
+        let plan = Stories.Plan(choice: choice)
+        if choices.count > 1 {
+          Picker("Generation interface", selection: Binding(get: { choice }, set: {
+            selected = $0
+            story = ""
+            timing = nil
+          })) {
+            ForEach(choices, id: \.self) { item in Text(item.name).tag(item) }
+          }
+          .pickerStyle(.menu)
+          .accessibilityIdentifier("storyInterface")
+        }
         Text("Story limit · \(plan.choice.maxRows) rows")
           .font(.footnote).accessibilityIdentifier("storyCapacity")
         Text("Up to \(plan.output) new tokens")
@@ -89,7 +102,7 @@ struct StoryLab: View {
           start {
             story = ""
             timing = nil
-            let measured = try await stories.generate(root: root, admission: admission, prompt: input) { text in
+            let measured = try await stories.generate(root: root, admission: admission, prompt: input, choice: choice) { text in
               if !Task.isCancelled { story = text }
             }
             try Task.checkCancellation()
@@ -104,7 +117,7 @@ struct StoryLab: View {
             do {
               let result = try await stories.inspect(root, admission)
               try Task.checkCancellation()
-              plan = result
+              choices = result
             } catch {
               if !Task.isCancelled { failure = error.localizedDescription }
             }
