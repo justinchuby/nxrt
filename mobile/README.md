@@ -783,7 +783,11 @@ are nil or null. Neither interval measures display latency.
 In Playground, install an imported paired speech package under **Models**
 and choose **Inspect model**. Expand **Package transcription** for the
 desired interface to see its options. **Transcribe bundled WAV** runs the local
-sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
+sample. **Choose WAV** accepts mono PCM16 at 8–96 kHz for 0.1–10 seconds.
+The app reads the rate from the file and passes up to one second per send
+to the SDK. At 96 kHz, one float32 block uses 384,000 bytes and fits the
+default 1 MiB input queue. The 10-second limit bounds decoded audio to
+960,000 samples. Fixed-rate tensor and CTC examples still require 16 kHz.
 The language and mode menus use the values advertised by the package.
 Leave them at their defaults to let the SDK select the prompt. **Request
 timestamps** adds each aligned unit returned by the SDK in seconds relative
@@ -851,9 +855,16 @@ For the Playground tests, stage the
 package directly in the app cache as `speech.nxrtpackage` and run
 `DownloadTests/testPackageSpeech` or `PlaygroundTest#packageSpeech` with
 `-e speech true` on Android. Both check default transcription and compare text and
-timestamps between a single submission and chunked replay. They also hold a
+timestamps between WAV transcription and chunked replay. They also hold a
 full window open until a caption arrives, then send a final short clip.
-Replay exercises the SDK stream without opening a microphone. The Android Playground test passed on the 3 GiB emulator
+Replay exercises the SDK stream without opening a microphone.
+Use the same package with `DownloadTests/testPackageSpeechSourceRate` or
+`PlaygroundTest#packageSpeechSourceRate` (also with `-e speech true`).
+These tests create a 48 kHz version of the bundled clip padded beyond one
+queue submission, check transcription and timestamps, and verify rejection
+by the fixed-rate tensor loader.
+
+The Android Playground test passed on the 3 GiB emulator
 with the 874 MiB paired package. The managed encoder recycles CPU tensor
 intermediates at last use while the decoder keeps its own sessions.
 

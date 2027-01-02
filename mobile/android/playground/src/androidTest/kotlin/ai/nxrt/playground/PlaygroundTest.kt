@@ -569,6 +569,39 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun packageSpeechSourceRate() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "speech.nxrtpackage")
+        val audio = File.createTempFile("recording", ".wav", context.cacheDir)
+        try {
+            val original = runBlocking { context.waveform(null).toFloatArray() }
+            // Preserve duration at 48 kHz and pad past the single-send 1 MiB limit.
+            val bytes = (original.size * 3 + 4 * 48000) * 2
+            val wav = java.nio.ByteBuffer.allocate(44 + bytes).order(java.nio.ByteOrder.LITTLE_ENDIAN)
+            wav.put("RIFF".toByteArray()).putInt(36 + bytes).put("WAVEfmt ".toByteArray())
+                .putInt(16).putShort(1).putShort(1).putInt(48000).putInt(96000)
+                .putShort(2).putShort(16).put("data".toByteArray()).putInt(bytes)
+            for (sample in original) repeat(3) { wav.putShort((sample * 32767).toInt().toShort()) }
+            audio.writeBytes(wav.array())
+            val uri = android.net.Uri.fromFile(audio)
+            ai.nxrt.ConcurrencyLimiter(1).use { host ->
+                runBlocking {
+                    try {
+                        context.waveform(uri)
+                        fail("Fixed-rate tensors cannot accept 48 kHz")
+                    } catch (error: IllegalArgumentException) {
+                        assertTrue(error.message.orEmpty().contains("16 kHz"))
+                    }
+                    val text = context.transcribePackage(file, uri, host, 1L shl 30, language = "en", timing = true)
+                    assertTrue(text, text.contains("brother", ignoreCase = true) && " s]" in text)
+                }
+            }
+        } finally {
+            audio.delete()
+        }
+    }
+
     @Test fun packageSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext

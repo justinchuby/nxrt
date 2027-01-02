@@ -650,6 +650,27 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testPackageSpeechSourceRate() async throws {
+    let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture.")
+    let audio = URL.temporaryDirectory.appendingPathComponent(UUID().uuidString + ".wav")
+    defer { try? FileManager.default.removeItem(at: audio) }
+    let original = try Speech.waveform(Speech.resource("brother.wav")).floats()
+    // Preserve duration at 48 kHz and pad past the single-send 1 MiB limit.
+    let samples = original.flatMap { [$0, $0, $0] } + [Float](repeating: 0, count: 4 * 48000)
+    let clip = try SpeechClip(Tensor(samples, shape: [1, Int64(samples.count)]), rate: 48000)
+    try clip.wav.write(to: audio)
+    XCTAssertThrowsError(try Speech.waveform(audio))
+    let recording = try Speech.recording(audio)
+    XCTAssertEqual(recording.rate, 48000)
+    XCTAssertEqual(recording.samples.count, samples.count)
+    let text = try await PackageSpeech.transcribe(path, audio: audio, admission: ConcurrencyLimiter(limit: 1),
+                                                 limit: 1 << 30, language: "en", timing: true)
+    XCTAssertTrue(text.localizedCaseInsensitiveContains("brother"), text)
+    XCTAssertTrue(text.contains(" s]"), text)
+  }
+
+  @MainActor
   func testPackageSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")
