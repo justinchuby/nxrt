@@ -681,6 +681,42 @@ mod bnns {
         ) -> BNNSFilter;
     }
 
+    // On iOS Simulator, BNNSFilterApply can report success without writing
+    // an image. Probe the boundaries of each nonempty image so an untouched
+    // buffer takes the same prepared GEMM path as a reported filter failure.
+    // A legitimate matching NaN payload only costs a recomputation. Zero is
+    // a valid output, including for an entire image after fused ReLU.
+    fn apply_image(output: &mut [f32], apply: impl FnOnce(&mut [f32]) -> i32) -> bool {
+        const UNWRITTEN: u32 = 0x7fc0_0001;
+        let last = output.len() - 1;
+        output[0] = f32::from_bits(UNWRITTEN);
+        output[last] = f32::from_bits(UNWRITTEN);
+        apply(output) == 0
+            && output[0].to_bits() != UNWRITTEN
+            && output[last].to_bits() != UNWRITTEN
+    }
+
+    #[test]
+    fn image_requires_success_and_written_boundaries() {
+        let mut image = [0.0; 3];
+        assert!(!apply_image(&mut image, |_| 0));
+        assert!(!apply_image(&mut image, |dst| {
+            dst[0] = 1.0;
+            0
+        }));
+        assert!(!apply_image(&mut image, |dst| {
+            dst.fill(1.0);
+            -1
+        }));
+        for len in [1, 3] {
+            assert!(apply_image(&mut image[..len], |dst| {
+                dst.fill(0.0);
+                0
+            }));
+            assert_eq!(image[..len], vec![0.0; len]);
+        }
+    }
+
     pub fn bnns_conv_execute(
         x: &[f32],
         weights: &[f32],
@@ -746,20 +782,18 @@ mod bnns {
         // crashes (SIGSEGV inside libBNNS) for convolution filters on macOS —
         // the single-image BNNSFilterApply is safe and BNNS still uses its
         // internal thread pool per call, so the compute advantage is preserved.
-        let mut ok = true;
-        for b in 0..batch {
-            let rc = unsafe {
-                BNNSFilterApply(
-                    filter,
-                    x.as_ptr().add(b * in_stride) as *const c_void,
-                    output.as_mut_ptr().add(b * out_stride) as *mut c_void,
-                )
-            };
-            if rc != 0 {
-                ok = false;
-                break;
-            }
-        }
+        let ok = output
+            .chunks_exact_mut(out_stride)
+            .enumerate()
+            .all(|(b, image)| {
+                apply_image(image, |dst| unsafe {
+                    BNNSFilterApply(
+                        filter,
+                        x.as_ptr().add(b * in_stride) as *const c_void,
+                        dst.as_mut_ptr().cast(),
+                    )
+                })
+            });
         unsafe {
             BNNSFilterDestroy(filter);
         }
