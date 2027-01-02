@@ -2671,3 +2671,56 @@ Repeat the connected CPU-cache chat test above with seeds 42–44.
 All six seed and policy combinations matched the previous token IDs,
 publication boundaries and acceptance statistics. Median warm decode
 rates were 147.29 → 143.96 tok/s for high and 126.70 → 125.86 for off.
+
+### Compile a state-only profile for MTP prompt cache construction
+
+The draft prefill consumes target hidden rows. The first proposal
+consumes the final target row. Neither operation reads draft prefill
+logits or draft activations. Keep only the declared present-state
+outputs of the original draft graph for this phase. Dead-node
+elimination can then remove all computations downstream of the last
+cache update, including an entire feed-forward branch when it has no
+state consumers. The number of retained layers depends on graph
+dependencies. Ordinary draft and verification steps use their original
+graphs.
+
+Compare against 9eebf8d45 with the same M5 Ultra, Drift build, 4K
+Python input, capacity 4,224 and BF16 sidecar as above. Run the
+connected 16-token diagnostic with `NXRT_DRIFT_METAL_TIMING=1`.
+Sum `gpu_ms` for the 16 draft cache calls in each request, excluding
+target prefill and all autoregressive steps. This measures work on
+256-row chunks, not the single-row draft latency goal.
+
+| Draft prefill metric | Full | State only |
+| --- | ---: | ---: |
+| Metal nodes per chunk | 201 | 96 |
+| Metal inputs per chunk | 36 | 16 |
+| Direct output bytes per chunk | 18,577,408 | 9,195,520 |
+| Host downloads per chunk | 0 | 0 |
+| Summed GPU ms, first request | 338.85 | 44.79 |
+| Summed GPU ms, subsequent requests | 333.25, 333.36, 333.38 | 29.06, 29.08, 29.10 |
+
+All four requests returned the same tokens, publication boundaries and
+speculation counters across builds. Each chunk still feeds 8,392,704
+host bytes. The extra profile may compile on first use. Summed GPU
+time excludes this cost and should not be interpreted as cold TTFT.
+
+Disable timing and repeat the 128-token greedy workload, connected
+first in both builds. Report medians over four warm requests per path
+and build. Both paths kept token hash `6511de0364`, all publication
+boundaries and 74 accepted drafts out of 133 over 53 verification steps.
+
+| Path | First ms, full → state only | Last ms, full → state only | Decode tok/s, full → state only |
+| --- | ---: | ---: | ---: |
+| Connected | 2163 → 1859 | 3211 → 2907 | 121.22 → 121.47 |
+| Separate | 2166 → 1866 | 3267 → 2956 | 115.46 → 116.31 |
+
+The gain is concentrated before the first token. The decode rates
+remain close across builds.
+
+For the connected CPU-cache chat above, use seeds 42–44 and the same
+two sampling profiles. All six comparisons matched IDs, publication
+boundaries and speculation counters. Across six warm requests per
+profile, median first token latency fell from 107.63 to 98.89 ms
+(high) and 109.85 to 100.20 ms (off). Decode rates were 143.96 →
+146.71 and 125.86 → 127.66 tok/s respectively.
