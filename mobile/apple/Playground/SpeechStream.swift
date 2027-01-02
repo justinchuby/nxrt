@@ -1,10 +1,9 @@
 import PlaygroundKit
 import AVFoundation
 import NXRT
-import NXRTHub
 import os
 
-/// NeMo has no cache inputs. Replace the draft with a new prediction over
+/// The clip CTC contract has no cache inputs. Replace the draft with a new prediction over
 /// the complete prefix. Only these snapshots may be coalesced, never PCM.
 struct SpeechWindow: Sendable {
   let samples: [Float]
@@ -97,15 +96,17 @@ enum SpeechStream {
     guard await AVCaptureDevice.requestAccess(for: .audio) else { throw denied }
   }
 
-  static func collect(_ blocks: Blocks, rate: Int, into windows: Windows.Continuation) async throws {
+  static func collect(_ blocks: Blocks, rate: Int, maxSamples: Int = 160_000, into windows: Windows.Continuation) async throws {
     guard (8000...192000).contains(rate) else { throw LabError("Unsupported microphone sample rate.") }
+    guard (1600...160_000).contains(maxSamples) else { throw LabError("Invalid CTC sample limit.") }
+    let capacity = maxSamples * rate / 16_000
     var samples: [Float] = []
-    samples.reserveCapacity(10 * rate)
+    samples.reserveCapacity(capacity)
     var next = rate
     for try await block in blocks {
       try Task.checkCancellation()
-      samples.append(contentsOf: block.prefix(10 * rate - samples.count))
-      if samples.count == 10 * rate { break }
+      samples.append(contentsOf: block.prefix(capacity - samples.count))
+      if samples.count == capacity { break }
       if samples.count >= next {
         windows.yield(SpeechWindow(samples: samples, rate: rate, final: false))
         next = (samples.count / rate + 1) * rate
@@ -116,10 +117,11 @@ enum SpeechStream {
     windows.finish()
   }
 
-  private static func capture(sample: Bool, ready: Ready, into windows: Windows.Continuation) async throws {
+  private static func capture(sample: Bool, source: CTCSource, ready: Ready, into windows: Windows.Continuation) async throws {
     let pcm = sample ? try Speech.waveform(Speech.resource("brother.wav")).floats() : nil
+    if let pcm { try source.check(pcm.count) }
     try await input(pcm, ready: ready) { blocks, rate in
-      try await collect(blocks, rate: rate, into: windows)
+      try await collect(blocks, rate: rate, maxSamples: source.maxSamples, into: windows)
     }
   }
 
@@ -190,14 +192,14 @@ enum SpeechStream {
     try await consume(blocks, rate)
   }
 
-  static func run(sample: Bool, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter,
+  static func run(sample: Bool, source: CTCSource, admission: ConcurrencyLimiter,
                   ready: @escaping Ready, update: @escaping Update) async throws {
-    let path = try pin.open(in: root)
-    try await Speech.withCTC(path, admission: admission) { recognizer in
+    let path = try await source.open()
+    try await source.withRecognizer(path, admission: admission) { recognizer in
       try await withThrowingTaskGroup(of: Void.self) { group in
         let (windows, writer) = Windows.makeStream(bufferingPolicy: .bufferingNewest(1))
         group.addTask {
-          do { try await capture(sample: sample, ready: ready, into: writer) }
+          do { try await capture(sample: sample, source: source, ready: ready, into: writer) }
           catch { writer.finish(throwing: error) }
         }
         for try await window in windows {

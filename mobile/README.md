@@ -559,6 +559,48 @@ cancellation latency. Both tensor and speech streams share the generated
 `NxrtStreamRun` and `NxrtStreamWait` handles. Tensor results transfer to
 the caller at dequeue. Account separately for results retained by the app.
 
+## Transcribe a clip or preview an utterance
+
+For `pkg.nxrt.speech.ctc@1`, read `descriptor.ctc` to get the required sample
+rate and maximum samples per call. Supply mono float32 PCM shaped
+`[1, samples]` at that rate. The package owns feature extraction and the
+vocabulary. Rust decodes CTC frames into text.
+
+```swift
+if let clip = descriptor.ctc {
+  let recognizer = try await model.prepareCTC(entry: descriptor.entry)
+  let text = try await recognizer.transcribe(pcm, sampleRate: Int(clip.sampleRate))
+  print(text)
+}
+```
+
+```kotlin
+Model.withInspected(path) { model ->
+    val descriptor = model.descriptors.single { it.entry == "listen" && it.ctc != null }
+    val clip = requireNotNull(descriptor.ctc)
+    val recognizer = model.prepareCTC(descriptor.entry)
+    println(recognizer.transcribe(pcm, clip.sampleRate.toInt()))
+}
+```
+
+Open **Models → Inspect model → CTC transcription**. Playground accepts
+16 kHz mono PCM16 WAV input and microphone utterances from 0.1 seconds
+up to the smaller of ten seconds and the entry's sample limit. Longer
+recordings from files are rejected. Live capture ends at the limit.
+The prepared model processes each complete prefix again. Each draft
+replaces the preceding text and may change earlier words. A slow device
+can skip drafts while preserving the final audio. For continuous input
+across multiple windows see [paired speech](#stream-paired-speech).
+
+To reproduce the UI checks, run
+`python3 mobile/native/ctc_fixture.py MODEL /tmp/ctc.nxrtpackage` with
+the pinned NeMo ONNX file. Stage the package like the
+[voice fixture](#synthesize-a-sentence), with title `00 CTC fixture`.
+Run `testPackageCTC` on iOS or `PlaygroundTest#packageCTC` with
+`-e ctcUI true` on Android. The package has a named `listen` interface
+and no default program. Both tests transcribe the bundled 32,640-sample
+recording in one call and through paced replay without microphone access.
+
 ## Stream paired speech
 
 The Workflow distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.

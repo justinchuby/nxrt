@@ -1101,6 +1101,18 @@ struct Models: View {
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let ctc = item.ctc {
+          DisclosureGroup("CTC transcription · " + (item.entry ?? "Default")) {
+            if ctc.sampleRate == 16_000 && ctc.maxSamples >= 1600 {
+              SpeechLab(source: .package({ try await entry.open() }, item.entry, Int(modelLimit),
+                                         Int(min(ctc.maxSamples, 160_000))),
+                        admission: admission, openTicket: openTicket, openStory: openStory,
+                        start: { useModel(entry, $0) }, control: $speechControl)
+            } else {
+              Text("This entry declares \(String(ctc.sampleRate)) Hz and \(String(ctc.maxSamples)) samples. Playground needs 16 kHz and at least 1600 samples.")
+            }
+          }.id(entry.id.appendingPathComponent(String(i)))
+        }
         if let sampler = item.seededNormal {
           DisclosureGroup("Seeded sampling · " + (item.entry ?? "Default")) {
             SamplingLab(capability: sampler, sample: { seed in
@@ -1172,7 +1184,7 @@ struct Models: View {
       }
     }
     if let pin = SpeechLab.pin, entry.source == pin.url {
-      SpeechLab(pin: pin, root: entry.id, admission: admission, openTicket: openTicket, openStory: openStory,
+      SpeechLab(source: .catalog(pin, entry.id), admission: admission, openTicket: openTicket, openStory: openStory,
                 start: { useModel(entry, $0) }, control: $speechControl)
     }
     if let pin = KolamLab.pin, entry.source == pin.url {
@@ -1299,7 +1311,7 @@ struct Models: View {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
           speech = inspected.speech
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")

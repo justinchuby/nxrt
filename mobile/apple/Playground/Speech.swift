@@ -40,6 +40,43 @@ private struct Transcript {
   let timing: SpeechTiming?
 }
 
+enum CTCSource: Sendable {
+  case catalog(HubArtifact, URL)
+  case package(@Sendable () async throws -> URL, String?, Int, Int)
+
+  var maxSamples: Int {
+    if case .package(_, _, _, let cap) = self { return cap }
+    return 160_000
+  }
+
+  var isCatalog: Bool {
+    if case .catalog = self { return true }
+    return false
+  }
+
+  func open() async throws -> URL {
+    switch self {
+    case .catalog(let pin, let root): return try pin.open(in: root)
+    case .package(let resolve, _, _, _): return try await resolve()
+    }
+  }
+
+  func withRecognizer<T: Sendable>(_ path: URL, admission: ConcurrencyLimiter,
+                                   _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
+    switch self {
+    case .catalog: return try await Speech.withCTC(path, admission: admission, body)
+    case .package(_, let entry, let limit, _):
+      return try await Speech.withPreparedCTC(path, entry: entry, limit: limit, admission: admission, body)
+    }
+  }
+
+  func check(_ count: Int) throws {
+    guard count <= maxSamples else {
+      throw LabError("This entry accepts up to \(maxSamples) samples. Choose a shorter recording.")
+    }
+  }
+}
+
 enum Speech {
   static func resource(_ name: String) throws -> URL {
     guard let url = Bundle.main.url(forResource: name, withExtension: nil) else { throw SpeechError.model }
@@ -71,9 +108,14 @@ enum Speech {
       (resource("nemo_tokens.txt"), "tokens.txt")
     ])
     defer { try? FileManager.default.removeItem(at: folder) }
-    let model = try await Model.inspect(folder, maxLoadBytes: 30_000_000, admission: admission)
+    return try await withPreparedCTC(folder, entry: nil, limit: 30_000_000, admission: admission, body)
+  }
+
+  static func withPreparedCTC<T: Sendable>(_ path: URL, entry: String?, limit: Int, admission: ConcurrencyLimiter,
+                                           _ body: @Sendable (CTCModel) async throws -> T) async throws -> T {
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: admission)
     do {
-      let result = try await body(model.prepareCTC())
+      let result = try await body(model.prepareCTC(entry: entry))
       await model.close()
       return result
     } catch {
@@ -82,13 +124,14 @@ enum Speech {
     }
   }
 
-  fileprivate static func transcribe(_ file: URL, pin: HubArtifact, root: URL, admission: ConcurrencyLimiter) async throws -> Transcript {
+  fileprivate static func transcribe(_ file: URL, source: CTCSource, admission: ConcurrencyLimiter) async throws -> Transcript {
     let start = ContinuousClock.now
     let samples = try waveform(file)
-    let path = try pin.open(in: root)
+    try source.check(Int(samples.shape[1]))
+    let path = try await source.open()
     let ready = ContinuousClock.now
     try Task.checkCancellation()
-    let (text, prepared, recognized) = try await withCTC(path, admission: admission) { recognizer in
+    let (text, prepared, recognized) = try await source.withRecognizer(path, admission: admission) { recognizer in
       let prepared = ContinuousClock.now
       try Task.checkCancellation()
       let text = try await recognizer.transcribe(samples, sampleRate: 16_000)
@@ -110,8 +153,7 @@ enum SpeechControl {
 struct SpeechLab: View {
   static let pin: HubArtifact? = try? HubArtifact(
     descriptor: Data(contentsOf: Speech.resource("nemo.json")), maxBytes: 30_000_000)
-  let pin: HubArtifact
-  let root: URL
+  let source: CTCSource
   let admission: ConcurrencyLimiter
   let openTicket: ((String) -> Void)?
   let openStory: ((String) -> Void)?
@@ -126,12 +168,12 @@ struct SpeechLab: View {
   @Environment(\.scenePhase) private var phase
 
   var body: some View {
-    Section("English transcription · CPU") {
-      Text("Mono 16 kHz PCM16 WAV · 0.1–10 seconds. Recordings stay on this device.").font(.footnote)
+    Section(source.isCatalog ? "English transcription · CPU" : "Speech recognition") {
+      Text("Mono 16 kHz PCM16 WAV · 1600–" + String(source.maxSamples) + " samples. Recordings stay on this device.").font(.footnote)
       Button("Transcribe sample") { predict(nil) }
       Button("Choose WAV") { picker = true }
         .fileImporter(isPresented: $picker, allowedContentTypes: [.wav]) { file in predict(file) }
-      Text("Live English · up to 10 seconds. Each draft can change. Audio stays in memory.").font(.footnote)
+      Text("Each draft reprocesses the whole utterance. Recording stops at " + String(format: "%.3g", Double(source.maxSamples) / 16000) + " seconds.").font(.footnote)
       if control == nil {
         Button("Stream sample") { stream(sample: true) }
         Button("Start microphone") { stream(sample: false) }
@@ -184,7 +226,7 @@ struct SpeechLab: View {
         try Task.checkCancellation()
         guard phase == .active else { return }
         control = .preparing
-        try await SpeechStream.run(sample: sample, pin: pin, root: root, admission: admission) { finish in
+        try await SpeechStream.run(sample: sample, source: source, admission: admission) { finish in
           guard !Task.isCancelled else { return }
           control = .active("Finish utterance", finish)
           draft = sample ? "Streaming sample…" : "Listening…"
@@ -210,7 +252,7 @@ struct SpeechLab: View {
     transcript = nil
     start {
       let url = try selection?.get() ?? Speech.resource("brother.wav")
-      let result = try await Speech.transcribe(url, pin: pin, root: root, admission: admission)
+      let result = try await Speech.transcribe(url, source: source, admission: admission)
       try Task.checkCancellation()
       transcript = result
     }
