@@ -196,11 +196,11 @@ pub(super) fn slice_gdn_trajectory_step(traj: &Tensor, step_idx: usize) -> anyho
 /// Reconstruct the causal conv rolling history `[1, C, hist]` after committing
 /// `accepted_steps` (`1..=S`) tokens from `base_conv [1, C, hist]` and
 /// token-major `conv_in [1, S, C]`.
-pub(super) fn slice_conv_history(
-    base_conv: &Tensor,
-    conv_in: &Tensor,
+pub(super) fn conv_history_writer<'a>(
+    base_conv: &'a Tensor,
+    conv_in: &'a Tensor,
     accepted_steps: usize,
-) -> anyhow::Result<Tensor> {
+) -> anyhow::Result<impl FnOnce(&mut [u8]) -> anyhow::Result<()> + 'a> {
     let &[1, channels, hist] = base_conv.shape.as_slice() else {
         bail!("conv history expected [1, C, H], got {:?}", base_conv.shape);
     };
@@ -225,38 +225,45 @@ pub(super) fn slice_conv_history(
     let in_bytes = conv_in
         .try_as_host_bytes()
         .context("read verify conv_in bytes")?;
-    let mut out = vec![0u8; channels * hist * 4];
-    // For each channel c, the concatenated stream of length `hist + accepted_steps`
-    // is `[base[c, 0..hist], conv_in[0..accepted_steps, c]]`, and we keep the
-    // trailing `hist` elements `[accepted_steps .. accepted_steps + hist]`.
-    let keep_from_base = hist.saturating_sub(accepted_steps);
-    let base_start_col = accepted_steps.min(hist);
-    let first_in_step = accepted_steps.saturating_sub(hist);
-    let take_from_in = accepted_steps - first_in_step;
-    debug_assert_eq!(keep_from_base + take_from_in, hist);
+    Ok(move |out: &mut [u8]| {
+        anyhow::ensure!(
+            out.len() == base_bytes.len(),
+            "verify conv history destination has {} bytes, expected {} for {channels} channels and {hist} columns",
+            out.len(),
+            base_bytes.len()
+        );
 
-    if keep_from_base > 0 {
-        let keep_bytes = keep_from_base * 4;
-        for c in 0..channels {
-            let src = (c * hist + base_start_col) * 4;
-            let dst = c * hist * 4;
-            out[dst..dst + keep_bytes].copy_from_slice(&base_bytes[src..src + keep_bytes]);
+        if channels == 0 || hist == 0 {
+            return Ok(());
         }
-    }
-    for (local_col, step) in (first_in_step..accepted_steps).enumerate() {
-        let dst_col = keep_from_base + local_col;
-        let step_base = step * channels * 4;
-        for c in 0..channels {
-            let src = step_base + c * 4;
-            let dst = (c * hist + dst_col) * 4;
-            out[dst..dst + 4].copy_from_slice(&in_bytes[src..src + 4]);
+        let history_bytes = hist * 4;
+        let retained = hist.saturating_sub(accepted_steps) * 4;
+        let first = accepted_steps.saturating_sub(hist);
+        // Retain the suffix of each channel, then transpose just the accepted
+        // input rows into the remaining columns of the destination.
+        if retained != 0 {
+            for (dst, src) in out
+                .chunks_exact_mut(history_bytes)
+                .zip(base_bytes.chunks_exact(history_bytes))
+            {
+                dst[..retained].copy_from_slice(&src[history_bytes - retained..]);
+            }
         }
-    }
-    Ok(Tensor::from_raw(
-        DataType::Float32,
-        vec![1, channels, hist],
-        &out,
-    )?)
+        let row_bytes = channels * 4;
+        for (col, row) in in_bytes[first * row_bytes..accepted_steps * row_bytes]
+            .chunks_exact(row_bytes)
+            .enumerate()
+        {
+            let offset = retained + col * 4;
+            for (dst, src) in out[offset..]
+                .chunks_mut(history_bytes)
+                .zip(row.chunks_exact(4))
+            {
+                dst[..4].copy_from_slice(src);
+            }
+        }
+        Ok(())
+    })
 }
 
 /// Shift PLE token history `[1, H]` INT64 forward by `accepted_tokens`.
@@ -464,21 +471,31 @@ mod tests {
         let base = f32_tensor(vec![1, 2, 3], &[1.0, 2.0, 3.0, 10.0, 20.0, 30.0]);
         // S=4, C=2: step 0=[4,40], step 1=[5,50], step 2=[6,60], step 3=[7,70]
         let conv_in = f32_tensor(vec![1, 4, 2], &[4.0, 40.0, 5.0, 50.0, 6.0, 60.0, 7.0, 70.0]);
-        // accepted = 1 (< hist): [[2,3,4], [20,30,40]]
-        assert_eq!(
-            read_f32(&slice_conv_history(&base, &conv_in, 1).unwrap()),
-            vec![2.0, 3.0, 4.0, 20.0, 30.0, 40.0]
-        );
-        // accepted = 2 (< hist): [[3,4,5], [30,40,50]]
-        assert_eq!(
-            read_f32(&slice_conv_history(&base, &conv_in, 2).unwrap()),
-            vec![3.0, 4.0, 5.0, 30.0, 40.0, 50.0]
-        );
-        // accepted = 4 (>= hist): [[5,6,7], [50,60,70]]
-        assert_eq!(
-            read_f32(&slice_conv_history(&base, &conv_in, 4).unwrap()),
-            vec![5.0, 6.0, 7.0, 50.0, 60.0, 70.0]
-        );
+        let mut out = [0xa5; 24];
+        for (steps, expected) in [
+            (1, [2., 3., 4., 20., 30., 40.]),
+            (2, [3., 4., 5., 30., 40., 50.]),
+            (3, [4., 5., 6., 40., 50., 60.]),
+            (4, [5., 6., 7., 50., 60., 70.]),
+        ] {
+            conv_history_writer(&base, &conv_in, steps).unwrap()(&mut out).unwrap();
+            assert_eq!(out, expected.map(f32::to_le_bytes).as_flattened());
+        }
+    }
+
+    #[test]
+    fn conv_history_rejects_invalid_prefix_and_destination_before_writing() {
+        let base = f32_tensor(vec![1, 2, 1], &[1., 2.]);
+        let input = f32_tensor(vec![1, 2, 2], &[3., 4., 5., 6.]);
+        for steps in [0, 3] {
+            assert!(conv_history_writer(&base, &input, steps).is_err());
+        }
+        let mut short = [0xa5; 7];
+        assert!(conv_history_writer(&base, &input, 1).unwrap()(&mut short).is_err());
+        assert_eq!(short, [0xa5; 7]);
+        let mut out = [0xa5; 8];
+        conv_history_writer(&base, &input, 2).unwrap()(&mut out).unwrap();
+        assert_eq!(out, [5., 6.].map(f32::to_le_bytes).as_flattened());
     }
 
     #[test]
