@@ -875,6 +875,28 @@ class PlaygroundTest {
         tap("Model limit · 64 MiB")
         ui.onNodeWithText("1024 MiB").performClick()
         tap("Inspect model")
+        runTransducer()
+    }
+
+    private fun exploreLargePackage(scene: String, title: String, size: Int) {
+        tap(scene)
+        tap("Use installed package")
+        waitForText(title, substring = true)
+        ui.onNodeWithText(title, substring = true).performClick()
+        waitForText("Inspect with 64 MiB limit")
+        ui.onNodeWithText("Package details").assertDoesNotExist()
+        tap("Inspect with $size MiB limit")
+        waitForText("Package details")
+        ui.onNodeWithText("Model limit · $size MiB").assertExists()
+    }
+
+    @Test fun exploreTransducer() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("trUI") == "true")
+        exploreLargePackage("Live captions", "00 Transducer fixture", 1024)
+        runTransducer()
+    }
+
+    private fun runTransducer() {
         waitForText("Streaming transducer · first")
         tap("Streaming transducer · listen")
         tap("Stream sample")
@@ -970,6 +992,16 @@ class PlaygroundTest {
         tap("Model limit · 64 MiB")
         ui.onNodeWithText("256 MiB").performClick()
         tap("Inspect model")
+        runVoice()
+    }
+
+    @Test fun exploreSynthesis() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("voiceUI") == "true")
+        exploreLargePackage("Text to speech", "00 Voice fixture", 256)
+        runVoice()
+    }
+
+    private fun runVoice() {
         tap("Speech synthesis · narrate")
         val input = ui.onNodeWithTag("synthesisInput")
         val run = ui.onNodeWithText("Synthesize speech")

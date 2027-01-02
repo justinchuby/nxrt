@@ -91,7 +91,8 @@ internal fun localModelName(filename: String): String {
     return "local." + format.extension
 }
 
-private data class Entry(val root: File, val label: String = "", val identities: List<HubArtifact.Identity> = emptyList(), val assembled: Boolean = false, val packaged: Boolean = false) {
+private data class Entry(val root: File, val label: String = "", val identities: List<HubArtifact.Identity> = emptyList(), val assembled: Boolean = false, val packageBytes: Long? = null) {
+    val packaged get() = packageBytes != null
     val source: String? get() = identities.firstOrNull()?.url
     fun storedPlan(): HubArtifact? = selection()?.files?.first()
 
@@ -128,10 +129,11 @@ private class Library(private val context: Context) {
                     runCatching { HubGroup.open(pending.readText(), root, HubInstaller.ceiling) }.isSuccess) {
                     Files.move(pending.toPath(), saved.toPath(), StandardCopyOption.ATOMIC_MOVE)
                 }
+                val bytes = plan?.bytes ?: payload.length()
                 val size = if (selection != null && selection.files.size > 1)
-                    "${selection.files.size} files · ${selection.bytes} bytes" else "${payload.length()} bytes"
+                    "${selection.files.size} files · ${selection.bytes} bytes" else "$bytes bytes"
                 Entry(root, "$name · $size · ${root.name.takeLast(6)}", selection?.identities.orEmpty(), saved.isFile,
-                    ModelFileFormat.fromFilename(payload.name) == ModelFileFormat.Package)
+                    bytes.takeIf { ModelFileFormat.fromFilename(payload.name) == ModelFileFormat.Package })
             }.getOrDefault(Entry(root, "Unreadable model · ${root.name.takeLast(6)}"))
         }.sortedBy { it.label }
     }
@@ -584,6 +586,18 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
     }
     val edits = remember { mutableStateMapOf<String, String>() }
 
+    fun changeModelLimit(size: Int) {
+        if (modelLimit == size * 1048576L) return
+        modelLimit = size * 1048576L
+        weights = null
+        declaration = null
+        media = null
+        packageCheck = null
+        report = null
+        result = null
+        message = null
+    }
+
     fun select(entry: Entry?) {
         selectedEntry = entry
         ticket = billingTicket
@@ -792,18 +806,31 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                             DropdownMenuItem(text = { Text(item.label) }, onClick = {
                                 choosing = false
                                 select(item)
-                                inspect(item, Inspection.Source)
+                                if (checkNotNull(item.packageBytes) <= modelLimit) inspect(item, Inspection.Source)
                             })
                         }
                     }
                 }
                 if (usingPackage) {
-                    Text(checkNotNull(selectedEntry).label, style = MaterialTheme.typography.bodySmall)
+                    val item = checkNotNull(selectedEntry)
+                    val bytes = checkNotNull(item.packageBytes)
+                    Text(item.label, style = MaterialTheme.typography.bodySmall)
                     TextButton({ select(entries?.find { it.identities == requested?.identities }) }, enabled = idle) {
                         Text("Use example")
                     }
+                    // Archive size is a hint only. A workflow may use a subset of the package.
+                    if (bytes > modelLimit) {
+                        Text("Package size exceeds the current load limit. You can try the current limit. File size does not predict memory use.",
+                            style = MaterialTheme.typography.bodySmall)
+                        modelLimitsMiB.firstOrNull { bytes <= it * 1048576L }?.let { size ->
+                            Button({
+                                changeModelLimit(size)
+                                inspect(item, Inspection.Source)
+                            }, enabled = idle) { Text("Inspect with $size MiB limit") }
+                        }
+                    }
                     if (packageCheck == null && idle) {
-                        Button({ inspect(checkNotNull(selectedEntry), Inspection.Source) }) { Text("Inspect package") }
+                        OutlinedButton({ inspect(item, Inspection.Source) }) { Text("Inspect with ${modelLimit / 1048576} MiB limit") }
                     }
                 }
             }
@@ -816,14 +843,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     for (size in modelLimitsMiB) {
                         DropdownMenuItem(text = { Text("$size MiB") }, onClick = {
                             limitMenu = false
-                            modelLimit = size * 1048576L
-                            weights = null
-                            declaration = null
-                            media = null
-                            packageCheck = null
-                            report = null
-                            result = null
-                            message = null
+                            changeModelLimit(size)
                         })
                     }
                 }
@@ -862,7 +882,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
         val items = entries ?: return@Column
         val unfinished = pending.filter { !usingPackage && (requested == null || it.selection?.identities == requested.identities) }
         if (!usingPackage && requested != null && (unfinished.isNotEmpty() || selectedEntry != null) && requested.bytes > modelLimit) {
-            LimitPrompt(requested, modelLimit, idle) { modelLimit = requested.requiredMiB * 1048576L }
+            LimitPrompt(requested, modelLimit, idle) { changeModelLimit(requested.requiredMiB) }
             if (selectedEntry != null) return@Column
         }
         if (unfinished.isNotEmpty()) Text("Unfinished downloads", style = MaterialTheme.typography.titleMedium)
@@ -1201,7 +1221,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
             }
         } else if (requested != null) {
             if (unfinished.isEmpty()) DemoCard(requested, modelLimit, idle,
-                raiseLimit = { modelLimit = requested.requiredMiB * 1048576L }) {
+                raiseLimit = { changeModelLimit(requested.requiredMiB) }) {
                 start { refresh(library.install(requested.files.first(), null, companions = requested.files.drop(1), budget = modelLimit)) }
             }
         } else {
