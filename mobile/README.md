@@ -369,11 +369,16 @@ a photo. Classification also supports the camera. The package defines canvas
 geometry and preprocessing. Playground displays RGB canvases up to 4096 pixels
 per side. The foreground view switches between overlay, mask and aligned image.
 
-Both SDKs expose `descriptor.imageTask` after inspection. A classifier must
-declare both canvas geometry and label data. A foreground interface needs
-canvas geometry. A classifier that takes an already prepared tensor stays
-available through `classify`. A matching declaration still requires successful
-preparation. Pass the selected entry explicitly when a package has multiple
+Both SDKs expose `descriptor.imageTask` for classifiers and foreground
+interfaces with canvas geometry. A classifier that takes an already
+prepared tensor stays available through `classify`. A matching declaration
+still requires successful preparation.
+
+Classification labels are optional. Check `descriptor.hasClassLabels` during
+inspection. When the interface omits labels, `classifyImage` returns an empty
+`labels` list alongside the canvas, ranked class IDs and probabilities.
+Playground shows IDs from `prediction.ranking.indices` and offers the story
+shortcut only for a named prediction. Pass the selected entry explicitly when a package has multiple
 interfaces of the same type.
 
 ```swift
@@ -392,14 +397,17 @@ call `segmentAligned(rgb)`. Each preparation uses a fresh inspection.
 To exercise these paths offline, place the pinned MobileNet and U²-NetP
 graphs in a temporary directory as `mobilenet.onnx` and `u2netp.onnx`.
 Run `python3 mobile/native/vision_fixture.py "$work"` with that directory.
-Copy both generated packages into `vision-fixtures` in the Playground cache.
+The MobileNet fixture exposes labeled `photo`, ID-only `unlabeled` and
+preprocessed `tensor_only` interfaces over the same weights. Copy both
+generated packages into `vision-fixtures` in the Playground cache.
 Run `DownloadTests/testPackageVision` on iOS Simulator or
 `PlaygroundTest#packageVision` with `-e vision true` on Android.
 For the optional photo UI test, use a clean simulator and stage the generated
 MobileNet package as `local.nxrtpackage` in a new `ModelLab-<uuid>` folder
 under Application Support or Android no_backup. Set its `title` file to
-`00 Vision fixture`. Run `PlaygroundUITests/testPackagePhoto` or
-`PlaygroundTest#packagePhoto` with `-e visionUI true` on Android.
+`00 Vision fixture`. Run `PlaygroundUITests/testPackagePhoto` and
+`PlaygroundUITests/testPackageClassIDs` on iOS or `PlaygroundTest#packagePhoto`
+and `PlaygroundTest#packageClassIds` with `-e visionUI true` on Android.
 
 ## Segment a foreground
 

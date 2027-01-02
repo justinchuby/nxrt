@@ -8,11 +8,10 @@ import PhotosUI
 import SwiftUI
 
 private enum PhotoError: LocalizedError {
-  case image, scores
+  case image
   var errorDescription: String? {
     switch self {
     case .image: "Choose a readable image up to 32 MiB and 50 megapixels."
-    case .scores: "Expected image scores and matching labels."
     }
   }
 }
@@ -106,7 +105,7 @@ struct Photo: Transferable {
     return input
   }
 
-  typealias Prediction = (preview: CGImage, labels: String, subject: String)
+  typealias Prediction = (preview: CGImage, labels: String, subject: String?)
 
   static func withImageModel(_ graph: URL, admission: ConcurrencyLimiter,
                              run: @MainActor @Sendable (Classifier) async throws -> Void) async throws {
@@ -140,11 +139,11 @@ struct Classifier: Sendable {
   func classify(_ photo: Photo) async throws -> Photo.Prediction {
     try Task.checkCancellation()
     let result = try await model.classifyImage(photo.rgb)
-    guard let first = result.labels.first else { throw PhotoError.scores }
-    let summary = zip(result.labels, result.ranking.probabilities).prefix(3).map { name, probability in
-      "\(name) · " + String(format: "%.1f%%", 100 * probability)
+    let summary = result.ranking.indices.prefix(3).enumerated().map { position, id in
+      let name = result.labels.isEmpty ? "Class \(id)" : result.labels[position]
+      return "\(name) · " + String(format: "%.1f%%", 100 * result.ranking.probabilities[position])
     }.joined(separator: "\n")
-    return (try Photo.image(result.canvas), summary, first)
+    return (try Photo.image(result.canvas), summary, result.labels.first)
   }
 }
 
@@ -225,7 +224,9 @@ struct PhotoLab: View {
         Text(labels).accessibilityIdentifier("photoLabels")
         if capturing {
           Text("Classified frames \(count)").accessibilityIdentifier("cameraFrames")
-        } else if let openStory {
+        } else if subject == nil {
+          Text("This model provides class IDs without labels.").font(.footnote)
+        } else if let openStory, let subject {
           Button("Use top label in story") { openStory("Once upon a time, there was a \(subject)") }
         } else {
           Text("Install TinyStories first to write a story from the top label.").font(.footnote)
