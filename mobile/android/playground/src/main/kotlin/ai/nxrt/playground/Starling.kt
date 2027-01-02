@@ -3,6 +3,7 @@ package ai.nxrt.playground
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.HubSelection
 import ai.nxrt.Model
+import ai.nxrt.resampledPCM
 import kotlin.time.Duration.Companion.nanoseconds
 import android.content.Context
 import androidx.activity.compose.rememberLauncherForActivityResult
@@ -99,7 +100,7 @@ internal class CaptionPlan(
         fun installed(open: () -> File, entry: String, limit: Long, segmented: Boolean) = CaptionPlan(
             "Continuous captions",
             if (segmented) "Drafts update while you speak. A pause or the package clip limit finalizes the text."
-            else "Streams 16 kHz audio and retains recent text in memory. Finish to process the remaining samples.",
+            else "Streams audio and retains recent text in memory. Finish to process the remaining samples.",
             "Stream sample", entry, { listOf(null) },
         ) { host, body ->
             val path = withContext(Dispatchers.IO) { open().absolutePath }
@@ -119,7 +120,7 @@ internal class CaptionPlan(
 }
 
 internal fun Model.TransducerCapability.supportsCaptions() =
-    sampleRate == 16000 && window in 1..32000 && flush in 0..32000 && hop > 0
+    sampleRate in 8000..192000 && window in 1..32000 && flush in 0..32000 && hop > 0
 
 internal suspend fun Context.captions(model: Model, entry: String?, samples: List<File?>?,
                                       stop: Deferred<Unit>, timeline: (String) -> Unit,
@@ -143,17 +144,19 @@ internal suspend fun Context.captions(model: Model, entry: String?, samples: Lis
             }
         }
     } else microphone(stop, ready, ::captureBlocks).captionQueue(if (binding.utterances != null) 80 else 20)
-    if (binding.utterances != null) {
-        return utteranceCaptions(model, binding.entry, source, timeline, update)
+    val policy = binding.utterances
+    if (policy != null) {
+        return utteranceCaptions(model, binding.entry, source.resampledPCM(captureRate, policy.sampleRate),
+            policy.sampleRate, timeline, update)
     }
     val profile = binding.transducer
     require(profile != null && profile.supportsCaptions()) {
-        "Select a 16 kHz transducer with window and flush up to 32000 samples."
+        "Select an 8–192 kHz transducer with window and flush up to 32000 samples."
     }
     val recognizer = model.prepareTransducer(binding.entry)
     val timing = CaptionTiming((profile.hop.toDouble() / profile.sampleRate).seconds)
     var text = ""
-    recognizer.steps(source, 16000, 32000, lineBreakAfter = 30).collect { step ->
+    recognizer.steps(source.resampledPCM(captureRate, profile.sampleRate), profile.sampleRate, 32000, lineBreakAfter = 30).collect { step ->
         text = (text + step.delta).takeLast(1600)
         if (!step.flushing) timing.record(step.elapsedNs.nanoseconds)
         if (!step.flushing || step.delta.isNotEmpty()) {

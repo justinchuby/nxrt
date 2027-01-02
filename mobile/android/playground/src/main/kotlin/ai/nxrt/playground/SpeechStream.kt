@@ -2,6 +2,7 @@ package ai.nxrt.playground
 
 import ai.nxrt.ConcurrencyLimiter
 import ai.nxrt.Tensor
+import ai.nxrt.resampledPCM
 import android.Manifest
 import android.content.Context
 import android.content.pm.PackageManager
@@ -12,25 +13,27 @@ import android.os.SystemClock
 import kotlinx.coroutines.*
 import kotlinx.coroutines.flow.*
 
-private const val rate = 16000
+internal const val captureRate = 16000
 internal data class SpeechWindow(val samples: FloatArray, val final: Boolean)
 
 // The clip CTC contract has no cache ports. Each draft replaces the previous transcript.
 // Conflate snapshots, never PCM chunks. A slow consumer still sees the entire utterance.
-internal fun speechWindows(maxSamples: Int = rate * 10, read: suspend (FloatArray, Int, Int) -> Int) = flow {
-    require(maxSamples in 1600..rate * 10) { "Invalid CTC sample limit." }
+internal fun Flow<FloatArray>.speechWindows(target: Int, maxSamples: Int) = flow {
+    require(target in 8000..192000 && maxSamples in (target + 9) / 10..target * 10) { "Invalid CTC sample limit." }
     val samples = FloatArray(maxSamples)
     var count = 0
-    while (count < samples.size) {
-        currentCoroutineContext().ensureActive()
-        val requested = minOf(1600, rate - count % rate, samples.size - count)
-        val received = read(samples, count, requested)
-        require(received in 0..requested) { "Invalid audio block." }
-        if (received == 0) break
-        count += received
-        if (count % rate == 0 && count < samples.size) emit(SpeechWindow(samples.copyOf(count), false))
-    }
-    require(count >= 1600) { "Speak for at least 0.1 seconds before finishing." }
+    this@speechWindows.takeWhile { pcm ->
+        var start = 0
+        while (start < pcm.size && count < maxSamples) {
+            val n = minOf(pcm.size - start, target - count % target, maxSamples - count)
+            pcm.copyInto(samples, count, start, start + n)
+            count += n
+            start += n
+            if (count % target == 0 && count < maxSamples) emit(SpeechWindow(samples.copyOf(count), false))
+        }
+        count < maxSamples
+    }.collect()
+    require(count >= (target + 9) / 10) { "Speak for at least 0.1 seconds before finishing." }
     emit(SpeechWindow(samples.copyOf(count), true))
 }
 
@@ -43,9 +46,9 @@ internal fun <T> Context.microphone(finish: Deferred<Unit>, ready: () -> Unit,
     }
     val channel = AudioFormat.CHANNEL_IN_MONO
     val encoding = AudioFormat.ENCODING_PCM_16BIT
-    val minimum = AudioRecord.getMinBufferSize(rate, channel, encoding)
+    val minimum = AudioRecord.getMinBufferSize(captureRate, channel, encoding)
     check(minimum > 0) { "16 kHz recording unavailable. Choose a WAV instead." }
-    val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, rate, channel, encoding, maxOf(minimum, 32000))
+    val recorder = AudioRecord(MediaRecorder.AudioSource.MIC, captureRate, channel, encoding, maxOf(minimum, 32000))
     try {
         check(recorder.state == AudioRecord.STATE_INITIALIZED) { "Microphone unavailable. Choose a WAV instead." }
         recorder.startRecording()
@@ -73,15 +76,16 @@ internal fun <T> Context.microphone(finish: Deferred<Unit>, ready: () -> Unit,
     }
 }
 
-private suspend fun Context.sampleStream(finish: Deferred<Unit>, source: CTCSource): Flow<SpeechWindow> {
+private suspend fun Context.sampleStream(finish: Deferred<Unit>, source: CTCSource): Flow<FloatArray> {
     val pcm = waveform(null).toFloatArray()
-    source.checkClip(pcm.size.toLong())
-    return speechWindows(source.maxSamples) { samples, offset, size ->
-        val n = minOf(size, pcm.size - offset)
-        if (n == 0 || finish.isCompleted) return@speechWindows 0
-        delay(n * 1000L / rate)
-        pcm.copyInto(samples, offset, offset, offset + n)
-        n
+    source.checkClip((pcm.size.toLong() * source.rate + captureRate / 2) / captureRate)
+    return flow {
+        for (start in pcm.indices step 1600) {
+            if (finish.isCompleted) break
+            val end = minOf(start + 1600, pcm.size)
+            delay((end - start) * 1000L / captureRate)
+            emit(pcm.copyOfRange(start, end))
+        }
     }
 }
 
@@ -91,16 +95,17 @@ internal suspend fun Context.streamSpeech(source: CTCSource, host: ConcurrencyLi
     val path = withContext(Dispatchers.IO) { source.open() }
     withRecognizer(source, path, host) { recognizer ->
         currentCoroutineContext().ensureActive()
-        val windows = if (sample) {
+        val blocks = if (sample) {
             val audio = sampleStream(finish, source)
             withContext(Dispatchers.Main.immediate) { ready() }
             audio
-        } else microphone(finish, ready) { read -> speechWindows(source.maxSamples, read) }
+        } else microphone(finish, ready, ::captureBlocks)
+        val windows = blocks.resampledPCM(captureRate, source.rate).speechWindows(source.rate, source.maxSamples)
         windows.flowOn(Dispatchers.IO).conflate().collect { window ->
             currentCoroutineContext().ensureActive()
             val count = window.samples.size
             val pcm = Tensor.floats(longArrayOf(1, count.toLong()), window.samples)
-            val text = recognizer.transcribe(pcm, rate)
+            val text = recognizer.transcribe(pcm, source.rate)
             withContext(Dispatchers.Main.immediate) { update(text, count, window.final) }
         }
     }

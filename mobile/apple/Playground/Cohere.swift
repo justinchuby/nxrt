@@ -53,9 +53,13 @@ enum LiveCaptions {
         return try await TransducerCaptions.run(model, entry: binding.entry, profile: profile,
                                                audio: audio, ready: ready, update: update)
       }
-      let (speech, segment) = try await model.prepareUtterances(entry: binding.entry, sampleRate: 16000, maxSamples: 960000)
+      guard let policy = binding.utterances, (8000...192000).contains(policy.sampleRate) else {
+        throw LabError("Select an 8–192 kHz utterance policy.")
+      }
+      let (speech, segment) = try await model.prepareUtterances(
+        entry: binding.entry, sampleRate: policy.sampleRate, maxSamples: min(960000, Int(policy.sampleRate) * 60))
       try await SpeechStream.input(audio, ready: ready, capacity: 192) { blocks, rate in
-        let source = CaptionSource(blocks: blocks, rate: rate)
+        let source = try ResampledPCM(blocks, from: UInt32(rate), to: policy.sampleRate)
         var committed = ""
         var stamps: [String] = []
         var compute = Duration.zero

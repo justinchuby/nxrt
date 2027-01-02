@@ -48,8 +48,8 @@ internal fun CaptionPlan.Companion.nano(selection: HubSelection, root: File) = C
 }
 
 internal suspend fun utteranceCaptions(owner: Model, entry: String?, source: Flow<FloatArray>,
-                                       timeline: (String) -> Unit, update: (String, String) -> Unit) {
-    owner.withUtterances(entry, sampleRate = 16000, maxSamples = 960000) { model, segment ->
+                                       rate: Int, timeline: (String) -> Unit, update: (String, String) -> Unit) {
+    owner.withUtterances(entry, sampleRate = rate, maxSamples = minOf(960000, rate * 60)) { model, segment ->
         var stamps = emptyList<String>()
         var committed = ""
         var compute = Duration.ZERO

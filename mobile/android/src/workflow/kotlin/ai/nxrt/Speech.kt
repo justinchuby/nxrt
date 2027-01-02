@@ -307,3 +307,35 @@ internal fun tokenFlow(live: () -> Long, prompt: String, key: String, maxPromptT
         }
     }
 }
+
+/** Each collection converts one ordered mono PCM stream. Only normal EOF drains the filter. */
+fun Flow<FloatArray>.resampledPCM(inputRate: Int, outputRate: Int): Flow<FloatArray> {
+    require(inputRate in 8000..192000 && outputRate in 8000..192000) {
+        "Choose PCM rates from 8000 to 192000 Hz."
+    }
+    return flow {
+        val handle = if (inputRate == outputRate) 0L else nativeBinding(ResamplerNative).open(inputRate, outputRate)
+        try {
+            this@resampledPCM.collect { block ->
+                currentCoroutineContext().ensureActive()
+                if (block.isNotEmpty()) {
+                    val pcm = if (handle == 0L) block else ResamplerNative.convert(handle, block)
+                    if (pcm.isNotEmpty()) emit(pcm)
+                }
+            }
+            if (handle != 0L) {
+                currentCoroutineContext().ensureActive()
+                val tail = ResamplerNative.convert(handle, null)
+                if (tail.isNotEmpty()) emit(tail)
+            }
+        } finally {
+            if (handle != 0L) ResamplerNative.close(handle)
+        }
+    }
+}
+
+internal object ResamplerNative {
+    external fun open(inputRate: Int, outputRate: Int): Long
+    external fun convert(handle: Long, block: FloatArray?): FloatArray
+    external fun close(handle: Long)
+}

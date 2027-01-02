@@ -809,3 +809,68 @@ extension TensorModel {
     }, body)
   }
 }
+
+/// Converts ordered mono PCM blocks with continuous filter history. Each
+/// iterator has its own clock. Only normal EOF drains the filter tail.
+public struct ResampledPCM<Source: AsyncSequence & Sendable>: AsyncSequence, Sendable
+where Source.Element == [Float] {
+  public typealias Element = [Float]
+  private let source: Source
+  private let inputRate, outputRate: UInt32
+
+  public init(_ source: Source, from inputRate: UInt32, to outputRate: UInt32) throws {
+    guard (8000...192000).contains(inputRate), (8000...192000).contains(outputRate) else {
+      throw NXRTError("Choose PCM rates from 8000 to 192000 Hz.")
+    }
+    self.source = source
+    self.inputRate = inputRate
+    self.outputRate = outputRate
+  }
+
+  public func makeAsyncIterator() -> Iterator {
+    Iterator(source.makeAsyncIterator(), inputRate, outputRate)
+  }
+
+  public final class Iterator: AsyncIteratorProtocol {
+    private var input: Source.AsyncIterator
+    private let inputRate, outputRate: UInt32
+    private var handle: OpaquePointer?
+    private var ended = false
+
+    fileprivate init(_ input: Source.AsyncIterator, _ inputRate: UInt32, _ outputRate: UInt32) {
+      self.input = input
+      self.inputRate = inputRate
+      self.outputRate = outputRate
+    }
+
+    deinit { nxrt_release_resampler(handle) }
+
+    public func next() async throws -> [Float]? {
+      guard !ended else { return nil }
+      do {
+        while !ended {
+          try Task.checkCancellation()
+          let block = try await input.next()
+          try Task.checkCancellation()
+          if block?.isEmpty == true { continue }
+          ended = block == nil
+          if inputRate == outputRate { return block }
+          if handle == nil {
+            try check(nxrt_create_resampler(inputRate, outputRate, &handle), "Opening PCM converter")
+          }
+          var samples: UnsafePointer<Float>?
+          var count = 0
+          try (block ?? []).withUnsafeBufferPointer { buffer in
+            try check(nxrt_resample_pcm(handle, buffer.baseAddress, buffer.count, &samples, &count),
+                      "Converting PCM")
+          }
+          if count > 0 { return Array(UnsafeBufferPointer(start: samples, count: count)) }
+        }
+        return nil
+      } catch {
+        ended = true
+        throw error
+      }
+    }
+  }
+}

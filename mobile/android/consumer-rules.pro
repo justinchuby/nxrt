@@ -25,4 +25,5 @@
 -keep class ai.nxrt.WorkflowNative { native <methods>; }
 -keep class ai.nxrt.ModelNative { native <methods>; }
 -keep class ai.nxrt.StreamNative { native <methods>; }
+-keep class ai.nxrt.ResamplerNative { native <methods>; }
 -keep class ai.nxrt.UtteranceNative { native <methods>; }
