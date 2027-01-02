@@ -16,7 +16,9 @@ tests=(
 case "${3:-baseline}" in
     baseline) ;;
     extended)
-        tests+=(strict_multi_row_attention_append strict_dynamic_half_attention
+        tests+=(attention_precision::multi_row_append_fp32
+                attention_precision::multi_row_append_fp16 attention_precision::multi_row_append_bf16
+                attention_precision::dynamic_fp16 attention_precision::dynamic_bf16
                 strict_packed_spatial_convolutions strict_causal_conv_with_state strict_session)
         ;;
     *) echo "Choose baseline or extended coverage." >&2; exit 2 ;;
@@ -46,6 +48,14 @@ remote=$("${device[@]}" shell mktemp -d /data/local/tmp/nxrt-drift.XXXXXXXX | tr
 trap '"${device[@]}" shell rm -rf "$remote"' EXIT
 "${device[@]}" push "${files[@]}" "$remote/"
 "${device[@]}" shell chmod 755 "$remote/strict_session"
+# A stale test artifact should fail before reporting any backend coverage.
+inventory=$("${device[@]}" shell "cd $remote && LD_LIBRARY_PATH=$remote timeout 30 ./strict_session --ignored --list" | tr -d '\r')
+for test in "${tests[@]}"; do
+    if ! grep -Fxq "$test: test" <<<"$inventory"; then
+        echo "Missing strict test $test. Rebuild the Android test binary from this revision." >&2
+        exit 1
+    fi
+done
 failed=()
 for test in "${tests[@]}"; do
     echo "Running $backend $test"
