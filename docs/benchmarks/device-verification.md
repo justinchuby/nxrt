@@ -1736,3 +1736,48 @@ The Non-thinking workload still favors ordinary decoding at this cap.
 The comparison covers one prompt per profile. At 189.88 tok/s the
 95 tokens after first publication take about 500 ms. Reaching 200
 requires saving another 25 ms in this interval.
+
+### Filter sparse channel scatter indices across a subgroup
+
+Use the [history comparison](qwen4-history.csv) CLI at 9a45ce233 and
+the same M5 Ultra Metal backend. The leading presence penalty scatters
+flags into a vocabulary-sized count tensor. In the three-row verifier,
+259 shared indices address 248,320 channels per row. The old shader read
+all 259 indices for every four channels.
+
+When FP32 rows consist of complete 128-channel tiles and the device
+supports 32-lane subgroups, each lane can check one index for the
+whole tile. Start at 32 indices and limit the update length to one
+eighth of the channel count. Each matching lane contributes a distinct
+bit. Visit the bits from low to high to preserve the original order
+for duplicate updates. Each lane still owns its four output channels.
+Invalid indices participate in the error reduction without writing a
+value. Shared indices still use separate update rows.
+
+For a diagnostic, use eight generated tokens, Non-thinking seed 42,
+cap two, loop two and Metal timing. In the profiling backend, submit
+dispatches 336 through 405 individually in graphs over 1,000 nodes.
+Use groups of 112 outside that window. Check shader source and serial
+order at dispatch 362 of 1,427 and 385 of 1,450. Drop two warmups
+per graph. Across 48 calls the scatter GPU median fell from 116 to
+31 µs and p95 from 135 to 35 µs. Individual submissions add overhead.
+
+Disable tracing for throughput. Use 96 tokens, seeds 42–53 and the
+recommended chat settings. Compare the preceding CLI runs and a
+second control with the original plugin, running ordinary then MTP
+after the updated plugin ran MTP then ordinary. Each cell is the
+median of 12 warm Function samples.
+
+| Non-thinking | Original tok/s | Updated tok/s | Repeat control tok/s | Paired wins vs repeat | Median paired total saving vs repeat |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Ordinary | 144.50 | 145.33 | 145.10 | 8/12 | 0.95 ms |
+| MTP cap three | 135.94 | 137.21 | 136.72 | 11/12 | 4.36 ms |
+
+After expanding test coverage and editing shader comments, the final
+MTP run reached 137.74 tok/s for Non-thinking (109.75 ms to first
+publication, 798.71 ms total). It beat the repeat control on 12/12
+seeds. Thinking reached 151.88 tok/s versus the earlier 150.65, but
+does not use this presence penalty. Treat that difference as evidence
+of run variability. The end-to-end effect is small and Non-thinking
+still favors ordinary decoding. All matched comparisons reproduced
+IDs, publication boundaries and acceptance statistics.

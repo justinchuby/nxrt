@@ -453,7 +453,7 @@ MAIN_FUNCTION($0) {{
     // If a four-word invocation cannot straddle that axis, only the first
     // position needs to materialize its flags.
     let (status_words, write_status) = if channel_scatter {
-        // Only the first slice writes status. Each slice validates all updates.
+        // Only the first slice writes status. Its group checks every index.
         (
             output_count / extent * 4,
             format!(
@@ -502,7 +502,17 @@ MAIN_FUNCTION($0) {{
             checked_index.replace("element * 2", "index_element * 2"),
         )
     };
-    let source = if channel_scatter {
+    // Each complete subgroup covers 128 channels in one row. For sparse
+    // updates, skip entire chunks with no destinations in that interval.
+    let cooperative = channel_scatter
+        && extent % 128 == 0
+        && gx % 32 == 0
+        && length >= 32
+        && length <= extent / 8
+        && graph.supports_subgroup_32()?;
+    let source = if cooperative {
+        SCATTER_CHANNELS_COOPERATIVE
+    } else if channel_scatter {
         SCATTER_CHANNELS
     } else {
         SCATTER_CHECKED
@@ -548,7 +558,7 @@ MAIN_FUNCTION($0) {{
             ],
             &outputs,
             Some(grid.map(|n| n as u32)),
-            None,
+            cooperative.then_some([32, 1, 1]),
         )
     }?;
     let result = graph.reshape(&values[0], output.shape())?;
@@ -1099,6 +1109,53 @@ MAIN_FUNCTION($0) {
       UPDATE_VALUE
     }
   }
+  args.output.Write(result, 0, 0, slice);
+  WRITE_STATUS
+}
+"#;
+
+// One lane checks each signed index. Each matching lane contributes a
+// distinct bit. Visiting set bits from low to high preserves update order,
+// including duplicate destinations across consecutive chunks.
+const SCATTER_CHANNELS_COOPERATIVE: &str = r#"
+MAIN_FUNCTION($0) {
+  int gx = ucl::GetGlobalId<0>();
+  int gy = ucl::GetGlobalId<1>();
+  int slice = (ucl::GetGlobalId<2>() * GRID_Y + gy) * GRID_X + gx;
+  if (slice >= args.output.Slices()) return;
+  int tid = ucl::GetLocalId<0>();
+  float4 result = args.data.Read(0, 0, slice);
+  float4 failed = ucl::Init<float4>(0.0f);
+  int base = (slice * 4 / AXIS_EXTENT) * AXIS_LENGTH;
+  int target = slice * 4 % AXIS_EXTENT;
+  int tile = target - tid * 4;
+  for (int start = 0; start < AXIS_LENGTH; start += 32) {
+    int i = start + tid;
+    int dest = -1;
+    if (i < AXIS_LENGTH) {
+      int element = base + i;
+      (void)element;  // A shared index row uses i directly.
+      int lane = 0;
+      // Decoding an invalid index continues the inner loop. Keep that lane in the vote
+      // with dest = -1 so all 32 lanes participate.
+      do {
+        READ_INDEX
+        dest = selected;
+      } while (false);
+    }
+    uint mask = simd_sum(dest >= tile && dest < tile + 128 ? 1u << tid : 0u);
+    while (mask != 0u) {
+      uint owner = ctz(mask);
+      int selected = simd_broadcast(dest, owner);
+      if (selected >= target && selected < target + 4) {
+        int lane = selected - target;
+        int element = base + start + int(owner);
+        UPDATE_VALUE
+      }
+      mask &= mask - 1u;
+    }
+  }
+  failed.x = simd_max(failed.x);
   args.output.Write(result, 0, 0, slice);
   WRITE_STATUS
 }
