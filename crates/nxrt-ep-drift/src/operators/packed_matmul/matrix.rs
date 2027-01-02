@@ -1,5 +1,91 @@
 use super::*;
 
+/// Each split subgroup stores one float4 per row before reduction.
+/// A single subgroup needs no shared memory. All split counts are powers of two.
+fn split_groups(
+    rows: usize,
+    mut groups: usize,
+    bytes: u32,
+    supports: impl Fn(u32) -> Result<bool>,
+) -> Result<usize> {
+    if groups == 1 {
+        return Ok(1);
+    }
+    let capacity = bytes as usize / 16 / rows;
+    while groups > 1 {
+        if groups <= capacity && supports(groups as u32 * 32)? {
+            break;
+        }
+        groups /= 2;
+    }
+    Ok(groups)
+}
+
+fn half_split(rows: usize, slices: usize, vec8: usize) -> usize {
+    let (width_limit, minimum_depth, four_limit) = match rows {
+        1 => (512, 64, 127),
+        _ => (256, 32, 128),
+    };
+    if slices >= width_limit || vec8 < minimum_depth {
+        1
+    } else if slices < 128 && vec8 >= 256 {
+        8
+    } else if slices <= four_limit && vec8 >= 128 {
+        4
+    } else {
+        2
+    }
+}
+
+fn q8_split(rows: usize, slices: usize, blocks: usize) -> usize {
+    // Multiple row tiles or wide outputs already expose independent work.
+    if projection_rows(rows).1 > 1
+        || slices > 512
+        || blocks < 32
+        || (rows == 1 && slices == 512 && blocks < 128)
+    {
+        1
+    } else if slices < 128 && blocks >= 256 {
+        8
+    } else if blocks >= 128 && (rows > 1 || slices <= 128) {
+        4
+    } else {
+        2
+    }
+}
+
+#[test]
+fn split_groups_fit_partial_storage_and_threads() -> Result<()> {
+    assert_eq!(split_groups(1, 8, 127, |_| Ok(true))?, 4);
+    assert_eq!(split_groups(1, 8, 128, |_| Ok(true))?, 8);
+    let pick = |bytes, limit| split_groups(3, 8, bytes, |n| Ok(n <= limit));
+    for groups in [2, 4, 8] {
+        let bytes = 3 * 16 * groups;
+        assert_eq!(pick(bytes, 256)?, groups as usize);
+        assert_eq!(pick(bytes - 1, 256)?, groups as usize / 2);
+        assert_eq!(pick(bytes, groups * 32 - 1)?, groups as usize / 2);
+    }
+    assert_eq!(pick(0, 256)?, 1);
+    Ok(())
+}
+
+#[test]
+fn projection_split_respects_width_and_tile_boundaries() {
+    assert_eq!(q8_split(1, 512, 127), 1);
+    assert_eq!(q8_split(1, 512, 128), 2);
+    assert_eq!(q8_split(1, 128, 128), 4);
+    assert_eq!(q8_split(1, 129, 128), 2);
+    assert_eq!(q8_split(2, 512, 128), 4);
+    assert_eq!(q8_split(1, 513, 128), 1);
+    assert_eq!(q8_split(1, 127, 256), 8);
+    assert_eq!(q8_split(4, 512, 127), 2);
+    assert_eq!(q8_split(5, 512, 128), 1);
+    assert_eq!(half_split(1, 128, 128), 2);
+    assert_eq!(half_split(2, 128, 128), 4);
+    assert_eq!(half_split(1, 256, 64), 2);
+    assert_eq!(half_split(2, 256, 64), 1);
+}
+
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn emit_graph(
     builder: &mut crate::drift::builder::Builder,
@@ -198,17 +284,12 @@ pub(crate) fn emit_matrix(
                 // reading x once and loading 16-byte (8-element) weight vectors.
                 let slices = columns.div_ceil(4);
                 let vec8 = depth / 8;
-                let sg_per_slice = if slices >= 512 || vec8 < 64 {
-                    1usize
-                } else if slices < 128 && vec8 >= 256 && builder.supports_x_workgroup(256)? {
-                    8
-                } else if slices < 128 && vec8 >= 128 && builder.supports_x_workgroup(128)? {
-                    4
-                } else if builder.supports_x_workgroup(64)? {
-                    2
-                } else {
-                    1
-                };
+                let sg_per_slice = split_groups(
+                    1,
+                    half_split(rows, slices, vec8),
+                    builder.max_workgroup_bytes()?,
+                    |threads| builder.supports_x_workgroup(threads),
+                )?;
                 let (launch, group, source) = if sg_per_slice == 1 {
                     let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
                         4usize
@@ -281,10 +362,9 @@ pub(crate) fn emit_matrix(
                 // load across all `rows` tokens, with K-split for narrow matrices.
                 let slices = columns.div_ceil(4);
                 let vec8 = depth / 8;
-                let sg_per_slice = half_row_groups(
+                let sg_per_slice = split_groups(
                     rows,
-                    slices,
-                    vec8,
+                    half_split(rows, slices, vec8),
                     builder.max_workgroup_bytes()?,
                     |threads| builder.supports_x_workgroup(threads),
                 )?;
@@ -667,17 +747,12 @@ pub(crate) fn emit_matrix(
         // With one row tile, splitting deep dots keeps more subgroups
         // busy on medium-width outputs. Wider outputs and multiple row
         // tiles already expose independent work without a shared reduction.
-        let sg_per_slice = if row_tiles > 1 || slices > 512 || blocks < 32 {
-            1usize
-        } else if slices < 128 && blocks >= 256 && builder.supports_x_workgroup(256)? {
-            8
-        } else if blocks >= 128 && builder.supports_x_workgroup(128)? {
-            4
-        } else if builder.supports_x_workgroup(64)? {
-            2
-        } else {
-            1
-        };
+        let sg_per_slice = split_groups(
+            rows,
+            q8_split(rows, slices, blocks),
+            builder.max_workgroup_bytes()?,
+            |threads| builder.supports_x_workgroup(threads),
+        )?;
         let (grid, group, source) = if sg_per_slice == 1 {
             let sg_per_wg = if slices >= 4 && builder.supports_x_workgroup(128)? {
                 4usize
@@ -725,19 +800,14 @@ pub(crate) fn emit_matrix(
     if subgroup && blocks > BLOCKS_PER_PARTIAL {
         // Each 32-lane simdgroup computes four output columns (one float4 slice)
         // in lockstep, reusing x across all four columns and loading Q8_0 weights
-        // with packed_char4. Split K across 2 or 4 simdgroups when slices are few.
+        // with packed_char4. Share K across subgroups for deep, narrow dots.
         let slices = columns.div_ceil(4);
-        let sg_per_slice = if slices > 512 || blocks < 32 || (slices == 512 && blocks < 128) {
-            1usize
-        } else if slices < 128 && blocks >= 256 && builder.supports_x_workgroup(256)? {
-            8
-        } else if slices <= 128 && blocks >= 128 && builder.supports_x_workgroup(128)? {
-            4
-        } else if builder.supports_x_workgroup(64)? {
-            2
-        } else {
-            1
-        };
+        let sg_per_slice = split_groups(
+            1,
+            q8_split(1, slices, blocks),
+            builder.max_workgroup_bytes()?,
+            |threads| builder.supports_x_workgroup(threads),
+        )?;
         let read_x_pair = if let Some([groups, channels, head_width]) = head_view {
             let head_slices = head_width / 4;
             format!(
