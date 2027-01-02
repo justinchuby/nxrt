@@ -372,6 +372,23 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testAmbiguousCaptions() async throws {
+    let path = URL.cachesDirectory.appendingPathComponent("multiple.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the multiple caption fixture.")
+    let host = try ConcurrencyLimiter(limit: 1)
+    try await Model.withInspected(path, maxLoadBytes: 1024 * 1024 * 1024, admission: host) { model in
+      do {
+        _ = try await model.prepareUtterances(sampleRate: 16000, maxSamples: 960000)
+        XCTFail("Choose a caption binding explicitly when multiple entries match.")
+      } catch {
+        XCTAssertTrue(error.localizedDescription.contains("2 utterance interfaces"), error.localizedDescription)
+      }
+      // The failed choice leaves the inspection usable.
+      _ = try await model.prepareUtterances(entry: "alternate", sampleRate: 16000, maxSamples: 960000)
+    }
+  }
+
+  @MainActor
   func testNamedSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("paired.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the paired fixture in the simulator app cache.")
@@ -381,6 +398,15 @@ final class DownloadTests: XCTestCase {
     XCTAssertNil(model.speech)
     let policy = try XCTUnwrap(model.descriptors.first { $0.entry == "live" }?.utterances)
     XCTAssertEqual(policy.recognizer, "listen")
+    XCTAssertNil(policy.requiredSamples(in: model.descriptors.filter { $0.entry != "listen" }))
+    XCTAssertEqual(policy.requiredSamples(in: model.descriptors),
+                   model.descriptors.first { $0.entry == "listen" }?.speech?.windowSamples)
+    do {
+      _ = try await model.prepareUtterances(entry: "missing", sampleRate: 16000, maxSamples: 960000)
+      XCTFail("An explicit missing binding must never select a different interface.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("missing"), error.localizedDescription)
+    }
     do {
       _ = try await model.prepareUtterances(entry: "live", sampleRate: 16000, maxSamples: 240000)
       XCTFail("The utterance fits, but the recognizer window exceeds the host limit.")
@@ -410,7 +436,7 @@ final class DownloadTests: XCTestCase {
                                                   limit: limit, language: "en", timing: true)
     XCTAssertTrue(text.localizedCaseInsensitiveContains("brother") && text.contains(" s]"), text)
     let inspected = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
-    let (speech, segment) = try await inspected.prepareUtterances(entry: "live", sampleRate: 16000, maxSamples: 960000)
+    let (speech, segment) = try await inspected.prepareUtterances(sampleRate: 16000, maxSamples: 960000)
     let samples = try Speech.waveform(audio).floats()
     let blocks = AsyncStream<[Float]> { stream in
       for i in stride(from: 0, to: samples.count, by: 417) {

@@ -1115,11 +1115,11 @@ struct Models: View {
         }
         if let policy = item.utterances, let name = item.entry {
           DisclosureGroup("Live transcription · " + name) {
-            if policy.sampleRate == 16000 && policy.maximumSamples <= 960000 {
+            if policy.sampleRate == 16000, let required = policy.requiredSamples(in: check.workflows), required <= 960000 {
               CaptionLab(plan: .segmented({ try await entry.open() }, name, Int(modelLimit)), admission: admission,
                          start: { useModel(entry, $0) }, control: $speechControl)
             } else {
-              Text("Live transcription requires 16 kHz audio and clips up to 60 seconds.")
+              Text("Live transcription requires a paired 16 kHz recognizer with both clip and recognition windows up to 60 seconds.")
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }

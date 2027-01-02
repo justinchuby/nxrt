@@ -732,6 +732,12 @@ Select `DownloadTests/testNamedSpeech` or `PlaygroundTest#namedSpeech` with
 `-e paired true` on Android. The fixture shares weights between two interfaces
 with different mode defaults. The tests reject a missing entry, select
 `listen` and compare the text and timestamps from WAV and stream inputs.
+For the ambiguity check, add `--multiple` to the fixture command and use
+`multiple.nxrtpackage` as the output. Copy it to the app cache and run
+`DownloadTests/testAmbiguousCaptions` or `PlaygroundTest#ambiguousCaptions`
+with `-e multiple true` on Android. The SDK must reject an implicit choice
+and accept an explicit retry on the same inspection.
+
 For the corresponding UI tests, stage the same file like the
 [voice fixture](#synthesize-a-sentence) with title `00 Paired fixture`.
 Run `testPairedEntry` on iOS or `PlaygroundTest#pairedEntry` with
@@ -831,15 +837,21 @@ bounds during inspection. Each binding names its own recognizer even if
 several share weights. An unavailable optional binding leaves the separate
 speech interface usable.
 
-Select a descriptor with `utterances` and pass its public name to the SDK.
+Omit `entry` when exactly one inspected descriptor offers `utterances`.
+With several bindings, pass the chosen descriptor's public name as `entry`.
+An unknown name fails even when a single binding is available. Count
+utterance bindings independently of the number of speech recognizers.
 For example, the [paired test package](#stream-paired-speech) has a `live`
 interface targeting `listen`. Both examples assume contiguous 16 kHz mono
 PCM. The host budget must cover the recognizer window, which can be larger
-than the longest utterance. The SDK checks this before preparing weights.
+than the longest utterance. Check `policy.requiredSamples(in: model.descriptors)`
+in Swift or `policy.requiredSamples(model.descriptors)` in Kotlin before
+offering capture. A missing result means the paired recognizer is unavailable.
+The SDK repeats this check before preparing weights.
 
 ```swift
 let (speech, stream) = try await model.prepareUtterances(
-  entry: "live", sampleRate: 16000, maxSamples: 960000)
+  sampleRate: 16000, maxSamples: 960000)
 try await stream.transcribe(blocks, with: speech) { update in
   display(update.start, update.window.transcript, update.final)
 }
@@ -847,7 +859,7 @@ try await stream.transcribe(blocks, with: speech) { update in
 
 ```kotlin
 Model.withInspected(path, maxLoadBytes = limit) { model ->
-    model.withUtterances("live", 16000, 960000) { speech, stream ->
+    model.withUtterances(sampleRate = 16000, maxSamples = 960000) { speech, stream ->
         stream.transcribe(blocks, speech) { update ->
             display(update.start, update.window.transcript, update.final)
         }

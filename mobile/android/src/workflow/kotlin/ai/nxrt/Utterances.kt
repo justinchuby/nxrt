@@ -12,20 +12,28 @@ class UtteranceCapability internal constructor(val recognizer: String, segments:
     val sampleRate = segments.getInt("sample_rate")
     val maximumSamples = segments.getInt("maximum_samples")
     private val policy = segments.toString().toByteArray()
+    /** Minimum budget for both windows, or null without a matching recognizer in this inspection. */
+    fun requiredSamples(descriptors: List<Model.Descriptor>): Int? {
+        val profile = descriptors.singleOrNull { it.entry == recognizer && it.speech != null }?.speech ?: return null
+        return if (profile.sampleRate == sampleRate) maxOf(maximumSamples, profile.windowSamples) else null
+    }
+
     fun open(sampleRate: Int, maxSamples: Int) = Utterances(policy, sampleRate, maxSamples)
 }
 
-/** Prepare the declared recognizer on this model worker and scope the segmenter to the call. */
-suspend fun <T> Model.withUtterances(entry: String, sampleRate: Int, maxSamples: Int,
+/** Omit entry only when inspection exposes exactly one utterance binding. */
+suspend fun <T> Model.withUtterances(entry: String? = null, sampleRate: Int, maxSamples: Int,
                                      block: suspend (SpeechModel, Utterances) -> T): T {
-    val binding = requireNotNull(descriptors.singleOrNull { it.entry == entry && it.utterances != null }?.utterances) {
-        "Utterance interface $entry is unavailable. Inspect the package and choose a supported entry."
+    val candidates = descriptors.filter { it.utterances != null && (entry == null || it.entry == entry) }
+    val binding = requireNotNull(candidates.singleOrNull()?.utterances) {
+        if (entry == null) "Found ${candidates.size} utterance interfaces. Inspect the package and specify one supported entry."
+        else "Utterance interface $entry is unavailable or ambiguous. Inspect the package and choose a supported entry."
     }
-    val profile = requireNotNull(descriptors.singleOrNull { it.entry == binding.recognizer && it.speech != null }?.speech) {
-        "Inspect the package and enable the speech recognizer for $entry."
+    val required = requireNotNull(binding.requiredSamples(descriptors)) {
+        "Enable the paired speech recognizer ${binding.recognizer} at ${binding.sampleRate} Hz."
     }
-    require(profile.windowSamples <= maxSamples) {
-        "Speech window requires ${profile.windowSamples} samples. Raise maxSamples or choose a shorter window."
+    require(required <= maxSamples) {
+        "Speech and utterance windows require $required samples. Raise maxSamples or choose a shorter window."
     }
     return binding.open(sampleRate, maxSamples).use { segmenter ->
         block(prepareSpeech(binding.recognizer), segmenter)
