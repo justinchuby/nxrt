@@ -4,7 +4,13 @@ use super::*;
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_v5_stream_tail_preserves_shared_projection() -> anyhow::Result<()> {
     let device = metal_device()?;
-    for (rows, count) in [(1, 2), (2, 4), (3, 4), (4, 4), (5, 4)] {
+    let mut limited = device.api().clone();
+    limited.test_workgroup_limit = 0;
+    let constrained = Device::open_device(limited, 0)?;
+    for streams in [2, 4] {
+        check_stream_projection(&constrained, 1, streams)?;
+    }
+    for (rows, count) in [(1, 2), (1, 4), (2, 4), (3, 4), (4, 4), (5, 4)] {
         check_stream_projection(&device, rows, count)?;
     }
     Ok(())
@@ -105,10 +111,15 @@ fn stream_projection_graph(
     (graph, projected)
 }
 
-fn sliced_tail(rows: usize, swish: bool, width: usize) -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
+fn sliced_tail(
+    rows: usize,
+    swish: bool,
+    width: usize,
+    dtype: nxrt_ir::DataType,
+) -> (nxrt_ir::Graph, nxrt_ir::ValueId) {
     use crate::drift::graph::stream_calls::{Slices, UpdatePorts};
     use nxrt_ir::{DataType, static_shape};
-    let (mut graph, _) = stream_projection_graph(rows, 4, DataType::BFloat16);
+    let (mut graph, _) = stream_projection_graph(rows, 4, dtype);
     graph.set_opset_import(crate::drift::DRIFT_DOMAIN, 1);
     let normalized = graph.remove_input(0);
     let original = graph.inputs()[1];
@@ -145,12 +156,12 @@ fn sliced_tail(rows: usize, swish: bool, width: usize) -> (nxrt_ir::Graph, nxrt_
 
 #[test]
 fn stream_slices_redirect_only_private_exact_rows() -> anyhow::Result<()> {
-    for rows in [2, 3, 4] {
-        let (mut graph, gate) = sliced_tail(rows, true, 260);
+    for rows in [1, 2, 3, 4] {
+        let (mut graph, gate) = sliced_tail(rows, true, 260, nxrt_ir::DataType::BFloat16);
         assert_eq!(prologue_ports(&graph)?, [(3, 1), (3, 1)]);
         graph.add_output(gate);
         assert_eq!(prologue_ports(&graph)?.len(), 3);
-        let (padded, _) = sliced_tail(rows, true, 264);
+        let (padded, _) = sliced_tail(rows, true, 264, nxrt_ir::DataType::BFloat16);
         assert_eq!(prologue_ports(&padded)?.len(), 3);
     }
     Ok(())
@@ -160,25 +171,63 @@ fn stream_slices_redirect_only_private_exact_rows() -> anyhow::Result<()> {
 #[ignore = "requires the primitive Drift Metal backend"]
 fn metal_stream_slices_follow_each_projection_row() -> anyhow::Result<()> {
     let device = metal_device()?;
-    for rows in [2, 3, 4] {
-        for swish in [false, true] {
-            let (mut graph, gate) = sliced_tail(rows, swish, 260);
+    for rows in [1, 2, 3, 4] {
+        use nxrt_ir::DataType;
+        for (swish, dtype) in [
+            (false, DataType::BFloat16),
+            (true, DataType::BFloat16),
+            (true, DataType::Uint8),
+            (true, DataType::Float16),
+        ] {
+            let (mut graph, gate) = sliced_tail(rows, swish, 260, dtype);
             let fused = crate::drift::graph::compile(&device, &graph)?;
+            let mut limited = device.api().clone();
+            limited.test_workgroup_limit = rows as u32 * 64;
+            let restricted = Device::open_device(limited, 0)?;
+            let uncached = crate::drift::graph::compile(&restricted, &graph)?;
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let saved = graph.clone();
             graph.add_output(gate);
             let reference = crate::drift::graph::compile(&device, &graph)?;
-            let weight = u32::from(half::bf16::from_f32(1.0 / 256.0).to_bits());
+            let weights = stream_weights(16, dtype)
+                .chunks_exact(4)
+                .map(|v| f32::from_le_bytes(v.try_into().unwrap()))
+                .collect();
             let mut values = vec![
-                vec![f32::from_bits(weight | weight << 16); 16 * 128],
+                weights,
                 (0..rows * 16).map(|i| (i % 11) as f32 - 4.).collect(),
                 (0..rows * 260).map(|i| (i as f32 - 350.) / 50.).collect(),
                 vec![f32::NAN; rows * 16],
                 vec![f32::NAN; rows * 16],
                 vec![f32::NAN; rows * 4],
             ];
-            host_run(&fused, &mut values, &[0, 1, 2], &[3])?;
             host_run(&reference, &mut values, &[0, 1, 2], &[4, 5])?;
-            for (actual, expected) in values[3].iter().zip(&values[4]) {
-                assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+            #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+            let fallback = {
+                let saved = crate::drift::graph::replay::planned_with_inputs(
+                    saved,
+                    "StreamTail",
+                    &[
+                        &float_bytes(&values[0]),
+                        &float_bytes(&values[1]),
+                        &float_bytes(&values[2]),
+                    ],
+                )?;
+                let mut minimal = device.api().clone();
+                minimal.test_workgroup_limit = 0;
+                crate::drift::graph::compile(&Device::open_device(minimal, 0)?, &saved)?
+            };
+            for exe in [
+                &fused,
+                &uncached,
+                #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
+                &fallback,
+            ] {
+                values[3].fill(f32::NAN);
+                host_run(exe, &mut values, &[0, 1, 2], &[3])?;
+                for (actual, expected) in values[3].iter().zip(&values[4]) {
+                    assert!((actual - expected).abs() < 1e-5, "{actual} != {expected}");
+                }
             }
         }
     }
@@ -204,6 +253,66 @@ fn tiled_projection_checks_workgroup_limits() -> anyhow::Result<()> {
     Ok(())
 }
 
+#[test]
+fn single_row_projection_checks_scratch() -> anyhow::Result<()> {
+    use nxrt_ir::{DataType, NodeId};
+    for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
+        for streams in [2, 4] {
+            let (graph, _) = stream_projection_graph(1, streams, dtype);
+            let session = nxrt_ir::pattern::MatchSession::new(&graph)?;
+            let (tail, _) = crate::drift::stream_writeback::projection_tail(
+                &graph,
+                &session,
+                graph.node(NodeId(4)),
+            )
+            .expect("eligible stream tail");
+            let fits = |threads, bytes| {
+                tail.supports(&mldrift_sys::v5::NxrtDriftDeviceInfo {
+                    max_threads_per_group: threads,
+                    max_group_size: [threads, 1, 1],
+                    max_workgroup_bytes: bytes,
+                    capabilities: u64::from(mldrift_sys::v5::NXRT_DRIFT_FFI_SUBGROUP_32),
+                    subgroup_width: 32,
+                    max_buffer_arguments: 31,
+                })
+            };
+            assert!(fits(128, 64));
+            if streams == 4 && dtype != DataType::Uint8 {
+                assert!(fits(32, 0));
+                assert!(!fits(31, 64));
+            } else if streams == 2 && dtype == DataType::Uint8 {
+                assert!(fits(128, 32));
+                assert!(!fits(128, 31));
+            } else {
+                assert!(!fits(128, 63));
+            }
+        }
+    }
+    Ok(())
+}
+
+fn stream_weights(columns: usize, dtype: nxrt_ir::DataType) -> Vec<u8> {
+    use nxrt_ir::DataType;
+    let q8 = dtype == DataType::Uint8;
+    (0..columns)
+        .flat_map(|column| {
+            let w = (column as f32 - 3.0) / 256.0;
+            if q8 {
+                let mut block = [(column as i8 - 3) as u8; 34];
+                block[..2]
+                    .copy_from_slice(&half::f16::from_f32(1.0 / 256.0).to_bits().to_le_bytes());
+                return block.repeat(8);
+            }
+            let bits = if dtype == DataType::BFloat16 {
+                half::bf16::from_f32(w).to_bits()
+            } else {
+                half::f16::from_f32(w).to_bits()
+            };
+            bits.to_le_bytes().repeat(256)
+        })
+        .collect()
+}
+
 fn check_stream_projection(device: &Device, rows: usize, count: usize) -> anyhow::Result<()> {
     use nxrt_ir::{DataType, NodeId};
     let columns = count * 4;
@@ -215,24 +324,7 @@ fn check_stream_projection(device: &Device, rows: usize, count: usize) -> anyhow
     let residual = shared(device, &stream_values)?;
     for dtype in [DataType::BFloat16, DataType::Float16, DataType::Uint8] {
         let (mut graph, projected) = stream_projection_graph(rows, count, dtype);
-        let q8 = dtype == DataType::Uint8;
-        let weights_bytes: Vec<u8> = (0..columns)
-            .flat_map(|column| {
-                let w = (column as f32 - 3.0) / 256.0;
-                if q8 {
-                    let mut block = [(column as i8 - 3) as u8; 34];
-                    block[..2]
-                        .copy_from_slice(&half::f16::from_f32(1.0 / 256.0).to_bits().to_le_bytes());
-                    return block.repeat(8);
-                }
-                let bits = if dtype == DataType::BFloat16 {
-                    half::bf16::from_f32(w).to_bits()
-                } else {
-                    half::f16::from_f32(w).to_bits()
-                };
-                bits.to_le_bytes().repeat(256)
-            })
-            .collect();
+        let weights_bytes = stream_weights(columns, dtype);
         let mut weights = device.allocate(weights_bytes.len(), true)?;
         weights.host_bytes()?.copy_from_slice(&weights_bytes);
         let mut y = device.allocate(16 * rows, true)?;

@@ -727,7 +727,12 @@ fn metal_v5_whole_graph_causal_conv_state_stays_on_device() -> anyhow::Result<()
         let mut graph = graph;
         for publish in [false, true] {
             let ports = if publish {
-                graph.add_output(state);
+                // Reload assigns fresh value IDs. Publish the first convolution's
+                // state from this graph, even when the source IDs were compacted.
+                let first = graph.value(graph.outputs()[0]).producer().unwrap();
+                let middle = graph.node(first).outputs()[1].unwrap();
+                assert_ne!(middle, graph.outputs()[2]);
+                graph.add_output(middle);
                 &[4, 5, 6, 7][..]
             } else {
                 &[4, 5, 6][..]

@@ -91,7 +91,7 @@ impl Emitter<'_, '_> {
         tail: crate::drift::stream_writeback::ProjectionTail,
     ) -> Result<()> {
         let graph = self.revision.graph();
-        if !self.plan.subgroup || !tail.supports(self.device_info) {
+        if !self.plan.subgroup || !crate::drift::builder::supports_x(self.device_info, 32) {
             return Err(unsupported(
                 graph.node(id),
                 "unsupported stream projection geometry",
@@ -113,7 +113,14 @@ impl Emitter<'_, '_> {
         )?;
         let output = tensor(graph, tail.output)?;
         let value = tail
-            .emit(&mut self.builder, &x, &weights, &residual, output)
+            .emit(
+                &mut self.builder,
+                self.device_info,
+                &x,
+                &weights,
+                &residual,
+                output,
+            )
             .map_err(|error| unsupported(node, error))?;
         self.inputs.values.insert(tail.output, value);
         Ok(())
