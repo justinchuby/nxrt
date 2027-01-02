@@ -160,6 +160,27 @@ pub(super) fn zero_qsa_pooled_tail_in_place(
     Ok(())
 }
 
+/// A short FP32 channel fits in at most 16 bytes. Give the compiler fixed
+/// copy widths and row counts so it can interleave the rows in one pass.
+/// Use unaligned words to preserve all bit patterns without casting to f32.
+fn write_short_history<const H: usize, const N: usize>(
+    out: &mut [u8],
+    base: &[u8],
+    input: &[u8],
+    channels: usize,
+) {
+    let input = input.as_chunks::<4>().0;
+    let rows: [&[[u8; 4]]; N] = std::array::from_fn(|i| &input[i * channels..(i + 1) * channels]);
+    let dst = out.as_chunks_mut::<4>().0.as_chunks_mut::<H>().0;
+    let src = base.as_chunks::<4>().0.as_chunks::<H>().0;
+    for (ch, (dst, src)) in dst.iter_mut().zip(src).enumerate() {
+        dst[..H - N].copy_from_slice(&src[N..]);
+        for i in 0..N {
+            dst[H - N + i] = rows[i][ch];
+        }
+    }
+}
+
 /// Reconstruct the causal conv rolling history `[1, C, hist]` after committing
 /// `accepted_steps` (`1..=S`) tokens from `base_conv [1, C, hist]` and
 /// token-major `conv_in [1, S, C]`.
@@ -203,9 +224,31 @@ pub(super) fn conv_history_writer<'a>(
         if channels == 0 || hist == 0 {
             return Ok(());
         }
+        let first = accepted_steps.saturating_sub(hist);
+        let row_bytes = channels * 4;
+        let rows = &in_bytes[first * row_bytes..accepted_steps * row_bytes];
+        // Cover every nonempty prefix for channel records up to 16 bytes.
+        // Wider records keep the contiguous suffix and strided column loops.
+        type Writer = fn(&mut [u8], &[u8], &[u8], usize);
+        let short: Option<Writer> = match (hist, accepted_steps - first) {
+            (1, 1) => Some(write_short_history::<1, 1>),
+            (2, 1) => Some(write_short_history::<2, 1>),
+            (2, 2) => Some(write_short_history::<2, 2>),
+            (3, 1) => Some(write_short_history::<3, 1>),
+            (3, 2) => Some(write_short_history::<3, 2>),
+            (3, 3) => Some(write_short_history::<3, 3>),
+            (4, 1) => Some(write_short_history::<4, 1>),
+            (4, 2) => Some(write_short_history::<4, 2>),
+            (4, 3) => Some(write_short_history::<4, 3>),
+            (4, 4) => Some(write_short_history::<4, 4>),
+            _ => None,
+        };
+        if let Some(write) = short {
+            write(out, base_bytes, rows, channels);
+            return Ok(());
+        }
         let history_bytes = hist * 4;
         let retained = hist.saturating_sub(accepted_steps) * 4;
-        let first = accepted_steps.saturating_sub(hist);
         // Retain the suffix of each channel, then transpose just the accepted
         // input rows into the remaining columns of the destination.
         if retained != 0 {
@@ -216,11 +259,7 @@ pub(super) fn conv_history_writer<'a>(
                 dst[..retained].copy_from_slice(&src[history_bytes - retained..]);
             }
         }
-        let row_bytes = channels * 4;
-        for (col, row) in in_bytes[first * row_bytes..accepted_steps * row_bytes]
-            .chunks_exact(row_bytes)
-            .enumerate()
-        {
+        for (col, row) in rows.chunks_exact(row_bytes).enumerate() {
             let offset = retained + col * 4;
             for (dst, src) in out[offset..]
                 .chunks_mut(history_bytes)
@@ -447,6 +486,44 @@ mod tests {
         ] {
             conv_history_writer(&base, &conv_in, steps).unwrap()(&mut out).unwrap();
             assert_eq!(out, expected.map(f32::to_le_bytes).as_flattened());
+        }
+    }
+
+    #[test]
+    fn conv_history_matches_channel_suffix_for_every_short_prefix() {
+        // Distinguish channels, time and the two sources. Include NaN payloads
+        // and unaligned destination bytes so comparisons must be bit exact.
+        for channels in [1, 7, 65] {
+            for hist in 1..=7 {
+                let steps = hist + 2;
+                let base: Vec<_> = (0..channels * hist)
+                    .map(|i| (0x7fc0_0000 | i as u32).to_le_bytes())
+                    .collect();
+                let rows: Vec<_> = (0..channels * steps)
+                    .map(|i| (0x8000_0000 | i as u32).to_le_bytes())
+                    .collect();
+                let tensor =
+                    |shape, bytes| Tensor::from_raw(DataType::Float32, shape, bytes).unwrap();
+                let checkpoint = tensor(vec![1, channels, hist], base.as_flattened());
+                let input = tensor(vec![1, steps, channels], rows.as_flattened());
+                for accepted in 1..=steps {
+                    let mut expected = Vec::new();
+                    for ch in 0..channels {
+                        let history = base[ch * hist..(ch + 1) * hist].iter();
+                        let updates = (0..accepted).map(|t| &rows[t * channels + ch]);
+                        expected.extend(history.chain(updates).skip(accepted).copied());
+                    }
+                    let mut out = vec![0xa5; channels * hist * 4 + 1];
+                    conv_history_writer(&checkpoint, &input, accepted).unwrap()(&mut out[1..])
+                        .unwrap();
+                    assert_eq!(out[0], 0xa5);
+                    assert_eq!(
+                        &out[1..],
+                        expected.as_flattened(),
+                        "{channels} {hist} {accepted}"
+                    );
+                }
+            }
         }
     }
 

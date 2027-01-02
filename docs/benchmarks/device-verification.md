@@ -1673,3 +1673,66 @@ The updated greedy executable measured 187.01 tok/s with one worker
 (IQR 186.81–187.42), between the default runs at 187.69 (187.42–188.78)
 and 188.53 (188.29–189.01). The gain over the earlier CLI includes
 changes to how rows are prepared as well as run-to-run variation.
+
+### Interleave short convolution histories in one pass
+
+Repeat the preceding 96-token M5 Ultra connected MTP comparison with
+the 741c91212 CLI as control. The same CPU sample caught 62 samples
+in convolution history reconstruction, including 33 inside the copy
+routine or its call stub. Partial acceptance retains a suffix of each
+channel's checkpoint and appends accepted token rows in channel order.
+
+For records up to 16 bytes, specialize on record width and the number
+of appended words. Copy the retained suffix and transpose the updates
+in a single pass over channels. Preserve FP32 bit patterns even for
+unaligned destinations. Longer histories keep the original loops.
+This changes host commit work only. The three-row GPU trace measures
+a different part of the request.
+
+| Profile | Control tok/s | Interleaved tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 187.69 | 189.88 | 49.06 → 49.18 | 555.33 → 549.62 |
+| Thinking | 149.28 | 150.65 | 108.55 → 108.40 | 744.98 → 739.30 |
+| Non-thinking | 134.86 | 135.94 | 109.76 → 109.83 | 814.42 → 808.70 |
+
+Throughput improved in all 24 [paired chat cases](qwen4-history.csv).
+The median of the paired total savings was 5.73 ms for Thinking
+and 5.24 ms for Non-thinking. All token IDs, publication sizes and
+speculation counters matched between the two MTP builds. A prototype
+that copied retained columns individually gave 188.30 greedy tok/s.
+
+A second greedy run gave 189.75 tok/s, followed by a control at
+190.43. The repeat control for Thinking reached 151.03 and for
+Non-thinking 135.37. Against this control the updated path won
+9/12 and 7/12 pairs respectively, saving a median paired 1.88 and
+0.19 ms in total time. The median of paired differences can disagree
+with the difference of medians. These runs do not establish a
+consistent end-to-end speedup. The CSV uses `control` and `repeat`
+for the old CLI before and after the updated `interleaved` run.
+
+To isolate the copy, compile the two loop bodies with Rust 1.100.1
+and `-O` in separate non-inlined functions. Time 30 consecutive
+layers of 8,192 channels and three history words, with disjoint
+preallocated byte slices and the destination passed through
+`std::hint::black_box`. Alternate order, discard two warmup pairs
+and take the median of 40 pairs. For one, two and three accepted
+rows the batch took 498 → 97, 564 → 64 and 177 → 48 µs respectively.
+This excludes tensor validation and other state updates.
+
+On the updated CLI, repeat ordinary decoding with loop limit two.
+Use the same 96-token workload and seed schedule. Greedy matched
+the MTP IDs. Changing the proposal schedule changes random draws
+in sampled decoding, so the chat runs can generate different text.
+Compare strategies on the same seeds without requiring equal outputs.
+
+| Profile | Ordinary tok/s | MTP tok/s | Ordinary total ms | MTP total ms | MTP throughput wins |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Greedy | 155.21 | 189.88 | 661.62 | 549.62 | — |
+| Thinking | 146.90 | 150.65 | 742.78 | 739.30 | 8/12 |
+| Non-thinking | 144.50 | 135.94 | 753.16 | 808.70 | 1/12 |
+
+Ordinary first publication took 49.61, 96.07 and 95.67 ms respectively.
+The Non-thinking workload still favors ordinary decoding at this cap.
+The comparison covers one prompt per profile. At 189.88 tok/s the
+95 tokens after first publication take about 500 ms. Reaching 200
+requires saving another 25 ms in this interval.
