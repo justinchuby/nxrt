@@ -3121,3 +3121,42 @@ reference test covers both split counts, including a 132-channel value
 with only one active lane in the last SIMD group for value writes.
 Disabling tensor acceleration on this machine exercises fallback
 coverage but gives no measurement on earlier Apple GPUs.
+
+### Direct broadcast of integer index operands
+
+Repeat the preceding 4K Python experiment starting from `db2698dc0`
+on the same M5 Ultra. In the isolated trace, find the final sparse
+selector TopK and sum the dispatch times after it through the index
+concatenation, inclusive of the concatenation. Take the median over
+the 28 calls. This interval narrowed from dispatches 991–1,002 to
+953–960 and measured 54 → 32 µs. Four temporary tiles disappeared.
+Across the whole graph, prefill went from 2,552 to 2,472 dispatches
+and single-step decode from 1,028 to 986. The per-dispatch timing
+includes instrumentation costs and cannot predict end-to-end gains.
+
+A singleton INT64 channel has two 32-bit words. Each output slice
+can read the same pair twice with a single `.xyxy` swizzle. This also
+handles the final slice of an odd-length vector. Other singleton axes
+read coordinate zero. Standalone and whole-graph arithmetic share
+this rule. Test with `metal_selection_standalone_broadcasts_signed_pairs`
+and the `metal_v5_whole_graph_int64` tests.
+
+Disable instrumentation and repeat the throughput protocol above.
+Use the preceding MTP results as controls. The ordinary control and
+candidate alternated in a fresh process and the candidate won all
+four pairs (median paired gain 1.96%).
+
+| 4K Python | Decode tok/s | First ms | Last ms |
+| --- | ---: | ---: | ---: |
+| Ordinary greedy | 119.62 → 121.96 | 1771 → 1769 | 2833 → 2808 |
+| MTP greedy | 137.71 → 138.68 | 1839 → 1838 | 2761 → 2755 |
+| MTP high | 119.13 → 117.92 | 1845 → 1854 | 2914 → 2931 |
+| MTP off | 120.10 → 118.69 | 1855 → 1858 | 2909 → 2931 |
+
+Every comparison preserved IDs, publication sizes and speculation
+counts. To check the small sampled slowdowns, rerun the control alone
+after the candidate using the same seeds and order (off then high).
+The second control measured 108.20 tok/s for off and 116.82 for high.
+Both differences changed direction. The variation between controls
+exceeded the initial deltas, so these runs establish no reliable
+sampled throughput change.

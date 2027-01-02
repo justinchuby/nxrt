@@ -41,17 +41,17 @@ pub(super) fn compile(
         return compile_int64(api, op, inputs, output);
     }
     let integer_predicate = matches!(operation, Operation::Predicate(_, true));
-    let (count, word_inputs, select, paired) = match operation {
+    let (count, word_inputs, select) = match operation {
         Operation::Predicate(op, integer) => match op {
-            SelectOp::Where => (3, integer, true, false),
-            SelectOp::And | SelectOp::Or | SelectOp::Xor => (2, true, false, false),
-            SelectOp::Not => (1, true, false, false),
+            SelectOp::Where => (3, integer, true),
+            SelectOp::And | SelectOp::Or | SelectOp::Xor => (2, true, false),
+            SelectOp::Not => (1, true, false),
             SelectOp::IsNaN
             | SelectOp::IsInf
             | SelectOp::IsPositiveInf
             | SelectOp::IsNegativeInf
-            | SelectOp::IsNeitherInf => (1, false, false, false),
-            _ => (2, integer, false, false),
+            | SelectOp::IsNeitherInf => (1, false, false),
+            _ => (2, integer, false),
         },
         Operation::Int64Predicate(_) => unreachable!("handled above"),
         Operation::Words(words) => (
@@ -62,7 +62,6 @@ pub(super) fn compile(
             },
             true,
             false,
-            words.width == 8,
         ),
     };
     let failure = |detail| EpError::KernelFailed(format!("ML Drift selection: {detail}"));
@@ -72,29 +71,16 @@ pub(super) fn compile(
     let mut builder = Builder::new(api)?;
     let mut operands = Vec::with_capacity(count);
     for (index, (&name, &shape)) in [c"left", c"right", c"other"].iter().zip(inputs).enumerate() {
-        for (axis, (&input, target)) in shape.iter().zip(output).enumerate() {
-            let unit = if paired && axis == 3 { 2 } else { 1 };
-            if input % unit != 0 || target % unit != 0 || (input != unit && input != target) {
-                return Err(failure(
-                    "operand cannot broadcast to the output in wire words",
-                ));
-            }
-        }
         let value = if word_inputs || (select && index == 0) {
             builder.word_input(shape)?
         } else {
             builder.float_input(shape)?
         };
-        let value = if shape == output || matches!(operation, Operation::Predicate(..)) {
-            value
-        } else {
-            builder.tile(value, output)?
-        };
         operands.push((name, value));
     }
     let source = match operation {
         Operation::Predicate(op, _) => selection_source(op, inputs, output)?,
-        Operation::Words(words) => arithmetic_source(words, count)?,
+        Operation::Words(words) => arithmetic_source(words, inputs, output)?,
         Operation::Int64Predicate(_) => unreachable!("handled above"),
     };
     let result = if select && !integer_predicate {
@@ -105,25 +91,26 @@ pub(super) fn compile(
     builder.finish(&[result])
 }
 
-fn arithmetic_source(words: Words, count: usize) -> Result<String> {
-    let mut source = SHADER_START.to_owned();
-    source.push_str("  args.left::type a = args.left.Read(x, y, s, b);\n");
-    if count >= 2 {
-        source.push_str("  args.right::type c = args.right.Read(x, y, s, b);\n");
-    }
+fn arithmetic_source(words: Words, inputs: &[Shape], output: Shape) -> Result<String> {
+    let mut source = broadcast_reads(inputs, output, words.width == 8)?;
     word_source(&mut source, words)?;
     source.push_str(SHADER_END);
     Ok(source)
 }
 
-pub(super) fn int64_arithmetic_source(code: u32) -> Result<String> {
+pub(super) fn int64_arithmetic_source(
+    code: u32,
+    inputs: [Shape; 2],
+    output: Shape,
+) -> Result<String> {
     arithmetic_source(
         Words {
             code,
             width: 8,
             signed: true,
         },
-        2,
+        &inputs,
+        output,
     )
 }
 
@@ -288,12 +275,9 @@ pub(super) fn int64_predicate_source(op: SelectOp, inputs: &[Shape]) -> Result<S
     Ok(shader)
 }
 
-/// Single-word operands use aligned BHWC coordinates. A singleton channel
-/// repeats lane zero, including when the output spans multiple slices.
-pub(super) fn selection_source(op: SelectOp, inputs: &[Shape], output: Shape) -> Result<String> {
-    if inputs.len() != op.inputs().len() {
-        return Err(EpError::KernelFailed("invalid selection arity".into()));
-    }
+/// A scalar 64-bit channel occupies two adjacent wire words. Broadcast
+/// the complete low/high pair into both elements of each four-word slice.
+fn broadcast_reads(inputs: &[Shape], output: Shape, paired: bool) -> Result<String> {
     let mut source = SHADER_START.to_owned();
     for ((name, var), &shape) in [("left", "a"), ("right", "c"), ("other", "d")]
         .into_iter()
@@ -303,17 +287,24 @@ pub(super) fn selection_source(op: SelectOp, inputs: &[Shape], output: Shape) ->
         if shape
             .into_iter()
             .zip(output)
-            .any(|(n, out)| n != 1 && n != out)
+            .enumerate()
+            .any(|(axis, (n, out))| {
+                let unit = if paired && axis == 3 { 2 } else { 1 };
+                n <= 0 || out <= 0 || n % unit != 0 || out % unit != 0 || (n != unit && n != out)
+            })
         {
-            return Err(EpError::KernelFailed("invalid selection broadcast".into()));
+            return Err(EpError::KernelFailed(
+                "invalid selection broadcast in wire words".into(),
+            ));
         }
         let coord = |size, index| if size == 1 { "0" } else { index };
         let x = coord(width, "x");
         let y = coord(height, "y");
         let b = coord(batch, "b");
-        let slice = coord(channels, "s");
-        let splat = if channels == 1 && output[3] > 1 {
-            ".xxxx"
+        let unit = if paired { 2 } else { 1 };
+        let slice = coord(channels / unit, "s");
+        let splat = if channels == unit && output[3] > unit {
+            if paired { ".xyxy" } else { ".xxxx" }
         } else {
             ""
         };
@@ -323,6 +314,16 @@ pub(super) fn selection_source(op: SelectOp, inputs: &[Shape], output: Shape) ->
         )
         .unwrap();
     }
+    Ok(source)
+}
+
+/// Single-word operands use aligned BHWC coordinates. A singleton channel
+/// repeats lane zero, including when the output spans multiple slices.
+pub(super) fn selection_source(op: SelectOp, inputs: &[Shape], output: Shape) -> Result<String> {
+    if inputs.len() != op.inputs().len() {
+        return Err(EpError::KernelFailed("invalid selection arity".into()));
+    }
+    let mut source = broadcast_reads(inputs, output, false)?;
     if op == SelectOp::Where {
         source.push_str(SELECT);
     } else {
@@ -881,5 +882,18 @@ fn selection_coordinates_follow_the_aligned_operand() -> Result<()> {
     assert!(code.contains("args.other.Read(0, 0, 0, 0).xxxx"));
     assert!(selection_source(SelectOp::Equal, &[shape, [1, 1, 1, 2]], shape).is_err());
     assert!(selection_source(SelectOp::Where, &[shape, shape], shape).is_err());
+    Ok(())
+}
+
+#[test]
+fn paired_broadcast_keeps_both_words_and_rejects_partial_pairs() -> Result<()> {
+    let shape = [2, 3, 4, 6];
+    let code = int64_arithmetic_source(25, [[2, 1, 4, 2], [1, 3, 1, 6]], shape)?;
+    assert!(code.contains("args.left.Read(x, 0, 0, b).xyxy"));
+    assert!(code.contains("args.right.Read(0, y, s, 0);"));
+    for channels in [0, 1, 3, 4] {
+        assert!(int64_arithmetic_source(25, [shape, [1, 1, 1, channels]], shape).is_err());
+    }
+    assert!(int64_arithmetic_source(25, [[1, 1, 1, 2]; 2], [1, 1, 1, 5]).is_err());
     Ok(())
 }
