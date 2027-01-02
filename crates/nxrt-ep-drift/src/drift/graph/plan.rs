@@ -858,7 +858,7 @@ impl<'g> Discovery<'g> {
             schedule.fixed(&mut signatures, id, op.into_node());
         }
         for (id, op) in self.projection.finite_checks.drain() {
-            schedule.fixed(&mut signatures, id, op.into_node());
+            schedule.fixed(&mut signatures, id, op);
         }
         for (id, op) in self.projection.snakes.drain() {
             schedule.fixed(&mut signatures, id, op.into_node());

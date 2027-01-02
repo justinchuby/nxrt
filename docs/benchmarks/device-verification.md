@@ -2308,3 +2308,61 @@ Separate greedy processes returned identical outputs at 160.87
 (updated) and 146.90 tok/s (control). The variation between runs
 limits conclusions about speed. The benefit here is a fixed number
 of predicate nodes for any admitted list of two or more IDs.
+
+## Share a row scan between ArgMax and the non-finite check
+
+Use the [ordinary greedy protocol](#ordinary-decode-time-budget-on-m5-ultra)
+on M5 Ultra with the CLI at `ea4eb65d6`. Compare the preceding control
+plugin and the updated plugin with the same Metal backend. The two
+reductions read the same 248,320 FP32 scores. Saving a flag in a spare
+word of each partial index result removes one logical read of 993,280
+bytes per step. This count excludes cache effects.
+
+Drift checks for a 32-lane subgroup, room for 32 threads along X and
+three buffer arguments at both compilation and reload. The kernel uses
+no threadgroup scratch or tensor operations. A device outside those
+limits can evaluate the two outputs separately. Tests cover reduced
+limits and disabled fusion. The performance measurements cover only
+the M5 Ultra.
+
+With Metal timing enabled, generate 12 tokens. Exclude the warmup
+pair. Token IDs, publication sizes and speculative counters matched.
+
+| Graph | Dispatches before → after | Median GPU ms before → after | p95 GPU ms before → after |
+| --- | ---: | ---: | ---: |
+| Two steps, 120 calls | 1,130 → 1,126 | 11.063 → 10.991 | 11.149 → 11.199 |
+| Final step, 24 calls | 562 → 560 | 5.453 → 5.446 | 5.550 → 5.576 |
+
+With timing off, alternate 12 pairs of 96-token greedy requests in
+each plugin order, then repeat the [chat profiles](qwen4-sampling.md#reproduce-the-comparison)
+in separate processes with seeds 42–53. All IDs, publication sizes
+and speculative counters matched. The stochastic comparison checks
+correctness outside the greedy pattern.
+
+| Run | Previous tok/s | Updated tok/s | Previous / updated time to first token, ms |
+| --- | ---: | ---: | ---: |
+| Greedy, previous plugin loaded first | 160.62 | 160.60 | 49.11 / 49.78 |
+| Greedy, updated plugin loaded first | 152.42 | 152.98 | 51.37 / 51.01 |
+| Thinking | 151.64 | 152.57 | 94.91 / 95.15 |
+| Non-thinking | 151.51 | 146.10 | 95.50 / 96.74 |
+
+The median paired greedy changes were +0.17% and +0.19%, with
+7 wins in 12 pairs each way. Variation exceeds the effect. These
+measurements do not establish an end-to-end speedup.
+
+To isolate the bandwidth effect, resize the `metal_checked_max` fixture
+to 64 × 248,320. Fill with −1 and set column i of row i to i.
+Allocate shared inputs and both outputs once per device handle. Use
+`Device::execute` with one dispatch, alternating the order of enabled
+and exact-disabled `DriftArgMaxWithNonFinite` for each pair. Verify
+every index and flag after each call. Enable Metal timing, discard 10
+pairs and measure 100 more. The separate path had five graph nodes
+including a reshape, the joint path two. Median GPU time fell from
+0.290 to 0.232 ms and p95 from 0.323 to 0.248 ms. The synchronous
+median fell from 0.464 to 0.414 ms. This larger batch exercises the
+same reduction with 64 times the input of single-row decoding.
+
+Run the 12-token case in a fresh process with
+`NXRT_DRIFT_METAL_DISABLE_TENSOR=1`. The fallback returned the same
+IDs, publication sizes and counters. This exercises the feature switch
+on the same device. Repeat on each target GPU for performance claims.

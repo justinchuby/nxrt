@@ -3,7 +3,7 @@ use super::*;
 pub(super) struct Candidates {
     pub(super) direct_filters: HashMap<NodeId, ValueId>,
 
-    pub(super) finite_checks: HashMap<NodeId, finite::AnyNonFinite>,
+    pub(super) finite_checks: HashMap<NodeId, Node>,
     pub(super) snakes: HashMap<NodeId, snake::Snake>,
     pub(super) l2_normalizations: HashMap<NodeId, fixed::SumSquares>,
     pub(super) direct_matmuls: HashMap<NodeId, ValueId>,
@@ -40,6 +40,23 @@ impl Discovery<'_> {
                 let Some((root, op)) = finite::recognize(graph, &matched) else {
                     continue;
                 };
+                if finite::supports_pair(device_info, subgroup)
+                    && let Some((arg, joint)) = finite::paired(graph, &op)
+                    && admit!(
+                        DriftArgMaxWithNonFinite,
+                        api,
+                        self.layout.selection,
+                        self.layout.skipped_views,
+                        root,
+                        matched.nodes().iter().copied().chain([arg]),
+                        [joint.output, joint.index]
+                    )
+                {
+                    self.projection
+                        .finite_checks
+                        .insert(root, joint.into_node());
+                    continue;
+                }
                 if admit!(
                     DriftAnyNonFinite,
                     api,
@@ -48,7 +65,7 @@ impl Discovery<'_> {
                     root,
                     matched.nodes().iter().copied().filter(|&id| id != root)
                 ) {
-                    self.projection.finite_checks.insert(root, op);
+                    self.projection.finite_checks.insert(root, op.into_node());
                 }
             }
         }

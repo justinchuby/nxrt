@@ -98,7 +98,7 @@ pub(super) fn encoded_parameter(call: &Node, source: &Node, slot: usize) -> bool
     }
     if source.is_default_domain() {
         match call.op_type.as_str() {
-            "AnyNonFinite" => {
+            "AnyNonFinite" | "ArgMaxWithNonFinite" => {
                 return matches!(source.op_type.as_str(), "LessOrEqual" | "ReduceMax") && slot == 1;
             }
             "Writeback" | "StreamTail" => {
@@ -252,6 +252,7 @@ register_kernels! {
     Permuted(PermutedGate) { "PermutedGate" => typed(permuted_gate::Permuted) }
     Product(TransposedProduct) { crate::fused_matmul::OP => typed(DenseProduct) }
     Pair(ProjectionPair) { "ProjectionPair" => typed(PairedProduct) }
+    CheckedMax(finite::CheckedMax) { "ArgMaxWithNonFinite" => typed(finite::CheckedRows) }
     NonFinite(finite::AnyNonFinite) { "AnyNonFinite" => typed(finite::Rows) }
     Snake(snake::Snake) { "Snake" => typed(snake::Broadcast) }
     SumSquares(SumSquares) { "SumSquares" => typed(HeadReduction) }
