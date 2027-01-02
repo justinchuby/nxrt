@@ -186,20 +186,21 @@ private extension StreamRun {
       do {
         let result = try await withThrowingTaskGroup(of: T?.self, returning: T.self) { group in
           group.addTask {
-            do {
-              try await produce()
-              try run.finish()
-              return nil
-            } catch {
-              run.cancel()
-              throw error
-            }
+            try await produce()
+            // An AsyncSequence may return nil when its task is cancelled.
+            try Task.checkCancellation()
+            try run.finish()
+            return nil
           }
           group.addTask {
-            defer { run.cancel() }
-            return .some(try await body(StreamEvents(run: run, read: read)))
+            .some(try await body(StreamEvents(run: run, read: read)))
           }
-          defer { group.cancelAll() }
+          // Observe the child's result before waking its peer. Cancelling
+          // inside the producer can mask a source error with CancellationError.
+          defer {
+            run.cancel()
+            group.cancelAll()
+          }
           while let completed = try await group.next() {
             if let result = completed { return result }
           }
