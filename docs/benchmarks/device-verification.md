@@ -708,7 +708,7 @@ live dot accumulators per lane at the cost of a second activation read,
 one 16-byte shared vector and a barrier. Both subgroups have the same
 route, including the skip decision. Only one lane writes a skipped slice.
 The lane-to-weight assignment, FP32 accumulation and SwiGLU are unchanged.
-Single-row execution keeps both banks in each subgroup.
+At that revision, single-row execution kept both banks in each subgroup.
 
 In a separate diagnostic with per-dispatch timing, two sampled routed
 gate kernels took 42.5 and 41 microseconds on the combined path. A
@@ -5197,3 +5197,50 @@ Function and Inline reproduced the previous 128 greedy IDs and groups,
 including 80 accepted proposals out of 92 in 46 steps. Median throughput
 was 182.50 tok/s across the two samples. Use this as a correctness check
 given the historical spread and intervening changes.
+
+### Split single-row Q4_K gate and up projections
+
+Use two subgroups per four outputs, one per bank, with the same
+reduction order as multi-row execution. A single-row gate needs room
+for 64 threads along X and 32 bytes of shared storage to accommodate
+both the aligned partial vector and a possible router ID. Keep the
+previous layouts available on devices below those limits.
+
+To isolate the projection on the 64-core M5 Ultra, build 24 independent
+gate/up calls with FP32 inputs and 256 Q4_K experts each. For call i,
+assign scores 8.0 − 0.1 × (expert ID modulo 8) to the eight consecutive
+IDs starting at 8i and zero elsewhere. This exercises 192 different
+expert pairs, or 216 MiB of logical weight reads at K=2048 and N=512.
+Actual DRAM traffic depends on cache reuse. Repeat with explicit
+selected IDs to omit routing. Alternate layouts after warmup. Divide
+wall time for four synchronous graph executions by 96. Check outputs
+byte for byte. The temporary comparison used the Bazel fastbuild
+test binary and optimized Metal backend.
+
+| Routing | K × N | Previous µs | Split µs | Faster pairs |
+| --- | --- | ---: | ---: | ---: |
+| Fused | 256 × 128 | 17.036 | 15.584 | 25/25 |
+| Fused | 512 × 512 | 18.181 | 18.289 | 10/25 |
+| Fused | 2048 × 512 | 29.584 | 28.556 | 37/50 |
+| Fused | 2048 × 1024 | 40.250 | 36.852 | 25/25 |
+| Explicit | 2048 × 512 | 26.070 | 24.955 | 34/50 |
+| Explicit | 2048 × 1024 | 35.819 | 33.958 | 24/25 |
+
+These are medians. The smaller fused square case lost 0.108 µs.
+Wider packed loads in the gate and down projections and changes to
+router rank accumulation gave no consistent improvement.
+
+Repeat the ordinary greedy Function benchmark against 297aa8ee3
+with seeds 42–49 and loop limit two. Load the new plugin first. The
+short France prompt at capacity 128 with 96 outputs moved from
+159.86 to 160.08 tok/s. The 4K Python prefix at capacity 4,224 with
+128 outputs moved from 129.17 to 129.26. In the opposite load order
+an earlier variant restricted to K ≥ 2048 measured 157.05 to 157.72
+and 130.56 to 130.19 respectively. All generated IDs matched.
+The isolated improvement has no clear end-to-end effect here.
+
+With fixed two-proposal MTP, the same 4K prefix, 128 outputs and
+seeds 42–44, separate six-sample runs measured 178.86 and 180.10
+tok/s. Median first publication took 1,832 and 1,828 ms. IDs,
+publication sizes and acceptance counters matched. Treat the
+difference between separate runs as descriptive.
