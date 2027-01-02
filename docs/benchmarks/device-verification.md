@@ -5431,3 +5431,50 @@ Function and one Inline run was 192.63 to 193.70 tok/s (58/91) and
 196.69 to 198.02 (61/92), respectively. The sample is too small
 to establish a speedup. Token IDs, publication groups and proposal
 statistics matched across builds in all cases.
+
+### Mixed projection width and sparse partial layout experiments
+
+Use Drift at `c493bb446` on the 64-core M5 Ultra. These are temporary
+optimized Metal tests. Each sample measures wall time for a batch of
+24 resident executions divided by 24. Rotate variant order each round.
+Exclude three warmup rounds. Compare within each experiment, since
+clocks and submission overhead affect the absolute times.
+
+For the mixed projection, resize the Q8HalfPair test to one row of
+2,048 FP32 inputs, 12,288 Q8_0 outputs without bias and 64 BF16-weight
+outputs with bias. Preserve the four-lane division of each Q8 block
+and the FP32 accumulation order. Give each subgroup four, two or one
+output columns. Use scalar stores for the narrower variants. Double
+or quadruple the Q8 subgroup count, leaving the BF16 path unchanged.
+Check the Q8 output bytes against the original after each execution
+batch. Across 33 measured rounds, median times were 84.16, 85.59 and
+84.58 µs respectively. The two narrower versions won 7 and 8 rounds.
+Keep four columns.
+
+For sparse attention, repeat the [direct FP16 slice experiment](#experiment-with-direct-fp16-slices-for-unpaired-sparse-attention)
+with 22 measured rounds. Keep the original cache reads. Change only
+the temporary FP32 value vectors between split and merge. With 32
+splits, the original vector address is
+`(channel_slice * rows + row) * 32 + split`. Try swapping channel
+slice and split, then making the channel slices contiguous within
+each row and split. For width 256 the latter address is
+`(row * 32 + split) * 64 + channel_slice`. Both retained all output
+bytes. Report median microseconds.
+
+| Queries | First row keys | Original | Swapped | Contiguous per split |
+| ---: | ---: | ---: | ---: | ---: |
+| 1 | 32 | 47.67 | 52.68 | 52.44 |
+| 1 | 128 | 52.06 | 55.70 | 56.28 |
+| 1 | 512 | 54.27 | 59.28 | 58.76 |
+| 1 | 2,051 | 72.87 | 77.96 | 77.59 |
+| 3 | 2,051 | 88.36 | 91.03 | 91.31 |
+
+Neither layout won any of the 110 rounds. Interleaving groups of
+four or eight channel slices also slowed the single-query tests.
+Contiguous writes across lanes sacrifice contiguous reads of successive
+splits by each merge lane. Retain the current layout.
+
+A separate trial extended the softmax tile sum to all 16 positions,
+using zero weights beyond the live count. It failed byte equality at
+2,051 keys. Extending only the value loop passed but lost 21 of 22
+rounds for one query at 2,051 keys. Keep the live bounds on both loops.
