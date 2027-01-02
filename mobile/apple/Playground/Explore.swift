@@ -21,7 +21,7 @@ enum Scenario: String, CaseIterable, Identifiable {
   func presents(_ item: Model.Descriptor) -> Bool {
     switch self {
     case .classify: item.imageTask == .classification
-    case .segment: item.imageTask == .foreground || item.imageTask == .semanticSegmentation
+    case .segment: item.imageTask == .foreground || item.imageTask == .semanticSegmentation || item.imageTask == .promptableSegmentation
     case .voice: item.synthesis != nil
     case .decision: item.entailment != nil
     case .art: item.seededNormal != nil

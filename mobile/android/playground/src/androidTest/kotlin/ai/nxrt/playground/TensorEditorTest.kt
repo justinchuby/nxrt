@@ -4,6 +4,7 @@ import ai.nxrt.Model
 import ai.nxrt.Session
 import ai.nxrt.inputPayloadChange
 import ai.nxrt.tensorPayload
+import androidx.compose.ui.geometry.Offset
 import androidx.test.platform.app.InstrumentationRegistry
 import java.io.File
 import org.junit.Test
@@ -162,6 +163,51 @@ class TensorEditorTest {
                     val y = model.run(mapOf("x" to x), listOf("y")).getValue("y")
                     check(y.dtype == x.dtype && y.data.contentEquals(x.data))
                 }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun promptDraft() {
+        val points = PromptDraft().mark(Offset(-.1f, 0f), "Include")
+            .mark(Offset.Zero, "Include").mark(Offset(1f, 1f), "Exclude")
+        assertEquals(listOf(true, false), points.points.map { it.include })
+        val pending = points.mark(Offset(1f, .75f), "Box").mark(Offset(1f, 0f), "Box")
+        assertEquals(null, pending.box)
+        val draft = pending.mark(Offset(.25f, 0f), "Box")
+        assertEquals(null, draft.corner)
+        assertEquals("points_box", draft.role)
+        assertEquals(.25f, draft.box?.left)
+        assertEquals(.75f, draft.box?.bottom)
+    }
+
+    @Test fun promptEdits() = kotlinx.coroutines.runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("prompts-workflow").toFile()
+        try {
+            runner.context.assets.open("prompts.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            runner.context.assets.open("prompts.onnx.textproto").use {
+                java.nio.file.Files.copy(it, File(root, "prompts.onnx.textproto").toPath())
+            }
+            ai.nxrt.Model.withInspected(root.absolutePath) { owner ->
+                val item = owner.workflowReport.inputInterfaces.single { it.promptable != null }
+                assertEquals(Model.ImageTask.PROMPTABLE_SEGMENTATION, item.imageTask)
+                val model = owner.preparePromptableSegmentation(item.entry)
+                assertEquals(Model.Dimension.Fixed(1), model.capability.pointCounts["points"])
+                val encoded = model.encode(ai.nxrt.Tensor(2, longArrayOf(1, 1, 2, 3), ByteArray(6)))
+                val box = ai.nxrt.PromptImage.Box(0f, 0f, 1f, 1f)
+                val first = encoded.edit(box = box)
+                assertEquals(listOf(.75f, .75f), first.mask!!.toFloatArray().toList())
+                val stale = runCatching { encoded.edit(box = box) }.exceptionOrNull()
+                check(stale?.message?.contains("stale") == true)
+                val point = ai.nxrt.PromptImage.Point(.25f, .125f, false)
+                val second = first.edit(listOf(point), refine = true)
+                assertEquals(listOf(.5f, .625f), second.mask!!.toFloatArray().toList())
+                val third = second.edit(listOf(point.copy(include = true)), refine = true)
+                assertEquals(listOf(.25f, .5f), third.mask!!.toFloatArray().toList())
             }
         } finally {
             root.deleteRecursively()

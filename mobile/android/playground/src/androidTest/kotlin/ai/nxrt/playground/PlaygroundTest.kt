@@ -618,7 +618,7 @@ class PlaygroundTest {
                         assertEquals(224, preview.width)
                         check(prediction.subject?.contains("cat") == true || prediction.subject == "tabby") { prediction.labels }
                     }
-                    ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION -> error("Unexpected class map fixture")
+                    ai.nxrt.Model.ImageTask.PROMPTABLE_SEGMENTATION, ai.nxrt.Model.ImageTask.SEMANTIC_SEGMENTATION -> error("Unexpected class map fixture")
                     ai.nxrt.Model.ImageTask.FOREGROUND -> {
                         assertEquals("u2netp", name)
                         val result = segment(photo, source, host)

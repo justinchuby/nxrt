@@ -41,7 +41,7 @@ programs. Capture, permissions, playback and rendering belong to the apps.
 | Multimodal chat | Pick a photo, ask about an object, then ask about its color without attaching again. | Include a counterexample with the same class label and a different color. Reuse image features for follow-ups. Clear them when the image or conversation changes. |
 | Music generation | Pick a seed, duration and musical description. Generate a short original instrumental loop locally. | Validate codec frame count, waveform duration and a deterministic short reference. Stop mid-generation and verify no further PCM is queued. |
 | Text to image | Change a prompt while holding the seed fixed. Show denoising progress and the final picture. | Compare the initial latent, one scheduler step and decoded output with reference tolerances. Verify memory admission before loading the largest stage. |
-| Segmentation | U²-Net already highlights the main subject. Next let the user point at one of two objects. | Use a promptable model for point selection. Reuse its image embedding when the point moves. |
+| Segmentation | Highlight a subject, label regions or mark a selection with points and boxes. | Both editors reuse image features across prompt edits. Validate a trained promptable package on both platforms before showcasing its accuracy. |
 | Speech recognition | Cohere Transcribe 2 Nano revises multilingual drafts until a pause. Starling streams with an encoder cache. NeMo transcribes short English clips. Review the final transcript as a MobileBERT ticket, then explicitly request analysis. | Keep interim transcripts separate from the final input. Test silence and cancellation as well as the sample. |
 
 The current Kolam example generates unconditioned patterns. The photo-to-story

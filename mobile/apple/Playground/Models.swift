@@ -1223,6 +1223,10 @@ struct Models: View {
             case .classification:
               PhotoLab(source: source, admission: admission, openStory: openStory,
                        start: { useModel(entry, $0) }, capturing: $capturing)
+            case .promptableSegmentation:
+              if let capability = item.promptable {
+                PromptLab(root: entry.id, source: source, admission: admission, capability: capability)
+              }
             case .foreground, .semanticSegmentation:
               SegmentLab(source: source, admission: admission, semantic: task == .semanticSegmentation, start: { useModel(entry, $0) })
             }
