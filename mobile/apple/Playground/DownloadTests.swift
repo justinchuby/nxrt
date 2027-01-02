@@ -886,6 +886,36 @@ final class DownloadTests: XCTestCase {
     XCTAssertFalse(FileManager.default.fileExists(atPath: root.path))
   }
 
+  func testLocalInstallation() async throws {
+    let fm = FileManager.default
+    let directory = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: directory, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: directory) }
+    let input = directory.appendingPathComponent("original.onnx")
+    try Data("abc".utf8).write(to: input)
+    let policy = StagingPolicy(maxBytes: 3)
+    for name in ["other.ONNX", "new.nxrtpackage", "example.onnx.textproto"] {
+      let root = try await ModelStore.shared.installLocal(LocalFileSource(input), in: directory, as: name, policy: policy)
+      let file = try ModelStore.localFile(in: root)
+      XCTAssertEqual(file.lastPathComponent, name)
+      XCTAssertEqual(try Data(contentsOf: file), Data("abc".utf8))
+      let extra = root.appendingPathComponent("other.nxrtpackage")
+      try Data("d".utf8).write(to: extra)
+      XCTAssertThrowsError(try ModelStore.localFile(in: root))
+      try fm.removeItem(at: extra)
+      try fm.removeItem(at: file)
+      XCTAssertThrowsError(try ModelStore.localFile(in: root))
+      try fm.createSymbolicLink(at: file, withDestinationURL: input)
+      XCTAssertThrowsError(try ModelStore.localFile(in: root))
+      try await ModelStore.shared.remove(root)
+    }
+    do {
+      _ = try await ModelStore.shared.installLocal(LocalFileSource(input), in: directory, as: "../escape.onnx", policy: policy)
+      XCTFail("Accepted a path outside the staging directory")
+    } catch is ModelStoreError {}
+    XCTAssertEqual(try fm.contentsOfDirectory(atPath: directory.path), ["original.onnx"])
+  }
+
   func testModelEntrypoints() throws {
     let digest = String(repeating: "b", count: 64)
     let listing = """

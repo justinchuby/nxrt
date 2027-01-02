@@ -34,7 +34,7 @@ private struct Entry: Identifiable, Sendable {
                                in: id, maxBytes: HubInstaller.ceiling)
     }
     if let plan = try Library.selection(in: id) { return try plan.open(in: id)[0] }
-    return Library.localFile(in: id)
+    return try ModelStore.localFile(in: id)
   }
 
   func delete() async throws { try await ModelStore.shared.remove(id) }
@@ -52,15 +52,6 @@ private enum Library {
   static let generation = "chat.nxrtpackage"
   static let package = "external.nxrtpackage"
 
-  static func localFile(in root: URL) -> URL {
-    for name in mediaGraphs.map(\.name) + [package, generation, "generation.nxrtpackage", "local.nxrtpackage"] {
-      let url = root.appendingPathComponent(name)
-      if FileManager.default.fileExists(atPath: url.path) { return url }
-    }
-    let bundled = root.appendingPathComponent(example)
-    return FileManager.default.fileExists(atPath: bundled.path) ? bundled : root.appendingPathComponent("local.onnx")
-  }
-
   // Only committed directories appear here. ModelLab is the original single install.
   // Serialize descriptor reads and pending group recovery with deletion.
   static func entries(_ files: isolated ModelStore = .shared) throws -> [Entry] {
@@ -73,7 +64,7 @@ private enum Library {
       do {
         let selection = try Library.selection(in: root)
         let plan = selection?.files.first
-        let file = plan?.file(in: root) ?? localFile(in: root)
+        let file = try plan?.file(in: root) ?? ModelStore.localFile(in: root)
         let size: String
         if let selection, selection.files.count > 1 {
           size = "\(selection.files.count) files · \(selection.bytes) bytes"
@@ -162,7 +153,7 @@ private enum Library {
   }
 
   static func install(bundled name: String) async throws -> URL {
-    if try await entries().contains(where: { localFile(in: $0.id).lastPathComponent == name }) {
+    if try await entries().contains(where: { FileManager.default.fileExists(atPath: $0.id.appendingPathComponent(name).path) }) {
       throw LabError("This example is already installed. Select it from the library.")
     }
     guard let file = Bundle.main.url(forResource: name, withExtension: nil) else {
@@ -180,29 +171,9 @@ private enum Library {
   }
 
   private static func publish(_ source: any ModelSource, as name: String, budget: UInt64) async throws -> URL {
-    let fm = FileManager.default
-    let stage = directory.appendingPathComponent(UUID().uuidString)
-    try fm.createDirectory(at: stage, withIntermediateDirectories: true)
-    defer { try? fm.removeItem(at: stage) }
-    var staging = stage
-    var flags = URLResourceValues()
-    flags.isExcludedFromBackup = true
-    try staging.setResourceValues(flags)
     let cap = min(budget, ModelFileFormat(filename: name)?.resolutionLimit ?? HubInstaller.ceiling, HubInstaller.ceiling)
     let policy = StagingPolicy(maxBytes: cap, availableBytes: availableBytes())
-    let file = try await source.stage(in: stage, policy: policy)
-    let staged = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
-    guard file.isFileURL, staged.isRegularFile == true, staged.isSymbolicLink == false,
-          let size = staged.fileSize, size > 0, UInt64(size) <= cap,
-          file.deletingLastPathComponent().standardizedFileURL.path == stage.standardizedFileURL.path,
-          try fm.contentsOfDirectory(atPath: stage.path) == [file.lastPathComponent] else {
-      throw LabError("Expected one complete file in staging. Check the model source and size limit.")
-    }
-    let target = stage.appendingPathComponent(name)
-    if file.path != target.path { try fm.moveItem(at: file, to: target) }
-    try Data(source.filename.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
-    try Task.checkCancellation()
-    return try await ModelStore.shared.publish(stage)
+    return try await ModelStore.shared.installLocal(source, in: directory, as: name, policy: policy)
   }
 
   static func storedPlan(in root: URL) throws -> HubArtifact? {

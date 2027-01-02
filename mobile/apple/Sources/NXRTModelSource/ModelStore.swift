@@ -157,6 +157,59 @@ extension ModelStore {
     }
   }
 
+  private static func acceptsLocalName(_ name: String) -> Bool {
+    !name.contains("/") && !name.contains("\\") && !name.utf8.contains(0) &&
+      (ModelFileFormat(filename: name) != nil || name.lowercased().hasSuffix(".onnx.textproto"))
+  }
+
+  /// Resolve a single local payload under a store lease. Hub selections have their own manifest.
+  public static func localFile(in root: URL) throws -> URL {
+    let directory = try URL(fileURLWithPath: root.path).resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
+    guard root.isFileURL, directory.isDirectory == true, directory.isSymbolicLink == false else {
+      throw ModelStoreError("Expected a private model directory. Reopen the library.")
+    }
+    let keys: Set<URLResourceKey> = [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey]
+    let files = try FileManager.default.contentsOfDirectory(at: root, includingPropertiesForKeys: Array(keys))
+      .filter { $0.lastPathComponent != "title" }
+    guard files.count == 1, let file = files.first, acceptsLocalName(file.lastPathComponent),
+          case let flags = try file.resourceValues(forKeys: keys),
+          flags.isRegularFile == true, flags.isSymbolicLink == false, (flags.fileSize ?? 0) > 0 else {
+      throw ModelStoreError("Expected one complete local model. Reinstall the model or open its Hub selection.")
+    }
+    return file
+  }
+
+  /// Install one self-contained source. Supply a trusted leaf name, never a source display path.
+  public func installLocal(_ source: any ModelSource, in directory: URL, as name: String,
+                           policy: StagingPolicy, progress: @escaping TransferProgress = { _, _ in }) async throws -> URL {
+    guard Self.acceptsLocalName(name) else {
+      throw ModelStoreError("Choose a local model filename without directory components.")
+    }
+    try Task.checkCancellation()
+    let fm = FileManager.default
+    let stage = directory.appendingPathComponent(UUID().uuidString)
+    try fm.createDirectory(at: stage, withIntermediateDirectories: true)
+    defer { try? fm.removeItem(at: stage) }
+    var staging = stage
+    var flags = URLResourceValues()
+    flags.isExcludedFromBackup = true
+    try staging.setResourceValues(flags)
+    let cap = min(policy.maxBytes, policy.availableBytes ?? .max)
+    let file = try await source.stage(in: stage, policy: policy, progress: progress)
+    let staged = try file.resourceValues(forKeys: [.isRegularFileKey, .isSymbolicLinkKey, .fileSizeKey])
+    guard file.isFileURL, staged.isRegularFile == true, staged.isSymbolicLink == false,
+          let size = staged.fileSize, size > 0, UInt64(size) <= cap,
+          file.deletingLastPathComponent().standardizedFileURL.path == stage.standardizedFileURL.path,
+          try fm.contentsOfDirectory(atPath: stage.path) == [file.lastPathComponent] else {
+      throw ModelStoreError("Expected one complete file in staging. Check the model source and size limit.")
+    }
+    let target = stage.appendingPathComponent(name)
+    if file.lastPathComponent != name { try fm.moveItem(at: file, to: target) }
+    try Data(source.filename.prefix(128).utf8).write(to: stage.appendingPathComponent("title"))
+    try Task.checkCancellation()
+    return try await publish(stage)
+  }
+
   /// Publish a completed, private sibling staging directory. A rejected stage remains caller-owned.
   public func publish(_ stage: URL) async throws -> URL {
     let flags = try stage.resourceValues(forKeys: [.isDirectoryKey, .isSymbolicLinkKey])
