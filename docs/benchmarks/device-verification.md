@@ -4151,3 +4151,43 @@ weight identity, capability checks and memory accounting. Replacing
 an ordinary projection by shape would silently change its semantics.
 Keep the original full projection available for arbitrary logits
 consumers and sampling paths that need the proposal distribution.
+
+### Direct Q1_0 projection on Metal
+
+The standard GGUF Q1_0 wire format provides a second candidate scorer.
+Use the same BF16 draft matrix and FP32 inputs as above. For each 128
+weights store the mean absolute value rounded to FP16 followed by 16
+bytes of signs, with bit zero first and one indicating a nonnegative
+weight. This produces 71,516,160 bytes. The projection consumes FP32
+activations directly. It uses the signed scale for each weight without
+quantizing the input or materializing a dense weight matrix.
+
+On the 64-core M5 Ultra, use a local variant of
+`metal_k_quant_simdgroup_projections_match_cpu_reference` with one
+prepared whole graph, a constant packed matrix of shape [248320, 2048]
+and one input row per call. Enable `NXRT_DRIFT_METAL_TIMING=1` and
+record `gpu_span_ms` for the graph, including output delivery to the
+graph boundary. Run the original codec from `024e0e7cb`, the direct
+shader and the original codec again in separate processes. Exclude
+the first five calls from each set of 109 for timing.
+
+| Q1_0 path | Median ms | Min–max ms |
+| --- | ---: | ---: |
+| Original codec | 3.1335 | 2.470–6.660 |
+| Direct | 0.2850 | 0.282–0.326 |
+| Original repeat | 6.2915 | 4.049–6.716 |
+
+The two controls varied substantially. All 109 top IDs in each run
+matched the CPU Q1_0 projection. Only 65 matched the original BF16
+projection directly. In a separate standalone Metal trial, feeding
+these scores through 2,048 strided buckets and rescoring the winners
+with BF16 retained 109 of 109 BF16 predictions. That trial kept
+intermediate buffers on device and took 134 µs median for the full
+selection sequence. The graph timing above exports a full vocabulary
+row and uses a different harness. Neither measures generation speed.
+
+Drift selects the direct projection for eligible Q1_0 matrices on
+32-lane subgroup devices. The shader reads one byte per lane for
+each of four output columns. Sixteen lanes cover a block. Inactive
+lanes contribute zero to the reduction for the last unpaired block.
+The ordinary BF16 graph and draft policy remain unchanged.

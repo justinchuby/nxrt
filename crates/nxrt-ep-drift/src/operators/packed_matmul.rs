@@ -627,8 +627,9 @@ impl Kernel for PackedMatMul {
                     let words = [1, 1, 1, weights.len().div_ceil(4) as i32];
                     let output = [1, 1, row_count as i32, columns as i32];
                     let api = &self.backend.builder_api;
-                    let handle = if let Some(codec @ (Format::Q4K | Format::Q5K | Format::Q6K)) =
-                        format
+                    let handle = if let Some(
+                        codec @ (Format::Q1_0 | Format::Q4K | Format::Q5K | Format::Q6K),
+                    ) = format
                         && api.supports_subgroup()
                     {
                         let (source, groups) =
