@@ -4529,3 +4529,53 @@ seeds 42–46. Control won all five pairs with median 126.61 versus
 118.49 versus 121.91, with control ranging from 105.34 to 127.08.
 Both comparisons preserved output IDs. Neither experiment justified
 changing the kernel default.
+
+### Recheck an intermediate proposal width at cap three
+
+Repeat the 4K Python greedy benchmark with the strided draft sidecar,
+128 outputs, capacity 4,224, adaptive cap three, device loop limit
+three, seeds 42–44 and the same Drift plugin from `caf376d2c`.
+The CLI harness compares both Function and Inline after a warmup
+pair. Run control first once, then the candidate first twice. For the
+experiment set the middle rung to `(max_k - 1).clamp(1, 3)` after
+normalizing the cap to at least one. With an
+intermediate width a complete rejection at depth three now backs
+off to two, and a remaining budget of three tokens can use two
+proposals and one bonus. This adds one verification shape at this
+cap, within the existing three-entry budget. Fixed depth and
+adaptive caps other than three keep their previous choices.
+
+| Run order | Widths | Median tok/s | First publication ms | Last publication ms |
+| --- | --- | ---: | ---: | ---: |
+| First | 1, 3 | 162.62 | 1,836 | 2,617 |
+| Second | 1, 2, 3 | 173.14 | 1,829 | 2,564 |
+| First in repeat | 1, 2, 3 | 155.01 | 1,907 | 2,740 |
+| Second in repeat | 1, 3 | 163.80 | 1,854 | 2,631 |
+| First in third pair | 1, 2, 3 | 170.02 | 1,844 | 2,589 |
+| Second in third pair | 1, 3 | 165.29 | 1,843 | 2,612 |
+
+Every greedy run returned the same 128 IDs (`6511de0364`). The
+intermediate width reduced target calls from 53 to 50 and changed
+acceptance from 74/133 to 77/130. The runs used separate processes
+and other tests ran between some processes. The timing spread makes
+the call count the more reproducible observation.
+
+Repeat the preceding 96-output sampled chat experiment with cap and
+loop limit both three. Run the new build first. High effort measured
+168.48 tok/s versus 164.35 on the old build, despite 123 versus 114
+total verifications across three seeds. Thinking off measured 164.94
+versus 150.57, with 119 verifications in each build. Within each
+build both dispatches agreed on IDs, publication groups and counters.
+All six sampled sequences changed across builds. The change affects
+the verification draws described above, so these rates describe
+different continuations.
+
+For a counterexample, use the raw prompt `The capital of France is`,
+capacity 128 and 96 greedy outputs, candidate first. The intermediate
+width preserved all IDs but needed 31 calls and 89 proposals versus
+30 and 86. Median throughput fell from 236.97 to 225.97 tok/s and
+last publication moved from 447 to 467 ms. This repeats the earlier
+short-prompt result with the strided draft. See also the
+[12-seed comparison](qwen4-sampling.md#draft-width-after-transient-buffer-reuse).
+Keep the default. A controller that accounts for cost should demonstrate
+benefit on both prompts before replacing the current policy.
