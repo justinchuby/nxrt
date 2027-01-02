@@ -1,9 +1,9 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-MLX_VERSION="${MLX_VERSION:-0.32.4}"
-MLX_COMMIT="${MLX_COMMIT:-36969c094354086e15d2a327a9c50feb20b9cf11}"
-MLXC_COMMIT="${MLXC_COMMIT:-57731b00e8bed710e0750e7356da9f18f8eb3e20}"
+MLX_VERSION="${MLX_VERSION:-0.33.0}"
+MLX_COMMIT="${MLX_COMMIT:-e3bfb83227c593f289824ee011d1e13e1f44ceb7}"
+MLXC_COMMIT="${MLXC_COMMIT:-3a6834635226a4c3d72135ade8a5cbc8fd2cfd76}"
 SCRIPT_DIR="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 SCOPED_PATCH="$SCRIPT_DIR/../patches/mlx-scoped-allocator.patch"
 if [[ ! -f "$SCOPED_PATCH" ]]; then
@@ -14,8 +14,8 @@ SCOPED_PATCH_SHA256="$(shasum -a 256 "$SCOPED_PATCH" | cut -d ' ' -f 1)"
 PREFIX="${1:-$PWD/.deps/mlx-scoped}"
 # Commit overrides require the matching archive digest. Never reuse a source
 # tree or CMake cache from an earlier invocation.
-MLX_SHA256="${MLX_SHA256:-391b1e41414cddebe7a4fb5c55bf193ea5edd70e26adcfb0e1d6a5e5e86ec34a}"
-MLXC_SHA256="${MLXC_SHA256:-55014245c4ba580c44a1e98a59c514c5e51732ad8f2485fb7ccc7781a17bac6f}"
+MLX_SHA256="${MLX_SHA256:-10301139e108dc304c8b7af7bf047608abbba7c52cd0fd49e42d1ae97e5c9c8d}"
+MLXC_SHA256="${MLXC_SHA256:-a68e9e5a81ef6444801d5b19523db6418dbe0e9900124902036859ce5ac494f6}"
 [[ "$MLX_COMMIT" =~ ^[0-9a-f]{40}$ && "$MLXC_COMMIT" =~ ^[0-9a-f]{40}$ ]] || {
   echo "MLX source revisions must be full commit IDs" >&2
   exit 1

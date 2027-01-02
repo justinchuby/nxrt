@@ -1,9 +1,9 @@
 # Scoped MLX allocator dependency
 
 `mlx-scoped-allocator.patch` is a downstream MIT-licensed patch against MLX
-`36969c094354086e15d2a327a9c50feb20b9cf11` (0.32.4). mlx-c is pinned to
-`57731b00e8bed710e0750e7356da9f18f8eb3e20` whose upstream MLX pin
-matches this release. The upstream MLX license is in `LICENSE.MLX`.
+`e3bfb83227c593f289824ee011d1e13e1f44ceb7` (0.33.0). mlx-c is pinned to
+`3a6834635226a4c3d72135ade8a5cbc8fd2cfd76`. Its upstream CMake pin is
+0.32.5; the installer explicitly supplies the audited 0.33.0 source to CMake. The upstream MLX license is in `LICENSE.MLX`.
 
 The patch gives MLX Data an owned allocator origin, propagates allocator scope
 through worker/compile tasks, and defers donated-storage release until command
@@ -40,3 +40,14 @@ for shared-event GPU reads, error/panic and failed-join injection, and physical
 storage/alias ownership checks. Ordinary production builds omit these controls.
 The host's tests run each actual Metal gate case in a fresh process and release
 the event before reporting failure, so a negative control cannot hang the host.
+
+The 0.33.0 port preserves upstream's cross-stream output-buffer retention,
+evaluated status on successful GPU submission, ActiveTask completion and
+exception flushing. Scoped storage leases replace Data alias retention as
+before. The default allocator memory-pressure check now lives in
+Scheduler::wait_for_capacity; scoped allocations bypass only that default
+memory limit, while preserving the active-task bound.
+
+The installer builds a Release SDK. All C++ consumers define NDEBUG even in
+Rust debug/test builds: MLX 0.33.0 conditionally adds allocator tracking fields
+to its public C++ layout, so this must match the SDK build.

@@ -18,7 +18,7 @@ cargo build --locked -p nxrt-ep-mlx
 bash crates/nxrt-ep-mlx/scripts/check_metal.sh
 ```
 
-The installer pins MLX 0.32.4 and mlx-c and applies the [scoped allocator patch](patches/README.md).
+The installer pins MLX 0.33.0 and mlx-c and applies the [scoped allocator patch](patches/README.md).
 The installer verifies SHA-256 before extraction and uses a fresh build directory.
 When overriding `MLX_COMMIT` or `MLXC_COMMIT`, provide the corresponding
 `MLX_SHA256` or `MLXC_SHA256` for the codeload archive. Use an empty prefix
