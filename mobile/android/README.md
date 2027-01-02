@@ -495,7 +495,18 @@ hardware executing a shader. The mobile AARs still use the CPU provider.
 
 ### Development coverage snapshot
 
-Android 35 arm64 emulators with software GLES produced the following results.
+On Android 35 arm64 with 16 KiB pages and software GLES, the split suite
+at df6712dff plus the precision test split passed 7/15 checks. The baseline
+passed 6/7. The optimizer expands grouped com.microsoft LinearAttention
+keys using Tile, which Drift declined. Multi-row FP32 Attention passed.
+Both multi-row and dynamic FP16/BF16 Attention were declined. Packed spatial
+convolution was declined, packed causal convolution failed its partition
+assertion and the full session failed compiling a host graph. The runner
+checks the ignored test inventory before execution. Rebuild the test binary
+before running the extended suite. SHA-256 prefixes are 8f22d1faea82aefa
+(test) and 1309275faa2ff293 (EP), with the GLES and C++ libraries below.
+
+Earlier Android 35 arm64 emulators with software GLES produced these results.
 These describe the specific fixtures and artifacts below. Repeat on hardware
 before enabling any accelerated route.
 
