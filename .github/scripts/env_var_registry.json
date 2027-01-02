@@ -292,6 +292,13 @@
       "default": "Off."
     },
     {
+      "name": "NXRT_DRIFT_METAL_CONTEXT_MEMORY",
+      "owner": "nxrt-ep-drift",
+      "scope": "runtime",
+      "purpose": "When set, log each Metal context's intermediate and constant tensor bytes and its release to stderr.",
+      "default": "Off when unset."
+    },
+    {
       "name": "NXRT_DRIFT_METAL_DISABLE_TENSOR",
       "owner": "nxrt-ep-drift",
       "scope": "runtime",
