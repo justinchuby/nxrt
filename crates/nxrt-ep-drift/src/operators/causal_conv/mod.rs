@@ -460,6 +460,7 @@ impl Spec {
         past: Option<&crate::drift::builder::Value>,
         valid_tokens: Option<&crate::drift::builder::Value>,
         shapes: &[Vec<usize>],
+        parts: Option<[i32; 3]>,
     ) -> Result<Vec<crate::drift::builder::Value>> {
         use crate::drift::builder::{Scalar, Tensor};
 
@@ -583,6 +584,29 @@ impl Spec {
         } else {
             String::new()
         };
+        let mut targets = Vec::new();
+        let write = if let Some(widths) = parts {
+            if widths.iter().any(|&w| w <= 0 || w % 4 != 0)
+                || widths.map(i64::from).iter().sum::<i64>() != i64::from(channels)
+            {
+                return Err(error(
+                    "token-major output widths must partition the channels in positive multiples of four",
+                ));
+            }
+            for (name, width) in [c"part0", c"part1", c"part2"].into_iter().zip(widths) {
+                targets.push((name, Tensor::new([1, 1, length, width], Scalar::F32)?));
+            }
+            let a = widths[0] / 4;
+            let b = a + widths[1] / 4;
+            format!(
+                r#"if (s < {a}) {{ args.part0.Write(acc, t, 0, s); }}
+  else if (s < {b}) {{ args.part1.Write(acc, t, 0, s - {a}); }}
+  else {{ args.part2.Write(acc, t, 0, s - {b}); }}"#
+            )
+        } else {
+            targets.push((c"dst", Tensor::new([1, 1, length, channels], Scalar::F32)?));
+            "args.dst.Write(acc, t, 0, s);".to_owned()
+        };
         let source = format!(
             r#"
 MAIN_FUNCTION($0) {{
@@ -619,11 +643,11 @@ MAIN_FUNCTION($0) {{
   acc += x2 * w2;
   acc += x3 * w3;
   {silu_stmt}
-  args.dst.Write(acc, t, 0, s);{save_present}
+  {write}{save_present}
 }}
 "#
         );
-        let mut targets = vec![(c"dst", Tensor::new([1, 1, length, channels], Scalar::F32)?)];
+        let output_count = targets.len();
         if self.present {
             targets.push((
                 c"present",
@@ -642,7 +666,7 @@ MAIN_FUNCTION($0) {{
             )
         }?
         .into_iter();
-        let mut results = vec![out.next().expect("token-major conv output")];
+        let mut results: Vec<_> = out.by_ref().take(output_count).collect();
         if self.present {
             results.push(builder.reshape(
                 &out.next().expect("token-major conv present"),

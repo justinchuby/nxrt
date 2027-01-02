@@ -1581,3 +1581,55 @@ in both runs (130 observations each). Forward dispatch counts fell
 from 591 to 589 and 612 to 610. A prototype parallelizing only the
 FP32 sort took 8 and 7 µs for that operation and achieved 146.78 and
 144.92 tok/s end to end. Keep the integer path only.
+
+### Write token-major convolution results into channel slices
+
+Repeat the [MTP comparison](qwen4-sampling.md#where-the-greedy-mtp-time-goes)
+on M5 Ultra with the same CLI and native backend. Use the 3c17a6cd3
+plugin as control. Compare 96-token connected cap three with timing
+disabled and the separate six-token cap-two GPU trace. Chat uses
+seeds 42–53 with the two recommended policies. Each throughput
+figure is the median of 12 warm Function samples.
+
+The convolution already writes a vector per token and channel slice.
+When three aligned last-axis slices partition the private output,
+select the destination and local offset at the write. Sort by channel
+offset to preserve output bindings even if consumers occur in a
+different order. Leave the history calculation and FP32 arithmetic
+unchanged. Exposing the intermediate, adding a reader or overlapping
+slices keeps the original graph boundary.
+
+The first version used this layout at all lengths. Three-row
+verification fell from 1,283 to 1,193 dispatches, 11 to 10 command
+buffers and 9.427 to 9.301 ms median GPU time across 48 calls. The
+95th percentile fell from 9.531 to 9.409 ms. The BF16 draft median
+was 1.341 ms. In the same trace, 16-row prefill slowed from 41.551
+to 42.265 ms. Connected greedy went from 184.31 to 187.65 tok/s
+with first publication at 49.84 ms versus 49.14 and total time
+556.08 ms versus 564.75.
+
+With this layout at all lengths, Thinking went from 147.06 to
+148.07 tok/s and Non-thinking from 132.16 to 132.86, improving
+23 of 24 pairs. Tokens, publication boundaries and acceptance
+counts matched throughout. These workloads have a longer prompt
+than the greedy trace.
+
+Swapping the token and channel thread axes still took 42.265 ms
+for prefill and 9.360 ms for verification. Limit the new layout to
+two through four rows. With this limit, prefill took 41.632 ms,
+the draft 1.344 ms and three-row verification 9.284 ms (p95 9.434,
+maximum 9.603 across 48 warm calls). The 90 fewer dispatches
+come from three copies across each of 30 layers.
+
+| Connected MTP | Control tok/s | Short slices tok/s | First publication ms | Total ms |
+| --- | ---: | ---: | ---: | ---: |
+| Greedy | 184.31 | 186.20 | 49.14 → 49.32 | 564.75 → 559.43 |
+| Thinking | 147.06 | 148.24 | 108.42 → 108.26 | 754.43 → 749.41 |
+| Non-thinking | 132.16 | 132.72 | 109.70 → 109.80 | 828.10 → 825.46 |
+
+Greedy throughput IQR moved from 184.05–184.74 to 185.79–186.74.
+The same 64 of 86 proposals were accepted across 30 steps.
+Throughput improved in 12 of 12 Thinking pairs and 8 of 12
+Non-thinking pairs. Token IDs, publication boundaries and counters
+matched the control. The small Non-thinking difference warrants
+remeasurement on other prompts.

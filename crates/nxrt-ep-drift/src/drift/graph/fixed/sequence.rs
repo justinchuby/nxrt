@@ -64,6 +64,7 @@ pub(in crate::drift::graph) struct Conv {
     pub spec: crate::causal_conv::Spec,
     pub shapes: Vec<Vec<usize>>,
     pub token: bool,
+    pub token_parts: Option<[i32; 3]>,
     pub valid: Option<ValueId>,
     pub prefix: bool,
     pub parts: Option<[[i32; 2]; 3]>,
@@ -72,7 +73,9 @@ impl Conv {
     pub(in crate::drift::graph) fn token(g: &Graph, n: &Node, t: plan::TokenMajorConv) -> Node {
         let mut op = base(g, n, "TokenMajorConv");
         op.set_input(0, Some(t.src));
-        let mut outputs = vec![Some(t.out)];
+        let mut outputs = t
+            .parts
+            .map_or_else(|| vec![Some(t.out)], |v| v.map(Some).to_vec());
         let present = n.outputs().get(1).copied().flatten();
         if let Some((valid, target)) = t.valid_present {
             op.resize_inputs(4, None);
@@ -165,6 +168,39 @@ impl Operator<'_> for Conv {
         }
         let (mut p, version) = parent(g, n, "CausalConvWithState")?;
         let token = n.op_type == "TokenMajorConv";
+        let token_parts = if token && matches!(p.outputs().len(), 3 | 4) {
+            let [1, length, channels] = *logical_shape(g, p.inputs().first().copied().flatten()?)
+                .ok()?
+                .as_slice()
+            else {
+                return None;
+            };
+            let mut widths = [0; 3];
+            let mut total = 0usize;
+            for (slot, width) in widths.iter_mut().enumerate() {
+                let [1, rows, c] = *logical_shape(g, p.outputs()[slot]?).ok()?.as_slice() else {
+                    return None;
+                };
+                if rows != length
+                    || c == 0
+                    || !c.is_multiple_of(4)
+                    || g.value(p.outputs()[slot]?).dtype() != DataType::Float32
+                {
+                    return None;
+                }
+                total = total.checked_add(c)?;
+                *width = i32::try_from(c).ok()?;
+            }
+            if total != channels {
+                return None;
+            }
+            // Parse the parent schema with one signal port followed by
+            // optional history. The three physical ports were checked above.
+            p.set_outputs(n.outputs()[2..].to_vec());
+            Some(widths)
+        } else {
+            None
+        };
         let prefix = !token
             && match take(&mut p, "input_prefix")? {
                 0 => false,
@@ -258,6 +294,7 @@ impl Operator<'_> for Conv {
             return None;
         }
         if parts.is_none()
+            && token_parts.is_none()
             && logical_shape(g, p.outputs()[0]?).ok()?
                 != if token { [b, len, c] } else { [b, c, len] }
         {
@@ -273,6 +310,7 @@ impl Operator<'_> for Conv {
             spec,
             shapes,
             token,
+            token_parts,
             valid,
             prefix,
             parts,

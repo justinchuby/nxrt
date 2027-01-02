@@ -232,10 +232,31 @@ fn metal_v5_packed_rhs_prefill_lightning_indexer_matches_reference() -> anyhow::
 #[test]
 #[ignore = "requires a built Drift v5 Metal backend"]
 fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Result<()> {
-    use nxrt_ir::{Attribute, DataType, Node, NodeId, static_shape};
-
     let device = metal_device()?;
-    let (seq, channels, taps, history) = (12usize, 32usize, 4usize, 3usize);
+    check_token_outputs(&device, 12, &[], true)?;
+    let parts = [(20, 32), (0, 4), (4, 20)];
+    check_token_outputs(&device, 4, &parts, false)?;
+    check_token_outputs(&device, 5, &parts, false)?;
+    check_token_outputs(&device, 4, &parts, true)?;
+    check_token_outputs(&device, 4, &[(0, 6), (6, 20), (20, 32)], false)?;
+    check_token_outputs(&device, 4, &[(0, 4), (4, 24), (20, 32)], false)
+}
+
+#[test]
+#[cfg(target_os = "macos")]
+fn token_major_conv_emits_one_shader_for_aligned_parts() -> anyhow::Result<()> {
+    let g = token_output_graph(4, 32, &[(20, 32), (0, 4), (4, 20)], false);
+    super::super::assert_single_shader(&g)
+}
+
+fn token_output_graph(
+    seq: usize,
+    channels: usize,
+    parts: &[(usize, usize)],
+    expose: bool,
+) -> nxrt_ir::Graph {
+    use nxrt_ir::{Attribute, DataType, Node, NodeId, TensorData, WeightRef, static_shape};
+    let (taps, history) = (4usize, 3usize);
 
     let mut graph = ir();
     graph.set_opset_import("com.microsoft", 1);
@@ -249,9 +270,6 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
     graph.add_input(src_id);
     graph.add_input(w_id);
     graph.add_input(past_id);
-    graph.add_output(out_id);
-    graph.add_output(present_id);
-
     let mut t_in = Node::new(NodeId(0), "Transpose", vec![Some(src_id)], vec![x_t]);
     t_in.attributes
         .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
@@ -276,9 +294,66 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
         .insert("perm".into(), Attribute::Ints(vec![0, 2, 1]));
     graph.insert_node(t_out);
 
+    if expose {
+        graph.add_output(out_id);
+    }
+    for (i, &(start, end)) in parts.iter().enumerate() {
+        let mut constant = |value: i64| {
+            let id = graph.create_value(DataType::Int64, static_shape([1]));
+            graph.set_initializer(
+                id,
+                WeightRef::Inline(
+                    TensorData::from_raw(DataType::Int64, vec![1], value.to_le_bytes().to_vec())
+                        .into(),
+                ),
+            );
+            Some(id)
+        };
+        let inputs = vec![
+            Some(out_id),
+            constant(start as i64),
+            constant(end as i64),
+            constant(-1),
+        ];
+        let part = graph.create_value(DataType::Float32, static_shape([1, seq, end - start]));
+        graph.insert_node(Node::new(
+            NodeId((3 + i) as u32),
+            "Slice",
+            inputs,
+            vec![part],
+        ));
+        graph.add_output(part);
+    }
+    graph.add_output(present_id);
+    graph
+}
+
+fn check_token_outputs(
+    device: &Device,
+    seq: usize,
+    parts: &[(usize, usize)],
+    expose: bool,
+) -> anyhow::Result<()> {
+    let (channels, taps, history) = (32usize, 4usize, 3usize);
+    let graph = token_output_graph(seq, channels, parts, expose);
+    let ranges: Vec<_> = expose
+        .then_some((0, channels))
+        .into_iter()
+        .chain(parts.iter().copied())
+        .collect();
     #[cfg(all(feature = "fusion-ablation", target_os = "macos"))]
-    let graph = crate::drift::graph::replay::planned(graph, "TokenMajorConv")?;
-    let executable = crate::drift::graph::compile(&device, &graph)?;
+    let graph = {
+        let g = crate::drift::graph::replay::planned(graph, "TokenMajorConv")?;
+        let conv = g
+            .nodes()
+            .values()
+            .find(|n| n.op_type == "TokenMajorConv")
+            .unwrap();
+        let partitioned = seq == 4 && !expose && parts == [(20, 32), (0, 4), (4, 20)];
+        assert_eq!(conv.outputs().len(), if partitioned { 4 } else { 2 });
+        g
+    };
+    let executable = crate::drift::graph::compile(device, &graph)?;
     let vsrc: Vec<f32> = (0..seq * channels)
         .map(|i| (((i * 13 + 7) % 23) as f32 - 11.0) * 0.1)
         .collect();
@@ -310,11 +385,20 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
         }
     }
 
-    let bsrc = shared(&device, &vsrc)?;
-    let bw = shared(&device, &vw)?;
-    let bpast = shared(&device, &vpast)?;
-    let mut by = device.allocate(exp_y.len() * 4, true)?;
+    let bsrc = shared(device, &vsrc)?;
+    let bw = shared(device, &vw)?;
+    let bpast = shared(device, &vpast)?;
+    let mut results = ranges
+        .iter()
+        .map(|&(start, end)| device.allocate(seq * (end - start) * 4, true))
+        .collect::<Result<Vec<_>>>()?;
     let mut bpres = device.allocate(exp_pres.len() * 4, true)?;
+    let mut outputs = results
+        .iter_mut()
+        .zip(&ranges)
+        .map(|(buf, &(start, end))| buf.span(0..seq * (end - start) * 4))
+        .collect::<Result<Vec<_>>>()?;
+    outputs.push(bpres.span(0..exp_pres.len() * 4)?);
     device.execute(&[Dispatch {
         executable: &executable,
         inputs: &[
@@ -322,15 +406,19 @@ fn metal_v5_causal_conv_token_major_prefill_matches_reference() -> anyhow::Resul
             bw.span(0..vw.len() * 4)?,
             bpast.span(0..vpast.len() * 4)?,
         ],
-        outputs: &[
-            by.span(0..exp_y.len() * 4)?,
-            bpres.span(0..exp_pres.len() * 4)?,
-        ],
+        outputs: &outputs,
     }])?;
-    assert!(
-        max_abs_difference(by.host_bytes()?, &exp_y) < 1e-5,
-        "token-major CausalConv output mismatch"
-    );
+    drop(outputs);
+    for (buffer, (start, end)) in results.iter_mut().zip(ranges) {
+        let expected: Vec<_> = exp_y
+            .chunks_exact(channels)
+            .flat_map(|row| row[start..end].iter().copied())
+            .collect();
+        assert!(
+            max_abs_difference(buffer.host_bytes()?, &expected) < 1e-5,
+            "token-major CausalConv output mismatch for {start}..{end}"
+        );
+    }
     assert!(
         max_abs_difference(bpres.host_bytes()?, &exp_pres) < 1e-6,
         "token-major CausalConv present_state mismatch"

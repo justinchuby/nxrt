@@ -819,8 +819,22 @@ pub(super) fn conv_channel_parts(
     {
         return None;
     }
+    Some((*transpose, token_channel_parts(graph, *view, 1, channels)?))
+}
+
+pub(super) fn token_channel_parts(
+    graph: &Graph,
+    view: ValueId,
+    length: usize,
+    channels: usize,
+) -> Option<[(NodeId, ValueId, i32); 3]> {
+    if nxrt_optimizer::selection::observable(graph, view)
+        || graph.value(view).dtype() != DataType::Float32
+    {
+        return None;
+    }
     let mut slices = Vec::new();
-    for (id, slot) in graph.uses(*view) {
+    for (id, slot) in graph.uses(view) {
         let slice = graph.node(id);
         if slot != 0
             || !crate::slice::is_slice(slice, graph.effective_opset(slice)?)
@@ -845,7 +859,7 @@ pub(super) fn conv_channel_parts(
         if width == 0
             || !width.is_multiple_of(4)
             || graph.value(*part).dtype() != DataType::Float32
-            || logical_shape(graph, *part).ok()? != [1, 1, width]
+            || logical_shape(graph, *part).ok()? != [1, length, width]
         {
             return None;
         }
@@ -855,7 +869,7 @@ pub(super) fn conv_channel_parts(
     let [(0, a, first), (b, c, second), (d, e, third)] = *slices.as_slice() else {
         return None;
     };
-    (a == b && c == d && e == channels).then_some((*transpose, [first, second, third]))
+    (a == b && c == d && e == channels).then_some([first, second, third])
 }
 
 // A sole static reshape can consume the convolution directly in head layout.
