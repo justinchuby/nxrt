@@ -1027,6 +1027,9 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                     }) { useModel(slot, it) }
                                 } else Text("Playback requires a sample rate between 8 and 192 kHz.")
                             }
+                        } else if (item.videoCaption != null) {
+                            VideoCaptionLab(slot.root, VisionSource.Package(slot::open, item.entry, modelLimit),
+                                checkNotNull(item.videoCaption), lifecycle, idle)
                         } else if (task != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {

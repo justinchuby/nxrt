@@ -75,6 +75,90 @@ final class TensorEditorTests: XCTestCase {
     }
   }
 
+  #if targetEnvironment(simulator)
+  func testVideoCameraFrames() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "videoFrames", withExtension: "json"))
+    try FileManager.default.copyItem(at: file, to: root.appendingPathComponent("inference_metadata.json"))
+    for front in [true, false] {
+      let camera = LiveCamera(front: front)
+      await camera.useSampleFrames()
+      do {
+        try await Model.withInspected(root) { owner in
+          let driver = try await owner.prepareVideoCaption()
+          var previous: Int64 = -1
+          for index in 0..<3 {
+            let frame = try await camera.nextFrame(.right)
+            XCTAssertGreaterThan(frame.captureUs, previous)
+            previous = frame.captureUs
+            let event = try await driver.push(frame.photo.rgb, captureUs: previous, finalFrame: index == 2)
+            XCTAssertEqual(event, .idle)
+          }
+        }
+      } catch { await camera.stop(); throw error }
+      await camera.stop()
+    }
+  }
+  #endif
+
+  func testLiveSubtitles() {
+    var screen = LiveSubtitles()
+    screen.apply(.draft(startUs: 0, endUs: 1, text: "First"))
+    screen.apply(.draft(startUs: 0, endUs: 2, text: "Revised"))
+    screen.apply(.idle)
+    XCTAssertEqual(screen.draft, "Revised")
+    screen.apply(.retract)
+    XCTAssertNil(screen.draft)
+    for i in 1...4 {
+      screen.apply(.draft(startUs: Int64(i), endUs: Int64(i), text: "Pending"))
+      screen.apply(.commit(startUs: Int64(i), endUs: Int64(i + 1), text: String(i)))
+    }
+    XCTAssertEqual(screen.committed, ["2", "3", "4"])
+    XCTAssertNil(screen.draft)
+  }
+
+  func testVideoCaption() async throws {
+    let root = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+    try FileManager.default.createDirectory(at: root, withIntermediateDirectories: true)
+    defer { try? FileManager.default.removeItem(at: root) }
+    for (ext, name) in [("json", "inference_metadata.json"), ("onnx.textproto", "captions.onnx.textproto")] {
+      let file = try XCTUnwrap(Bundle(for: Self.self).url(forResource: "captions", withExtension: ext))
+      try FileManager.default.copyItem(at: file, to: root.appendingPathComponent(name))
+    }
+    for _ in 0..<2 {
+      try await Model.withInspected(root) { owner in
+        let item = try XCTUnwrap(owner.workflowReport.inputInterfaces.first { $0.videoCaption != nil })
+        XCTAssertTrue(Scenario.captions.presents(item))
+        let model = try await owner.prepareVideoCaption(entry: item.entry)
+        XCTAssertEqual(model.capability.languages.source, "ase")
+        XCTAssertEqual(model.capability.languages.target, "en")
+        XCTAssertEqual(model.capability.maxTextBytes, 2)
+        func frame(_ bytes: [UInt8]) -> Tensor {
+          Tensor(dataType: 2, shape: [1, 1, 2, 3], bytes: Data(bytes))
+        }
+        let idle = frame([0, 0, 0, 0, 0, 0])
+        let first = try await model.push(idle, captureUs: 0)
+        XCTAssertEqual(first, .idle)
+        do {
+          _ = try await model.push(idle, captureUs: 0)
+          XCTFail("Accepted a duplicate timestamp")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("increasing")) }
+        let draft = try await model.push(frame([1, 1, 3, 1, 65, 255]), captureUs: 3)
+        XCTAssertEqual(draft, .draft(startUs: 1, endUs: 3, text: "A"))
+        let retract = try await model.push(frame([3, 0, 0, 0, 0, 0]), captureUs: 4)
+        XCTAssertEqual(retract, .retract)
+        let final = try await model.push(frame([2, 5, 9, 2, 195, 169]), captureUs: 10, finalFrame: true)
+        XCTAssertEqual(final, .commit(startUs: 5, endUs: 9, text: "é"))
+        do {
+          _ = try await model.push(idle, captureUs: 11)
+          XCTFail("Accepted a frame after end of stream")
+        } catch { XCTAssertTrue(error.localizedDescription.contains("ended")) }
+      }
+    }
+  }
+
   func testPromptDraft() {
     var draft = PromptDraft()
     draft.mark(CGPoint(x: -0.1, y: 0), tool: 0)

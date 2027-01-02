@@ -26,14 +26,14 @@ enum Scenario: String, CaseIterable, Identifiable {
     case .decision: item.entailment != nil
     case .art: item.seededNormal != nil
     case .audio: item.ctc != nil || item.speech != nil
-    case .captions: item.transducer != nil || item.utterances != nil || item.speech != nil
+    case .captions: item.videoCaption != nil || item.transducer != nil || item.utterances != nil || item.speech != nil
     case .story, .digits: false
     }
   }
 
   var description: String {
     switch self {
-    case .captions: "Follow speech in 14 languages with on-device transcription."
+    case .captions: "Follow speech in 14 languages or load a video caption package."
     case .art: "Generate a geometric Kolam pattern from a random seed."
     case .voice: "Turn English text into spoken audio."
     case .segment: "Highlight a subject or label regions in a photo."

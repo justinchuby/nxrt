@@ -1,5 +1,6 @@
 package ai.nxrt.playground
 
+import ai.nxrt.CaptionUpdate
 import ai.nxrt.Model
 import ai.nxrt.Session
 import ai.nxrt.inputPayloadChange
@@ -162,6 +163,51 @@ class TensorEditorTest {
                     val x = ai.nxrt.Tensor.longs(longArrayOf(1), longArrayOf(value))
                     val y = model.run(mapOf("x" to x), listOf("y")).getValue("y")
                     check(y.dtype == x.dtype && y.data.contentEquals(x.data))
+                }
+            }
+        } finally {
+            root.deleteRecursively()
+        }
+    }
+
+    @Test fun liveSubtitles() {
+        var screen = LiveSubtitles().apply(CaptionUpdate.Draft(0, 1, "First"))
+            .apply(CaptionUpdate.Draft(0, 2, "Revised")).apply(CaptionUpdate.Idle)
+        assertEquals("Revised", screen.draft)
+        screen = screen.apply(CaptionUpdate.Retract)
+        assertEquals(null, screen.draft)
+        for (i in 1L..4L) {
+            screen = screen.apply(CaptionUpdate.Draft(i, i, "Pending"))
+                .apply(CaptionUpdate.Commit(i, i + 1, i.toString()))
+        }
+        assertEquals(listOf("2", "3", "4"), screen.committed)
+        assertEquals(null, screen.draft)
+    }
+
+    @Test fun videoCaption() = kotlinx.coroutines.runBlocking {
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("caption-workflow").toFile()
+        try {
+            for ((name, dest) in listOf("captions.json" to "inference_metadata.json",
+                "captions.onnx.textproto" to "captions.onnx.textproto")) {
+                runner.context.assets.open(name).use { java.nio.file.Files.copy(it, File(root, dest).toPath()) }
+            }
+            repeat(2) {
+                Model.withInspected(root.absolutePath) { owner ->
+                    val item = owner.workflowReport.inputInterfaces.single { it.videoCaption != null }
+                    check(Scene.Captions.presents(item))
+                    val model = owner.prepareVideoCaption(item.entry)
+                    assertEquals("ase", model.capability.source)
+                    assertEquals("en", model.capability.target)
+                    assertEquals(2L, model.capability.maxTextBytes)
+                    fun frame(vararg bytes: Byte) = ai.nxrt.Tensor(2, longArrayOf(1, 1, 2, 3), bytes)
+                    val idle = frame(0, 0, 0, 0, 0, 0)
+                    assertEquals(CaptionUpdate.Idle, model.push(idle, 0))
+                    check(runCatching { model.push(idle, 0) }.exceptionOrNull()?.message?.contains("increasing") == true)
+                    assertEquals(CaptionUpdate.Draft(1, 3, "A"), model.push(frame(1, 1, 3, 1, 65, -1), 3))
+                    assertEquals(CaptionUpdate.Retract, model.push(frame(3, 0, 0, 0, 0, 0), 4))
+                    assertEquals(CaptionUpdate.Commit(5, 9, "é"), model.push(frame(2, 5, 9, 2, -61, -87), 10, true))
+                    check(runCatching { model.push(idle, 11) }.exceptionOrNull()?.message?.contains("ended") == true)
                 }
             }
         } finally {

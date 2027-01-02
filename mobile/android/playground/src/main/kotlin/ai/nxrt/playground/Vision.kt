@@ -2,6 +2,8 @@ package ai.nxrt.playground
 
 import ai.nxrt.HubArtifact
 import ai.nxrt.PromptImage
+import ai.nxrt.CaptionUpdate
+import androidx.compose.ui.draw.scale
 import ai.nxrt.ModelStore
 import androidx.compose.foundation.gestures.detectTapGestures
 import androidx.compose.foundation.layout.*
@@ -636,5 +638,105 @@ private fun PromptEditor(root: File, source: VisionSource.Package, capability: M
         if (busy) Text(if (preview == null) "Encoding photo…" else "Updating mask…")
         message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
         TextButton(dismiss) { Text("Done") }
+    }
+}
+
+internal data class LiveSubtitles(val committed: List<String> = emptyList(), val draft: String? = null) {
+    fun apply(update: CaptionUpdate): LiveSubtitles = when (update) {
+        CaptionUpdate.Idle -> this
+        CaptionUpdate.Retract -> copy(draft = null)
+        is CaptionUpdate.Draft -> copy(draft = update.text)
+        is CaptionUpdate.Commit -> LiveSubtitles(committed.takeLast(2) + update.text)
+    }
+}
+
+@Composable
+internal fun VideoCaptionLab(root: File, source: VisionSource.Package, capability: Model.VideoCaptionCapability,
+                        lifecycle: Lifecycle, idle: Boolean) {
+    val owner = checkNotNull(LocalView.current.findViewTreeLifecycleOwner())
+    var front by remember { mutableStateOf(true) }
+    var denied by remember { mutableStateOf(false) }
+    var showing by remember { mutableStateOf(false) }
+    val permission = rememberLauncherForActivityResult(RequestPermission()) { allowed ->
+        denied = !allowed
+        showing = allowed && lifecycle.currentState.isAtLeast(Lifecycle.State.STARTED)
+    }
+    Text("Live captions · ${capability.source} → ${capability.target}", style = MaterialTheme.typography.titleMedium)
+    Text("Keep your face, hands and upper body in view. Frames stay on this device.")
+    FilterChip(front, { front = !front }, { Text(if (front) "Front camera" else "Rear camera") }, enabled = idle)
+    Button({ permission.launch(android.Manifest.permission.CAMERA) }, enabled = idle) { Text("Start live captions") }
+    if (denied) Text("Camera permission denied. Allow camera access in Settings to use live captions.")
+    if (showing) {
+        DisposableEffect(lifecycle) {
+            val observer = LifecycleEventObserver { _, event -> if (event == Lifecycle.Event.ON_PAUSE) showing = false }
+            lifecycle.addObserver(observer)
+            onDispose { lifecycle.removeObserver(observer) }
+        }
+        Dialog(onDismissRequest = { showing = false }) {
+            Surface(shape = MaterialTheme.shapes.large) {
+                CaptionSession(root, source, owner, front) { showing = false }
+            }
+        }
+    }
+}
+
+@Composable
+private fun CaptionSession(root: File, source: VisionSource.Package, owner: androidx.lifecycle.LifecycleOwner,
+                           front: Boolean, dismiss: () -> Unit) {
+    val context = LocalContext.current.applicationContext
+    val host = LocalAdmission.current
+    var preview by remember { mutableStateOf<Bitmap?>(null) }
+    var subtitles by remember { mutableStateOf(LiveSubtitles()) }
+    var finishing by remember { mutableStateOf(false) }
+    var stopped by remember { mutableStateOf(false) }
+    var message by remember { mutableStateOf<String?>(null) }
+    LaunchedEffect(root, source.entry, front) {
+        try {
+            owner.lifecycle.withResumed { Unit }
+            context.withCameraFrames(owner, front) { next ->
+                withContext(Dispatchers.IO) {
+                    ModelStore.withLease(root) {
+                        Model.withInspected(source.open().absolutePath, source.limit, host) { model ->
+                            val caption = model.prepareVideoCaption(source.entry)
+                            while (true) {
+                                val frame = next()
+                                val last = withContext(Dispatchers.Main) {
+                                    preview = frame.bitmap
+                                    finishing
+                                }
+                                val update = caption.push(frame.bitmap.input(), frame.captureUs, last)
+                                withContext(Dispatchers.Main) { subtitles = subtitles.apply(update) }
+                                if (last) break
+                            }
+                        }
+                    }
+                }
+            }
+        } catch (e: CancellationException) { throw e }
+        catch (e: Exception) { message = e.message ?: "Cannot run video captions. Reopen the package." }
+        finally {
+            preview = null
+            subtitles = subtitles.apply(CaptionUpdate.Retract)
+            stopped = true
+        }
+    }
+    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+        Text("Live captions", style = MaterialTheme.typography.titleLarge)
+        if (!stopped && preview == null) Text("Opening camera…")
+        preview?.let {
+            Image(it.asImageBitmap(), "Live video", Modifier.fillMaxWidth().weight(1f, fill = false)
+                .scale(if (front) -1f else 1f, 1f))
+        }
+        Column(Modifier.heightIn(max = 180.dp).verticalScroll(rememberScrollState())) {
+            subtitles.committed.forEach { Text(it, style = MaterialTheme.typography.titleMedium) }
+            subtitles.draft?.let { Text(it, color = MaterialTheme.colorScheme.secondary) }
+            message?.let { Text(it, color = MaterialTheme.colorScheme.error) }
+        }
+        Row {
+            TextButton(dismiss) { Text(if (stopped) "Done" else "Cancel") }
+            if (!stopped) Button({ finishing = true }, enabled = !finishing && preview != null) {
+                Text(if (finishing) "Finishing…" else "Finish")
+            }
+        }
     }
 }

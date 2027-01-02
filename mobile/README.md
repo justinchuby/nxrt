@@ -424,6 +424,45 @@ under Application Support or Android no_backup. Set its `title` file to
 `PlaygroundUITests/testPackageClassIDs` on iOS or `PlaygroundTest#packagePhoto`
 and `PlaygroundTest#packageClassIds` with `-e visionUI true` on Android.
 
+## Caption live video
+
+Install a package declaring [live video captions](../specs/contracts/CATALOGUE.md#live-video-captions).
+In **Live captions**, select the installed package and inspect it. The camera
+controls appear for a supported video interface. Choose a camera, then
+**Start live captions**. The front preview is mirrored locally. The workflow
+receives the full upright frame without preview mirroring or a center crop.
+Use symbolic height and width for camera input when the package can handle
+different resolutions. A fixed-size port requires matching captured frames.
+
+Inside `Model.withInspected`, select an entry with `descriptor.videoCaption`.
+Prepare once per capture and push frames serially. Use monotonic capture
+microseconds, including gaps when frames are dropped. Keep the orientation
+and dimensions stable. The workflow owns temporal context and decoding.
+
+```swift
+let driver = try await model.prepareVideoCaption(entry: descriptor.entry)
+let update = try await driver.push(rgb, captureUs: timestampUs, finalFrame: isLast)
+```
+
+```kotlin
+val driver = model.prepareVideoCaption(descriptor.entry)
+val update = driver.push(rgb, captureUs = timestampUs, finalFrame = isLast)
+```
+
+`CaptionUpdate` carries a replacement draft, a committed subtitle, a
+retraction or an idle event. Drafts and commits include start and end times
+on the capture clock. Playground displays up to three recent commits and
+one draft. **Finish** marks the next captured frame as final and stops.
+**Cancel** closes the session without requesting a final prediction.
+Prepare a new handle after closing or after a workflow failure.
+
+The camera accepts a frame only while the consumer is waiting. On Android,
+run `PlaygroundTest#videoCameraFrames` with `syntheticCamera=frames` and
+camera permission on a disposable emulator with both cameras set to
+`emulated`. The iOS Simulator test uses bundled sample frames. These
+tests use `videoFrames.json` for an idle sequence and the `captions.json`
+fixture for deterministic subtitle events. Neither fixture translates ASL.
+
 ## Select a region with points or a box
 
 Open an installed package with a [promptable image interface](../specs/contracts/CATALOGUE.md#promptable-image-segmentation)

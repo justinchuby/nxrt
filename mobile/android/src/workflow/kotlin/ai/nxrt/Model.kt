@@ -77,6 +77,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
     /** Interfaces accepting source RGB with package-defined geometry. */
     enum class ImageTask { CLASSIFICATION, FOREGROUND, SEMANTIC_SEGMENTATION, PROMPTABLE_SEGMENTATION }
+    data class VideoCaptionCapability(val rgb: Port, val source: String, val target: String, val maxTextBytes: Long)
     data class PromptableCapability(val rgb: Port, val edits: List<String>, val pointCounts: Map<String, Dimension>)
     data class SemanticCapability(val rgb: Port, val classes: Port, val labels: List<String>, val ignoreIndex: Long?)
 
@@ -103,7 +104,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val ctc: CTCCapability? = null,
                           val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null,
                           val utterances: UtteranceCapability? = null, val hasClassLabels: Boolean = false,
-                          val semantic: SemanticCapability? = null, val promptable: PromptableCapability? = null)
+                          val semantic: SemanticCapability? = null, val promptable: PromptableCapability? = null,
+                          val videoCaption: VideoCaptionCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long,
@@ -143,7 +145,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
 
         /** Entries with SDK input descriptions. Preparation can still fail. */
         val inputInterfaces: List<Descriptor> get() = descriptors.filter {
-            it.tensors != null || it.imageTask != null || it.synthesis != null ||
+            it.videoCaption != null || it.tensors != null || it.imageTask != null || it.synthesis != null ||
                 it.entailment != null || it.seededNormal != null || it.ctc != null ||
                 it.transducer != null || it.speech != null || it.utterances != null
         }
@@ -215,6 +217,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                     List(labels.length()) { labels.getString(it) },
                     if (io.isNull("ignore_index")) null else io.getLong("ignore_index"))
             } else null
+            val videoCaption = if (contract == "pkg.nxrt.video_caption" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                val languages = io.getJSONObject("languages")
+                VideoCaptionCapability(port(io.getJSONObject("rgb"), "rgb"), languages.getString("source"),
+                    languages.getString("target"), io.getLong("max_text_bytes"))
+            } else null
             val promptable = if (contract == "pkg.nxrt.promptable_segmentation" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -284,7 +293,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
                 d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView, utterances,
-                semantic = semantic, promptable = promptable,
+                semantic = semantic, promptable = promptable, videoCaption = videoCaption,
                 hasClassLabels = contract == "pkg.nxrt.classification" && version == 1 && status == "needs_preparation" &&
                     availability.optJSONObject("io")?.isNull("labels") == false)
         }
@@ -403,6 +412,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
     fun prepareCTC(entry: String? = null) = CTCModel(prepareTensors(entry = entry, contract = "pkg.nxrt.speech.ctc"))
 
     fun prepareSynthesis(entry: String? = null) = Synthesizer(prepareTensors(entry = entry, contract = "pkg.nxrt.synthesis.characters"))
+
+    fun prepareVideoCaption(entry: String? = null): VideoCaptionModel {
+        val choice = requireNotNull(descriptors.singleOrNull {
+            it.videoCaption != null && (entry == null || it.entry == entry)
+        }) { "Select one available video caption interface." }
+        return VideoCaptionModel(prepareTensors(choice.entry, choice.contract), checkNotNull(choice.videoCaption))
+    }
 
     fun preparePromptableSegmentation(entry: String? = null): PromptableSegmentationModel {
         val choice = requireNotNull(descriptors.singleOrNull {
@@ -599,6 +615,36 @@ private fun decodeRanking(result: Map<String, Tensor>): Classification {
 
 /** Maps an RGB8 canvas to one aligned plane of foreground probabilities. */
 class AlignedMask internal constructor(val canvas: Tensor, val mask: Tensor)
+
+/** Draft replaces the pending subtitle. Commit publishes one immutable sentence. */
+sealed interface CaptionUpdate {
+    data object Idle : CaptionUpdate
+    data object Retract : CaptionUpdate
+    data class Draft(val startUs: Long, val endUs: Long, val text: String) : CaptionUpdate
+    data class Commit(val startUs: Long, val endUs: Long, val text: String) : CaptionUpdate
+}
+
+/** Push one sequence in capture order on the inspected model worker. */
+class VideoCaptionModel internal constructor(private val tensors: TensorModel, val capability: Model.VideoCaptionCapability) {
+    /** Supply upright, unmirrored RGB8 [1,H,W,3] and monotonic capture microseconds. */
+    fun push(rgb: Tensor, captureUs: Long, finalFrame: Boolean = false): CaptionUpdate {
+        val clock = Tensor.longs(longArrayOf(2), longArrayOf(captureUs, if (finalFrame) 1L else 0L))
+        val result = tensors.run(mapOf("rgb" to rgb, "clock" to clock), listOf("event", "text"))
+        val event = result.getValue("event").toLongArray()
+        val buffer = result.getValue("text")
+        check(event.size == 4 && buffer.dtype == 2 && event[3] in 0..buffer.data.size.toLong()) {
+            "Invalid video caption payload. Check the native SDK version."
+        }
+        val text = buffer.data.decodeToString(endIndex = event[3].toInt(), throwOnInvalidSequence = true)
+        return when (event[0]) {
+            0L -> CaptionUpdate.Idle
+            1L -> CaptionUpdate.Draft(event[1], event[2], text)
+            2L -> CaptionUpdate.Commit(event[1], event[2], text)
+            3L -> CaptionUpdate.Retract
+            else -> error("Unknown video caption event. Check the native SDK version.")
+        }
+    }
+}
 
 /** Keep this handle and its images on the inspected model worker. Closing the owner releases all features. */
 class PromptableSegmentationModel internal constructor(private val tensors: TensorModel, val capability: Model.PromptableCapability) {

@@ -712,3 +712,111 @@ private struct PromptEditor: View {
     return try Photo.image(Tensor(dataType: 2, shape: rgb.shape, bytes: Data(pixels)))
   }
 }
+
+
+struct LiveSubtitles {
+  private(set) var committed = [String]()
+  private(set) var draft: String?
+
+  mutating func apply(_ update: CaptionUpdate) {
+    switch update {
+    case .idle: break
+    case .retract: draft = nil
+    case .draft(_, _, let text): draft = text
+    case .commit(_, _, let text):
+      committed = Array(committed.suffix(2)) + [text]
+      draft = nil
+    }
+  }
+}
+
+struct VideoCaptionLab: View {
+  let root: URL
+  let source: VisionSource
+  let admission: ConcurrencyLimiter
+  let capability: Model.Descriptor.VideoCaptionCapability
+  @State private var showing = false
+  @State private var front = true
+
+  var body: some View {
+    DisclosureGroup("Live captions · \(capability.languages.source) → \(capability.languages.target)") {
+      Toggle("Front camera", isOn: $front)
+      Text("Keep your face, hands and upper body in view. Frames stay on this device.").font(.footnote)
+      Button("Start live captions") { showing = true }
+        .sheet(isPresented: $showing) { CaptionSession(lab: self, front: front) }
+    }
+  }
+}
+
+private struct CaptionSession: View {
+  let lab: VideoCaptionLab
+  let front: Bool
+  @Environment(\.dismiss) private var dismiss
+  @Environment(\.scenePhase) private var phase
+  @State private var viewport = CameraViewport()
+  @State private var preview: CGImage?
+  @State private var subtitles = LiveSubtitles()
+  @State private var finishing = false
+  @State private var stopped = false
+  @State private var message: String?
+
+  var body: some View {
+    NavigationStack {
+      VStack(spacing: 12) {
+        if let preview {
+          Image(preview, scale: 1, label: Text("Live video")).resizable().scaledToFit()
+            .scaleEffect(x: front ? -1 : 1, y: 1)
+        } else if !stopped { ProgressView("Opening camera…") }
+        if let message { Text(message).foregroundStyle(.red) }
+        ScrollView {
+          ForEach(subtitles.committed.indices, id: \.self) { i in
+            Text(subtitles.committed[i]).font(.title3)
+          }
+          if let draft = subtitles.draft { Text(draft).italic().foregroundStyle(.secondary) }
+        }.frame(maxHeight: 180)
+        if !stopped {
+          Button(finishing ? "Finishing…" : "Finish") { finishing = true }
+            .buttonStyle(.borderedProminent).disabled(finishing || preview == nil)
+        }
+      }.padding().background(viewport)
+      .navigationTitle("Live captions")
+      .toolbar { Button(stopped ? "Done" : "Cancel") { dismiss() } }
+    }
+    .task { await run() }
+    .onChange(of: phase) { if $0 == .background || ($0 == .inactive && preview != nil) { dismiss() } }
+    .onReceive(NotificationCenter.default.publisher(for: UIApplication.didReceiveMemoryWarningNotification)) { _ in dismiss() }
+  }
+
+  @MainActor private func run() async {
+    let camera = LiveCamera(front: front)
+    do {
+      try await LiveCamera.authorize(front: front)
+      while phase == .inactive { try await Task.sleep(for: .milliseconds(50)) }
+      try Task.checkCancellation()
+      guard phase == .active, case .package(let open, let entry, let limit) = lab.source else {
+        throw LabError("Reopen the video package while Playground is active.")
+      }
+      try await ModelStore.shared.withLease(lab.root) { @MainActor in
+        try await Model.withInspected(open(), maxLoadBytes: limit, admission: lab.admission) { owner in
+          let model = try await owner.prepareVideoCaption(entry: entry)
+          while true {
+            let frame = try await camera.nextFrame(viewport.rotation)
+            try Task.checkCancellation()
+            let last = finishing
+            preview = frame.photo.preview
+            let update = try await model.push(frame.photo.rgb, captureUs: frame.captureUs, finalFrame: last)
+            try Task.checkCancellation()
+            subtitles.apply(update)
+            if last { break }
+          }
+        }
+      }
+    } catch {
+      if !Task.isCancelled { message = error.localizedDescription }
+    }
+    await camera.stop()
+    preview = nil
+    subtitles.apply(.retract)
+    stopped = true
+  }
+}

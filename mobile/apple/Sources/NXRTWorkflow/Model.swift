@@ -34,6 +34,18 @@ public final class Model: Sendable {
     public let tensors: TensorPorts?
     /// Interfaces accepting source RGB with package-defined geometry.
     public enum ImageTask: Sendable { case classification, foreground, semanticSegmentation, promptableSegmentation }
+    public struct VideoCaptionCapability: Decodable, Sendable {
+      public struct Languages: Decodable, Sendable {
+        public let source, target: String
+      }
+      public let rgb: Port
+      public let languages: Languages
+      public let maxTextBytes: Int
+      private enum CodingKeys: String, CodingKey {
+        case rgb, languages, maxTextBytes = "max_text_bytes"
+      }
+    }
+    public let videoCaption: VideoCaptionCapability?
     public let promptable: PromptableCapability?
 
     public struct PromptableCapability: Decodable, Sendable {
@@ -183,6 +195,12 @@ public final class Model: Sendable {
       } else {
         semantic = nil
       }
+      if version == 1, availability.status == "needs_preparation", contract == "pkg.nxrt.video_caption" {
+        videoCaption = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
+          .decode(VideoCaptionCapability.self, forKey: .io)
+      } else {
+        videoCaption = nil
+      }
       var labeled = false
       if version == 1, availability.status == "needs_preparation", contract == "pkg.nxrt.promptable_segmentation" {
         promptable = try data.nestedContainer(keyedBy: Field.self, forKey: .availability)
@@ -315,7 +333,7 @@ public final class Model: Sendable {
     /// Entries with SDK input descriptions. Preparation can still fail.
     public var inputInterfaces: [Descriptor] {
       descriptors.filter {
-        $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil ||
+        $0.videoCaption != nil || $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil ||
         $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil ||
         $0.transducer != nil || $0.speech != nil || $0.utterances != nil
       }
@@ -472,6 +490,15 @@ public final class Model: Sendable {
 
   public func prepareSynthesis(entry: String? = nil) async throws -> Synthesizer {
     Synthesizer(tensors: try await prepareTensors(entry: entry, contract: "pkg.nxrt.synthesis.characters"))
+  }
+
+  public func prepareVideoCaption(entry: String? = nil) async throws -> VideoCaptionModel {
+    let choices = descriptors.filter { $0.videoCaption != nil && (entry == nil || $0.entry == entry) }
+    guard choices.count == 1, let choice = choices.first, let capability = choice.videoCaption else {
+      throw NXRTError("Select one available video caption interface.")
+    }
+    return VideoCaptionModel(capability: capability,
+      tensors: try await prepareTensors(entry: choice.entry, contract: choice.contract))
   }
 
   public func preparePromptableSegmentation(entry: String? = nil) async throws -> PromptableSegmentationModel {
@@ -660,6 +687,40 @@ public struct ForegroundModel: Sendable {
     let result = try await tensors.run(["rgb": rgb], outputs: ["mask"])
     guard let mask = result["mask"] else { throw NXRTError("Missing foreground mask. Check the native SDK version.") }
     return mask
+  }
+
+  public func close() async { await tensors.close() }
+}
+
+/// Draft replaces the pending subtitle. Commit publishes one immutable sentence.
+public enum CaptionUpdate: Sendable, Equatable {
+  case idle, retract
+  case draft(startUs: Int64, endUs: Int64, text: String)
+  case commit(startUs: Int64, endUs: Int64, text: String)
+}
+
+/// One sequence per handle. Send frames serially in capture order.
+public struct VideoCaptionModel: Sendable {
+  public let capability: Model.Descriptor.VideoCaptionCapability
+  fileprivate let tensors: TensorModel
+
+  /// Supply upright, unmirrored RGB8 [1,H,W,3] and monotonic capture microseconds.
+  public func push(_ rgb: Tensor, captureUs: Int64, finalFrame: Bool = false) async throws -> CaptionUpdate {
+    let clock = try Tensor(int64: [captureUs, finalFrame ? 1 : 0], shape: [2])
+    let result = try await tensors.run(["rgb": rgb, "clock": clock], outputs: ["event", "text"])
+    guard let event = try result["event"]?.int64s(), event.count == 4,
+          let buffer = result["text"], buffer.dataType == 2,
+          let length = Int(exactly: event[3]), (0...buffer.bytes.count).contains(length),
+          let text = String(data: buffer.bytes.prefix(length), encoding: .utf8) else {
+      throw NXRTError("Invalid video caption payload. Check the native SDK version.")
+    }
+    switch event[0] {
+    case 0: return .idle
+    case 1: return .draft(startUs: event[1], endUs: event[2], text: text)
+    case 2: return .commit(startUs: event[1], endUs: event[2], text: text)
+    case 3: return .retract
+    default: throw NXRTError("Unknown video caption event. Check the native SDK version.")
+    }
   }
 
   public func close() async { await tensors.close() }

@@ -1673,6 +1673,37 @@ class PlaygroundTest {
     }
 
     // Explicit opt-in on a disposable emulator with a synthetic camera only.
+    @Test fun videoCameraFrames() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("syntheticCamera") == "frames")
+        val runner = InstrumentationRegistry.getInstrumentation()
+        val root = java.nio.file.Files.createTempDirectory("video-frames").toFile()
+        try {
+            runner.context.assets.open("videoFrames.json").use {
+                java.nio.file.Files.copy(it, File(root, "inference_metadata.json").toPath())
+            }
+            val owner = ui.activity
+            runBlocking(kotlinx.coroutines.Dispatchers.Main) {
+                for (front in listOf(true, false, true)) {
+                    owner.withCameraFrames(owner, front) { next ->
+                        ai.nxrt.Model.withInspected(root.absolutePath) { model ->
+                            val driver = model.prepareVideoCaption()
+                            var previous = -1L
+                            repeat(3) { index ->
+                                val frame = next()
+                                try {
+                                    assertTrue(frame.captureUs > previous)
+                                    previous = frame.captureUs
+                                    val update = driver.push(frame.bitmap.input(), previous, index == 2)
+                                    assertEquals(ai.nxrt.CaptionUpdate.Idle, update)
+                                } finally { frame.bitmap.recycle() }
+                            }
+                        }
+                    }
+                }
+            }
+        } finally { root.deleteRecursively() }
+    }
+
     @Test fun liveCamera() {
         val mode = InstrumentationRegistry.getArguments().getString("syntheticCamera")
         assumeTrue(mode == "granted" || mode == "denied")

@@ -1216,6 +1216,11 @@ struct Models: View {
             }
           }.id(entry.id.appendingPathComponent(String(i)))
         }
+        if let captions = item.videoCaption {
+          VideoCaptionLab(root: entry.id, source: .package(entry.open, entry: item.entry, limit: Int(modelLimit)),
+                     admission: admission, capability: captions)
+            .id(entry.id.appendingPathComponent(String(i)))
+        }
         if let task = item.imageTask {
           let source = VisionSource.package(entry.open, entry: item.entry, limit: Int(modelLimit))
           DisclosureGroup("Photo workflow · " + (item.entry ?? "Default") + " · " + item.contract) {
