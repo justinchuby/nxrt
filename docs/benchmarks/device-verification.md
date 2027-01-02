@@ -1519,3 +1519,41 @@ second varied between processes.
 Applying the nibble masks to whole Q4_K words before converting them
 to byte vectors measured 153.75 tok/s (153.66–153.86) on ordinary
 greedy. This overlaps the final build's range. Keep the byte masks.
+
+### Read the previous recurrent state before convolution
+
+In the single-step gated readout, the previous state addresses depend
+only on the row, key position and value slice. Load those vectors before
+the optional convolution and its workgroup barrier. The same registers
+then hold decayed state. Keep the readout, updates and normalization
+in FP32 and keep the original reduction order.
+
+Repeat the preceding M5 Ultra comparison against 77e651d83 with the
+same release CLI, prompt, loop settings and 96-token limit. Each chat
+row compares 12 seeds using the recommended parameters. Greedy uses
+12 warm Function samples. These figures precede the key-width check
+cleanup, which does not change the model's tile counts.
+
+| Mode | Function tok/s before → after | First ms before → after | Total ms before → after |
+| --- | ---: | ---: | ---: |
+| Ordinary greedy | 154.13 → 155.37 | 48.24 → 48.31 | 664.74 → 659.72 |
+| Ordinary Thinking | 145.60 → 146.60 | 95.37 → 95.18 | 747.84 → 743.42 |
+| Ordinary Non-thinking | 143.83 → 145.01 | 95.88 → 95.80 | 756.18 → 751.32 |
+| Greedy MTP cap three | 186.56 → 186.83 | 49.25 → 49.13 | 558.36 → 557.59 |
+
+All token IDs, publication sizes and speculative counts matched for
+each workload. All 24 ordinary chat pairs improved. The MTP interquartile
+ranges overlapped. In separate ordinary greedy processes, repeating
+the early load gave 154.82 tok/s. Computing the per-head decay and
+update factors once alongside convolution and broadcasting them via
+workgroup memory gave 154.59 alone and 155.14 with the early load.
+Keep only the independent state reads.
+
+After unifying the width checks, ordinary greedy measured 155.07 tok/s
+(IQR 154.90–155.17) with identical tokens. In a separate instrumented
+six-token run without the device loop, time individual dispatches
+144–223 of the 568-dispatch forward. Discard the first ten calls and
+compare 120 calls at recurrent dispatches 144, 156, 168, 195, 207 and
+219. Their median GPU times went from 13 µs each to 12, 11, 11, 12,
+11 and 11 µs respectively. Separate submissions change scheduling,
+so these timings only diagnose the kernel.
