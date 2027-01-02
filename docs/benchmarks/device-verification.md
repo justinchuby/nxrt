@@ -4357,3 +4357,65 @@ proposal acceptance on identical target IDs. Equal final greedy IDs
 alone cannot detect a mismatched draft feature. Carry the feature
 semantics explicitly when exporting a sidecar. A model name cannot
 establish this contract.
+
+### DFlash2 feature comparison
+
+On the Q8_0 draft from the 4K experiment, the GGUF already gives
+block inputs 20, 24, 28, 32 and 36. These follow the five zero-based
+output layers in the source configuration. Leave the indices unchanged.
+The synthetic two-layer CPU test checks the captured values against
+`blk.1.hc_attn.mixed` and `blk.0.hc_attn.mixed` from the independent
+[NumPy implementation](../../crates/onnx-gguf-importer/tests/fixtures/qwen4/reference.py)
+for token 0, including the first block's per-layer embedding. The full
+checkpoint comparison measures acceptance and generation. It does not
+provide a reference dump of the full model's internal activations.
+
+Use the trusted unmodified DFlash2 draft as `DFLASH`. Set the
+[GGUF feature source](../../crates/onnx-gguf-importer/README.md)
+on a separate copy. The benchmark helper keeps all 81 tensor offsets
+relative to the aligned payload. Its SHA-256 before and after was
+`aca0a060c305411c043037e51dee376598abd45fb9465408cecba6a4d139d448`.
+
+```sh
+export DFLASH_MIX="$PWD/dflash-mix.gguf"
+uv run --python 3.12 scripts/test_benchmark_dflash_taps.py
+uv run --python 3.12 scripts/benchmark_dflash_taps.py "$DFLASH" "$DFLASH_MIX" hc_mix
+export NXRT_SPEC_DYNAMIC_K=0 NXRT_DEVICE_TOKEN_LOOP=4
+export NXRT_DECODER_BENCH_SEEDS='[42,43,44]'
+```
+
+Use each file in turn with `--spec-type dflash2 --dflash-model "$DFLASH"
+--spec-draft-max 4` on the same 64-core M5 Ultra, Q4_K_M target, 4,224
+capacity, raw Python prompt of 4,096 tokens and 128 greedy outputs.
+Use a warmup pair then alternate Function and Inline once per seed,
+with Metal timing off. Run each artifact separately.
+
+| Feature | Median tok/s (range) | First ms | Last ms | Accepted | Verifications |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Layer input mean | 88.02 (86.82–88.12) | 1822.39 | 3263.90 | 58/270 | 69 |
+| Learned mix | 114.37 (114.21–114.71) | 1808.79 | 2920.64 | 74/209 | 53 |
+
+All runs matched the 128 greedy token IDs (digest prefix
+`6511de0364`). The mix improved median throughput by 29.9% on this
+prompt. An earlier pair before sharing the grouped reshape measured
+87.97 and 106.39 tok/s with the same IDs, grouping and counters for
+each respective feature. The MTP results above remain faster.
+
+For sampling, use the earlier CPU-cache chat prompt with 96 outputs,
+the same cap, loop and seeds. Use top-k 20, high reasoning effort with
+temperature 1, top-p 0.95 and presence penalty 0, or thinking off with
+0.7, 0.80 and 1.5. These runs preceded sharing the grouped reshape
+between layer-input taps and normalization. Acceptance pools one
+trace per seed. Throughput includes both dispatches per seed.
+
+| Mode | Mean tok/s (range) | Mix tok/s (range) | Mean acceptance | Mix acceptance |
+| --- | ---: | ---: | ---: | ---: |
+| High | 124.95 (91.42–136.82) | 136.00 (86.04–141.43) | 35.6% | 35.5% |
+| Off | 101.91 (91.53–119.32) | 126.16 (110.64–130.52) | 25.9% | 34.1% |
+
+Function and Inline matched within each seed and draft. Across drafts
+the first sampled ID difference was at position nine (one-based) for
+all six combinations. A different deterministic proposal changes how
+the verifier maps draws to IDs. These are different continuations.
+Three seeds give no proof of distributional equality. The high-effort
+results show that improved acceptance is workload-dependent.

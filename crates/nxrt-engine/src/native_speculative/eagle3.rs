@@ -147,13 +147,20 @@ impl GgufEagle3Runner {
     pub(crate) fn load_from_gguf(
         path: &Path,
         trunk_sources: &[AdmittedWeightSource],
-        trunk_tap_layers: &[usize],
+        (trunk_tap_layers, tap_source): (
+            &[usize],
+            onnx_gguf_importer::speculative::HiddenTapSource,
+        ),
         device: crate::NativeDecodeDevice,
         context_limit: Option<std::num::NonZeroUsize>,
         policy: &GgufImportPolicy,
         onnx_load_limits: &nxrt_loader::OnnxLoadLimits,
         governor: &Arc<EngineResources>,
     ) -> anyhow::Result<Self> {
+        anyhow::ensure!(
+            tap_source == onnx_gguf_importer::speculative::HiddenTapSource::LayerInput,
+            "EAGLE-3 requires layer input taps, reload the target without attention input taps"
+        );
         let mapping = governor.mapping_admission();
         let control = crate::ModelLoadControl::uncancelled();
 

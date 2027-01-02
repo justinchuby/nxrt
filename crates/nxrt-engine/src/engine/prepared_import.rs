@@ -1215,6 +1215,7 @@ pub(crate) struct PreparedImport {
     pub(super) effective_context: usize,
     /// Ordered trunk layer indices actually exported in `hidden_tap_features`.
     pub(crate) exported_tap_layers: Vec<usize>,
+    pub(crate) tap_source: onnx_gguf_importer::speculative::HiddenTapSource,
     build_options: onnx_gguf_importer::BuildOptions,
     pub(super) onnx_load_limits: nxrt_loader::OnnxLoadLimits,
     // Placement is resolved once against the actual preparation options. A
@@ -1688,6 +1689,7 @@ impl PreparedImport {
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
+                tap_source: Default::default(),
                 device,
                 explicit_cuda: None,
                 retained_amd: None,
@@ -1773,6 +1775,7 @@ impl PreparedImport {
                 source_context,
                 effective_context,
                 exported_tap_layers: Vec::new(),
+                tap_source: Default::default(),
                 device,
                 explicit_cuda: None,
                 retained_amd: None,
@@ -1801,6 +1804,7 @@ impl PreparedImport {
                 || config.speculative_pool.needs_verify_traces()
                 || std::env::var_os("NXRT_EXPORT_VERIFY_TRACES").is_some());
         use onnx_gguf_importer::speculative;
+        let mut tap_source = speculative::HiddenTapSource::default();
         let mut union_taps: Vec<usize> = Vec::new();
         if let Some(trunk_layers) = module.speculative_trunk_layers(valid_tokens.is_some()) {
             let want_taps = config.speculative_pool.needs_layer_taps()
@@ -1831,6 +1835,11 @@ impl PreparedImport {
                         let mut buf = Vec::new();
                         let _ = file.take(cap as u64).read_to_end(&mut buf);
                         if let Ok(hdr) = nxrt_loader::gguf_index(&buf, file_len) {
+                            if Some(sidecar_path)
+                                == config.speculative_pool.dflash_sidecar.as_deref()
+                            {
+                                tap_source = speculative::dflash_tap_source(&hdr)?;
+                            }
                             speculative::extend_taps(&mut union_taps, trunk_layers, &hdr);
                         }
                     }
@@ -1859,6 +1868,7 @@ impl PreparedImport {
                     nxrt_mobius::models::hybrid_causal::HybridExportExtras {
                         export_mtp_hidden,
                         hidden_tap_layers,
+                        hidden_tap_source: tap_source,
                         export_verify_trajectories,
                     },
                 )
@@ -2041,6 +2051,7 @@ impl PreparedImport {
             source_context,
             effective_context,
             exported_tap_layers: union_taps,
+            tap_source,
             device,
             explicit_cuda,
             retained_amd,

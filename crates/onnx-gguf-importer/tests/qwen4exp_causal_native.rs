@@ -774,6 +774,107 @@ fn qwen4exp_fixed_qsa_matches_growing_cache_across_prefill_and_decode() {
 }
 
 #[test]
+fn hybrid_taps_preserve_logits_and_use_declared_stream_features() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("actual.gguf");
+    std::fs::write(&path, SyntheticQwen4Fixture::new().single_file()).unwrap();
+    let source = admitted_source::open(&path);
+    let group = nxrt_loader::AdmittedGgufGroup::from_sources(
+        std::slice::from_ref(&source),
+        1,
+        source.bytes().len(),
+        || Ok(()),
+    )
+    .unwrap();
+    let options = BuildOptions {
+        context_limit: std::num::NonZeroUsize::new(5),
+        ..options()
+    };
+    let resolved = gguf::resolve(&group, options, None).unwrap();
+    let build = |hidden_tap_source, hidden_tap_layers: &[usize]| {
+        let built = resolved
+            .build_with_hybrid_extras(
+                options.sequence_source,
+                nxrt_mobius::builder::Limits {
+                    max_nodes: options.max_nodes,
+                    max_inline_bytes: options.max_inline_bytes,
+                },
+                None,
+                None,
+                true,
+                false,
+                HybridExportExtras {
+                    hidden_tap_source,
+                    hidden_tap_layers,
+                    ..HybridExportExtras::default()
+                },
+            )
+            .unwrap();
+        quality::assert_clean(&built.graph);
+        let abi = built.decoder_abi();
+        let session = InferenceSession::builder()
+            .model_graph_with_keyed_weights(
+                built.graph,
+                vec![KeyedWeightFile::gguf_source(source.clone())],
+            )
+            .execution_provider(nxrt_ep_cpu::CpuExecutionProvider::unfused().unwrap())
+            .build()
+            .unwrap();
+        (session, abi)
+    };
+    use gguf::speculative::HiddenTapSource::{AttentionInput, LayerInput};
+    let run = |source, layers: &[usize]| {
+        let (mut session, abi) = build(source, layers);
+        let state = seed(&abi);
+        let ids = Tensor::from_i64(&[1, 1], &TOKENS[..1]).unwrap();
+        let positions = Tensor::from_i64(&[1, 1], &[0]).unwrap();
+        let mut inputs = vec![("input_ids", &ids), ("position_ids", &positions)];
+        inputs.extend(state.iter().map(|(name, value)| (name.as_str(), value)));
+        let outputs = session.run(&inputs).unwrap();
+        let read = |name| {
+            outputs[session
+                .outputs()
+                .iter()
+                .position(|v| v.name == name)
+                .unwrap()]
+            .to_vec_f32()
+        };
+        (read("logits"), read("hidden_tap_features"))
+    };
+    let (original, mean) = run(LayerInput, &[0]);
+    let (actual, mixed) = run(AttentionInput, &[1, 0]);
+    let (_, first) = run(AttentionInput, &[0]);
+    assert_eq!(original, actual);
+    assert_eq!(mixed.len(), 8);
+    assert!(mixed.iter().all(|v| v.is_finite()));
+    assert_eq!(first, &mixed[4..]);
+    // Independent fixtures/qwen4/reference.py Model.run([[0]], [1]).
+    // The two identical embedding streams precede PLE. The attention
+    // mixtures are diagnostics blk.{1,0}.hc_attn.mixed in requested order.
+    let expected = [
+        -0.19101124,
+        0.,
+        0.19101124,
+        -0.03370786,
+        -0.8101025,
+        0.04847626,
+        0.72231793,
+        -0.09776452,
+        -1.0012534,
+        0.00032622367,
+        0.88039553,
+        -0.10102566,
+    ];
+    assert_eq!(mean.len(), 4);
+    for (observed, reference) in mean.into_iter().chain(mixed).zip(expected) {
+        assert!(
+            (observed - reference).abs() < 2e-5,
+            "{observed} vs {reference}"
+        );
+    }
+}
+
+#[test]
 fn qwen4exp_padded_prefix_preserves_gated_delta_and_ple_feedback_and_verify_traces() {
     let dir = tempfile::tempdir().unwrap();
     let path = dir.path().join("actual.gguf");

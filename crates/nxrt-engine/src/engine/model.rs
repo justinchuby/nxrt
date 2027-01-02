@@ -652,6 +652,7 @@ pub(crate) struct SidecarLoadContext {
     pub(crate) trunk_gguf_sources: Vec<nxrt_loader::AdmittedWeightSource>,
     /// Ordered layer indices exported in the trunk's `hidden_tap_features` port.
     pub(crate) trunk_tap_layers: Vec<usize>,
+    pub(crate) tap_source: onnx_gguf_importer::speculative::HiddenTapSource,
 }
 
 impl Engine {
@@ -1061,7 +1062,7 @@ impl Engine {
                     let runner = crate::native_speculative::dflash2::DFlash2Runner::load_from_gguf(
                         path,
                         &ctx.trunk_gguf_sources,
-                        &ctx.trunk_tap_layers,
+                        (&ctx.trunk_tap_layers, ctx.tap_source),
                         ctx.device.clone(),
                         &ctx.gguf_import,
                         &ctx.onnx_load_limits,
@@ -1086,7 +1087,7 @@ impl Engine {
                         crate::native_speculative::eagle3::GgufEagle3Runner::load_from_gguf(
                             path,
                             &ctx.trunk_gguf_sources,
-                            &ctx.trunk_tap_layers,
+                            (&ctx.trunk_tap_layers, ctx.tap_source),
                             ctx.device.clone(),
                             ctx.context_limit,
                             &ctx.gguf_import,

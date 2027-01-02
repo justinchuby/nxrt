@@ -320,6 +320,16 @@ chunks, including all eight state tensors. See
 [the reproducible reference](tests/fixtures/qwen4/PROVENANCE.md). The Task test
 also checks the committed independent arrays on ordinary Cargo runs.
 
+A DFlash GGUF can declare the NXRT string extension `dflash.tap_reduce`.
+The layer IDs in `dflash.target_layers` identify block inputs. For hybrid
+multi-stream targets, `hc_mean` (also the default when absent) averages the
+residual streams before any per-layer embedding. Use `hc_mix` for a draft
+trained on the learned mixture that enters the block's attention or recurrent
+operator after that embedding. NXRT reuses this activation. All consumers of
+`hidden_tap_features` must agree on its source, including dynamically loaded
+drafts. Reload the target to change the source. See the
+[feature comparison](../../docs/benchmarks/device-verification.md#dflash2-feature-comparison).
+
 An MTP source can opt into strided draft scoring by supplying both the
 integer metadata field `qwen4exp.nextn.draft_bucket_count` and the tensor
 `nextn.draft_scorer.weight` with logical shape [vocabulary, hidden].
