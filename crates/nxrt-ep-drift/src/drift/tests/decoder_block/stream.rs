@@ -413,12 +413,14 @@ fn stream_fuses_complementary_projection_slices() -> anyhow::Result<()> {
 
 fn check_projection_slices(device: Option<Device>) -> anyhow::Result<()> {
     for rows in [1, 3] {
-        check_projection_rows(device.as_ref(), rows)?;
+        for swish in [false, true] {
+            check_projection_rows(device.as_ref(), rows, swish)?;
+        }
     }
     Ok(())
 }
 
-fn check_projection_rows(device: Option<&Device>, rows: usize) -> anyhow::Result<()> {
+fn check_projection_rows(device: Option<&Device>, rows: usize, swish: bool) -> anyhow::Result<()> {
     use nxrt_ir::graph_rewrite::OptimizationPass;
     use nxrt_ir::{DataType, Node, NodeId, TensorData, WeightRef, static_shape};
     use std::sync::Arc;
@@ -467,6 +469,9 @@ fn check_projection_rows(device: Option<&Device>, rows: usize) -> anyhow::Result
     .into_iter()
     .enumerate()
     {
+        if !swish && op == "Swish" {
+            continue;
+        }
         graph.insert_node(Node::new(
             NodeId(i as u32),
             op,
@@ -474,7 +479,8 @@ fn check_projection_rows(device: Option<&Device>, rows: usize) -> anyhow::Result
             vec![output],
         ));
     }
-    graph.add_output(activated);
+    let normalized = if swish { activated } else { low_scaled };
+    graph.add_output(normalized);
     graph.add_output(gate);
     let pass = crate::drift::stream_writeback::FuseProjectionSlices;
     let replacements = pass.closed_replacements(&graph)?;
@@ -492,7 +498,7 @@ fn check_projection_rows(device: Option<&Device>, rows: usize) -> anyhow::Result
             .replacement
             .output_values()
             .collect::<Vec<_>>(),
-        [activated, gate]
+        [normalized, gate]
     );
     let mut observable = graph.clone();
     observable.add_output(low);

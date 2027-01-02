@@ -1670,10 +1670,9 @@ pub(super) fn emit_projection_slices(
     float4 gate = 1.0f / (1.0f + exp(-divided));
     result = divided * gate;
   }
-  args.normalized.Write(result, row, 0, slice);
 "#
     } else {
-        "float4 divided = args.input.Read(row, 0, slice) / divisor;\n  args.normalized.Write(divided, 0, 0, slice);"
+        "float4 result = args.input.Read(row, 0, slice) / divisor;"
     };
     let source = format!(
         r#"
@@ -1683,6 +1682,7 @@ MAIN_FUNCTION($0) {{
   if (slice >= {slices}) return;
   float divisor = ucl::Reinterpret<uint, float>({divisor}u);
   {low_rank_write}
+  args.normalized.Write(result, row, 0, slice);
   if (slice == 0) {{
     float4 y = args.input.Read(row, 0, {slices});
     float4 result;
