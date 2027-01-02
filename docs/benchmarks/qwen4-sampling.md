@@ -399,6 +399,34 @@ calls, GPU median and p95 fell from 1.340 and 1.379 ms to 0.893 and
 0.906 ms. The 48 three-row target verification calls took 9.471 and
 9.411 ms median respectively. The target computation is unchanged.
 
+### How many proposals help with a Q8_0 draft head?
+
+Repeat the two chat profiles above with the same Q8_0 artifact,
+96 tokens and seeds 42–53. Set both `--spec-draft-max` and
+`NXRT_DEVICE_TOKEN_LOOP` to the cap and leave adaptive widths enabled.
+Run Thinking then Non-thinking for cap two, then repeat for cap four.
+Use the [48 additional Function samples](qwen4-draft-q8-width.csv)
+alongside the cap-three Q8_0 rows above. Times and throughput are
+medians. Counts are totals across all 12 seeds per row.
+
+| Profile | Cap | tok/s | First ms | Total ms | Accepted / proposed | Verifications |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| Thinking | 2 | 160.65 | 106.97 | 698.29 | 586 / 901 | 522 |
+| Thinking | 3 | 162.88 | 107.00 | 690.06 | 658 / 1,127 | 459 |
+| Thinking | 4 | 146.99 | 107.03 | 753.47 | 664 / 1,321 | 446 |
+| Non-thinking | 2 | 157.03 | 108.67 | 713.57 | 574 / 931 | 541 |
+| Non-thinking | 3 | 148.11 | 108.41 | 750.06 | 618 / 1,223 | 505 |
+| Non-thinking | 4 | 139.99 | 108.59 | 787.44 | 643 / 1,409 | 468 |
+
+For Non-thinking, cap two made 36 more verification calls than cap
+three but saved 292 proposals. It won 9/12 throughput pairs and saved
+33.54 ms in median paired total time. Thinking favored cap three on
+7/12 seeds. Cap four beat three on only one seed in each mode despite
+the lower verification count. Function and Inline agreed within each
+configuration. Different caps can change random draws and output tokens.
+These single-prompt results guide the next comparison without changing
+the runtime default.
+
 ## Reproduce the comparison
 
 Build in a checkout of the revision above. Set `MODEL`, `MTP` and
