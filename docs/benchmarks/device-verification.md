@@ -1285,3 +1285,41 @@ and 0.86 ms preparing shared outputs across the verification calls.
 An experimental ONNX Gather and Where selected the accepted recurrent
 plane in the connected graph. Even with flat trajectory outputs, the
 extra GPU work largely offset host savings. This experiment was dropped.
+
+### Subgroup TopK for small candidate lists
+
+Repeat the [connected chat profiles](qwen4-sampling.md#connected-chat-profiles-after-the-two-step-sampling-change)
+on M5 Ultra using the 723cb5f63 CLI, the c38dcc6f4 plugin and then the
+updated plugin. With tracing disabled and seed 42, compare 12 warm
+Function requests per configuration. Both ordinary and MTP use
+`NXRT_DEVICE_TOKEN_LOOP=2` here. Each request generated 96 tokens.
+
+| Profile | Strategy | Function tok/s | First publication ms | Total ms |
+| --- | --- | ---: | ---: | ---: |
+| Thinking | Ordinary | 143.73 → 145.34 | 95.43 → 95.95 | 756.46 → 749.42 |
+| Non-thinking | Ordinary | 141.21 → 142.98 | 95.73 → 96.40 | 768.83 → 760.61 |
+| Thinking | MTP 2 | 160.04 → 161.19 | 108.31 → 108.34 | 701.92 → 697.63 |
+| Non-thinking | MTP 2 | 134.83 → 135.46 | 109.80 → 109.84 | 814.32 → 811.17 |
+
+All four configurations reproduced their IDs, publication sizes and
+speculation counts. The measured changes are small. The 32-lane sort
+doubles the number of blocks in the first two stages to 256 and 16
+while halving the number of ranks per block. Four rows still need
+256 KiB and 16 KiB respectively for keys and indices. A prototype
+with 512 first-stage blocks measured 145.29 tok/s for ordinary Thinking.
+
+For a separate diagnostic, repeat the dispatch in
+`metal_v5_topk_rolling_large_channels_matches_reference` 51 times with
+248,320 unmasked columns, K of 20 and Metal timing enabled. Discard
+the first call per shape. Across two runs per kernel the
+single-row GPU medians fell from 170–189 to 120 microseconds. Three
+rows took 326–328 versus 151–229 microseconds. Four rows varied from
+179–181 to 120–247 microseconds, with no consistent improvement.
+
+Repeat MTP at cap three with the [12-seed sweep](qwen4-sampling.md#sensitivity-to-the-sampling-seed)
+and loop limit three, running the updated version first. All 24 pairs
+matched IDs, publication sizes and counters. Thinking went from 144.98
+to 145.17 tok/s with seven wins, too close to infer a stable improvement.
+Non-thinking went from 129.20 to 129.74 tok/s with twelve wins. Median
+paired total savings were 1.15 ms and 4.08 ms respectively. These rates
+include verification calls with different row counts.

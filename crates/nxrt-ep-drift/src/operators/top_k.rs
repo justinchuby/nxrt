@@ -204,23 +204,36 @@ impl TopK {
             && constant_tail_start.is_none_or(|start| start >= 64)
             && builder.supports_x_workgroup(SORT_THREADS)?
         {
-            let max_splits = (eff_channels as u32) / (slot_k * 2);
-            // For small candidate lists use the same tree on short batches
-            // as on a single wide row. Bound the first stage to 512 blocks
-            // (256 KiB for 64 key/index pairs per block).
+            // One subgroup holds 32 ranks. Double the number of independent
+            // blocks at half the old slot count so both scratch stages stay
+            // within the same byte budget. Leave headroom for rounding the
+            // last span to a multiple of 32 with signed shader indices.
             let short_batch = w <= 4 && slot_k == 64 && eff_channels >= 65_536;
-            let target_splits = if w == 1 || short_batch {
-                if eff_channels >= 65_536 { 128 } else { 64 }
+            let lane_sort = short_batch && k <= 32 && eff_channels <= i32::MAX / 2;
+            let (threads, slot_k, target_splits) = if lane_sort {
+                (32, 32, 256)
+            } else if w == 1 || short_batch {
+                (
+                    SORT_THREADS,
+                    slot_k,
+                    if eff_channels >= 65_536 { 128 } else { 64 },
+                )
             } else {
-                16
+                (SORT_THREADS, slot_k, 16)
             };
+            let max_splits = (eff_channels as u32) / (slot_k * 2);
             let splits = target_splits.min(max_splits);
             if splits >= 2
                 && (w as u32)
                     .checked_mul(splits)
-                    .is_some_and(|wg| wg <= u32::MAX / SORT_THREADS)
+                    .is_some_and(|wg| wg <= u32::MAX / threads)
             {
-                let (stage1, stage2_opt, stage_final) = if splits >= 32 {
+                let (stage1, stage2_opt, stage_final) = if lane_sort {
+                    let mid_splits = 16;
+                    let (first, middle, last) =
+                        subgroup_tree(self.largest, k, eff_channels, splits, mid_splits);
+                    (first, Some((mid_splits, middle)), last)
+                } else if splits >= 32 {
                     // 3-stage tree reduction (splits -> mid_splits -> 1) cuts
                     // single-workgroup sequential merges by ~4-6x at 768K..1M.
                     let mid_splits = 8u32;
@@ -231,7 +244,7 @@ impl TopK {
                         slot_k,
                         splits,
                         mid_splits,
-                        SORT_THREADS,
+                        threads,
                     );
                     (s1, Some((mid_splits, smid)), sfin)
                 } else {
@@ -241,20 +254,20 @@ impl TopK {
                         eff_channels,
                         slot_k,
                         splits,
-                        SORT_THREADS,
+                        threads,
                     );
                     (s1, None, s2)
                 };
                 let part_desc = Tensor::new([1, splits as i32, w, slot_k as i32], Scalar::I32)?;
                 // SAFETY: each (row, split) workgroup owns a disjoint 4-aligned slice
-                // of `src` and writes its sorted top-`slot_k` ordered keys and global indices.
+                // of `src` and writes sorted keys and global indices for at least the first K ranks.
                 let partials = unsafe {
                     builder.shader(
                         &stage1,
                         &[(c"src", input)],
                         &[(c"part_keys", part_desc), (c"part_idx", part_desc)],
-                        Some([w as u32 * splits * SORT_THREADS, 1, 1]),
-                        Some([SORT_THREADS, 1, 1]),
+                        Some([w as u32 * splits * threads, 1, 1]),
+                        Some([threads, 1, 1]),
                     )
                 }?;
                 let (final_keys, final_idx) = if let Some((mid_splits, smid)) = stage2_opt {
@@ -267,8 +280,8 @@ impl TopK {
                             &smid,
                             &[(c"part_keys", &partials[0]), (c"part_idx", &partials[1])],
                             &[(c"mid_keys", mid_desc), (c"mid_idx", mid_desc)],
-                            Some([w as u32 * mid_splits * SORT_THREADS, 1, 1]),
-                            Some([SORT_THREADS, 1, 1]),
+                            Some([w as u32 * mid_splits * threads, 1, 1]),
+                            Some([threads, 1, 1]),
                         )
                     }?;
                     (mids[0].clone(), mids[1].clone())
@@ -286,8 +299,8 @@ impl TopK {
                             (c"part_idx", &final_idx),
                         ],
                         &[(c"values", values), (c"indices", indices)],
-                        Some([w as u32 * SORT_THREADS, 1, 1]),
-                        Some([SORT_THREADS, 1, 1]),
+                        Some([w as u32 * threads, 1, 1]),
+                        Some([threads, 1, 1]),
                     )
                 }?;
                 return Ok((pair[0].clone(), pair[1].clone()));
@@ -811,6 +824,125 @@ fn payloads(
         .replace("args.elements", &elements.to_string())
         .replace("args.value_bits", &(bytes * 8).to_string());
     builder.named_word_shader([(c"src", input)], [1, 1, 1, lanes], Some(grid), &source)
+}
+
+// One candidate per lane. Each block contributes an ascending sequence
+// against the descending running winners, forming a bitonic merge.
+fn subgroup_tree(
+    largest: bool,
+    k: i32,
+    channels: i32,
+    splits: u32,
+    mid: u32,
+) -> (String, String, String) {
+    debug_assert!(splits.is_multiple_of(mid) && (1..=32).contains(&k));
+    let invert = if largest { "" } else { "key = ~key;" };
+    let span = (channels as u32).div_ceil(splits * 32) * 32;
+    let first = format!(
+        r#"
+  int start = group * {span};
+  int end = min(start + {span}, {channels});
+  for (int base = start; base < end; base += 32) {{
+    int idx = base + lane;
+    uint key = 0u;
+    if (idx < {channels}) {{
+      float val = args.src.Read(x, 0, idx / 4)[lane % 4];
+      uint order_bits = ucl::Reinterpret<float, uint>(val);
+      {FLOAT_ORDER}
+      {invert}
+    }} else {{
+      idx = {channels};
+    }}
+    // Equal keys in this later block lose the tie to earlier indices.
+    if (base > start && simd_max(key) <= simd_broadcast(best, {k} - 1)) continue;
+    for (int width = 2; width <= 32; width *= 2) {{
+      for (int stride = width / 2; stride > 0; stride /= 2) {{
+        uint other = simd_shuffle(key, ushort(lane ^ stride));
+        int id = simd_shuffle(idx, ushort(lane ^ stride));
+        bool prefer_max = ((lane & stride) != 0) != ((lane & width) != 0);
+        if ((other > key || (other == key && id < idx)) == prefer_max) {{
+          key = other;
+          idx = id;
+        }}
+      }}
+    }}
+"#
+    );
+    // Subsequent stages read the sorted runs in reverse order. The compare
+    // at distance 32 discards the losing half before sorting the winners.
+    let merge = |blocks: u32| {
+        format!(
+            r#"
+  for (int sp = group * {blocks}; sp < (group + 1) * {blocks}; ++sp) {{
+    int rank = 31 - lane;
+    uint key = ucl::Reinterpret<int, uint>(args.part_keys.Read(x, sp, rank / 4)[rank % 4]);
+    int idx = args.part_idx.Read(x, sp, rank / 4)[rank % 4];
+"#
+        )
+    };
+    let stage = |groups: u32, load: &str, write: &str| {
+        format!(
+            r#"
+MAIN_FUNCTION($0) {{
+  int lane = ucl::GetLocalId<0>();
+  int wg = ucl::GetGroupId<0>();
+  int x = wg / {groups};
+  int group = wg % {groups};
+  uint best = 0u;
+  int winner = {channels};
+  {load}
+    if (key > best || (key == best && idx < winner)) {{
+      best = key;
+      winner = idx;
+    }}
+    for (int stride = 16; stride > 0; stride /= 2) {{
+      uint other = simd_shuffle(best, ushort(lane ^ stride));
+      int id = simd_shuffle(winner, ushort(lane ^ stride));
+      if ((other > best || (other == best && id < winner)) == ((lane & stride) == 0)) {{
+        best = other;
+        winner = id;
+      }}
+    }}
+  }}
+  int slice = lane % 8;
+  int4 ids, keys;
+  for (int j = 0; j < 4; ++j) {{
+    ids[j] = simd_shuffle(winner, ushort(slice * 4 + j));
+    keys[j] = ucl::Reinterpret<uint, int>(simd_shuffle(best, ushort(slice * 4 + j)));
+  }}
+  if (lane >= 8) return;
+  {write}
+}}
+"#
+        )
+    };
+    let partial = |port: &str| {
+        format!(
+            r#"
+  args.{port}_keys.Write(keys, x, group, slice);
+  args.{port}_idx.Write(ids, x, group, slice);"#
+        )
+    };
+    let final_write = format!(
+        r#"
+  if (slice * 4 >= {k}) return;
+  float4 vals = float4(0.0f);
+  for (int j = 0; j < 4; ++j) {{
+    if (slice * 4 + j < {k}) vals[j] = args.src.Read(x, 0, ids[j] / 4)[ids[j] % 4];
+    else ids[j] = 0;
+  }}
+  args.values.Write(vals, x, 0, slice);
+  args.indices.Write(int4(ids.x, 0, ids.y, 0), x, 0, slice * 2);
+  if (slice * 2 + 1 < args.indices.Slices()) {{
+    args.indices.Write(int4(ids.z, 0, ids.w, 0), x, 0, slice * 2 + 1);
+  }}
+"#
+    );
+    (
+        stage(splits, &first, &partial("part")),
+        stage(mid, &merge(splits / mid), &partial("mid")),
+        stage(1, &merge(mid), &final_write),
+    )
 }
 
 fn subgroup_selection_source(largest: bool, k: i32) -> String {
