@@ -427,7 +427,7 @@ struct Models: View {
   @State private var message: String?
   @State private var weights: HubGroup?
   @State private var dimensions: [Int64: String] = [:]
-  @State private var packageCheck: (choices: [Model.GenerationChoice], canGenerate: Bool, speech: SpeechCapability?, details: String, workflows: [Model.Descriptor])?
+  @State private var packageCheck: (choices: [Model.GenerationChoice], canGenerate: Bool, details: String, workflows: [Model.Descriptor])?
   @State private var declaration: ModelDeclaration?
   @State private var media: MediaFeed?
   @State private var edits: [String: String] = [:]
@@ -1097,12 +1097,20 @@ struct Models: View {
       }
     }
     if entry.packaged, let check = packageCheck {
-      let details = check.speech != nil || !check.workflows.isEmpty ? "Package details" : "Text workflow unavailable"
+      let details = !check.workflows.isEmpty ? "Package details" : "Text workflow unavailable"
       DisclosureGroup(check.canGenerate ? "Text workflow declared · execution untested" : details) {
         Text(check.details).font(.caption).textSelection(.enabled)
       }
       ForEach(check.workflows.indices, id: \.self) { i in
         let item = check.workflows[i]
+        if let speech = item.speech {
+          if PackageSpeech.supports(speech) {
+            PackageSpeech(name: item.entry, capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
+                          start: { useModel(entry, $0) }, control: $speechControl).id(entry.id.appendingPathComponent(String(i)))
+          } else {
+            Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
+          }
+        }
         if let profile = item.transducer, let name = item.entry {
           DisclosureGroup("Streaming transducer · " + name) {
             if profile.supportsCaptions {
@@ -1174,14 +1182,6 @@ struct Models: View {
           WorkflowEditor(entry: entry, descriptor: item, form: WorkflowForm(ports: ports),
                          admission: admission, limit: Int(modelLimit), start: { useModel(entry, $0) })
             .id(entry.id.appendingPathComponent(String(i)))
-        }
-      }
-      if let speech = check.speech {
-        if PackageSpeech.supports(speech) {
-          PackageSpeech(capability: speech, open: entry.open, admission: admission, limit: Int(modelLimit),
-                        start: { useModel(entry, $0) }, control: $speechControl).id(entry.id)
-        } else {
-          Text("Package needs \(speech.sampleRate) Hz and \(speech.windowSamples) samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
         }
       }
       if check.canGenerate {
@@ -1316,14 +1316,12 @@ struct Models: View {
       }
       if selected.packaged {
         try Task.checkCancellation()
-        var speech: SpeechCapability?
         var choices: [Model.GenerationChoice] = []
         var workflows: [Model.Descriptor] = []
         do {
           let inspected = try await Model.inspect(path, maxLoadBytes: Int(modelLimit), admission: admission)
-          speech = inspected.speech
           choices = inspected.generationChoices
-          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil }
+          workflows = inspected.descriptors.filter { $0.tensors != nil || $0.imageTask != nil || $0.synthesis != nil || $0.entailment != nil || $0.seededNormal != nil || $0.ctc != nil || $0.transducer != nil || $0.speech != nil }
           for item in inspected.descriptors {
             for (name, view) in item.generation where view.reason != nil {
               details.append("\(name) · \(view.reason ?? view.status)")
@@ -1344,7 +1342,7 @@ struct Models: View {
           } catch { details.append(error.localizedDescription) }
         }
         try Task.checkCancellation()
-        packageCheck = (choices, available, speech, details.joined(separator: "\n"), workflows)
+        packageCheck = (choices, available, details.joined(separator: "\n"), workflows)
       }
       media = nil
       declaration = graph

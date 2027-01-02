@@ -315,6 +315,34 @@ class PlaygroundTest {
         }
     }
 
+    @Test fun namedSpeech() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("paired") == "true")
+        val context = InstrumentationRegistry.getInstrumentation().targetContext
+        val file = File(context.cacheDir, "paired.nxrtpackage")
+        val limit = 1024L * 1024 * 1024
+        ai.nxrt.ConcurrencyLimiter(1).use { host ->
+            runBlocking {
+                ai.nxrt.Model.withInspected(file.absolutePath, limit, host) { model ->
+                    check(model.speech == null)
+                    check(model.descriptors.single { it.entry == "first" }.speech?.defaultMode == "clean")
+                    check(model.descriptors.single { it.entry == "listen" }.speech?.defaultMode == "verbatim")
+                    val failure = runCatching { model.prepareSpeech("missing-speech") }.exceptionOrNull()
+                    check(failure?.message?.contains("missing-speech") == true) { "Unexpected result: $failure" }
+                }
+                val text = context.transcribePackage(file, null, host, limit, language = "en", timing = true, entry = "listen")
+                check(text.contains("brother", ignoreCase = true) && " s]" in text) { text }
+                val packets = kotlinx.coroutines.flow.flow {
+                    val samples = context.waveform(null).toFloatArray()
+                    for (i in samples.indices step 417) emit(samples.copyOfRange(i, minOf(i + 417, samples.size)))
+                }
+                var recent = ""
+                val result = recognizePackage(file, host, limit, "en", null, true, packets, "listen") { recent = it }
+                assertEquals(text, recent)
+                assertEquals(text, result)
+            }
+        }
+    }
+
     @Test fun packageSpeech() {
         assumeTrue(InstrumentationRegistry.getArguments().getString("speech") == "true")
         val context = InstrumentationRegistry.getInstrumentation().targetContext
@@ -630,6 +658,22 @@ class PlaygroundTest {
         ui.onNodeWithText("看板", substring = true).assertDoesNotExist()
         if (download == "Download Starling") ui.onNodeWithText(finalMetric, substring = true).assertDoesNotExist()
         removeExample(download)
+    }
+
+    @Test fun pairedEntry() {
+        assumeTrue(InstrumentationRegistry.getArguments().getString("pairedUI") == "true")
+        ui.onNodeWithText("Models").performClick()
+        waitForText("00 Paired fixture", substring = true)
+        tap("Model limit · 64 MiB")
+        ui.onNodeWithText("1024 MiB").performClick()
+        tap("Inspect model")
+        waitForText("Package transcription · first")
+        tap("Package transcription · listen")
+        waitForText("Mode · Default · verbatim")
+        tap("Request timestamps")
+        tap("Transcribe bundled WAV")
+        waitForText(" s]", 60000, substring = true)
+        ui.onNodeWithText("brother", substring = true, ignoreCase = true).assertExists()
     }
 
     @Test fun packageTransducer() {

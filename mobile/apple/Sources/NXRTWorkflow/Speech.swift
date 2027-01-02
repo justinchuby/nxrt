@@ -70,8 +70,9 @@ public struct CaptionWindow: Sendable, Equatable {
 }
 
 extension Model {
-  public func prepareSpeech() async throws -> SpeechModel {
-    try await worker.perform { try check(nxrt_prepare_speech($0), "Preparing speech") }
+  public func prepareSpeech(entry: String? = nil) async throws -> SpeechModel {
+    guard entry?.utf8.contains(0) != true else { throw NXRTError("Remove NUL from the entry key.") }
+    try await worker.perform { try check(nxrt_prepare_speech_entry($0, entry), "Preparing speech") }
     return SpeechModel(model: self)
   }
 }

@@ -344,6 +344,34 @@ final class DownloadTests: XCTestCase {
   }
 
   @MainActor
+  func testNamedSpeech() async throws {
+    let path = URL.cachesDirectory.appendingPathComponent("paired.nxrtpackage")
+    try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the paired fixture in the simulator app cache.")
+    let limit = 1024 * 1024 * 1024
+    let host = try ConcurrencyLimiter(limit: 1)
+    let model = try await Model.inspect(path, maxLoadBytes: limit, admission: host)
+    XCTAssertNil(model.speech)
+    XCTAssertEqual(model.descriptors.first { $0.entry == "first" }?.speech?.defaultMode, "clean")
+    XCTAssertEqual(model.descriptors.first { $0.entry == "listen" }?.speech?.defaultMode, "verbatim")
+    do {
+      _ = try await model.prepareSpeech(entry: "missing-speech")
+      XCTFail("Unknown speech entry selected another interface.")
+    } catch {
+      XCTAssertTrue(error.localizedDescription.contains("missing-speech"), error.localizedDescription)
+    }
+    await model.close()
+    let audio = try Speech.resource("brother.wav")
+    let text = try await PackageSpeech.transcribe(path, entry: "listen", audio: audio, admission: host,
+                                                  limit: limit, language: "en", timing: true)
+    XCTAssertTrue(text.localizedCaseInsensitiveContains("brother") && text.contains(" s]"), text)
+    var recent = ""
+    try await PackageSpeech.stream(path, entry: "listen", admission: host, limit: limit, language: "en",
+                                   mode: nil, timing: true, sample: Speech.waveform(audio).floats(),
+                                   ready: { _ in }, update: { recent = $0 })
+    XCTAssertEqual(recent, text)
+  }
+
+  @MainActor
   func testPackageSpeech() async throws {
     let path = URL.cachesDirectory.appendingPathComponent("speech.nxrtpackage")
     try XCTSkipUnless(FileManager.default.fileExists(atPath: path.path), "Stage the speech fixture in the simulator app cache.")

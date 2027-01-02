@@ -136,7 +136,7 @@ public final class Model: Sendable {
       }
     }
 
-    fileprivate let speech: SpeechCapability?
+    public let speech: SpeechCapability?
     public let transducer: TransducerCapability?
 
     private enum Key: String, CodingKey { case entry, contract, version, availability, execution, generation }
@@ -252,7 +252,8 @@ public final class Model: Sendable {
     self.worker = worker
     descriptorData = data
     descriptors = try JSONDecoder().decode([Descriptor].self, from: data)
-    speech = descriptors.lazy.compactMap(\.speech).first
+    let profiles = descriptors.compactMap(\.speech)
+    speech = profiles.count == 1 ? profiles.first : nil
   }
 
   /// Validate the default text generation entry without creating sessions.

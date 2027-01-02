@@ -98,7 +98,7 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                           val entailment: EntailmentCapability? = null,
                           val seededNormal: SeededNormalCapability? = null,
                           val ctc: CTCCapability? = null,
-                          val transducer: TransducerCapability? = null)
+                          val transducer: TransducerCapability? = null, val speech: SpeechCapability? = null)
 
     /** A declared interface and its owning program. Preparation still validates the assets. */
     data class GenerationChoice(val program: String?, val name: String, val chat: Boolean, val maxRows: Long)
@@ -153,6 +153,13 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 val io = availability.getJSONObject("io")
                 SeededNormalCapability(port(io.getJSONObject("noise"), "noise"), port(io.getJSONObject("sample"), "sample"))
             } else null
+            val speechView = if (contract == "pkg.nxrt.speech.encoder_decoder" &&
+                version == 1 && status == "needs_preparation") {
+                val io = availability.getJSONObject("io")
+                fun names(key: String) = io.getJSONArray(key).let { a -> List(a.length()) { a.getString(it) } }
+                SpeechCapability(io.getInt("sample_rate"), io.getInt("window_samples"), io.getInt("overlap_samples"),
+                    names("languages"), names("modes"), io.getString("default_mode"))
+            } else null
             val transducerView = if (contract == "pkg.nxrt.speech.transducer" &&
                 version == 1 && status == "needs_preparation") {
                 val io = availability.getJSONObject("io")
@@ -178,17 +185,10 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
                 contract, version, status,
                 if (availability.has("field")) availability.getString("field") else null,
                 if (availability.has("reason")) availability.getString("reason") else null, execution, tensors,
-                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView)
+                d.optJSONObject("generation")?.let(::generation).orEmpty(), imageTask, synthesis, entailment, seededNormal, ctc, transducerView, speechView)
         }
         transducer = descriptors.mapNotNull { it.transducer }.singleOrNull()
-        speech = descriptors.indexOfFirst {
-            it.contract == "pkg.nxrt.speech.encoder_decoder" && it.version == 1 && it.status == "needs_preparation"
-        }.takeIf { it >= 0 }?.let { index ->
-            val io = entries.getJSONObject(index).getJSONObject("availability").getJSONObject("io")
-            fun names(key: String) = io.getJSONArray(key).let { a -> List(a.length()) { a.getString(it) } }
-            SpeechCapability(io.getInt("sample_rate"), io.getInt("window_samples"), io.getInt("overlap_samples"),
-                names("languages"), names("modes"), io.getString("default_mode"))
-        }
+        speech = descriptors.mapNotNull { it.speech }.singleOrNull()
     }
 
     companion object {
@@ -289,8 +289,8 @@ class Model private constructor(private var handle: Long, val descriptorJson: St
         return TransducerModel(::live)
     }
 
-    fun prepareSpeech(): SpeechModel {
-        StreamNative.prepare(live())
+    fun prepareSpeech(entry: String? = null): SpeechModel {
+        StreamNative.prepareSpeechEntry(live(), entry?.utf8("Speech entry"))
         return SpeechModel(::live)
     }
 

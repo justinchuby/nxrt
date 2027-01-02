@@ -58,7 +58,7 @@ import org.json.JSONArray
 import org.json.JSONObject
 
 private data class PackageCheck(
-    val available: Boolean, val details: String, val speech: ai.nxrt.SpeechCapability?,
+    val available: Boolean, val details: String,
     val workflows: List<ai.nxrt.Model.Descriptor>, val choices: List<GenerationChoice>
 )
 
@@ -690,7 +690,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 val status = item.reason ?: "Ready to prepare"
                                 details += "${item.entry ?: "Default"} · ${item.contract} v${item.version} · $status"
                             }
-                            inspected.speech to inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null }
+                            inspected.descriptors.filter { it.tensors != null || it.imageTask != null || it.synthesis != null || it.entailment != null || it.seededNormal != null || it.ctc != null || it.transducer != null || it.speech != null }
                         }
                     }
                 } catch (error: Exception) {
@@ -708,7 +708,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                     false
                 }
                 currentCoroutineContext().ensureActive()
-                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities?.first, capabilities?.second.orEmpty(), choices)
+                packageCheck = PackageCheck(available, details.joinToString("\n"), capabilities.orEmpty(), choices)
             }
             media = null
             declaration = graph
@@ -953,12 +953,12 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                 }
             }, enabled = idle) { Text("Delete from Models") }
             if (slot.assembled && declaration == null) Text("External weights installed")
-            packageCheck?.let { (available, details, speech, workflows, choices) ->
+            packageCheck?.let { (available, details, workflows, choices) ->
                 var showDetails by remember(slot.root, details) { mutableStateOf(false) }
                 TextButton({ showDetails = !showDetails }) {
                     Text(when {
                         available -> "Text workflow declared · execution untested"
-                        speech != null || workflows.isNotEmpty() -> "Package details"
+                        workflows.isNotEmpty() -> "Package details"
                         else -> "Text workflow unavailable"
                     })
                 }
@@ -972,7 +972,20 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                         val ctc = item.ctc
                         val profile = item.transducer
                         val name = item.entry
-                        if (profile != null && name != null) {
+                        val speech = item.speech
+                        if (speech != null) {
+                            var expanded by remember { mutableStateOf(false) }
+                            OutlinedButton({ expanded = !expanded }, enabled = idle) {
+                                Text("Package transcription · ${name ?: "Default"}")
+                            }
+                            if (expanded) {
+                                if (speech.supportedWindow()) {
+                                    PackageSpeech(name, speech, lifecycle, slot::open, modelLimit, idle) { useModel(slot, it) }
+                                } else {
+                                    Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
+                                }
+                            }
+                        } else if (profile != null && name != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Streaming transducer · $name")
@@ -1027,9 +1040,7 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                     }) { useModel(slot, it) }
                                 } else Text("Playback requires a sample rate between 8 and 192 kHz.")
                             }
-                        } else if (task == null) {
-                            WorkflowEditor(slot, item, modelLimit, idle) { useModel(slot, it) }
-                        } else {
+                        } else if (task != null) {
                             var expanded by remember { mutableStateOf(false) }
                             OutlinedButton({ expanded = !expanded }, enabled = idle) {
                                 Text("Photo workflow · ${item.entry ?: "Default"} · ${item.contract}")
@@ -1041,14 +1052,9 @@ internal fun Models(lifecycle: Lifecycle, scene: Scene? = null) {
                                 ai.nxrt.Model.ImageTask.FOREGROUND ->
                                     SegmentLab(source, lifecycle, idle) { useModel(slot, it) }
                             }
+                        } else item.tensors?.let { ports ->
+                            WorkflowEditor(slot, item, remember(item) { WorkflowForm(ports) }, modelLimit, idle) { useModel(slot, it) }
                         }
-                    }
-                }
-                if (speech != null) {
-                    if (speech.supportedWindow()) {
-                        key(slot.root) { PackageSpeech(speech, lifecycle, slot::open, modelLimit, idle) { useModel(slot, it) } }
-                    } else {
-                        Text("Package needs ${speech.sampleRate} Hz and ${speech.windowSamples} samples per window. Use 8–192 kHz and windows up to 60 seconds or 960,000 samples, whichever is smaller.")
                     }
                 }
                 if (available) {
@@ -1561,10 +1567,9 @@ private fun PackageGeneration(slot: Entry, choice: GenerationChoice?, limit: Lon
 }
 
 @Composable
-private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, limit: Long, idle: Boolean,
+private fun WorkflowEditor(slot: Entry, item: ai.nxrt.Model.Descriptor, form: WorkflowForm, limit: Long, idle: Boolean,
                            start: (suspend () -> Unit) -> Unit) {
     val host = LocalAdmission.current
-    val form = remember(item) { WorkflowForm(checkNotNull(item.tensors)) }
     val edits = remember(form) { mutableStateMapOf<String, String>() }
     val sizes = remember(form) { mutableStateMapOf<WorkflowForm.Axis, String>() }
     var expanded by remember { mutableStateOf(false) }

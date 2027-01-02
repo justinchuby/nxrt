@@ -987,9 +987,11 @@ extern "C" JNIEXPORT jbyteArray JNICALL Java_ai_nxrt_StreamNative_nextStep(
     });
 }
 
-extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepare(JNIEnv *env, jobject, jlong model) {
+extern "C" JNIEXPORT void JNICALL Java_ai_nxrt_StreamNative_prepareSpeechEntry(
+    JNIEnv *env, jobject, jlong model, jbyteArray key) {
     guarded<int>(env, [&] {
-        check(env, nxrt_prepare_speech(reinterpret_cast<NxrtModel *>(model)));
+        check(env, nxrt_prepare_speech_entry(reinterpret_cast<NxrtModel *>(model),
+                                            key ? utf8(env, key).c_str() : nullptr));
         return 0;
     });
 }

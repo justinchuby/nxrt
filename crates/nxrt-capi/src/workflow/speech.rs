@@ -47,7 +47,26 @@ pub struct NxrtCaptionInfo {
 /// Exclusively borrow a live inspected model on its owner thread.
 #[unsafe(no_mangle)]
 pub unsafe extern "C" fn nxrt_prepare_speech(model: *mut NxrtModel) -> *mut OrtStatus {
+    // SAFETY: same exclusive borrow, with no entry requested.
+    unsafe { nxrt_prepare_speech_entry(model, ptr::null()) }
+}
+
+/// Prepare paired speech by public interface key. Null requests automatic resolution.
+/// # Safety
+/// Exclusively borrow an inspected model on the owner thread and borrow
+/// a null or NUL-terminated UTF-8 entry through return.
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn nxrt_prepare_speech_entry(
+    model: *mut NxrtModel,
+    entry: *const c_char,
+) -> *mut OrtStatus {
     guard(|| {
+        let key = if entry.is_null() {
+            None
+        } else {
+            // SAFETY: caller provides a live UTF-8 key through return.
+            Some(unsafe { text(entry)? })
+        };
         // SAFETY: the owner grants exclusive access for preparation.
         let model = unsafe { model.as_mut() }
             .ok_or_else(|| invalid("inspect a package before preparing speech"))?;
@@ -58,8 +77,11 @@ pub unsafe extern "C" fn nxrt_prepare_speech(model: *mut NxrtModel) -> *mut OrtS
         if let ModelState::Inspected(inspection) =
             std::mem::replace(&mut model.state, ModelState::Failed)
         {
+            let selection = inspection
+                .resolve(key, Some((nxrt_engine::transcription::paired::ID, 1)))
+                .map_err(failed)?;
             model.state = ModelState::Speech(Box::new(
-                StreamRunner::prepare(move || inspection.prepare_speech(), model.host.clone())
+                StreamRunner::prepare(move || selection.prepare_speech(), model.host.clone())
                     .map_err(failed)?,
             ));
         }

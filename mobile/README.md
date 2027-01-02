@@ -649,8 +649,15 @@ samples with different input block sizes.
 ## Stream paired speech
 
 The Workflow distributions expose `pkg.nxrt.speech.encoder_decoder` version 1.
-Inspect `model.speech` for its sample rate, window and overlap sizes,
-languages and modes. Use a new inspection for a different prepared interface.
+Each matching descriptor exposes `speech` with the sample rate, window and
+overlap sizes, languages and modes for that interface. The convenience
+property `model.speech` is available only when exactly one profile is ready
+to prepare. For multiple profiles, choose a descriptor and pass its public
+key to `model.prepareSpeech(entry: descriptor.entry)` in Swift,
+`model.prepareSpeech(descriptor.entry)` in Kotlin or
+`nxrt_prepare_speech_entry(model, entry)` in C. An unknown name fails.
+Inspect again to switch interfaces or retry after a failed preparation.
+The examples below assume one speech profile.
 Feed contiguous normalized mono float samples at that rate. Set the window
 limit to at least the advertised window size. Split packets to fit the input
 byte budget and bound the capture source separately. To convert continuous
@@ -693,7 +700,8 @@ measures from accepted cancellation to worker resolution. Missing intervals
 are nil or null. Neither interval measures display latency.
 
 In Playground, install an imported paired speech package under **Models**
-and choose **Inspect model**. **Transcribe bundled WAV** runs the local
+and choose **Inspect model**. Expand **Package transcription** for the
+desired interface to see its options. **Transcribe bundled WAV** runs the local
 sample. **Choose WAV** accepts mono PCM16 at 16 kHz for 0.1–10 seconds.
 The language and mode menus use the values advertised by the package.
 Leave them at their defaults to let the SDK select the prompt. **Request
@@ -715,6 +723,18 @@ not assume a pause detector or draft policy.
 The catalog Q4 download stages the pinned files with a
 [paired contract](catalog/workflows/nanoFeatures/paired.json). Both paths use
 `prepareSpeech`. Rust manages the Q4 decoder feedback tensors.
+
+For the Playground multi-entry test, run
+`python3 mobile/native/paired_fixture.py speech.nxrtpackage paired.nxrtpackage`
+on a local V3 Nano package and copy the output to the Playground app cache.
+Select `DownloadTests/testNamedSpeech` or `PlaygroundTest#namedSpeech` with
+`-e paired true` on Android. The fixture shares weights between two interfaces
+with different mode defaults. The tests reject a missing entry, select
+`listen` and compare the text and timestamps from WAV and stream inputs.
+For the corresponding UI tests, stage the same file like the
+[voice fixture](#synthesize-a-sentence) with title `00 Paired fixture`.
+Run `testPairedEntry` on iOS or `PlaygroundTest#pairedEntry` with
+`-e pairedUI true` on Android.
 
 For opt-in simulator tests, stage the paired Nano test package as
 `speech.nxrtpackage` beside `en.pcm`, `zh.pcm` and `ja.pcm` from the importer
